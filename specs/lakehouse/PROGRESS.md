@@ -2,17 +2,22 @@
 
 ## Current dependency order
 
-The latest integrated core is public #99 at `569cd9b60c4`. Its
-native and Rust CI passed. Scoped table lookup now distinguishes
+Public #100 at `d929bdfa9af` integrated the reader audit after
+public #104 at `adea16c04ab`. Its tested tree passed fork, stock and Rust
+CI. Fork and stock FDW scans are serial. Explicit scoped pins support
+approved rename and reorder changes at stable Iceberg field IDs. The
+catalog outcomes first qualified by #99 distinguish
 missing or concealed tables (`42P01`), explicit refusal (`42501`),
 provider failure (`08000`) and an absent selected pin (`22023`).
 The downstream deployment lock remains on public `c104bd72f90`
 at service main `9b5ed0909198`.
 
-The [foundation audit](20-foundation-audit.md) records the candidate
-cache and planning repairs, scan ownership, release gates and working-day
-schedule. The next reader dependency is a shared immutable work
-description and cancellation while a provider request is outstanding.
+The [foundation audit](20-foundation-audit.md) traces the cache and
+planning repairs, scan ownership, release gates and estimated schedule.
+The first reader follow-up covers cancellation while an FDW task object
+request is outstanding. Scan planning and catalog waits require their
+own coverage. Parallel admission depends on an authorized immutable
+work description and a qualified per-worker request and memory budget.
 [Scoped lookup](modules/06b-scoped-read-handoff.md) ·
 [Reader ownership](modules/02-iceberg-reader.md#fdw-scan-ownership)
 

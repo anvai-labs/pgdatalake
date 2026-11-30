@@ -674,6 +674,27 @@ pub unsafe extern "C" fn pg_datalake_rows_open(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut RowsHandle {
+    unsafe {
+        pg_datalake_rows_open_interruptible(session, task_idx, projection, None, err_buf, err_len)
+    }
+}
+
+/// Open a task with a nonthrowing read probe retained by its row reader.
+/// PostgreSQL processes the pending interrupt after the native call returns.
+///
+/// # Safety
+/// Same as `pg_datalake_rows_open`. If provided, the probe must stay valid
+/// until the handle closes, run on the caller's thread and never unwind or
+/// invoke PostgreSQL error handling.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
+    session: *mut ScanSession,
+    task_idx: u64,
+    projection: *const c_char,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut RowsHandle {
     let result = std::panic::catch_unwind(|| -> Result<RowsHandle, String> {
         let Some(s) = session.as_ref() else {
             return Err("NULL scan session".into());
@@ -704,6 +725,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open(
             s.scoped.as_ref().map(|scope| &scope.root),
         )
         .map_err(|e| e.to_string())?;
+        let io = io.with_read_interrupt(read_interrupt);
         // slice 20: apply this task's delete set (position positions for the
         // file + sequence-applicable equality deletes)
         let task = s
