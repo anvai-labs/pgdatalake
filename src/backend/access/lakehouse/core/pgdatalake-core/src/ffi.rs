@@ -843,9 +843,10 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
                         ),
                         crate::parquet::BatchKind::Int64
                         | crate::parquet::BatchKind::TimestampUs
-                        | crate::parquet::BatchKind::Date32 => {
-                            (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-                        }
+                        | crate::parquet::BatchKind::Date32 => (
+                            c.i64_values().as_ptr().cast::<std::ffi::c_void>(),
+                            std::ptr::null(),
+                        ),
                         crate::parquet::BatchKind::Float64 => {
                             (c.f64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
                         }
@@ -930,9 +931,11 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
                     "f".into()
                 }
             }
-            BatchKind::Int64 => cview.i64s[r].to_string(),
-            BatchKind::TimestampUs => crate::parquet::format_timestamp_micros(cview.i64s[r]),
-            BatchKind::Date32 => crate::parquet::format_date32(cview.i64s[r] as i32),
+            BatchKind::Int64 => cview.i64_values()[r].to_string(),
+            BatchKind::TimestampUs => {
+                crate::parquet::format_timestamp_micros(cview.i64_values()[r])
+            }
+            BatchKind::Date32 => crate::parquet::format_date32(cview.i64_values()[r] as i32),
             BatchKind::Float64 => crate::parquet::format_f64(cview.f64s[r]),
             BatchKind::Text | BatchKind::Rendered => {
                 let sp = &cview.spans[r];

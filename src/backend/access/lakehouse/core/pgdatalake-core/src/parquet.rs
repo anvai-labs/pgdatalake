@@ -451,19 +451,34 @@ pub struct BatchSpan {
     pub len: u64,
 }
 
+#[derive(Debug)]
+enum Int64BatchValues {
+    Converted(Vec<i64>),
+    Shared(arrow::buffer::ScalarBuffer<i64>),
+}
+
 /// One column of a materialized batch. Exactly one of the buffers is
 /// populated per `kind` (checked by `next_batch`'s construction).
 #[derive(Debug)]
 pub struct BatchColumnView {
     pub kind: BatchKind,
     pub bools: Vec<u8>,
-    pub i64s: Vec<i64>,
+    i64s: Int64BatchValues,
     pub f64s: Vec<f64>,
     pub spans: Vec<BatchSpan>,
     /// backing store for Rendered spans
     pub rendered: Vec<String>,
     /// byte per row, 1 = NULL
     pub nulls: Vec<u8>,
+}
+
+impl BatchColumnView {
+    pub(crate) fn i64_values(&self) -> &[i64] {
+        match &self.i64s {
+            Int64BatchValues::Converted(values) => values,
+            Int64BatchValues::Shared(values) => values,
+        }
+    }
 }
 
 /// One materialized arrow batch: typed column views plus the live-row
@@ -1224,7 +1239,7 @@ impl ParquetRows {
                 let mut view = BatchColumnView {
                     kind: BatchKind::Rendered,
                     bools: Vec::new(),
-                    i64s: Vec::new(),
+                    i64s: Int64BatchValues::Converted(Vec::new()),
                     f64s: Vec::new(),
                     spans: Vec::new(),
                     rendered: Vec::new(),
@@ -1241,8 +1256,19 @@ impl ParquetRows {
                             view.bools.push(u8::from(a.value(r)));
                         }
                     }
-                    DT::Int32 | DT::Int64 | DT::Date64 => {
+                    DT::Int64 => {
                         view.kind = BatchKind::Int64;
+                        let array = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int64Array>()
+                            .expect("int64 array");
+                        // The ref-counted offset buffer stays live with the
+                        // BatchView. PostgreSQL still gets a plain i64 pointer.
+                        view.i64s = Int64BatchValues::Shared(array.values().clone());
+                    }
+                    DT::Int32 | DT::Date64 => {
+                        view.kind = BatchKind::Int64;
+                        let mut converted = Vec::new();
                         for r in 0..self.num_rows_in_current {
                             let v = match col.data_type() {
                                 DT::Int32 => i64::from(
@@ -1257,8 +1283,9 @@ impl ParquetRows {
                                     .expect("int64 array")
                                     .value(r),
                             };
-                            view.i64s.push(v);
+                            converted.push(v);
                         }
+                        view.i64s = Int64BatchValues::Converted(converted);
                     }
                     DT::Float32 | DT::Float64 => {
                         view.kind = BatchKind::Float64;
@@ -1314,7 +1341,7 @@ impl ParquetRows {
                                     (0..a.len()).map(|r| a.value(r) / 1_000).collect()
                                 }
                             };
-                            view.i64s = scaled;
+                            view.i64s = Int64BatchValues::Converted(scaled);
                         }
                     }
                     DT::Date32 => {
@@ -1323,9 +1350,10 @@ impl ParquetRows {
                             .as_any()
                             .downcast_ref::<arrow::array::Date32Array>()
                             .expect("date32 array");
-                        for r in 0..self.num_rows_in_current {
-                            view.i64s.push(i64::from(a.value(r)));
-                        }
+                        let converted = (0..self.num_rows_in_current)
+                            .map(|r| i64::from(a.value(r)))
+                            .collect();
+                        view.i64s = Int64BatchValues::Converted(converted);
                     }
                     DT::Utf8 | DT::LargeUtf8 => {
                         view.kind = BatchKind::Text;
@@ -2205,7 +2233,7 @@ mod tests {
                 batch
                     .live_idx
                     .iter()
-                    .map(|&index| batch.cols[0].i64s[index as usize]),
+                    .map(|&index| batch.cols[0].i64_values()[index as usize]),
             );
         }
         assert_eq!(got, (61..=100).collect::<Vec<i64>>());
@@ -2224,6 +2252,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows.row_groups_pruned, 0);
+    }
+
+    #[test]
+    fn int64_batch_shares_the_arrow_values_at_the_slice_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        write_fixture(dir.path(), "fixture.parquet");
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut rows = ParquetRows::open_with_deletes(
+            &io,
+            "fixture.parquet",
+            &["id"],
+            RowDeletes::default(),
+            None,
+        )
+        .unwrap();
+        let sliced = Int64Array::from(vec![
+            Some(111),
+            Some(i64::MAX - 1),
+            None,
+            Some(i64::MIN),
+            Some(222),
+        ])
+        .slice(1, 3);
+        let source_ptr = sliced.values().as_ptr();
+        let input = RecordBatch::try_from_iter([("id", Arc::new(sliced) as _)]).unwrap();
+        let next =
+            RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![7])) as _)]).unwrap();
+        rows.batches = Box::new([input, next].into_iter());
+
+        let batch = rows.next_batch().unwrap().unwrap();
+        assert_eq!(batch.cols[0].i64_values().as_ptr(), source_ptr);
+        assert_eq!(batch.cols[0].nulls, [0, 1, 0]);
+        assert_eq!(
+            rows.next_batch().unwrap().unwrap().cols[0].i64_values(),
+            [7]
+        );
+        drop(rows);
+        assert_eq!(batch.cols[0].i64_values()[0], i64::MAX - 1);
+        assert_eq!(batch.cols[0].i64_values()[2], i64::MIN);
     }
 
     #[test]
@@ -2342,7 +2414,7 @@ mod tests {
                 .iter()
                 .map(|&r| {
                     let index = r as usize;
-                    (batch.cols[1].nulls[index] == 0).then(|| batch.cols[1].i64s[index])
+                    (batch.cols[1].nulls[index] == 0).then(|| batch.cols[1].i64_values()[index])
                 })
                 .collect::<Vec<_>>();
             assert_eq!(ids, [Some(i64::MAX - 1), Some(i64::MAX - 1), None]);
@@ -2420,7 +2492,7 @@ mod tests {
                         batch
                             .live_idx
                             .iter()
-                            .map(|&index| batch.cols[0].i64s[index as usize]),
+                            .map(|&index| batch.cols[0].i64_values()[index as usize]),
                     );
                 }
                 assert_eq!(got, [1, 2, 3, 4], "{predicate:?}");

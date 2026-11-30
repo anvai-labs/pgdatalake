@@ -54,3 +54,42 @@ both context-reset releases. PostgreSQL checks interrupts before and
 after ordinary session open, task open and batch decode. Interruption
 while a blocking provider request is in flight still depends on the
 provider deadline.
+
+## Shared Int64 value buffer
+
+An exact Arrow Int64 output shares the array's offset value buffer with
+the C batch view. The Rust view holds an owning reference and the FDW
+consumes its typed pointer through the existing ABI. The next advance
+or close ends the C borrow. Nullable slices keep the existing C null
+bytes and row positions. Widened integers and temporal values keep
+their owned conversion buffers.
+
+The pointer-identity red test compares a nonzero-offset Arrow slice
+with the exported value slice. It also checks exact signed values,
+NULLs and Rust ownership after advancing the cursor. The local
+integration smoke cancels after an empty predicate batch under the
+abort-safe FDW candidate and checks one release and a same-pin retry.
+
+The local assertion-build run paused at an empty predicate batch at
+pin 644060955099185656. Cancellation returned 57014, released both
+handles once, and the same backend returned [4097,4098] on retry. The
+injection point was confined to the test build. Cancellation during a
+blocked provider read still depends on its timeout.
+
+At stock PG19 pin 3439550444699596702, both copy and shared-buffer
+builds matched exact ordered rows for a dense and a sparse query.
+The source contained 64,000 data rows and one position delete.
+Each cell below reports 100 alternating warm queries on one local
+x86_64 host with JIT off.
+
+| Case | Backend CPU, copy / shared (ms/query) | Median (ms) | p95 (ms) | p99 (ms) |
+|---|---:|---:|---:|---:|
+| Dense, 63,999 results | 14.3 / 12.8 | 29.81 / 28.45 | 32.04 / 30.90 | 35.62 / 33.41 |
+| Sparse, seven results | 7.4 / 7.3 | 22.08 / 22.10 | 24.35 / 23.93 | 26.45 / 25.98 |
+
+The pointer test proves that the shared path avoids eight bytes of
+value copying per row in each exported Int64 buffer. Query CPU also
+includes decode, visibility, slot conversion and filtering. The
+process RSS high-water mark was about 500 KiB higher in the shared
+build. Treat these as local observations before making a broader
+latency or memory claim.
