@@ -88,6 +88,71 @@ worker admission and aggregate memory accounting. A managed parallel
 consumer additionally requires worker-visible membership and leases at
 the same PostgreSQL snapshot, including leader failure handling.
 
+## Arrow buffers, file and stream boundaries
+
+The PostgreSQL backend already gets Arrow RecordBatches from the Rust
+Parquet decoder. Use those arrays for typed comparisons before creating
+the C-facing projection. Run one column comparison at a time and
+intersect its mask with the delete-surviving positions. An empty
+selection yields a progress event with no column buffers. The C caller
+advances again. This preserves the progress and interrupt boundary
+without converting rejected rows. Keep each position relative to the
+unchanged source batch so absolute Iceberg ordinals and duplicate
+multiplicities survive. The existing C ABI then
+borrows the selected batch views and PostgreSQL evaluates residuals.
+
+| Boundary | Choice and rationale |
+|---|---|
+| Native execution | Use in-process Arrow buffers for comparisons and keep the existing C slot adapter first. A replacement Arrow C Data/Stream ABI needs explicit release callbacks, byte bounds and ownership tests before it earns another interface. |
+| Parquet file input | Keep projection and lazy range reads. Let the Parquet decoder honor each page's encoding and codec. Measure projected bytes, range requests, decode work and peak memory separately from slot conversion. Masking after decode saves conversion for rejected batches. |
+| Iceberg metadata | Parse catalog bindings, manifests and delete metadata with their format-specific decoders. Prune from typed field IDs and conservative evidence. Converting metadata to Arrow adds a representation boundary and needs its own measured benefit. |
+| Arrow IPC | An optional stream adapter can consume bounded record batches in order. An optional file adapter can use the footer to fetch a needed batch. Both require schema, dictionary scope, truncation and cancellation tests. Introduce them for a real producer or external handoff. The native Parquet scan calls directly into Arrow. |
+| Additional storage adapters | Promise the same logical types, physical ordinals, error/EOF and visibility before enabling a format. Parquet encodings, file offsets and delete inputs remain provider-specific. |
+
+Treat dictionary encoding and compression as separate decisions.
+Parquet may switch from dictionary to plain pages in one column
+chunk. Arrow dictionaries carry values and indices with their own
+scope and validity. The first mask consumes decoded values. A future
+dictionary-level shortcut must prove coverage across encodings and
+evaluate actual values under the SQL type and collation. Compare it
+against the decoded baseline on low- and high-cardinality distributions
+before promoting it.
+[Arrow columnar and IPC formats](https://arrow.apache.org/docs/format/Columnar.html)
+[Parquet page encodings](https://parquet.apache.org/docs/file-format/data-pages/encodings/)
+[Parquet compression](https://parquet.apache.org/docs/file-format/data-pages/compression/)
+
+### First vectorized predicate slice
+
+Admit signed primitive integer comparisons and supported Boolean leaves
+against known projected Arrow fields. Retain candidate NULLs and
+incompatible or unknown comparisons for PostgreSQL. Reuse existing
+file/row-group pruning and apply Iceberg deletes before selection.
+The C descriptor retains its fields and gains an explicit empty
+progress contract. FDW interruption and release require the abort-safe
+executor path. Compare mostly rejected, mixed and mostly qualifying
+batches with the same pin and projection. Record decoded rows, emitted
+candidates, skipped conversions, memory and time. Then test borrowing
+primitive output buffers with the current lifetime contract. A
+predicate-first Parquet projection or page-selection path only earns
+lower I/O costs when it demonstrably reads fewer ranges and preserves
+absolute file positions for deletes. Managed execution needs its own
+same-cut tests for both arms before enabling the optimized adapter.
+
+For the FDW cancellation gate, cancel between two rejected predicate
+batches under an exact pin and verify that no more candidate reaches
+the client, the row handle and session release exactly once, and a
+same-backend retry returns the reference rows. Separately test a blocked
+range read against its provider timeout. The yield point cannot
+interrupt an in-flight native read. Readers that internally skip
+all-deleted batches need their own physical progress and I/O budget test.
+
+Local ad1e5bab0ee passed the first columnar mask test and 181 Rust
+unit tests. The stock pin 4666695401464165463 and assertion-fork pin
+3434558768315065592 both returned sequence IDs [4097,4098] with
+pruning on and off. The 4,099-row physical input includes a position
+delete at the tail. These receipts prove result parity and progress.
+CPU reduction and origin I/O reduction require separate measurements.
+
 ## Independent acceptance
 
 Run the [P0/P2 tests](08c-query-qualification.md#milestone-gates) over a
