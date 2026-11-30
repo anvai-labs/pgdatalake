@@ -115,6 +115,30 @@ def check_scan_abort_cleanup(db):
           flush=True)
 
 
+def check_scan_measurement_settings(db):
+    # SET alone accepts placeholders for extension settings. Load the
+    # library and inspect the settings that PostgreSQL registered.
+    registered = sql(db, """
+        DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+        SELECT name FROM pg_settings
+        WHERE name IN ('lakehouse.cache_enabled', 'lakehouse.rowgroup_pruning')
+        ORDER BY name;
+    """).splitlines()
+    counters = {}
+    for mode in ("off", "on"):
+        plan = json.loads(sql(db, f"""
+            SET lakehouse.cache_enabled = {mode};
+            EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM old_rows;
+        """))[0]["Plan"]
+        assert plan["Actual Rows"] == 4, plan
+        counters[mode] = [plan["Iceberg cache " + field]
+                          for field in ("hits", "misses", "fetched bytes")]
+    assert registered == ["lakehouse.cache_enabled", "lakehouse.rowgroup_pruning"], (registered, counters)
+    assert counters["off"] == [0, 0, 0], counters
+    assert counters["on"][1] > 0 and counters["on"][2] > 0, counters
+    print(f"Plain-scan block cache counters {counters}", flush=True)
+
+
 def check_ref_advance_during_fallback(db, table, history, child):
     loads = []
 
@@ -197,6 +221,7 @@ def main():
                   (table '{db}.events', snapshot_id '{parent}');
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
+            check_scan_measurement_settings(db)
             check_scan_abort_cleanup(db)
             # Keep the PG session and generic plan alive across a real external commit.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
@@ -253,6 +278,13 @@ def main():
                     assert mode == "counted visible rows at the selected snapshot", mode
                 assert rows.splitlines() == [want, want, want]
             check_view_mappings(db)
+            ordinary_plan = json.loads(sql(db, """
+                BEGIN;
+                DROP USER MAPPING FOR CURRENT_USER SERVER lake;
+                EXPLAIN (VERBOSE, FORMAT JSON) SELECT id FROM old_rows;
+                ROLLBACK;
+            """))[0]["Plan"]
+            assert ordinary_plan["Node Type"] == "Foreign Scan", ordinary_plan
             actual = sql(db, """
                 BEGIN;
                 DROP USER MAPPING FOR CURRENT_USER SERVER lake;
@@ -263,7 +295,8 @@ def main():
             plan = json.loads(actual)[0]["Plan"]
             assert plan["Node Type"] == "Foreign Scan", plan
             assert plan["Lakehouse count"] == "resolved on demand", plan
-            print("EXPLAIN and LIMIT 0 succeeded with no mapping", flush=True)
+            print("Ordinary EXPLAIN, COUNT EXPLAIN and COUNT LIMIT 0 succeeded with no mapping",
+                  flush=True)
             for statement in ("INSERT INTO new_rows VALUES (42)", "UPDATE new_rows SET id=42",
                               "DELETE FROM new_rows"):
                 sql(db, statement, error="0A000")

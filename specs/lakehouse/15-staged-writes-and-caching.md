@@ -392,6 +392,11 @@ and oversized entries before making a cache copy. Capacity accounts for
 resident payload bytes. Key and entry overhead and eviction cost still
 need a separate process memory and latency budget.
 
+Stock and fork FDW register `lakehouse.cache_enabled` when the module
+loads. Off bypasses whole-object and ranged block-cache reads and
+leaves its counters untouched. The Parquet reader retains its per-open
+read-ahead window in either mode.
+
 Reuse a client within an authorized execution when the provider and object
 scope match. Cross-execution or disk reuse requires an independently
 approved authorization epoch, invalidation on provider policy changes,
@@ -402,10 +407,11 @@ to the service identity.
 
 ### 6.3 Layer 2: metadata cache
 
-Catalog metadata.json / manifest lists / manifests per snapshot-id
-(immutable per snapshot) — same law as 6.2. Today every scan re-GETs
-them (13-review perf #1's EXPLAIN GETs); the cache makes repeated
-EXPLAIN/LIMIT genuinely GET-free under the default policy.
+Catalog metadata.json, manifest lists and manifests use the immutable
+byte cache described in §6.2. A new remote handle establishes provider
+access before reuse. Local planning and explain-only initialization keep
+plain EXPLAIN free of origin I/O in the serving configuration. Upper
+COUNT delays origin access until the first row is demanded.
 
 ### 6.3a Layer 2a: parquet page indexes + bloom filters through the same cache (parquet ≥ 60)
 

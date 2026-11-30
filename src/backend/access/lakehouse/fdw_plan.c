@@ -185,8 +185,6 @@ assign_cache_enabled(bool enabled, void *extra)
 	pg_datalake_core_cache_set_enabled(enabled);
 }
 
-void		lakehouse_fdw_plan_guc_init(void);
-
 void
 lakehouse_fdw_plan_guc_init(void)
 {
@@ -212,7 +210,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.cache_enabled",
-							 "Serve immutable-path reads through the per-backend block cache (off = pass-through: cold reads, counters untouched).",
+							 "Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters).",
 							 NULL,
 							 &lakehouse_cache_enabled,
 							 true,
