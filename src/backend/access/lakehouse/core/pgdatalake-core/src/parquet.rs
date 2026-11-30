@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
+use crate::catalog::metadata::IcebergType;
 use crate::storage::{StorageError, StorageIo};
 
 // A stream fetches one window at a time. It never speculates past the
@@ -866,10 +867,12 @@ fn rg_pred_truth(
 /// Return logical names in physical root order. Fully ID-less legacy files
 /// retain the name lookup. Once IDs are present, an unknown physical field
 /// cannot satisfy a projection or supply pruning evidence by name.
+pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
+
 fn logical_parquet_names<'a>(
     parquet: &parquet::schema::types::SchemaDescriptor,
     arrow: &'a arrow::datatypes::Schema,
-    iceberg_fields: Option<&'a BTreeMap<String, i64>>,
+    iceberg_fields: Option<&'a IcebergFields>,
 ) -> Result<Vec<&'a str>, StorageError> {
     let physical = parquet.root_schema().get_fields();
     let Some(iceberg_fields) =
@@ -888,7 +891,7 @@ fn logical_parquet_names<'a>(
         ));
     }
     let mut expected = BTreeMap::new();
-    for (name, id) in iceberg_fields {
+    for (name, (id, _)) in iceberg_fields {
         if expected.insert(*id, name.as_str()).is_some() {
             return Err(StorageError::Decode(format!(
                 "duplicate Iceberg field ID {id}"
@@ -912,6 +915,39 @@ fn logical_parquet_names<'a>(
             Ok(expected.get(&id).copied().unwrap_or_default())
         })
         .collect()
+}
+
+fn validate_iceberg_type(
+    name: &str,
+    physical: &arrow::datatypes::DataType,
+    fields: &IcebergFields,
+) -> Result<(), StorageError> {
+    use arrow::datatypes::DataType as DT;
+    let (_, logical) = fields.get(name).ok_or_else(|| {
+        StorageError::Decode(format!(
+            "field {name:?} is absent from the admitted Iceberg schema"
+        ))
+    })?;
+    let expected = match logical {
+        IcebergType::Fixed(len) => i32::try_from(*len).ok().map(DT::FixedSizeBinary),
+        _ => crate::writer::arrow_type(logical).ok(),
+    };
+    let compatible = match (expected.as_ref(), physical) {
+        (Some(DT::Utf8), DT::LargeUtf8)
+        | (Some(DT::Binary), DT::LargeBinary)
+        | (Some(DT::Date32), DT::Date64) => true,
+        (Some(DT::Timestamp(expected_unit, Some(_))), DT::Timestamp(unit, Some(_))) => {
+            expected_unit == unit
+        }
+        _ => expected.as_ref() == Some(physical),
+    };
+    if compatible {
+        Ok(())
+    } else {
+        Err(StorageError::Decode(format!(
+            "field {name:?} has incompatible physical type {physical} for Iceberg {logical:?}"
+        )))
+    }
 }
 
 /// Projected row iterator over one parquet object.
@@ -991,7 +1027,7 @@ impl ParquetRows {
         projection: &[&str],
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
-        iceberg_fields: Option<&BTreeMap<String, i64>>,
+        iceberg_fields: Option<&IcebergFields>,
     ) -> Result<Self, StorageError> {
         Self::open_internal(
             io,
@@ -1011,7 +1047,7 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         cache: &'static BlockCache,
-        iceberg_fields: Option<&BTreeMap<String, i64>>,
+        iceberg_fields: Option<&IcebergFields>,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
@@ -1068,6 +1104,9 @@ impl ParquetRows {
                      unsupported columns must not surface as NULL"
                 )));
             }
+            if let Some(fields) = iceberg_fields {
+                validate_iceberg_type(name, ty, fields)?;
+            }
         }
 
         // P0b: push the read set INTO the reader — unprojected columns'
@@ -1102,9 +1141,17 @@ impl ParquetRows {
                 && md.num_row_groups() > 0
                 && arrow_schema.fields().len() == md.row_group(0).columns().len();
             if flat {
+                let mut names = logical_names;
+                if iceberg_fields.is_some() {
+                    for (index, name) in names.iter_mut().enumerate() {
+                        if !read_field_indices.contains(&index) {
+                            *name = "";
+                        }
+                    }
+                }
                 let mut keep = Vec::new();
                 for rg_idx in 0..md.num_row_groups() {
-                    match rg_pred_truth(pred, md.row_group(rg_idx), &logical_names) {
+                    match rg_pred_truth(pred, md.row_group(rg_idx), &names) {
                         RgTruth::NoMatch => {}
                         _ => keep.push(rg_idx),
                     }
@@ -1207,7 +1254,7 @@ impl ParquetRows {
     pub(crate) fn open_eager_with_field_ids(
         io: &StorageIo,
         key: &str,
-        iceberg_fields: Option<&BTreeMap<String, i64>>,
+        iceberg_fields: Option<&IcebergFields>,
     ) -> Result<Self, StorageError> {
         let raw = io.get_bytes(key)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(raw))
@@ -1225,6 +1272,9 @@ impl ParquetRows {
                 return Err(StorageError::Decode(format!(
                     "delete key {name:?} has unsupported type {ty}"
                 )));
+            }
+            if let Some(fields) = iceberg_fields {
+                validate_iceberg_type(name, ty, fields)?;
             }
             names.push(name.to_owned());
             columns.push(i);

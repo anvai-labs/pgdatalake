@@ -74,7 +74,7 @@ pub struct ScanSession {
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
-    scoped_field_ids: Option<std::collections::BTreeMap<String, i64>>,
+    scoped_field_ids: Option<crate::parquet::IcebergFields>,
     column_stats: std::collections::BTreeMap<i64, ColumnStat>,
     s3: S3Options,
     deletes: crate::parquet::LoadedDeletes,
@@ -133,7 +133,7 @@ impl ScanSession {
                 schema
                     .fields
                     .iter()
-                    .map(|f| (f.name.clone(), f.id))
+                    .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
                     .collect()
             }),
             column_stats,

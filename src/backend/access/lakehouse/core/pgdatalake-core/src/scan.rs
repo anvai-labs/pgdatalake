@@ -7,7 +7,7 @@
 //! -> task list (ADDED + EXISTING entries; DELETED dropped). Partition and
 //! metrics pruning are the next slice; the FFI exposes this to the FDW.
 
-use crate::catalog::metadata::{SnapshotSelector, TableMetadata};
+use crate::catalog::metadata::{IcebergType, SnapshotSelector, TableMetadata};
 use crate::manifest::{parse_manifest, parse_manifest_list, ManifestEntry};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
@@ -630,11 +630,22 @@ pub(crate) fn load_row_deletes_with_root(
     schema: &crate::catalog::metadata::Schema,
     bound_root: Option<&crate::read_binding::S3ReadRoot>,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
+    load_row_deletes_from_files(plan, schema, bound_root.is_some(), |path| {
+        open_read_object(path, s3, bound_root)
+    })
+}
+
+fn load_row_deletes_from_files(
+    plan: &ScanPlan,
+    schema: &crate::catalog::metadata::Schema,
+    bind_field_ids: bool,
+    open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
+) -> Result<crate::parquet::LoadedDeletes, StorageError> {
     use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
 
     let mut loaded = LoadedDeletes::default();
     for t in &plan.delete_tasks {
-        let (io, key) = open_read_object(&t.entry.data_file.file_path, s3, bound_root)?;
+        let (io, key) = open(&t.entry.data_file.file_path)?;
 
         // v3 deletion vectors: a PUFFIN-format delete file carries DV
         // blobs, each naming its referenced data file via a blob property;
@@ -658,14 +669,16 @@ pub(crate) fn load_row_deletes_with_root(
             crate::manifest::DataContent::PositionDeletes => {
                 // Iceberg's reserved IDs identify these columns independently
                 // of table fields and the optional deleted-row payload.
-                let fields = BTreeMap::from([
-                    ("file_path".into(), 2_147_483_546),
-                    ("pos".into(), 2_147_483_545),
-                ]);
+                let fields = bind_field_ids.then(|| {
+                    BTreeMap::from([
+                        ("file_path".into(), (2_147_483_546, IcebergType::String)),
+                        ("pos".into(), (2_147_483_545, IcebergType::Long)),
+                    ])
+                });
                 let mut rows = crate::parquet::ParquetRows::open_eager_with_field_ids(
                     &io,
                     &key,
-                    Some(&fields),
+                    fields.as_ref(),
                 )?;
                 let names = rows.column_names().to_vec();
                 let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
@@ -715,15 +728,15 @@ pub(crate) fn load_row_deletes_with_root(
                     .equality_ids
                     .as_ref()
                     .filter(|ids| !ids.is_empty());
-                if ids.is_none() && bound_root.is_some() {
+                if ids.is_none() && bind_field_ids {
                     return Err(StorageError::Decode(format!(
                         "equality delete file {} has no equality_ids",
                         t.entry.data_file.file_path
                     )));
                 }
                 // Preserve manifest key order. SQL-facing names come from
-                // the table schema, while the delete file's values are
-                // selected by ID and exclude unrelated physical columns.
+                // the table schema. Use the same binding mode for both the
+                // delete file and the matching data file.
                 let keys = ids.map(|ids| {
                     ids.iter().map(|id| {
                         let field = schema.fields.iter().find(|f| f.id == i64::from(*id))
@@ -731,12 +744,12 @@ pub(crate) fn load_row_deletes_with_root(
                                 "equality delete file {}: equality_id {} is not in the table schema",
                                 t.entry.data_file.file_path, id
                             )))?;
-                        Ok((field.name.as_str(), field.id))
+                        Ok((field.name.as_str(), field.id, &field.r#type))
                     }).collect::<Result<Vec<_>, StorageError>>()
                 }).transpose()?;
-                let fields = keys.as_ref().map(|keys| {
+                let fields = keys.as_ref().filter(|_| bind_field_ids).map(|keys| {
                     keys.iter()
-                        .map(|(name, id)| ((*name).to_owned(), *id))
+                        .map(|(name, id, ty)| ((*name).to_owned(), (*id, (*ty).clone())))
                         .collect()
                 });
                 let mut rows = crate::parquet::ParquetRows::open_eager_with_field_ids(
@@ -748,7 +761,7 @@ pub(crate) fn load_row_deletes_with_root(
                 let key_cols = match keys {
                     Some(keys) => keys
                         .into_iter()
-                        .map(|(name, id)| {
+                        .map(|(name, id, _)| {
                             let index = names.iter().position(|n| n == name).ok_or_else(|| {
                                 StorageError::Decode(format!(
                                     "equality delete file {}: projected column {} ({}) missing",
@@ -2738,8 +2751,18 @@ mod eq_delete_binding_tests {
         assert_eq!(plan.data_files, 1);
         assert_eq!(plan.delete_tasks.len(), 1, "equality delete is a task");
 
+        let legacy = load_row_deletes(&plan, None, &schema).unwrap();
+        assert_eq!(
+            legacy.equality[0].values,
+            vec![CellValue::Int64(2)],
+            "unscoped delete keys must match the legacy data reader's name binding"
+        );
+
         // load deletes with the schema: key binds to [id] via equality_ids
-        let loaded = load_row_deletes(&plan, None, &schema).unwrap();
+        let scoped_load = |plan: &ScanPlan, schema: &Schema| {
+            load_row_deletes_from_files(plan, schema, true, |path| open_for(path, None))
+        };
+        let loaded = scoped_load(&plan, &schema).unwrap();
         assert_eq!(loaded.equality.len(), 1);
         let m = &loaded.equality[0];
         assert_eq!(m.columns, vec!["id"], "extra non-key column excluded");
@@ -2770,7 +2793,7 @@ mod eq_delete_binding_tests {
             m.fields[0].id = 99; // schema no longer knows id 1
             m
         };
-        let err = load_row_deletes(&plan, None, &md_bad_schema).unwrap_err();
+        let err = scoped_load(&plan, &md_bad_schema).unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(ref m) if m.contains("not in the table schema")),
             "{err}"
@@ -2797,8 +2820,33 @@ mod eq_delete_binding_tests {
         let mut bad_plan = plan;
         bad_plan.delete_tasks[0].entry.data_file.file_path =
             format!("{location}/data/bad-eq.parquet");
-        let err = load_row_deletes(&bad_plan, None, &schema).unwrap_err();
+        let err = scoped_load(&bad_plan, &schema).unwrap_err();
         assert!(err.to_string().contains("unsupported type"), "{err}");
+
+        let array = std::sync::Arc::new(arrow::array::StringArray::from(vec!["1"]));
+        let wrong_field =
+            arrow::datatypes::Field::new("old_id", arrow::datatypes::DataType::Utf8, false)
+                .with_metadata(std::collections::HashMap::from([(
+                    "PARQUET:field_id".into(),
+                    "1".into(),
+                )]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            std::sync::Arc::new(arrow::datatypes::Schema::new(vec![wrong_field])),
+            vec![array],
+        )
+        .unwrap();
+        let wrong_file = std::fs::File::create(dir.path().join("data/wrong-type.parquet")).unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(wrong_file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        bad_plan.delete_tasks[0].entry.data_file.file_path =
+            format!("{location}/data/wrong-type.parquet");
+        let err = scoped_load(&bad_plan, &schema).unwrap_err();
+        assert!(
+            err.to_string().contains("incompatible physical type"),
+            "{err}"
+        );
         let _ = md;
         let _ = md;
     }
