@@ -11,9 +11,18 @@ For repeated dashboard work, use the [shared published reader and BI reuse contr
 3. Feed projected column ranges incrementally into typed batches. Preserve absolute file ordinals for the COW consumer even when deletes, projection or page pruning skip rows. Expose ROW/BATCH, EOF and ERROR as distinct outcomes. Keep typed nulls and borrowed buffers valid until advance or close. Report cancellation and release resources without panic-based control flow.
 4. Share the same fallible cursor behavior for full-column scans, delete inputs and projected scans. Expose row groups decoded, delete inputs applied, bytes consumed and FFI batch counts. Keep semantics fixed while tuning range coalescing, parallel scheduling and page indexes.
 
+### Physical field binding
+
+Bind scoped SQL fields to the admitted logical schema's Iceberg IDs, then to top-level fields in the physical Parquet footer. Refuse duplicate logical names or IDs before manifest planning. Preserve SQL projection order. Use the resulting logical names for row-group bounds and delete comparisons, so a reused physical name cannot supply evidence for a different ID. Completely untagged top-level schemas retain the legacy name lookup for the stable-schema profile. If any top-level ID is present, a missing requested ID or duplicate physical ID fails that file open. Validate each projected data or delete key against its admitted logical type before using its values or row-group statistics. An ID match alone cannot establish type compatibility.
+
+For scoped equality deletes, the manifest `equality_ids` select key fields and physical Parquet IDs locate their values. The reader projects only those key columns and uses Parquet footer types without embedded Arrow hints. It refuses unsupported key types, including fixed-length binary, before decoding values. The scoped path requires a nonempty key list and an unpartitioned delete spec. Scoped position deletes use Iceberg's reserved IDs for `file_path` and `pos` when available. The unscoped path pairs its existing name-based data and delete readers. Applying physical IDs to just the delete side changes which rows match when a file reuses a name. Preserve exact path, sequence and absolute-file-ordinal applicability. [Iceberg format and delete requirements](https://iceberg.apache.org/spec/#delete-formats)
+
+The scoped admission gate still rejects an evolved table before manifest access. A physical binding is necessary for evolution. Historical projection also needs the selected snapshot schema, typed missing-column defaults, compatible promotions, and equality keys that can outlive a column drop. Qualify these with independent evolved files before changing admission. A footer-based refusal applies when that file opens, so a streaming statement that hits a bad later file reports failure after any earlier output.
+
 ## Independent test package
 
 - Exercise the shared `cow-delete-safe` vector using actual Parquet plus a delete fixture. Verify survivor IDs and ordinals. Cover position/equality/DV applicability, rename and nullable evolution, unknown delete features, large integer comparison and empty projection.
+- In the scoped SQL drill, alter the logical spelling of one field in a single-schema observation. Keep the same pin and Trino-written data and position deletes. A predicate on the new spelling must produce the original values. A same-named physical field with an incorrect ID must fail open. In the equality test, let an unrelated physical column reuse the logical key name and give it a different value. Require the real field ID's survivor multiset.
 - A cold `LIMIT 1` stops before fetching later row-group data. A later decode error fails a full scan and does not invalidate a short scan that never reaches it. Measure peak live decoded bytes as row groups increase.
 - Compare a full drain with the reference reader's typed values and multiset. Use the same task plan across worker modes. Test error and cancellation while a batch or native handle is live.
 
@@ -235,3 +244,13 @@ recorder. The recorder's request overhead and the variation in cache-off
 tails limit timing comparisons to this experiment. The wire difference
 is attributable to the offset-index setting in either cache mode.
 Keep fleet defaults gated on provider-latency and mixed-layout tests.
+
+After integrating #103 at `8514b7f208b`, the Rust control reused the old
+physical field name for an unrelated string and still returned the same
+131 candidates. The predicate compiler takes the type and array slot
+from the resolved field-ID projection. The integrated stock and fork
+smoke repeated the 274-to-150 GET result at indexed pin
+`8464240139959642276`, with exact fallback at `3616128105447907616`.
+Both backends recovered all 127 rows after cancellation. The scoped
+stock fixture returned `[20,30]` for a renamed field at pin
+`2845003720478359437` and reported `58030` for a missing ID.

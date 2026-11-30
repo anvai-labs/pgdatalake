@@ -204,7 +204,7 @@ enum Builder {
     Uuid(arrow::array::FixedSizeBinaryBuilder),
 }
 
-fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
+pub(crate) fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
     use IcebergType as IT;
     Ok(match ty {
         IT::Boolean => DataType::Boolean,

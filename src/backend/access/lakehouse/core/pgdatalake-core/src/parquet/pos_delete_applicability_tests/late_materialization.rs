@@ -1,9 +1,11 @@
 //! Reader-level experiment against one retained Parquet file over HTTP.
 
 use super::{
-    projected_chunks, BlockCache, Bytes, ParquetRecordBatchReaderBuilder, ParquetRows,
-    RangeFixture, RangedReader, RowDeletes, RowFilterSet,
+    projected_chunks, BlockCache, Bytes, IcebergFields, ParquetReadOptions,
+    ParquetRecordBatchReaderBuilder, ParquetRows, PredicateColumn, RangeFixture, RangedReader,
+    RowDeletes, RowFilterSet,
 };
+use crate::catalog::metadata::IcebergType;
 use crate::scan::ScanPredicate;
 use arrow::array::{Array as _, BooleanArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -44,10 +46,19 @@ fn wide_file() -> Vec<u8> {
 }
 
 fn wide_file_with_options(dictionary: bool, indexed: bool, rows: u64) -> Vec<u8> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, true),
-        Field::new("measure", DataType::Utf8, false),
-    ]));
+    write_wide_file(
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("measure", DataType::Utf8, false),
+        ]),
+        dictionary,
+        indexed,
+        rows,
+    )
+}
+
+fn write_wide_file(schema: Schema, dictionary: bool, indexed: bool, rows: u64) -> Vec<u8> {
+    let schema = Arc::new(schema);
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -155,15 +166,22 @@ fn current_scan(
     cache: &'static BlockCache,
     threshold: i64,
 ) -> Vec<Candidate> {
-    ordinary_scan(fixture, cache, threshold, false, None)
+    ordinary_scan(fixture, threshold, None, unbound(cache, false))
+}
+
+fn unbound(cache: &'static BlockCache, use_offset_index: bool) -> ParquetReadOptions<'static> {
+    ParquetReadOptions {
+        cache,
+        iceberg_fields: None,
+        use_offset_index,
+    }
 }
 
 fn ordinary_scan(
     fixture: &RangeFixture,
-    cache: &'static BlockCache,
     threshold: i64,
-    use_offset_index: bool,
     limit: Option<usize>,
+    read: ParquetReadOptions<'_>,
 ) -> Vec<Candidate> {
     let predicate = ScanPredicate::Gt {
         field: "id".into(),
@@ -179,8 +197,7 @@ fn ordinary_scan(
         &["id", "measure"],
         deletes,
         Some(&predicate),
-        cache,
-        use_offset_index,
+        read,
     )
     .unwrap();
     assert_eq!(reader.row_groups_pruned, 0);
@@ -202,14 +219,37 @@ fn ordinary_scan(
 
 #[test]
 fn offset_index_saves_range_gets_in_the_ordinary_reader() {
-    let data = wide_file();
+    // The old physical `id` name is reused for an unrelated string. The
+    // predicate's type and array index must come from the admitted ID.
+    let tag = |id: i64| {
+        std::collections::HashMap::from([("PARQUET:field_id".to_owned(), id.to_string())])
+    };
+    let schema = Schema::new(vec![
+        Field::new("old_id", DataType::Int64, true).with_metadata(tag(1)),
+        Field::new("id", DataType::Utf8, false).with_metadata(tag(2)),
+    ]);
+    let data = write_wide_file(schema, false, true, NUM_ROWS);
     let pages = measure_pages(&data);
     let fixture = RangeFixture::new(data);
     let cache = Box::leak(Box::new(BlockCache::new(0)));
-    let (baseline, control) = sample(&fixture, &pages, || current_scan(&fixture, cache, 15));
-    let (indexed, candidate) = sample(&fixture, &pages, || {
-        ordinary_scan(&fixture, cache, 15, true, None)
-    });
+    let fields = IcebergFields::from([
+        ("id".into(), (1, IcebergType::Long)),
+        ("measure".into(), (2, IcebergType::String)),
+    ]);
+    let scan = |use_offset_index| {
+        ordinary_scan(
+            &fixture,
+            15,
+            None,
+            ParquetReadOptions {
+                cache,
+                iceberg_fields: Some(&fields),
+                use_offset_index,
+            },
+        )
+    };
+    let (baseline, control) = sample(&fixture, &pages, || scan(false));
+    let (indexed, candidate) = sample(&fixture, &pages, || scan(true));
     assert_eq!(baseline, indexed);
     assert_eq!(indexed.len(), 131);
     assert_eq!(
@@ -256,9 +296,9 @@ fn offset_index_keeps_dictionary_and_unindexed_limit_lazy() {
         assert_eq!(measure.dictionary_page_offset().is_some(), dictionary);
         assert_eq!(index.is_some(), indexed);
         let fixture = RangeFixture::new(data);
-        let control = ordinary_scan(&fixture, cache, 15, false, Some(1));
+        let control = ordinary_scan(&fixture, 15, Some(1), unbound(cache, false));
         let ranges = fixture.ranges();
-        let candidate = ordinary_scan(&fixture, cache, 15, true, Some(1));
+        let candidate = ordinary_scan(&fixture, 15, Some(1), unbound(cache, true));
         assert_eq!(candidate, control);
         assert_eq!(candidate, [(0, Some(20), measure_value(0))]);
         let all = fixture.ranges();
@@ -319,7 +359,15 @@ fn bounded_scan(
     // Synchronous Arrow eagerly evaluates the filter at build time.
     // Restrict each build to the next physical row group.
     for group in 0..metadata.metadata().num_row_groups() {
-        let filters = RowFilterSet::compile(&predicate, &["id"], &[0], metadata.schema()).unwrap();
+        let filters = RowFilterSet::compile(
+            &predicate,
+            &[PredicateColumn {
+                name: "id",
+                array_index: 0,
+                ty: metadata.schema().field(0).data_type(),
+            }],
+        )
+        .unwrap();
         let builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(reader.clone(), metadata.clone())
                 .with_row_groups(vec![group]);
