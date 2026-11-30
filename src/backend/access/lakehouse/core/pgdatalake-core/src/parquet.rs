@@ -2917,6 +2917,8 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    mod late_materialization;
+
     #[test]
     fn projected_pages_coalesce_without_fetching_the_adjacent_column() {
         use arrow::array::{Int64Array, StringArray};

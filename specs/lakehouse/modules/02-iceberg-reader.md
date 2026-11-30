@@ -129,3 +129,53 @@ together. A separate retained-file fixture is needed to price page
 selection and late materialization. The local test supports no cache
 latency or provider-wide cost claim. Keep provider authorization tied
 to the current storage handle.
+
+## Predicate-first reader experiment
+
+The test-only prototype uses the existing range reader and typed
+predicate compiler. It builds an Arrow reader for one physical row
+group at a time. Arrow evaluates the filter during the synchronous
+build, then uses the resulting row selection to read projected measure
+pages. The prototype obtains file-absolute ordinals from Arrow's
+virtual `RowNumber` and applies the position delete to those ordinals.
+The production batch ABI still uses contiguous source spans.
+
+The HTTP fixture retains one 4,096-row Parquet file with four row groups,
+128 plain measure pages, and a 512-byte measure value per row. The
+clustered predicate retained positions 34 and 35 with value 30, plus
+NULL at 2133 for PostgreSQL recheck. Position 3090 matched the predicate
+and was deleted. The current path failed the wire reduction test at
+2,153,916 bytes. The indexed prototype touched three measure pages
+including the page that held the deleted position. It returned position
+34 without reading predicate or measure data from later row groups.
+
+| Retained candidates | Reader | Measure pages touched | Range GETs | Range bytes |
+|---|---|---:|---:|---:|
+| All shapes | Current | 128 | 270 | 2,153,916 |
+| Clustered, 3 | Predicate first, offset index | 3 | 21 | 114,998 |
+| Clustered, 3 | Predicate first, index ignored | 6 | 26 | 136,443 |
+| Scattered, 131 | Predicate first, offset index | 128 | 155 | 2,193,010 |
+| Scattered, 131 | Offset index, predicate after measure | 128 | 143 | 2,157,047 |
+| Scattered, 131 | Predicate first, index ignored | 128 | 282 | 2,189,879 |
+| Dense, 4,095 | Predicate first, offset index | 128 | 155 | 2,193,010 |
+| Dense, 4,095 | Predicate first, index ignored | 128 | 282 | 2,189,879 |
+
+Each wire cell is one local sample at zero byte-cache capacity. The
+per-reader Parquet window is active and the fixture counts ranged reads
+independently of the cache. A further 20 alternating scans per reader
+and shape at one warm storage handle had zero range GETs. Clustered
+median/p95 fell from 0.99/1.55 ms to 0.40/0.58 ms. Dense median/p95 was
+1.98/6.57 ms versus 1.52/5.83 ms. These are local reader measurements.
+The fixture retained the storage handle across the warm samples, while
+ordinary remote FDW statements acquire fresh handles. A HEAD still
+occurs per reader open.
+
+Test offset-index range addressing in the ordinary lazy reader first.
+The indexed control made 143 ranged GETs with the predicate still applied
+after decoding. This separates the request savings from predicate-first
+decode. Cost the additional predicate-first step by the fraction of
+projected pages it can avoid. A scattered predicate can increase bytes
+read even at low row selectivity. Production admission for that step
+needs a bounded row-group budget, a verified ordinal mapping across the
+FFI, and same-pin PostgreSQL qualification for supported deletes,
+encodings, LIMIT and cancellation.
