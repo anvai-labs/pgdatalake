@@ -232,6 +232,43 @@ def exercise(db, namespace, writer, reader, owner, worker):
                                               "reader_catalog_gets": len(reads) - scan_reads}),
                                   flush=True)
 
+                            # The scoped FDW opens the same publication at an exact
+                            # pin. It cannot infer the held TableAM snapshot's overlay.
+                            sql(db, f"""
+                                CREATE SERVER pinned_catalog FOREIGN DATA WRAPPER lakehouse_fdw
+                                OPTIONS (endpoint '{endpoint}', warehouse 'smoke',
+                                    catalog_prefix '{prefix}', expected_table_uuid '{table}',
+                                    storage_root '{root.rstrip("/")}', s3_region 'us-east-1',
+                                    s3_endpoint 'http://127.0.0.1:9000');
+                                CREATE USER MAPPING FOR {reader} SERVER pinned_catalog
+                                OPTIONS (token 'fixture-read', s3_access_key 'lakehouse-reader',
+                                    s3_secret_key 'lakehouse-reader-password');
+                                CREATE FOREIGN TABLE published_parent(id bigint)
+                                SERVER pinned_catalog OPTIONS (table '{namespace}.events',
+                                    snapshot_id '{parent}');
+                                CREATE FOREIGN TABLE published_child(id bigint)
+                                SERVER pinned_catalog OPTIONS (table '{namespace}.events',
+                                    snapshot_id '{child}');
+                                GRANT USAGE ON FOREIGN SERVER pinned_catalog TO {reader};
+                                GRANT SELECT ON published_parent, published_child TO {reader};
+                            """)
+                            fdw_reads = len(reads)
+                            published = []
+                            with login(db, reader) as fdw_reader:
+                                for name, pin, rows in (("published_parent", parent, ["10"]),
+                                                        ("published_child", child, ["10", "20", "20"])):
+                                    got = fdw_reader(f"SELECT id FROM {name} ORDER BY id")
+                                    reference = trino(f"SELECT id FROM {relation} "
+                                                      f"FOR VERSION AS OF {pin} ORDER BY id").splitlines()
+                                    assert got == reference == rows, (name, pin, got, reference, rows)
+                                    published.append([int(value) for value in got])
+                            assert reads[fdw_reads:] == [(route, "Bearer fixture-read")] * 2, reads[fdw_reads:]
+                            assert len(posts) == 1, posts
+                            print(json.dumps({"case": "published-pins-versus-held-cut",
+                                              "published": published,
+                                              "held": list(map(int, expected[1][1])),
+                                              "fdw_catalog_gets": len(reads) - fdw_reads}), flush=True)
+
                             # Rescan keeps the cut with zero catalog
                             # resolutions. The rescan must happen INSIDE
                             # one open statement: hold a cursor over a
