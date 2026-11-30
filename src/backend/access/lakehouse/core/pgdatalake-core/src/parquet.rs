@@ -127,19 +127,12 @@ impl RangedReader {
             .filter(|end| start < *end)
     }
 
-    fn hinted_window_end(&self, start: u64) -> io::Result<Option<u64>> {
-        let Some(hints) = self.ahead.offset_indexes.get() else {
-            return Ok(None);
-        };
+    fn offset_index_at(&self, start: u64) -> Option<&offset_index::OffsetIndexHint> {
+        let hints = self.ahead.offset_indexes.get()?;
         let pos = hints.partition_point(|hint| hint.chunk.start <= start);
-        if let Some(hint) = pos
-            .checked_sub(1)
+        pos.checked_sub(1)
             .map(|index| &hints[index])
             .filter(|hint| hint.chunk.contains(&start))
-        {
-            return hint.window_end(start, |range| self.fetch(range));
-        }
-        Ok(None)
     }
 }
 
@@ -234,6 +227,9 @@ impl ChunkReader for RangedReader {
             // Forward reads grow the existing suffix allocation by at most
             // one window rather than allocating a second full page body.
             let mut result = fetch(buffer_end..end)?;
+            if let Some(hint) = self.offset_index_at(start) {
+                hint.observe_split(start..end);
+            }
             let suffix_len = result.len();
             result.reserve_exact(bytes.len());
             result.resize(length, 0);
@@ -268,10 +264,11 @@ impl StdRead for RangedSeqRead {
         }
         if self.buffer.is_empty() {
             self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
-                let end = self
-                    .reader
-                    .hinted_window_end(self.pos)?
-                    .unwrap_or_else(|| self.pos + PARQUET_READ_AHEAD.min(end - self.pos));
+                let hint = match self.reader.offset_index_at(self.pos) {
+                    Some(index) => index.window_end(self.pos, |range| self.reader.fetch(range))?,
+                    None => None,
+                };
+                let end = hint.unwrap_or_else(|| self.pos + PARQUET_READ_AHEAD.min(end - self.pos));
                 self.reader.fill_window(self.pos..end)?
             } else {
                 // The chunk boundary clips speculation only. A reader

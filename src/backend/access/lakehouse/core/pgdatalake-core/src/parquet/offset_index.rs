@@ -17,7 +17,14 @@ pub(super) struct OffsetIndexHint {
     pub chunk: Range<u64>,
     data_start: u64,
     index: Range<u64>,
-    windows: Mutex<Option<Vec<Range<u64>>>>,
+    state: Mutex<OffsetIndexState>,
+}
+
+#[derive(Default)]
+struct OffsetIndexState {
+    split_pages: u8,
+    last_split_end: u64,
+    windows: Option<Vec<Range<u64>>>,
 }
 
 pub(super) fn plan(
@@ -66,7 +73,7 @@ pub(super) fn plan(
                 chunk: start..end,
                 data_start,
                 index,
-                windows: Mutex::default(),
+                state: Mutex::default(),
             });
             remaining_bytes -= bytes;
             if hints.len() == MAX_INDEX_REQUESTS {
@@ -80,24 +87,46 @@ pub(super) fn plan(
 }
 
 impl OffsetIndexHint {
+    pub(super) fn observe_split(&self, body: Range<u64>) {
+        let size = body.end - body.start;
+        if size <= PARQUET_READ_AHEAD || size >= MAX_PAGE_WINDOW || body.end > self.chunk.end {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        // A repeat read of the same suffix is still one page's evidence.
+        if state.windows.is_none() && body.end > state.last_split_end {
+            state.split_pages = state.split_pages.saturating_add(1);
+            state.last_split_end = body.end;
+        }
+    }
+
     pub(super) fn window_end(
         &self,
         start: u64,
         fetch: impl FnOnce(Range<u64>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Option<u64>> {
-        let mut windows = self.windows.lock().unwrap();
-        if windows.is_none() {
+        let mut state = self.state.lock().unwrap();
+        if state.windows.is_none() {
+            // A footer's chunk width does not tell us whether compression
+            // left many small pages. Wait until ordinary sequential reads
+            // show repeated splits and there is space for further savings.
+            if state.split_pages < 2
+                || start < state.last_split_end
+                || self.chunk.end - start <= 2 * PARQUET_READ_AHEAD
+            {
+                return Ok(None);
+            }
             let data = fetch(self.index.clone())?;
-            *windows = Some(self.windows(&data).unwrap_or_default());
+            state.windows = Some(self.windows(&data, start).unwrap_or_default());
         }
-        let windows = windows.as_ref().expect("loaded above");
+        let windows = state.windows.as_ref().expect("loaded above");
         Ok(windows
             .binary_search_by_key(&start, |window| window.start)
             .ok()
             .map(|index| windows[index].end))
     }
 
-    fn windows(&self, data: &[u8]) -> Option<Vec<Range<u64>>> {
+    fn windows(&self, data: &[u8], from: u64) -> Option<Vec<Range<u64>>> {
         if !bounded_page_list(data) {
             return None;
         }
@@ -105,7 +134,7 @@ impl OffsetIndexHint {
         let mut windows = Vec::new();
         let mut add = |start, end| {
             let size = end - start;
-            if size > PARQUET_READ_AHEAD && size <= MAX_PAGE_WINDOW {
+            if start >= from && size > PARQUET_READ_AHEAD && size <= MAX_PAGE_WINDOW {
                 windows.push(start..end);
             }
         };
@@ -180,13 +209,28 @@ mod tests {
             chunk: 4..65_540,
             data_start: 4,
             index: 65_540..65_548,
-            windows: Mutex::default(),
+            state: Mutex::default(),
         };
-        let error = hint.window_end(4, |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
-        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(hint.window_end(4, |_| Ok(vec![0; 8])).unwrap(), None);
         assert_eq!(
-            hint.window_end(4, |_| panic!("index already read"))
+            hint.window_end(4, |_| panic!("no observed splits"))
+                .unwrap(),
+            None
+        );
+        hint.observe_split(4..10_004);
+        hint.observe_split(4..10_004);
+        assert_eq!(
+            hint.window_end(10_004, |_| panic!("duplicate split"))
+                .unwrap(),
+            None
+        );
+        hint.observe_split(10_004..20_004);
+        let error = hint.window_end(20_004, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(hint.window_end(20_004, |_| Ok(vec![0; 8])).unwrap(), None);
+        assert_eq!(
+            hint.window_end(20_004, |_| panic!("index already read"))
                 .unwrap(),
             None
         );

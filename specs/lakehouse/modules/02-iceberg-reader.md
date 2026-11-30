@@ -195,11 +195,12 @@ Stock and fork share the opt-in `lakehouse.offset_index_reads` setting.
 The serving default is off. An eligible reader plans at most eight
 same-object index ranges and 64 KiB of index bytes per file open. Only
 projected, retained column chunks of at least 32 KiB participate. Index
-ranges must be outside the data extents and inside the object. Each index
-is fetched when the chunk is first read, so a LIMIT can leave later
-chunks and their indexes unopened. Each approved page window is at most
-256 KiB. At least two windows must improve on the ordinary 8 KiB window
-for the chunk to benefit after paying for the index request.
+ranges must be outside the data extents and inside the object. Read the
+chunk with 8 KiB windows until two distinct eligible page bodies require
+a second GET. Fetch an index only at a later page header with enough
+chunk remaining to use it. This leaves indexes for compact pages and
+unreached chunks unopened. Each approved window is at most 256 KiB.
+The admitted index must describe at least two useful remaining windows.
 
 The index is advice to the existing sequential range reader. The page
 header, chunk bounds and decoder still determine which bytes are consumed.
@@ -254,3 +255,51 @@ smoke repeated the 274-to-150 GET result at indexed pin
 Both backends recovered all 127 rows after cancellation. The scoped
 stock fixture returned `[20,30]` for a renamed field at pin
 `2845003720478359437` and reported `58030` for a missing ID.
+
+## Mixed-layout offset-index qualification
+
+The [`--mixed` fixture](../../../src/test/lakehouse/fixtures/fdw-offset-index-check.py)
+compares the same 241 ordered rows and their exact values at one Iceberg
+pin. Five files cover wide indexed and unindexed data, compact indexed
+Zstd pages, indexed dictionary/Zstd, and a tiny indexed Snappy file.
+One position delete targets a qualifying row. The red run at pin
+`6646935087152397943` fetched one 418-byte index for the compact Zstd
+chunk and saved zero data GETs. Its 71,771 compressed bytes passed the
+footer size threshold even though its pages fit the ordinary window.
+
+Deferred admission restored the exact compact-file trace, including
+range boundaries and response byte counts. It pays for the prospective
+index only after two distinct page splits, so the wide file starts
+with four more GETs than under eager index use across two groups.
+The trade saves the compact request and retains the wide gain.
+
+| Data file layout | Range GETs off / on | Data bytes off / on |
+|---|---:|---:|
+| Wide indexed, two groups | 138 / 80 | 1,094,515 / 1,095,487 |
+| Wide unindexed | 36 / 36 | 291,269 / 291,269 |
+| Compact indexed Zstd | 20 / 20 | 74,502 / 74,502 |
+| Indexed dictionary/Zstd | 5 / 5 | 4,699 / 4,699 |
+| Tiny indexed Snappy | 5 / 5 | 3,285 / 3,285 |
+
+The mixed scan used 209 versus 151 total object GETs with either
+block-cache setting, including metadata and the delete file. The
+first-row drill used 75 versus 46 object GETs and fetched no data from
+later groups or other files. This tests local Lakekeeper and an
+S3-compatible store through a recorder with a modeled 6 ms delay per
+ranged request. Provider-wide performance and default enablement
+require representative remote evidence.
+
+| Package at pin `1174039469587932892` | Median off / on | p95 off / on |
+|---|---:|---:|
+| Stock PG19, cache on | 2.556 / 1.726 s | 2.595 / 1.764 s |
+| Assertion fork, cache on | 2.563 / 1.735 s | 2.618 / 1.788 s |
+
+Each timed path used 20 alternating samples. The cache-off case used
+one trace per treatment and package. Request counts and bytes matched
+the cache-on case. The recorder added delay to ranged requests only.
+
+At indexed pin `838045505188638641`, the recorder held the observed
+offset-index range beginning at byte `2315243`. Both packages canceled
+with `57014` once that range was released, logged one cleanup, and
+returned all 127 rows on the same-backend retry. The ordinary indexed
+file still saved requests with deferred admission, from 274 to 158.

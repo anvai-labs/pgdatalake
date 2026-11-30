@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from hashlib import shake_128
 from importlib import import_module
 import json
 import math
@@ -37,24 +38,28 @@ def input_rows():
              pos, f"{pos:0512}") for pos in range(ROWS)]
 
 
-def publish(catalog, namespace, name, indexed, io_options):
-    relation = catalog.create_table((namespace, name), SCHEMA, properties={"format-version": "2"})
-    relation.io = load_file_io(io_options, location=relation.location())
-    rows = input_rows()
+def write_file(relation, name, rows, **parquet_options):
     batch = pa.table({"id": pa.array([row[0] for row in rows], pa.int64()),
                       "seq": pa.array([row[1] for row in rows], pa.int64()),
                       "measure": [row[2] for row in rows]})
     stream = pa.BufferOutputStream()
-    pq.write_table(batch, stream, row_group_size=GROUP_ROWS, write_batch_size=PAGE_ROWS,
-                   data_page_size=16 << 10, compression="NONE", use_dictionary=False,
-                   write_page_index=indexed)
+    pq.write_table(batch, stream, **parquet_options)
     payload = stream.getvalue()
     meta = pq.read_metadata(pa.BufferReader(payload))
-    assert meta.num_row_groups == 4
-    assert meta.row_group(0).column(2).has_offset_index == indexed
     path = relation.location() + f"/data/{name}.parquet"
     with relation.io.new_output(path).create() as target:
         target.write(payload.to_pybytes())
+    return path, meta
+
+
+def publish(catalog, namespace, name, indexed, io_options):
+    relation = catalog.create_table((namespace, name), SCHEMA, properties={"format-version": "2"})
+    relation.io = load_file_io(io_options, location=relation.location())
+    path, meta = write_file(relation, name, input_rows(), row_group_size=GROUP_ROWS,
+                            write_batch_size=PAGE_ROWS, data_page_size=16 << 10,
+                            compression="NONE", use_dictionary=False, write_page_index=indexed)
+    assert meta.num_row_groups == 4
+    assert meta.row_group(0).column(2).has_offset_index == indexed
     relation.add_files([path])
     wire.trino(f"DELETE FROM iceberg.{namespace}.{name} WHERE seq = {DELETE}")
     files = wire.trino(f'SELECT content, count(*), sum(record_count) FROM iceberg.{namespace}."{name}$files" '
@@ -63,19 +68,20 @@ def publish(catalog, namespace, name, indexed, io_options):
     pin = int(wire.trino(f'SELECT snapshot_id FROM iceberg.{namespace}."{name}$history" '
                          "ORDER BY made_current_at DESC LIMIT 1"))
     chunks = [(c.data_page_offset, c.data_page_offset + c.total_compressed_size)
-              for g in range(1, meta.num_row_groups)
+              for g in range(meta.num_row_groups)
               for c in (meta.row_group(g).column(i) for i in range(3))]
-    return {"pin": str(pin), "route": "/" + path.removeprefix("s3://"), "later_chunks": chunks,
-            "first_measure": meta.row_group(0).column(2).data_page_offset}
+    return {"pin": str(pin), "route": "/" + path.removeprefix("s3://"),
+            "later_chunks": chunks[3:], "data_end": max(end for _, end in chunks)}
 
 
 class Trace:
-    def __init__(self, endpoint):
+    def __init__(self, endpoint, range_delay_ms=0):
         self.origin = urlsplit(endpoint).netloc
         self.requests = []
         self.pause = None
         self.reached = Event()
         self.release = Event()
+        self.range_delay_ms = range_delay_ms
 
     def request(self, method, path, headers):
         span = headers.get("Range", "")
@@ -83,6 +89,8 @@ class Trace:
             self.reached.set()
             if not self.release.wait(10):
                 return 503, [("Content-Length", "0")], b""
+        if self.range_delay_ms and method == "GET" and span.startswith("bytes="):
+            time.sleep(self.range_delay_ms / 1000)
         status, reply_headers, body = wire.upstream(self.origin, method, path, headers)
         assert status < 400, (method, path, status)
         self.requests.append((method, path, span, len(body)))
@@ -100,9 +108,24 @@ def data_ranges(trace, table):
             for start, end in [span[6:].split("-")]]
 
 
-def check_cancel(db, dsn, table, trace, expected):
+def setup_fdw(db, catalog_url, s3, access, secret):
+    db.execute("CREATE EXTENSION lakehouse")
+    db.execute("SELECT lakehouse.version()")
+    default = db.execute("SELECT setting FROM pg_settings WHERE name = 'lakehouse.offset_index_reads'")
+    assert default.fetchone() == ("off",)
+    db.execute(sql.SQL("""CREATE SERVER lake FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                             (endpoint {}, warehouse 'smoke', s3_endpoint {});
+                         CREATE USER MAPPING FOR CURRENT_USER SERVER lake OPTIONS
+                             (s3_access_key {}, s3_secret_key {});
+                         SET jit = off;
+                         SET lakehouse.rowgroup_pruning = on;""").format(
+                             *(sql.Literal(value) for value in (catalog_url, s3, access, secret))),
+               prepare=False)
+
+
+def check_cancel(db, dsn, table, trace, expected, index_start):
     pid = db.info.backend_pid
-    trace.pause = (table["route"], f'bytes={table["first_measure"]}')
+    trace.pause = (table["route"], f"bytes={index_start}")
     trace.reached.clear()
     trace.release.clear()
     notices = []
@@ -111,7 +134,7 @@ def check_cancel(db, dsn, table, trace, expected):
     with closing(psycopg.connect(dsn, autocommit=True)) as control, ThreadPoolExecutor(1) as worker:
         future = worker.submit(sql_rows, db, "indexed_fact")
         try:
-            assert trace.reached.wait(10), "no measure range reached the recorder"
+            assert trace.reached.wait(10), "no offset-index range reached the recorder"
             assert control.execute("SELECT pg_cancel_backend(%s)", (pid,)).fetchone() == (True,)
         finally:
             trace.release.set()
@@ -125,27 +148,20 @@ def check_cancel(db, dsn, table, trace, expected):
     released = [notice for notice in notices if "released FDW scan session and row reader" in notice]
     assert len(released) == 1, notices
     assert db.info.backend_pid == pid and sql_rows(db, "indexed_fact") == expected
-    return {"sqlstate": "57014", "releases": len(released), "same_backend_retry_rows": len(expected)}
+    return {"sqlstate": "57014", "releases": len(released), "same_backend_retry_rows": len(expected),
+            "paused_offset_index_start": index_start}
 
 
 def exercise(dsn, namespace, catalog_url, s3, tables, trace, samples, access, secret):
     expected = [row for row in input_rows() if row[0] == 20 and row[1] != DELETE]
     with closing(psycopg.connect(dsn, autocommit=True, prepare_threshold=0)) as db:
         version = db.execute("SHOW server_version_num").fetchone()[0]
-        db.execute("CREATE EXTENSION lakehouse")
-        db.execute("SELECT lakehouse.version()")
-        assert db.execute("SELECT setting FROM pg_settings WHERE name = 'lakehouse.offset_index_reads'").fetchone() == ("off",)
-        db.execute(sql.SQL("""CREATE SERVER lake FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                                 (endpoint {}, warehouse 'smoke', s3_endpoint {});
-                             CREATE USER MAPPING FOR CURRENT_USER SERVER lake OPTIONS
-                                 (s3_access_key {}, s3_secret_key {});
-                             SET jit = off;""").format(
-                                 *(sql.Literal(value) for value in (catalog_url, s3, access, secret))),
-                   prepare=False)
+        setup_fdw(db, catalog_url, s3, access, secret)
         for name, table in tables.items():
             db.execute(f"""CREATE FOREIGN TABLE {name} (id bigint, seq bigint, measure text)
                           SERVER lake OPTIONS (table '{namespace}.{name}', snapshot_id '{table['pin']}')""")
         measurements = {}
+        observed_ranges = {}
         for cache in ("on", "off"):
             db.execute(f"SET lakehouse.cache_enabled = {cache}")
             by_mode = {"on": [], "off": []}
@@ -158,6 +174,7 @@ def exercise(dsn, namespace, catalog_url, s3, tables, trace, samples, access, se
                     assert sql_rows(db, "indexed_fact") == expected
                     elapsed = (time.perf_counter_ns() - start) / 1_000_000
                     ranges = data_ranges(trace, tables["indexed_fact"])
+                    observed_ranges[mode] = set(ranges)
                     by_mode[mode].append((elapsed, len(ranges), sum(each[2] for each in ranges)))
             for mode, results in by_mode.items():
                 times = sorted(row[0] for row in results)
@@ -185,11 +202,122 @@ def exercise(dsn, namespace, catalog_url, s3, tables, trace, samples, access, se
         first = data_ranges(trace, table)
         assert first
         assert all(end <= a or start >= b for start, end, _ in first for a, b in table["later_chunks"])
-        cancel = check_cancel(db, dsn, table, trace, expected)
+        only_hinted = observed_ranges["on"] - observed_ranges["off"]
+        starts = sorted(start for start, _, _ in only_hinted if start >= table["data_end"])
+        assert starts, "no offset-index range appeared beyond the data chunks"
+        cancel = check_cancel(db, dsn, table, trace, expected, starts[0])
     return {"pg": version, "profile": "local Lakekeeper and S3 recorder", "jit": False,
             "indexed_pin": table["pin"], "unindexed_pin": tables["unindexed_fact"]["pin"],
             "rows": len(expected), "wire": measurements, "unindexed_gets": len(unindexed[0]),
             "limit_data_gets": len(first), "cancel": cancel}
+
+
+def publish_mixed(catalog, namespace, io_options):
+    name = "mixed_fact"
+    relation = catalog.create_table((namespace, name), SCHEMA, properties={"format-version": "2"})
+    relation.io = load_file_io(io_options, location=relation.location())
+    layouts = {}
+    settings = [
+        ("wide_indexed", 2048, 512, "NONE", False, True, 16 << 10),
+        ("wide_unindexed", 512, 512, "NONE", False, False, 16 << 10),
+        ("compact_zstd", 1024, 128, "ZSTD", False, True, 4 << 10),
+        ("dictionary_zstd", 256, 512, "ZSTD", True, True, 4 << 10),
+        ("tiny_indexed", 32, 64, "SNAPPY", False, True, 4 << 10),
+    ]
+    for index, (label, count, width, codec, dictionary, indexed, page_size) in enumerate(settings):
+        base = index * ROWS
+        rows = [(None if i == 11 else 20 if i % 16 == 0 else 10, base + i,
+                 shake_128(str(i % 8 if dictionary else i).encode()).hexdigest(width // 2))
+                for i in range(count)]
+        path, meta = write_file(relation, label, rows, row_group_size=GROUP_ROWS,
+                                write_batch_size=PAGE_ROWS, data_page_size=page_size,
+                                compression=codec, use_dictionary=dictionary,
+                                write_page_index=indexed)
+        measure = meta.row_group(0).column(2)
+        assert measure.has_offset_index == indexed and measure.has_dictionary_page == dictionary
+        if label == "compact_zstd":
+            # The old candidate's footer threshold admits this chunk.
+            assert measure.total_compressed_size >= 32 << 10
+        layouts[label] = {"path": path, "route": "/" + path.removeprefix("s3://"),
+                          "rows": rows, "codec": codec, "indexed": indexed,
+                          "dictionary": dictionary, "row_groups": meta.num_row_groups,
+                          "first_measure_chunk_bytes": measure.total_compressed_size}
+        if index == 0:
+            layouts[label]["later_chunks"] = [(c.data_page_offset, c.data_page_offset + c.total_compressed_size)
+                                               for c in (meta.row_group(1).column(i) for i in range(3))]
+    relation.add_files([layout["path"] for layout in layouts.values()])
+    wire.trino(f"DELETE FROM iceberg.{namespace}.{name} WHERE seq = 2032")
+    files = wire.trino(f'SELECT content, count(*), sum(record_count) FROM iceberg.{namespace}."{name}$files" '
+                       "GROUP BY content ORDER BY content").splitlines()
+    assert files == ["0\t5\t3872", "1\t1\t1"], files
+    pin = wire.trino(f'SELECT snapshot_id FROM iceberg.{namespace}."{name}$history" '
+                     "ORDER BY made_current_at DESC LIMIT 1")
+    return str(int(pin)), layouts
+
+
+def mixed_run(db, trace, layouts, expected, statement):
+    trace.requests.clear()
+    start = time.perf_counter_ns()
+    actual = db.execute(statement).fetchall()
+    elapsed = (time.perf_counter_ns() - start) / 1_000_000
+    assert actual == expected, (statement, len(actual), len(expected))
+    sizes = {name: data_ranges(trace, layout) for name, layout in layouts.items()}
+    return {"latency_ms": elapsed,
+            "files": {name: {"gets": len(ranges), "bytes": sum(r[2] for r in ranges),
+                             "range_digest": shake_128(json.dumps(ranges).encode()).hexdigest(16)}
+                      for name, ranges in sizes.items()},
+            "object_gets": sum(method == "GET" for method, _, _, _ in trace.requests),
+            "object_heads": sum(method == "HEAD" for method, _, _, _ in trace.requests)}
+
+
+def exercise_mixed(dsn, namespace, catalog_url, s3, pin, layouts, trace, samples, access, secret):
+    expected = [row for layout in layouts.values() for row in layout["rows"]
+                if row[0] == 20 and row[1] != 2032]
+    with closing(psycopg.connect(dsn, autocommit=True, prepare_threshold=0)) as db:
+        version = db.execute("SHOW server_version_num").fetchone()[0]
+        setup_fdw(db, catalog_url, s3, access, secret)
+        db.execute(f"""CREATE FOREIGN TABLE mixed_fact (id bigint, seq bigint, measure text)
+                       SERVER lake OPTIONS (table '{namespace}.mixed_fact', snapshot_id '{pin}')""")
+
+        full = "SELECT id, seq, measure FROM mixed_fact WHERE id > 15 ORDER BY seq"
+        first = "SELECT id, seq, measure FROM mixed_fact WHERE seq < 2048 AND id > 15 LIMIT 1"
+        measurements = {}
+        limit = {}
+        for cache in ("on", "off"):
+            db.execute(f"SET lakehouse.cache_enabled = {cache}")
+            repeats = {"on": [], "off": []}
+            for sample in range(samples if cache == "on" else 1):
+                for mode in (("off", "on") if sample % 2 == 0 else ("on", "off")):
+                    db.execute(f"SET lakehouse.offset_index_reads = {mode}")
+                    repeats[mode].append(mixed_run(db, trace, layouts, expected, full))
+            for mode, runs in repeats.items():
+                elapsed = sorted(run.pop("latency_ms") for run in runs)
+                assert all(run == runs[0] for run in runs)
+                measurements[f"cache_{cache}/offset_{mode}"] = runs[0] | {
+                    "samples": len(elapsed), "median_ms": statistics.median(elapsed),
+                    "p95_ms": elapsed[math.ceil(.95 * len(elapsed)) - 1] if len(elapsed) >= 20 else None,
+                }
+                db.execute(f"SET lakehouse.offset_index_reads = {mode}")
+                early = mixed_run(db, trace, layouts, expected[:1], first)
+                wide = layouts["wide_indexed"]
+                assert all(size["gets"] == 0 for name, size in early["files"].items() if name != "wide_indexed")
+                assert all(end <= a or start >= b for start, end, _ in data_ranges(trace, wide)
+                           for a, b in wide["later_chunks"])
+                limit[f"cache_{cache}/offset_{mode}"] = early
+    failures = []
+    for cache in ("on", "off"):
+        baseline = measurements[f"cache_{cache}/offset_off"]["files"]
+        hinted = measurements[f"cache_{cache}/offset_on"]["files"]
+        assert hinted["wide_indexed"]["gets"] < baseline["wide_indexed"]["gets"]
+        for name in ("wide_unindexed", "compact_zstd", "dictionary_zstd", "tiny_indexed"):
+            if hinted[name] != baseline[name]:
+                failures.append({"cache": cache, "file": name,
+                                 "ordinary": baseline[name], "hinted": hinted[name]})
+    return {"pg": version, "pin": pin, "rows": len(expected), "jit": False,
+            "modeled_delay_per_range_ms": trace.range_delay_ms,
+            "layout": {name: {k: v for k, v in layout.items() if k not in ("path", "route", "rows", "later_chunks")}
+                       for name, layout in layouts.items()},
+            "full": measurements, "limit_1": limit, "failures": failures}
 
 
 def main():
@@ -198,9 +326,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsn", action="append", required=True)
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--mixed", action="store_true", help="qualify a mixed-layout snapshot")
+    parser.add_argument("--range-delay-ms", type=float, default=0,
+                        help="modeled delay before each ranged response")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
+    if not 0 <= args.range_delay_ms <= 1000:
+        parser.error("--range-delay-ms must be between 0 and 1000")
     catalog_url = os.environ.get("LH_CATALOG", "http://127.0.0.1:8181/catalog")
     s3_url = os.environ.get("LH_S3", "http://127.0.0.1:9000")
     access = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
@@ -210,15 +343,27 @@ def main():
     catalog = load_catalog("offset_index_fixture", type="rest", uri=catalog_url, warehouse="smoke", **io)
     namespace = "offsetidx_" + uuid4().hex
     catalog.create_namespace(namespace)
-    names = ("indexed_fact", "unindexed_fact")
+    names = ("mixed_fact",) if args.mixed else ("indexed_fact", "unindexed_fact")
     try:
-        tables = {name: publish(catalog, namespace, name, indexed, io)
-                  for name, indexed in zip(names, (True, False))}
-        trace = Trace(s3_url)
+        if args.mixed:
+            pin, layouts = publish_mixed(catalog, namespace, io)
+        else:
+            tables = {name: publish(catalog, namespace, name, indexed, io)
+                      for name, indexed in zip(names, (True, False))}
+        trace = Trace(s3_url, args.range_delay_ms)
+        failed = False
         with wire.recorder(trace.request) as s3:
             for dsn in args.dsn:
-                print(json.dumps(exercise(dsn, namespace, catalog_url, s3, tables, trace,
-                                          args.samples, access, secret)), flush=True)
+                if args.mixed:
+                    result = exercise_mixed(dsn, namespace, catalog_url, s3, pin, layouts, trace,
+                                            args.samples, access, secret)
+                    failed |= bool(result["failures"])
+                else:
+                    result = exercise(dsn, namespace, catalog_url, s3, tables, trace,
+                                      args.samples, access, secret)
+                print(json.dumps(result), flush=True)
+        if failed:
+            raise SystemExit("mixed-layout non-benefiting request trace changed")
     finally:
         for name in names:
             wire.trino(f"DROP TABLE IF EXISTS iceberg.{namespace}.{name}")
