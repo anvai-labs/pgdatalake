@@ -54,12 +54,16 @@ fn provider(case: Case) -> (CString, std::thread::JoinHandle<()>) {
             Case::ChangedSchema => Some(2),
             _ => Some(3),
         };
-        let mut schemas = vec![json!({"type": "struct", "schema-id": 3, "fields": []})];
+        let mut schemas = vec![json!({"type": "struct", "schema-id": 3, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"}
+        ]})];
         if matches!(
             case,
             Case::ChangedSchema | Case::ChangedCurrentSchema | Case::EvolvedSchema
         ) {
-            schemas.push(json!({"type": "struct", "schema-id": 2, "fields": []}));
+            schemas.push(json!({"type": "struct", "schema-id": 2, "fields": [
+                {"id": 1, "name": "old_id", "required": true, "type": "long"}
+            ]}));
         }
         if matches!(case, Case::DuplicateSchema) {
             schemas.push(json!({"type": "struct", "schema-id": 3, "fields": []}));

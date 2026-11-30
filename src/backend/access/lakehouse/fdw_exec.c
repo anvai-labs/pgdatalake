@@ -298,7 +298,7 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 	{
 		int64		total = 0;
 		uint64		tasks = pg_datalake_scan_task_count(session);
-		bool		proved = !pg_datalake_scan_has_deletes(session);
+		bool		proved = pg_datalake_scan_manifest_count_safe(session);
 
 		for (uint64 task = 0; task < tasks && proved; task++)
 		{

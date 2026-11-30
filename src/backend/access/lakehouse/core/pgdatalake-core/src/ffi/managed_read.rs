@@ -72,12 +72,12 @@ impl ManagedReadObservation {
             ));
         }
 
-        // The current planner interprets files using the current schema.
-        // A certified managed cut needs explicit proof that this equals both
-        // the selected snapshot schema and the enrolled Iceberg schema.
+        // A certified managed cut is limited to one stable schema. The
+        // selected snapshot and the enrollment must identify it explicitly.
         let metadata = self.observed.metadata();
         let expected = self.enrolled_schema_id;
-        if metadata.current_schema_id != expected
+        if metadata.schemas.len() != 1
+            || metadata.current_schema_id != expected
             || metadata
                 .snapshot(pin)
                 .and_then(|snapshot| snapshot.schema_id)
@@ -95,7 +95,13 @@ impl ManagedReadObservation {
         }
 
         let bound = self.observed.plan_snapshot(pin, None)?;
-        ScanSession::from_read_plan(bound.plan, None, bound.s3, &bound.schema, Some(bound.root))
+        ScanSession::from_read_plan(
+            bound.plan,
+            None,
+            bound.s3,
+            &bound.schema,
+            Some((bound.root, bound.field_mode)),
+        )
     }
 }
 

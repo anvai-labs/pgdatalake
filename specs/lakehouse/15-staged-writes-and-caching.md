@@ -492,8 +492,9 @@ ledger proves a staged-only table. **Gates landed 2026-11-21:** slices A and C
 are REMOVED from the build (FDW upper Const path unwired; managed planner hook
 deleted with count_elision.c). The successor must compute at execution — plan
 descriptor without an embedded count, snapshot resolved per execution, delete
-eligibility re-proved per execution, ordinary-aggregate fallback when proof
-fails. Slice B (`row_count` ledger column) stays. Treat footer extrema as
+and schema eligibility re-proved per execution, and a same-session visible-row
+fallback for FDW counts when manifest counts cannot serve the query. Slice B
+(`row_count` ledger column) stays. Treat footer extrema as
 bounds unless their exactness and row visibility are proven. The mechanism
 table below records the original design and its planned slices.
 
@@ -510,7 +511,8 @@ uncertainty:
 
 | Case | Elidable? | Mechanism |
 |---|---|---|
-| COUNT(*), pinned snapshot, no deletes | exact | Σ manifest record_counts over the snapshot's live files |
+| COUNT(*), pinned snapshot eligible for manifest counting | exact | With no delete tasks and no required Parquet schema validation, sum the manifest record counts over the snapshot's live files. |
+| COUNT(*), evolved scoped FDW pin | footer validation required | Open each live file in the pinned session and validate its physical fields, including when there are no deletes. Count visible rows through the same reader. |
 | COUNT(*), our COW tombstones (slice 28) | exact, trivial | the commit REWRITES affected files — the new snapshot's record_counts are already delete-adjusted |
 | COUNT(*), MoR position deletes | exact | per file: num_rows − \|positions\|; positions live in the delete file (small, read at scan time anyway) |
 | COUNT(*), equality deletes | only when disjoint | footer min/max proving no row can match the deleted tuple elides the file; otherwise full scan |
@@ -525,7 +527,7 @@ does not fire for AM scans):
 
 | Slice | Covers | Mechanism |
 |---|---|---|
-| A (FDW) | foreign tables | GetForeignUpperPaths + PlanForeignScan: one-row upper ForeignPath computed from manifest record_counts (postgres_fdw aggregate-pushdown pattern) |
+| A (FDW) | foreign tables | GetForeignUpperPaths + PlanForeignScan: one-row upper path resolved at execution. Use eligible manifest record counts or count visible rows in the resolved session. |
 | B (ledger) | both | `row_count` column on lakehouse_delta_segments, capture-time exact — staged overlay input for COUNT; schema rides the next extension-version bump |
 | C (managed) | `USING lakehouse` tables | planner_hook (RULES §3 allowlist) detects trivial aggregates over AM tables and substitutes a one-row plan from manifests + ledger; AM scans cannot be elided from inside the AM (no hook) |
 | D (MIN/MAX) | both | needs footer-stat FFI (scan-level per-column min/max from cached footers); pos-delete extremum verification per §6.6 rules |
