@@ -171,7 +171,7 @@ to 30.90 ms. Sparse median was 22.1 ms in both builds. Backend RSS high
 water rose by about 0.5 MiB in this run. Keep the Int64 change narrow and
 repeat qualification on the promotion head before setting targets.
 
-### Next predicate experiment
+### Predicate-first experiment and integration order
 
 Use the [cache and predicate controls](08c-query-qualification.md#block-cache-and-predicate-controls)
 before comparing decode paths. File pruning and the existing Arrow
@@ -182,15 +182,41 @@ out a selective integer predicate and a wide projected measure across
 multiple pages. Compare the current path against decoding the predicate
 first and using selected physical positions to skip measure pages.
 
-Start the selective control with two retained matches sharing the same
-value, a NULL that must be rechecked by PostgreSQL, and one matching
-position delete. Assert exact result pairs when dropped rows precede
-the surviving positions. Decline late materialization when a retained
-file's delete or encoding cannot preserve file ordinals. Keep the
-ordinary path as the dense control. Record skipped pages from the
-decoder, actual range GETs and response bytes separately from Arrow
-decoding, slot conversion and backend CPU. Require a reduction in
-read bytes or decode work against the matched control before advancing.
+The test-only HTTP experiment retained 4,096 rows over four row groups
+and 128 wide measure pages. Predicate-first with an offset index kept
+two duplicate matches at positions 34 and 35 and a NULL candidate at
+2133. It removed the matching tombstone at 3090, touched three measure
+pages, and used 21 range GETs and 114,998 bytes. The current path took
+270 range GETs and 2,153,916 bytes. The first-result drill touched the
+first group's data only. With 131 candidates scattered across every
+measure page, indexed predicate first read all 128 pages and 2,193,010
+bytes. With the offset index alone and the same scattered fixture, the
+reader used 143 GETs and 2,157,047 bytes. These wire samples used zero
+byte-cache capacity and retained the Parquet read window.
+
+First qualify offset-index range addressing in the ordinary lazy
+reader. Fetch only selected-column index spans within an explicit
+byte and request budget. Open the existing reader when index data is
+absent or the predicted request savings cannot repay index fetches.
+Keep the same authorized handle, pin, row-group order, and contiguous
+batch ordinals. A hard storage or data integrity error follows the
+normal reader error path. The red test asserts exact results with too
+many GETs for the full pages. The smoke adds indexed and unindexed
+files, dictionary pages, LIMIT, cancellation, and an independent origin
+trace at an exact Iceberg pin on stock and fork FDW.
+
+Then qualify the additional predicate-first step on top of that
+indexed-read control. Use estimated projected page coverage, GETs and
+transferred bytes when considering admission. Row selectivity alone
+is insufficient. Bound the amount of eagerly evaluated predicate data
+per row group and yield at group boundaries. Preserve physical row
+numbers through the consumer boundary before adding deletes, and keep
+PostgreSQL clause rechecks. The prototype uses Arrow's virtual
+`RowNumber`. The existing C batch consumer assumes a contiguous span.
+Require exact source positions, verified delete handling, and sustained
+request or decode savings on representative files before selecting the
+new path in production. Record CPU, bytes and p95 on both cache modes
+and a latency-bearing provider profile before making a performance claim.
 
 ## Independent acceptance
 
