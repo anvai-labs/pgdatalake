@@ -103,6 +103,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
         "catalog-damaged-publication": (500, "08000"),
         "catalog-unavailable": (503, "08000"),
     }
+    schema_refusals = ("historical-schema", "ambiguous-schema", "evolved-current-schema")
 
     with recorder(redirect_target) as forbidden:
         def catalog_response(method, path, _headers):
@@ -134,7 +135,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
             if path == metadata_path:
                 if case == "storage-redirect":
                     return 307, [("Location", forbidden + metadata_path)], b""
-                if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip"):
+                if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip",
+                            "parquet-rename", "parquet-wrong-id", *schema_refusals):
                     body = json.loads(json.dumps(metadata))
                     if case == "changed-uuid":
                         body["table-uuid"] = str(uuid.uuid4())
@@ -143,6 +145,28 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     elif case == "sibling-manifest-list":
                         for snap in body["snapshots"]:
                             snap["manifest-list"] = root + "-old/metadata/invalid.avro"
+                    elif case in ("parquet-rename", "parquet-wrong-id"):
+                        current = next(schema for schema in body["schemas"]
+                                       if schema["schema-id"] == body["current-schema-id"])
+                        field = next(field for field in current["fields"] if field["name"] == "id")
+                        if case == "parquet-rename":
+                            field["name"] = "renamed_id"
+                        else:
+                            field["id"] = body["last-column-id"] + 1
+                    elif case in schema_refusals:
+                        old_id = body["current-schema-id"]
+                        old_schema = next(schema for schema in body["schemas"]
+                                          if schema["schema-id"] == old_id)
+                        new_id = max(schema["schema-id"] for schema in body["schemas"]) + 1
+                        renamed_fields = [field | {"name": "renamed_id"} if field["name"] == "id" else field
+                                          for field in old_schema["fields"]]
+                        body["schemas"].append(old_schema | {"schema-id": new_id, "fields": renamed_fields})
+                        body["current-schema-id"] = new_id
+                        pinned = next(snap for snap in body["snapshots"] if snap["snapshot-id"] == child)
+                        if case == "ambiguous-schema":
+                            pinned.pop("schema-id", None)
+                        else:
+                            pinned["schema-id"] = old_id if case == "historical-schema" else new_id
                     else:
                         body["fixture-padding"] = padding
                     data = json.dumps(body).encode()
@@ -174,6 +198,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     OPTIONS (table '{db}.events', snapshot_id '{parent}');
                 CREATE FOREIGN TABLE child_rows(id bigint) SERVER enrolled
                     OPTIONS (table '{db}.events', snapshot_id '{child}');
+                CREATE FOREIGN TABLE renamed_rows(renamed_id bigint) SERVER enrolled
+                    OPTIONS (table '{db}.events', snapshot_id '{child}');
                 CREATE FOREIGN TABLE no_pin(id bigint) SERVER enrolled
                     OPTIONS (table '{db}.events');
                 CREATE FOREIGN TABLE absent_pin(id bigint) SERVER enrolled
@@ -195,6 +221,16 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 ), object_requests
                 assert object_requests.count(("GET", metadata_path)) == 1, object_requests
                 print(f"{name}: {len(object_requests)} scoped storage requests", flush=True)
+
+            # Keep the pin and its original Trino-written files fixed. The
+            # single-schema observation names the same physical field by ID.
+            state["case"] = "parquet-rename"
+            actual = sql(db, "SELECT renamed_id FROM renamed_rows WHERE renamed_id >= 20 ORDER BY renamed_id")
+            assert actual == "20\n30", actual
+            state["case"] = "parquet-wrong-id"
+            sql(db, "SELECT id FROM child_rows", error="58030")
+            print(json.dumps({"case": "parquet-field-id", "pin": child,
+                              "renamed_rows": [20, 30], "missing_id": "58030"}), flush=True)
 
             state["case"] = "warm-then-sibling"
             catalog_requests.clear()
@@ -219,6 +255,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 ("sibling-metadata", "42501", False),
                 ("changed-uuid", "55000", True),
                 ("changed-root", "55000", True),
+                *((case, "0A000", True) for case in schema_refusals),
                 ("sibling-manifest-list", "42501", True),
                 ("catalog-redirect", "08000", False),
                 ("storage-redirect", "08000", True),
@@ -232,7 +269,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 assert catalog_requests == [("GET", route)], (case, catalog_requests)
                 expected = [("GET", metadata_path)] if expect_metadata else []
                 assert object_requests == expected, (case, object_requests)
-                if case.startswith("oversized-") or case in catalog_refusals:
+                if case.startswith("oversized-") or case in catalog_refusals or case in schema_refusals:
                     print(json.dumps({"case": case, "sqlstate": sqlstate, "pins": [str(parent), str(child)],
                                       "catalog_calls": len(catalog_requests), "object_calls": len(object_requests)},
                                      sort_keys=True), flush=True)
