@@ -654,7 +654,7 @@ append_json_string(StringInfo buf, const char *s)
  * translate — those quals stay local (executor-evaluated, correct but
  * not pruning). Numeric semantics: int/date/timestamp constants pass as
  * their binary width (micros for timestamps — matches the parquet stats
- * bounds, doc 05 §4); float passes through. 13-review #4: text types
+ * bounds, doc 05 §4). Float comparisons stay local. 13-review #4: text types
  * push only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility
@@ -730,6 +730,13 @@ TranslateQual(Expr *expr, TupleDesc tupdesc)
 
 	if (con->constisnull)
 		return NULL;			/* NULL comparison: keep local */
+
+	/*
+	 * Literal round trips and finite bounds do not preserve PG float
+	 * ordering.
+	 */
+	if (var->vartype == FLOAT4OID || var->vartype == FLOAT8OID)
+		return NULL;
 	if (var->varattno <= 0 || var->varattno > tupdesc->natts)
 		return NULL;
 	{
@@ -776,24 +783,6 @@ TranslateQual(Expr *expr, TupleDesc tupdesc)
 									 (long long) (DatumGetInt64(con->constvalue) +
 												  946684800000000LL));
 				break;
-			case FLOAT4OID:
-			case FLOAT8OID:
-				{
-					char	   *out = DatumGetCString(typid == FLOAT4OID
-													  ? DirectFunctionCall1(float4out, con->constvalue)
-													  : DirectFunctionCall1(float8out, con->constvalue));
-
-					/*
-					 * out funcs give shortest round-trip decimal (%g loses
-					 * digits and mis-pruned near-bound files); NaN/Infinity
-					 * are not JSON numbers -> no pushdown (the local filter
-					 * still applies)
-					 */
-					if (strstr(out, "NaN") || strstr(out, "Inf"))
-						return NULL;
-					value_buf = out;
-					break;
-				}
 			case TEXTOID:
 			case VARCHAROID:
 			case NAMEOID:
