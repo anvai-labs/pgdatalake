@@ -153,6 +153,24 @@ pruning on and off. The 4,099-row physical input includes a position
 delete at the tail. These receipts prove result parity and progress.
 CPU reduction and origin I/O reduction require separate measurements.
 
+Local 5770d0c98df integrates the predicate slice with draft PR #100 and
+shares the offset Arrow Int64 value buffer through the existing batch
+handle. Rust retains the buffer owner until C releases the batch.
+Widened and temporal values keep their converted allocations. Validity
+bytes and PostgreSQL slot conversion use the existing representation.
+
+An assertion build with a test-only pause after an empty batch canceled
+pin 644060955099185656 with SQLSTATE 57014, released the scan and row
+reader once, and returned [4097,4098] on retry in the same backend after
+savepoint rollback. Cancellation during provider I/O remains unqualified.
+
+A local stock PG19 A/B run at pin 3439550444699596702 checked exact
+ordered rows before timing. Across 100 samples per build and shape,
+dense backend CPU fell from 14.3 to 12.8 ms per query and p95 from 32.04
+to 30.90 ms. Sparse median was 22.1 ms in both builds. Backend RSS high
+water rose by about 0.5 MiB in this run. Keep the Int64 change narrow and
+repeat qualification on the promotion head before setting targets.
+
 ## Independent acceptance
 
 Run the [P0/P2 tests](08c-query-qualification.md#milestone-gates) over a
