@@ -64,6 +64,46 @@ managed estimates as an independent P1 deliverable. Prove the local
 estimate and fallback through that seam before using managed join
 results to calibrate the model.
 
+### First estimate producer
+
+Use the existing FDW ANALYZE path first. Publish observed live rows
+when its authorized sample scan reaches EOF on every task. If the
+sample stops at its budget, retain the physical record-count estimate
+and label that coverage. A complete count and its sample come from
+the same reader pin. The existing page-equivalent observation is
+separate and still describes physical work.
+
+The current budget counts live rows. Dense deletes can consume many
+physical reads before that limit is reached. Physical task, byte and
+time limits remain a separate acceptance gate. Planner reuse also
+needs a way to distinguish snapshot and coverage freshness when the
+binding changes.
+
+| Alternative | Decision and rationale |
+|---|---|
+| Manifest totals alone | Keep them for sizing physical work or as a budget-limited fallback. Equal physical row counts can produce very different live inputs after deletes. Iceberg delete records do not generally map one-to-one to distinct deleted rows. |
+| Always drain all data for exact statistics | Useful as a reference or explicit qualification run. A mostly cold large fact can turn ANALYZE into a full lake scan. Keep the normal collection budget. |
+| Extrapolate from the observed task prefix | Wait for representative sampling. If the first file belongs to a partition with dense deletions, a prefix-derived estimate can undercount a mostly live table. Measure skew and request overhead when comparing inclusion-weighted sampling or a qualified sketch. |
+| Refresh catalog statistics inside the planner | Keep the refresh in the maintenance or execution path. Plain planning should be independent of provider latency and authorization. |
+| Reuse the FDW's estimate for managed TableAM | Share the estimate contract and fixtures. Give the managed route a local producer that accounts for the compatible base and uncovered PostgreSQL-visible overlay. A stale or differently scoped count needs a fallback. |
+
+The first smoke compares a four-record pin with three live rows to a
+1,500-record pin with 1,499 live rows. The smaller scan proves complete
+coverage. The larger one exhausts the 1,200-live-row sampling budget.
+Expect three planner rows for the former and a physical estimate of
+1,500 for the latter. This qualifies a statistics input, then the
+[default-plan join controls](08c-query-qualification.md#default-plan-join-controls)
+measure whether that input improves path choices at scale.
+
+Local candidate 1bbad70015d passed the smoke on both builds. The
+complete case went from four estimated rows before the change to
+three after it. Stock pins 8536490492526705859 and 7498311899855130076,
+and fork pins 4002348627452407963 and 2234317373223386470, cover the
+complete and budget-limited cases respectively. The existing
+150,000-row sample fixture estimated 21,400 rows for its seven-value
+selectivity case on the fork. These are cardinality and compatibility
+receipts. Cost calibration and join qualification remain separate.
+
 ## Location of each optimization
 
 | Seam | Choice |
