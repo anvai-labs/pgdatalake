@@ -90,3 +90,21 @@ startup, memory and request cost at the intended concurrency.
 
 This is internal decision evidence. A TPC result claim needs separate
 compliance and reporting. [TPC specifications](https://www.tpc.org/tpc_documents_current_versions/current_specifications5.asp)
+
+## Default-plan join controls
+
+Run these controls with all ordinary join methods enabled. A run with
+join GUCs changed can validate receipt parsing or measure a
+counterfactual. It cannot qualify the planner's default decision.
+
+| Control | What the receipt must establish |
+|---|---|
+| Broad fact input and an expensive repeated inner scan | Estimate both inputs from their post-filter rows. Compare the default plan with legal alternatives. Measure inner loops, catalog resolutions, data reads, decode and spill. A hash join, merge join or materialized inner plan can each avoid repeated origin work. |
+| Selective input and cheap local indexed lookups | Use the same large underlying Iceberg fact with a predicate that yields a few rows. Price the local PostgreSQL lookups at their actual outer cardinality. Preserve the inexpensive nested-loop option. |
+| Materialized CTE with skewed consumers | Record producer rows, rows examined and emitted per reference, key NDV, temp blocks and join loops. Separate one origin scan from repeated local tuplestore passes. Compare declared CTE materialization behavior and an equivalent eligible fold separately from join settings. |
+| Published FDW versus managed cut | Use the same logical fact contents, with part of the managed input visible only in its retained overlay. Compare the estimated rows, bytes and scope of each route to executor-observed counts. Include an unavailable or stale managed estimate and verify the documented fallback. |
+
+Promote on exact results and a repeatable improvement across these
+controls. Account for LIMIT startup, warm and cold reads and spill under
+the stated memory budget. Record join nodes as observations. A fixture's
+specific join label is not a general production rule.

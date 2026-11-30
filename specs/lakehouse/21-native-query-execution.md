@@ -108,8 +108,10 @@ EXPLAIN JSON. Both settings returned 250 for the synthetic fixture.
 The default run saw a hash join with the hook on and a nested loop with
 the hook off. With hash and merge disabled, both used nested loops.
 The CTE estimates were [75,75] with the hook on and [1,1] with it off in
-both runs. These are small correctness smokes. Timing and production
-selectivity remain open.
+both runs. Each reference had 50 matching rows in the 150-row fixture.
+The forced nested-loop run exercises receipt reporting. Production plan
+choice needs the [default-plan join controls](modules/08c-query-qualification.md#default-plan-join-controls).
+Timing and production selectivity remain open.
 
 ## Thought experiments and placement
 

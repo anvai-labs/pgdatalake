@@ -43,6 +43,27 @@ Let core propagate available CTE statistics before adding any derived
 estimate that has defining-query identity and measured coverage.
 [PostgreSQL statistics](https://www.postgresql.org/docs/current/planner-stats.html)
 
+### Cardinality by access route
+
+Identify Lakehouse through the registered FDW or TableAM and its
+bound relation metadata. Use that identity to select a statistics and
+I/O model. The storage format alone supplies no row multiplier.
+Keep these estimates distinct.
+
+| Layer | Estimation rule |
+|---|---|
+| Physical Iceberg input | Use compatible file counts, record counts and projected bytes. This describes work before applicable deletes, SQL visibility and residual filters. |
+| Published FDW output | Use a local estimate for the bound table and selector. Estimate rows after deletes and the query's selectivity, with coverage and age. A broad fact scan may emit millions of rows while a selective input emits a handful. |
+| Managed TableAM output | For a compatible cut, the logical input is the Iceberg live rows plus PostgreSQL-visible local rows absent from that base. Use provenance-backed summaries to approximate this at planning time. If coverage is missing, use a documented fallback and expose uncertainty. Resolve actual membership in execution and exclude rows already represented in the base. |
+| CTE reference and join output | Start with the CTE producer's estimated output after its filters, grouping or unions. Apply each consumer's selectivity and estimate join-key NDV, skew and multiplicity from available statistics. The producer's source row count does not transfer to every consumer. |
+
+The reviewed FDW has a sizing path and explicit ANALYZE. Its TableAM
+counterpart, lakehouse_relation_estimate_size, currently returns zero
+pages and tuples, and its sampling callbacks return no rows. Treat
+managed estimates as an independent P1 deliverable. Prove the local
+estimate and fallback through that seam before using managed join
+results to calibrate the model.
+
 ## Location of each optimization
 
 | Seam | Choice |
@@ -83,6 +104,34 @@ that wins warm-only must also pass an explicit cold budget. Scan selectivity,
 runtime and dollars can favor different paths. Prefer a bounded, inspectable
 calibration and named alternatives. Keep service-specific pricing and
 autoscaling downstream of the core evidence contract.
+
+### Join choice and CTE reuse
+
+Give PostgreSQL differences that change the comparison. A nested loop
+pays the inner rescan cost for each relevant outer row. A pinned FDW
+rescan can reuse metadata and still reopen ranges or decode rows.
+Materialize can read the origin once and serve the loop from a
+tuplestore. A materialized CTE can also make the origin read a one-time
+charge, while its consumers still pay CPU and possible temporary I/O
+for every pass. A hash join pays build cost, memory and possible spill.
+A merge join can win if its ordering is already available or cheap.
+
+At the reviewed revision, PostgreSQL's cost_rescan has special costing
+for CteScan, Material, Sort and Memoize. It uses first-scan costs as the
+default for a ForeignScan or CustomScan. Supplying base path startup
+and total does not install a separate rescan price. First qualify real
+native alternatives and the estimates they already consume. A proposed
+rescan API needs evidence of an important remaining error with those
+alternatives. Do not add an Iceberg-specific join preference or alter
+global join switches.
+
+Treat CTE folding, materialization, and join choice as separate
+decisions. Keep PostgreSQL's CTE semantics and user directives. Review
+materializing once versus recalculating under selective consumer filters
+with exact output and read/spill counts. Scope any later alternative
+to eligible read-only shapes and cost it with the same controls.
+[PostgreSQL join and rescan examples](https://www.postgresql.org/docs/current/using-explain.html)
+[PostgreSQL CTE folding and reuse](https://www.postgresql.org/docs/current/queries-with.html)
 
 ## Independent acceptance
 
