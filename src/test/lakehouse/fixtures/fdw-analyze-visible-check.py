@@ -1,0 +1,135 @@
+"""Check complete and budget-limited FDW ANALYZE on delete-bearing pins."""
+
+import importlib
+import json
+import os
+from threading import Event
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from publication_fixture import sql
+
+trino = importlib.import_module("bound-publication-restart").trino
+provider = importlib.import_module("scoped-read-check")
+
+
+def monitor(origin, requests, offline):
+    address = urlsplit(origin).netloc
+
+    def response(method, path, headers):
+        requests.append((method, path))
+        if offline.is_set():
+            return 403, [], b""
+        return provider.upstream(address, method, path, dict(headers))
+
+    return provider.recorder(response)
+
+
+def check_table(db, local, remote, physical, deleted, data_files, expected_estimate):
+    pin = int(trino(f"""SELECT snapshot_id FROM iceberg.{db}."{remote}$history"
+                       ORDER BY made_current_at DESC LIMIT 1"""))
+    counts = trino(f"""
+        SELECT content, sum(record_count), count(*)
+        FROM iceberg.{db}."{remote}$files" GROUP BY content ORDER BY content
+    """)
+    assert counts.splitlines() == [f"0\t{physical}\t{data_files}", f"1\t{deleted}\t1"], counts
+
+    sql(db, f"""
+        CREATE FOREIGN TABLE {local} (id bigint, seq bigint) SERVER lake
+            OPTIONS (table '{db}.{remote}', snapshot_id '{pin}');
+        SET default_statistics_target = 1;
+        ANALYZE {local};
+        ANALYZE {local};
+    """)
+    live = int(sql(db, f"SELECT count(*) FROM {local} WHERE seq IS NOT NULL"))
+    assert live == physical - deleted, (pin, live)
+    estimate = int(sql(db, f"""
+        SELECT reltuples::bigint FROM pg_class WHERE oid = '{local}'::regclass
+    """))
+    assert estimate == expected_estimate, (local, pin, estimate, expected_estimate)
+    return {"pin": str(pin), "physical_rows": physical, "live_rows": live,
+            "catalog_rows": estimate, "data_files": data_files}
+
+
+def plan_offline(db, tables, offline, catalog_requests, object_requests):
+    # Price equal cardinalities separately from the work a real scan does.
+    for name in ("complete", "fragmented"):
+        prior_catalog, prior_object = len(catalog_requests), len(object_requests)
+        values = sql(db, f"SELECT array_agg(id ORDER BY id) FROM {name}")
+        assert values == "{10,20,30}", (name, tables[name]["pin"], values)
+        tables[name].update(read_catalog_requests=len(catalog_requests) - prior_catalog,
+                            read_object_requests=len(object_requests) - prior_object)
+
+    assert catalog_requests and object_requests, "the recorders must see the authorized reads"
+    catalog_requests.clear()
+    object_requests.clear()
+    offline.set()
+    try:
+        for name, evidence in tables.items():
+            plan = json.loads(sql(db, f"EXPLAIN (FORMAT JSON) SELECT id FROM {name}"))[0]["Plan"]
+            assert plan["Node Type"] == "Foreign Scan", plan
+            assert plan["Plan Rows"] == evidence["catalog_rows"], (name, evidence, plan)
+            evidence.update(plan_rows=plan["Plan Rows"], total_cost=plan["Total Cost"])
+        assert not catalog_requests and not object_requests, (catalog_requests, object_requests)
+    finally:
+        offline.clear()
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("the ANALYZE smoke requires Python assertions")
+    db = f"anav_{uuid4().hex}"
+    small = f"iceberg.{db}.small"
+    large = f"iceberg.{db}.large"
+    fragmented = f"iceberg.{db}.fragmented"
+    catalog = os.environ.get("LH_CATALOG", "http://127.0.0.1:8181/catalog")
+    storage = os.environ.get("LH_S3", "http://127.0.0.1:9000")
+    trino(f"CREATE SCHEMA iceberg.{db}")
+    try:
+        for table in (small, large, fragmented):
+            trino(f"CREATE TABLE {table} (id bigint, seq bigint) WITH (format_version = 2)")
+        trino(f"INSERT INTO {small} VALUES (10,1), (20,2), (20,3), (30,4)")
+        trino(f"DELETE FROM {small} WHERE seq = 3")
+        trino(f"INSERT INTO {large} SELECT n,n FROM UNNEST(sequence(1,1500)) AS t(n)")
+        trino(f"DELETE FROM {large} WHERE seq = 3")
+        trino(f"INSERT INTO {fragmented} VALUES (10,1), (20,3)")
+        trino(f"INSERT INTO {fragmented} VALUES (20,2)")
+        trino(f"INSERT INTO {fragmented} VALUES (30,4)")
+        trino(f"DELETE FROM {fragmented} WHERE seq = 3")
+
+        sql("postgres", f"CREATE DATABASE {db}")
+        try:
+            catalog_requests, object_requests = [], []
+            offline = Event()
+            with (monitor(catalog, catalog_requests, offline) as catalog_proxy,
+                  monitor(storage, object_requests, offline) as storage_proxy):
+                catalog_path = urlsplit(catalog).path.rstrip("/")
+                sql(db, f"""
+                    CREATE EXTENSION lakehouse;
+                    CREATE SERVER lake FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                        (endpoint '{catalog_proxy}{catalog_path}', warehouse 'smoke',
+                         s3_endpoint '{storage_proxy}');
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER lake OPTIONS
+                        (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+                """)
+                tables = {
+                    "complete": check_table(db, "complete", "small", 4, 1, 1, 3),
+                    "bounded": check_table(db, "bounded", "large", 1500, 1, 1, 1500),
+                    "fragmented": check_table(db, "fragmented", "fragmented", 4, 1, 3, 3),
+                }
+                plan_offline(db, tables, offline, catalog_requests, object_requests)
+                print(json.dumps({"case": "fdw-analyze-visible", **tables,
+                                  "planning_catalog_requests": len(catalog_requests),
+                                  "planning_object_requests": len(object_requests),
+                                  "pg": sql(db, "SHOW server_version_num")}))
+        finally:
+            sql("postgres", f"DROP DATABASE {db} WITH (FORCE)")
+    finally:
+        trino(f"DROP TABLE IF EXISTS {fragmented}")
+        trino(f"DROP TABLE IF EXISTS {large}")
+        trino(f"DROP TABLE IF EXISTS {small}")
+        trino(f"DROP SCHEMA iceberg.{db}")
+
+
+if __name__ == "__main__":
+    main()

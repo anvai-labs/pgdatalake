@@ -13,7 +13,8 @@
  * Sampling: reservoir (Algorithm R) over rows of whole parquet tasks in
  * randomized task order, reading until rows_seen >= 4×targrows or the
  * table is exhausted. Whole-task reads keep the batch fast path (one
- * map_column call per batch); task randomization removes file-order bias.
+ * map_column call per batch). Task randomization avoids a fixed file
+ * prefix, but the sampled stream can still be clustered by file.
  * Data materialization mirrors lakehouse_BeginForeignScan (batch_fill
  * fast path with input-function fallback) — byte-identical text semantics.
  *
@@ -202,6 +203,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 		{
 			if (rh == NULL)
 			{
+				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
 				rh = pg_datalake_rows_open(session, task_order[task_pos],
 										   projection_json,
@@ -226,9 +228,11 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			{
 				int			nst;
 
+				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
 				nst = pg_datalake_rows_batch_next(rh, &batch,
 												  errbuf, sizeof(errbuf));
+				CHECK_FOR_INTERRUPTS();
 				if (nst == 2)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATA_EXCEPTION),
@@ -273,7 +277,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 						continue;
 					}
 					{
-						const PgDatalakeBatchColumn *col =
+						const		PgDatalakeBatchColumn *col =
 							&batch.cols[pcol];
 
 						if (col->nulls[r])
@@ -340,22 +344,26 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			}
 		}
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
 		if (rh != NULL)
 			pg_datalake_rows_close(rh);
 		pg_datalake_scan_free(session);
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	ereport(DEBUG1,
-			(errmsg("lakehouse ANALYZE \"%s\": sampled %d of %lld rows",
-					RelationGetRelationName(rel), nrows,
-					(long long) total_rows)));
-
-	*totalrows = (double) total_rows;
+	/*
+	 * A complete scan counted the live rows at the sample's pin. For a
+	 * budget-limited scan, the file record counts remain an estimate.
+	 * Extrapolating a live fraction from a task prefix can amplify skew.
+	 */
+	*totalrows = task_pos == ntasks ? (double) streamed : (double) total_rows;
 	*totaldeadrows = 0.0;
+
+	ereport(DEBUG1,
+			(errmsg("lakehouse ANALYZE \"%s\": sampled %d rows, estimated %.0f (%s)",
+					RelationGetRelationName(rel), nrows,
+					*totalrows, task_pos == ntasks ? "complete" : "budget-limited")));
 
 	return nrows;
 }

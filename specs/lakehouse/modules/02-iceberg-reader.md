@@ -27,7 +27,6 @@ For an explicit scoped FDW pin with schema history, use the schema identified by
 - A cold `LIMIT 1` stops before fetching later row-group data. A later decode error fails a full scan and does not invalidate a short scan that never reaches it. Measure peak live decoded bytes as row groups increase.
 - Compare a full drain with the reference reader's typed values and multiset. Use the same task plan across worker modes. Test error and cancellation while a batch or native handle is live.
 
-
 ## FDW scan ownership
 
 An FDW scan registers its native session and row reader with the executor
@@ -51,3 +50,41 @@ an existing pin returns its original multiset. Both execute with one LOAD
 even when PostgreSQL is configured to favor workers. Reopening parallel
 admission requires the leader's immutable task list and an explicit
 no-snapshot state at the worker boundary.
+
+## Foreign-table statistics from live rows
+
+The existing FDW ANALYZE is the first producer of planner cardinality.
+The sampling callback counts the live rows it consumes at its admitted
+pin, after applicable deletes. Once it observes EOF on every task, it
+publishes that live count through PostgreSQL's ordinary ANALYZE path.
+At the sample budget it keeps the physical record-count estimate.
+Work estimates such as page-equivalents still describe physical input.
+The row handle and its scan session are released on complete, bounded
+and error exits. DEBUG1 distinguishes complete and budget-limited
+estimates.
+
+Four physical rows with a one-position delete yield three live rows on
+a complete pass. On a delete-heavy or highly clustered snapshot, a
+prefix can hit a very different fraction than the table average. Keep
+the physical estimate rather than extrapolating from that prefix.
+A live-row budget bounds sampler output work. Add separate physical
+task, byte and time budgets before relying on it to bound maintenance I/O
+on heavily deleted snapshots.
+A separately bounded, representative sample or qualified sketch is
+the next way to improve large-table estimates. A manifest-only total
+supplies physical work, while opening an origin at plan time would
+charge latency and availability to every planner invocation. A managed
+estimate additionally needs a compatible base and local visibility
+summary from the managed module.
+
+The shared ANALYZE fixture tests a complete four-record scan and a
+1,500-record scan that exceeds the 1,200-live-row sample budget. Both
+pins have one recorded position delete. A third pin stores the same
+four records and one position delete across three data files. The
+fixture checks exact scan counts, the ANALYZE result in pg_class and
+unforced base path cardinality on stock and fork builds. After the
+authorized reads, the catalog and object recorders refuse any new
+requests. Plain EXPLAIN must still use local statistics
+with zero requests. Record the cost and the real scan request count for
+the one- and three-file controls. The physical costing slice will
+qualify which differences should affect path selection.
