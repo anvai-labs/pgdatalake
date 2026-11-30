@@ -619,13 +619,11 @@ bool
 lakehouse_IsForeignScanParallelSafe(PlannerInfo *root, RelOptInfo *baserel,
 									RangeTblEntry *rte)
 {
-#ifdef LAKEHOUSE_STOCK_FDW
-	/* The initial stock profile qualifies a single execution-time pin. */
+	/*
+	 * Serve one execution-time pin until workers consume the leader's
+	 * authorized task list, including an explicit no-snapshot result.
+	 */
 	return false;
-#else
-	/* process-local reads over object storage: always safe (doc 06 §3) */
-	return true;
-#endif
 }
 
 Size

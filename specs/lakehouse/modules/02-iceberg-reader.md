@@ -42,3 +42,11 @@ both context-reset releases. PostgreSQL checks interrupts before and
 after ordinary session open, task open and batch decode. Interruption
 while a blocking provider request is in flight still depends on the
 provider deadline.
+
+Both FDW packages use a serial task list while parallel pinning is gated.
+The fork smoke advances the catalog ref after capturing a LOAD response.
+A scan that captured no snapshot returns zero rows. A scan that captured
+an existing pin returns its original multiset. Both execute with one LOAD
+even when PostgreSQL is configured to favor workers. Reopening parallel
+admission requires the leader's immutable task list and an explicit
+no-snapshot state at the worker boundary.

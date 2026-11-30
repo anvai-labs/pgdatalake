@@ -1,6 +1,7 @@
 """Exercise the read-only package on a disposable stock PostgreSQL 19 cluster."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,7 +12,7 @@ import shlex
 import subprocess
 import time
 from threading import Thread
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import uuid
 
 from publication_fixture import sql
@@ -139,7 +140,8 @@ def check_scan_measurement_settings(db):
     print(f"Plain-scan block cache counters {counters}", flush=True)
 
 
-def check_ref_advance_during_fallback(db, table, history, child):
+@contextmanager
+def advance_ref_after_load(db, name, append):
     loads = []
 
     class Catalog(BaseHTTPRequestHandler):
@@ -147,12 +149,12 @@ def check_ref_advance_during_fallback(db, table, history, child):
             with urlopen("http://localhost:8181" + self.path, timeout=5) as upstream:
                 body = upstream.read()
                 content_type = upstream.headers["Content-Type"]
-            if self.path.split("?", 1)[0].endswith(f"/namespaces/{db}/tables/events"):
-                loads.append(json.loads(body)["metadata"]["current-snapshot-id"])
+            if self.path.split("?", 1)[0].endswith(f"/namespaces/{db}/tables/{name}"):
+                loads.append(json.loads(body)["metadata"].get("current-snapshot-id"))
                 if len(loads) == 1:
                     # Complete a real commit after saving the load response.
                     # The first query can see only the saved response.
-                    trino(f"INSERT INTO {table} VALUES (40,5)")
+                    trino(append)
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -166,20 +168,80 @@ def check_ref_advance_during_fallback(db, table, history, child):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            result = sql(db, f"""
-                BEGIN;
-                ALTER SERVER lake OPTIONS (SET endpoint 'http://127.0.0.1:{server.server_port}/catalog');
-                SELECT count(*) FROM live_rows;
-                ROLLBACK;
-            """)
+            yield f"http://127.0.0.1:{server.server_port}/catalog", loads
         finally:
             server.shutdown()
             thread.join()
+
+
+def check_ref_advance_during_fallback(db, table, history, child):
+    with advance_ref_after_load(db, "events", f"INSERT INTO {table} VALUES (40,5)") as (endpoint, loads):
+        result = sql(db, f"""
+            BEGIN;
+            ALTER SERVER lake OPTIONS (SET endpoint '{endpoint}');
+            SELECT count(*) FROM live_rows;
+            ROLLBACK;
+        """)
     latest = int(trino(history))
     assert latest != child
     assert (result, loads) == ("3", [child]), (result, loads)
     assert sql(db, "SELECT array_agg(id ORDER BY id) FROM live_rows") == "{10,20,30,40}"
     print(f"head {child} → {latest} during LOAD; one LOAD and COUNT {result}", flush=True)
+
+
+def check_serial_ref_movement(db, name, foreign_name, before, append, expected):
+    query = f"SELECT id FROM {foreign_name}"
+    with advance_ref_after_load(db, name, append) as (endpoint, loads):
+        setup = f"""
+            BEGIN;
+            ALTER SERVER lake OPTIONS (SET endpoint '{endpoint}');
+            SET LOCAL max_parallel_workers_per_gather = 2;
+            SET LOCAL min_parallel_table_scan_size = 0;
+            SET LOCAL parallel_setup_cost = 0;
+            SET LOCAL parallel_tuple_cost = 0;
+            SET LOCAL parallel_leader_participation = off;
+        """
+        plan = json.loads(sql(db, setup + f"EXPLAIN (FORMAT JSON) {query}; ROLLBACK;"))[0]["Plan"]
+        assert loads == [], loads
+        rows = sorted(int(row) for row in sql(db, setup + query + "; ROLLBACK;").splitlines())
+        assert rows == expected and loads == [before], (name, before, loads, rows, expected)
+        assert plan["Node Type"] == "Foreign Scan" and not plan["Parallel Aware"], plan
+    relation = f"iceberg.{db}.{name}"
+    latest = int(trino(f'SELECT snapshot_id FROM iceberg.{db}."{name}$history" '
+                       "ORDER BY made_current_at DESC LIMIT 1"))
+    assert latest != before
+    current = sorted(int(row) for row in trino(f"SELECT id FROM {relation}").splitlines())
+    assert current == sorted(expected + [60, 60, 61]), current
+    print(json.dumps({"case": "serial-ref-movement", "table": name,
+                      "leader_pin": None if before is None else str(before),
+                      "published_pin": str(latest), "catalog_loads": len(loads),
+                      "rows": rows, "current_rows": current}), flush=True)
+
+
+def check_first_snapshot(db):
+    # Trino CREATE TABLE may create an empty snapshot. Create through the
+    # catalog so this control has no snapshot until the first append.
+    endpoint = "http://localhost:8181/catalog/v1"
+    with urlopen(endpoint + "/config?warehouse=smoke", timeout=5) as response:
+        config = json.load(response)
+    prefix = (config.get("defaults", {}) | config.get("overrides", {})).get("prefix", "")
+    name = "before_first_snapshot"
+    request = Request(f'{endpoint}/{prefix + "/" if prefix else ""}namespaces/{db}/tables',
+                      data=json.dumps({"name": name, "schema": {"type": "struct", "schema-id": 0,
+                                      "fields": [{"id": 1, "name": "id", "type": "long",
+                                                  "required": False}]},
+                                       "properties": {"format-version": "2"}}).encode(),
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=5) as response:
+        metadata = json.load(response)["metadata"]
+    relation = f"iceberg.{db}.{name}"
+    try:
+        assert metadata.get("current-snapshot-id") is None and not metadata.get("snapshots"), metadata
+        sql(db, f"CREATE FOREIGN TABLE {name} (id bigint) SERVER lake OPTIONS (table '{db}.{name}')")
+        check_serial_ref_movement(db, name, name, None,
+                                  f"INSERT INTO {relation} VALUES (60),(60),(61)", [])
+    finally:
+        trino(f"DROP TABLE {relation}")
 
 
 def main():
@@ -309,6 +371,11 @@ def main():
                 """)
                 assert counts.splitlines() == ["{10,20,30}", "3", "4"], counts
                 print(f"native historical pin {child} retained COUNT 3 with latest COUNT 4", flush=True)
+                check_first_snapshot(db)
+                latest = int(trino(history))
+                check_serial_ref_movement(db, "events", "live_rows", latest,
+                                          f"INSERT INTO {table} VALUES (60,6),(60,7),(61,8)",
+                                          [10, 20, 30, 40])
         finally:
             trino(f"DROP TABLE IF EXISTS {table}")
             trino(f"DROP SCHEMA iceberg.{db}")
