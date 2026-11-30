@@ -53,7 +53,7 @@ PG19.0. The managed writer and its visibility proof can advance separately.
 |---|---|---|
 | P0 — result and resource parity | On 6f234278926, tests failed in strict > row-group pruning and floating candidate retention. Local 2a94b9ef02f passes exact-pin stock/fork SQL, 180 Rust, 243 upstream and 12 Lakehouse subtests. Local a9afddc19bc replaces q4's fixed join report with observed plans. | Review and promote the candidate. #100 separately owns local planning and abort cleanup. |
 | P1 — local estimates and path pricing | Local 1bbad70015d qualifies the FDW estimate producer on stock and fork. Complete delete-bearing scans publish live cardinality. Budget-limited scans preserve a physical estimate. The managed size callback reports zero and managed sampling is unimplemented. | Promote the FDW slice independently. Qualify estimate provenance, physical sampling limits and managed summaries before calibrating [default-plan join controls](modules/08c-query-qualification.md#default-plan-join-controls). |
-| P2 — shared batch source | Local ad1e5bab0ee applies Arrow masks before FDW slot conversion. Local 5770d0c98df borrows exact Int64 buffers and qualified between-batch abort cleanup with PR #100. Local 25cf9941030 qualifies the cache and pruning switches on stock and fork. Local e70280a5626 qualifies predicate-first decoding in a retained-file test prototype. | Review and promote after P0 and the abort-safe FDW work. Test offset-index range addressing in the ordinary lazy reader before adding predicate-first decode. Repeat the [cache and predicate controls](modules/08c-query-qualification.md#block-cache-and-predicate-controls) on the promotion head. Test both arms of the managed cut before enabling managed predicates. |
+| P2 — shared batch source | Local ad1e5bab0ee applies Arrow masks before FDW slot conversion. Local 5770d0c98df borrows Int64 buffers, 25cf9941030 qualifies the cache switches, and e70280a5626 measures predicate-first as a test prototype. Local 5903bfcd9ac adds opt-in offset-index reads. Integration 3d0460c07a3 includes merged #103 at 8514b7f208b and passed local range, field-ID and FDW qualification. | Review and promote after P0 and draft #100. Keep offset-index reads opt-in until mixed-layout and provider tests pass. Qualify a bounded, ordinal-preserving predicate-first adapter independently. Test both arms of the managed cut before enabling managed predicates. |
 | P3 — managed cut integration | Partial. The ordinary visibility path is landed. Shared optimized batch output needs both arms and route parity. | P1/P2 and managed snapshot fixtures. |
 | P4/P5 — upper paths and expansion | Proposed. No performance or release claim. | P3 and measured operator benefit. |
 
@@ -73,8 +73,16 @@ addressing alone reduced the scattered scan from 270 to 143 range GETs
 with near-equal bytes. First qualify that I/O change without changing
 the batch ABI. Predicate-first remains a test path pending a bounded
 group budget, an ordinal-preserving adapter, real provider measurements,
-and exact same-pin SQL parity. Reviewed against `6f234278926` with draft
-PR #100 at `20003594c10`.
+and exact same-pin SQL parity.
+
+The opt-in indexed reader cut data-file range GETs from 274 to 150 with
+either block-cache setting. Post-#103, both stock and fork returned the
+same 127 rows at `8464240139959642276`, recovered after `57014`, and
+retained the unindexed trace at `3616128105447907616`. The scoped stock
+smoke resolved a renamed field to `[20,30]` at `2845003720478359437`.
+The local release suite passed 192 Rust, 243 upstream and 12 Lakehouse
+tests. The integrated candidate still includes draft #100 at
+`20003594c10`. Hosted CI for #103 covers its merged tree.
 
 ### MVP integration order
 

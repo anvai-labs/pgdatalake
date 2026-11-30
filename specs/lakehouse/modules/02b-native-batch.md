@@ -194,16 +194,35 @@ bytes. With the offset index alone and the same scattered fixture, the
 reader used 143 GETs and 2,157,047 bytes. These wire samples used zero
 byte-cache capacity and retained the Parquet read window.
 
-First qualify offset-index range addressing in the ordinary lazy
-reader. Fetch only selected-column index spans within an explicit
-byte and request budget. Open the existing reader when index data is
-absent or the predicted request savings cannot repay index fetches.
-Keep the same authorized handle, pin, row-group order, and contiguous
-batch ordinals. A hard storage or data integrity error follows the
-normal reader error path. The red test asserts exact results with too
-many GETs for the full pages. The smoke adds indexed and unindexed
-files, dictionary pages, LIMIT, cancellation, and an independent origin
-trace at an exact Iceberg pin on stock and fork FDW.
+The ordinary lazy reader now has an opt-in offset-index candidate.
+It plans at most eight ranges and 64 KiB of index bytes per file
+open, for projected, retained chunks of at least 32 KiB. It fetches an
+index when the chunk first needs a read and caps a page window at
+256 KiB. Windows require contiguous page extents and at least two
+page-sized reads where the default 8 KiB window would split a page.
+The established sequential decoder still validates the actual page
+headers, tracks contiguous batch ordinals, and owns decode errors.
+Absent, unusable and over-budget indexes select ordinary read-ahead.
+Origin errors during a requested index read follow the reader error
+path. Both modes use the same authorized storage handle and scan pin.
+
+Retain the default of `lakehouse.offset_index_reads = off` during
+qualification. A useful index in one control layout cannot price a
+fleet default. Measure request counts, transferred bytes, first-row
+latency, and latency tails for small files, varied page sizes and
+encodings, long scans, and early exits. Check that authorization and
+deletes give exact parity at the same pin. The SQL smoke covers both
+FDW packages and cancels while a data range is in flight. Cancellation
+is observed after the provider responds and the backend reaches its
+next interrupt check. C cancellation and resource ownership keep their
+existing boundaries.
+
+The #103 integration binds the predicate mask's logical name, physical
+type, and Arrow array position through the same admitted field-ID
+projection. A local regression reuses the old physical name for an
+unrelated string. It still emits the exact integer matches and preserves
+the position delete in the offset-index scan. Repeat this control when
+adding any alternative batch adapter.
 
 Then qualify the additional predicate-first step on top of that
 indexed-read control. Use estimated projected page coverage, GETs and
