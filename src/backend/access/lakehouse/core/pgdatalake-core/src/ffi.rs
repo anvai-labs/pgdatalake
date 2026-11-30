@@ -563,7 +563,7 @@ pub struct PgDatalakeBatchColumn {
 
 /// C view of one materialized arrow batch (M3-R1): total rows, the
 /// ascending live-row list (deletes applied in Rust), and one column
-/// entry per projected column.
+/// entry per projected column when candidate rows remain.
 #[repr(C)]
 pub struct PgDatalakeRowBatch {
     pub rows: u64,
@@ -802,7 +802,9 @@ pub unsafe extern "C" fn pg_datalake_rows_next(
 /// Advance the batch cursor (M3-R1, 13-review perf #3): materialize the
 /// next arrow batch with surviving rows and fill `out` with typed
 /// per-column views plus the live-row index list. Status: 0 = batch
-/// delivered, 1 = EOF, 2 = ERROR (message in `err_buf`). Pointers inside
+/// delivered, 1 = EOF, 2 = ERROR (message in `err_buf`). A delivered
+/// batch with `live_count == 0` reports decoded progress. Advance again
+/// without reading its column or row pointers. Pointers inside
 /// `out` are valid until the next batch call or `rows_close` — the C
 /// consumer must copy any varlena it keeps. Deletes (position/equality/
 /// DV) are already applied via `live_idx`; the C side never sees dead rows.

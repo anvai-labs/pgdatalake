@@ -16,3 +16,25 @@ For repeated dashboard work, use the [shared published reader and BI reuse contr
 - Exercise the shared `cow-delete-safe` vector using actual Parquet plus a delete fixture. Verify survivor IDs and ordinals. Cover position/equality/DV applicability, rename and nullable evolution, unknown delete features, large integer comparison and empty projection.
 - A cold `LIMIT 1` stops before fetching later row-group data. A later decode error fails a full scan and does not invalidate a short scan that never reaches it. Measure peak live decoded bytes as row groups increase.
 - Compare a full drain with the reference reader's typed values and multiset. Use the same task plan across worker modes. Test error and cancellation while a batch or native handle is live.
+
+## Columnar predicate evaluation
+
+Compile admitted signed integer and Boolean predicates against the
+projected Arrow schema. At each batch, apply Iceberg deletes and then
+intersect their surviving positions with Arrow comparison masks. Keep
+NULLs and undecidable predicates for PostgreSQL's recheck. An empty
+predicate selection yields progress with no column buffers. The FDW slot
+adapter advances again without building slots. Keep surviving positions
+in source order and retain the existing view lifetime. Qualify FDW
+interruption and release after joining the abort-safe executor candidate.
+Other slot adapters need this progress contract when they opt into
+predicate masks.
+
+The Parquet test disables row-group skipping with a position delete.
+It rejects the first 4,096 rows in the predicate filter and verifies both
+duplicate signed 64-bit values and a NULL candidate at exact physical
+ordinals. Test plain/Snappy and dictionary/Zstd data and check the
+actual column encoding and codec. This stage saves conversion for
+rejected batches after decode. Predicate-first page reads and the
+managed overlay need separate proof before reducing origin I/O or
+lowering their costs in the planner.

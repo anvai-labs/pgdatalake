@@ -10,6 +10,36 @@ from publication_fixture import sql
 trino = importlib.import_module("bound-publication-restart").trino
 
 
+def check_sparse_file(db):
+    table = f"iceberg.{db}.sparse"
+    trino(f"CREATE TABLE {table} (id bigint, seq bigint) WITH (format_version = 2)")
+    try:
+        trino(f"""
+            INSERT INTO {table}
+            SELECT CASE WHEN n <= 4096 THEN 10 WHEN n < 4099 THEN 20 ELSE 30 END, n
+            FROM UNNEST(sequence(1, 4099)) AS t(n)
+        """)
+        trino(f"DELETE FROM {table} WHERE seq = 4099")
+        files = trino(f"""
+            SELECT content, sum(record_count)
+            FROM iceberg.{db}."sparse$files" GROUP BY content ORDER BY content
+        """)
+        assert files.splitlines() == ["0\t4099", "1\t1"], files
+        pin = int(trino(f"""SELECT snapshot_id FROM iceberg.{db}."sparse$history"
+                            ORDER BY made_current_at DESC LIMIT 1"""))
+        sql(db, f"""
+            CREATE FOREIGN TABLE sparse (id bigint, seq bigint) SERVER lake
+                OPTIONS (table '{db}.sparse', snapshot_id '{pin}');
+        """)
+        query = "SELECT array_agg(seq ORDER BY seq) FROM sparse WHERE id > 15"
+        for setting in ("off", "on"):
+            actual = sql(db, f"SET lakehouse.rowgroup_pruning = {setting}; " + query)
+            assert actual == "{4097,4098}", (pin, setting, actual)
+        return {"pin": str(pin), "seq": [4097, 4098]}
+    finally:
+        trino(f"DROP TABLE {table}")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the predicate smoke requires Python assertions")
@@ -50,7 +80,8 @@ def main():
                 assert actual == expected, (pin, actual, expected)
                 print(json.dumps({"case": "fdw-predicate-parity", "pin": str(pin),
                                   "server_version_num": sql(name, "SHOW server_version_num"),
-                                  "pruning_off": reference, "pruning_on": actual}))
+                                  "pruning_off": reference, "pruning_on": actual,
+                                  "sparse": check_sparse_file(name)}))
             finally:
                 sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
         finally:

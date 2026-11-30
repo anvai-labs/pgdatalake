@@ -198,7 +198,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
  * snapshot. The reader applies the same delete semantics as a normal scan.
  */
 static int64
-lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
+lakehouse_count_pinned_rows(ScanSession * session, uint64 tasks)
 {
 	RowsHandle *volatile rows = NULL;
 	int64		count = 0;
@@ -388,6 +388,9 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 					state->current_task++;
 					continue;
 				}
+				/* A progress batch has no candidate rows or columns. */
+				if (state->batch.live_count == 0)
+					continue;
 				state->batch_valid = true;
 				state->batch_cursor = 0;
 				/* per-batch fast/fallback decision for every attribute */
@@ -421,7 +424,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						continue;
 					}
 					{
-						const PgDatalakeBatchColumn *col =
+						const		PgDatalakeBatchColumn *col =
 							&state->batch.cols[pcol];
 
 						if (col->nulls[r])

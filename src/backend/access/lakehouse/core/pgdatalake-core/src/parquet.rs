@@ -481,200 +481,141 @@ pub struct BatchView {
     /// file-absolute position of batch row 0 (position deletes are
     /// file-scoped, doc 07)
     pub start_abs: u64,
-    /// one view per PROJECTED column (eq-delete internals excluded)
+    /// one view per projected column when candidates remain
     pub cols: Vec<BatchColumnView>,
 }
 
-/// One compiled row-level filter conjunct: compares the batch column at
-/// `col` (position within the masked batch) against `lit` with `op`,
-/// for rows of `kind`. Compiled conservatively at open: conjuncts we
-/// cannot evaluate (unknown field, incomparable literal or kind) are
-/// DROPPED — PG re-checks every row locally (never-trust law). NULL rows
-/// are KEPT (NULL fails every op at the SQL layer; the local re-check
-/// decides).
-#[derive(Debug, Clone)]
-enum RowFilter {
-    Eq {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Lt {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Le {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Gt {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Ge {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
+#[derive(Debug)]
+enum BatchComparison {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// The scalar has the physical Arrow type so a comparison needs no batch cast.
+#[derive(Debug)]
+enum BatchLiteral {
+    Int32(arrow::array::Scalar<arrow::array::Int32Array>),
+    Int64(arrow::array::Scalar<arrow::array::Int64Array>),
+    Bool(arrow::array::Scalar<arrow::array::BooleanArray>),
+}
+
+#[derive(Debug)]
+struct RowFilter {
+    array_index: usize,
+    op: BatchComparison,
+    literal: BatchLiteral,
 }
 
 impl RowFilter {
-    fn col(&self) -> usize {
-        match self {
-            RowFilter::Eq { col, .. }
-            | RowFilter::Lt { col, .. }
-            | RowFilter::Le { col, .. }
-            | RowFilter::Gt { col, .. }
-            | RowFilter::Ge { col, .. } => *col,
-        }
-    }
+    fn mask(&self, batch: &arrow::record_batch::RecordBatch) -> Option<arrow::array::BooleanArray> {
+        use arrow::array::Datum;
+        use arrow::compute::kernels::cmp;
 
-    fn val(&self) -> &RgVal {
-        match self {
-            RowFilter::Eq { val, .. }
-            | RowFilter::Lt { val, .. }
-            | RowFilter::Le { val, .. }
-            | RowFilter::Gt { val, .. }
-            | RowFilter::Ge { val, .. } => val,
-        }
-    }
-
-    fn kind(&self) -> BatchKind {
-        match self {
-            RowFilter::Eq { kind, .. }
-            | RowFilter::Lt { kind, .. }
-            | RowFilter::Le { kind, .. }
-            | RowFilter::Gt { kind, .. }
-            | RowFilter::Ge { kind, .. } => *kind,
-        }
-    }
-
-    /// Row check against a typed column view. Returns false (drop) only
-    /// when decidable on supported kinds. NULL, float, mismatched kinds,
-    /// and Text/Bytes spans keep the row for PostgreSQL's local recheck.
-    fn row_keeps(&self, view: &BatchColumnView, row: usize) -> bool {
-        use std::cmp::Ordering::{Equal, Greater, Less};
-        if self.kind() != view.kind {
-            return true; // per-batch kind differs — undecidable here, keep
-        }
-        if row >= view.nulls.len() || view.nulls[row] != 0 {
-            return true; // NULL fails every op — decided by PG's re-check
-        }
-        let lit = self.val();
-        let Some(ord) = (match (view.kind, lit) {
-            (BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32, RgVal::I(v)) => {
-                view.i64s.get(row).map(|x| x.cmp(v))
-            }
-            (BatchKind::Bool, RgVal::B(b)) => view
-                .bools
-                .get(row)
-                .map(|x| i8::from(*x != 0).cmp(&i8::from(*b))),
-            _ => None,
-        }) else {
-            return true;
+        let column = batch.columns().get(self.array_index)?.as_ref();
+        let scalar: &dyn Datum = match &self.literal {
+            BatchLiteral::Int32(value) => value,
+            BatchLiteral::Int64(value) => value,
+            BatchLiteral::Bool(value) => value,
         };
-        match self {
-            RowFilter::Eq { .. } => ord == Equal,
-            RowFilter::Lt { .. } => ord == Less,
-            RowFilter::Le { .. } => ord != Greater,
-            RowFilter::Gt { .. } => ord == Greater,
-            RowFilter::Ge { .. } => ord != Less,
+        match self.op {
+            BatchComparison::Eq => cmp::eq(&column, scalar),
+            BatchComparison::Lt => cmp::lt(&column, scalar),
+            BatchComparison::Le => cmp::lt_eq(&column, scalar),
+            BatchComparison::Gt => cmp::gt(&column, scalar),
+            BatchComparison::Ge => cmp::gt_eq(&column, scalar),
         }
+        .ok()
     }
 }
 
-/// A compiled conjunction: row passes only when EVERY conjunct keeps it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct RowFilterSet {
     conjuncts: Vec<RowFilter>,
 }
 
 impl RowFilterSet {
-    fn keeps(&self, views: &[BatchColumnView], row: usize) -> bool {
-        self.conjuncts
-            .iter()
-            .all(|c| c.row_keeps(&views[c.col()], row))
+    /// Intersect the delete-surviving positions with one mask at a time.
+    /// NULL and unavailable masks keep candidates for PostgreSQL's recheck.
+    fn retain(&self, batch: &arrow::record_batch::RecordBatch, live_idx: &mut Vec<u32>) {
+        use arrow::array::Array as _;
+
+        for filter in &self.conjuncts {
+            if let Some(mask) = filter.mask(batch) {
+                live_idx.retain(|&pos| mask.is_null(pos as usize) || mask.value(pos as usize));
+            }
+            if live_idx.is_empty() {
+                break;
+            }
+        }
     }
 
-    fn is_empty(&self) -> bool {
-        self.conjuncts.is_empty()
+    fn compile(
+        predicate: &crate::scan::ScanPredicate,
+        projection: &[&str],
+        column_indices: &[usize],
+        schema: &arrow::datatypes::Schema,
+    ) -> Option<Self> {
+        let mut filters = Self::default();
+        filters.compile_into(predicate, projection, column_indices, schema);
+        (!filters.conjuncts.is_empty()).then_some(filters)
     }
 
-    /// Compile a `ScanPredicate` against the caller's projection: each leaf
-    /// resolves its field to a projected-column position; conjuncts on
-    /// non-projected fields or with unsupported literals are DROPPED (PG
-    /// re-checks every row locally — never-trust law).
-    fn compile(pred: &crate::scan::ScanPredicate, projection: &[&str]) -> RowFilterSet {
-        let mut out = RowFilterSet::default();
-        out.compile_into(pred, projection);
-        out
-    }
-
-    fn compile_into(&mut self, pred: &crate::scan::ScanPredicate, projection: &[&str]) {
+    fn compile_into(
+        &mut self,
+        predicate: &crate::scan::ScanPredicate,
+        projection: &[&str],
+        column_indices: &[usize],
+        schema: &arrow::datatypes::Schema,
+    ) {
         use crate::scan::ScanPredicate as P;
+        use arrow::array::{BooleanArray, Int32Array, Int64Array};
+        use arrow::datatypes::DataType;
 
-        match pred {
-            P::And(v) => {
-                for sub in v {
-                    self.compile_into(sub, projection);
+        let (field, value, op) = match predicate {
+            P::And(children) => {
+                for child in children {
+                    self.compile_into(child, projection, column_indices, schema);
                 }
+                return;
             }
-            P::Eq { field, value } => self.push_leaf(field, "eq", value, projection),
-            P::Lt { field, value } => self.push_leaf(field, "lt", value, projection),
-            P::Le { field, value } => self.push_leaf(field, "le", value, projection),
-            P::Gt { field, value } => self.push_leaf(field, "gt", value, projection),
-            P::Ge { field, value } => self.push_leaf(field, "ge", value, projection),
-        }
-    }
-
-    fn push_leaf(&mut self, field: &str, op: &str, value: &serde_json::Value, projection: &[&str]) {
-        // fields outside the caller's projection are re-checked by PG
-        let Some(col) = projection.iter().position(|n| **n == *field) else {
+            P::Eq { field, value } => (field, value, BatchComparison::Eq),
+            P::Lt { field, value } => (field, value, BatchComparison::Lt),
+            P::Le { field, value } => (field, value, BatchComparison::Le),
+            P::Gt { field, value } => (field, value, BatchComparison::Gt),
+            P::Ge { field, value } => (field, value, BatchComparison::Ge),
+        };
+        let Some(projected) = projection.iter().position(|name| *name == field) else {
             return;
         };
-        let Some(val) = rg_json_val(value) else {
+        let Ok(arrow_field) = schema.field_with_name(field) else {
             return;
         };
-        let mk = |kind: BatchKind| match op {
-            "eq" => RowFilter::Eq {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "lt" => RowFilter::Lt {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "le" => RowFilter::Le {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "gt" => RowFilter::Gt {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            _ => RowFilter::Ge {
-                kind,
-                col,
-                val: val.clone(),
-            },
+        let literal = match (arrow_field.data_type(), value) {
+            (DataType::Int32, serde_json::Value::Number(number)) => {
+                let Some(value) = number.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                    return;
+                };
+                BatchLiteral::Int32(Int32Array::new_scalar(value))
+            }
+            (DataType::Int64, serde_json::Value::Number(number)) => {
+                let Some(value) = number.as_i64() else {
+                    return;
+                };
+                BatchLiteral::Int64(Int64Array::new_scalar(value))
+            }
+            (DataType::Boolean, serde_json::Value::Bool(value)) => {
+                BatchLiteral::Bool(BooleanArray::new_scalar(*value))
+            }
+            _ => return,
         };
-        match value {
-            serde_json::Value::Number(_) => self.conjuncts.push(mk(BatchKind::Int64)),
-            serde_json::Value::String(_) => {
-                self.conjuncts.push(mk(BatchKind::Text));
-            }
-            serde_json::Value::Bool(_) => {
-                self.conjuncts.push(mk(BatchKind::Bool));
-            }
-            _ => {}
-        }
+        self.conjuncts.push(RowFilter {
+            array_index: column_indices[projected],
+            op,
+            literal,
+        });
     }
 }
 
@@ -1061,12 +1002,10 @@ impl ParquetRows {
             })
             .collect();
 
-        // 2b (doc 06 §1 step 6): compile the row-level filter against the
-        // projection. Predicate fields outside the projection are dropped
-        // (PG re-checks every row); conservative by construction.
+        // Compile against the file schema, but address arrays by their
+        // positions in the decoder's projected batch.
         let row_filter = predicate
-            .map(|p| RowFilterSet::compile(p, projection))
-            .filter(|f| !f.is_empty());
+            .and_then(|p| RowFilterSet::compile(p, projection, &column_indices, &arrow_schema));
 
         // eq columns resolve within the masked batch too (they may be
         // projected or internal-only)
@@ -1223,9 +1162,9 @@ impl ParquetRows {
 
     /// Materialize the next arrow batch with live rows as a typed view
     /// (M3-R1, 13-review perf #3): one pass per column instead of one
-    /// `CString` per cell. Skips batches whose every row is dead. The views
-    /// borrow `current`'s buffers — valid until the following
-    /// `next_batch`/`next` call or drop. Deletes/DVs are already applied
+    /// `CString` per cell. Batches rejected by the predicate report
+    /// progress with no column buffers. Nonempty views borrow `current`'s
+    /// buffers until the next batch or row call or drop. Deletes/DVs are applied
     /// via `live_idx`; the C consumer never sees dead rows.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
         use arrow::array::Array as _;
@@ -1260,6 +1199,20 @@ impl ParquetRows {
                 continue;
             }
             let batch = self.current.as_ref().expect("just set");
+            if let Some(filter) = &self.row_filter {
+                filter.retain(batch, &mut live_idx);
+            }
+            if live_idx.is_empty() {
+                // Yield to the caller after one decoded batch, even when
+                // no row survived. Keep the absolute position and avoid
+                // constructing any C-facing values for discarded rows.
+                return Ok(Some(BatchView {
+                    rows: self.num_rows_in_current,
+                    live_idx: Vec::new(),
+                    start_abs: self.batch_start_abs,
+                    cols: Vec::new(),
+                }));
+            }
             let mut cols = Vec::with_capacity(self.projection_len);
             for c in 0..self.projection_len {
                 let arr_idx = self.column_indices[c];
@@ -1469,17 +1422,7 @@ impl ParquetRows {
             }
             return Ok(Some(BatchView {
                 rows: self.num_rows_in_current,
-                // 2b: row-level predicate filter applied AFTER deletes —
-                // dead rows never re-enter; dropped conjuncts keep rows
-                // (never-trust law: PG re-checks everything)
-                live_idx: match &self.row_filter {
-                    Some(rf) => {
-                        let mut li = live_idx;
-                        li.retain(|&r| rf.keeps(&cols, r as usize));
-                        li
-                    }
-                    None => live_idx,
-                },
+                live_idx,
                 start_abs: self.batch_start_abs,
                 cols,
             }));
@@ -2281,6 +2224,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows.row_groups_pruned, 0);
+    }
+
+    #[test]
+    fn batch_predicate_skips_empty_batches_and_preserves_file_ordinals() {
+        use arrow::array::BooleanArray;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::{Compression, Encoding, ZstdLevel};
+        use parquet::file::properties::WriterProperties;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut ids = vec![Some(i64::MAX - 3); 4096];
+        ids.extend([
+            Some(i64::MAX - 1),
+            Some(i64::MAX - 1),
+            Some(i64::MAX),
+            None,
+            Some(i64::MAX - 1),
+        ]);
+        let mut flags = vec![Some(true); 4096];
+        flags.extend([Some(true), Some(true), Some(true), None, Some(false)]);
+        let input = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as _),
+            ("flag", Arc::new(BooleanArray::from(flags)) as _),
+        ])
+        .unwrap();
+
+        for (dict, codec) in [
+            (false, Compression::SNAPPY),
+            (true, Compression::ZSTD(ZstdLevel::default())),
+        ] {
+            let key = if dict {
+                "dict.parquet"
+            } else {
+                "plain.parquet"
+            };
+            let path = dir.path().join(key);
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(4096))
+                .set_dictionary_enabled(dict)
+                .set_compression(codec)
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                input.schema(),
+                Some(properties),
+            )
+            .unwrap();
+            writer.write(&input).unwrap();
+            writer.close().unwrap();
+            let source =
+                ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+                    .unwrap();
+            let column = source.metadata().row_group(0).column(0);
+            assert_eq!(column.compression(), codec);
+            assert_eq!(
+                column
+                    .encodings()
+                    .any(|encoding| encoding == Encoding::RLE_DICTIONARY),
+                dict
+            );
+
+            let mut deletes = RowDeletes::default();
+            deletes.positions.insert(4098);
+            let predicate = crate::scan::ScanPredicate::And(vec![
+                crate::scan::ScanPredicate::Gt {
+                    field: "id".into(),
+                    value: serde_json::json!(i64::MAX - 2),
+                },
+                crate::scan::ScanPredicate::Eq {
+                    field: "flag".into(),
+                    value: serde_json::json!(true),
+                },
+            ]);
+            let mut rows = ParquetRows::open_with_deletes(
+                &io,
+                key,
+                &["flag", "id"],
+                deletes,
+                Some(&predicate),
+            )
+            .unwrap();
+            assert_eq!(rows.row_groups_pruned, 0);
+            let mut rejected = 0;
+            let batch = loop {
+                let batch = rows.next_batch().unwrap().expect("a batch with candidates");
+                if !batch.live_idx.is_empty() {
+                    break batch;
+                }
+                assert!(
+                    batch.cols.is_empty(),
+                    "progress needs no materialized columns"
+                );
+                assert_eq!(batch.start_abs, rejected);
+                rejected += u64::try_from(batch.rows).unwrap();
+            };
+            assert_eq!(
+                rejected, 4096,
+                "rejected batches yield progress before matches"
+            );
+            assert_eq!(
+                batch
+                    .live_idx
+                    .iter()
+                    .map(|&r| batch.start_abs + u64::from(r))
+                    .collect::<Vec<_>>(),
+                [4096, 4097, 4099],
+            );
+            let ids = batch
+                .live_idx
+                .iter()
+                .map(|&r| {
+                    let index = r as usize;
+                    (batch.cols[1].nulls[index] == 0).then(|| batch.cols[1].i64s[index])
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [Some(i64::MAX - 1), Some(i64::MAX - 1), None]);
+            assert!(rows.next_batch().unwrap().is_none());
+        }
     }
 
     #[test]
