@@ -26,3 +26,28 @@ For an explicit scoped FDW pin with schema history, use the schema identified by
 - Rename a field with Trino and append under the new schema while keeping older data files and a position delete. Compare exact filtered rows and counts under both schemas. The Rust fixture reverses physical field order and checks an unprojected equality key. COUNT opens evolved file footers even on a delete-free pin. Missing IDs fail with empty projection.
 - A cold `LIMIT 1` stops before fetching later row-group data. A later decode error fails a full scan and does not invalidate a short scan that never reaches it. Measure peak live decoded bytes as row groups increase.
 - Compare a full drain with the reference reader's typed values and multiset. Use the same task plan across worker modes. Test error and cancellation while a batch or native handle is live.
+
+
+## FDW scan ownership
+
+An FDW scan registers its native session and row reader with the executor
+query memory context before opening the session. Normal EndForeignScan
+unregisters the callback and releases the same resources. A context reset
+after SQL error or cancellation closes the row reader before freeing the
+session. Rewind replaces the row reader and retains the selected session.
+
+The stock and fork COUNT fixture forces a SQL projection error and
+cancellation with the ordinary row reader open, rolls back to a savepoint
+and reads the same pinned rows on the same backend. Debug evidence counts
+both context-reset releases. PostgreSQL checks interrupts before and
+after ordinary session open, task open and batch decode. Interruption
+while a blocking provider request is in flight still depends on the
+provider deadline.
+
+Both FDW packages use a serial task list while parallel pinning is gated.
+The fork smoke advances the catalog ref after capturing a LOAD response.
+A scan that captured no snapshot returns zero rows. A scan that captured
+an existing pin returns its original multiset. Both execute with one LOAD
+even when PostgreSQL is configured to favor workers. Reopening parallel
+admission requires the leader's immutable task list and an explicit
+no-snapshot state at the worker boundary.

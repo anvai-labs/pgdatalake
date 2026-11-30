@@ -4,18 +4,13 @@
 
 ```
 SQL query
-  → planner: iceberg_scan_plan(rel, quals, targetlist, sortclauses)
-      1. resolve snapshot (statement snapshot pinning, doc 07)
-      2. Iceberg Expression from quals (only pushdown-safe node classes)
-      3. partition pruning: prune manifests by partition stats
-      4. metrics pruning: per-column min/max/null-count/NDV in manifest entries
-      5. row-group pruning: Parquet footer statistics per task
-      6. task emission: list of ScanTask {data_file, delete_files[], residual}
-  → executor: N parallel workers each take K tasks (K = scan_tasks_per_worker)
-      worker: open files → arrow RecordBatches → TupleTableSlot (virtual, then
-      minimal materialization only where PG demands it)
-      residual expressions evaluated by Postgres (rest of quals re-checked
-      generically — never trust pushdown alone)
+  → FDW planner: use local statistics, project columns and translate safe quals
+  → FDW executor: authorize and resolve one statement snapshot (doc 07)
+      prune manifests and files using partition bounds and metrics
+      emit ScanTask entries with data files, delete files and residual quals
+      walk the task list and prune row groups using Parquet footer statistics
+      decode projected Arrow batches and fill PostgreSQL slots
+      evaluate residual quals in PostgreSQL
 ```
 
 **Never trust, always re-check**: any predicate handed to the core (metrics/
@@ -217,26 +212,21 @@ consumers.)*
 
 ## 5. Parallelism & EXPLAIN
 
-- `Parallel Safe` AM scans: leader plans, workers claim tasks from a shared queue
-  in the parallel DSM segment (task = data file + delete set; unit granularity
+Stock and fork FDW scans run serially. One backend resolves the snapshot
+and reuses its task list for the statement. A ref-movement test appends
+after the catalog response has been captured for a table with an existing
+snapshot and one awaiting its first snapshot. Each scan keeps the exact
+original result with one catalog LOAD, even when the planner is configured
+to favor workers.
 
+To restore FDW parallel paths, publish the leader's authorized task list
+and an explicit no-snapshot result in per-node DSM state before workers
+open data. Qualification requires exact serial/parallel multiplicities
+with leader participation both on and off, including ref movement, two
+foreign scans in one statement, and rescan. Bound the work description,
+worker storage access, and requests per task. See the
+[reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
-*(13-review #7 amendment, 2026-11-20 — per-node queues + pinned-snapshot
-workers.)* Parallel coordination is per-executor-node — never a process
-global (two scans in one query claimed from or cleared one another's
-queue). The stable-task-mapping contract: the LEADER's Begin resolves the
-concrete snapshot (per-execution — the plancache-fresh boundary; named
-refs and "current" resolve once, here) and InitializeDSM records it;
-each worker, whose own Begin may have resolved a different current
-snapshot under a concurrent commit, RE-PINS its session to the leader's
-id when they differ. Every process plans the same immutable snapshot, so
-task index N means the same file everywhere. The partial path is created
-only when `consider_parallel` holds (path invariant). Live acceptance:
-serial == parallel(2 workers) == leader-participation-off multisets
-(self-join, two distinct foreign scans, serial×parallel mix, correlated
-rescan), each row exactly once; the pre-fix leader-off run duplicated
-rows 4× (workers never received the shared queue — Begin runs before the
-DSM hooks in workers too), caught and fixed by this matrix.  `scan_tasks_per_worker` merges small files).
 - Skew handling: repartition pass re-enqueues tasks when a worker finishes 80% of
   its claimed set (v2).
 - EXPLAIN (ANALYZE on scans):

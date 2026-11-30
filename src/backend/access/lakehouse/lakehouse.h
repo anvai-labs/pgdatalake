@@ -37,6 +37,8 @@ typedef struct LakehouseOptions
 	PgDatalakeReadBinding read_binding; /* FDW server-owned read scope */
 } LakehouseOptions;
 
+extern void lakehouse_fdw_plan_guc_init(void);
+
 /* Detect read-only binding options on a foreign server. */
 extern bool lakehouse_IsBoundServerOption(const char *name);
 
@@ -52,7 +54,7 @@ extern char *lakehouse_BuildSelectorJson(const char *sel);
  * ERRCODE_CONNECTION_EXCEPTION on failure — the FDW and the AM share the
  * same fail-fast contract (doc 03 §5).
  */
-extern ScanSession *lakehouse_OpenSession(LakehouseOptions *opts,
-										  const char *rte_selector);
+extern ScanSession * lakehouse_OpenSession(LakehouseOptions *opts,
+										   const char *rte_selector);
 
 #endif							/* LAKEHOUSE_H */

@@ -167,6 +167,14 @@ reject_misplaced_option(const char *defname, const char *object_kind,
 }
 
 
+#ifdef LAKEHOUSE_STOCK_FDW
+void
+_PG_init(void)
+{
+	lakehouse_fdw_plan_guc_init();
+}
+#endif
+
 PG_FUNCTION_INFO_V1(lakehouse_fdw_handler);
 
 PG_FUNCTION_INFO_V1(lakehouse_fdw_validator);
@@ -263,12 +271,7 @@ lakehouse_fdw_handler(PG_FUNCTION_ARGS)
 	 */
 	routine->AnalyzeForeignTable = lakehouse_AnalyzeForeignTable;
 
-	/*
-	 * Our reader is process-local (no shared connections), so every
-	 * foreign-table scan is parallel safe (slice 17, doc 06 §3). Without
-	 * this hook the planner disables parallel paths for foreign tables
-	 * entirely (allpaths.c set_rel_size).
-	 */
+	/* The FDW owns admission to parallel foreign scan paths. */
 	routine->IsForeignScanParallelSafe = lakehouse_IsForeignScanParallelSafe;
 
 	PG_RETURN_POINTER(routine);
