@@ -103,7 +103,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
         "catalog-damaged-publication": (500, "08000"),
         "catalog-unavailable": (503, "08000"),
     }
-    schema_refusals = ("historical-schema", "ambiguous-schema", "evolved-current-schema")
+    schema_refusals = ("ambiguous-schema", "unknown-pin-schema", "added-default-schema",
+                       "dropped-key-schema", "promoted-column-schema")
 
     with recorder(redirect_target) as forbidden:
         def catalog_response(method, path, _headers):
@@ -136,7 +137,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 if case == "storage-redirect":
                     return 307, [("Location", forbidden + metadata_path)], b""
                 if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip",
-                            "parquet-rename", "parquet-wrong-id", *schema_refusals):
+                            "parquet-rename", "parquet-wrong-id", "evolved-parquet-wrong-id",
+                            *schema_refusals):
                     body = json.loads(json.dumps(metadata))
                     if case == "changed-uuid":
                         body["table-uuid"] = str(uuid.uuid4())
@@ -153,20 +155,34 @@ def exercise(db, parent, child, prefix, route, enrolled):
                             field["name"] = "renamed_id"
                         else:
                             field["id"] = body["last-column-id"] + 1
-                    elif case in schema_refusals:
+                    elif case in (*schema_refusals, "evolved-parquet-wrong-id"):
                         old_id = body["current-schema-id"]
                         old_schema = next(schema for schema in body["schemas"]
                                           if schema["schema-id"] == old_id)
                         new_id = max(schema["schema-id"] for schema in body["schemas"]) + 1
-                        renamed_fields = [field | {"name": "renamed_id"} if field["name"] == "id" else field
-                                          for field in old_schema["fields"]]
-                        body["schemas"].append(old_schema | {"schema-id": new_id, "fields": renamed_fields})
+                        if case == "evolved-parquet-wrong-id":
+                            body["last-column-id"] += 1
+                            next(field for field in old_schema["fields"]
+                                 if field["name"] == "id")["id"] = body["last-column-id"]
+                        fields = [field | {"name": "renamed_id"} if field["name"] == "id" else field
+                                  for field in old_schema["fields"]]
+                        if case == "added-default-schema":
+                            body["last-column-id"] += 1
+                            fields.append({"name": "units", "id": body["last-column-id"],
+                                           "required": False, "type": "long", "initial-default": 9})
+                        elif case == "dropped-key-schema":
+                            fields = [field for field in fields if field["name"] != "seq"]
+                        elif case == "promoted-column-schema":
+                            fields = [field | {"type": "long"} if field["name"] == "seq" else field
+                                      for field in fields]
+                        body["schemas"].append(old_schema | {"schema-id": new_id, "fields": fields})
                         body["current-schema-id"] = new_id
-                        pinned = next(snap for snap in body["snapshots"] if snap["snapshot-id"] == child)
+                        tested_pin = parent if case == "evolved-parquet-wrong-id" else child
+                        pinned = next(snap for snap in body["snapshots"] if snap["snapshot-id"] == tested_pin)
                         if case == "ambiguous-schema":
                             pinned.pop("schema-id", None)
                         else:
-                            pinned["schema-id"] = old_id if case == "historical-schema" else new_id
+                            pinned["schema-id"] = new_id + 1 if case == "unknown-pin-schema" else new_id
                     else:
                         body["fixture-padding"] = padding
                     data = json.dumps(body).encode()
@@ -231,6 +247,13 @@ def exercise(db, parent, child, prefix, route, enrolled):
             sql(db, "SELECT id FROM child_rows", error="58030")
             print(json.dumps({"case": "parquet-field-id", "pin": child,
                               "renamed_rows": [20, 30], "missing_id": "58030"}), flush=True)
+
+            state["case"] = "evolved-parquet-wrong-id"
+            # The parent has no deletes, so COUNT can bypass the footer if
+            # it relies on the manifest alone.
+            sql(db, "SELECT count(*) FROM parent_rows", error="58030")
+            print(json.dumps({"case": "evolved-count-missing-field-id", "pin": parent,
+                              "sqlstate": "58030"}), flush=True)
 
             state["case"] = "warm-then-sibling"
             catalog_requests.clear()
@@ -574,6 +597,44 @@ def exercise_tenants(db, parent, child, sibling, primary, secondary, tls_root):
             assert a(who) == [login_a] and b(who) == [login_b]
 
 
+def exercise_evolved(db, table, child, history):
+    trino(f"ALTER TABLE {table} RENAME COLUMN id TO renamed_id")
+    trino(f"INSERT INTO {table} VALUES (20,5),(40,6)")
+    evolved = int(trino(history))
+    assert evolved != child
+    prefix, _, enrolled = catalog_identity(db)
+    md = enrolled["metadata"]
+    by_pin = {snapshot["snapshot-id"]: snapshot for snapshot in md["snapshots"]}
+    assert by_pin[child]["schema-id"] != by_pin[evolved]["schema-id"]
+
+    sql(db, f"""
+        CREATE SERVER evolved FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint 'http://127.0.0.1:8181/catalog', warehouse 'smoke',
+             s3_endpoint 'http://127.0.0.1:9000', s3_region 'us-east-1',
+             catalog_prefix '{prefix}', expected_table_uuid '{md['table-uuid']}',
+             storage_root '{md['location']}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER evolved OPTIONS
+            (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+        CREATE FOREIGN TABLE before_rename(seq integer, id bigint) SERVER evolved
+            OPTIONS (table '{db}.events', snapshot_id '{child}');
+        CREATE FOREIGN TABLE after_rename(renamed_id bigint, seq integer) SERVER evolved
+            OPTIONS (table '{db}.events', snapshot_id '{evolved}');
+    """)
+    for relation, pin, field, expected, count in (
+        ("before_rename", child, "id", "20|2\n30|4", "3"),
+        ("after_rename", evolved, "renamed_id", "20|2\n30|4\n20|5\n40|6", "5"),
+    ):
+        projection = f"{field}, seq"
+        predicate = f"WHERE {field} >= 20 ORDER BY seq"
+        actual = trino(f"SELECT {projection} FROM {table} FOR VERSION AS OF {pin} {predicate}")
+        assert actual.replace("\t", "|") == expected, (pin, actual)
+        actual = sql(db, f"SELECT {projection} FROM {relation} {predicate}")
+        assert actual == expected, (pin, actual)
+        assert sql(db, f"SELECT count(*) FROM {relation}") == count, pin
+    print(json.dumps({"case": "historical-schema-rename", "pins": [str(child), str(evolved)],
+                      "counts": [3, 5]}), flush=True)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the smoke requires Python assertions")
@@ -617,6 +678,7 @@ def main():
                 assert actual == expected, (source, pin, actual)
             exercise_tenants(db, parent, child, sibling, enrolled, catalog_identity(db, "events_old"),
                              args.tls_root_cert)
+            exercise_evolved(db, table, child, history)
             if args.tls_root_cert:
                 print(json.dumps({"check": "scoped_tls_scram", "refusals": ["hostname", "password", "cleartext"]}), flush=True)
         finally:

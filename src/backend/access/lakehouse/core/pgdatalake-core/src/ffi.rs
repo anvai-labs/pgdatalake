@@ -23,6 +23,7 @@ pub use publication_material::{
     PgDatalakeCredentialBytes, PgDatalakePublicationCredentialMaterial,
 };
 
+use crate::parquet::{IcebergFields, ScopedFieldMode, ScopedFields};
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{ReadBinding, ReadError, S3ReadRoot};
 use crate::scan::ScanPlan;
@@ -74,22 +75,32 @@ pub struct ScanSession {
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
-    scoped_field_ids: Option<crate::parquet::IcebergFields>,
+    scoped: Option<ScopedScan>,
     column_stats: std::collections::BTreeMap<i64, ColumnStat>,
     s3: S3Options,
     deletes: crate::parquet::LoadedDeletes,
-    read_root: Option<S3ReadRoot>,
+}
+
+struct ScopedScan {
+    root: S3ReadRoot,
+    mode: ScopedFieldMode,
+    fields: IcebergFields,
 }
 
 impl ScanSession {
-    fn from_plan(
+    fn from_read_plan(
         plan: ScanPlan,
         predicate: Option<&crate::scan::ScanPredicate>,
-        schema: &crate::catalog::metadata::Schema,
         s3: S3Options,
-        deletes: crate::parquet::LoadedDeletes,
-        read_root: Option<S3ReadRoot>,
-    ) -> Self {
+        schema: &crate::catalog::metadata::Schema,
+        bounds: Option<(S3ReadRoot, ScopedFieldMode)>,
+    ) -> Result<Self, ReadError> {
+        let deletes = crate::scan::load_row_deletes_with_root(
+            &plan,
+            Some(&s3),
+            schema,
+            bounds.as_ref().map(|(root, mode)| (root, *mode)),
+        )?;
         let mut column_stats: std::collections::BTreeMap<i64, ColumnStat> =
             std::collections::BTreeMap::new();
         for t in &plan.tasks {
@@ -116,7 +127,7 @@ impl ScanSession {
                 .all(|t| t.entry.data_file.value_counts.contains_key(&f.id));
             column_stat_slot(&mut column_stats, f.id).covered = covered;
         }
-        Self {
+        Ok(Self {
             predicate: predicate.cloned(),
             file_paths: plan
                 .tasks
@@ -129,33 +140,20 @@ impl ScanSession {
                 .iter()
                 .map(|f| CString::new(f.name.as_str()).unwrap_or_default())
                 .collect(),
-            scoped_field_ids: read_root.as_ref().map(|_| {
-                schema
+            scoped: bounds.map(|(root, mode)| ScopedScan {
+                root,
+                mode,
+                fields: schema
                     .fields
                     .iter()
                     .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
-                    .collect()
+                    .collect(),
             }),
             column_stats,
             plan,
             s3,
             deletes,
-            read_root,
-        }
-    }
-
-    fn from_read_plan(
-        plan: ScanPlan,
-        predicate: Option<&crate::scan::ScanPredicate>,
-        s3: S3Options,
-        schema: &crate::catalog::metadata::Schema,
-        read_root: Option<S3ReadRoot>,
-    ) -> Result<Self, ReadError> {
-        let deletes =
-            crate::scan::load_row_deletes_with_root(&plan, Some(&s3), schema, read_root.as_ref())?;
-        Ok(Self::from_plan(
-            plan, predicate, schema, s3, deletes, read_root,
-        ))
+        })
     }
 
     fn s3_options(&self) -> S3Options {
@@ -294,7 +292,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound(
                     .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
             )
         };
-        let (plan, s3, schema, read_root) = if let Some(binding) = unsafe { binding.as_ref() } {
+        let (plan, s3, schema, bounds) = if let Some(binding) = unsafe { binding.as_ref() } {
             if binding.catalog_prefix.is_null() || warehouse.is_empty() {
                 return Err(ReadError::unsupported(
                     "bound reads require warehouse and catalog prefix options",
@@ -315,14 +313,19 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound(
                 predicate.as_ref(),
                 selector.as_ref(),
             )?;
-            (bound.plan, bound.s3, bound.schema, Some(bound.root))
+            (
+                bound.plan,
+                bound.s3,
+                bound.schema,
+                Some((bound.root, bound.field_mode)),
+            )
         } else {
             let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
             let (plan, s3, schema) =
                 client.scan_table(&ns_levels, &table, predicate.as_ref(), selector.as_ref())?;
             (plan, s3, schema, None)
         };
-        ScanSession::from_read_plan(plan, predicate.as_ref(), s3, &schema, read_root)
+        ScanSession::from_read_plan(plan, predicate.as_ref(), s3, &schema, bounds)
     });
     let session = result.unwrap_or_else(|panic| {
         let msg = if let Some(s) = panic.downcast_ref::<&str>() {
@@ -403,6 +406,21 @@ pub unsafe extern "C" fn pg_datalake_scan_has_deletes(session: *mut ScanSession)
         Some(s) => !s.plan.delete_tasks.is_empty(),
         None => false,
     }
+}
+
+/// Manifest counts can serve COUNT only when no deletes or footer validation
+/// need a file read.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_manifest_count_safe(session: *mut ScanSession) -> bool {
+    unsafe { session.as_ref() }.is_some_and(|s| {
+        s.plan.delete_tasks.is_empty()
+            && s.scoped
+                .as_ref()
+                .is_none_or(|scope| scope.mode == ScopedFieldMode::Stable)
+    })
 }
 
 /// File path of task `idx` (stable for the session's lifetime); NULL when
@@ -680,9 +698,12 @@ pub unsafe extern "C" fn pg_datalake_rows_open(
             .map(|t| t.entry.data_file.file_path.as_str())
             .ok_or_else(|| format!("task {task_idx} out of range"))?
             .to_string();
-        let (io, key) =
-            crate::scan::open_read_object(&file_path, Some(&s.s3_options()), s.read_root.as_ref())
-                .map_err(|e| e.to_string())?;
+        let (io, key) = crate::scan::open_read_object(
+            &file_path,
+            Some(&s.s3_options()),
+            s.scoped.as_ref().map(|scope| &scope.root),
+        )
+        .map_err(|e| e.to_string())?;
         // slice 20: apply this task's delete set (position positions for the
         // file + sequence-applicable equality deletes)
         let task = s
@@ -717,7 +738,10 @@ pub unsafe extern "C" fn pg_datalake_rows_open(
             &projection,
             row_deletes,
             s.predicate.as_ref(),
-            s.scoped_field_ids.as_ref(),
+            s.scoped.as_ref().map(|scope| ScopedFields {
+                fields: &scope.fields,
+                mode: scope.mode,
+            }),
         )
         .map_err(|e| e.to_string())?;
         let column_names = rows

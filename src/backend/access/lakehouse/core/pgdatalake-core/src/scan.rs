@@ -7,8 +7,9 @@
 //! -> task list (ADDED + EXISTING entries; DELETED dropped). Partition and
 //! metrics pruning are the next slice; the FFI exposes this to the FDW.
 
-use crate::catalog::metadata::{IcebergType, SnapshotSelector, TableMetadata};
+use crate::catalog::metadata::{IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata};
 use crate::manifest::{parse_manifest, parse_manifest_list, ManifestEntry};
+use crate::parquet::{ScopedFieldMode, ScopedFields};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
 
@@ -443,16 +444,6 @@ pub fn plan_scan(
     s3: Option<&S3Options>,
     predicate: Option<&ScanPredicate>,
 ) -> Result<ScanPlan, StorageError> {
-    plan_scan_with_root(md, selector, s3, predicate, None)
-}
-
-pub(crate) fn plan_scan_with_root(
-    md: &TableMetadata,
-    selector: Option<&SnapshotSelector>,
-    s3: Option<&S3Options>,
-    predicate: Option<&ScanPredicate>,
-    bound_root: Option<&crate::read_binding::S3ReadRoot>,
-) -> Result<ScanPlan, StorageError> {
     let snapshot = match selector {
         Some(sel) => md.resolve_snapshot(sel).ok_or_else(|| {
             StorageError::NotFound(format!("time-travel selector {sel:?} matches no snapshot"))
@@ -478,14 +469,23 @@ pub(crate) fn plan_scan_with_root(
             }
         },
     };
+    plan_snapshot(md, snapshot, md.current_schema(), s3, predicate, None)
+}
 
+pub(crate) fn plan_snapshot(
+    md: &TableMetadata,
+    snapshot: &Snapshot,
+    schema: Option<&Schema>,
+    s3: Option<&S3Options>,
+    predicate: Option<&ScanPredicate>,
+    bound_root: Option<&crate::read_binding::S3ReadRoot>,
+) -> Result<ScanPlan, StorageError> {
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = open_read_object(&snapshot.manifest_list, s3, bound_root)?;
     let list_bytes = crate::cache::cached_get_bytes(&list_io, &list_key)?;
     let list_entries = parse_manifest_list(&list_bytes)?;
 
-    let schema = md.current_schema();
     // 13-review #4: with a predicate and no current schema (corrupt
     // metadata), planning errors loudly — a per-file `continue` here would
     // silently discard EVERY file and produce a plausible empty result.
@@ -611,7 +611,7 @@ pub(crate) fn plan_scan_with_root(
 
     Ok(ScanPlan {
         table_uuid: md.table_uuid,
-        schema_id: md.current_schema_id,
+        schema_id: schema.map_or(md.current_schema_id, |schema| schema.schema_id),
         default_spec_id: md.default_partition_spec_id.unwrap_or(0),
         snapshot_id: snapshot.snapshot_id,
         tasks,
@@ -640,17 +640,17 @@ pub(crate) fn load_row_deletes_with_root(
     plan: &ScanPlan,
     s3: Option<&S3Options>,
     schema: &crate::catalog::metadata::Schema,
-    bound_root: Option<&crate::read_binding::S3ReadRoot>,
+    read_scope: Option<(&crate::read_binding::S3ReadRoot, ScopedFieldMode)>,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
-    load_row_deletes_from_files(plan, schema, bound_root.is_some(), |path| {
-        open_read_object(path, s3, bound_root)
+    load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
+        open_read_object(path, s3, read_scope.map(|(root, _)| root))
     })
 }
 
 fn load_row_deletes_from_files(
     plan: &ScanPlan,
     schema: &crate::catalog::metadata::Schema,
-    bind_field_ids: bool,
+    field_mode: Option<ScopedFieldMode>,
     open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
     use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
@@ -681,7 +681,7 @@ fn load_row_deletes_from_files(
             crate::manifest::DataContent::PositionDeletes => {
                 // Iceberg's reserved IDs identify these columns independently
                 // of table fields and the optional deleted-row payload.
-                let fields = bind_field_ids.then(|| {
+                let fields = field_mode.map(|_| {
                     BTreeMap::from([
                         ("file_path".into(), (2_147_483_546, IcebergType::String)),
                         ("pos".into(), (2_147_483_545, IcebergType::Long)),
@@ -690,7 +690,10 @@ fn load_row_deletes_from_files(
                 let mut rows = crate::parquet::ParquetRows::open_eager_with_field_ids(
                     &io,
                     &key,
-                    fields.as_ref(),
+                    fields.as_ref().map(|fields| ScopedFields {
+                        fields,
+                        mode: ScopedFieldMode::Stable,
+                    }),
                 )?;
                 let names = rows.column_names().to_vec();
                 let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
@@ -740,7 +743,7 @@ fn load_row_deletes_from_files(
                     .equality_ids
                     .as_ref()
                     .filter(|ids| !ids.is_empty());
-                if ids.is_none() && bind_field_ids {
+                if ids.is_none() && field_mode.is_some() {
                     return Err(StorageError::Decode(format!(
                         "equality delete file {} has no equality_ids",
                         t.entry.data_file.file_path
@@ -756,31 +759,35 @@ fn load_row_deletes_from_files(
                                 "equality delete file {}: equality_id {} is not in the table schema",
                                 t.entry.data_file.file_path, id
                             )))?;
-                        Ok((field.name.as_str(), field.id, &field.r#type))
+                        Ok(field)
                     }).collect::<Result<Vec<_>, StorageError>>()
                 }).transpose()?;
-                let fields = keys.as_ref().filter(|_| bind_field_ids).map(|keys| {
+                let fields = keys.as_ref().filter(|_| field_mode.is_some()).map(|keys| {
                     keys.iter()
-                        .map(|(name, id, ty)| ((*name).to_owned(), (*id, (*ty).clone())))
+                        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
                         .collect()
                 });
                 let mut rows = crate::parquet::ParquetRows::open_eager_with_field_ids(
                     &io,
                     &key,
-                    fields.as_ref(),
+                    fields
+                        .as_ref()
+                        .zip(field_mode)
+                        .map(|(fields, mode)| ScopedFields { fields, mode }),
                 )?;
                 let names = rows.column_names();
                 let key_cols = match keys {
                     Some(keys) => keys
                         .into_iter()
-                        .map(|(name, id, _)| {
+                        .map(|field| {
+                            let name = &field.name;
                             let index = names.iter().position(|n| n == name).ok_or_else(|| {
                                 StorageError::Decode(format!(
                                     "equality delete file {}: projected column {} ({}) missing",
-                                    t.entry.data_file.file_path, id, name
+                                    t.entry.data_file.file_path, field.id, name
                                 ))
                             })?;
-                            Ok((index, name.to_owned()))
+                            Ok((index, name.clone()))
                         })
                         .collect::<Result<Vec<_>, StorageError>>()?,
                     // Legacy unscoped manifests can still use their all-column key.
@@ -2557,8 +2564,8 @@ mod eq_delete_binding_tests {
             ],
         };
 
-        // Data uses the old spelling for ID 1 and reuses the current name
-        // `id` for an unrelated column. Both file types share the collision.
+        // The data file reorders the columns, uses the old spelling for ID 1
+        // and reuses `id` for an unrelated column. Both file types share the collision.
         {
             use arrow::array::{Int64Array, StringArray};
             use arrow::datatypes::{DataType, Field as AF, Schema as ArrowSchema};
@@ -2566,11 +2573,11 @@ mod eq_delete_binding_tests {
             use std::sync::Arc;
             std::fs::create_dir_all(dir.path().join("data")).unwrap();
             let aschema = ArrowSchema::new(vec![
-                AF::new("old_id", DataType::Int64, false).with_metadata(
-                    std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
-                ),
                 AF::new("region", DataType::Utf8, false).with_metadata(
                     std::collections::HashMap::from([("PARQUET:field_id".into(), "2".into())]),
+                ),
+                AF::new("old_id", DataType::Int64, false).with_metadata(
+                    std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
                 ),
                 AF::new("id", DataType::Int64, false).with_metadata(
                     std::collections::HashMap::from([("PARQUET:field_id".into(), "3".into())]),
@@ -2579,8 +2586,8 @@ mod eq_delete_binding_tests {
             let batch = RecordBatch::try_new(
                 Arc::new(aschema),
                 vec![
-                    Arc::new(Int64Array::from(vec![1, 2])),
                     Arc::new(StringArray::from(vec!["discarded", "kept"])),
+                    Arc::new(Int64Array::from(vec![1, 2])),
                     Arc::new(Int64Array::from(vec![2, 3])),
                 ],
             )
@@ -2780,37 +2787,42 @@ mod eq_delete_binding_tests {
         );
 
         // load deletes with the schema: key binds to [id] via equality_ids
-        let scoped_load = |plan: &ScanPlan, schema: &Schema| {
-            load_row_deletes_from_files(plan, schema, true, |path| open_for(path, None))
+        let scoped_load = |plan: &ScanPlan, schema: &Schema, mode| {
+            load_row_deletes_from_files(plan, schema, Some(mode), |path| open_for(path, None))
         };
-        let loaded = scoped_load(&plan, &schema).unwrap();
-        assert_eq!(loaded.equality.len(), 1);
-        let m = &loaded.equality[0];
-        assert_eq!(m.columns, vec!["id"], "extra non-key column excluded");
-        assert_eq!(m.values, vec![CellValue::Int64(1)]);
 
         // Exercise the internal key projection with the key absent from SQL output.
         let (dio, dkey) = open_for(&plan.tasks[0].entry.data_file.file_path, None).unwrap();
-        let rd = loaded
-            .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
-            .unwrap();
         let fields = schema
             .fields
             .iter()
             .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
             .collect();
-        let mut rows = crate::parquet::ParquetRows::open_with_field_ids(
-            &dio,
-            &dkey,
-            &["region"],
-            rd,
-            None,
-            Some(&fields),
-        )
-        .unwrap();
-        assert!(rows.next());
-        assert_eq!(rows.value(0), CellValue::Str("kept".into()));
-        assert!(!rows.next());
+        for mode in [ScopedFieldMode::Stable, ScopedFieldMode::Evolved] {
+            let loaded = scoped_load(&plan, &schema, mode).unwrap();
+            assert_eq!(loaded.equality.len(), 1);
+            let key = &loaded.equality[0];
+            assert_eq!(key.columns, vec!["id"], "extra non-key column excluded");
+            assert_eq!(key.values, vec![CellValue::Int64(1)]);
+            let rd = loaded
+                .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
+                .unwrap();
+            let mut rows = crate::parquet::ParquetRows::open_with_field_ids(
+                &dio,
+                &dkey,
+                &["region"],
+                rd,
+                None,
+                Some(ScopedFields {
+                    fields: &fields,
+                    mode,
+                }),
+            )
+            .unwrap();
+            assert!(rows.next());
+            assert_eq!(rows.value(0), CellValue::Str("kept".into()));
+            assert!(!rows.next());
+        }
         let legacy_rows = legacy
             .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
             .unwrap();
@@ -2832,7 +2844,7 @@ mod eq_delete_binding_tests {
             m.fields[0].id = 99; // schema no longer knows id 1
             m
         };
-        let err = scoped_load(&plan, &md_bad_schema).unwrap_err();
+        let err = scoped_load(&plan, &md_bad_schema, ScopedFieldMode::Evolved).unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(ref m) if m.contains("not in the table schema")),
             "{err}"
@@ -2859,7 +2871,7 @@ mod eq_delete_binding_tests {
         let mut bad_plan = plan;
         bad_plan.delete_tasks[0].entry.data_file.file_path =
             format!("{location}/data/bad-eq.parquet");
-        let err = scoped_load(&bad_plan, &schema).unwrap_err();
+        let err = scoped_load(&bad_plan, &schema, ScopedFieldMode::Stable).unwrap_err();
         assert!(err.to_string().contains("unsupported type"), "{err}");
 
         let array = std::sync::Arc::new(arrow::array::StringArray::from(vec!["1"]));
@@ -2881,7 +2893,7 @@ mod eq_delete_binding_tests {
         writer.close().unwrap();
         bad_plan.delete_tasks[0].entry.data_file.file_path =
             format!("{location}/data/wrong-type.parquet");
-        let err = scoped_load(&bad_plan, &schema).unwrap_err();
+        let err = scoped_load(&bad_plan, &schema, ScopedFieldMode::Stable).unwrap_err();
         assert!(
             err.to_string().contains("incompatible physical type"),
             "{err}"

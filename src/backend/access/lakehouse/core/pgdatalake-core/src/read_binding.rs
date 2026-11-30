@@ -1,9 +1,15 @@
 //! One explicitly enrolled, exact-pin Iceberg v2 read over REST and S3.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
-use crate::catalog::metadata::{FormatVersion, Schema, SnapshotSelector, TableMetadata};
+use crate::catalog::metadata::{
+    FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
+};
 use crate::catalog::rest::{RestCatalog, RestError, StaticToken};
+use crate::parquet::ScopedFieldMode;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{fetch_metadata_bounded, Location, S3Options, StorageError, StorageIo};
 
@@ -181,6 +187,87 @@ pub(crate) struct BoundSnapshotPlan {
     pub(crate) s3: S3Options,
     pub(crate) schema: Schema,
     pub(crate) root: S3ReadRoot,
+    pub(crate) field_mode: ScopedFieldMode,
+}
+
+fn fields_by_id(schema: &Schema) -> Result<BTreeMap<i64, (&IcebergType, bool)>, ReadError> {
+    let mut names = BTreeSet::new();
+    let mut fields = BTreeMap::new();
+    for field in &schema.fields {
+        if field.name.is_empty()
+            || field.name.contains('\0')
+            || !names.insert(&field.name)
+            || fields
+                .insert(field.id, (&field.r#type, field.required))
+                .is_some()
+        {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadUnavailable,
+                "enrolled schema has ambiguous logical field names or IDs".into(),
+            ));
+        }
+    }
+    Ok(fields)
+}
+
+fn snapshot_schema<'a>(
+    md: &'a TableMetadata,
+    snapshot: &Snapshot,
+) -> Result<&'a Schema, ReadError> {
+    let mut schemas = BTreeMap::new();
+    for schema in &md.schemas {
+        if schemas.insert(schema.schema_id, schema).is_some() {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadUnavailable,
+                "enrolled table has duplicate schema IDs".into(),
+            ));
+        }
+    }
+    let current = schemas.get(&md.current_schema_id).copied().ok_or_else(|| {
+        ReadError(
+            PgDatalakeReadStatus::ReadUnavailable,
+            "enrolled table has no unique current schema".into(),
+        )
+    })?;
+    if schemas.len() == 1 && snapshot.schema_id.is_none() {
+        fields_by_id(current)?;
+        return Ok(current);
+    }
+    let selected = snapshot
+        .schema_id
+        .and_then(|id| schemas.get(&id).copied())
+        .ok_or_else(|| ReadError::unsupported("bound reads require a known snapshot schema ID"))?;
+    let expected = fields_by_id(selected)?;
+    if schemas.len() > 1 {
+        if expected.is_empty()
+            || expected.iter().any(|(id, (ty, _))| {
+                *id <= 0
+                    || i32::try_from(*id).is_err()
+                    || !matches!(
+                        ty,
+                        IcebergType::Boolean
+                            | IcebergType::Int
+                            | IcebergType::Long
+                            | IcebergType::String
+                    )
+            })
+        {
+            return Err(ReadError::unsupported(
+                "evolved bound reads require supported top-level fields",
+            ));
+        }
+        // Any file in this snapshot may have been written with another
+        // schema. A rename or reorder can preserve every physical key.
+        // Added, dropped, or promoted fields need separate read semantics.
+        for historical in schemas.values() {
+            if fields_by_id(historical)? != expected {
+                return Err(ReadError::unsupported(
+                    "evolved bound reads require identical field IDs, types and requiredness",
+                ));
+            }
+        }
+    }
+    Ok(selected)
 }
 
 impl BoundReadObservation {
@@ -200,44 +287,16 @@ impl BoundReadObservation {
                 "requested snapshot is absent from the enrolled table".into(),
             )
         })?;
-        let mut schemas = md
-            .schemas
-            .iter()
-            .filter(|s| s.schema_id == md.current_schema_id);
-        let schema = schemas
-            .next()
-            .filter(|_| schemas.next().is_none())
-            .ok_or_else(|| {
-                ReadError(
-                    PgDatalakeReadStatus::ReadUnavailable,
-                    "enrolled table has no unique current schema".into(),
-                )
-            })?;
-        // A snapshot's schema ID does not identify the schema of every file it
-        // references. Physical field binding alone cannot choose the historical
-        // logical schema or supply defaults for fields missing from older files.
-        if md.schemas.len() != 1 || snapshot.schema_id.is_some_and(|id| id != schema.schema_id) {
-            return Err(ReadError::unsupported(
-                "bound reads require a stable Iceberg schema",
-            ));
-        }
-        let mut field_names = BTreeSet::new();
-        let mut field_ids = BTreeSet::new();
-        if schema.fields.iter().any(|field| {
-            field.name.is_empty()
-                || field.name.contains('\0')
-                || !field_names.insert(&field.name)
-                || !field_ids.insert(field.id)
-        }) {
-            return Err(ReadError(
-                PgDatalakeReadStatus::ReadUnavailable,
-                "enrolled schema has ambiguous logical field names or IDs".into(),
-            ));
-        }
-        let selector = SnapshotSelector::Id { value: snapshot_id };
-        let plan = crate::scan::plan_scan_with_root(
+        let schema = snapshot_schema(md, snapshot)?;
+        let field_mode = if md.schemas.len() > 1 {
+            ScopedFieldMode::Evolved
+        } else {
+            ScopedFieldMode::Stable
+        };
+        let plan = crate::scan::plan_snapshot(
             md,
-            Some(&selector),
+            snapshot,
+            Some(schema),
             Some(&self.s3),
             predicate,
             Some(&self.root),
@@ -248,6 +307,7 @@ impl BoundReadObservation {
             s3: self.s3,
             schema,
             root: self.root,
+            field_mode,
         })
     }
 }
@@ -461,12 +521,21 @@ mod tests {
                 "format-version": 2,
                 "table-uuid": UUID,
                 "location": ROOT,
-                "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-                "current-schema-id": 0,
+                "schemas": [
+                    {"type": "struct", "schema-id": 0, "fields": [
+                        {"id": 1, "name": "old_id", "required": true, "type": "long"},
+                        {"id": 2, "name": "label", "required": false, "type": "string"}
+                    ]},
+                    {"type": "struct", "schema-id": 1, "fields": [
+                        {"id": 2, "name": "label", "required": false, "type": "string"},
+                        {"id": 1, "name": "new_id", "required": true, "type": "long"}
+                    ]}
+                ],
+                "current-schema-id": 1,
                 "current-snapshot-id": PIN+1,
                 "snapshots": [
-                    {"snapshot-id": PIN, "timestamp-ms": 1000, "manifest-list": format!("{ROOT}/metadata/retained.avro")},
-                    {"snapshot-id": PIN+1, "timestamp-ms": 1001, "manifest-list": format!("{ROOT}/metadata/current.avro")}
+                    {"snapshot-id": PIN, "schema-id": 0, "timestamp-ms": 1000, "manifest-list": format!("{ROOT}/metadata/retained.avro")},
+                    {"snapshot-id": PIN+1, "schema-id": 1, "timestamp-ms": 1001, "manifest-list": format!("{ROOT}/metadata/current.avro")}
                 ]
             })
             .to_string();
@@ -520,9 +589,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observation.metadata().current_snapshot_id, Some(PIN + 1));
-        let plan = observation.plan_snapshot(PIN, None).unwrap().plan;
-        assert_eq!(plan.snapshot_id, PIN);
-        assert!(plan.tasks.is_empty() && plan.delete_tasks.is_empty());
+        let planned = observation.plan_snapshot(PIN, None).unwrap();
+        assert_eq!(planned.plan.snapshot_id, PIN);
+        assert_eq!(planned.plan.schema_id, 0);
+        assert_eq!(planned.schema.fields[0].name, "old_id");
+        assert_eq!(planned.schema.fields[1].name, "label");
+        assert!(planned.plan.tasks.is_empty() && planned.plan.delete_tasks.is_empty());
         worker.join().unwrap();
     }
 

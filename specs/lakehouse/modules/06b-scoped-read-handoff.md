@@ -35,20 +35,19 @@ yields `08000`. The client uses the enrolled route once and discards pointers
 in error bodies. A missing pin remains `22023` after a successful table
 observation. A new statement after recovery resolves the same configured pin.
 
-The same observation supplies the chosen snapshot, manifest list and
-current schema. The scoped planner uses the current schema. Parquet
-projection binds physical field IDs when present and uses names for the
-legacy fully untagged case. Require one schema in the observation. If
-the snapshot carries a `schema-id`, it must equal `current-schema-id`.
-Accept the optional ID's omission under that single-schema profile. An
-observation with multiple schemas returns `0A000` even when the selected
-snapshot declares the current schema. Its manifest can still refer to data
-written under an older schema. Refuse these cases before manifest, data or
-delete requests. A missing or duplicate current schema returns `08000` on
-the scoped FDW. The physical binding handles matching IDs across file
-spellings. Historical logical projection, nullable defaults and dropped
-delete keys need separate qualification. Managed cuts also require explicit
-matching IDs for the snapshot and enrolled schema. [Iceberg snapshot fields](https://iceberg.apache.org/spec/#snapshots) · [Managed visibility](03-managed-visibility.md)
+The same observation supplies the chosen snapshot, manifest list and logical
+schema. A single-schema observation accepts a snapshot that omits `schema-id`
+and allows the legacy Parquet name lookup for fully untagged files. With schema
+history, the snapshot must identify a known schema. The planner admits
+top-level rename and reorder when each retained schema has the same IDs,
+requiredness and supported types, since the manifest can contain files written
+under different schemas. Failure to prove compatibility returns `0A000`
+before manifest access. A missing current schema, duplicate schema IDs, or
+ambiguous logical field names or IDs return `08000`. The evolved profile uses
+the selected schema for projection, pruning and delete keys and requires
+physical IDs and exact types in Parquet. A data file open failure returns
+`58030`. Managed cuts require a single schema and explicit matching IDs for
+the snapshot and enrollment. [Iceberg snapshot fields](https://iceberg.apache.org/spec/#snapshots) · [Managed visibility](03-managed-visibility.md)
 
 A malformed, oversized or stalled catalog response stops before any storage
 request. A metadata object that exceeds its wire or gzip budget stops before
@@ -60,13 +59,11 @@ The native CI fixture runs on stock PostgreSQL and the fork. It creates two v2 t
 
 The same fixture remaps each role in turn to the other root’s valid S3 key. Each statement returns `08000` after one SeaweedFS HTTP 403 on its own enrolled metadata object. The recorder forwards the original SigV4 request and independently counts requests and fetched bytes. Switching to the replacement mapping reads the original pin and multiplicity using the replacement key, both in the warm backend and on a fresh connection. Dropping the mapping yields `42704` with zero catalog or storage requests for the affected prepared plans. The other role still reads its own pinned rows.
 
-The schema counterexample keeps the chosen pin and manifest unchanged while
-advancing the observed current schema with a renamed field. The preceding
-stock binary returned the data rows after the metadata change. The admission
-test requires `0A000` and one metadata GET for three cases with two schemas.
-The snapshot declares the old schema, omits its schema ID, or declares the
-new current schema while retaining the same data files. The original
-metadata and typed row multiset remain the positive control.
+The schema fixture requires `0A000` and one metadata GET when a pin omits its
+schema ID, identifies an unknown schema, or observes an added field with a
+default, a dropped field or a type promotion. It also compares real Trino
+rows before and after a rename and append. The newer snapshot contains both
+old and new Parquet spellings and retains the earlier position delete.
 
 The catalog recorder tests the mapped token and allowed route and uses live Lakekeeper responses. The fixture exercises provider prefix policy, SQL mapping rotation and revocation in a disposable, self-hosted profile. Service-issued grant generations and authenticated Lakekeeper, hosted login and cloud IAM qualification remain release gates. [Scoped read fixture](../../../src/test/lakehouse/fixtures/scoped-read-check.py)
 
@@ -97,3 +94,7 @@ The provider model starts with direct access to the fixture grant and a cold cat
 3. An allowed canary compares exact parent `[10,20,20,30]` and child `[10,20,30]` with an independent reader. Alias the catalog name to another UUID, expire the requested pin, rotate credentials and stall the catalog. Require the named refusals, no implicit latest-snapshot retry and zero forbidden calls. Report any in-flight query separately. A revocation boundary for a new statement does not retroactively retract rows already delivered. Alongside stage, case ID and version, record cache state, permitted and forbidden request counts, bytes, rows, durations and sample count. Repeat per real cloud profile. [Storage scoping](09-cloud-profiles.md) · [Operator handoff](10-downstream-handoff.md)
 
 S2 unblocks a live pinned-reader admission test. Managed publication, writer failover and COUNT optimization can proceed on their own contracts. Passing the v1 model gives no permission to expose a route or advertise a latency target.
+
+## Superseded
+
+- 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.
