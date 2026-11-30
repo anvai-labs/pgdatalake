@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -11,7 +12,7 @@ import platform
 import shlex
 import subprocess
 import time
-from threading import Thread
+from threading import Event, Thread
 from urllib.request import Request, urlopen
 import uuid
 
@@ -138,6 +139,100 @@ def check_scan_measurement_settings(db):
     assert counters["off"] == [0, 0, 0], counters
     assert counters["on"][1] > 0 and counters["on"][2] > 0, counters
     print(f"Plain-scan block cache counters {counters}", flush=True)
+
+
+def check_inflight_object_cancel(db, pin, method):
+    entered, release, expired = Event(), Event(), Event()
+    stalled = []
+
+    class ObjectStore(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.relay()
+
+        def do_HEAD(self):
+            self.relay()
+
+        def relay(self):
+            conn = HTTPConnection("localhost:9000", timeout=5)
+            try:
+                conn.request(self.command, self.path, headers=dict(self.headers))
+                upstream = conn.getresponse()
+                body = upstream.read()
+                hold = (not entered.is_set() and self.command == method
+                        and self.path.split("?", 1)[0].endswith(".parquet")
+                        and upstream.status == (200 if method == "HEAD" else 206))
+                def hold_reply():
+                    stalled.append(self.path)
+                    entered.set()
+                    if not release.wait(5):
+                        expired.set()
+                if hold and method == "HEAD":
+                    hold_reply()
+                self.send_response(upstream.status)
+                for name, value in upstream.getheaders():
+                    if name.lower() not in ("connection", "transfer-encoding"):
+                        self.send_header(name, value)
+                self.end_headers()
+                if hold and method == "GET":
+                    hold_reply()
+                if self.command == "GET":
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                conn.close()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ObjectStore) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            app = f"{db}_object_cancel_{method.lower()}"
+            with subprocess.Popen(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=os.environ | {"PGAPPNAME": app},
+            ) as psql:
+                try:
+                    psql.stdin.write(rf"""
+                        SET client_min_messages = debug1;
+                        BEGIN;
+                        ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{server.server_port}');
+                        SELECT pg_backend_pid();
+                        SAVEPOINT before_read;
+                        \set ON_ERROR_STOP off
+                        SELECT array_agg(id ORDER BY id) FROM old_rows;
+                        \echo :SQLSTATE
+                        \set ON_ERROR_STOP on
+                        ROLLBACK TO before_read;
+                        SELECT pg_backend_pid();
+                        SELECT array_agg(id ORDER BY id) FROM old_rows;
+                        ROLLBACK;
+                    """)
+                    psql.stdin.close()
+                    psql.stdin = None
+                    assert entered.wait(10), f"no stalled Parquet {method} request"
+                    pid = int(sql(db, f"SELECT pid FROM pg_stat_activity WHERE application_name = '{app}'"))
+                    start = time.monotonic()
+                    assert sql(db, f"SELECT pg_cancel_backend({pid})") == "t"
+                    stdout, stderr = psql.communicate(timeout=12)
+                    elapsed_ms = (time.monotonic() - start) * 1000
+                    assert psql.returncode == 0, stderr
+                    assert stdout.splitlines() == [str(pid), "57014", str(pid), "{10,20,20,30}"], stdout
+                    assert not expired.is_set(), f"cancellation waited for held {method} after {elapsed_ms:.1f} ms"
+                    assert len(stalled) == 1 and "during context reset" in stderr, (stalled, stderr)
+                finally:
+                    release.set()
+                    if psql.poll() is None:
+                        psql.kill()
+        finally:
+            server.shutdown()
+            thread.join()
+    print(json.dumps({"case": "inflight-object-cancel", "method": method, "pin": str(pin),
+                      "cancel_and_retry_ms": round(elapsed_ms, 1), "stalled_requests": len(stalled),
+                      "sqlstate": "57014", "retry_rows": [10, 20, 20, 30]}), flush=True)
 
 
 @contextmanager
@@ -285,6 +380,8 @@ def main():
             """)
             check_scan_measurement_settings(db)
             check_scan_abort_cleanup(db)
+            for method in ("HEAD", "GET"):
+                check_inflight_object_cancel(db, parent, method)
             # Keep the PG session and generic plan alive across a real external commit.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""

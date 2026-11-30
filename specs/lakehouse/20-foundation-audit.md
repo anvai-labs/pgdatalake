@@ -23,7 +23,7 @@ reflect different sequences in this history.
 | Milestone and specification coverage | Observed implementation and progress | Missing acceptance or work |
 | --- | --- | --- |
 | **M0 Build and boundaries** · 00, 01, 10, 11 and 12 | **Complete for the foundation.** C assertion build, stock PGXS package, Rust CI and a shared C source guard. The typed C/Rust batch boundary supports both packages. Fork-only TableAM grammar and SQL remain separately qualified. | Maintain fresh-install and upgrade receipts from every supported predecessor. Verify signed release artifact provenance before a hosted rollout. |
-| **M1 Published reads** · 02–06, 09, 13, 14 and modules 01, 02, 06 | **Local pilot qualified.** Stock PG19.0 reads pinned Iceberg v2 with Lakekeeper and S3-compatible storage. Stock CI compares to Trino through position deletes and schema-only restore. Fork and Rust fixtures cover more combinations, including v3 DV reads. The stock package is serial. | Apply this audit's cache authorization and planning repairs. Establish shared FDW error and cancellation cleanup, per-execution resource bounds and supported delete/schema combinations at the chosen release SHA. Run the hosted isolation and external TLS gate on the selected deployment. |
+| **M1 Published reads** · 02–06, 09, 13, 14 and modules 01, 02, 06 | **Local pilot qualified.** Stock PG19.0 reads pinned Iceberg v2 with Lakekeeper and S3-compatible storage. Stock CI compares to Trino through position deletes and schema-only restore. Fork and Rust fixtures cover more combinations, including v3 DV reads. #100 merged cache authorization, local serving estimates, serial snapshot admission and FDW abort cleanup. | Bound blocked provider waits, per-execution resources and supported delete/schema combinations at the chosen release SHA. Run the hosted isolation and external TLS gate on the selected deployment. |
 | **M2 Managed append and COW** · 07, 15, 17, 18 and modules 03–05 | **Core join qualified on the fixture.** PostgreSQL WAL-backed capture, exact send admission, one-shot dispatch and lookup-only recovery survive the reply-loss drill. Bound scans serve the compatible cut and retain it on rescan. The fixture covers held RR and RC cases. Eligible bound COUNT and typed foreground flush landed. Direct COW has a separately qualified profile. | Complete effective-role admission, supported portal retention, production scheduler and provider credential lifecycle. Establish backlog and restart SLOs, promoted-primary recovery, and authorized user-facing receipts. Keep write-mode qualifications specific to each path. |
 | **M3 Semantics, interoperability and governed reads** · 05–07, 09, 14, 16 and modules 06c, 09, 09a | **Partial.** Exact pins, prepared-execution refresh, time-travel deparse and restore exist. Local scan and publication cases qualify parts of the isolation contract. Governed scope and result-reuse checks have contract fixtures. | Establish supported isolation, mixed-delete and evolution matrices. Add each production catalog, ADLS and GCS transport with independent identity and cancellation tests. Prove one live governed row and column policy before BI reuse. |
 | **M4 Maintenance, scalability and observability** · 08, 10, 15, 16, 19 and modules 02a, 08 | **Partial.** Query, table and column telemetry, cache counters, conditional pruning, sampling and two correlated-aggregate rewrites exist. The performance runner can retain DNF results. Local read-node qualification reached four pods under controlled workloads. | Close cancellation and memory accounting, retention-aware expiry and compaction, telemetry attribution and ingest pressure. Qualify the complete pinned comparison and the seven-day mixed-load soak. Fleet capacity needs sustained load with useful completion and cost. |
@@ -72,14 +72,19 @@ zero object requests after catalog refusal. The audit candidate now
 builds on that revision. [Merged CI](https://github.com/anvai-labs/pgdatalake/actions/runs/46040291970) ·
 [Scoped lookup spec](modules/06b-scoped-read-handoff.md)
 
-The candidate owns ordinary FDW sessions and row readers through the
+Public #100 merged at `d929bdfa9af`. Its tested tree includes the scoped
+historical schema work from #104 and exactly matches the merged tree.
+[Hosted CI](https://github.com/anvai-labs/pgdatalake/actions/runs/46522266104)
+
+#100 owns ordinary FDW sessions and row readers through the
 executor memory context. The pre-fix fixture observed `22012` and
 `57014` without the reset cleanup. Stock PG19 and the fork each released
 the two open handles on both error paths and returned `[10,20,20,30]`
 on both same-backend retries. The rebased Rust suite passed 179 tests
-with one manual benchmark ignored. The remaining reader work covers
-blocked provider waits, a shared immutable work description and worker
-memory and request budgets.
+with one manual benchmark ignored. The follow-up separates held FDW task
+object reads from catalog and planning waits. The shared immutable work
+description and worker memory and request budgets remain requirements
+for parallel admission.
 [FDW ownership and regression](modules/02-iceberg-reader.md#fdw-scan-ownership)
 
 ## Gantt planning view
