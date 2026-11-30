@@ -167,6 +167,14 @@ reject_misplaced_option(const char *defname, const char *object_kind,
 }
 
 
+#ifdef LAKEHOUSE_STOCK_FDW
+void
+_PG_init(void)
+{
+	lakehouse_fdw_plan_guc_init();
+}
+#endif
+
 PG_FUNCTION_INFO_V1(lakehouse_fdw_handler);
 
 PG_FUNCTION_INFO_V1(lakehouse_fdw_validator);

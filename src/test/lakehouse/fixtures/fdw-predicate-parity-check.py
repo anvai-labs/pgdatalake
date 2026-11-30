@@ -10,6 +10,31 @@ from publication_fixture import sql
 trino = importlib.import_module("bound-publication-restart").trino
 
 
+def check_block_cache(db):
+    # Load the shared library before looking at pg_settings. SET alone can
+    # accept an unregistered custom GUC as a placeholder.
+    registered = sql(db, """
+        DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+        SELECT name FROM pg_settings
+        WHERE name IN ('lakehouse.cache_enabled', 'lakehouse.rowgroup_pruning')
+        ORDER BY name;
+    """).splitlines()
+    assert registered == ["lakehouse.cache_enabled", "lakehouse.rowgroup_pruning"], registered
+
+    cache = {}
+    for setting in ("off", "on"):
+        plan = json.loads(sql(db, f"""
+            SET lakehouse.cache_enabled = {setting};
+            EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM pinned;
+        """))[0]["Plan"]
+        cache[setting] = [plan["Iceberg cache " + field]
+                          for field in ("hits", "misses", "fetched bytes")]
+        assert plan["Actual Rows"] == 4, plan
+    assert cache["off"] == [0, 0, 0], cache
+    assert cache["on"][1] > 0 and cache["on"][2] > 0, cache
+    return cache
+
+
 def check_sparse_file(db):
     table = f"iceberg.{db}.sparse"
     trino(f"CREATE TABLE {table} (id bigint, seq bigint) WITH (format_version = 2)")
@@ -81,6 +106,7 @@ def main():
                 print(json.dumps({"case": "fdw-predicate-parity", "pin": str(pin),
                                   "server_version_num": sql(name, "SHOW server_version_num"),
                                   "pruning_off": reference, "pruning_on": actual,
+                                  "block_cache": check_block_cache(name),
                                   "sparse": check_sparse_file(name)}))
             finally:
                 sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")

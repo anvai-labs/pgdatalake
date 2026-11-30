@@ -392,6 +392,12 @@ and oversized entries before making a cache copy. Capacity accounts for
 resident payload bytes. Key and entry overhead and eviction cost still
 need a separate process memory and latency budget.
 
+Both stock and fork FDW register `lakehouse.cache_enabled`. Off bypasses
+lookups, fills, and counters for whole objects and ranges. Existing
+entries stay in memory. The per-open Parquet read window, connection
+reuse, operating system caches, and provider caches are independent.
+Record origin requests outside the extension when comparing modes.
+
 Reuse a client within an authorized execution when the provider and object
 scope match. Cross-execution or disk reuse requires an independently
 approved authorization epoch, invalidation on provider policy changes,
@@ -402,10 +408,11 @@ to the service identity.
 
 ### 6.3 Layer 2: metadata cache
 
-Catalog metadata.json / manifest lists / manifests per snapshot-id
-(immutable per snapshot) — same law as 6.2. Today every scan re-GETs
-them (13-review perf #1's EXPLAIN GETs); the cache makes repeated
-EXPLAIN/LIMIT genuinely GET-free under the default policy.
+Catalog metadata.json, manifest lists, and manifests use the immutable
+byte cache described in §6.2. A statement that opens a new remote handle
+can fetch those same bytes again at the same snapshot. Plain EXPLAIN
+and LIMIT 0 have a separate zero-origin qualification gate for the
+local-planning path.
 
 ### 6.3a Layer 2a: parquet page indexes + bloom filters through the same cache (parquet ≥ 60)
 
@@ -419,14 +426,14 @@ zero new mechanism. Alignment:
 
 | Capability (parquet 60/60.1) | Fork slice | Notes |
 |---|---|---|
-| Ranged `ChunkReader` over the BlockCache — footer + column-chunk reads fetch ranges, not whole files | **P0b** (next) | the 13-review perf #1 fix; cache-backed so EXPLAIN is genuinely GET-free |
+| Ranged `ChunkReader` over the BlockCache — footer + column-chunk reads fetch ranges | **P0b** | Request and byte counts depend on the projection, file layout, and per-open window. |
 | Page indexes fetched once and cached per (path, index-range) | **P0b2** | selective scans then prune PAGES (not just row groups) using cached indexes + §6.2's keying; range-request planning via `scan_plan` |
 | Bloom filters (eq-predicate pruning) | **M4, writer-gated** | parquet bloom filters only exist if the WRITER emits them — enabling is a writer-format decision (§6.5 below) with a downstream-decoder gate |
 | ALP floating-point encoding | **M4, writer-gated** | compact lossless fp; ENABLE only after pyiceberg + Trino decode ALP files byte-identically (60's ALP is new — downstream-reader validation is the precondition, not the default) |
 | INT96 legacy timestamp statistics conversion (60.1) | passive win | relevant to FK/legacy imports later; no fork work |
 
 Keying rule for both new byte classes: same
-`(warehouse-scope, path, range)` key as §6.2 — page indexes and bloom
+`(storage-handle identity, caller namespace, object key, range)` key as §6.2. Page indexes and bloom
 filters are byte ranges of the SAME immutable file, so they inherit the
 no-invalidation law and the LRU. No second cache, no new eviction
 policy, no stats table: the "metadata/stats cache" the reader needs IS

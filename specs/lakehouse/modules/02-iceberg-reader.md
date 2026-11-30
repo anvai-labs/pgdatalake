@@ -93,3 +93,39 @@ includes decode, visibility, slot conversion and filtering. The
 process RSS high-water mark was about 500 KiB higher in the shared
 build. Treat these as local observations before making a broader
 latency or memory claim.
+
+## Block-cache bypass and predicate measurement
+
+The [cache fixture](../../../src/test/lakehouse/fixtures/fdw-cache-check.py)
+counts catalog and object responses outside the extension. It checks
+the actual registered GUCs and scan counters, validates ordered results,
+then rotates cache and predicate settings across blocks of ten queries.
+The smaller predicate fixture uses the same two settings in stock and
+fork CI. The previous stock build accepted both settings as placeholders.
+The previous fork accepted actual settings and still counted Parquet
+cache misses and bytes with the cache off.
+
+The local PG19 stock receipt at pin `291623035822961363` has two data
+files with 64,000 rows, one position delete, and eight NULL predicate
+inputs. All modes returned 63,991 dense pairs and eight selective pairs.
+Measurements ran with JIT off, one backend, five warmups per cell, and
+100 timed calls per cell through the same local recorder and S3-compatible
+store. All cells used two catalog GETs per query. The cache-on cells had
+zero hits even on repeated statements. Cache-off EXPLAIN counters were
+all zero while the origin recorder still counted reads.
+
+| Workload | Pruning | Object GETs / HEADs | Object bytes per query | Cache on median / p95 / p99 ms | Cache off median / p95 / p99 ms |
+|---|---|---|---:|---|---|
+| Dense | On | 16 / 2 | 114,589 | 48.98 / 60.26 / 63.67 | 49.96 / 61.19 / 65.75 |
+| Dense | Off | 16 / 2 | 114,589 | 48.85 / 61.97 / 63.78 | 47.60 / 59.66 / 61.50 |
+| Selective | On | 11 / 1 | 44,991 | 34.03 / 40.24 / 44.86 | 32.81 / 42.78 / 45.61 |
+| Selective | Off | 16 / 2 | 114,589 | 50.51 / 60.84 / 62.37 | 48.02 / 57.61 / 65.12 |
+
+On the selective query, pruning removed one file and cut object bytes
+by 61% in either cache mode. With the cache off, Parquet bytes fell from
+87,319 to 17,721 and backend CPU from 15.1 to 8.9 ms per query. This
+fixture isolates the effect of pruning and the admitted Arrow mask
+together. A separate retained-file fixture is needed to price page
+selection and late materialization. The local test supports no cache
+latency or provider-wide cost claim. Keep provider authorization tied
+to the current storage handle.

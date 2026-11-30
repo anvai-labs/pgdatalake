@@ -20,16 +20,13 @@ pub struct BlockCache {
     max_bytes: u64,
 }
 
-/// Runtime pass-through switch (spec 15 §6.3a measurement gate): when
-/// false, `cached_*` reads bypass the map entirely — no hits, no fills,
-/// no counter updates — so iterative A/B tests get true cold reads
-/// without restarts and without polluting measurement counters.
-/// Entries themselves are immutable (§6.2), so disabling never
-/// invalidates anything.
+/// Runtime pass-through switch (spec 15 §6.3a measurement gate). Both
+/// whole-object and ranged reads bypass the map, fills and counters when
+/// disabled. The Parquet reader's per-open read window is independent.
+/// Disabling the cache leaves existing immutable entries intact.
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Runtime gate for the measurement harness (C side reads
-/// `lakehouse.cache_enabled` per statement and mirrors it here).
+/// Runtime gate set by the `lakehouse.cache_enabled` GUC assign hook.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -106,6 +103,9 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        if !enabled() {
+            return io.get_range(key, offset, len);
+        }
         let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
         {
             let mut inner = self.inner.lock().unwrap();
@@ -138,6 +138,9 @@ impl BlockCache {
         scope: &str,
         key: &str,
     ) -> Result<Vec<u8>, StorageError> {
+        if !enabled() {
+            return io.get_bytes(key);
+        }
         let sk = Self::scoped_key(io, scope, key, None);
         {
             let mut inner = self.inner.lock().unwrap();
@@ -251,9 +254,6 @@ pub fn global() -> &'static BlockCache {
 /// manifest / manifest-list paths are immutable per snapshot — no
 /// invalidation path exists. Byte-identity with `io.get_bytes`.
 pub fn cached_get_bytes(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    if !enabled() {
-        return io.get_bytes(key);
-    }
     global().get_bytes(io, "", key)
 }
 
@@ -267,9 +267,6 @@ pub fn cached_get_range(
     offset: u64,
     len: u64,
 ) -> Result<Vec<u8>, StorageError> {
-    if !enabled() {
-        return io.get_range(key, offset, len);
-    }
     global().get_range(io, "", key, offset, len)
 }
 
