@@ -103,6 +103,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
         "catalog-damaged-publication": (500, "08000"),
         "catalog-unavailable": (503, "08000"),
     }
+    schema_refusals = ("historical-schema", "ambiguous-schema", "evolved-current-schema")
 
     with recorder(redirect_target) as forbidden:
         def catalog_response(method, path, _headers):
@@ -134,7 +135,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
             if path == metadata_path:
                 if case == "storage-redirect":
                     return 307, [("Location", forbidden + metadata_path)], b""
-                if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip"):
+                if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip",
+                            *schema_refusals):
                     body = json.loads(json.dumps(metadata))
                     if case == "changed-uuid":
                         body["table-uuid"] = str(uuid.uuid4())
@@ -143,6 +145,20 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     elif case == "sibling-manifest-list":
                         for snap in body["snapshots"]:
                             snap["manifest-list"] = root + "-old/metadata/invalid.avro"
+                    elif case in schema_refusals:
+                        old_id = body["current-schema-id"]
+                        old_schema = next(schema for schema in body["schemas"]
+                                          if schema["schema-id"] == old_id)
+                        new_id = max(schema["schema-id"] for schema in body["schemas"]) + 1
+                        renamed_fields = [field | {"name": "renamed_id"} if field["name"] == "id" else field
+                                          for field in old_schema["fields"]]
+                        body["schemas"].append(old_schema | {"schema-id": new_id, "fields": renamed_fields})
+                        body["current-schema-id"] = new_id
+                        pinned = next(snap for snap in body["snapshots"] if snap["snapshot-id"] == child)
+                        if case == "ambiguous-schema":
+                            pinned.pop("schema-id", None)
+                        else:
+                            pinned["schema-id"] = old_id if case == "historical-schema" else new_id
                     else:
                         body["fixture-padding"] = padding
                     data = json.dumps(body).encode()
@@ -219,6 +235,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 ("sibling-metadata", "42501", False),
                 ("changed-uuid", "55000", True),
                 ("changed-root", "55000", True),
+                *((case, "0A000", True) for case in schema_refusals),
                 ("sibling-manifest-list", "42501", True),
                 ("catalog-redirect", "08000", False),
                 ("storage-redirect", "08000", True),
@@ -232,7 +249,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 assert catalog_requests == [("GET", route)], (case, catalog_requests)
                 expected = [("GET", metadata_path)] if expect_metadata else []
                 assert object_requests == expected, (case, object_requests)
-                if case.startswith("oversized-") or case in catalog_refusals:
+                if case.startswith("oversized-") or case in catalog_refusals or case in schema_refusals:
                     print(json.dumps({"case": case, "sqlstate": sqlstate, "pins": [str(parent), str(child)],
                                       "catalog_calls": len(catalog_requests), "object_calls": len(object_requests)},
                                      sort_keys=True), flush=True)

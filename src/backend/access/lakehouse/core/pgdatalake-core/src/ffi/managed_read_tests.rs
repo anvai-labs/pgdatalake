@@ -15,6 +15,7 @@ enum Case {
     MissingSchema,
     ChangedSchema,
     ChangedCurrentSchema,
+    EvolvedSchema,
     MissingSchemaDefinition,
     DuplicateSchema,
     SiblingPin,
@@ -53,10 +54,13 @@ fn provider(case: Case) -> (CString, std::thread::JoinHandle<()>) {
             Case::ChangedSchema => Some(2),
             _ => Some(3),
         };
-        let mut schemas = vec![
-            json!({"type": "struct", "schema-id": 3, "fields": []}),
-            json!({"type": "struct", "schema-id": 2, "fields": []}),
-        ];
+        let mut schemas = vec![json!({"type": "struct", "schema-id": 3, "fields": []})];
+        if matches!(
+            case,
+            Case::ChangedSchema | Case::ChangedCurrentSchema | Case::EvolvedSchema
+        ) {
+            schemas.push(json!({"type": "struct", "schema-id": 2, "fields": []}));
+        }
         if matches!(case, Case::DuplicateSchema) {
             schemas.push(json!({"type": "struct", "schema-id": 3, "fields": []}));
         }
@@ -131,6 +135,7 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
         Case::MissingSchema,
         Case::ChangedSchema,
         Case::ChangedCurrentSchema,
+        Case::EvolvedSchema,
         Case::MissingSchemaDefinition,
         Case::DuplicateSchema,
         Case::SiblingPin,

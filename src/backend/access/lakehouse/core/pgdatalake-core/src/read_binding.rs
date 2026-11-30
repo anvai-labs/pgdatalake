@@ -194,10 +194,31 @@ impl BoundReadObservation {
         predicate: Option<&ScanPredicate>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         let md = self.metadata();
-        if md.snapshot(snapshot_id).is_none() {
-            return Err(ReadError(
+        let snapshot = md.snapshot(snapshot_id).ok_or_else(|| {
+            ReadError(
                 PgDatalakeReadStatus::ReadPinUnavailable,
                 "requested snapshot is absent from the enrolled table".into(),
+            )
+        })?;
+        let mut schemas = md
+            .schemas
+            .iter()
+            .filter(|s| s.schema_id == md.current_schema_id);
+        let schema = schemas
+            .next()
+            .filter(|_| schemas.next().is_none())
+            .ok_or_else(|| {
+                ReadError(
+                    PgDatalakeReadStatus::ReadUnavailable,
+                    "enrolled table has no unique current schema".into(),
+                )
+            })?;
+        // A snapshot's schema ID does not identify the schema of every file it
+        // references. The reader projects Parquet by name, so accept only the
+        // stable-schema profile until files can be projected by field ID.
+        if md.schemas.len() != 1 || snapshot.schema_id.is_some_and(|id| id != schema.schema_id) {
+            return Err(ReadError::unsupported(
+                "bound reads require a stable Iceberg schema",
             ));
         }
         let selector = SnapshotSelector::Id { value: snapshot_id };
@@ -208,12 +229,7 @@ impl BoundReadObservation {
             predicate,
             Some(&self.root),
         )?;
-        let schema = md.current_schema().cloned().ok_or_else(|| {
-            ReadError(
-                PgDatalakeReadStatus::ReadUnavailable,
-                "enrolled table has no current schema".into(),
-            )
-        })?;
+        let schema = schema.clone();
         Ok(BoundSnapshotPlan {
             plan,
             s3: self.s3,
@@ -495,6 +511,40 @@ mod tests {
         assert_eq!(plan.snapshot_id, PIN);
         assert!(plan.tasks.is_empty() && plan.delete_tasks.is_empty());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn incompatible_pin_schema_is_refused_before_opening_a_manifest() {
+        use serde_json::json;
+
+        const ROOT: &str = "s3://warehouse/ns/events";
+        for schema_id in [Some(0), None, Some(1)] {
+            let metadata = serde_json::from_value(json!({
+                "format-version": 2,
+                "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+                "location": ROOT,
+                "schemas": [
+                    {"type": "struct", "schema-id": 0, "fields": []},
+                    {"type": "struct", "schema-id": 1, "fields": []}
+                ],
+                "current-schema-id": 1,
+                "current-snapshot-id": 42,
+                "snapshots": [{
+                    "snapshot-id": 42, "timestamp-ms": 1000, "schema-id": schema_id,
+                    "manifest-list": "s3://warehouse/ns/other/untouchable.avro"
+                }]
+            }))
+            .unwrap();
+            let observation = BoundReadObservation {
+                root: S3ReadRoot::parse(ROOT.into()).unwrap(),
+                metadata,
+                s3: S3Options::default(),
+            };
+            let Err(error) = observation.plan_snapshot(42, None) else {
+                panic!("historical pin without a compatible schema was accepted");
+            };
+            assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+        }
     }
 
     #[test]

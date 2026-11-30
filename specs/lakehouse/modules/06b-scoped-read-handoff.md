@@ -35,16 +35,36 @@ yields `08000`. The client uses the enrolled route once and discards pointers
 in error bodies. A missing pin remains `22023` after a successful table
 observation. A new statement after recovery resolves the same configured pin.
 
-The same observation supplies the chosen snapshot, its manifest list and
-the current schema used for stock FDW compatibility. A malformed, oversized or stalled catalog response stops before
-any storage request. A metadata object that exceeds its wire or gzip
-budget stops before any manifest request. The read returns `08000` when
-a metadata wire, expansion or deadline check fails. A fresh statement
-resolves the operator-approved route and metadata again.
+The same observation supplies the chosen snapshot, manifest list and
+current schema. The scoped planner uses the current schema, and Parquet
+projection uses column names. Require one schema in the observation. If
+the snapshot carries a `schema-id`, it must equal `current-schema-id`.
+Accept the optional ID's omission under that single-schema profile. An
+observation with multiple schemas returns `0A000` even when the selected
+snapshot declares the current schema. Its manifest can still refer to data
+written under an older schema. Refuse these cases before manifest, data or
+delete requests. A missing or duplicate current schema returns `08000` on
+the scoped FDW. Qualifying evolution requires field-ID projection across
+every referenced file and delete input. Managed cuts also require explicit
+matching IDs for the snapshot and enrolled schema. [Iceberg snapshot fields](https://iceberg.apache.org/spec/#snapshots) · [Managed visibility](03-managed-visibility.md)
+
+A malformed, oversized or stalled catalog response stops before any storage
+request. A metadata object that exceeds its wire or gzip budget stops before
+any manifest request. The read returns `08000` when a metadata wire, expansion
+or deadline check fails. A fresh statement resolves the approved route and
+observes metadata again for the same pin.
 
 The native CI fixture runs on stock PostgreSQL and the fork. It creates two v2 tables with distinct UUIDs under separately authorized SeaweedFS prefixes. Trino independently verifies the exact parent `[10,20,20,30]`, delete-bearing child `[10,20,30]`, and sibling `[90,90,99]` at their recorded snapshot IDs. Two PostgreSQL login roles reuse generic plans through direct SQL and owner-rights or security-invoker views. The test warms the sibling root in the first role’s backend through an authorized owner view. Returning that table’s metadata location for the first role’s pin fails with `42501` after one allowed catalog load and zero object requests. Changed table identity and a missing snapshot stop after the metadata GET. Both redirect canaries receive zero requests.
 
 The same fixture remaps each role in turn to the other root’s valid S3 key. Each statement returns `08000` after one SeaweedFS HTTP 403 on its own enrolled metadata object. The recorder forwards the original SigV4 request and independently counts requests and fetched bytes. Switching to the replacement mapping reads the original pin and multiplicity using the replacement key, both in the warm backend and on a fresh connection. Dropping the mapping yields `42704` with zero catalog or storage requests for the affected prepared plans. The other role still reads its own pinned rows.
+
+The schema counterexample keeps the chosen pin and manifest unchanged while
+advancing the observed current schema with a renamed field. The preceding
+stock binary returned the data rows after the metadata change. The admission
+test requires `0A000` and one metadata GET for three cases with two schemas.
+The snapshot declares the old schema, omits its schema ID, or declares the
+new current schema while retaining the same data files. The original
+metadata and typed row multiset remain the positive control.
 
 The catalog recorder tests the mapped token and allowed route and uses live Lakekeeper responses. The fixture exercises provider prefix policy, SQL mapping rotation and revocation in a disposable, self-hosted profile. Service-issued grant generations and authenticated Lakekeeper, hosted login and cloud IAM qualification remain release gates. [Scoped read fixture](../../../src/test/lakehouse/fixtures/scoped-read-check.py)
 
