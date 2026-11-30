@@ -171,6 +171,27 @@ to 30.90 ms. Sparse median was 22.1 ms in both builds. Backend RSS high
 water rose by about 0.5 MiB in this run. Keep the Int64 change narrow and
 repeat qualification on the promotion head before setting targets.
 
+### Next predicate experiment
+
+Use the [cache and predicate controls](08c-query-qualification.md#block-cache-and-predicate-controls)
+before comparing decode paths. File pruning and the existing Arrow
+mask solve different parts of the scan. File pruning avoids an open.
+The mask reduces PostgreSQL slot work after a retained file's projected
+columns are decoded. For the next experiment retain one file and lay
+out a selective integer predicate and a wide projected measure across
+multiple pages. Compare the current path against decoding the predicate
+first and using selected physical positions to skip measure pages.
+
+Start the selective control with two retained matches sharing the same
+value, a NULL that must be rechecked by PostgreSQL, and one matching
+position delete. Assert exact result pairs when dropped rows precede
+the surviving positions. Decline late materialization when a retained
+file's delete or encoding cannot preserve file ordinals. Keep the
+ordinary path as the dense control. Record skipped pages from the
+decoder, actual range GETs and response bytes separately from Arrow
+decoding, slot conversion and backend CPU. Require a reduction in
+read bytes or decode work against the matched control before advancing.
+
 ## Independent acceptance
 
 Run the [P0/P2 tests](08c-query-qualification.md#milestone-gates) over a

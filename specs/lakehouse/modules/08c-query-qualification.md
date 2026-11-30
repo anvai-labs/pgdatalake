@@ -49,6 +49,28 @@ held managed cursor expect zero ref resolutions and the same pin/cut,
 even if a legitimate data range must be fetched again. Quantify real
 profile retries and cache hits independently of this deterministic test.
 
+### Block cache and predicate controls
+
+For an FDW scan compare block cache on/off at each fixed predicate
+setting. Confirm both settings are registered in `pg_settings` after
+the module loads. A custom GUC placeholder can accept `SET` without
+changing execution. Prove that off produces zero cache hits, misses,
+and fetched bytes in `EXPLAIN ANALYZE` while the independent object
+probe still records reads. The per-open Parquet byte window remains
+active in both modes. Call this block-cache bypass. Report cold
+provider, OS, and connection measurements only when those layers are
+also controlled.
+
+For each cache mode compare predicates on/off at the same pin. Use
+exact ordered rows and a layout with a provably prunable file, retained
+duplicates, NULLs, and an applicable position delete. Require an
+observed drop in selected files with pruning enabled. Time prepared
+SQL in balanced blocks apart from `EXPLAIN` and record catalog GETs,
+object GETs, HEADs, transferred bytes, CPU and tail latency. Report
+metadata and Parquet bytes separately where the provider probe can
+identify them by object. Repeated remote statements can miss every
+time because each open handle establishes its own storage authority.
+
 ## Milestone gates
 
 | Gate and owners | Failing test before implementation | Required smoke afterwards |

@@ -53,9 +53,19 @@ PG19.0. The managed writer and its visibility proof can advance separately.
 |---|---|---|
 | P0 — result and resource parity | On 6f234278926, tests failed in strict > row-group pruning and floating candidate retention. Local 2a94b9ef02f passes exact-pin stock/fork SQL, 180 Rust, 243 upstream and 12 Lakehouse subtests. Local a9afddc19bc replaces q4's fixed join report with observed plans. | Review and promote the candidate. #100 separately owns local planning and abort cleanup. |
 | P1 — local estimates and path pricing | Local 1bbad70015d qualifies the FDW estimate producer on stock and fork. Complete delete-bearing scans publish live cardinality. Budget-limited scans preserve a physical estimate. The managed size callback reports zero and managed sampling is unimplemented. | Promote the FDW slice independently. Qualify estimate provenance, physical sampling limits and managed summaries before calibrating [default-plan join controls](modules/08c-query-qualification.md#default-plan-join-controls). |
-| P2 — shared batch source | Local ad1e5bab0ee applies Arrow masks before FDW slot conversion and yields progress on empty batches. Stock and fork parity passed. Local 5770d0c98df borrows exact Int64 buffers. The integrated PR #100 build passed the between-batch cancellation, release and same-backend retry drill. The paired stock run reduced dense CPU from 14.3 to 12.8 ms/query. | Review and promote after P0 and the abort-safe FDW work. Repeat parity and measurement on the promotion head. Test both arms of the managed cut before enabling managed predicates. |
+| P2 — shared batch source | Local ad1e5bab0ee applies Arrow masks before FDW slot conversion. Local 5770d0c98df borrows exact Int64 buffers and qualified between-batch abort cleanup with PR #100. Local 25cf9941030 qualifies the cache and pruning switches on stock and fork. | Review and promote after P0 and the abort-safe FDW work. Repeat the [cache and predicate controls](modules/08c-query-qualification.md#block-cache-and-predicate-controls) on the promotion head. Measure predicate-first decoding on a retained file. Test both arms of the managed cut before enabling managed predicates. |
 | P3 — managed cut integration | Partial. The ordinary visibility path is landed. Shared optimized batch output needs both arms and route parity. | P1/P2 and managed snapshot fixtures. |
 | P4/P5 — upper paths and expansion | Proposed. No performance or release claim. | P3 and measured operator benefit. |
+
+The stock cache experiment at pin `291623035822961363` used 100 timed
+queries per treatment and exact ordered result checks. Cache on and off
+made the same provider requests. The selective predicate produced eight
+rows and pruned one file, cutting object GETs from 16 to 11, HEADs from
+two to one, and bytes from 114,589 to 44,991 per query in either cache
+mode. With the cache off, p95 fell from 57.61 to 42.78 ms. The assertion
+fork also passed the full cache and predicate matrix at pin
+`4235604129916283378`. Provider-latency profiles and managed reads still
+need their own receipts.
 
 ### MVP integration order
 
