@@ -1,6 +1,6 @@
 //! One explicitly enrolled, exact-pin Iceberg v2 read over REST and S3.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use crate::catalog::metadata::{FormatVersion, Schema, SnapshotSelector, TableMetadata};
 use crate::catalog::rest::{RestCatalog, RestError, StaticToken};
@@ -214,11 +214,24 @@ impl BoundReadObservation {
                 )
             })?;
         // A snapshot's schema ID does not identify the schema of every file it
-        // references. The reader projects Parquet by name, so accept only the
-        // stable-schema profile until files can be projected by field ID.
+        // references. Physical field binding alone cannot choose the historical
+        // logical schema or supply defaults for fields missing from older files.
         if md.schemas.len() != 1 || snapshot.schema_id.is_some_and(|id| id != schema.schema_id) {
             return Err(ReadError::unsupported(
                 "bound reads require a stable Iceberg schema",
+            ));
+        }
+        let mut field_names = BTreeSet::new();
+        let mut field_ids = BTreeSet::new();
+        if schema.fields.iter().any(|field| {
+            field.name.is_empty()
+                || field.name.contains('\0')
+                || !field_names.insert(&field.name)
+                || !field_ids.insert(field.id)
+        }) {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadUnavailable,
+                "enrolled schema has ambiguous logical field names or IDs".into(),
             ));
         }
         let selector = SnapshotSelector::Id { value: snapshot_id };
@@ -544,6 +557,38 @@ mod tests {
                 panic!("historical pin without a compatible schema was accepted");
             };
             assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_logical_fields_are_refused_before_manifest_planning() {
+        use serde_json::json;
+
+        const ROOT: &str = "s3://warehouse/ns/events";
+        for (other_name, other_id) in [("key", 2), ("other", 1)] {
+            let metadata = serde_json::from_value(json!({
+                "format-version": 2,
+                "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+                "location": ROOT,
+                "schemas": [{"type": "struct", "schema-id": 1, "fields": [
+                    {"id": 1, "name": "key", "required": true, "type": "long"},
+                    {"id": other_id, "name": other_name, "required": true, "type": "long"}
+                ]}],
+                "current-schema-id": 1,
+                "current-snapshot-id": 42,
+                "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1000, "schema-id": 1,
+                    "manifest-list": "s3://warehouse/ns/other/untouchable.avro"}]
+            }))
+            .unwrap();
+            let observation = BoundReadObservation {
+                root: S3ReadRoot::parse(ROOT.into()).unwrap(),
+                metadata,
+                s3: S3Options::default(),
+            };
+            let Err(error) = observation.plan_snapshot(42, None) else {
+                panic!("ambiguous logical column identity was accepted");
+            };
+            assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable, "{error:?}");
         }
     }
 

@@ -36,16 +36,18 @@ in error bodies. A missing pin remains `22023` after a successful table
 observation. A new statement after recovery resolves the same configured pin.
 
 The same observation supplies the chosen snapshot, manifest list and
-current schema. The scoped planner uses the current schema, and Parquet
-projection uses column names. Require one schema in the observation. If
+current schema. The scoped planner uses the current schema. Parquet
+projection binds physical field IDs when present and uses names for the
+legacy fully untagged case. Require one schema in the observation. If
 the snapshot carries a `schema-id`, it must equal `current-schema-id`.
 Accept the optional ID's omission under that single-schema profile. An
 observation with multiple schemas returns `0A000` even when the selected
 snapshot declares the current schema. Its manifest can still refer to data
 written under an older schema. Refuse these cases before manifest, data or
 delete requests. A missing or duplicate current schema returns `08000` on
-the scoped FDW. Qualifying evolution requires field-ID projection across
-every referenced file and delete input. Managed cuts also require explicit
+the scoped FDW. The physical binding handles matching IDs across file
+spellings. Historical logical projection, nullable defaults and dropped
+delete keys need separate qualification. Managed cuts also require explicit
 matching IDs for the snapshot and enrolled schema. [Iceberg snapshot fields](https://iceberg.apache.org/spec/#snapshots) · [Managed visibility](03-managed-visibility.md)
 
 A malformed, oversized or stalled catalog response stops before any storage

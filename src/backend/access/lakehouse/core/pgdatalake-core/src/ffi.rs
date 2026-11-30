@@ -74,6 +74,7 @@ pub struct ScanSession {
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
+    scoped_field_ids: Option<std::collections::BTreeMap<String, i64>>,
     column_stats: std::collections::BTreeMap<i64, ColumnStat>,
     s3: S3Options,
     deletes: crate::parquet::LoadedDeletes,
@@ -128,6 +129,13 @@ impl ScanSession {
                 .iter()
                 .map(|f| CString::new(f.name.as_str()).unwrap_or_default())
                 .collect(),
+            scoped_field_ids: read_root.as_ref().map(|_| {
+                schema
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.id))
+                    .collect()
+            }),
             column_stats,
             plan,
             s3,
@@ -703,12 +711,13 @@ pub unsafe extern "C" fn pg_datalake_rows_open(
         // ALWAYS through open_with_deletes: the old empty-projection
         // open_all branch silently dropped position deletes from
         // count(*)-style scans (13-review blocker #5)
-        let rows = crate::parquet::ParquetRows::open_with_deletes(
+        let rows = crate::parquet::ParquetRows::open_with_field_ids(
             &io,
             &key,
             &projection,
             row_deletes,
             s.predicate.as_ref(),
+            s.scoped_field_ids.as_ref(),
         )
         .map_err(|e| e.to_string())?;
         let column_names = rows

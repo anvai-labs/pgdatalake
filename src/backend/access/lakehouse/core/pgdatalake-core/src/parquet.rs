@@ -10,6 +10,7 @@ use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{ChunkReader, Length};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as StdRead};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -862,6 +863,57 @@ fn rg_pred_truth(
     }
 }
 
+/// Return logical names in physical root order. Fully ID-less legacy files
+/// retain the name lookup. Once IDs are present, an unknown physical field
+/// cannot satisfy a projection or supply pruning evidence by name.
+fn logical_parquet_names<'a>(
+    parquet: &parquet::schema::types::SchemaDescriptor,
+    arrow: &'a arrow::datatypes::Schema,
+    iceberg_fields: Option<&'a BTreeMap<String, i64>>,
+) -> Result<Vec<&'a str>, StorageError> {
+    let physical = parquet.root_schema().get_fields();
+    let Some(iceberg_fields) =
+        iceberg_fields.filter(|_| physical.iter().any(|f| f.get_basic_info().has_id()))
+    else {
+        return Ok(arrow.fields().iter().map(|f| f.name().as_str()).collect());
+    };
+    if physical.len() != arrow.fields().len()
+        || physical
+            .iter()
+            .zip(arrow.fields())
+            .any(|(p, a)| p.name() != a.name())
+    {
+        return Err(StorageError::Decode(
+            "Parquet root fields disagree with the Arrow projection".into(),
+        ));
+    }
+    let mut expected = BTreeMap::new();
+    for (name, id) in iceberg_fields {
+        if expected.insert(*id, name.as_str()).is_some() {
+            return Err(StorageError::Decode(format!(
+                "duplicate Iceberg field ID {id}"
+            )));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    physical
+        .iter()
+        .map(|field| {
+            let info = field.get_basic_info();
+            if !info.has_id() {
+                return Ok("");
+            }
+            let id = i64::from(info.id());
+            if !seen.insert(id) {
+                return Err(StorageError::Decode(format!(
+                    "duplicate Parquet field ID {id}"
+                )));
+            }
+            Ok(expected.get(&id).copied().unwrap_or_default())
+        })
+        .collect()
+}
+
 /// Projected row iterator over one parquet object.
 pub struct ParquetRows {
     /// P0b3: the batch source is LAZY for the scan path — row groups
@@ -916,6 +968,7 @@ impl ParquetRows {
             RowDeletes::default(),
             None,
             crate::cache::global(),
+            None,
         )
     }
 
@@ -929,6 +982,17 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_field_ids(io, key, projection, deletes, predicate, None)
+    }
+
+    pub(crate) fn open_with_field_ids(
+        io: &StorageIo,
+        key: &str,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        iceberg_fields: Option<&BTreeMap<String, i64>>,
+    ) -> Result<Self, StorageError> {
         Self::open_internal(
             io,
             key,
@@ -936,6 +1000,7 @@ impl ParquetRows {
             deletes,
             predicate,
             crate::cache::global(),
+            iceberg_fields,
         )
     }
 
@@ -946,6 +1011,7 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         cache: &'static BlockCache,
+        iceberg_fields: Option<&BTreeMap<String, i64>>,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
@@ -957,6 +1023,8 @@ impl ParquetRows {
         let builder = ParquetRecordBatchReaderBuilder::try_new(ranged.clone())
             .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let arrow_schema = builder.schema().clone();
+        let logical_names =
+            logical_parquet_names(builder.parquet_schema(), &arrow_schema, iceberg_fields)?;
 
         // internal read set: projection first, then any equality-delete
         // columns not already projected
@@ -976,18 +1044,12 @@ impl ParquetRows {
         // used for BOTH type validation and the reader's ProjectionMask
         let mut read_field_indices = Vec::with_capacity(read_names.len());
         for name in &read_names {
-            let idx = arrow_schema
-                .fields()
+            let idx = logical_names
                 .iter()
-                .position(|f| f.name() == name)
+                .position(|logical| !logical.is_empty() && *logical == name)
                 .ok_or_else(|| {
                     StorageError::Config(format!(
-                        "column {name:?} not in parquet schema {:?}",
-                        arrow_schema
-                            .fields()
-                            .iter()
-                            .map(|f| f.name().clone())
-                            .collect::<Vec<_>>()
+                        "column {name:?} not in parquet schema for projection {logical_names:?}"
                     ))
                 })?;
             read_field_indices.push(idx);
@@ -1040,14 +1102,9 @@ impl ParquetRows {
                 && md.num_row_groups() > 0
                 && arrow_schema.fields().len() == md.row_group(0).columns().len();
             if flat {
-                let names: Vec<&str> = arrow_schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().as_str())
-                    .collect();
                 let mut keep = Vec::new();
                 for rg_idx in 0..md.num_row_groups() {
-                    match rg_pred_truth(pred, md.row_group(rg_idx), &names) {
+                    match rg_pred_truth(pred, md.row_group(rg_idx), &logical_names) {
                         RgTruth::NoMatch => {}
                         _ => keep.push(rg_idx),
                     }
@@ -1144,15 +1201,36 @@ impl ParquetRows {
 
     /// Open with ALL columns of the file's own schema (no projection).
     pub fn open_all(io: &StorageIo, key: &str) -> Result<Self, StorageError> {
+        Self::open_eager_with_field_ids(io, key, None)
+    }
+
+    pub(crate) fn open_eager_with_field_ids(
+        io: &StorageIo,
+        key: &str,
+        iceberg_fields: Option<&BTreeMap<String, i64>>,
+    ) -> Result<Self, StorageError> {
         let raw = io.get_bytes(key)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(raw))
             .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
-        let names: Vec<String> = builder
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
+        let logical_names =
+            logical_parquet_names(builder.parquet_schema(), builder.schema(), iceberg_fields)?;
+        let mut columns = Vec::with_capacity(logical_names.len());
+        let mut names = Vec::with_capacity(logical_names.len());
+        for (i, name) in logical_names.into_iter().enumerate() {
+            if iceberg_fields.is_some_and(|fields| !fields.contains_key(name)) {
+                continue;
+            }
+            let ty = builder.schema().field(i).data_type();
+            if iceberg_fields.is_some() && !is_supported_arrow_type(ty) {
+                return Err(StorageError::Decode(format!(
+                    "delete key {name:?} has unsupported type {ty}"
+                )));
+            }
+            names.push(name.to_owned());
+            columns.push(i);
+        }
+        let projection = ProjectionMask::roots(builder.parquet_schema(), columns);
+        let builder = builder.with_projection(projection);
         let indices: Vec<usize> = (0..names.len()).collect();
         let reader = builder
             .build()
@@ -2496,6 +2574,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            None,
         )
         .unwrap();
         let mut count = 0;
@@ -2518,6 +2597,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            None,
         )
         .unwrap();
         let mut count2 = 0;
@@ -2588,6 +2668,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            None,
         )
         .unwrap();
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
@@ -2764,6 +2845,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            None,
         )
         .unwrap();
         let mut got = Vec::new();

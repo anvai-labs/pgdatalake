@@ -136,7 +136,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 if case == "storage-redirect":
                     return 307, [("Location", forbidden + metadata_path)], b""
                 if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip",
-                            *schema_refusals):
+                            "parquet-rename", "parquet-wrong-id", *schema_refusals):
                     body = json.loads(json.dumps(metadata))
                     if case == "changed-uuid":
                         body["table-uuid"] = str(uuid.uuid4())
@@ -145,6 +145,14 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     elif case == "sibling-manifest-list":
                         for snap in body["snapshots"]:
                             snap["manifest-list"] = root + "-old/metadata/invalid.avro"
+                    elif case in ("parquet-rename", "parquet-wrong-id"):
+                        current = next(schema for schema in body["schemas"]
+                                       if schema["schema-id"] == body["current-schema-id"])
+                        field = next(field for field in current["fields"] if field["name"] == "id")
+                        if case == "parquet-rename":
+                            field["name"] = "renamed_id"
+                        else:
+                            field["id"] = body["last-column-id"] + 1
                     elif case in schema_refusals:
                         old_id = body["current-schema-id"]
                         old_schema = next(schema for schema in body["schemas"]
@@ -190,6 +198,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     OPTIONS (table '{db}.events', snapshot_id '{parent}');
                 CREATE FOREIGN TABLE child_rows(id bigint) SERVER enrolled
                     OPTIONS (table '{db}.events', snapshot_id '{child}');
+                CREATE FOREIGN TABLE renamed_rows(renamed_id bigint) SERVER enrolled
+                    OPTIONS (table '{db}.events', snapshot_id '{child}');
                 CREATE FOREIGN TABLE no_pin(id bigint) SERVER enrolled
                     OPTIONS (table '{db}.events');
                 CREATE FOREIGN TABLE absent_pin(id bigint) SERVER enrolled
@@ -211,6 +221,16 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 ), object_requests
                 assert object_requests.count(("GET", metadata_path)) == 1, object_requests
                 print(f"{name}: {len(object_requests)} scoped storage requests", flush=True)
+
+            # Keep the pin and its original Trino-written files fixed. The
+            # single-schema observation names the same physical field by ID.
+            state["case"] = "parquet-rename"
+            actual = sql(db, "SELECT renamed_id FROM renamed_rows WHERE renamed_id >= 20 ORDER BY renamed_id")
+            assert actual == "20\n30", actual
+            state["case"] = "parquet-wrong-id"
+            sql(db, "SELECT id FROM child_rows", error="58030")
+            print(json.dumps({"case": "parquet-field-id", "pin": child,
+                              "renamed_rows": [20, 30], "missing_id": "58030"}), flush=True)
 
             state["case"] = "warm-then-sibling"
             catalog_requests.clear()
