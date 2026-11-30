@@ -1,0 +1,154 @@
+# 21 — Native PostgreSQL query execution over Iceberg
+
+Reviewed merged lakehouse-dev at **6f2342789267799d18e3fd2d5ae257487691a090**
+on 2026-11-29. The implementation contracts are [batch and visibility](modules/02b-native-batch.md),
+[planning, statistics and cost](modules/06d-native-planning.md), and
+[qualification](modules/08c-query-qualification.md).
+
+## Decision
+
+Keep PostgreSQL in charge of plans, SQL semantics, permissions and
+transaction visibility. Do file pruning, decoding, deletes and proven
+batch operations next to the Parquet reader in the PostgreSQL backend.
+Convert to slots at the boundary with the ordinary PostgreSQL executor.
+Offer a bounded partial-aggregate path later if profiling shows that
+eliminating slot traffic has material value. SQL joins, final aggregation,
+parallel scheduling and spill remain with PostgreSQL until a measured
+workload justifies replacing a specific operator. Object storage supplies
+bytes. An Iceberg catalog resolves metadata and refs.
+
+Use the stock FDW build for published data and the existing TableAM cut
+for managed data. Share the predicate, batch and estimate contracts.
+The managed route alone knows the PostgreSQL snapshot, visible capture
+members and retained payloads. Qualify the optimization on each route.
+
+## What is in the tree
+
+| Area | Working code or observed evidence | Gap |
+|---|---|---|
+| Published reads | FDW base and COUNT upper paths, projection and typed batches, delete-aware scan, file and row-group pruning, cache locality and explicit FDW ANALYZE. #97 adds sizing and canaries. #99 qualifies scoped catalog outcomes. | The executor still emits slots. Base cost is a pages/rows heuristic and COUNT uses a fixed estimate. The FDW registers no join path. |
+| Managed reads | Demand-time compatible Iceberg pin, staged member visibility from the executor snapshot, retained read cut and slot output. CI contains RC and RR mixed-visibility scenarios. | No shared projected/filtered cut-batch contract for both arms. Managed COUNT has a restricted proof. Parallel scans, external observation leases and broader mutation cuts need their own qualification. |
+| q1 and q6 | Bounded query-tree pullups live in managed_count.c. Retained timing notes cover different profiles and builds. q6 bare-FDW support is in b47a99417c6. | Preserve matched and declined semantics and test tails, cases where pullup loses and generic plans. |
+| q4 | Merged code adds CTE statistic synthesis, row filtering and fast-path widenings. The fixture checks CTE row estimates and result 250. It prints a fixed “Hash Join” string independently of the plan. Open PR #102 proposes a separate pivot rewrite at 02c97816f8f0. | Keep the pivot experimental pending exact result bags and a phase-by-phase ablation on the full q4 template. |
+| Stats and telemetry | Explicit sampling, scan counters and table/column collectors exist. Per-file records and optional metrics describe physical input. | Samples are bounded and clustered by task/prefix. The merged tree can still fetch remote sizing during planning. Collectors and provider billing have separate budgets. |
+| Qualification | pinned_receipt.py verifies exact FDW pins and multiset digests. The checked-in TPC-DS and TPC-H SQL directories each hold queries 1–10. | A historical median, a provider test and an exact-pin SQL smoke have different evidence value. A full generated sweep, mixed managed-cut receipts and comparative tails are pending. |
+
+The #102 candidate records a 370.1 s q4 median over three SF1 samples
+at 4d8b467f27e on one storage-latency profile versus a reported
+pre-fold timeout beyond 900 s. Its small SQL fixture asserts rewrite
+admission, matching results with the flag off, mixed types and decline
+cases. This is a useful experimental lead. The candidate enables the
+pivot by default. Keep it opt-in pending a same-build, same-pin ablation
+with exact result bags, NULL and duplicate-key controls, alternate
+selectivity/layout and native spill. Three samples cannot establish
+tail latency or a general rewrite policy.
+
+Draft #100 at 20003594c10 proposes local-only FDW planning and abort-safe
+scan cleanup. Native and Rust CI are green on the reviewed draft head.
+Build the next planning and batch work on the resolved
+contract from that draft. Historical commit subjects and current GitHub
+numbers can refer to different changes. Identify evidence by exact SHA.
+
+## Required corrections before expanding the fast paths
+
+1. **Preserve every PostgreSQL match.** The strict greater-than branch
+   in rg_interval_satisfies returns “possible match” when max is *less*
+   than the literal. It keeps [1,50] and drops [51,100] for a predicate
+   greater than 60. The row mask has a separate defect. For a predicate
+   greater than 1.5, PostgreSQL accepts NaN. The Rust row mask obtains no
+   ordering from partial_cmp and drops it in the Gt arm. The finite
+   upper bound of a file or row group also requires NaN coverage before
+   ruling out this predicate. Local recheck cannot recover either loss.
+   Three assertions failed in standalone replay of the merged comparator
+   functions. See P0 candidate evidence below for subsequent live SQL qualification.
+   Treat affected predicates as local until P0 passes. On the reviewed
+   FDW build, setting lakehouse.rowgroup_pruning to off bypasses the
+   translated predicate in all three stages. Qualify narrower fallback
+   per type and operator before re-enabling.
+   [PostgreSQL float ordering](https://www.postgresql.org/docs/current/datatype-numeric.html)
+   [Iceberg metrics](https://iceberg.apache.org/spec/#data-file-fields)
+   [Parquet column order](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift)
+2. **Replace literal-derived CTE NDV as a default planner input.**
+   cte_stats_hook.c synthesizes pg_statistic tuples from literals in
+   consumer quals. Two distinct constants in a query say nothing about
+   the proportion of rows that match them. The collector also deduplicates
+   across columns via a list with truncated by-value keys, and matches
+   entries by name and attribute. Test skew, conflicting scopes,
+   non-equality clauses and generic plans. Use core propagation and
+   provenance-backed estimates first. Keep a separately switchable
+   experimental heuristic only if it earns a measured benefit. Fix the
+   fixture's plan receipt before promoting a q4 change.
+3. **Cost startup and visibility explicitly.** A thousand tiny GETs and
+   an exact same-pin cache hit can have similar row estimates and
+   different latency. Size paths from local statistics. Re-authorize and
+   resolve the cut at execution. Some current statistics sum *planned*
+   files after pruning. Scope those observations to their predicate and
+   coverage before feeding costs. Keep NDV, physical rows, visible rows,
+   selectivity, object charges and proof of visibility distinct.
+4. **Select new rewrites where cost inputs exist.** Preserve the bounded
+   q1/q6 controls and prefer normal paths against a native baseline.
+   Defer the q4 pivot, generic hashed EXPR SubPlans, a learned pre-planner
+   selector and a separate execution engine. Telemetry export and full
+   benchmark acquisition can proceed independently of correctness and cost.
+
+## P0 candidate evidence
+
+Local commit 2a94b9ef02f fixes strict row-group comparison and keeps
+floating comparisons with PostgreSQL across all reader layers. Three
+real Rust regressions failed before the change. The exact-pin FDW test
+returned [20,20,30] for both integer queries and [10,20] for both
+floating queries with pruning on and off. Stock PG19 used pin
+7163164550646406299. The assertion-enabled fork used pin
+8526382102533452060. The candidate passed 180 Rust tests, 243 upstream
+regression subtests and 12 Lakehouse subtests. One manual Rust benchmark
+was ignored.
+
+Local commit a9afddc19bc records q4 CTE estimates and join nodes from
+EXPLAIN JSON. Both settings returned 250 for the synthetic fixture.
+The default run saw a hash join with the hook on and a nested loop with
+the hook off. With hash and merge disabled, both used nested loops.
+The CTE estimates were [75,75] with the hook on and [1,1] with it off in
+both runs. These are small correctness smokes. Timing and production
+selectivity remain open.
+
+## Thought experiments and placement
+
+| Workload | Choice and tradeoff |
+|---|---|
+| Selective predicate on a wide fact table with LIMIT 5 | Prefer low startup, projected chunks, safe pruning and pull-based batches. Eagerly reading footers can cost more than streaming five rows. Measure requests and bytes to first row and to completion. |
+| Hot dimension joins a cold fact table | Let PostgreSQL cost a hash or parameterized path. Opening the remote scan per key makes startup proportional to probes. Reuse the admitted pin and measure rescans before offering a parameterized path. |
+| q4 references share two facts | Measure CTE output estimates, input passes and temp spill independently. Identical reads can save I/O with statement-local sharing. Consumer-specific filters can make separate scans cheaper. Sharing must respect scope, pin, projection and memory limits. |
+| Fact split across Iceberg and staged rows during publication | A member that publishes midway belongs to exactly one arm of the already chosen cut. Combine aggregate partials only when both arms use that cut and the same SQL semantics. Compare against a heap oracle at the same logical snapshot. |
+| Metadata-only COUNT on a delete-bearing snapshot | Physical counts certify a result only with complete coverage and an applicable-delete proof. Price and run the same-cut live-row count when the proof declines. |
+| Analytics across tables with independent Iceberg commits | Record a pin or cut per table instance. One PostgreSQL snapshot can govern local overlays. An atomic cross-table Iceberg snapshot requires a separate catalog guarantee. |
+
+## Delivery order
+
+```mermaid
+flowchart LR
+    P0["P0: predicate and abort parity"] --> P1["P1: local stats and path costs"]
+    P0 --> P2["P2: shared typed batch contract"]
+    P1 --> FDW["Published FDW path"]
+    P2 --> FDW
+    CUT["Certified TableAM cut"] --> P3["P3: mixed managed parity"]
+    FDW --> P3
+    P3 --> P4["P4: one costed upper path"]
+    P4 --> P5["P5: measured expansion"]
+```
+
+1. **Parity and truthful receipts.** Land predicate safety and abort
+   ownership. Capture q4 estimates, loops, spill, I/O and exact output
+   independently of the proposed pivot.
+2. **Local statistics and batch sources in parallel.** The planner owner
+   takes estimate provenance and costing. The reader owner takes typed
+   masks and lifetimes. Managed visibility supplies cut and rewind
+   fixtures. Qualification develops the independent oracle and receipts.
+3. **Integrate a costed stock FDW scan, then the managed cut consumer.**
+   Prove safe fallback and parity on each route, including failure and
+   negative isolation tests. Keep the chosen pin through rescans.
+4. **Offer one upper operation.** Start with an exact integer aggregate
+   shape whose conversion savings survive spill and concurrency. Use
+   ordinary PostgreSQL execution as the control.
+5. **Expand on evidence.** Require cross-profile replay before expanding
+   rewrites, sharing or parallel execution. Keep stock and fork on shared
+   source with independent integration tests.

@@ -1,44 +1,46 @@
 # Query-shape taxonomy, telemetry, and the cost-model ladder
 
-**Design decision draft.** Per-query tuning does not scale to the full benchmark surface. Qualification work on TPC-H and TPC-DS produced distinct pathology classes with different remedies, and the q1 fix proved one class closes with a single equivalence-proven rewrite. This spec fixes the taxonomy, the telemetry contract that makes classes self-identifying, and a staged cost model that ends with compiled (ONNX) decision models in the planner hot path.
-
-**North star.** Every slow query classifies into one shape family whose remedy is a deterministic, equivalence-proven rewrite or transport change. A telemetry-backed cost layer chooses among proven-equivalent variants per query. Model decisions are microseconds, inspectable, and fail safe: a wrong model choice costs performance, never correctness.
+Use this spec to classify and measure query cost. The current
+[native execution decision](21-native-query-execution.md) sets the
+delivery order. The [planner contract](modules/06d-native-planning.md)
+owns the estimate and path API. The [qualification matrix](modules/08c-query-qualification.md)
+owns the promotion thresholds and benchmark protocol.
 
 ## 1. Where this stands
 
-At the pullup slice ([PROGRESS](PROGRESS.md) "Cost and expansion" track + the spec-19 row, landed in #104): q1 closed by the planner-hook rewrite (category A below); the matcher declines fail-safe everywhere else. q4/q6 timeouts are not category A and remain undiagnosed. Scans are M1 (projection pushdown only); row transport is tuple-per-row; receipts come from `scripts/perf/lakehouse_perf.py` (medians only, no per-phase resource attribution).
+At merged 6f234278926, the FDW has typed batches, staged predicate
+filtering, ANALYZE and an initial planner sizing path. Ordinary PostgreSQL
+execution still consumes slots. The q1 and q6 pullups have bounded
+matchers and different historical receipts. The q4 fixture proves a
+synthetic estimate change and result equality. q4 still needs an ablation
+that separates per-reference estimates, recomputation, spilling and
+physical scan cost. See [the audit](21-native-query-execution.md#what-is-in-the-tree).
 
 ## 2. The taxonomy
 
-| # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |
-|---|---|---|---|---|
-| A | Correlated-agg SubPlan over a foreign-table CTE | q1 (fixed) | subplan evaluations ≈ outer rows × ctr rows; per-eval time ≈ CTE scan slice | planner pullup (landed): grouped subquery + INNER join, O(N+M) |
-| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, havingQual) | q4, q6 (suspected, unconfirmed) | same rescan signature on declined shapes | executor-side hashed/memoized EXPR SubPlans keyed on the correlation params — **volatile-bearing shapes stay declined with no remedy (memoization is semantics-changing there)**; non-volatile correlated EXPR subplans re-execute per row (uncorrelated ones already run once via InitPlan) |
-| C | Row-transport-bound | q2, q7; TPC-H q2/q7 canaries | remote scan fast, executor + client slow; high row count ÷ scan time | typed batch/chunk transport or deeper pushdown |
-| D | Overfetch | q9 (128 s), q5 | files examined = total files regardless of quals; no range-GET reduction | snapshot-stats pruning (per-file min/max), predicate pushdown past M1 |
-| E | Cardinality misestimate on foreign tables | latent everywhere | planner estimated rows vs actual rows divergence; bad join order in EXPLAIN | stats ingestion (composed per-file value_counts + sampling — Iceberg has no global NDV; see §4b), ANALYZE-grade |
+| Family | Workload example or hypothesis | Diagnose before changing |
+|---|---|---|
+| A. Repeated correlated aggregate | q1 and the q6 variant with a bare foreign input | SubPlan loops, rows per evaluation, volatility, rewrite admission and the cost of one grouped pass |
+| B. Correlated shapes that decline | A correlated SubPlan with repeated parameter values and a stable input | Actual loops and repeated-key ratio, NULL and error behavior, native parameterized plans and Memoize applicability |
+| C. Decode or row transport | Projection-heavy scans, q2/q7 candidates | Decoder CPU, conversion CPU, decoded/emitted rows, client consumption and bytes |
+| D. Physical overfetch | q5/q9 candidates, q4 repeated fact access | Immutable bytes, metadata/data request counts, cache tiers, pruning stage, projections and rescans |
+| E. Estimate error | Foreign base or derived/CTE output, q4 candidate | Provenance, estimated and actual rows at each node, memory/spill and effects on path choice |
 
-Assignment rule: a query enters exactly one family by its dominant telemetry signature; composites (A+D) are recorded as primary+secondary and each remedy applies independently.
+A query can have multiple measured causes. Label unknowns and retain
+query seed, scale, dataset, hardware and build with every label. Treat
+historical timings as hypotheses to reproduce.
 
 ## 3. Dependency order (foundational layers first)
 
-```mermaid
-flowchart TD
-    T[Telemetry capture<br/>L0] --> F[Query fingerprint<br/>L0]
-    F --> X[Taxonomy classifier<br/>deterministic rules]
-    X --> R[Remedy registry<br/>pullup landed; entries added per slice]
-    T --> C[Cost dataset<br/>fingerprint -> features -> outcome]
-    C --> P[L1 parametric cost model<br/>regression fit, closed form]
-    P --> M[L2 compiled variant selector<br/>ONNX in the hot path]
-    R --> P
-```
-
-Hard ordering rules:
-
-1. **Telemetry before taxonomy**: Keep the full-sweep classification provisional until its signatures are measured. Targeted q6 evidence supports correlated-aggregate pullup. The q4 profile shows repeated scans and large materialized inputs.
-2. **Registry before model**: an ONNX model may only rank remedy registry entries whose equivalence is statically proven (pullup shape-proven; hashed subplan to be proven in its slice). A category with no proven remedy contributes no model features.
-3. **Data before fit**: L1 fits only after the full labeled sweep (TPC-DS 99 + TPC-H 21) populates the dataset; L2 trains only if L1's residuals justify it (threshold: L1's wrong-variant rate ≥ 10% on the labeled sweep — the same quantity §7's L1 exit accepts below 10%).
-4. **Compiled model last**: ONNX enters the hot path only after L1 proves the decision is (a) needed per-statement and (b) expressible as the small feature vector in §6.3.
+1. Prove exact results, admission and lifetime for the active fast paths.
+2. Add local planner statistics with provenance and bounded physical
+   counters. A small independent canary matrix can run in parallel.
+3. Offer deterministic, costed PostgreSQL paths over the shared batch
+   source and compare to native execution at the same pins.
+4. Consider a new rewrite or operator only for an observed residual
+   limit. Broad sweeps, telemetry archive/export and model research can
+   proceed independently. They are not prerequisites for correctness
+   or first native paths.
 
 ## 4. Telemetry contract (L0)
 
@@ -155,9 +157,13 @@ Telemetry persists in **extension-internal, tenant-owned** tables — same postu
 
 ### 4b. Physical and storage statistics catalogue (L0 collector)
 
-Feeds families D (overfetch/pruning) and E (cardinality) and the cost model's currency. All collected from structures the core already parses (Iceberg manifests, Parquet footers) — **zero additional origin requests beyond the scan itself**.
+Use already parsed manifests and footers for observations. Tag source,
+snapshot and scan coverage. Current column metrics may describe only
+planned files after pruning. Reusing that subset as a whole-table
+estimate for another predicate can misprice paths. Collect independent
+whole-table estimates off the planning path when needed.
 
-Per-snapshot table stats (`lakehouse.table_stats`):
+Table observations keyed by snapshot (`lakehouse.table_stats`):
 
 | Field | Feeds |
 |---|---|
@@ -166,41 +172,45 @@ Per-snapshot table stats (`lakehouse.table_stats`):
 | partition fields + transforms vs regular columns | pruning tier 0 (manifest-level) |
 | column count, avg row width (Parquet footer), total bytes | wide/narrow → projection pushdown + batch-transport value (family C) |
 
-Per-column stats (`lakehouse.column_stats`): null count, min/max presence,
-datatype class, and the derived **filterability tier**. Iceberg carries NO
-global NDV — the tier derives from per-file `value_counts` composed by sum
-(AN EXPLICIT OVERESTIMATE when values repeat across files; Parquet footer
-`distinct_count` used where present and the composed value recorded as
-upper-bound), with fixed thresholds and precedence:
+Per-column stats include null counts, min/max presence, type class
+and optional metrics coverage. Iceberg value_counts count values,
+including null and NaN, and can repeat the same value across files.
+Composed counts can bound cardinality with complete coverage. They are
+not a distinct count or a selectivity estimate. A sum of authentic
+per-file NDVs is an upper bound when every file is covered. A usable
+NDV, MCV or distribution requires a representative sample, a qualified
+sketch, or PostgreSQL ANALYZE. Keep raw values tenant-local.
 
-- **T0 partition column** (manifest-level prune) — first match wins.
-- **T4 unfilterable**: nested type, or no metrics (all bounds absent).
-- **T3 boolean/temporal**: boolean columns; date/timestamp columns with
-  min/max present (range prune with high selectivity per unit range).
-- **T2 enum-like**: composed-NDV ≤ 100 AND composed-NDV/row_count ≤ 0.05
-  (dictionary/value-set prune).
-- **T1 high-selectivity**: composed-NDV > 100 and min/max present
-  (row-group prune).
-- else **T4**.
-
-Precedence is strictly top-down; a boolean column is T3, never T2. Raw
-min/max values stay tenant-local (§4a); only the tier and aggregates are
-shareable. Family E's remedy uses the same composed cardinalities plus
-sampling, never a nonexistent Iceberg NDV field.
+Filterability tiers are descriptive metrics. Partition transforms
+identify pruning opportunities, and complete safe bounds can rule out
+ranges for supported types. Neither establishes a selectivity tier,
+dictionary eligibility, nor permission to reject rows. Triage numeric
+and temporal layout with coverage and measured pruning. Use the
+[batch contract](modules/02b-native-batch.md#batch-and-mask-contract)
+to admit any predicate.
+[Iceberg data-file metrics](https://iceberg.apache.org/spec/#data-file-fields)
 
 Storage-op telemetry per scan (extends the #66 canary counters, recorded into query_stats): ListObjects count, GetObject count **by kind** (manifest-list, manifest, footer, data-range, DV), bytes per kind, latency p50/p90, **object storage tier** (from storage-class headers), and avoided-bytes/GETs vs the unpruned baseline. A per-deployment pricing table (GUC) turns counters into a cost-per-query currency alongside time — a Glacier range-GET prices retrieval fees and latency differently from Standard, which the L1 model must respect.
 
 ### 4c. Slice interdependencies (binding order)
 
-1. `feat/spec-19-cbo-taxonomy` (this spec) — the contract.
-2. **Query-stats capture** (L0, branch `feat/telemetry-stats`): internal table + hooks + retention + flush/share/consent. Depends on: this spec. Blocks: everything below.
-3. **Physical stats collector** (L0): `table_stats`/`column_stats` tables + snapshot-scoped collection at first scan per snapshot. Depends on: 2 (persistence + consent machinery). Blocks: D-remedy (pruning), E-remedy (stats).
-4. **Full-sweep qualification with telemetry** — populates the taxonomy empirically (q4/q6 confirm/refute family B). Labeled sweep scope: ALL TPC-DS 99 + TPC-H 21 queries. Depends on: 2 (+3 for D/E labels). Blocks: 5.
-5. **Registry entry 2 — hashed EXPR SubPlans** (the family-B remedy): equivalence table (NULL-parity per operator), matcher, fixtures, q4/q6 receipts. Depends on: 4 confirming family B's scope. Blocks: 6 (the L1 variant choice needs both variants to exist).
-6. **L1 parametric model** — depends on: 4's dataset + 5's second variant. Blocks: 7.
-7. **L2 ONNX selector** — depends on: 6's residuals justifying it (§3 rule 3).
+The collector and telemetry already exist. Make their exported receipts
+truthful and bounded. Gate the first native path on correctness and
+the small control matrix. Run larger sweeps and optional export after
+the receipt schema is stable. See [P0–P5](modules/08c-query-qualification.md#milestone-gates).
 
 ## 5. Remedy registry (L1)
+
+Each candidate records the measured bottleneck, semantic admission,
+native fallback, plan seam and ablation. Preserve the bounded q1/q6
+pullup controls. Require full evidence on q4 from the source scan to CTE
+consumption and join before adopting the separate pivot proposal. Let
+the presence of an eligible equivalence proof and demonstrable workload
+benefit determine which candidate advances. Keep volatile expressions,
+unsafe security scopes, unsupported NULL semantics and invalid
+cardinality or error behavior with the existing PostgreSQL plan. Generic
+hashed EXPR SubPlans and CTE sharing remain experiments with independent
+gates.
 
 Each entry: matcher (deterministic, fail-safe declines), rewrite (equivalence proof obligation), telemetry signature it targets, decline behavior (SubPlan kept). **Registry entry template obligations: an equivalence proof AND a volatile-decline clause** — any memoization- or rewrite-bearing remedy must decline shapes containing volatile functions (a cached or moved volatile evaluation changes observable behavior). Entry 1 is the landed pullup (volatile decline already enforced); entry 2 (hashed EXPR SubPlans — note the family-B population is *correlated* EXPR SubPlans; uncorrelated ones already run once via InitPlan) carries the next proof obligations: the NULL-parity table per operator AND volatile-declined memoization. Transport (C) and pruning (D) land as their own slices; E is a stats slice. **Entry 3 (q4 pivot, landed 2026-11-27)**: a CTE referenced ≥2× whose per-reference quals carry discriminator equalities (sale_type/dyear literals) self-joins 2^k times on CTE-output columns with no pg_statistic — the rewrite folds each reference's discriminator quals into the aggregation as conditional sums (`SUM(expr) FILTER (WHERE discriminator)` — equivalent for non-DISTINCT sums; NULL-parity: FILTER-all-false yields NULL, matching the CASE-ELSE-NULL ratio quals), collapsing the 2^k CTE-scan join to a single scan + pivoted aggregate. Matcher declines: DISTINCT aggregates, FILTER-clause conflicts, volatile functions, non-constant discriminator arithmetic. Gate: `lakehouse.q4_pivot`. The registry is the only place ML may later influence: **the model ranks entries; it never bypasses the matcher.**
 
@@ -215,35 +225,42 @@ Each entry: matcher (deterministic, fail-safe declines), rewrite (equivalence pr
 
 ## 6. The cost-model ladder
 
-### 6.1 L0 — deterministic rules (now)
-Matcher categories decide; no model. Every current behavior stays in this lane until §3 rule 3 is satisfied.
+### 6.1 L0 — Deterministic eligibility
 
-### 6.2 L1 — parametric cost model
-Closed-form cost functions per variant, coefficients fitted by regression on the telemetry dataset: e.g. `cost_pullup ≈ a·M_group + b·N_probe + c·scan`, `cost_subplan ≈ N·(d·M + e)`; choose the cheaper. Inspectable, printable in EXPLAIN, and the reference implementation for L2.
+Admit proven semantic capabilities under a pinned or certified cut.
+A candidate that fails admission leaves the native path in place. A
+planning estimate or observed query shape never overrides admission.
 
-### 6.3 L2 — ONNX-compiled variant selector in the hot path
-The decision runs in `lakehouse_count_exec_planner` between matcher pass and standard_planner — ONCE per statement at plan time, never per row. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
+### 6.2 L1 — Deterministic path costs
 
-**Capacity ladder** — model capacity is a measured dial, not a guess. Each level ships only with (a) a measured p99 decision latency via the embedded evaluator on EVERY active profile per §6.4 rule 3 and (b) an accuracy receipt (wrong-variant rate on the labeled sweep vs L1). Bigger weights must BUY accuracy: a level with no wrong-variant improvement over the incumbent is rejected regardless of latency.
+Price catalog/manifest/data requests, projected bytes, CPU, slots,
+rescan and spill with explicit units. Compare startup and total cost
+using PostgreSQL units and bounded local inputs. Record price separately
+from cost units, with deployment profile and billing assumptions. Fit
+small coefficients after a pinned workload exposes repeatable errors.
+The [planner module](modules/06d-native-planning.md#first-cost-model)
+owns the formula and eligibility.
 
-| Level | Features k | Ensemble | Relative weights (trees × depth, summed over ensemble members; anchored to the B0 TREE variant) | p99 budget | Ships when |
-|---|---|---|---|---|---|
-| B0 | 16 | linear classifier or 1 shallow tree | 1× | ≤ 25 µs | L1 residuals justify L2 |
-| B1 | 32 (2×) | GBT, 2× depth, 2× trees | ~4× | ≤ 50 µs | beats B0 on the sweep |
-| B2 | 32 | GBT, 4× depth, 4× trees, 3-model ensemble | ~16× | ≤ 100 µs | beats B1 materially (≥ 1/3 of remaining wrong-variants) |
-| B3 | 64 (per-statement histograms of historical fingerprint timings) | largest ensemble the evaluator holds | ~64× | ≤ 250 µs | opt-in `lakehouse.decision_profile = xl` for measurement, never default |
+### 6.3 L2 — Deferred selection experiment
 
-- **Model classes**: tree ensembles / linear classifiers only — the preferred runtime is the embedded evaluator for the restricted ONNX subset (TreeEnsemble/LinearClassifier ops); a full `ort` C API build with a statically linked onnxruntime core is the fallback ONLY if a future model needs ops outside the subset. **All features pre-planning-available at the hook's insertion point** (the raw parse tree, before any planning): parse-tree-derived properties (sublink/aggregate/operator classes from the matcher's shape walk), §4b table_stats cardinalities, filterability-tier histograms, param-class counts, manifest/file counts, **historical per-fingerprint storage-op counter aggregates from query_stats/query_stats_scans (§4a) — with a zero-history sentinel for first-sighting fingerprints — historical fingerprint timings from query_stats**. Planner row estimates do NOT exist at this point and are not features (family E's complaint about weak pre-planning cardinality is acknowledged — the model compensates with table_stats + selectivity defaults). Matcher DECLINE paths are never features; the doctrine "the model never enables a declined rewrite" is unaffected.
-- **Capacity receipts are re-run on every model swap**: a content-hashed artifact ships with its ladder row (level, measured p99, sweep accuracy); the telemetry dataset records which hash decided each run. A new model must beat the incumbent on the pinned sweep at its level's budget before rollout — capacity never ships on faith.
-- **Hot-path discipline**: model bytes AND the feature sources are cached per backend — the model artifact plus a lazily-loaded feature snapshot (§4b stats + historical aggregates, read once at the first decision, refreshed off-path via the same background-drain lane as §4a) — so the decision itself reads only memory (heap reads at plan time cannot meet B0's budget); inference is one `Run` call or a tree-walk over a pre-flattened array; allocation-free after warmup; a model load failure or version mismatch falls back to L1 permanently for that backend (one WARNING, no per-query cost). **Runtime output faults are inputs to the same fallback**: a non-finite (NaN/Inf) score, a class index outside the registry-entry range, or an argmax tie (broken deterministically by lowest index) sends THAT statement to L1 and increments a telemetry counter — a TreeEnsemble fed an unexpected input can emit exactly this garbage. Each ladder level's p99 budget is a hard ceiling measured in §7; a level that misses its ceiling ships at the next lower level. **The default-path ceiling is B2's ≤100 µs p99** (B0's 25 µs and B1's 50 µs are the earlier rungs; B3 is opt-in xl and never default) — this supersedes the single-model 50 µs figure of earlier revisions.
-- **Versioning**: the model artifact carries a content hash; the telemetry dataset records which hash decided each run, closing the retraining loop. Model swaps are data-only changes (no recompile), gated by the same receipt discipline: a new model must beat the incumbent on the pinned sweep before rollout.
-- **Fail-safe doctrine**: L2 may only select among registry entries the matcher has already proven equivalent for the statement at hand. Decline paths, volatile guards, and the foreign-CTE gate are not model inputs — they remain deterministic code. Semantics never depend on model output.
+A learned selector has no delivery dependency. Revisit only after
+deterministic path costs are available, alternative paths are proven
+equivalent, and held-out profiles show repeatable material regret
+large enough to repay model work. Judge regret by latency, requests
+and resources, not agreement with benchmark-specific labels. Compare
+against simple rules and cost calibration. Even an experiment must
+preserve a bounded default and choose among already admitted paths.
+Inference and feature ABI design are deferred.
 
 ### 6.4 Measurement matrix (multi-hardware, multi-scale)
 
-Ladder receipts and QPS baselines are only correct when accumulated ACROSS
-hardware profiles and scale factors on pinned engine versions and identical
-dataset snapshots. A single-box number is an anecdote, not a receipt.
+Use one fast local profile and one storage-latency profile. Record
+CPU, memory, storage, network relationship, build, dataset and pins.
+Repeat runs cold and warm at the same concurrency. Start with SF1 and
+SF10 and a per-family control set. Expand to a full generated sweep
+and higher scale if the decision needs it. Keep historical WSL2 and
+Garage measurements as standalone receipts. CI gates correctness,
+not hardware-specific performance. [Receipt protocol](modules/08c-query-qualification.md#benchmark-sequence)
 
 **Host profiles** (extend as hardware joins; profile ids are stable):
 
@@ -330,16 +347,27 @@ Garage keys are imported (GK-format IDs, 64-hex secrets) so both stores
 accept identical credentials; the compose fixture stack (CI-fast tier)
 remains SeaweedFS until the compose-swap slice lands.
 
+### 6.5 L1 seam — planner-visible foreign-table cardinality
+
+The merged FDW sizing path prefers PostgreSQL catalog stats when
+available and can fetch metadata as a fallback. Physical record
+counts inform sizing but exclude visibility and filter selectivity
+from their meaning. The next contract uses local estimates only,
+with explicit or scheduled refresh and execution-time admission.
+The current bounded ANALYZE samples randomized files up to a prefix
+limit. The reservoir is unbiased over the sampled stream and does
+not establish a table-wide unbiased estimate for heterogeneous tasks.
+Keep the size observation and row sample on one pin and test skew.
+See [estimate requirements](modules/06d-native-planning.md#estimate-input).
 
 ## 7. Exit criteria per layer
 
 | Layer | Exit receipt |
 |---|---|
-| Telemetry | `--telemetry` run over the full labeled sweep produces a complete dataset; per-SubPlan counters reproduce the q1 signature (mechanics note: this needs one throwaway scratch build of the instrumentation against a pre-#104 tree — a RULES-compliant local measurement, never a cherry-pick onto a living branch) |
-| Taxonomy | every timed query carries a family label; composite queries recorded; unknown-signature queries explicitly listed |
-| Registry | entry 2 (hashed subplan) merged with its equivalence table + fixture, red→green, q4/q6 receipts |
-| L1 | fitted coefficients published in the spec; leave-one-query-out validation on the sweep; wrong-variant rate < 10% |
-| L2 | ladder receipts published (every level: measured p99 within its budget per §6.4 rules 1 and 3 + wrong-variant rate vs incumbent); model-vs-L1 agreement report; fault-injection fixture covers load failure AND runtime garbage (NaN/Inf, out-of-range class, argmax tie) each falling back to L1; **an equivalence-under-either-choice fixture runs the same statement under the selected and the non-selected proven-equivalent variant and asserts identical rows** (the north-star claim, tested) |
+| Telemetry | Exact pinned output with real plan nodes, loops, estimates, resource counters and decline reason per applicable phase. Unknown metrics are explicit. |
+| Eligibility | A red and green reference result, including the safe decline and negative authorization cases for each enabled capability. |
+| Deterministic cost | Controls at the same pins establish improvement at the intended concurrency without unacceptable cold startup, resource or spend regressions. Estimate provenance is visible. |
+| Experimental selector | Deferred. First demonstrate significant repeatable regret on held-out workloads and profiles after simple calibration, together with an equivalence and fallback receipt. |
 
 ## 8. Non-goals
 
@@ -356,3 +384,15 @@ and retained them by relation OID for the backend lifetime. The
 estimates to operators and removed the relation-only cache. Rebaseline
 written performance receipts with the effective estimates and cache
 scope recorded.
+
+Full-engine replacement, query-ID-based optimizer routing and official
+TPC benchmark claims are outside this execution slice.
+
+2026-11-29. The earlier delivery order required a 99-query plus
+21-query sweep, a generic hashed SubPlan remedy and an ONNX selector
+in the pre-planner hook. It also treated literal-derived NDV and
+composed value counts as stronger selectivity evidence than they are.
+The new order prioritizes exact pruning, local estimate provenance and
+costed native paths. Only measured residual failures justify wider
+rewrites or learned models. The original details remain in git history
+at baseline 6f234278926.

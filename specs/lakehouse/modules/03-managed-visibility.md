@@ -9,6 +9,10 @@ defines the handoff from an approved local generation to the publisher's
 durable claim. Its executable red exercises ordinary INSERT and the 1.6
 ledger before the enrollment provider is wired.
 
+The [native batch consumer](02b-native-batch.md) takes retained inputs
+only after this module proves the cut. Optimized execution preserves
+the same PostgreSQL snapshot, compatible pin, and staged multiplicity.
+
 ## Implementation
 
 1. Capture supported staged INSERTs and their stable operation/segment IDs with their PostgreSQL transaction. Include an immutable table binding or verifiable durable reference, payload version and logical row count. Preserve savepoint semantics and relation lifecycle. Use normal PostgreSQL visibility for committed entries and a command-aware overlay for own earlier commands.

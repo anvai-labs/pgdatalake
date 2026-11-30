@@ -1,17 +1,25 @@
 # 06 — Parquet Execution: Scans, Pushdown, Parallelism
 
+The [native execution decision](21-native-query-execution.md) and
+[batch contract](modules/02b-native-batch.md) own current admission,
+path selection and visibility. This page records the scan mechanisms
+and historical milestones.
+
 ## 1. Scan planning pipeline
 
-```
-SQL query
-  → FDW planner: use local statistics, project columns and translate safe quals
-  → FDW executor: authorize and resolve one statement snapshot (doc 07)
-      prune manifests and files using partition bounds and metrics
-      emit ScanTask entries with data files, delete files and residual quals
-      walk the task list and prune row groups using Parquet footer statistics
-      decode projected Arrow batches and fill PostgreSQL slots
-      evaluate residual quals in PostgreSQL
-```
+1. At plan time, PostgreSQL plans a slot-producing path using local
+   estimates and a candidate descriptor. See the
+   [planner contract](modules/06d-native-planning.md) for the proposed
+   local-only boundary and the remaining merged-tree gap.
+2. At execution, authorize the scan and resolve one exact published pin
+   or a certified managed cut before the first result.
+3. Translate supported quals and bind the columns and delete keys to
+   the physical schema. Task planning uses safe partition and file
+   evidence. Readers may use eligible row-group bounds, apply deletes
+   and emit typed batches. Keep unknown data.
+4. Adapt the result to slots and run remaining PostgreSQL quals. A
+   rescan retains the admitted pin. Managed sources obey the executor's
+   PostgreSQL visibility and retain exact payloads for the cut.
 
 **Never trust, always re-check**: any predicate handed to the core (metrics/
 row-group pruning) is re-evaluated on returned rows.
@@ -31,6 +39,8 @@ types, and collations whose semantics the byte-order pruner can model:
   PostgreSQL evaluates float4/float8 comparisons. A float4 literal's
   decimal round trip depends on its width, and a finite file or row-group
   upper bound can hide a NaN that PostgreSQL sorts above the literal.
+  The [P0 gate](modules/08c-query-qualification.md#milestone-gates)
+  requires safe behavior through every filtering stage.
   Everything else stays local — pushdown eligibility must not call
   arbitrary user-defined output functions. bpchar is excluded (its
   trailing-blank-insensitive equality is not byte equality).
@@ -63,22 +73,18 @@ The shared FDW fixture tests pruning on and off at one exact Iceberg pin
 on both PostgreSQL packages. It includes a duplicate ID, NaN and NULL
 and checks strict integer, inclusive integer and float4/float8 results.
 
-## 2. What pushes down (v1)
+## 2. Pushdown and execution status
 
-| Pushdown | Mechanism | Applies to |
-|---|---|---|
-| Projection (column selection) | Parquet column readers only materialize needed columns | both kinds |
-| Equality/range on partition columns | manifest partition-value filtering | both |
-| Min/max/null-count on any column with metrics | manifest entry statistics | both |
-| `IS NULL`/`IS NOT NULL` | null-count statistics | both |
-| Row-group stats | footer min/max per chunk | both |
-| LIMIT without ORDER BY | task-count short-circuit | both |
-| LIMIT with matching sort order | Iceberg SortOrder-aware short-circuit (v2) | both |
-| Aggregates min/max/count on metrics (`lakehouse.metadata_only`) | GUC-gated metadata-only plans answering from statistics (v2) | both |
-| Joins → co-partitioned hash join (partition column equality) | distribution hint (v3) | both |
+| Capability | Status and boundary |
+|---|---|
+| Projected decode and typed output | Implemented on FDW, with shared typed conversion and a managed slot consumer. Projecting and filtering both managed arms is a separate qualification. |
+| Identity partition equality and file bounds | Implemented for eligible predicates. Preserve fields and spec identity, and resolve deletes before returning results. |
+| Row-group and batch filtering | Implemented with coverage restrictions. PostgreSQL evaluates floating predicates. Re-enabling floating pruning requires the no-false-negative gate. Position deletes restrict group skipping until absolute positions are retained. |
+| LIMIT | Executor demand can stop a scan early. There is no general pushed LIMIT or ordering promise. |
+| COUNT | Restricted FDW and managed paths. The eligible proof is separate from scanning and applies on the exact same pin or certified cut. |
+| NULL metrics, generally pushed aggregates and joins | Candidate work only. Requires the new execution gates and an appropriate path. |
 
-Not pushed down: text search, JSONB ops (unless variant — fast-follow), function
-calls, volatile quals. Residual evaluation remains in Postgres in all cases.
+Keep unsupported operators with the ordinary PostgreSQL executor.
 
 ## 3. Deletes strategy (UPDATE/DELETE/MERGE)
 
@@ -265,3 +271,11 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 
 `CREATE INDEX` on a USING lakehouse FORMAT iceberg table → ERROR with hint listing the above.
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
+
+## Superseded
+
+2026-11-29. The early pipeline put snapshot resolution in the planner
+and listed general null-count filtering, LIMIT, aggregation and
+co-partitioned joins as pushdown. The revised boundary keeps authorization
+and source resolution in execution and tracks independent acceptance for
+each operation.

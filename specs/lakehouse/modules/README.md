@@ -28,6 +28,14 @@ discoverability): [BI reuse](02a-bi-reuse.md) (02),
 [BI marketplace](09a-bi-marketplace.md) (02),
 [downstream handoff](10-downstream-handoff.md) (00).
 
+### Native execution contracts
+
+| Work package | Provider and consumer seam | First independent evidence |
+|---|---|---|
+| [02b Shared native batch execution](02b-native-batch.md) | 02 supplies bounded typed masks to 06. 03 supplies an independently certified overlay cursor. | Exact masks and file ordinals with fake I/O, including cancellation. |
+| [06d Statistics, costing and native paths](06d-native-planning.md) | 06 consumes local evidence from PostgreSQL and physical observations from 02. Admission and cut resolution stay in execution. | Zero-network planning, stale and skew cases, observed native alternatives. |
+| [08c Native execution qualification](08c-query-qualification.md) | 08 supplies typed heap and Iceberg oracles, same-pin flags and truthful receipts. | P0 wrong-answer red and P1 q4 plan and estimate ablation. |
+
 ## Delivery order and dependencies
 
 ### Contracts for independent work

@@ -66,6 +66,8 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [16-release-reassessment-and-scale.md](16-release-reassessment-and-scale.md) | Release-gate decision and reassessment history |
 | [17-anvai-lake-product.md](17-anvai-lake-product.md) | Product packaging, adoption, and publication latency |
 | [18-anvai-lake-dml.md](18-anvai-lake-dml.md) | DML UX, delete formats, MVCC, and cross-engine visibility gates (authoritative MVCC semantics; 07 defers here) |
+| [19-query-shape-taxonomy-and-cost-model.md](19-query-shape-taxonomy-and-cost-model.md) | Performance evidence, taxonomy and deterministic path costs |
+| [21-native-query-execution.md](21-native-query-execution.md) | Reviewed execution foundations and delivery order for FDW and managed cuts |
 | [PROGRESS.md](PROGRESS.md) | **Live** progress tracker: dependency order, evidence, milestone status |
 | [Core release contracts](modules/06a-release-contract.md) | Self-hosting, versioned artifacts and downstream compatibility |
 | [Cloud profiles](modules/09-cloud-profiles.md) | AWS, Azure and Google Cloud data-plane contracts and independent qualification |

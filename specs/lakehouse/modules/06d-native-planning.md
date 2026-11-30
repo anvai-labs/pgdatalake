@@ -1,0 +1,97 @@
+# 06d — Statistics, costing and native PostgreSQL paths
+
+**Owners.** Module 06 owns PostgreSQL statistics integration, path
+admission, estimates, and the FDW and managed adapters. Module 02 owns
+the [physical batch input](02b-native-batch.md). Module 03 alone resolves
+the [managed cut](03-managed-visibility.md#native-statement-cut-boundary).
+Module 08 owns the [acceptance matrix](08c-query-qualification.md).
+
+## Estimate input
+
+Use a bounded, local planning interface. It returns unknown or an
+estimate with provenance. An estimate never grants access, asserts
+visibility, or certifies an exact result.
+
+| Field group | Required semantics |
+|---|---|
+| Identity | Database and relation, binding incarnation, PG type and Iceberg field mapping, data route and selector. Exact source metrics carry table UUID, signed snapshot ID and schema/spec IDs. Current-head estimates carry freshness and known age. Tag policy-dependent data by scope. |
+| Logical sizes | Unfiltered visible-row estimate, post-delete or overlay estimate where proven, output row estimate and width after the relevant qual/projection. Keep physical file rows separately. Missing data is unknown. |
+| Physical work | Estimated metadata and data requests by kind, projected compressed bytes, delete work, decoded bytes, output conversions, worker count and maximum likely memory. Record whether work is upper-bounded, sampled or a calibrated heuristic. |
+| Evidence | Producer (PG catalog, observation, sample), age or coverage, confidence, selection assumptions and compatible binding. A parameterized or generic plan has a separate selectivity and no unbound runtime predicate value. |
+
+Use PostgreSQL statistics and selectivity functions first. Add a bounded
+cached observation when it improves physical estimates. Exact-source
+metrics describe that source. Old or unscoped data supplies an explicitly
+conservative estimate or is ineligible. No provider calls, query-history
+table joins, or privileged statistics exposure on the planning path.
+EXPLAIN without ANALYZE and LIMIT 0 open no remote data or credentials.
+Partition, snapshot, auth, schema and statistics changes can alter path
+quality. Dependency/invalidation and execution re-admission remain
+required even when a generic plan is reused.
+
+Collect typed samples via explicit or scheduled bounded ANALYZE. The
+current reservoir is uniform over a visited stream. Random task order
+plus a prefix stop is clustered sampling across the table. Qualify an
+inclusion-weighted or stratified alternative using uneven file sizes,
+mixed partitions and skew. Keep size and sample on the same pin per
+collection. Record sample coverage and stale or failed refresh. Explicit
+collection can fail and retain the prior estimate with its age exposed.
+Preserve PostgreSQL MCV, histograms and NDV where useful. File value
+counts and sums of per-file distinct counts are bounds or physical counts,
+not a table NDV. A CTE alias or a set of literals is not data provenance.
+Let core propagate available CTE statistics before adding any derived
+estimate that has defining-query identity and measured coverage.
+[PostgreSQL statistics](https://www.postgresql.org/docs/current/planner-stats.html)
+
+## Location of each optimization
+
+| Seam | Choice |
+|---|---|
+| FDW base | GetForeignRelSize supplies rows/width inputs. GetForeignPaths offers ordinary and proven optional paths with startup, total, required_outer, pathkeys and parallel safety. GetForeignPlan carries projection, rechecks and a typed descriptor. Start with one unparameterized published path and compare against the existing row adapter. |
+| Managed base | Keep the TableAM slot adapter and its cut first. Offer a narrowly admitted CustomPath/CustomScan through set_rel_pathlist_hook only if a slot-boundary measurement justifies it. Restrict it to the Lakehouse AM and known-safe SELECT shapes. Retain native alternatives. Hook chaining, parallel safety, EPQ/rowmarks, permissions, explain, mark/restore and rescan need explicit proof or a decline before choosing the path. |
+| Upper operations | Use GetForeignUpperPaths for eligible single-FDW aggregate paths and an upper-path hook for a later narrowly eligible managed consumer. First candidate is mergeable integer COUNT on a safe input without residual semantics lost, including visibility and exact overflow handling. Native PostgreSQL finalizes. Keep COUNT metadata elision as a separately certified capability. |
+| Joins and spill | Let PostgreSQL cost and execute native hash, merge and nested loop, memoization, aggregation and spill. Defer GetForeignJoinPaths and custom joins until one operator is a measured limit. Metadata-based partition alignment does not establish a colocated join, ordering, or compatible visibility. |
+| Query-tree rewrites | Retain bounded q1/q6 matchers as isolated experiments with an off switch and fallback. Prefer costing alternative paths after statistics exist. A new rewrite records why the same SQL bags, NULL/cardinality/empty subquery behavior, execution multiplicities, volatility/error order, security barriers and parameter scopes are preserved. Never consult query IDs, TPC names or literals as optimizer enablement rules. |
+
+Use securityQuals and established PostgreSQL restriction/recheck rules.
+Never move an unproved expression across RLS/security barriers, outer
+joins, target-list generators or a snapshot boundary. A proof-failure
+declines before execution. Runtime errors on a chosen path never trigger a
+silent retry against another cut. Serialize bounded descriptors and keep
+plan ownership separate from executor-owned readers.
+[FDW planning callbacks](https://www.postgresql.org/docs/current/fdw-planning.html)
+[Custom path hooks](https://www.postgresql.org/docs/current/custom-scan-path.html)
+
+## First cost model
+
+Estimate startup from admission, first catalog or immutable metadata
+work, first data/delete requests and first decoded batch. Estimate total
+from that startup plus remaining request service, projected bytes divided
+by effective throughput, delete application, decode/filter CPU, emitted
+tuple conversion, and any local buffering. Estimate overlap only with
+measured bounded concurrency. Add rescan costs from the path's parameter,
+pin and cursor semantics. Charge native PostgreSQL operators once.
+Calibrate these terms into PostgreSQL cost units for comparison, with
+EXPLAIN fields for inputs, units, provenance, and decline reasons. Memory
+and authorization are hard admission bounds.
+
+Record object charges separately from PostgreSQL cost units. Calculate
+billed requests, retrieval and egress bytes plus compute time against a
+versioned deployment price profile. A lifecycle/object tier or shared
+cache assumption changes the estimate. A technically equivalent path
+that wins warm-only must also pass an explicit cold budget. Scan selectivity,
+runtime and dollars can favor different paths. Prefer a bounded, inspectable
+calibration and named alternatives. Keep service-specific pricing and
+autoscaling downstream of the core evidence contract.
+
+## Independent acceptance
+
+Use fake local estimates and duplicate bindings with different scopes.
+Assert no provider calls during plain planning. Force cold/high-startup,
+high-selectivity and generic-plan cases. Assert estimated work and path
+admission, while allowing native PostgreSQL to choose legitimate join
+variations. Then run the same SQL with each flag on/off at identical pins
+and exact result bags. Compare measured requests and conversion work to
+predictions. Use [P1](08c-query-qualification.md#milestone-gates) to gate
+local cost changes and [P3/P4](08c-query-qualification.md#milestone-gates)
+to gate cross-route and operator work.

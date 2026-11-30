@@ -4,6 +4,9 @@
 
 For repeated dashboard work, use the [shared published reader and BI reuse contract](02a-bi-reuse.md).
 
+Use the [native batch contract](02b-native-batch.md) when changing
+predicate semantics, the shared ABI or the handoff to either executor.
+
 ## Implementation
 
 1. Resolve fields and delete keys by Iceberg ID, including historical schema and per-manifest partition spec. Preserve requested SQL slot order. Empty output projection can still require delete keys and physical row ordinals.

@@ -17,6 +17,12 @@ parallel work on short-lived changes. The
 [shared contracts](modules/00-integration-contracts.md) and fixture vectors
 define the seam tests that must pass before production wiring.
 
+The [native execution gates](modules/08c-query-qualification.md#milestone-gates)
+are a parallel performance track. P0 protects current queries. P1/P2
+freeze statistics, costs and common batch semantics. P3 proves parity on
+the admitted managed cut. P4/P5 require measured benefit before adding
+operators or generalizing rewrites.
+
 ## M0 — Repo & build foundation (days) — DONE 2026-11-19, tag `milestone/m0`
 - [x] `main` as fork base (upstream `master` at fork creation `61f6021b110`,
       merge-synced with upstream per RULES §1 amendment)

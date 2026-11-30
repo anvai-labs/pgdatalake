@@ -4,6 +4,9 @@ Implement the [artifact and capability handshake](06a-release-contract.md) and [
 
 **Read** [shared contracts](00-integration-contracts.md) and [packaging direction](../17-anvai-lake-product.md#2-how-much-of-postgresql-is-forked). **Own** `fdw.c`, `fdw_plan.c`, `fdw_exec.c`, `lakehouse_sql.c`, and package/build orchestration. The ledger owner defines its SQL tables. Any extension version or installed SQL change goes through the shared integration change. Reader and catalog modules own the underlying native behavior.
 
+For FDW estimates, PostgreSQL path selection and the managed execution
+adapter, use the [native planner contract](06d-native-planning.md).
+
 ## Stock PG19 source-build preview
 
 The [PGXS package](../../../src/backend/access/lakehouse/stock/README.md) builds the shared FDW C sources and Rust core against installed PostgreSQL 19 headers. Its SQL extension version is `1.0-fdw`. It accepts the foreign table's `snapshot_id` option. The stock profile uses serial scans until parallel startup proves an identical table identity and pin in every worker. The managed distribution retains its native query-level syntax and upgrade graph.

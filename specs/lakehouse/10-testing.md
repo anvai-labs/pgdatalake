@@ -155,6 +155,11 @@ codec matrix, "Trino reads a table we wrote" (M2).)*
 
 ## 5. Performance gates (block release)
 
+For FDW and managed native execution, follow the
+[exact-pin and managed-cut qualification contract](modules/08c-query-qualification.md).
+That matrix specifies controls, a failing test before each milestone,
+a repeatable smoke afterwards, and evidence for a performance claim.
+
 | Metric | Gate |
 |---|---|
 | Scan throughput 1-column predicate, 10GB table, fixture S3 local | ≥ 60% of DuckDB-on-S3 single-node baseline |
