@@ -27,8 +27,10 @@ types, and collations whose semantics the byte-order pruner can model:
   (`OPEROID` → `oprnamespace`); a user operator that shares the name
   `=`/`<` has different semantics and stays local.
 - **Type allowlist**: int2/int4/int8 (exact binary), date (+10957 days),
-  timestamp/timestamptz (+946684800000000 µs epoch), float4/float8
-  (shortest round-trip out; NaN/Inf stay local), text/varchar/name.
+  timestamp/timestamptz (+946684800000000 µs epoch), text/varchar/name.
+  PostgreSQL evaluates float4/float8 comparisons. A float4 literal's
+  decimal round trip depends on its width, and a finite file or row-group
+  upper bound can hide a NaN that PostgreSQL sorts above the literal.
   Everything else stays local — pushdown eligibility must not call
   arbitrary user-defined output functions. bpchar is excluded (its
   trailing-blank-insensitive equality is not byte equality).
@@ -47,6 +49,19 @@ types, and collations whose semantics the byte-order pruner can model:
   control-char eq — each previously returned wrong results or failed
   the scan; all now equal ground truth, while deterministic-eq and
   C-ordered pushdowns still prune correctly.
+
+### Strict comparison regression
+
+The strict greater-than row-group test retains the group with a maximum
+above the literal and then masks only rows failing that comparison. With
+groups 1–50 and 51–100, id > 60 returns exactly 61–100. Floating-point
+partition values, manifest bounds, row-group bounds and batch values
+retain candidates. PostgreSQL applies the floating predicate to the
+decoded values. Missing or incomparable evidence keeps candidates.
+
+The shared FDW fixture tests pruning on and off at one exact Iceberg pin
+on both PostgreSQL packages. It includes a duplicate ID, NaN and NULL
+and checks strict integer, inclusive integer and float4/float8 results.
 
 ## 2. What pushes down (v1)
 
