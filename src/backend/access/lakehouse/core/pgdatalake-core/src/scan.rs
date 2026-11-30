@@ -557,6 +557,18 @@ pub(crate) fn plan_scan_with_root(
         if deleted_paths.contains(&e.data_file.file_path) {
             continue;
         }
+        if bound_root.is_some()
+            && e.data_file.content == crate::manifest::DataContent::EqualityDeletes
+        {
+            let has_partition = e.data_file.partition.as_ref().is_some_and(|value| {
+                !value.is_null() && value.as_object().is_none_or(|fields| !fields.is_empty())
+            });
+            if !spec.fields.is_empty() || has_partition {
+                return Err(StorageError::Decode(
+                    "scoped equality deletes require an unpartitioned delete spec".into(),
+                ));
+            }
+        }
         files_before_pruning += 1;
         // slice 20: delete files are never data tasks — the row readers
         // load and apply them separately. Routing happens BEFORE the
@@ -2545,7 +2557,8 @@ mod eq_delete_binding_tests {
             ],
         };
 
-        // data file: rows id 1,2 (region us)
+        // Data uses the old spelling for ID 1 and reuses the current name
+        // `id` for an unrelated column. Both file types share the collision.
         {
             use arrow::array::{Int64Array, StringArray};
             use arrow::datatypes::{DataType, Field as AF, Schema as ArrowSchema};
@@ -2553,14 +2566,22 @@ mod eq_delete_binding_tests {
             use std::sync::Arc;
             std::fs::create_dir_all(dir.path().join("data")).unwrap();
             let aschema = ArrowSchema::new(vec![
-                AF::new("id", DataType::Int64, false),
-                AF::new("region", DataType::Utf8, false),
+                AF::new("old_id", DataType::Int64, false).with_metadata(
+                    std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
+                ),
+                AF::new("region", DataType::Utf8, false).with_metadata(
+                    std::collections::HashMap::from([("PARQUET:field_id".into(), "2".into())]),
+                ),
+                AF::new("id", DataType::Int64, false).with_metadata(
+                    std::collections::HashMap::from([("PARQUET:field_id".into(), "3".into())]),
+                ),
             ]);
             let batch = RecordBatch::try_new(
                 Arc::new(aschema),
                 vec![
                     Arc::new(Int64Array::from(vec![1, 2])),
-                    Arc::new(StringArray::from(vec!["us", "us"])),
+                    Arc::new(StringArray::from(vec!["discarded", "kept"])),
+                    Arc::new(Int64Array::from(vec![2, 3])),
                 ],
             )
             .unwrap();
@@ -2768,24 +2789,42 @@ mod eq_delete_binding_tests {
         assert_eq!(m.columns, vec!["id"], "extra non-key column excluded");
         assert_eq!(m.values, vec![CellValue::Int64(1)]);
 
-        // applied to the data file: row id=1 dies, id=2 survives
+        // Exercise the internal key projection with the key absent from SQL output.
         let (dio, dkey) = open_for(&plan.tasks[0].entry.data_file.file_path, None).unwrap();
         let rd = loaded
             .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
             .unwrap();
-        let mut rows =
-            crate::parquet::ParquetRows::open_with_deletes(&dio, &dkey, &["id"], rd, None).unwrap();
-        let mut ids = Vec::new();
-        while rows.next() {
-            if let CellValue::Int64(v) = rows.value(0) {
-                ids.push(v);
-            }
-        }
-        assert_eq!(
-            ids,
-            vec![2],
-            "equality delete killed id=1; extra column ignored"
-        );
+        let fields = schema
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
+            .collect();
+        let mut rows = crate::parquet::ParquetRows::open_with_field_ids(
+            &dio,
+            &dkey,
+            &["region"],
+            rd,
+            None,
+            Some(&fields),
+        )
+        .unwrap();
+        assert!(rows.next());
+        assert_eq!(rows.value(0), CellValue::Str("kept".into()));
+        assert!(!rows.next());
+        let legacy_rows = legacy
+            .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
+            .unwrap();
+        let mut rows = crate::parquet::ParquetRows::open_with_deletes(
+            &dio,
+            &dkey,
+            &["region"],
+            legacy_rows,
+            None,
+        )
+        .unwrap();
+        assert!(rows.next());
+        assert_eq!(rows.value(0), CellValue::Str("kept".into()));
+        assert!(!rows.next());
 
         // an unresolvable equality_id is a loud error
         let md_bad_schema = {

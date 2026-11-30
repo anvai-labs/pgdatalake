@@ -5,7 +5,7 @@
 //! -> Postgres type mapping happens on the C/FDW side.
 
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
@@ -864,11 +864,11 @@ fn rg_pred_truth(
     }
 }
 
+pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
+
 /// Return logical names in physical root order. Fully ID-less legacy files
 /// retain the name lookup. Once IDs are present, an unknown physical field
 /// cannot satisfy a projection or supply pruning evidence by name.
-pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
-
 fn logical_parquet_names<'a>(
     parquet: &parquet::schema::types::SchemaDescriptor,
     arrow: &'a arrow::datatypes::Schema,
@@ -928,14 +928,9 @@ fn validate_iceberg_type(
             "field {name:?} is absent from the admitted Iceberg schema"
         ))
     })?;
-    let expected = match logical {
-        IcebergType::Fixed(len) => i32::try_from(*len).ok().map(DT::FixedSizeBinary),
-        _ => crate::writer::arrow_type(logical).ok(),
-    };
+    let expected = crate::writer::arrow_type(logical).ok();
     let compatible = match (expected.as_ref(), physical) {
-        (Some(DT::Utf8), DT::LargeUtf8)
-        | (Some(DT::Binary), DT::LargeBinary)
-        | (Some(DT::Date32), DT::Date64) => true,
+        (Some(DT::Utf8), DT::LargeUtf8) | (Some(DT::Binary), DT::LargeBinary) => true,
         (Some(DT::Timestamp(expected_unit, Some(_))), DT::Timestamp(unit, Some(_))) => {
             expected_unit == unit
         }
@@ -1056,8 +1051,12 @@ impl ParquetRows {
         // fetched every column of every row group regardless.
         let file_len = io.stat_len(key)?;
         let ranged = RangedReader::new(io, cache, key, file_len);
-        let builder = ParquetRecordBatchReaderBuilder::try_new(ranged.clone())
-            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        // An embedded Arrow schema is a hint, so read scoped types from the
+        // physical Parquet schema instead of accepting reinterpretations.
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(iceberg_fields.is_some());
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options)
+                .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let arrow_schema = builder.schema().clone();
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), &arrow_schema, iceberg_fields)?;
@@ -1257,8 +1256,10 @@ impl ParquetRows {
         iceberg_fields: Option<&IcebergFields>,
     ) -> Result<Self, StorageError> {
         let raw = io.get_bytes(key)?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(raw))
-            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(iceberg_fields.is_some());
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(raw), options)
+                .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), builder.schema(), iceberg_fields)?;
         let mut columns = Vec::with_capacity(logical_names.len());
@@ -1965,6 +1966,50 @@ mod tests {
         let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
+    }
+
+    #[test]
+    fn scoped_date_uses_the_physical_parquet_date() {
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |key: &str, array: Arc<dyn arrow::array::Array>| {
+            let field = Field::new("old_date", array.data_type().clone(), false).with_metadata(
+                std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
+            );
+            let batch =
+                RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+            let file = std::fs::File::create(dir.path().join(key)).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+        write(
+            "date.parquet",
+            Arc::new(arrow::array::Date32Array::from(vec![1])),
+        );
+        write(
+            "hint.parquet",
+            Arc::new(arrow::array::Date64Array::from(vec![86_400_000])),
+        );
+        let location =
+            crate::storage::parse_location(&format!("file://{}", dir.path().display())).unwrap();
+        let io = StorageIo::open(&location, None).unwrap();
+        let fields = IcebergFields::from([("date".into(), (1, IcebergType::Date))]);
+        let mut rows =
+            ParquetRows::open_eager_with_field_ids(&io, "date.parquet", Some(&fields)).unwrap();
+        assert!(rows.next());
+        assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
+        let Err(error) = ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", Some(&fields))
+        else {
+            panic!("an Arrow Date64 hint reinterpreted an unannotated Parquet INT64");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible physical type Int64"),
+            "{error}"
+        );
     }
 
     /// TDD anchor (M1 slice 10): projected rows over object storage with
