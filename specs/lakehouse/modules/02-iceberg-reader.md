@@ -179,3 +179,59 @@ read even at low row selectivity. Production admission for that step
 needs a bounded row-group budget, a verified ordinal mapping across the
 FFI, and same-pin PostgreSQL qualification for supported deletes,
 encodings, LIMIT and cancellation.
+
+## Offset-index read hints
+
+Stock and fork share the opt-in `lakehouse.offset_index_reads` setting.
+The serving default is off. An eligible reader plans at most eight
+same-object index ranges and 64 KiB of index bytes per file open. Only
+projected, retained column chunks of at least 32 KiB participate. Index
+ranges must be outside the data extents and inside the object. Each index
+is fetched when the chunk is first read, so a LIMIT can leave later
+chunks and their indexes unopened. Each approved page window is at most
+256 KiB. At least two windows must improve on the ordinary 8 KiB window
+for the chunk to benefit after paying for the index request.
+
+The index is advice to the existing sequential range reader. The page
+header, chunk bounds and decoder still determine which bytes are consumed.
+The parser bounds the list before reserving entries and uses hints only
+when page sizes cover the complete data extent in order. Missing,
+over-budget and unusable indexes take the ordinary read path. Provider
+errors and short index reads use the existing error path. The scan pin,
+credential scope, projection, delete processing and batch ordinals retain
+their existing semantics.
+
+The red test produced exact rows and 270 ranged GETs with either flag.
+With hints enabled, the same 4,096-row fixture returned the same 131
+candidates and touched the same 128 measure pages in 146 GETs and
+2,155,921 bytes. The control read 2,153,916 bytes. The Rust controls also
+cover selected groups, the request budget, a mixed dictionary/plain
+column and exact unindexed fallback under early exit.
+
+The [FDW fixture](../../../src/test/lakehouse/fixtures/fdw-offset-index-check.py)
+ran on stock PG19 and the assertion fork at indexed pin
+`3090168568882658972` and unindexed pin `3516451173544524553`. The
+published fixture has one data file of 4,096 rows and a position delete
+for 4032. Both packages returned exactly 127 ordered rows and their
+512-byte values with either switch value and either block-cache mode.
+For the indexed data file, the independent recorder counted 274 GETs
+and 2,188,612 bytes with hints off and 150 GETs and 2,190,618 bytes
+with hints on. The unindexed data file retained the same trace, with
+274 GETs in both modes. An unordered LIMIT of one read 39 data ranges
+with hints on and touched no later row group's data. When the recorder
+held a data range, cancellation returned `57014` after the range was
+released, logged one scan/reader cleanup, and returned all 127 rows
+on a retry in the same backend.
+
+| Profile | Block cache | Median off / on (ms) | p95 off / on (ms) |
+|---|---|---:|---:|
+| Stock PG19 | On | 719.97 / 405.23 | 731.24 / 423.54 |
+| Stock PG19 | Off | 849.87 / 472.57 | 1803.60 / 1011.07 |
+| Assertion fork | On | 738.50 / 371.75 | 780.50 / 388.86 |
+| Assertion fork | Off | 713.09 / 394.38 | 1346.53 / 774.77 |
+
+Each cell used 20 alternating samples, JIT off, and a local forwarding
+recorder. The recorder's request overhead and the variation in cache-off
+tails limit timing comparisons to this experiment. The wire difference
+is attributable to the offset-index setting in either cache mode.
+Keep fleet defaults gated on provider-latency and mixed-layout tests.

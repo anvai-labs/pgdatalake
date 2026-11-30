@@ -12,10 +12,19 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{ChunkReader, Length};
 use std::io::{self, Read as StdRead};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::storage::{StorageError, StorageIo};
+
+mod offset_index;
+
+static OFFSET_INDEX_READS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_offset_index_reads(enabled: bool) {
+    OFFSET_INDEX_READS.store(enabled, Ordering::Relaxed);
+}
 
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
@@ -37,6 +46,7 @@ struct RangedReader {
 #[derive(Default)]
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
+    offset_indexes: OnceLock<Vec<offset_index::OffsetIndexHint>>,
     last: Mutex<Option<ReadWindow>>,
 }
 
@@ -113,6 +123,21 @@ impl RangedReader {
             .checked_sub(1)
             .map(|i| chunks[i].end)
             .filter(|end| start < *end)
+    }
+
+    fn hinted_window_end(&self, start: u64) -> io::Result<Option<u64>> {
+        let Some(hints) = self.ahead.offset_indexes.get() else {
+            return Ok(None);
+        };
+        let pos = hints.partition_point(|hint| hint.chunk.start <= start);
+        if let Some(hint) = pos
+            .checked_sub(1)
+            .map(|index| &hints[index])
+            .filter(|hint| hint.chunk.contains(&start))
+        {
+            return hint.window_end(start, |range| self.fetch(range));
+        }
+        Ok(None)
     }
 }
 
@@ -241,7 +266,10 @@ impl StdRead for RangedSeqRead {
         }
         if self.buffer.is_empty() {
             self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
-                let end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
+                let end = self
+                    .reader
+                    .hinted_window_end(self.pos)?
+                    .unwrap_or_else(|| self.pos + PARQUET_READ_AHEAD.min(end - self.pos));
                 self.reader.fill_window(self.pos..end)?
             } else {
                 // The chunk boundary clips speculation only. A reader
@@ -837,6 +865,7 @@ impl ParquetRows {
             RowDeletes::default(),
             None,
             crate::cache::global(),
+            OFFSET_INDEX_READS.load(Ordering::Relaxed),
         )
     }
 
@@ -857,6 +886,7 @@ impl ParquetRows {
             deletes,
             predicate,
             crate::cache::global(),
+            OFFSET_INDEX_READS.load(Ordering::Relaxed),
         )
     }
 
@@ -867,6 +897,7 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         cache: &'static BlockCache,
+        use_offset_index: bool,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
@@ -938,7 +969,6 @@ impl ParquetRows {
             ProjectionMask::roots(builder.parquet_schema(), read_field_indices.iter().copied());
         let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
         let _ = ranged.ahead.projected_chunks.set(chunks);
-        let builder = builder.with_projection(proj_mask);
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
         // A row group is SKIPPED only when some conjunct PROVES emptiness
@@ -947,7 +977,7 @@ impl ParquetRows {
         // Flat 1:1 schemas only: stats are keyed by leaf column ordinal,
         // which for our flat tables equals the arrow field index.
         let mut row_groups_pruned = 0usize;
-        let builder = if let Some(pred) = predicate {
+        let kept_groups = if let Some(pred) = predicate {
             // Position deletes are FILE-ABSOLUTE row positions (slice 20):
             // with_row_groups changes the reader's STREAM positions, so a
             // tombstone could miss its row (deleted rows surface) or hit
@@ -974,16 +1004,27 @@ impl ParquetRows {
                     }
                 }
                 row_groups_pruned = md.num_row_groups() - keep.len();
-                if row_groups_pruned > 0 {
-                    builder.with_row_groups(keep)
-                } else {
-                    builder
-                }
+                (row_groups_pruned > 0).then_some(keep)
             } else {
-                builder
+                None
             }
         } else {
-            builder
+            None
+        };
+
+        if use_offset_index {
+            let hints = offset_index::plan(
+                builder.metadata(),
+                &proj_mask,
+                kept_groups.as_deref(),
+                file_len,
+            );
+            let _ = ranged.ahead.offset_indexes.set(hints);
+        }
+        let builder = builder.with_projection(proj_mask);
+        let builder = match kept_groups {
+            Some(groups) => builder.with_row_groups(groups),
+            None => builder,
         };
 
         // P0b3: the reader is stored LAZILY — row groups decode on demand
@@ -2702,6 +2743,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            false,
         )
         .unwrap();
         let mut count = 0;
@@ -2724,6 +2766,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            false,
         )
         .unwrap();
         let mut count2 = 0;
@@ -2794,6 +2837,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            false,
         )
         .unwrap();
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
@@ -2972,6 +3016,7 @@ mod pos_delete_applicability_tests {
             RowDeletes::default(),
             None,
             cache,
+            false,
         )
         .unwrap();
         let mut got = Vec::new();

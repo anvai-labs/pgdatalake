@@ -1690,6 +1690,12 @@ pub unsafe extern "C" fn pg_datalake_core_cache_set_enabled(on: bool) {
     crate::cache::set_enabled(on);
 }
 
+/// Set the backend's optional Parquet offset-index read-ahead policy.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_set_offset_index_reads(on: bool) {
+    crate::parquet::set_offset_index_reads(on);
+}
+
 /// Wipe entries + counters (measurement isolation for cold-warm A/B in
 /// one backend; a cleared entry is a miss, never a wrong answer — §6.2).
 ///

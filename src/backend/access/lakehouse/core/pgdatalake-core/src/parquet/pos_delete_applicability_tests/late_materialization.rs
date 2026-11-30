@@ -40,6 +40,10 @@ fn measure_value(position: u64) -> String {
 }
 
 fn wide_file() -> Vec<u8> {
+    wide_file_with_options(false, true, NUM_ROWS)
+}
+
+fn wide_file_with_options(dictionary: bool, indexed: bool, rows: u64) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),
         Field::new("measure", DataType::Utf8, false),
@@ -47,10 +51,8 @@ fn wide_file() -> Vec<u8> {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int64Array::from_iter((0..NUM_ROWS).map(predicate_value))),
-            Arc::new(StringArray::from_iter_values(
-                (0..NUM_ROWS).map(measure_value),
-            )),
+            Arc::new(Int64Array::from_iter((0..rows).map(predicate_value))),
+            Arc::new(StringArray::from_iter_values((0..rows).map(measure_value))),
         ],
     )
     .unwrap();
@@ -58,7 +60,9 @@ fn wide_file() -> Vec<u8> {
         .set_max_row_group_row_count(Some(GROUP_ROWS))
         .set_data_page_row_count_limit(PAGE_ROWS)
         .set_write_batch_size(PAGE_ROWS)
-        .set_dictionary_enabled(false)
+        .set_dictionary_enabled(dictionary)
+        .set_dictionary_page_size_limit(64 * 1024)
+        .set_offset_index_disabled(!indexed)
         .build();
     let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(properties)).unwrap();
     writer.write(&batch).unwrap();
@@ -151,6 +155,16 @@ fn current_scan(
     cache: &'static BlockCache,
     threshold: i64,
 ) -> Vec<Candidate> {
+    ordinary_scan(fixture, cache, threshold, false, None)
+}
+
+fn ordinary_scan(
+    fixture: &RangeFixture,
+    cache: &'static BlockCache,
+    threshold: i64,
+    use_offset_index: bool,
+    limit: Option<usize>,
+) -> Vec<Candidate> {
     let predicate = ScanPredicate::Gt {
         field: "id".into(),
         value: threshold.into(),
@@ -166,6 +180,7 @@ fn current_scan(
         deletes,
         Some(&predicate),
         cache,
+        use_offset_index,
     )
     .unwrap();
     assert_eq!(reader.row_groups_pruned, 0);
@@ -177,8 +192,97 @@ fn current_scan(
                 .into_iter()
                 .map(|row| candidate(batch, row as usize, view.start_abs + u64::from(row))),
         );
+        if let Some(limit) = limit.filter(|&limit| output.len() >= limit) {
+            output.truncate(limit);
+            break;
+        }
     }
     output
+}
+
+#[test]
+fn offset_index_saves_range_gets_in_the_ordinary_reader() {
+    let data = wide_file();
+    let pages = measure_pages(&data);
+    let fixture = RangeFixture::new(data);
+    let cache = Box::leak(Box::new(BlockCache::new(0)));
+    let (baseline, control) = sample(&fixture, &pages, || current_scan(&fixture, cache, 15));
+    let (indexed, candidate) = sample(&fixture, &pages, || {
+        ordinary_scan(&fixture, cache, 15, true, None)
+    });
+    assert_eq!(baseline, indexed);
+    assert_eq!(indexed.len(), 131);
+    assert_eq!(
+        candidate.measure_pages_touched,
+        control.measure_pages_touched
+    );
+    assert!(
+        candidate.range_gets * 4 <= control.range_gets * 3,
+        "{candidate:?} versus {control:?}"
+    );
+    assert!(candidate.range_bytes <= control.range_bytes + 4096);
+    eprintln!(
+        "{}",
+        serde_json::json!({"case":"ordinary_offset_index", "control":control, "candidate":candidate})
+    );
+}
+
+#[test]
+fn offset_index_admits_only_bounded_projected_chunks() {
+    let data = wide_file_with_options(false, true, 12 * GROUP_ROWS as u64);
+    let len = data.len() as u64;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data)).unwrap();
+    let projection = ProjectionMask::leaves(reader.parquet_schema(), [1]);
+    let hints = super::offset_index::plan(reader.metadata(), &projection, None, len);
+    assert_eq!(hints.len(), 8);
+    let kept = [1, 10];
+    let hints = super::offset_index::plan(reader.metadata(), &projection, Some(&kept), len);
+    let chunks = kept.map(|group| reader.metadata().row_group(group).column(1).byte_range());
+    assert_eq!(hints.len(), chunks.len());
+    for (hint, (start, size)) in hints.iter().zip(chunks) {
+        assert_eq!(hint.chunk, start..start + size);
+    }
+}
+
+#[test]
+fn offset_index_keeps_dictionary_and_unindexed_limit_lazy() {
+    let cache = Box::leak(Box::new(BlockCache::new(0)));
+    for (dictionary, indexed) in [(true, true), (false, false)] {
+        let data = wide_file_with_options(dictionary, indexed, NUM_ROWS);
+        let footer =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&data)).unwrap();
+        let measure = footer.metadata().row_group(0).column(1);
+        let index = measure.offset_index_range();
+        assert_eq!(measure.dictionary_page_offset().is_some(), dictionary);
+        assert_eq!(index.is_some(), indexed);
+        let fixture = RangeFixture::new(data);
+        let control = ordinary_scan(&fixture, cache, 15, false, Some(1));
+        let ranges = fixture.ranges();
+        let candidate = ordinary_scan(&fixture, cache, 15, true, Some(1));
+        assert_eq!(candidate, control);
+        assert_eq!(candidate, [(0, Some(20), measure_value(0))]);
+        let all = fixture.ranges();
+        let requests = &all[ranges.len()..];
+        if let Some(index) = index {
+            let span = usize::try_from(index.start).unwrap()..usize::try_from(index.end).unwrap();
+            assert_eq!(requests.iter().filter(|&range| *range == span).count(), 1);
+            assert!(requests.len() < ranges.len());
+            let later = footer.metadata().row_group(1).column(1).byte_range();
+            let later_index = footer
+                .metadata()
+                .row_group(1)
+                .column(1)
+                .offset_index_range()
+                .unwrap();
+            for range in requests {
+                let request = range.start as u64..range.end as u64;
+                assert!(request.end <= later.0 || request.start >= later.0 + later.1);
+                assert!(request.end <= later_index.start || request.start >= later_index.end);
+            }
+        } else {
+            assert_eq!(requests, &ranges);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

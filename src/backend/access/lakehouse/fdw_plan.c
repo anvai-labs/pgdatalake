@@ -175,6 +175,7 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
+static bool lakehouse_offset_index_reads = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
 static double lakehouse_plan_rows_max = 1e12;
@@ -183,6 +184,12 @@ static void
 assign_cache_enabled(bool enabled, void *extra)
 {
 	pg_datalake_core_cache_set_enabled(enabled);
+}
+
+static void
+assign_offset_index_reads(bool enabled, void *extra)
+{
+	pg_datalake_core_set_offset_index_reads(enabled);
 }
 
 void
@@ -223,6 +230,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 true,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.offset_index_reads",
+							 "Use bounded Parquet offset-index hints for page-sized range reads.",
+							 NULL,
+							 &lakehouse_offset_index_reads,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_offset_index_reads, NULL);
 	DefineCustomRealVariable("lakehouse.plan_rows_max",
 							 "Sanity clamp on metadata-derived row estimates.",
 							 NULL,

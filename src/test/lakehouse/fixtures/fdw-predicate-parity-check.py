@@ -20,6 +20,11 @@ def check_block_cache(db):
         ORDER BY name;
     """).splitlines()
     assert registered == ["lakehouse.cache_enabled", "lakehouse.rowgroup_pruning"], registered
+    offset_default = sql(db, """
+        DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+        SELECT setting FROM pg_settings WHERE name = 'lakehouse.offset_index_reads';
+    """)
+    assert offset_default == "off", offset_default
 
     cache = {}
     for setting in ("off", "on"):
