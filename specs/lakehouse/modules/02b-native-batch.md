@@ -196,10 +196,12 @@ byte-cache capacity and retained the Parquet read window.
 
 The ordinary lazy reader now has an opt-in offset-index candidate.
 It plans at most eight ranges and 64 KiB of index bytes per file
-open, for projected, retained chunks of at least 32 KiB. It fetches an
-index when the chunk first needs a read and caps a page window at
-256 KiB. Windows require contiguous page extents and at least two
-page-sized reads where the default 8 KiB window would split a page.
+open, for projected, retained chunks of at least 32 KiB. It starts each
+chunk on ordinary 8 KiB read-ahead. Fetch the index at a later header
+after two distinct page bodies need a second GET, provided the unread
+chunk still has room for savings. The page window is capped at 256 KiB.
+Use the fetched index only when contiguous page extents identify at
+least two remaining windows that can combine split reads.
 The established sequential decoder still validates the actual page
 headers, tracks contiguous batch ordinals, and owns decode errors.
 Absent, unusable and over-budget indexes select ordinary read-ahead.
@@ -212,10 +214,12 @@ fleet default. Measure request counts, transferred bytes, first-row
 latency, and latency tails for small files, varied page sizes and
 encodings, long scans, and early exits. Check that authorization and
 deletes give exact parity at the same pin. The SQL smoke covers both
-FDW packages and cancels while a data range is in flight. Cancellation
-is observed after the provider responds and the backend reaches its
-next interrupt check. C cancellation and resource ownership keep their
-existing boundaries.
+FDW packages and cancels with a data range or an offset-index range in
+flight. Cancellation is observed after the provider responds and the
+backend reaches its next interrupt check. The mixed-layout gate held
+exact values and wire traces for the non-benefiting layouts, including
+compact indexed Zstd, while reducing GETs on wide indexed pages. The
+6 ms delay in the fixture is a model of range latency.
 
 The #103 integration binds the predicate mask's logical name, physical
 type, and Arrow array position through the same admitted field-ID
@@ -236,6 +240,20 @@ Require exact source positions, verified delete handling, and sustained
 request or decode savings on representative files before selecting the
 new path in production. Record CPU, bytes and p95 on both cache modes
 and a latency-bearing provider profile before making a performance claim.
+
+The first adapter test should deliver an empty progress event followed
+by two compacted rows with source positions 1025 and 2033. Stock FDW
+and ANALYZE use local buffer indexes for values. TableAM also builds
+its TID and checks local tombstones using the file-absolute position.
+Require the adapter to expose 1025 and 2033 in that order, then delete
+2033 and check that the first row's TID and value survive. The current
+`start_abs + live_idx` contract describes contiguous buffers. Keep that
+ABI intact and use an explicit ordinal view if a compacted batch crosses
+an adapter that needs file positions. A test-only alternate descriptor
+can establish the seam before a serving ABI change. Verify that every
+consumer advances on empty progress before looking at column pointers
+or buffer indexes. FDW scan already advances there. TableAM and ANALYZE
+need this test before receiving filtered progress events.
 
 ## Independent acceptance
 
