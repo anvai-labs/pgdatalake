@@ -36,7 +36,8 @@ in error bodies. A missing pin remains `22023` after a successful table
 observation. A new statement after recovery resolves the same configured pin.
 
 The same observation supplies the chosen snapshot, manifest list and logical
-schema. A single-schema observation accepts a snapshot that omits `schema-id`
+schema. Multiple entries for the requested snapshot ID return `08000` before
+manifest access. A single-schema observation accepts a snapshot that omits `schema-id`
 and allows the legacy Parquet name lookup for fully untagged files. With schema
 history, the snapshot must identify a known schema. The planner admits
 top-level rename and reorder when each retained schema has the same IDs,
@@ -59,7 +60,8 @@ The native CI fixture runs on stock PostgreSQL and the fork. It creates two v2 t
 
 The same fixture remaps each role in turn to the other root’s valid S3 key. Each statement returns `08000` after one SeaweedFS HTTP 403 on its own enrolled metadata object. The recorder forwards the original SigV4 request and independently counts requests and fetched bytes. Switching to the replacement mapping reads the original pin and multiplicity using the replacement key, both in the warm backend and on a fresh connection. Dropping the mapping yields `42704` with zero catalog or storage requests for the affected prepared plans. The other role still reads its own pinned rows.
 
-The schema fixture requires `0A000` and one metadata GET when a pin omits its
+The schema fixture requires `08000` and one metadata GET for a duplicate pin.
+It requires `0A000` and one metadata GET when a pin omits its
 schema ID, identifies an unknown schema, or observes an added field with a
 default, a dropped field or a type promotion. It also compares real Trino
 rows before and after a rename and append. The newer snapshot contains both

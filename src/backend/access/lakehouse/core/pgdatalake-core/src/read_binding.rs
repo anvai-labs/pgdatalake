@@ -281,12 +281,22 @@ impl BoundReadObservation {
         predicate: Option<&ScanPredicate>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         let md = self.metadata();
-        let snapshot = md.snapshot(snapshot_id).ok_or_else(|| {
+        let mut matches = md
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.snapshot_id == snapshot_id);
+        let snapshot = matches.next().ok_or_else(|| {
             ReadError(
                 PgDatalakeReadStatus::ReadPinUnavailable,
                 "requested snapshot is absent from the enrolled table".into(),
             )
         })?;
+        if matches.next().is_some() {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadUnavailable,
+                "enrolled table has duplicate entries for the requested snapshot ID".into(),
+            ));
+        }
         let schema = snapshot_schema(md, snapshot)?;
         let field_mode = if md.schemas.len() > 1 {
             ScopedFieldMode::Evolved
@@ -630,6 +640,44 @@ mod tests {
             };
             assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
         }
+    }
+
+    #[test]
+    fn duplicate_snapshot_pin_is_refused_before_manifest_planning() {
+        use serde_json::json;
+
+        const ROOT: &str = "s3://warehouse/ns/events";
+        let metadata = serde_json::from_value(json!({
+            "format-version": 2,
+            "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+            "location": ROOT,
+            "schemas": [
+                {"type": "struct", "schema-id": 0, "fields": [
+                    {"id": 1, "name": "old_id", "required": true, "type": "long"}
+                ]},
+                {"type": "struct", "schema-id": 1, "fields": [
+                    {"id": 1, "name": "new_id", "required": true, "type": "long"}
+                ]}
+            ],
+            "current-schema-id": 1,
+            "current-snapshot-id": 42,
+            "snapshots": [
+                {"snapshot-id": 42, "schema-id": 0, "timestamp-ms": 1000,
+                 "manifest-list": "s3://warehouse/ns/other/first.avro"},
+                {"snapshot-id": 42, "schema-id": 1, "timestamp-ms": 1001,
+                 "manifest-list": "s3://warehouse/ns/other/second.avro"}
+            ]
+        }))
+        .unwrap();
+        let observation = BoundReadObservation {
+            root: S3ReadRoot::parse(ROOT.into()).unwrap(),
+            metadata,
+            s3: S3Options::default(),
+        };
+        let Err(error) = observation.plan_snapshot(42, None) else {
+            panic!("an ambiguous snapshot pin was accepted");
+        };
+        assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable, "{error:?}");
     }
 
     #[test]

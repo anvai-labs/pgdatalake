@@ -137,7 +137,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 if case == "storage-redirect":
                     return 307, [("Location", forbidden + metadata_path)], b""
                 if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip",
-                            "parquet-rename", "parquet-wrong-id", "evolved-parquet-wrong-id",
+                            "parquet-rename", "parquet-wrong-id", "evolved-parquet-wrong-id", "duplicate-pin",
                             *schema_refusals):
                     body = json.loads(json.dumps(metadata))
                     if case == "changed-uuid":
@@ -155,7 +155,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                             field["name"] = "renamed_id"
                         else:
                             field["id"] = body["last-column-id"] + 1
-                    elif case in (*schema_refusals, "evolved-parquet-wrong-id"):
+                    elif case in (*schema_refusals, "evolved-parquet-wrong-id", "duplicate-pin"):
                         old_id = body["current-schema-id"]
                         old_schema = next(schema for schema in body["schemas"]
                                           if schema["schema-id"] == old_id)
@@ -181,6 +181,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
                         pinned = next(snap for snap in body["snapshots"] if snap["snapshot-id"] == tested_pin)
                         if case == "ambiguous-schema":
                             pinned.pop("schema-id", None)
+                        elif case == "duplicate-pin":
+                            body["snapshots"].append(pinned | {"schema-id": new_id})
                         else:
                             pinned["schema-id"] = new_id + 1 if case == "unknown-pin-schema" else new_id
                     else:
@@ -278,6 +280,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 ("sibling-metadata", "42501", False),
                 ("changed-uuid", "55000", True),
                 ("changed-root", "55000", True),
+                ("duplicate-pin", "08000", True),
                 *((case, "0A000", True) for case in schema_refusals),
                 ("sibling-manifest-list", "42501", True),
                 ("catalog-redirect", "08000", False),
@@ -292,7 +295,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 assert catalog_requests == [("GET", route)], (case, catalog_requests)
                 expected = [("GET", metadata_path)] if expect_metadata else []
                 assert object_requests == expected, (case, object_requests)
-                if case.startswith("oversized-") or case in catalog_refusals or case in schema_refusals:
+                if (case.startswith("oversized-") or case in catalog_refusals
+                        or case in schema_refusals or case == "duplicate-pin"):
                     print(json.dumps({"case": case, "sqlstate": sqlstate, "pins": [str(parent), str(child)],
                                       "catalog_calls": len(catalog_requests), "object_calls": len(object_requests)},
                                      sort_keys=True), flush=True)
