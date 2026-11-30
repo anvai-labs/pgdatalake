@@ -61,6 +61,7 @@ include = [
     "PgDatalakeReadStatus",
     "pg_datalake_scan_free",
     "pg_datalake_scan_task_count",
+    "pg_datalake_scan_manifest_count_safe",
     "pg_datalake_scan_task_file",
     "pg_datalake_scan_task_rows",
     "RowsHandle",
