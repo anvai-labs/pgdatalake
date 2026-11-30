@@ -38,3 +38,19 @@ actual column encoding and codec. This stage saves conversion for
 rejected batches after decode. Predicate-first page reads and the
 managed overlay need separate proof before reducing origin I/O or
 lowering their costs in the planner.
+
+## FDW scan ownership
+
+An FDW scan registers its native session and row reader with the executor
+query memory context before opening the session. Normal EndForeignScan
+unregisters the callback and releases the same resources. A context reset
+after SQL error or cancellation closes the row reader before freeing the
+session. Rewind replaces the row reader and retains the selected session.
+
+The stock and fork COUNT fixture forces a SQL projection error and
+cancellation with the ordinary row reader open, rolls back to a savepoint
+and reads the same pinned rows on the same backend. Debug evidence counts
+both context-reset releases. PostgreSQL checks interrupts before and
+after ordinary session open, task open and batch decode. Interruption
+while a blocking provider request is in flight still depends on the
+provider deadline.
