@@ -229,7 +229,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
  * snapshot. The reader applies the same delete semantics as a normal scan.
  */
 static int64
-lakehouse_count_pinned_rows(ScanSession * session, uint64 tasks)
+lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
 {
 	RowsHandle *volatile rows = NULL;
 	int64		count = 0;
@@ -456,7 +456,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						continue;
 					}
 					{
-						const		PgDatalakeBatchColumn *col =
+						const PgDatalakeBatchColumn *col =
 							&state->batch.cols[pcol];
 
 						if (col->nulls[r])
@@ -561,18 +561,22 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 						   (int64) rows, es);
 	{
 		/*
-		 * block-cache counters for THIS scan (delta vs Begin — the
-		 * session's metadata/manifest fetches plus any data reads the scan
-		 * made; spec 15 §6.3a measurement gate)
+		 * Backend-wide block-cache counters since THIS scan began (spec 15
+		 * §6.3a measurement gate). NOT per-scan attribution: every scan's
+		 * delta is measured against the same backend-wide counters, so
+		 * sibling scans' intervals overlap — per-scan provider reads are
+		 * not derivable from these. Exact provider-side attribution lives in
+		 * lakehouse.origin_stats() / origin_stats_reset() (step-1 counters;
+		 * reset around a statement or sweep).
 		 */
 		PgDatalakeCacheStats now;
 
 		pg_datalake_core_cache_stats(&now);
-		ExplainPropertyInteger("Iceberg cache hits",
+		ExplainPropertyInteger("Iceberg cache hits (backend-wide since scan begin)",
 							   NULL, (int64) (now.hits - state->cache_at_begin.hits), es);
-		ExplainPropertyInteger("Iceberg cache misses",
+		ExplainPropertyInteger("Iceberg cache misses (backend-wide since scan begin)",
 							   NULL, (int64) (now.misses - state->cache_at_begin.misses), es);
-		ExplainPropertyInteger("Iceberg cache fetched bytes",
+		ExplainPropertyInteger("Iceberg cache fetched bytes (backend-wide since scan begin)",
 							   NULL, (int64) (now.fetched_bytes - state->cache_at_begin.fetched_bytes), es);
 	}
 	ExplainPropertyText("Projection", state->projection_csv[0]

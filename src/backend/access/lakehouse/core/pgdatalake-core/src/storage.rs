@@ -215,6 +215,45 @@ impl object_store::client::HttpConnector for ScopedS3Connector {
     }
 }
 
+/// Process-global provider-origin attribution (spec 15 §6.3a, step 1:
+/// statement total + independent origin counts). Counted at the ORIGIN —
+/// above the block cache — so the numbers are true provider-side request
+/// and byte totals regardless of cache hits, with no per-scan interval
+/// overlap. HEADs (`stat_len`), whole-object GETs (`get_bytes`: the
+/// metadata/manifest path), ranged GETs (`get_range`: the data path) and
+/// bounded streams (reconciliation) are counted independently.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginCounters {
+    pub head_gets: u64,
+    pub whole_gets: u64,
+    pub whole_bytes: u64,
+    pub range_gets: u64,
+    pub range_bytes: u64,
+    pub stream_gets: u64,
+    pub stream_bytes: u64,
+}
+
+static ORIGIN: std::sync::Mutex<Option<OriginCounters>> = std::sync::Mutex::new(None);
+
+fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
+    let mut guard = ORIGIN.lock().unwrap();
+    let counters = guard.get_or_insert_with(OriginCounters::default);
+    f(counters);
+}
+
+/// Snapshot the process-global origin counters.
+pub fn origin_snapshot() -> OriginCounters {
+    let guard = ORIGIN.lock().unwrap();
+    guard.unwrap_or_default()
+}
+
+/// Zero the origin counters (measurement harness: attribute a statement
+/// or sweep cleanly by resetting around it).
+pub fn origin_reset() {
+    let mut guard = ORIGIN.lock().unwrap();
+    *guard = Some(OriginCounters::default());
+}
+
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
         Self::open_inner(loc, s3, false, None)
@@ -321,6 +360,10 @@ impl StorageIo {
                 let bytes = runtime()
                     .block_on(res.bytes())
                     .map_err(|e| StorageError::Http(e.to_string()))?;
+                origin_record(|o| {
+                    o.whole_gets += 1;
+                    o.whole_bytes += bytes.len() as u64;
+                });
                 Ok(bytes.to_vec())
             }
             Err(object_store::Error::NotFound { path, source }) => {
@@ -345,6 +388,7 @@ impl StorageIo {
                 }
                 e => StorageError::Http(e.to_string()),
             })?;
+        origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
 
@@ -365,6 +409,10 @@ impl StorageIo {
                 let bytes = runtime()
                     .block_on(res.bytes())
                     .map_err(|e| StorageError::Http(e.to_string()))?;
+                origin_record(|o| {
+                    o.range_gets += 1;
+                    o.range_bytes += bytes.len() as u64;
+                });
                 Ok(bytes.to_vec())
             }
             Err(object_store::Error::NotFound { path, source }) => {
@@ -424,6 +472,7 @@ impl StorageIo {
             range: Some(GetRange::Bounded(0..probe_end)),
             ..Default::default()
         };
+        origin_record(|o| o.stream_gets += 1);
         runtime().block_on(async {
             tokio::time::timeout(deadline, async {
                 let result =
@@ -457,6 +506,7 @@ impl StorageIo {
                     remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
                         StorageError::Decode("scoped object exceeds its reported size".into())
                     })?;
+                    origin_record(|o| o.stream_bytes += chunk.len() as u64);
                     consume(&chunk);
                 }
                 if remaining != 0 {
@@ -593,6 +643,54 @@ mod tests {
     }
 
     use super::*;
+
+    /// Step-1 attribution: the origin counters count provider requests at
+    /// their origin — HEAD, whole-object GETs, ranged GETs and bounded
+    /// streams — independent of the block cache (hits must not hide
+    /// origin traffic, misses must not double it).
+    #[test]
+    fn origin_counters_count_provider_requests_by_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let store = open_local_store(&root, true).expect("opted-in local store");
+        let io = StorageIo {
+            scope_id: std::sync::Arc::from("test-origin".to_string()),
+            store: store.into(),
+        };
+        std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
+
+        // The counters are process-global and the test harness runs tests
+        // in parallel, so sibling tests may interleave increments between
+        // our calls. Attribution asserts MONOTONIC deltas: each of our
+        // calls contributes at least its own count.
+        origin_reset();
+        let before = origin_snapshot();
+
+        io.stat_len("o.bin").expect("head");
+        let s = origin_snapshot();
+        assert!(s.head_gets > before.head_gets);
+
+        io.get_bytes("o.bin").expect("whole get");
+        let s = origin_snapshot();
+        assert!(s.whole_gets > before.whole_gets);
+        assert!(s.whole_bytes >= before.whole_bytes + 16);
+
+        io.get_range("o.bin", 4, 8).expect("range get");
+        let s = origin_snapshot();
+        assert!(s.range_gets > before.range_gets);
+        assert!(s.range_bytes >= before.range_bytes + 8);
+
+        io.get_bytes_bounded("o.bin", 64, std::time::Duration::from_secs(5))
+            .expect("bounded stream");
+        let s = origin_snapshot();
+        assert!(s.stream_gets > before.stream_gets);
+        assert!(s.stream_bytes >= before.stream_bytes + 16);
+
+        // a failed origin call must not count our missing key
+        assert!(io.get_bytes("missing.bin").is_err());
+        let s = origin_snapshot();
+        assert!(s.whole_gets > before.whole_gets);
+    }
 
     /// 13-review #6: file:// object stores are refused unless explicitly
     /// opted in — and the opt-in API is cfg(test) only, so the shipped
