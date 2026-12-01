@@ -62,10 +62,17 @@ def run_one(db, query_sql, samples):
                   " lakehouse.origin_stats();\n")
         out = psql(db, stmt)
         lines = out.splitlines()
-        origin = [int(x) for x in lines[-1].split("|")]
+        # the origin row is the last pipe-delimited line (5 fields); the
+        # trailing lines are psql's own "Time:" outputs, one per statement
+        origin_line = [ln for ln in lines if ln.count("|") == 4][-1]
+        origin = [int(x) for x in origin_line.split("|")]
         timing = [ln for ln in lines if ln.startswith("Time:")]
-        secs = float(timing[-1].split()[1]) / 1000.0
-        body = "\n".join(lines[:-1 - len(timing)])
+        # Time lines appear per statement: the QUERY's is the first one
+        # (the origin SELECT's own timing follows it)
+        secs = float(timing[0].split()[1]) / 1000.0
+        body = "\n".join(
+            ln for ln in lines
+            if not ln.startswith("Time:") and ln != origin_line)
         digest = hashlib.md5(body.encode()).hexdigest()[:12]
         runs.append(secs)
         digests.append(digest)
