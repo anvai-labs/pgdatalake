@@ -27,7 +27,6 @@ For an explicit scoped FDW pin with schema history, use the schema identified by
 - A cold `LIMIT 1` stops before fetching later row-group data. A later decode error fails a full scan and does not invalidate a short scan that never reaches it. Measure peak live decoded bytes as row groups increase.
 - Compare a full drain with the reference reader's typed values and multiset. Use the same task plan across worker modes. Test error and cancellation while a batch or native handle is live.
 
-
 ## FDW scan ownership
 
 An FDW scan registers its native session and row reader with the executor
@@ -51,3 +50,66 @@ an existing pin returns its original multiset. Both execute with one LOAD
 even when PostgreSQL is configured to favor workers. Reopening parallel
 admission requires the leader's immutable task list and an explicit
 no-snapshot state at the worker boundary.
+
+Ordinary FDW nodes open their sessions at executor initialization. The
+shared fixture opens a two-arm cursor on one floating attachment, fetches
+the first arm, and advances the catalog from a separate connection.
+Both initialized arms return their original rows. A new execution sees
+the append. The trial that opened each node on first demand returned
+mixed snapshots in this same cursor. Before deferring ordinary admission,
+preserve the authorized pin across matching scans, including an explicit
+no-snapshot observation, and qualify the result across portal suspension.
+
+## Foreign-table statistics from live rows
+
+The existing FDW ANALYZE is the first producer of planner cardinality.
+The sampling callback counts the live rows it consumes at its admitted
+pin, after applicable deletes. Once it observes EOF on every task, it
+publishes that live count through PostgreSQL's ordinary ANALYZE path.
+At the sample budget it keeps the physical record-count estimate.
+For an explicitly pinned, unscoped attachment, ANALYZE estimates
+physical work from the admitted manifest. Each data file contributes
+its recorded byte size rounded up to a PostgreSQL block. The sum is
+capped at `INT_MAX` and floored at the existing estimate of one page
+per 100 physical records, with a minimum of one page. A floating head,
+a scoped binding, or a nonpositive decoded file size uses the existing
+estimate. A manifest missing the required file-size field fails decoding
+before ANALYZE can estimate pages. Page estimation adds no provider
+operations to ANALYZE.
+`pg_class.relpages` remains a table-level advisory estimate. Planning
+uses it locally. A later attachment change or statement-level pin
+override can use an older estimate. It confers no scan authority and
+does not account for projection, delete-file bytes, or cache behavior.
+The row handle and its scan session are released on complete, bounded
+and error exits. DEBUG1 distinguishes complete and budget-limited
+estimates.
+
+Four physical rows with a one-position delete yield three live rows on
+a complete pass. On a delete-heavy or highly clustered snapshot, a
+prefix can hit a very different fraction than the table average. Keep
+the physical estimate rather than extrapolating from that prefix.
+A live-row budget bounds sampler output work. Add separate physical
+task, byte and time budgets before relying on it to bound maintenance I/O
+on heavily deleted snapshots.
+A separately bounded, representative sample or qualified sketch is
+the next way to improve large-table estimates. A manifest-only total
+supplies physical work, while opening an origin at plan time would
+charge latency and availability to every planner invocation. A managed
+estimate additionally needs a compatible base and local visibility
+summary from the managed module.
+
+The shared ANALYZE fixture tests a complete four-record scan and a
+1,500-record scan that exceeds the 1,200-live-row sample budget. Both
+pins have one recorded position delete. A third pin stores the same
+four records and one position delete across three data files. The
+fixture checks exact scan counts, the ANALYZE result in pg_class and
+unforced base path cardinality on stock and fork builds. After the
+authorized reads, the catalog and object recorders refuse any new
+requests. Plain EXPLAIN must still use local statistics with zero
+requests. Execution with the mapping removed fails locally.
+Record the cost and the real scan request count for
+the one- and three-file controls. At equal cardinality, the pinned
+three-file layout must have a higher base-path cost. An unpinned
+attachment to the same three-file layout must retain the legacy
+estimate. These controls qualify the local cost input. Join selection
+and request pricing still need workload evidence.
