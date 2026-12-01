@@ -25,7 +25,7 @@ def monitor(origin, requests, offline):
     return provider.recorder(response)
 
 
-def check_table(db, local, remote, physical, deleted, data_files, expected_estimate):
+def check_table(db, local, remote, physical, deleted, data_files, expected_estimate, *, pinned=True):
     pin = int(trino(f"""SELECT snapshot_id FROM iceberg.{db}."{remote}$history"
                        ORDER BY made_current_at DESC LIMIT 1"""))
     counts = trino(f"""
@@ -33,22 +33,33 @@ def check_table(db, local, remote, physical, deleted, data_files, expected_estim
         FROM iceberg.{db}."{remote}$files" GROUP BY content ORDER BY content
     """)
     assert counts.splitlines() == [f"0\t{physical}\t{data_files}", f"1\t{deleted}\t1"], counts
+    block_bytes = int(sql(db, "SHOW block_size"))
+    sizes = [int(size) for size in trino(f"""
+        SELECT file_size_in_bytes FROM iceberg.{db}."{remote}$files" WHERE content = 0
+    """).splitlines()]
+    assert len(sizes) == data_files and all(size > 0 for size in sizes), sizes
+    manifest_pages = sum((size + block_bytes - 1) // block_bytes for size in sizes)
+    legacy_pages = max(1, physical // 100)
+    expected_pages = max(legacy_pages, manifest_pages) if pinned else legacy_pages
+    snapshot_option = f", snapshot_id '{pin}'" if pinned else ""
 
     sql(db, f"""
         CREATE FOREIGN TABLE {local} (id bigint, seq bigint) SERVER lake
-            OPTIONS (table '{db}.{remote}', snapshot_id '{pin}');
+            OPTIONS (table '{db}.{remote}'{snapshot_option});
         SET default_statistics_target = 1;
         ANALYZE {local};
         ANALYZE {local};
     """)
     live = int(sql(db, f"SELECT count(*) FROM {local} WHERE seq IS NOT NULL"))
     assert live == physical - deleted, (pin, live)
-    estimate = int(sql(db, f"""
-        SELECT reltuples::bigint FROM pg_class WHERE oid = '{local}'::regclass
-    """))
+    estimate, pages = map(int, sql(db, f"""
+        SELECT reltuples::bigint, relpages FROM pg_class WHERE oid = '{local}'::regclass
+    """).split("|"))
     assert estimate == expected_estimate, (local, pin, estimate, expected_estimate)
+    assert pages == expected_pages, (local, pin, pages, expected_pages, sizes)
     return {"pin": str(pin), "physical_rows": physical, "live_rows": live,
-            "catalog_rows": estimate, "data_files": data_files}
+            "catalog_rows": estimate, "data_files": data_files, "data_bytes": sum(sizes),
+            "catalog_pages": pages, "manifest_pages": manifest_pages}
 
 
 def plan_offline(db, tables, offline, catalog_requests, object_requests):
@@ -71,6 +82,8 @@ def plan_offline(db, tables, offline, catalog_requests, object_requests):
             assert plan["Plan Rows"] == evidence["catalog_rows"], (name, evidence, plan)
             assert sql(db, f"SELECT id FROM {name} LIMIT 0") == "", name
             evidence.update(plan_rows=plan["Plan Rows"], total_cost=plan["Total Cost"])
+        assert tables["complete"]["total_cost"] < tables["fragmented"]["total_cost"], tables
+        assert tables["complete"]["total_cost"] == tables["floating"]["total_cost"], tables
 
         unused = sql(db, """
             BEGIN;
@@ -143,8 +156,9 @@ def main():
                 """)
                 tables = {
                     "complete": check_table(db, "complete", "small", 4, 1, 1, 3),
-                    "bounded": check_table(db, "bounded", "large", 1500, 1, 1, 1500),
                     "fragmented": check_table(db, "fragmented", "fragmented", 4, 1, 3, 3),
+                    "bounded": check_table(db, "bounded", "large", 1500, 1, 1, 1500),
+                    "floating": check_table(db, "floating", "fragmented", 4, 1, 3, 3, pinned=False),
                 }
                 plan_offline(db, tables, offline, catalog_requests, object_requests)
                 planning_counts = (len(catalog_requests), len(object_requests))

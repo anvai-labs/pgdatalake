@@ -95,8 +95,8 @@ analyze_setup_column_map(Relation rel,
 }
 
 /*
- * Estimate the table size in page-equivalents for the planner (same
- * ~100-rows-per-page model as GetForeignPaths' relsize slice).
+ * Estimate the table size in page-equivalents for the planner. The pinned
+ * unscoped profile also measures data-file extents from the manifest.
  */
 bool
 lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
@@ -105,16 +105,39 @@ lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
 	Oid			relid = RelationGetRelid(rel);
 	LakehouseOptions opts;
 	ScanSession *session;
-	int64		rows = 0;
+	double		rows = 0;
+	uint64		file_pages = 0;
+	bool		use_file_pages;
 
 	ExtractOptions(relid, GetUserId(), &opts);
 	session = lakehouse_OpenSession(&opts, NULL);
+	/* Every successfully opened bound session requires a table UUID. */
+	use_file_pages = opts.snapshot_id != NULL && opts.read_binding.expected_table_uuid == NULL;
 	for (uint64 i = 0; i < pg_datalake_scan_task_count(session); i++)
-		rows += pg_datalake_scan_task_rows(session, i);
+	{
+		rows += (double) pg_datalake_scan_task_rows(session, i);
+		if (use_file_pages)
+		{
+			int64		bytes = pg_datalake_scan_task_size(session, i);
+
+			if (bytes <= 0)
+				use_file_pages = false;
+			else
+			{
+				/* Round each independently opened file, with no added I/O. */
+				uint64		pages = 1 + ((uint64) bytes - 1) / BLCKSZ;
+
+				file_pages = Min(file_pages + pages, (uint64) INT_MAX);
+			}
+		}
+	}
 	pg_datalake_scan_free(session);
 
-	*totalpages = (BlockNumber) Max(1, (int) Min(rows / 100,
+	*totalpages = (BlockNumber) Max(1, (int) Min(rows / 100.0,
 												 (double) INT_MAX));
+	/* Keep the existing estimate as a floor for highly compressed inputs. */
+	if (use_file_pages)
+		*totalpages = Max(*totalpages, (BlockNumber) file_pages);
 	*func = lakehouse_AcquireSampleRows;
 	return true;
 }

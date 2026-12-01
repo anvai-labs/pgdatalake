@@ -63,7 +63,17 @@ The sampling callback counts the live rows it consumes at its admitted
 pin, after applicable deletes. Once it observes EOF on every task, it
 publishes that live count through PostgreSQL's ordinary ANALYZE path.
 At the sample budget it keeps the physical record-count estimate.
-Work estimates such as page-equivalents still describe physical input.
+For an explicitly pinned, unscoped attachment, ANALYZE estimates
+physical work from the admitted manifest. Each data file contributes
+its recorded byte size rounded up to a PostgreSQL block. The sum is
+capped at `INT_MAX` and floored at the existing estimate of one page
+per 100 physical records, with a minimum of one page. A floating head,
+a scoped binding, or any missing or nonpositive file size uses the
+existing estimate. This adds no provider operations to ANALYZE.
+`pg_class.relpages` remains a table-level advisory estimate. Planning
+uses it locally. A later attachment change or statement-level pin
+override can use an older estimate. It confers no scan authority and
+does not account for projection, delete-file bytes, or cache behavior.
 The row handle and its scan session are released on complete, bounded
 and error exits. DEBUG1 distinguishes complete and budget-limited
 estimates.
@@ -93,5 +103,8 @@ requests. Plain EXPLAIN and LIMIT 0 must still use local statistics
 with zero requests. EXPLAIN ANALYZE LIMIT 0 also succeeds without a
 mapping. Demanding a row with the same mapping removed fails locally.
 Record the cost and the real scan request count for
-the one- and three-file controls. The physical costing slice will
-qualify which differences should affect path selection.
+the one- and three-file controls. At equal cardinality, the pinned
+three-file layout must have a higher base-path cost. An unpinned
+attachment to the same three-file layout must retain the legacy
+estimate. These controls qualify the local cost input. Join selection
+and request pricing still need workload evidence.
