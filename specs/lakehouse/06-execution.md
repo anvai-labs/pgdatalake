@@ -1,6 +1,6 @@
 # 06 — Parquet Execution: Scans, Pushdown, Parallelism
 
-The [native execution decision](21-native-query-execution.md) and
+The [native execution decision](22-native-query-execution.md) and
 [batch contract](modules/02b-native-batch.md) own current admission,
 path selection and visibility. This page records the scan mechanisms
 and historical milestones.

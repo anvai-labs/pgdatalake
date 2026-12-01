@@ -113,6 +113,29 @@ startup, memory and request cost at the intended concurrency.
 This is internal decision evidence. A TPC result claim needs separate
 compliance and reporting. [TPC specifications](https://www.tpc.org/tpc_documents_current_versions/current_specifications5.asp)
 
+## Repeated-scan controls
+
+Run the original q9 SQL with the narrow projection fix and the explicit
+one-scan SQL on the same two pins. Keep the one-scan SQL as a correctness
+and work-reduction oracle. Measure candidate sharing separately from
+predicate and read-range changes. Record demand per branch, full plan and
+loops, time to first row, HEAD/GET/range operations, range bytes, CPU,
+peak memory, PostgreSQL temporary blocks and exact result digest. Sweep
+two `work_mem` settings, caching off and qualified warm reuse. Record
+the sample count and latency distribution. Treat a single run as a smoke.
+
+Start with one identical-pin FDW case that has a duplicate `20` and a
+NULL in its predicate column. Expect the exact native output bag and less
+origin work when two live branches demand the same narrow input. Turn
+one branch off with CASE and put division by zero in its inactive
+expression. Verify the dormant branch stays unexecuted. Use disjoint
+partitions as the decline or native-win control, plus different pins,
+permission identities and an early cursor close. Repeat the same test
+through both FDW packages. For managed reads, use the P3 old, middle and
+fresh bags, include a publish during a held portal, and require the
+same covered member set on rewind. Heap-only plans remain native with
+zero Lakehouse origin operations.
+
 ## Default-plan join controls
 
 Run these controls with all ordinary join methods enabled. A run with

@@ -1,7 +1,7 @@
 # Query-shape taxonomy, telemetry, and the cost-model ladder
 
 Use this spec to classify and measure query cost. The current
-[native execution decision](21-native-query-execution.md) sets the
+[native execution decision](22-native-query-execution.md) sets the
 delivery order. The [planner contract](modules/06d-native-planning.md)
 owns the estimate and path API. The [qualification matrix](modules/08c-query-qualification.md)
 owns the promotion thresholds and benchmark protocol.
@@ -14,7 +14,7 @@ execution still consumes slots. The q1 and q6 pullups have bounded
 matchers and different historical receipts. The q4 fixture proves a
 synthetic estimate change and result equality. q4 still needs an ablation
 that separates per-reference estimates, recomputation, spilling and
-physical scan cost. See [the audit](21-native-query-execution.md#what-is-in-the-tree).
+physical scan cost. See [the audit](22-native-query-execution.md#what-is-in-the-tree).
 
 ## 2. The taxonomy
 
@@ -121,8 +121,7 @@ Telemetry persists in **extension-internal, tenant-owned** tables — same postu
   userid, queryid, rows, total_ms, foreign_scans, retention-bounded by
   `lakehouse.telemetry_retention` (default 100k rows). Capture runs as the
   table owner (RI-trigger user-context switch) so unprivileged invokers are
-  captured without grants. Child streams land with the physical collector
-  (§4c item 3): `lakehouse.query_stats_scans` (one row per foreign scan,
+  captured without grants. Proposed child streams use the physical collector: `lakehouse.query_stats_scans` (one row per foreign scan,
   FK by query row) and `lakehouse.query_stats_subplans` (one row per
   SubPlan) — per-scan and per-SubPlan counters never collapse into the
   parent row.
@@ -282,26 +281,14 @@ compare, SF100+ to trust).
 2. Cross-profile comparison is only valid for the SAME snapshot ids and engine
    commit; the pinned-receipt machinery (RULES §10 + [10-testing](10-testing.md)
    "Milestone TDD and smoke receipts") enforces the dataset/engine pins.
-3. Ladder levels (§6.3) must meet their p99 budget on the SLOWEST profile in
-   the active matrix — shipping on the fast box alone is not compliance.
-   Per-profile budget notes ride in the receipt (a B2 decision at 80µs on
-   NVMe and 180µs on dataserver3 is one receipt, not two).
-4. The physical collector and the labeled sweep (§4c item 4) run on EVERY
-   profile: family signatures (storage-bound vs CPU-bound) are expected to
-   differ across profiles, and that difference is itself training data for
-   the cost model — the model learns per-profile behavior from per-profile
-   telemetry (profile id enters as an ordinal slot in the fixed 1×k tensor —
-   trees split on the index; a newly joined profile invalidates the incumbent
-   model and forces a retrain/re-receipt; the §6.3 k-budget accommodates the
-   slot by replacing a scalar feature slot at B1+).
-5. CI (GitHub runners) measures neither ladder latency nor QPS — CI pins
-   correctness only. Performance receipts come exclusively from the named
-   profiles, cold-cache protocol documented per run.
+3. Qualification runs separately on each intended profile. Record within-profile
+   uncertainty and cold and warm outcomes. Expand the sweep when a decision
+   needs more coverage. Keep hardware-specific latency outside CI assertions.
 
 ### 6.5 L1 seam — planner-visible foreign-table cardinality (landed 2026-11-26)
 
-The q4 profile (2026-11-26, both hardware profiles) exposed family E at its
-root: every un-ANALYZEd foreign table planned as core's rows=1000 default
+The historical q4 profile (2026-11-26, both hardware profiles) exposed
+estimate error as one cause: every un-ANALYZEd foreign table planned as core's rows=1000 default
 (costsize.c set_foreign_size_estimates), so the six-way `year_total` CTE
 self-join planned as Nested Loop chains over multi-million-row inputs. The
 relsize slice grounds the cost model in Iceberg metadata:
@@ -331,10 +318,8 @@ relsize slice grounds the cost model in Iceberg metadata:
   explicit ANALYZE. ANALYZE and auto-analyze populate per-column
   NDV/MCV/histograms into pg_statistic. Fixtures: 5000 rows / 7 distinct
   grp values plans the qual at ~1/7 (~713 rows vs the local fallback of 1,000 rows before ANALYZE); a 5-task/150k-row table exercises
-  multi-task advance + the reservoir branch. Stats tiering per profile:
-  metadata bounds compose NDV for integer-like columns (§4b
-  filterability tiers) as the zero-IO approximation; explicit ANALYZE
-  samples for approximate statistics — the composed tier lands as its own slice.
+  multi-task advance and the reservoir branch. Treat metadata bounds as
+  physical evidence. Use representative samples for distinct estimates.
 - Normal execution and explicit ANALYZE surface origin failures. Plain
   EXPLAIN skips scan initialization. Remote estimate mode can still contact
   the origin while building a plan and may load delete data through the
@@ -347,17 +332,8 @@ Garage keys are imported (GK-format IDs, 64-hex secrets) so both stores
 accept identical credentials; the compose fixture stack (CI-fast tier)
 remains SeaweedFS until the compose-swap slice lands.
 
-### 6.5 L1 seam — planner-visible foreign-table cardinality
-
-The merged FDW sizing path prefers PostgreSQL catalog stats when
-available and can fetch metadata as a fallback. Physical record
-counts inform sizing but exclude visibility and filter selectivity
-from their meaning. The next contract uses local estimates only,
-with explicit or scheduled refresh and execution-time admission.
-The current bounded ANALYZE samples randomized files up to a prefix
-limit. The reservoir is unbiased over the sampled stream and does
-not establish a table-wide unbiased estimate for heterogeneous tasks.
-Keep the size observation and row sample on one pin and test skew.
+The planner contract requires compatible pin and scope, explicit sample
+coverage and a conservative response to stale or missing statistics.
 See [estimate requirements](modules/06d-native-planning.md#estimate-input).
 
 ## 7. Exit criteria per layer

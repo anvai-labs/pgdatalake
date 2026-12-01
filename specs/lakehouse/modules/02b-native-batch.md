@@ -3,7 +3,7 @@
 **Owners.** Module 02 owns readers, pruning, typed batches and Rust
 kernels. Module 06 owns PostgreSQL expression admission and the slot
 adapter. Module 03 owns managed membership and retained payloads.
-The [execution decision](../21-native-query-execution.md) sets scope and
+The [execution decision](../22-native-query-execution.md) sets scope and
 [qualification](08c-query-qualification.md) sets promotion criteria.
 
 ## Admission and input

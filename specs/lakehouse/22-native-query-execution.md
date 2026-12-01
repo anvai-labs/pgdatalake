@@ -1,7 +1,8 @@
-# 21 — Native PostgreSQL query execution over Iceberg
+# 22 — Native PostgreSQL query execution over Iceberg
 
-Reviewed merged lakehouse-dev at **6f2342789267799d18e3fd2d5ae257487691a090**
-on 2026-11-29. The implementation contracts are [batch and visibility](modules/02b-native-batch.md),
+Reviewed merged `lakehouse-dev` at **0215c50672d** on 2026-12-01.
+Earlier findings and candidate evidence retain their original revisions.
+The implementation contracts are [batch and visibility](modules/02b-native-batch.md),
 [planning, statistics and cost](modules/06d-native-planning.md), and
 [qualification](modules/08c-query-qualification.md).
 
@@ -20,7 +21,25 @@ bytes. An Iceberg catalog resolves metadata and refs.
 Use the stock FDW build for published data and the existing TableAM cut
 for managed data. Share the predicate, batch and estimate contracts.
 The managed route alone knows the PostgreSQL snapshot, visible capture
-members and retained payloads. Qualify the optimization on each route.
+members and retained payloads. Qualify each optimization on each route.
+
+| Execution surface | Owns | Interface to Lakehouse |
+|---|---|---|
+| Ordinary PostgreSQL | Native relation semantics, optimizer, joins, aggregation, spill and transaction snapshots | No Lakehouse scan or costing on plain heap inputs. A mixed heap/FDW join retains native planning and execution. |
+| Published Iceberg FDW | PostgreSQL relation and permission binding, selector, scan and upper path callbacks, slot output and local rechecks | One authorized Iceberg input per admitted scan. Stock and fork build the shared FDW sources. The fork translates its time-travel syntax at the adapter. |
+| Managed Iceberg cut | TableAM and PostgreSQL snapshot, proven base pin, retained membership and uncovered local rows, command visibility and rewind | The same authorized Iceberg reader consumes the certified base. The managed adapter supplies already admitted overlay batches and owns their lifetime. The cut remains one logical relation to PostgreSQL. |
+
+The reader owns field-ID binding, object ranges, pruning, delete
+application and admitted batch kernels. Its descriptors carry data and
+capability evidence. PostgreSQL tree nodes, executor snapshots and policy
+decisions stay in the adapter. A capability may evolve independently when
+old descriptors retain their semantics and unsupported cases fall back
+before output. Keep the existing C ABI until a measured consumer needs
+Arrow C Data interoperability. Both interfaces can borrow in-process
+buffers. An IPC or slot conversion has its own cost and lifetime.
+[FDW callbacks](https://www.postgresql.org/docs/current/fdw-callbacks.html)
+[TableAM interface](https://www.postgresql.org/docs/current/tableam.html)
+[Arrow C Data interface](https://arrow.apache.org/docs/format/CDataInterface.html)
 
 ## What is in the tree
 
@@ -29,8 +48,8 @@ members and retained payloads. Qualify the optimization on each route.
 | Published reads | FDW base and COUNT upper paths, projection and typed batches, delete-aware scan, file and row-group pruning, cache locality and explicit FDW ANALYZE. #97 adds sizing and canaries. #99 qualifies scoped catalog outcomes. | The executor still emits slots. Base cost is a pages/rows heuristic and COUNT uses a fixed estimate. The FDW registers no join path. |
 | Managed reads | Demand-time compatible Iceberg pin, staged member visibility from the executor snapshot, retained read cut and slot output. CI contains RC and RR mixed-visibility scenarios. | No shared projected/filtered cut-batch contract for both arms. Managed COUNT has a restricted proof. Parallel scans, external observation leases and broader mutation cuts need their own qualification. |
 | q1 and q6 | Bounded query-tree pullups live in managed_count.c. Retained timing notes cover different profiles and builds. q6 bare-FDW support is in b47a99417c6. | Preserve matched and declined semantics and test tails, cases where pullup loses and generic plans. |
-| q4 | Merged code adds CTE statistic synthesis, row filtering and fast-path widenings. The fixture checks CTE row estimates and result 250. It prints a fixed “Hash Join” string independently of the plan. Open PR #102 proposes a separate pivot rewrite at 02c97816f8f0. | Keep the pivot experimental pending exact result bags and a phase-by-phase ablation on the full q4 template. |
-| Stats and telemetry | Explicit sampling, scan counters and table/column collectors exist. Per-file records and optional metrics describe physical input. | Samples are bounded and clustered by task/prefix. The merged tree can still fetch remote sizing during planning. Collectors and provider billing have separate budgets. |
+| q4 | Pivot and CTE estimate code merged at 0215c50672d. The local plan-receipt correction records the observed join type. | Qualify exact bags and separate the effects of estimates, physical reads and materialization on the full template. |
+| Stats and telemetry | Explicit sampling, counters and table/column collectors exist. #100 restores local serving estimates and abort cleanup. | Sampling remains bounded and clustered by task/prefix. Remote sizing is an explicit operator diagnostic. Collectors and provider billing have separate budgets. |
 | Qualification | pinned_receipt.py verifies exact FDW pins and multiset digests. The checked-in TPC-DS and TPC-H SQL directories each hold queries 1–10. | A historical median, a provider test and an exact-pin SQL smoke have different evidence value. A full generated sweep, mixed managed-cut receipts and comparative tails are pending. |
 
 The #102 candidate records a 370.1 s q4 median over three SF1 samples
@@ -43,11 +62,12 @@ with exact result bags, NULL and duplicate-key controls, alternate
 selectivity/layout and native spill. Three samples cannot establish
 tail latency or a general rewrite policy.
 
-Draft #100 at 20003594c10 proposes local-only FDW planning and abort-safe
-scan cleanup. Native and Rust CI are green on the reviewed draft head.
-Build the next planning and batch work on the resolved
-contract from that draft. Historical commit subjects and current GitHub
-numbers can refer to different changes. Identify evidence by exact SHA.
+The #100 foundation merged at d929bdfa9af. #106 at b48a2072ef4 is a
+separate, green candidate for scan profiling and narrow projection. It
+leaves the ordinary q9 plan unchanged while cutting remote work. The
+predicate parity and batch branches below have separate local receipts.
+Historical PR subjects and GitHub numbers can describe different changes.
+Identify evidence by exact SHA.
 
 ## Required corrections before expanding the fast paths
 
@@ -115,6 +135,25 @@ Timing and production selectivity remain open.
 
 ## Thought experiments and placement
 
+### Alternatives
+
+| Alternative | Useful case and failure mode | Decision |
+|---|---|---|
+| Bounded reader improvements behind the ordinary FDW and TableAM adapters | Narrow scans, correct may-match tests and cheap batches preserve native execution. They still repeat work when separate consumers request equivalent inputs. | Default foundation. Fix physical work before calibrating its cost. |
+| PostgreSQL paths with Lakehouse estimates | A selective parameterized probe can beat scanning a large fact table. Many probes against cold origin storage can favor materialization or a hash join. A page-and-row heuristic obscures both outcomes. | Use existing FDW callbacks and the TableAM size/sampling seam. Add a narrow CustomPath for managed work only if native paths leave a measured opportunity. |
+| Statement-local shared read with native consumers | Repeated scans at the same pin can amortize immutable I/O. Broadening projection or eagerly materializing for an unused branch can inflate startup, spill and authorization scope. | Use explicit SQL as the first oracle. Test a bounded, lazy candidate inside the extension only for equivalent inputs. Keep each consumer's own residuals and evaluation order. |
+| Fused vector aggregate or separate SQL engine | A proven aggregate over broad batches may save slot conversions. A general engine would need compatible SQL, visibility, parameter and spill behavior across mixed PostgreSQL and Lakehouse inputs. | Consider one measured upper operation after the shared scan boundary. Keep arbitrary SQL in PostgreSQL. |
+| Core optimizer changes, query hints or model-directed rewrites | A global rule might improve one benchmark while degrading heap-only plans or selective joins. A learned selector cannot create an absent plan or establish semantic equivalence. | Keep provider policy in the add-on. Revisit a narrowly generic upstream API only when a measured gap survives current hooks. Evaluate ONNX offline after an inspectable cost model. |
+
+Upstream master's `pg_plan_advice` can help run counterfactual plans on
+supported builds. The advice mechanism can reproduce a plan choice but
+does not make an unavailable Lakehouse scan alternative eligible. Use it
+as an optional experiment control. Stock FDW compatibility and serving
+path choice stay independent of it.
+[Upstream plan advice design](https://github.com/postgres/postgres/blob/93f5e9d405f/contrib/pg_plan_advice/README)
+
+### Counterfactuals to test
+
 | Workload | Choice and tradeoff |
 |---|---|
 | Selective predicate on a wide fact table with LIMIT 5 | Prefer low startup, projected chunks, safe pruning and pull-based batches. Eagerly reading footers can cost more than streaming five rows. Measure requests and bytes to first row and to completion. |
@@ -123,6 +162,18 @@ Timing and production selectivity remain open.
 | Fact split across Iceberg and staged rows during publication | A member that publishes midway belongs to exactly one arm of the already chosen cut. Combine aggregate partials only when both arms use that cut and the same SQL semantics. Compare against a heap oracle at the same logical snapshot. |
 | Metadata-only COUNT on a delete-bearing snapshot | Physical counts certify a result only with complete coverage and an applicable-delete proof. Price and run the same-cut live-row count when the proof declines. |
 | Analytics across tables with independent Iceberg commits | Record a pin or cut per table instance. One PostgreSQL snapshot can govern local overlays. An atomic cross-table Iceberg snapshot requires a separate catalog guarantee. |
+| Ten q9 fact scans at one exact pin | One dataserver3 sample per variant returned digest `c46fa1f58533`. Original: 59,043 ranges, 1,178,775,890 bytes, 816.427 s. Same plan and SQL with the projection fix: 4,628 ranges, 85,781,225 bytes, 68.364 s. Explicit materialization: 929 ranges, 25,372,268 bytes, 24.365 s. The last variant changes scan count and read set together. The 44 s gap motivates an independent shared-read test, including temp spill and first-row latency. [Exact projection-fix revision](https://github.com/anvai-labs/pgdatalake/commit/b48a2072ef4336488d6ac90529bb723e2fcab560) |
+| Two consumers with disjoint partitions and different projections | Each conventional scan can open one narrow range in its own partition. A union read that opens both partitions and decodes both measures can double the bytes, even while making fewer origin requests. Price consumer-specific pruning and requested columns before considering shared materialization. |
+| Only one CASE arm runs or a cursor stops at its first row | An eager fused read can open a denied object or run an expression error earlier than the native branch. Keep the first candidate demand-driven. Reject any shape whose error, evaluation or authorization order cannot be preserved. |
+| Same table UUID under two roles or two managed snapshots | An earlier managed cut may contain base `[10,20,20]` while a later cut also includes a staged `20`. Equal output schema and physical object paths establish neither equivalent permissions nor equivalent membership. Separate reservations and authorize each execution. Match managed cut identity and retained members before sharing any logical result. |
+
+Use a simple comparison first. Shared execution wins when the estimated
+network and decode work avoided exceeds materialization, rescans, spill
+and extra startup. Apply bounded read-ahead and coalescing below that
+choice, where the reader can trade request reduction for overfetch using
+the same projection and authorization. Compare cold and validated warm
+conditions with separate counters. Provider cost and latency can favor
+different choices. [Physical read measurement](modules/08b-io-cost.md)
 
 ## Delivery order
 

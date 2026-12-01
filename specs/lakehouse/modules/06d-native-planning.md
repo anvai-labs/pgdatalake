@@ -145,6 +145,24 @@ runtime and dollars can favor different paths. Prefer a bounded, inspectable
 calibration and named alternatives. Keep service-specific pricing and
 autoscaling downstream of the core evidence contract.
 
+Expose the same physical estimate request for stock FDW, fork FDW and
+the certified base of managed reads. Supply the relation binding and
+authorized statistics provenance, read columns by field ID, admitted
+predicate capabilities, execution demand and worker assumptions. The
+response separates known bounds from guesses and can be unknown. The
+PostgreSQL adapter combines a managed base estimate with a local overlay
+estimate. It supplies costs to PostgreSQL and rechecks all runtime
+authorization and snapshot obligations at reader admission. A compiled
+selector consumes the same bounded fields only after the deterministic
+alternative exists and wins a held-out shadow comparison.
+
+Require a common test corpus for stock and fork FDW. A time-travel
+selector from fork syntax and a stock table option resolving to the same
+pin must produce the same physical read description after admission.
+Managed consumers reuse that description for the Iceberg arm, with
+additional cut and overlay checks. Unsupported TableAM path semantics
+fall back to the normal TableAM path before execution chooses a cut.
+
 ### Join choice and CTE reuse
 
 Give PostgreSQL differences that change the comparison. A nested loop
@@ -170,6 +188,15 @@ decisions. Keep PostgreSQL's CTE semantics and user directives. Review
 materializing once versus recalculating under selective consumer filters
 with exact output and read/spill counts. Scope any later alternative
 to eligible read-only shapes and cost it with the same controls.
+
+Start by replaying the q9 projection-only and explicit materialization
+controls. A proposed sharing descriptor must prove matching table
+incarnation, pin or certified cut, schema, privileges and recheck scope.
+It must preserve lazy branches, SQL errors, predicate and projection
+semantics, and cancellation. Each consumer retains its own local quals.
+Keep separate reads when the same statement may resolve different heads
+or execute under different permission identities. No session-global
+logical-result cache is needed to qualify this path.
 [PostgreSQL join and rescan examples](https://www.postgresql.org/docs/current/using-explain.html)
 [PostgreSQL CTE folding and reuse](https://www.postgresql.org/docs/current/queries-with.html)
 
