@@ -407,3 +407,35 @@ waits on the §6.1 qualification protocol and the §6.3 test ladder.
 - Any change to SQL-layer authorization or the matcher/registry
   (spec 19 §6.1 doctrine).
 - Page-index/bloom work (spec 15 §6.3a Layer 2a) — independent slice.
+
+
+## 10. S3 API cost per query (from the §4.1 origin receipts)
+
+Pricing: AWS S3 standard us-east-1 — GET/HEAD $0.0004/1,000 requests;
+inter-region transfer $0.09/GB (same-region and self-hosted Garage:
+transfer free). Request costs map 1:1 from the storage-operation
+counters; wire-byte claims need the §D0 recorder.
+
+### 10.1 New head (projection fix + pooling)
+
+| query | requests/exec | request cost/exec | /1,000 execs | data/exec | transfer /1,000 execs (cross-region) |
+|---|---|---|---|---|---|
+| q1 | 853 | $0.00034 | $0.34 | 3.1MB | $0.28 |
+| q9 | 4,772 | $0.00191 | $1.91 | 85.8MB | $7.72 |
+| q10 | 1,819 | $0.00073 | $0.73 | 12.8MB | $1.15 |
+
+### 10.2 Old baseline (cache broken, pre-projection-fix) — what almost shipped
+
+| query | requests/exec | request cost/exec | /1,000 execs | data/exec | transfer /1,000 execs |
+|---|---|---|---|---|---|
+| q1 | 849 | $0.00034 | $0.34 | 18.5MB | $1.66 |
+| q9 | 59,187 | $0.0237 | $23.67 | **1.18GB** | **$106.20** |
+| q10 | 14,637 | $0.0059 | $5.85 | 273.5MB | $24.62 |
+
+Takeaways: (1) the projection fix cut q9's 1,000-execution cost from
+~$130 (requests + cross-region transfer) to ~$9.63 — a 13.5x cost
+reduction with identical results; (2) the transfer line dominates the
+request line, which is why column projection outweighed pooling;
+(3) coalescing (slice C) cuts the request line ~10x but not bytes;
+cross-execution reuse (slice D) cuts both toward zero for warm
+repeats — the remaining ~$9.63/1,000-run prize on q9 alone.
