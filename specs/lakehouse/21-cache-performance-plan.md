@@ -1,5 +1,9 @@
 # 21 — Cache performance plan: attribution, in-execution reuse, provider-validated cross-execution reuse
 
+Diagrams in this document are Mermaid (rendered natively by GitHub;
+`mmdc` renders them for offline review) and are the canonical visual
+record — update the diagram with the text whenever behavior changes.
+
 Status: PROPOSED v2 (2026-11-30, revised after review of b6b4d424ac1).
 Amends spec 15 §6.2/§6.3a. Review verdicts incorporated: per-handle
 authorization boundary KEPT; conditional-read qualification is P0;
@@ -61,6 +65,18 @@ network). TPC-DS SF1, 3 samples per query, one pinned snapshot set:
    the q1/q9/q10 regression is lost warm reuse vs request-count
    overhead. That is exactly why slice A (attribution) and slice B
    (rebaseline protocol) precede any performance change.
+
+### 1.3 Iteration timeline (ds3, TPC-DS SF1)
+
+```mermaid
+timeline
+    title Cache performance iterations on dataserver3 (SF1, same pinned snapshots)
+    2026-11-27 : q4 DNF : pivot fold merged (#102) : q4 completes 370s
+    2026-11-28 : paired receipts q1/q9/q10 : cache-on == cache-off diagnosed
+    2026-11-30 : review v2 : origin_stats (ext 1.26) : per-handle boundary kept
+    2026-12-01 : projection fix + transport pooling : q9 839s -> 68s (12.3x)
+    2026-12-01 : paired cost/sizing receipts : spec 21 v2 + §10/§11
+```
 
 ## 2. Invariants (binding on every slice)
 
@@ -346,6 +362,47 @@ object is an ERROR, not a silent refresh.
 **Scope**: Parquet data files only. **Gate off** by default
 (`lakehouse.cross_execution_cache`).
 
+### 6.2.1 Conditional-GET reuse flow (sequence)
+
+```mermaid
+sequenceDiagram
+    participant PG as postgres backend B
+    participant IDX as byte-identity index
+    participant OS as storage handle B
+    participant P as provider (S3/Garage)
+    Note over PG: query arrives; warm ranges exist in the index
+    PG->>IDX: lookup (authority, bucket, key, isolation domain)
+    IDX-->>PG: candidate (etag, length, cached ranges)
+    PG->>OS: bind execution permission (role+grant, UUID, snapshot, plan)
+    OS->>P: GET bytes=0-0, If-None-Match: etag
+    alt 304 Not Modified
+        P-->>OS: access re-decided, object unchanged
+        OS-->>PG: serve cached ranges for this execution
+    else 200 / 206
+        P-->>OS: fresh bytes (tag changed)
+        OS-->>PG: replace entry, serve fresh
+    else 403 / 404
+        P-->>OS: denied
+        OS-->>PG: ZERO rows (authorization boundary holds)
+    end
+```
+
+### 6.2.2 Cache-entry lifecycle (state)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> Cached: authorized fetch completes (etag recorded)
+    Cached --> Validated: conditional GET 304 (fresh handle, same etag)
+    Validated --> Cached: ranges bound to this execution
+    Validated --> Refreshed: 200 / 206 (tag changed)
+    Refreshed --> Cached: new etag recorded
+    Cached --> Denied: conditional GET 403 (revoked / wrong isolation)
+    Denied --> [*]: zero rows; entry discarded
+    Refreshed --> Error: If-Match fails on later miss (object replaced)
+    Error --> [*]: statement error (generations never mix)
+```
+
 ### 6.3 Qualification and denial tests (all must be green, in order)
 
 1. **Unchanged-credential revocation** (the original P0): warm
@@ -436,6 +493,16 @@ is pointed at S3.)
 | q9 | 59,187 | $0.0237 | **$23.67** |
 | q10 | 14,637 | $0.0059 | $5.85 |
 
+```mermaid
+xychart-beta
+    title "S3 request cost per 1,000 executions (USD)"
+    x-axis ["q1", "q9", "q10"]
+    y-axis "USD" 0 --> 25
+    bar [0.34, 23.67, 5.85]
+    bar [0.34, 1.91, 0.73]
+```
+(First series = old cache-broken baseline; second = new head.)
+
 Takeaways: (1) with transfer at $0 the REQUEST COUNT is the entire
 bill — the projection fix cut q9's 1,000-execution request cost
 12.4x ($23.67 -> $1.91); (2) slice C.2 (coalescing) cuts the count
@@ -453,6 +520,20 @@ Per-execution provider profile on the new head: q1 171 GETs / 3.1MB
 12.8MB; q9 amortizes to ~14.7ms per GET. **SF1 is REQUEST-LATENCY and
 request-RATE bound — not bandwidth bound.** The full SF1 dataset is
 ~300MB and fits in RAM; a full 99-query sweep fetches only ~5GB.
+
+### 11.1.1 Placement decision tree
+
+```mermaid
+flowchart TD
+    START["Where does the data live?"] --> S3G["S3 + Gateway VPC endpoint<br/>(transfer $0, ~1-2ms/GET)"]
+    START --> NV["local NVMe (i4i / i7ie)<br/>~0.1ms/GET, zero provider requests"]
+    START --> EBS["EBS gp3<br/>~1ms/GET, controllable IOPS"]
+    S3G --> Q{"SF1 dataset (300MB)<br/>fits in RAM?"}
+    Q -->|yes| R["r7g / m7i 2xl<br/>cache absorbs dataset<br/>warm runs skip the provider"]
+    Q -->|no, SF10+| RATE["request rate ~5.5k GET/s<br/>per prefix binds"]
+    RATE --> COAL["coalesce first (C.2)"]
+    COAL --> FAN["multi-prefix layout +<br/>2-4 midsize nodes"]
+```
 
 ### 11.2 Instance-class comparison
 
