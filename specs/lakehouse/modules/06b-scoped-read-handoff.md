@@ -97,6 +97,37 @@ The provider model starts with direct access to the fixture grant and a cold cat
 
 S2 unblocks a live pinned-reader admission test. Managed publication, writer failover and COUNT optimization can proceed on their own contracts. Passing the v1 model gives no permission to expose a route or advertise a latency target.
 
+## Conditional ranges for a future cache
+
+The scoped FDW pilot resolves storage credentials from the effective
+PostgreSQL user mapping. Catalog-issued credentials are a separate
+profile and need their own qualification. Preserve the current
+per-handle cache boundary while qualifying the conditional data path.
+
+The D0 Rust fixture opens a fresh bound S3 handle for each `bytes=0-0`
+request. A loopback recorder checks the exact object path, credentials
+used to sign, signed range and conditional headers, and request count.
+Keep 304, 403 and 412 distinguishable as `NotModified`,
+`PermissionDenied` and `Precondition`. A valid 206 carries one byte,
+the exact range, the full object size and the new validator. The SDK
+must refuse a full 200 or a 206 with a different range. These checks
+qualify the wire adapter and do not grant permission to reuse bytes.
+
+An independent real Garage 1.1.0 probe on image
+`sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26`
+used a synthetic, unencrypted object and static SigV4 credentials. Its
+matching GET, changed validator, unchanged-key revocation and stale
+`If-Match` returned 304, 206, 403 and 412 respectively. The 206 returned
+one byte. This is a provider receipt for that image and credential path.
+PostgreSQL denial, encrypted objects and a catalog-issued credential
+path require separate receipts before reuse on those paths.
+
+At the future reuse boundary require an exact, bounded body as well as
+valid range headers. Check validator, representation and known object
+length. A conditional status alone establishes neither binding nor
+snapshot membership. Never turn a provider refusal into an ordinary
+cache miss and retry with a different authority.
+
 ## Superseded
 
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.

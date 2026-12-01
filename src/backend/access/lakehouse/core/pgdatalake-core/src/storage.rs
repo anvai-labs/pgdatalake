@@ -577,6 +577,10 @@ fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>, StorageError> {
 }
 
 #[cfg(test)]
+#[path = "storage/conditional_tests.rs"]
+mod conditional_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn cache_scope_encoding_is_injective() {
