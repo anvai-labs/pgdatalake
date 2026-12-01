@@ -118,11 +118,28 @@ statement = HEAD 4 + whole GET 12 + range GET 837 / 18.48MB.
 Rebaseline receipts to record for **q1, q9, q10** at the same pins
 (cache on; and once each with cache off as the control), samples ≥ 3:
 
-| query | p50 | p95 | digest | HEAD | whole GET | range GET | range bytes |
+Paired receipts (2026-12-01, one backend per query, PID 772 stable
+across all samples, 3 samples × cache-off/on alternating;
+storage-operation counters per statement; receipts JSON
+`rebaseline-receipts.json`):
+
+| query | p50 off | p50 on | range (off) | digest (both) | HEAD | whole GET / bytes | range GET / bytes |
 |---|---|---|---|---|---|---|---|
-| q1 | 13.4s | 13.4s | bb4d90216617 ✓×3 | 4 | 12 | 837 | 18.48MB |
-| q9 | (in flight) | | | | | | |
-| q10 | (in flight) | | | | | | |
+| q1 | 12.60s | 12.75s | [12.60, 12.72] | 33ac28c987e9 ✓ | 4 | 12 / 34.9KB | 837 / 18.48MB |
+| q9 | 839.26s | 853.51s | [824.8, 839.5] | c46fa1f58533 ✓ | 81 | 63 / 289KB | **59,043 / 1.18GB** |
+| q10 | 228.87s | 232.63s | [228.7, 230.1] | 31111bcb5665 ✓ | 24 | 28 / 94.3KB | **14,585 / 273.5MB** |
+
+Findings the table pins:
+- **Cache on ≡ cache off** (+1.5–2% lookup overhead with zero hits):
+  the per-handle identity gives zero cross-request reuse, and even
+  WITHIN one execution the 59k range GETs (q9) are never deduped (the
+  read-ahead window only serves its own window).
+- **Per-execution origin volumes are enormous**: q9 fetches 1.18GB in
+  59,043 ranged GETs per run; q10 273.5MB in 14,585. Same-host Garage
+  means this is pure request count + rotational-disk cost.
+- Historical: banked pre-#100 warm q9 = 114.3s (7.3× the current p50);
+  q10 52.2s (4.4×). q4's completion is fold evidence, not a cache
+  result.
 
 These are the baseline every later slice is judged against.
 
