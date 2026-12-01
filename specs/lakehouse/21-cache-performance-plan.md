@@ -409,33 +409,105 @@ waits on the §6.1 qualification protocol and the §6.3 test ladder.
 - Page-index/bloom work (spec 15 §6.3a Layer 2a) — independent slice.
 
 
-## 10. S3 API cost per query (from the §4.1 origin receipts)
+## 10. S3 request cost per query (from the §4.1 origin receipts)
 
-Pricing: AWS S3 standard us-east-1 — GET/HEAD $0.0004/1,000 requests;
-inter-region transfer $0.09/GB (same-region and self-hosted Garage:
-transfer free). Request costs map 1:1 from the storage-operation
-counters; wire-byte claims need the §D0 recorder.
+**Deployment assumption (binding for this guidance): S3 Standard +
+S3 Gateway VPC endpoint, same region.** Gateway endpoints deliver
+provider traffic without NAT/IGW, so DATA TRANSFER IS $0 — only the
+request charges below apply. GET/HEAD $0.0004/1,000 requests (AWS S3
+standard us-east-1); request counts map 1:1 from the
+storage-operation counters. (Self-hosted Garage: request charges are
+also $0; the counters still predict the AWS bill if the same layout
+is pointed at S3.)
 
 ### 10.1 New head (projection fix + pooling)
 
-| query | requests/exec | request cost/exec | /1,000 execs | data/exec | transfer /1,000 execs (cross-region) |
-|---|---|---|---|---|---|
-| q1 | 853 | $0.00034 | $0.34 | 3.1MB | $0.28 |
-| q9 | 4,772 | $0.00191 | $1.91 | 85.8MB | $7.72 |
-| q10 | 1,819 | $0.00073 | $0.73 | 12.8MB | $1.15 |
+| query | requests/exec | request cost/exec | /1,000 execs |
+|---|---|---|---|
+| q1 | 853 | $0.00034 | $0.34 |
+| q9 | 4,772 | $0.00191 | $1.91 |
+| q10 | 1,819 | $0.00073 | $0.73 |
 
 ### 10.2 Old baseline (cache broken, pre-projection-fix) — what almost shipped
 
-| query | requests/exec | request cost/exec | /1,000 execs | data/exec | transfer /1,000 execs |
-|---|---|---|---|---|---|
-| q1 | 849 | $0.00034 | $0.34 | 18.5MB | $1.66 |
-| q9 | 59,187 | $0.0237 | $23.67 | **1.18GB** | **$106.20** |
-| q10 | 14,637 | $0.0059 | $5.85 | 273.5MB | $24.62 |
+| query | requests/exec | request cost/exec | /1,000 execs |
+|---|---|---|---|
+| q1 | 849 | $0.00034 | $0.34 |
+| q9 | 59,187 | $0.0237 | **$23.67** |
+| q10 | 14,637 | $0.0059 | $5.85 |
 
-Takeaways: (1) the projection fix cut q9's 1,000-execution cost from
-~$130 (requests + cross-region transfer) to ~$9.63 — a 13.5x cost
-reduction with identical results; (2) the transfer line dominates the
-request line, which is why column projection outweighed pooling;
-(3) coalescing (slice C) cuts the request line ~10x but not bytes;
-cross-execution reuse (slice D) cuts both toward zero for warm
-repeats — the remaining ~$9.63/1,000-run prize on q9 alone.
+Takeaways: (1) with transfer at $0 the REQUEST COUNT is the entire
+bill — the projection fix cut q9's 1,000-execution request cost
+12.4x ($23.67 -> $1.91); (2) slice C.2 (coalescing) cuts the count
+~10x more (~$1.91 -> ~$0.2 for q9); (3) slice D (cross-execution
+reuse behind a provider-validated conditional GET) cuts it toward
+zero for warm repeats; (4) a full TPC-DS 99-query sweep compounds
+this linearly — request hygiene is the cost lever.
+
+## 11. Instance sizing guidance (prescriptive, SF1 -> SF10+)
+
+### 11.1 The measured workload shape decides the class
+
+Per-execution provider profile on the new head: q1 171 GETs / 3.1MB
+(avg 18.1KB/GET), q9 4,628 GETs / 85.8MB (18.5KB/GET), q10 1,767 /
+12.8MB; q9 amortizes to ~14.7ms per GET. **SF1 is REQUEST-LATENCY and
+request-RATE bound — not bandwidth bound.** The full SF1 dataset is
+~300MB and fits in RAM; a full 99-query sweep fetches only ~5GB.
+
+### 11.2 Instance-class comparison
+
+- r6i/r7g/r7i (memory-optimized, 8GB/vCPU): the whole dataset fits in
+  the block cache + shared_buffers at 2xl — warm executions stop
+  touching the provider entirely. BEST for the S3-architected profile.
+- m6i/m7i (general, 4GB/vCPU): also fits at 2xl+ (m7i.2xl = 32GB) and
+  leaves room for DW-style workloads. GOOD.
+- c6i/c7g (compute, 2GB/vCPU): cache does not fit -> thrash ->
+  re-fetches -> recreates the request storm. SKIP for scans.
+- i4i/i7ie (local NVMe): place the data ON the instance — ~0.1ms/GET
+  and zero provider requests; fastest path and the natural home for
+  compaction-as-a-service writes; requires data placement.
+
+### 11.3 Bandwidth: single box vs fan-out
+
+SF1 moves ~5GB per sweep and any 6/7-gen Nitro ENA at 2xl+ provides
+10-25Gbps (100x the need) — high-bandwidth classes (m7gn/c7gn,
+200-400Gbps) and multi-node round-robin buy NOTHING at SF1. The
+binding constraint is S3 request rate (~5,500 GET/s per prefix) and
+per-GET latency. At SF10+ GET counts scale ~10x: coalescing (slice C)
+is the first remedy, multi-prefix object layout + 2-4 midsize nodes
+the second. Round-robin small machines before buying a giant
+high-bandwidth node only when both GET hygiene and prefix layout are
+in place.
+
+### 11.4 ENI / networking notes
+
+- ENA on 6/7-gen Nitro: 10-25Gbps at 2xl-4xl — already ~100x SF1 need.
+- S3 Gateway VPC endpoint: REQUIRED — $0 data transfer, no NAT/IGW,
+  ~1-2ms/GET. (NAT gateway would bill $0.045/GB — the hidden cost.)
+- EFA: HPC/rdma, irrelevant for S3 scans.
+- Placement groups: inter-node only; SF1 is single-node.
+
+### 11.5 Prescription
+
+PRIMARY (S3-architected, one box):
+  m7i.2xl (8 vCPU / 32GB) or r7g.2xl (8 / 16)
+  + S3 Gateway VPC endpoint (same region)
+  + lakehouse.cache_max_bytes >= 1GB (up from the 256MB default)
+  + shared_buffers 4-6GB, work_mem 256-512MB (q9 hashes)
+  + slice C.2 coalescing once reviewed (q9 4.6k GETs -> ~10x fewer)
+  -> full-sweep estimate: minutes-class wall, <$0.05 S3 spend per run.
+
+FASTEST (data locality): i4i.2xl (4 / 32 / 1.25TB NVMe) with the
+store on NVMe; S3 gateway only for cold loads.
+
+SCALE-OUT (SF10+ only): 2-4 x m7i.4xl/r7g.4xl round-robin +
+multi-prefix layout + coalescing ON — decide after SF10 receipts.
+
+### 11.6 To verify before locking sizes
+
+1. Full-sweep receipts (all 99 queries) to replace the per-query
+   extrapolation.
+2. Cache-residency experiment on ds3: cache_max_bytes >= dataset size
+   -> measure the storage-operation collapse (proves the r-class
+   cache-sizing argument empirically).
+3. Coalescing receipts (slice C.2).
