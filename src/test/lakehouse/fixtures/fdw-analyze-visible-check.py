@@ -80,18 +80,10 @@ def plan_offline(db, tables, offline, catalog_requests, object_requests):
             plan = json.loads(sql(db, f"EXPLAIN (FORMAT JSON) SELECT id FROM {name}"))[0]["Plan"]
             assert plan["Node Type"] == "Foreign Scan", plan
             assert plan["Plan Rows"] == evidence["catalog_rows"], (name, evidence, plan)
-            assert sql(db, f"SELECT id FROM {name} LIMIT 0") == "", name
             evidence.update(plan_rows=plan["Plan Rows"], total_cost=plan["Total Cost"])
         assert tables["complete"]["total_cost"] < tables["fragmented"]["total_cost"], tables
         assert tables["complete"]["total_cost"] == tables["floating"]["total_cost"], tables
 
-        unused = sql(db, """
-            BEGIN;
-            DROP USER MAPPING FOR CURRENT_USER SERVER lake;
-            EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM complete LIMIT 0;
-            ROLLBACK;
-        """)
-        assert json.loads(unused)[0]["Plan"]["Actual Rows"] == 0, unused
         sql(db, """
             BEGIN;
             DROP USER MAPPING FOR CURRENT_USER SERVER lake;
@@ -102,19 +94,31 @@ def plan_offline(db, tables, offline, catalog_requests, object_requests):
         offline.clear()
 
 
-def check_deferred_mapping(db):
-    unbound_role = f"{db}_reader"
-    observed = sql(db, f"""
-        BEGIN;
-        CREATE ROLE {unbound_role};
-        GRANT SELECT ON complete TO {unbound_role};
-        DECLARE pinned CURSOR FOR SELECT id FROM complete ORDER BY id;
-        SET LOCAL ROLE {unbound_role};
-        FETCH ALL FROM pinned;
-        RESET ROLE;
-        ROLLBACK;
+def check_cursor_pin(db, parent):
+    sql(db, f"""
+        CREATE FOREIGN TABLE cursor_head (id bigint, seq bigint) SERVER lake
+            OPTIONS (table '{db}.small');
     """)
-    assert observed.splitlines() == ["10", "20", "30"], observed
+    with provider.login(db, os.environ.get("PGUSER", "postgres")) as run:
+        run("BEGIN")
+        run("""
+            DECLARE published NO SCROLL CURSOR FOR
+            SELECT 'a', id FROM cursor_head
+            UNION ALL
+            SELECT 'b', id FROM cursor_head
+        """)
+        first = sorted(run("FETCH FORWARD 3 FROM published"))
+        assert first == ["a|10", "a|20", "a|30"], first
+        trino(f"INSERT INTO iceberg.{db}.small VALUES (40,5)")
+        child = trino(f"""SELECT snapshot_id FROM iceberg.{db}."small$history"
+                          ORDER BY made_current_at DESC LIMIT 1""")
+        assert child != parent, (parent, child)
+        second = sorted(run("FETCH ALL FROM published"))
+        assert second == ["b|10", "b|20", "b|30"], (parent, child, second)
+        run("COMMIT")
+        fresh = run("SELECT array_agg(id ORDER BY id) FROM cursor_head")
+        assert fresh == ["{10,20,30,40}"], (child, fresh)
+    return {"parent": parent, "child": child, "first": first, "second": second, "fresh": fresh}
 
 
 def main():
@@ -162,11 +166,11 @@ def main():
                 }
                 plan_offline(db, tables, offline, catalog_requests, object_requests)
                 planning_counts = (len(catalog_requests), len(object_requests))
-                check_deferred_mapping(db)
+                cursor = check_cursor_pin(db, tables["complete"]["pin"])
                 print(json.dumps({"case": "fdw-analyze-visible", **tables,
                                   "planning_catalog_requests": planning_counts[0],
                                   "planning_object_requests": planning_counts[1],
-                                  "deferred_mapping_rows": [10, 20, 30],
+                                  "cursor": cursor,
                                   "pg": sql(db, "SHOW server_version_num")}))
         finally:
             sql("postgres", f"DROP DATABASE {db} WITH (FORCE)")

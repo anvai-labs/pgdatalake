@@ -82,29 +82,11 @@ lakehouse_create_foreign_scan_state(ForeignScanState *node)
 	return state;
 }
 
-static void
-lakehouse_open_foreign_scan(ForeignScanState *node, LakehouseExecState *state)
-{
-	MemoryContext oldcontext;
-
-	/* Iterate can run in a shorter-lived context than the authorized scan. */
-	oldcontext = MemoryContextSwitchTo(GetMemoryChunkContext(state));
-	ExtractOptions(RelationGetRelid(node->ss.ss_currentRelation),
-				   state->mapping_user, &state->opts);
-	state->opts.predicate_json = state->predicate_json;
-	MemoryContextSwitchTo(oldcontext);
-
-	pg_datalake_core_cache_stats(&state->cache_at_begin);
-	CHECK_FOR_INTERRUPTS();
-	state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
-	CHECK_FOR_INTERRUPTS();
-	state->task_count = pg_datalake_scan_task_count(state->session);
-}
-
 void
 lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 {
 	Relation	rel = node->ss.ss_currentRelation;
+	LakehouseOptions opts;
 	LakehouseExecState *state;
 	ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
 	List	   *projection_attrs = NIL;
@@ -143,8 +125,10 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 
 	tupdesc = RelationGetDescr(rel);
 
+	ExtractOptions(RelationGetRelid(rel),
+				   ((ForeignScan *) node->ss.ps.plan)->checkAsUser, &opts);
+
 	state = lakehouse_create_foreign_scan_state(node);
-	state->mapping_user = OidIsValid(fscan->checkAsUser) ? fscan->checkAsUser : GetUserId();
 	state->natts = tupdesc->natts;
 	state->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
 	state->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
@@ -215,13 +199,29 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 			}
 		}
 	}
+	pg_datalake_core_cache_stats(&state->cache_at_begin);
+
 	/* Retain local quals when the measurement profile disables pruning. */
 	if (!lakehouse_rowgroup_pruning)
 		state->predicate_json = NULL;
 
-	/* The gated shared task queue requires the leader's pin during DSM init. */
-	if (fscan->scan.plan.parallel_aware)
-		lakehouse_open_foreign_scan(node, state);
+	state->opts = opts;
+	state->opts.endpoint = opts.endpoint ? pstrdup(opts.endpoint) : NULL;
+	state->opts.warehouse = opts.warehouse ? pstrdup(opts.warehouse) : NULL;
+	state->opts.token = opts.token ? pstrdup(opts.token) : NULL;
+	state->opts.namespace = pstrdup(opts.namespace);
+	state->opts.table = pstrdup(opts.table);
+	state->opts.s3_endpoint = opts.s3_endpoint ? pstrdup(opts.s3_endpoint) : NULL;
+	state->opts.s3_access_key = opts.s3_access_key ? pstrdup(opts.s3_access_key) : NULL;
+	state->opts.s3_secret_key = opts.s3_secret_key ? pstrdup(opts.s3_secret_key) : NULL;
+
+	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
+	if (state->predicate_json != NULL)
+		state->opts.predicate_json = state->predicate_json;
+	CHECK_FOR_INTERRUPTS();
+	state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
+	CHECK_FOR_INTERRUPTS();
+	state->task_count = pg_datalake_scan_task_count(state->session);
 }
 
 /*
@@ -348,8 +348,6 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		return slot;
 	}
 
-	if (state->session == NULL)
-		lakehouse_open_foreign_scan(node, state);
 	tupdesc = node->ss.ss_currentRelation->rd_att;
 
 	for (;;)
@@ -538,11 +536,6 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 							: "counted visible rows at the selected snapshot", es);
 		return;
 	}
-	if (state->session == NULL)
-	{
-		ExplainPropertyText("Lakehouse scan", "opened on first tuple demand", es);
-		return;
-	}
 	for (uint64 i = 0; i < state->task_count; i++)
 		rows += (uint64) pg_datalake_scan_task_rows(state->session, i);
 
@@ -614,6 +607,11 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 		state->rows = NULL;
 	}
 	state->batch_valid = false;
+	if (state->session == NULL)
+	{
+		state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
+		state->task_count = pg_datalake_scan_task_count(state->session);
+	}
 	state->current_task = 0;
 }
 

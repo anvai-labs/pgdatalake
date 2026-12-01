@@ -42,7 +42,6 @@ typedef struct LakehouseExecState
 {
 	MemoryContextCallback cleanup;
 	LakehouseOptions opts;
-	Oid			mapping_user;	/* effective role captured at Begin */
 	char	   *predicate_json; /* translated quals (slice 15) */
 	char	   *rte_selector;	/* time travel pin from fdw_private (slice 19) */
 	bool		parallel;		/* running as a parallel worker (slice 17) */

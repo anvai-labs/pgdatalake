@@ -34,11 +34,6 @@ query memory context before opening the session. Normal EndForeignScan
 unregisters the callback and releases the same resources. A context reset
 after SQL error or cancellation closes the row reader before freeing the
 session. Rewind replaces the row reader and retains the selected session.
-Serial scans resolve the effective mapping and open the session on first
-tuple demand. An unused scan and an unused scan rescan stay unopened.
-The first demanded tuple admits the scan under the permission identity
-captured at executor initialization, including a cursor fetched after a
-session role change. The selected pin remains fixed on subsequent rescans.
 
 The stock and fork COUNT fixture forces a SQL projection error and
 cancellation with the ordinary row reader open, rolls back to a savepoint
@@ -55,6 +50,15 @@ an existing pin returns its original multiset. Both execute with one LOAD
 even when PostgreSQL is configured to favor workers. Reopening parallel
 admission requires the leader's immutable task list and an explicit
 no-snapshot state at the worker boundary.
+
+Ordinary FDW nodes open their sessions at executor initialization. The
+shared fixture opens a two-arm cursor on one floating attachment, fetches
+the first arm, and advances the catalog from a separate connection.
+Both initialized arms return their original rows. A new execution sees
+the append. The trial that opened each node on first demand returned
+mixed snapshots in this same cursor. Before deferring ordinary admission,
+preserve the authorized pin across matching scans, including an explicit
+no-snapshot observation, and qualify the result across portal suspension.
 
 ## Foreign-table statistics from live rows
 
@@ -99,9 +103,8 @@ four records and one position delete across three data files. The
 fixture checks exact scan counts, the ANALYZE result in pg_class and
 unforced base path cardinality on stock and fork builds. After the
 authorized reads, the catalog and object recorders refuse any new
-requests. Plain EXPLAIN and LIMIT 0 must still use local statistics
-with zero requests. EXPLAIN ANALYZE LIMIT 0 also succeeds without a
-mapping. Demanding a row with the same mapping removed fails locally.
+requests. Plain EXPLAIN must still use local statistics with zero
+requests. Execution with the mapping removed fails locally.
 Record the cost and the real scan request count for
 the one- and three-file controls. At equal cardinality, the pinned
 three-file layout must have a higher base-path cost. An unpinned
