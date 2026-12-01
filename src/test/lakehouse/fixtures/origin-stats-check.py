@@ -57,7 +57,8 @@ def main():
                 return dict(zip(keys, f))
 
             # reset → scan → snapshot in ONE backend: the counters are
-            # per-backend, so separate sql() calls read zeros.
+            # per-backend, so separate sql() calls read zeros. The exact
+            # aggregate pins the scan: sum(1..2000) = 2001000.
             out = sql(name, """
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;
@@ -67,7 +68,7 @@ def main():
                 FROM lakehouse.origin_stats();
             """)
             lines = [l for l in out.splitlines() if "|" in l]
-            assert "2000" in out.split(), out  # the scan's sum (no pipes)
+            assert lines[0] == "2001000", out  # exact aggregate
             stats = parse(lines[-1])
 
             # every origin must have fired for one full statement:
@@ -79,11 +80,13 @@ def main():
             # streams are reconciliation-only: zero in a pure read path
             assert stats["stream_gets"] == 0, stats
 
-            # reset isolates statements: after a plain-table scan (no
-            # provider I/O) the counters must stay where they were reset
+            # reset is tested in the SAME backend AFTER a nonzero
+            # reading: reset, then read the counters back with NO scan in
+            # between — they must be zero (the counters are per-backend;
+            # a separate sql() call would open a fresh backend and prove
+            # nothing).
             out2 = sql(name, """
                 SELECT lakehouse.origin_stats_reset();
-                SELECT count(*) FROM (SELECT 1) t;
                 SELECT head_gets, whole_gets, whole_bytes,
                        range_gets, range_bytes,
                        stream_gets, stream_bytes

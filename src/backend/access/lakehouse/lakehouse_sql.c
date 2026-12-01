@@ -41,11 +41,14 @@ pg_lakehouse_version(PG_FUNCTION_ARGS)
 }
 
 /*
- * lakehouse.origin_stats(): provider-origin attribution (spec 15 §6.3a
- * step 1) — true provider-side request/byte totals by origin, counted
- * above the block cache, with no per-scan interval overlap. Origins:
- * HEADs (parquet opens), whole-object GETs (manifests/catalog JSON),
- * ranged GETs (data reads) and bounded streams (reconciliation).
+ * lakehouse.origin_stats(): provider-origin STORAGE-OPERATION counters
+ * (spec 15 §6.3a step 1) — successful HEAD / whole-object GET / ranged
+ * GET / bounded-stream operations counted above the block cache, with
+ * no per-scan interval overlap. NOT wire-level attribution: successful
+ * operations hide retries and transport errors, bounded streams
+ * increment before completion, the REST catalog client bypasses
+ * StorageIo, and a scoped SQL read may itself stream bounded metadata.
+ * Wire-attempt claims need an independent HTTP-attempt recorder.
  * Reset with lakehouse.origin_stats_reset() around a statement or sweep.
  */
 PG_FUNCTION_INFO_V1(pg_lakehouse_origin_stats);

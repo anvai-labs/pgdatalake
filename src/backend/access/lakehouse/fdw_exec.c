@@ -579,9 +579,9 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		ExplainPropertyInteger("Iceberg cache fetched bytes",
 							   NULL, (int64) (now.fetched_bytes - state->cache_at_begin.fetched_bytes), es);
 		ExplainPropertyText("Iceberg cache counters scope",
-							"backend-wide since scan begin, not per-scan; "
-							"exact provider attribution: "
-							"lakehouse.origin_stats()",
+							"backend-wide storage-operation counters since "
+							"scan begin, not per-scan and not wire attempts; "
+							"origin attribution: lakehouse.origin_stats()",
 							es);
 	}
 	ExplainPropertyText("Projection", state->projection_csv[0]

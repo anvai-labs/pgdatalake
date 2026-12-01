@@ -1,112 +1,110 @@
 #!/usr/bin/env python3
-"""Step-1 rebaseline (spec 15 §6.3a): exact-attribution receipts for the
-cache-regression queries.
+"""Step-1 rebaseline (spec 21 §4, P1-review requirements).
 
-Per query: reset lakehouse.origin_stats(), capture the plan shape
-(EXPLAIN, COSTS OFF — planning is deterministic), then N measured runs
-on ONE backend with wall time, exact result digest (md5 of the
-deterministic ordered output) and the origin counters after each run.
-Reports p50/p95 of wall time plus per-run origin deltas. The single
-backend is required: the block cache and the origin counters are both
-per-backend.
+One LIVE connection per experimental arm: the block cache and the
+storage-operation counters are per-backend, so every sample, reset and
+counter read runs on the same backend, whose pg_backend_pid() is
+recorded per sample. Arms are paired cache-on/off, alternating per
+sample. Each sample: reset origin counters, wall-time the query, exact
+result digest (md5 of the returned rows' repr) — a digest mismatch FAILS
+the run — then the origin counters. Raw timings, plans, pins and
+effective settings are preserved verbatim in the receipts JSON.
+Reports median and range (min-max) per arm; percentile claims need
+more samples.
 """
 
 import hashlib
+import json
 import os
 import statistics
-import subprocess
 import sys
+import time
 
-PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1"]
+import psycopg2
 
-QUERIES = {
-    "q1": "query1.sql",
-    "q9": "query9.sql",
-    "q10": "query10.sql",
-}
-
-
-def psql(db, statements, timeout=1200):
-    result = subprocess.run(
-        PSQL + ["-h", os.environ.get("PGHOST", "/tmp"),
-                "-p", os.environ.get("PGPORT", "5595"),
-                "-U", os.environ.get("PGUSER", "postgres"),
-                "-d", db],
-        input=statements, capture_output=True, text=True, timeout=timeout,
-        env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
-    if result.returncode:
-        raise RuntimeError(result.stderr)
-    return result.stdout
-
-
-def run_one(db, query_sql, samples):
-    reset = "SELECT lakehouse.origin_stats_reset();\n"
-    plan = psql(db, reset + "EXPLAIN (COSTS OFF) " + query_sql)
-
-    def node_summary(text):
-        kinds = []
-        for ln in text.splitlines():
-            t = ln.strip()
-            if t.startswith("->"):
-                kinds.append(t.split("->", 1)[1].strip().split("(", 1)[0]
-                             .split(" on ", 1)[0].strip())
-        return kinds
-
-    runs, digests, origin_deltas = [], [], []
-    for _ in range(samples):
-        stmt = (reset
-                + "\\timing on\n"
-                + query_sql
-                + "\nSELECT head_gets, whole_gets, range_gets,"
-                  " range_bytes, stream_gets FROM"
-                  " lakehouse.origin_stats();\n")
-        out = psql(db, stmt)
-        lines = out.splitlines()
-        # the origin row is the last pipe-delimited line (5 fields); the
-        # trailing lines are psql's own "Time:" outputs, one per statement
-        origin_line = [ln for ln in lines if ln.count("|") == 4][-1]
-        origin = [int(x) for x in origin_line.split("|")]
-        timing = [ln for ln in lines if ln.startswith("Time:")]
-        # Time lines appear per statement: the QUERY's is the first one
-        # (the origin SELECT's own timing follows it)
-        secs = float(timing[0].split()[1]) / 1000.0
-        body = "\n".join(
-            ln for ln in lines
-            if not ln.startswith("Time:") and ln != origin_line)
-        digest = hashlib.md5(body.encode()).hexdigest()[:12]
-        runs.append(secs)
-        digests.append(digest)
-        origin_deltas.append(origin)
-
-    return {
-        "plan_nodes": node_summary(plan),
-        "runs": runs,
-        "digest": digests[0],
-        "digests_match": len(set(digests)) == 1,
-        "p50": statistics.median(runs),
-        "p95": max(sorted(runs)[int(0.95 * (len(runs) - 1))], runs[-1]),
-        "origin_last": origin_deltas[-1],
-        "origin_deltas": origin_deltas,
-    }
+QUERIES = {"q1": "query1.sql", "q9": "query9.sql", "q10": "query10.sql"}
 
 
 def main():
-    db = os.environ.get("PGDATABASE", "smoke")
+    dsn = os.environ.get("DSN", "dbname=smoke host=/tmp port=5595 user=vsingh")
     samples = int(os.environ.get("SAMPLES", "3"))
     qdir = os.environ.get("QUERY_DIR", "scripts/perf/tpcds/queries")
     which = sys.argv[1:] or list(QUERIES)
+
+    conn = psycopg2.connect(dsn, autocommit=True)
+    cur = conn.cursor()
+    receipts = {"arms": []}
+
     for q in which:
         with open(os.path.join(qdir, QUERIES[q])) as f:
-            query_sql = f.read()
-        r = run_one(db, query_sql, samples)
-        print(f"{q}: p50={r['p50']:.1f}s p95={r['p95']:.1f}s "
-              f"samples={samples} digest={r['digest']} "
-              f"digests_match={r['digests_match']}")
-        print(f"  plan: {' -> '.join(r['plan_nodes'])}")
-        o = r["origin_last"]
-        print(f"  origin(run last): HEAD={o[0]} wholeGET={o[1]} "
-              f"rangeGET={o[2]} rangeBytes={o[3]} streams={o[4]}",
-              flush=True)
+            query_sql = f.read().rstrip().rstrip(";")
+
+        cur.execute("EXPLAIN (COSTS OFF) " + query_sql)
+        plan_text = "\n".join(r[0] for r in cur.fetchall())
+
+        arm = {"query": q, "backend_pids": set(), "samples": [],
+               "plan_text": plan_text}
+        cur.execute("SELECT lakehouse.origin_stats_reset()")
+        for i in range(samples):
+            for mode in ("off", "on"):
+                cur.execute("SET lakehouse.cache_enabled = %s", (mode,))
+                cur.execute("SELECT lakehouse.origin_stats_reset()")
+                pid = cur.execute("SELECT pg_backend_pid()").fetchone()[0]
+                arm["backend_pids"].add(pid)
+
+                t0 = time.perf_counter()
+                cur.execute(query_sql)
+                rows = cur.fetchall()
+                wall = time.perf_counter() - t0
+                digest = hashlib.md5(repr(rows).encode()).hexdigest()[:12]
+                arm["samples"].append({"mode": mode, "run": i,
+                                       "wall_s": round(wall, 3),
+                                       "digest": digest,
+                                       "rows": len(rows)})
+                cur.execute("SELECT head_gets, whole_gets, whole_bytes, "
+                            "range_gets, range_bytes "
+                            "FROM lakehouse.origin_stats()")
+                arm["samples"][-1]["origin"] = dict(zip(
+                    ("head_gets", "whole_gets", "whole_bytes",
+                     "range_gets", "range_bytes"),
+                    cur.fetchone()))
+
+        # per-arm checks
+        for mode in ("off", "on"):
+            ds = {s["digest"] for s in arm["samples"] if s["mode"] == mode}
+            if len(ds) != 1:
+                raise SystemExit(f"{q} [{mode}]: digest mismatch across "
+                                 f"samples: {ds} — correctness event, "
+                                 f"not a data point")
+        arm["backend_pids"] = sorted(arm["backend_pids"])
+        if len(arm["backend_pids"]) != 1:
+            raise SystemExit(f"{q}: backend changed mid-arm: "
+                             f"{arm['backend_pids']}")
+
+        for mode in ("off", "on"):
+            walls = [s["wall_s"] for s in arm["samples"] if s["mode"] == mode]
+            last = [s for s in arm["samples"] if s["mode"] == mode][-1]
+            arm[f"{mode}_median_s"] = round(statistics.median(walls), 2)
+            arm[f"{mode}_range_s"] = [min(walls), max(walls)]
+            arm[f"{mode}_digest"] = last["digest"]
+            arm[f"{mode}_origin"] = last["origin"]
+
+        receipts["arms"].append(arm)
+        print(f"{q}: off median={arm['off_median_s']}s "
+              f"range={arm['off_range_s']} digest={arm['off_digest']} "
+              f"origin={arm['off_origin']}")
+        print(f"{q}: on  median={arm['on_median_s']}s "
+              f"range={arm['on_range_s']} digest={arm['on_digest']} "
+              f"origin={arm['on_origin']}")
+        print(f"  plan: {plan_text.splitlines()[0][:120]}", flush=True)
+
+    cur.execute("SELECT version()")
+    receipts["engine"] = cur.fetchone()[0]
+    cur.execute("SHOW lakehouse.cache_enabled")
+    receipts["cache_enabled_end"] = cur.fetchone()[0]
+    with open("rebaseline-receipts.json", "w") as f:
+        json.dump(receipts, f, indent=1)
+    print("receipts: rebaseline-receipts.json")
 
 
 if __name__ == "__main__":

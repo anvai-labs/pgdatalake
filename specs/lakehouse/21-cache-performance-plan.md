@@ -1,6 +1,11 @@
 # 21 — Cache performance plan: attribution, in-execution reuse, provider-validated cross-execution reuse
 
-Status: PROPOSED (2026-11-30) — for review. Amends spec 15 §6.2/§6.3a.
+Status: PROPOSED v2 (2026-11-30, revised after review of b6b4d424ac1).
+Amends spec 15 §6.2/§6.3a. Review verdicts incorporated: per-handle
+authorization boundary KEPT; conditional-read qualification is P0;
+byte-identity and execution authorization are separated (P0); counters
+renamed storage-operation counters (P1); rebaseline requires one live
+connection per arm (P1); pooling goes below the signer (P1).
 Evidence: dataserver3 SF1 A/B receipts below (branch `feat/origin-stats`
 @ `55301a0cdbe`, rebased q4 series merged as lakehouse-dev
 `0215c50672d`).
@@ -93,11 +98,22 @@ statement = HEAD 4 + whole GET 12 + range GET 837 / 18.48MB.
 
 ## 4. Slice B (tooling landed, receipts to fill): rebaseline protocol
 
-`scripts/perf/rebaseline.py`: per query — reset origin counters, capture
-plan shape (EXPLAIN COSTS OFF), N runs on ONE backend (the block cache
-and origin counters are per-backend; the driver must not open a fresh
-backend per run), wall time per run, **exact result digest** (md5 of the
-deterministic ordered output), p50/p95, origin deltas per run.
+`scripts/perf/rebaseline.py` (P1 review requirements):
+- **One live connection per experimental arm** — the block cache and
+  the storage-operation counters are per-backend, so a subprocess psql
+  per call is invalid. The arm records `pg_backend_pid()` and that PID
+  must be identical for every sample.
+- Explicit pins recorded: dataset verification (row counts), engine
+  version, effective `lakehouse.cache_enabled` and related GUCs per arm.
+- **Paired cache-on/off runs alternate** within the same arm structure
+  so drift affects both arms equally.
+- **Exact result digest per sample; the run FAILS on a mismatch** (a
+  digest change is a correctness event, never a data point).
+- Raw timings and plans preserved verbatim in the receipts file.
+- With 3 samples report median and range (min–max); percentile claims
+  need ≥ 20 samples (the earlier p95 expression depended on run order).
+- q4's completion is labeled **evidence for the fold**, not a cache
+  result; pre-#100 warm timings are historical comparisons only.
 
 Rebaseline receipts to record for **q1, q9, q10** at the same pins
 (cache on; and once each with cache off as the control), samples ≥ 3:
@@ -114,25 +130,24 @@ These are the baseline every later slice is judged against.
 
 Two independent mechanisms; both must preserve I1–I4.
 
-### 5.1 Transport reuse within the admitted scope
+### 5.1 Transport reuse BELOW the signer (P1 review)
 
-Today each scan opens its own `StorageIo` (own HTTP client/pool). The
-provider decision belongs to the HANDLE; the HTTP connection pool is
-authority-free plumbing.
+The `object_store` client carries a credential provider — a shared
+client would share signing state and leak authority. So pooling goes
+UNDER the signer:
 
-- **Design**: process-global connection-pool cache keyed by
-  (provider kind, endpoint, bucket, s3_endpoint, path-style,
-  access-key-hash). `StorageIo::open` borrows a pooled client instead
-  of building one; the HANDLE (scope identity, access decisions) is
-  unchanged. Pools are evicted by idle TTL and by count.
-- **Effect**: removes per-scan TCP/TLS(handshake-free on http)/client
-  construction overhead; request counts unchanged.
-- **Tests**: origin counters show identical request counts with lower
-  wall time on repeat scans in one backend; revocation test untouched
-  (a new handle with revoked creds still 403s — the pool only carries
-  sockets, not decisions).
-- **Gate**: none needed if provably authority-free; otherwise
-  `lakehouse.transport_pool` default on.
+- **Design**: share the raw HTTP transport (connector, pool)
+  underneath fresh per-client signing state. The transport cache is
+  keyed by endpoint + connection policy — TLS mode, proxy, redirect
+  policy, and any connection-bound identity. Each `StorageIo::open`
+  still builds a full client with its own credential provider; only
+  the socket layer is shared.
+- **Tests**: credential rotation across handles sharing a transport
+  (new keys must take effect); denial over a reused connection (a
+  403 must not be sticky from a previous authorized handle's sockets);
+  revocation test untouched.
+- **Effect**: removes per-scan connection churn; request counts and
+  bytes unchanged (verified by the storage-operation counters).
 
 ### 5.2 Range coalescing for overlapping Parquet reads
 
@@ -141,27 +156,26 @@ metadata ranges → column-chunk ranges + read-ahead windows. These
 overlap and abut heavily; each currently becomes its own ranged GET
 (q1: 837 range GETs / 18.48MB for one statement).
 
-- **Design**: a per-execution read coalescer in front of the cache's
-  miss path. Requests arriving within a small window (configurable gap
-  threshold, default 64KiB) for the same object are merged into one
-  ranged GET of the union, capped at a maximum merged size (default
-  8MiB — larger unions fall back to servicing requests individually).
-  Servicing stays byte-identical: callers receive exactly the ranges
-  they asked for, sliced from the merged fetch. The cache still keys
-  per (handle, key, range) — coalescing changes HOW a miss is fetched,
-  not WHAT is cached.
-- **Interaction with the read-ahead window**: the existing per-open
-  read-ahead becomes a consumer of the coalescer (its window is one
-  more contributor to the union), not a parallel path.
-- **Metrics**: origin `range_gets` must drop at equal-or-lower
-  `range_bytes`; result digests identical; p50/p95 from the rebaseline.
-- **Tests**: Rust unit tests on the coalescer (overlap, adjacency, gap
-  threshold, size cap, concurrent requesters served from one merged
-  GET); fixture asserting q1's `range_gets` drops materially with
-  unchanged digest; revocation test untouched (coalescer lives inside
-  one authorized execution).
-- **Gate**: `lakehouse.read_coalescing` (default on; off = exactly
-  today's request stream).
+- **Design (P1 review constraints)**: the Parquet reader requests
+  ranges synchronously — waiting hopefully for adjacent requests adds
+  latency, so v1 merges only ranges ALREADY KNOWN to overlap or abut:
+  the projected ranges within one row group, merged at **zero gap**.
+  One owner for read-ahead (the existing per-open window becomes the
+  sole prefetcher, feeding the merge set). Explicit memory cap on the
+  merge buffer. **The gate ships OFF**; positive gaps (fewer requests,
+  extra bytes) and the 64KiB/8MiB figures are sweep points measured on
+  their own budget, not defaults. Early LIMIT and cancellation
+  behavior must be preserved (a cancelled scan must not complete a
+  merged fetch it no longer needs).
+- **Metrics**: storage-operation `range_gets` must drop at
+  equal-or-lower `range_bytes`; result digests identical; median/range
+  from the repaired rebaseline.
+- **Tests**: Rust unit tests on the merger (overlap, adjacency at zero
+  gap, size cap, LIMIT/cancellation mid-merge); fixture asserting
+  q1's `range_gets` drops with unchanged digest; revocation test
+  untouched.
+- **Gate**: `lakehouse.read_coalescing` (default OFF; on = merged
+  zero-gap fetches).
 
 ### 5.3 Acceptance
 
@@ -169,68 +183,112 @@ On ds3, q1/q9/q10 rebaseline after C: `range_gets` ↓ (target ≥ 40%
 fewer on q1), bytes ≤ baseline, digests identical, p50/p95 improved or
 neutral; revocation test green.
 
-## 6. Slice D (step 3): cross-execution reuse against a fresh provider decision
+## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
 
-Reuse cached object bytes ACROSS executions while preserving I1: the
-cached copy may only be reused after the CURRENT handle's authority is
-re-established with exactly one provider request.
+Two concerns that the v1 design conflated are now SEPARATE, and the
+feature stays OFF until every P0 test is green.
 
-### 6.1 Design
+### 6.1 P0-a: qualify what a conditional read proves
 
-- Cache entries gain object identity: (handle scope, key, range,
-  **etag**, length). ETags are captured from response headers on fetch
-  (object_store exposes them; Garage/S3 support If-None-Match).
-- On a MISS for a fresh handle, before a full GET, issue **one
-  conditional request** for the object/range:
-  - `304 Not Modified` (If-None-Match: cached etag): the provider has
-    just re-made the access decision for this handle and confirmed the
-    object is unchanged → serve the cached bytes into this execution.
-  - `200`: content changed → full fetch replaces the entry.
-  - `403/404`: propagate immediately — the authorization boundary is
-    exactly what makes this safe.
-- **The first failing test is written before implementation**:
-  warm an object+range in handle A → revoke provider access (without
-  changing credentials) → handle B warm-repeat must return **zero rows**
-  (the conditional GET must 403) — measured BEFORE any speedup is
-  measured. Only after that test passes do we accept the speedup of the
-  credential-valid warm repeat.
-- One validation request per object per execution (not per range):
-  ranges of one object share the 304. Validation results live for the
-  execution only.
-- **Gate**: `lakehouse.cross_execution_cache` (default OFF until the
-  revocation-first test + receipts land; then default remains
-  deployment choice).
-- **Provider support check**: a fixture probe asserting Garage
-  (and later the AWS emulator) honors If-None-Match on ranged GETs;
-  providers without conditional support are excluded by capability
-  probe and the gate refuses to enable.
+If-None-Match compares the SELECTED object representation; HTTP
+evaluates the precondition BEFORE Range, so a matching conditional GET
+returns 304 for the object even when ranged (Garage's implementation
+and AWS's documented behavior follow this). But the qualification
+protocol must pin the exact deployment before any reuse is trusted:
 
-### 6.2 Metrics and acceptance
+- Pin the **provider build** (Garage version), **encryption mode**, and
+  **credential path** under test. A success-only capability probe or an
+  emulator receipt is insufficient.
+- Probe with a **valid bounded range on a known nonempty object**
+  (e.g. `bytes=0-0`), NOT a HEAD and not an empty object.
+- **Reject unexpected full bodies**: if the provider answers a ranged
+  conditional GET with a full 200 body, that provider fails
+  qualification for the ranged-reuse path.
+- **Account for 206**: when the tag differs, a ranged request returns
+  206 with the new range — that is a content change and invalidates
+  the entry.
+- A HEAD or an empty-range proof is inadequate as the default,
+  especially where data reads carry additional encryption permissions.
 
-New origin counters: `validate_gets`, `validated_reuses`,
-`invalidated_discards`, `auth_failures`. Acceptance on ds3: q1 warm
-repeat with valid credentials — `range_gets` collapses to ~0,
-`validate_gets` = number of distinct objects, p50 approaching the
-banked warm numbers (q1 ~2.3s); revocation-first test green; digests
-identical; gate off reproduces today's numbers exactly.
+### 6.2 P0-b: byte identity and execution authorization are separate
 
-## 7. Review questions (for Codex)
+The v1 handle-keyed index was wrong — a fresh handle can never find a
+prior handle's entry. Two distinct structures:
 
-1. Is the pooled transport in 5.1 genuinely authority-free given
-   #100's handle semantics (does any provider decision ride on the
-   client object in object_store's model)?
-2. Coalescing cap/gap defaults (64KiB gap, 8MiB union) — right for
-   Parquet column-chunk layouts on rotational storage?
-3. Conditional-GET semantics: does If-None-Match on a RANGED request
-   behave as (validate whole object) in S3/Garage, or per-range? (If
-   per-range validation is unavailable, validating the object once per
-   execution via a 0-byte ranged conditional GET is the fallback —
-   is one extra HEAD-equivalent acceptable as the freshness proof?)
-4. Does the epoch model in §6.1 need to also bind to the lakehouse
-   catalog's snapshot ID (schema-version drift detection beyond etag)?
-5. Interaction between the read-ahead window and the coalescer (§5.2):
-   should the read-ahead feed predicted ranges into the coalescer's
-   union, or remain a separate fetcher?
+**Byte-identity index** (what bytes are there):
+- Keyed by (enrolled storage authority, bucket, key, isolation domain).
+- Value: strong object validator (ETag or immutable object version),
+  representation, length, and the cached range set.
+- Written only from completed authorized fetches.
+
+**Execution-permission binding** (may THIS execution use it):
+- Bound to the admitted role and grant, the table UUID, the exact
+  snapshot ID (which establishes file membership), and the
+  schema/delete plan of the execution.
+- Snapshot ID answers file MEMBERSHIP; the validator answers BYTE
+  IDENTITY; both must agree before reuse.
+
+**Generation safety**: later cache misses within the same execution
+must carry the same object version via **If-Match**, so a query can
+never mix generations of one object. Replacement of a pinned immutable
+object is an ERROR, not a silent refresh.
+
+**Scope**: Parquet data files only. **Gate off** by default
+(`lakehouse.cross_execution_cache`).
+
+### 6.3 Qualification and denial tests (all must be green, in order)
+
+1. **Unchanged-credential revocation** (the original P0): warm
+   object+range in handle A → revoke provider access without changing
+   credentials → handle B warm-repeat must return **zero rows** (the
+   conditional request must 403). Measured before any speedup.
+2. **Single-object denial**: same, scoped to one object in a
+   multi-object scan — the denial fixture requires zero rows for that
+   object's contribution. NOTE (review): a streaming multi-object scan
+   may already have emitted authorized rows when a later object is
+   denied — the contract is per-object denial semantics, documented.
+3. **Sibling root**: a second bucket/root with byte-identical content
+   must NOT reuse (isolation domain differs).
+4. **Replacement between validation and a later miss**: object replaced
+   after the 304 validation → the later miss's If-Match must fail →
+   error (replacement of a pinned immutable object), never mixed
+   generations.
+
+### 6.4 Metrics and acceptance
+
+New storage-operation counters: `validate_gets`, `validated_reuses`,
+`invalidated_discards`, `auth_failures`. Acceptance on ds3 (after all
+6.3 tests): warm repeat with valid credentials — `range_gets` for
+repeat statements collapses toward 0, `validate_gets` = distinct
+objects, p50 approaching the pre-#100 warm numbers; gate off
+reproduces today's numbers exactly.
+
+## 7. Next mergeable increment (review framing)
+
+The next MERGEABLE increment is: the #106 fixture fix (exact aggregate
+2001000 for sum(1..2000); reset tested in the same backend after a
+nonzero reading), accurate storage-operation counter labels (narrowed
+claims), and a verified same-backend rebaseline (q1/q9/q10 receipts
+per §4). Transport pooling (§5.1) and range coalescing (§5.2) are then
+reviewed as independent changes against that baseline. Slice D (§6)
+waits on the §6.1 qualification protocol and the §6.3 test ladder.
+
+## 8. Review questions (for Codex, v1 — dispositioned)
+
+1. Pooled transport authority — RESOLVED by review: pooling goes
+   BELOW the signer (§5.1); the client's credential provider is never
+   shared.
+2. Coalescing defaults — RESOLVED: zero gap and gate-off ship first
+   (§5.2); 64KiB/8MiB are sweep points on their own budget.
+3. Conditional-GET semantics — RESOLVED into §6.1 P0: precondition is
+   evaluated before Range (304 for the object), but the exact provider
+   build/encryption/credential path must be qualified with a bounded
+   nonempty-range probe before any reuse trusts a 304.
+4. Epoch binding — INCORPORATED into §6.2: execution permission binds
+   role+grant, table UUID, exact snapshot ID, schema/delete plan; the
+   validator binds byte identity; If-Match protects later misses.
+5. Read-ahead interaction — INCORPORATED into §5.2: one owner for
+   read-ahead; it feeds the merge set.
 
 ## 8. Non-goals
 
