@@ -193,13 +193,10 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
 }
 
-/// Process-global provider-origin attribution (spec 15 §6.3a, step 1:
-/// statement total + independent origin counts). Counted at the ORIGIN —
-/// above the block cache — so the numbers are true provider-side request
-/// and byte totals regardless of cache hits, with no per-scan interval
-/// overlap. HEADs (`stat_len`), whole-object GETs (`get_bytes`: the
-/// metadata/manifest path), ranged GETs (`get_range`: the data path) and
-/// bounded streams (reconciliation) are counted independently.
+/// Process-local storage-operation counters for serial diagnostics.
+/// Completed HEADs, whole-object/REST loads and range reads are counted
+/// separately. Bounded streams count logical opens and consumed bytes,
+/// including partial bodies. An independent recorder observes wire attempts.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginCounters {
     pub head_gets: u64,

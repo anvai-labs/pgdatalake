@@ -5,36 +5,48 @@ One LIVE connection per experimental arm: the block cache and the
 storage-operation counters are per-backend, so every sample, reset and
 counter read runs on the same backend, whose pg_backend_pid() is
 recorded per sample. Arms are paired cache-on/off, alternating per
-sample. Each sample: reset origin counters, wall-time the query, exact
-result digest (md5 of the returned rows' repr) — a digest mismatch FAILS
-the run — then the origin counters. Raw timings, plans, pins and
-effective settings are preserved verbatim in the receipts JSON.
+sample. Each sample records storage-operation counters, elapsed time,
+and a duplicate-preserving result digest. Any disagreement within or
+across cache modes fails the run. This exploratory runner does not
+verify snapshot or package provenance against an independent oracle.
 Reports median and range (min-max) per arm; percentile claims need
 more samples.
 """
 
-import hashlib
 import json
 import os
 import statistics
 import sys
 import time
 
-import psycopg2
+from pinned_receipt import result_digest
 
 QUERIES = {"q1": "query1.sql", "q9": "query9.sql", "q10": "query10.sql"}
+ORIGIN_FIELDS = ("head_gets", "whole_gets", "whole_bytes", "range_gets",
+                 "range_bytes", "stream_gets", "stream_bytes")
+
+
+def verify_paired_results(query, samples):
+    if {sample["mode"] for sample in samples} != {"off", "on"}:
+        raise ValueError(f"{query}: expected both cache modes")
+    if len({(sample["rows"], sample["digest"]) for sample in samples}) != 1:
+        raise ValueError(f"{query}: result count or digest mismatch across samples")
 
 
 def main():
+    import psycopg2
+
     dsn = os.environ.get("DSN", "dbname=smoke host=/tmp port=5595 user=vsingh")
     samples = int(os.environ.get("SAMPLES", "3"))
+    if samples < 1:
+        raise SystemExit("SAMPLES must be positive")
     qdir = os.environ.get("QUERY_DIR", "scripts/perf/tpcds/queries")
     which = sys.argv[1:] or list(QUERIES)
 
     conn = psycopg2.connect(dsn)
     conn.autocommit = True
     cur = conn.cursor()
-    receipts = {"arms": []}
+    receipts = {"qualification": "exploratory", "arms": []}
 
     for q in which:
         with open(os.path.join(qdir, QUERIES[q])) as f:
@@ -47,7 +59,7 @@ def main():
                "plan_text": plan_text}
         cur.execute("SELECT lakehouse.origin_stats_reset()")
         for i in range(samples):
-            for mode in ("off", "on"):
+            for mode in (("off", "on") if i % 2 == 0 else ("on", "off")):
                 cur.execute("SET lakehouse.cache_enabled = %s", (mode,))
                 cur.execute("SELECT lakehouse.origin_stats_reset()")
                 cur.execute("SELECT pg_backend_pid()")
@@ -58,26 +70,15 @@ def main():
                 cur.execute(query_sql)
                 rows = cur.fetchall()
                 wall = time.perf_counter() - t0
-                digest = hashlib.md5(repr(rows).encode()).hexdigest()[:12]
+                count, digest = result_digest(rows)
                 arm["samples"].append({"mode": mode, "run": i,
-                                       "wall_s": round(wall, 3),
+                                       "wall_s": wall,
                                        "digest": digest,
-                                       "rows": len(rows)})
-                cur.execute("SELECT head_gets, whole_gets, whole_bytes, "
-                            "range_gets, range_bytes "
-                            "FROM lakehouse.origin_stats()")
-                arm["samples"][-1]["origin"] = dict(zip(
-                    ("head_gets", "whole_gets", "whole_bytes",
-                     "range_gets", "range_bytes"),
-                    cur.fetchone()))
+                                       "rows": count})
+                cur.execute("SELECT " + ", ".join(ORIGIN_FIELDS) + " FROM lakehouse.origin_stats()")
+                arm["samples"][-1]["origin"] = dict(zip(ORIGIN_FIELDS, cur.fetchone()))
 
-        # per-arm checks
-        for mode in ("off", "on"):
-            ds = {s["digest"] for s in arm["samples"] if s["mode"] == mode}
-            if len(ds) != 1:
-                raise SystemExit(f"{q} [{mode}]: digest mismatch across "
-                                 f"samples: {ds} — correctness event, "
-                                 f"not a data point")
+        verify_paired_results(q, arm["samples"])
         arm["backend_pids"] = sorted(arm["backend_pids"])
         if len(arm["backend_pids"]) != 1:
             raise SystemExit(f"{q}: backend changed mid-arm: "

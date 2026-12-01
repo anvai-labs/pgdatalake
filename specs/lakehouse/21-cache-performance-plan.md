@@ -101,9 +101,11 @@ timeline
 process-global counters incremented at the four provider-call origins
 in `storage.rs` — `stat_len` (HEADs), `get_bytes` (whole-object GETs +
 response bytes), `get_range` (ranged GETs + response bytes),
-`stream_bounded` (bounded streams + bytes). Failed calls do not count.
-Counted above the block cache, so cache hits cannot hide origin traffic
-and misses cannot double it. FFI: `pg_datalake_core_origin_stats{,_reset}`.
+`stream_bounded` (bounded open attempts and bytes consumed, including
+partial bodies). The first three buckets count completed operations.
+The whole-object bucket also includes REST catalog loads. Counters are
+recorded above the block cache. Measure attempts, retries and billing
+with an independent recorder. FFI: `pg_datalake_core_origin_stats{,_reset}`.
 EXPLAIN per-scan cache lines relabeled "backend-wide since scan begin"
 with a scope-note property pointing at `origin_stats()`.
 
@@ -144,8 +146,10 @@ profile to compare optimizations.
   the storage-operation counters are per-backend, so a subprocess psql
   per call is invalid. The arm records `pg_backend_pid()` and that PID
   must be identical for every sample.
-- Explicit pins recorded: dataset verification (row counts), engine
-  version, effective `lakehouse.cache_enabled` and related GUCs per arm.
+- The script produces exploratory on/off receipts. A qualified run
+  separately verifies the dataset, each snapshot and attachment, the
+  package, the independent result oracle, and the effective settings.
+  Use the [pinned receipt contract](../../scripts/perf/README.md#pinned-qualification-for-q1q3).
 - **Paired cache-on/off runs alternate** within the same arm structure
   so drift affects both arms equally.
 - **Exact result digest per sample; the run FAILS on a mismatch** (a
@@ -195,12 +199,11 @@ These are the baseline every later slice is judged against.
 - **Projection fix effect** (separate commit, planner-side): range GETs
   q1 837→171, q9 59,043→4,628, q10 14,585→1,767; bytes 18.5MB→3.1MB,
   1.18GB→85.8MB, 273.5MB→12.8MB; wall 12.6→3.4s, 839→68s, 229→37s.
-  Every query now BEATS its pre-#100 warm baseline (q9 68s vs 114.3s;
-  q10 36.6s vs 52.2s; q1 3.4s vs 2.3s remains the coalescing target).
-- **Pooling effect**: statistically neutral on this loopback profile
-  (connection setup is trivial locally) — digests identical, request
-  counts identical. Its benefit is expected on remote/TLS endpoints;
-  measure there before claiming anything.
+  q9 and q10 beat their pre-#100 warm baselines. q1 still took 3.4s
+  compared with the historical warm 2.3s.
+- **Pooling effect**: the loopback samples showed similar timings,
+  identical digests and identical logical operation counts. Measure
+  remote and TLS profiles independently.
 - Note: the §4 table above is the PRE-projection-fix baseline and is
   retained as historical; the §4.1 numbers supersede it as the current
   judging baseline for slices C.2/D.
@@ -466,133 +469,52 @@ waits on the §6.1 qualification protocol and the §6.3 test ladder.
 - Page-index/bloom work (spec 15 §6.3a Layer 2a) — independent slice.
 
 
-## 10. S3 request cost per query (from the §4.1 origin receipts)
+## 10. Range-request cost sensitivity per query
 
-**Deployment assumption (binding for this guidance): S3 Standard +
-S3 Gateway VPC endpoint, same region.** Gateway endpoints deliver
-provider traffic without NAT/IGW, so DATA TRANSFER IS $0 — only the
-request charges below apply. GET/HEAD $0.0004/1,000 requests (AWS S3
-standard us-east-1); request counts map 1:1 from the
-storage-operation counters. (Self-hosted Garage: request charges are
-also $0; the counters still predict the AWS bill if the same layout
-is pointed at S3.)
+Apply a dated provider, region and storage-class price to separately
+classified billable attempts. The same-region S3 gateway endpoint can
+avoid a NAT path and has no additional endpoint charge. Compute, storage,
+other transfer, and applicable retrieval or encryption charges are
+separate line items. [AWS S3 pricing](https://aws.amazon.com/s3/pricing/) ·
+[S3 gateway endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html)
 
-### 10.1 New head (projection fix + pooling)
+The table shows only successful logical ranged reads at the illustrative
+input of $0.0004 per 1,000 requests. Multiply the measured count per
+execution by $0.0004 to estimate this component for 1,000 executions.
+Mixed whole-object counts include REST traffic and cannot price S3 GETs.
+Retries and failed attempts require wire-level measurement and provider
+billing rules. Coalescing and validated reuse require their own receipts.
 
-| query | requests/exec | request cost/exec | /1,000 execs |
-|---|---|---|---|
-| q1 | 853 | $0.00034 | $0.34 |
-| q9 | 4,772 | $0.00191 | $1.91 |
-| q10 | 1,819 | $0.00073 | $0.73 |
+| Query | Previous range reads | After projection | Illustrative range component for 1,000 executions |
+|---|---:|---:|---:|
+| q1 | 837 | 171 | $0.33 → $0.07 |
+| q9 | 59,043 | 4,628 | $23.62 → $1.85 |
+| q10 | 14,585 | 1,767 | $5.83 → $0.71 |
 
-### 10.2 Old baseline (cache broken, pre-projection-fix) — what almost shipped
+## 11. Placement and sizing hypotheses
 
-| query | requests/exec | request cost/exec | /1,000 execs |
-|---|---|---|---|
-| q1 | 849 | $0.00034 | $0.34 |
-| q9 | 59,187 | $0.0237 | **$23.67** |
-| q10 | 14,637 | $0.0059 | $5.85 |
+The measured loopback profile gives request counts, response bytes and
+elapsed wall time. Use per-phase timing and an independent HTTP recorder
+to estimate the contribution of request latency, data transfer, decode,
+and PostgreSQL operators. Average elapsed time divided by request count
+includes all phases and uncontrolled overlap.
 
-```mermaid
-xychart-beta
-    title "S3 request cost per 1,000 executions (USD)"
-    x-axis ["q1", "q9", "q10"]
-    y-axis "USD" 0 --> 25
-    bar [0.34, 23.67, 5.85]
-    bar [0.34, 1.91, 0.73]
-```
-(First series = old cache-broken baseline; second = new head.)
+| Placement | Qualification |
+|---|---|
+| Same-region object storage | Pair range GET and response-byte counts with provider latency, correct results, and the billable operation classes. An S3 gateway endpoint can remove the NAT route in the same Region. |
+| Local data | Measure data placement, cache state, restart behavior and replacement availability. The i4i.2xlarge candidate has 8 vCPU, 64 GiB and 1,875 GB instance SSD. |
+| Larger reader or reader pool | Use warm and cold runs and vary capacity independently from the object layout. Report useful throughput, queues, per-query RSS and spill. A measured bottleneck determines whether to change memory, network or reader count. |
 
-Takeaways: (1) with transfer at $0 the REQUEST COUNT is the entire
-bill — the projection fix cut q9's 1,000-execution request cost
-12.4x ($23.67 -> $1.91); (2) slice C.2 (coalescing) cuts the count
-~10x more (~$1.91 -> ~$0.2 for q9); (3) slice D (cross-execution
-reuse behind a provider-validated conditional GET) cuts it toward
-zero for warm repeats; (4) a full TPC-DS 99-query sweep compounds
-this linearly — request hygiene is the cost lever.
-
-## 11. Instance sizing guidance (prescriptive, SF1 -> SF10+)
-
-### 11.1 The measured workload shape decides the class
-
-Per-execution provider profile on the new head: q1 171 GETs / 3.1MB
-(avg 18.1KB/GET), q9 4,628 GETs / 85.8MB (18.5KB/GET), q10 1,767 /
-12.8MB; q9 amortizes to ~14.7ms per GET. **SF1 is REQUEST-LATENCY and
-request-RATE bound — not bandwidth bound.** The full SF1 dataset is
-~300MB and fits in RAM; a full 99-query sweep fetches only ~5GB.
-
-### 11.1.1 Placement decision tree
-
-```mermaid
-flowchart TD
-    START["Where does the data live?"] --> S3G["S3 + Gateway VPC endpoint<br/>(transfer $0, ~1-2ms/GET)"]
-    START --> NV["local NVMe (i4i / i7ie)<br/>~0.1ms/GET, zero provider requests"]
-    START --> EBS["EBS gp3<br/>~1ms/GET, controllable IOPS"]
-    S3G --> Q{"SF1 dataset (300MB)<br/>fits in RAM?"}
-    Q -->|yes| R["r7g / m7i 2xl<br/>cache absorbs dataset<br/>warm runs skip the provider"]
-    Q -->|no, SF10+| RATE["request rate ~5.5k GET/s<br/>per prefix binds"]
-    RATE --> COAL["coalesce first (C.2)"]
-    COAL --> FAN["multi-prefix layout +<br/>2-4 midsize nodes"]
-```
-
-### 11.2 Instance-class comparison
-
-- r6i/r7g/r7i (memory-optimized, 8GB/vCPU): the whole dataset fits in
-  the block cache + shared_buffers at 2xl — warm executions stop
-  touching the provider entirely. BEST for the S3-architected profile.
-- m6i/m7i (general, 4GB/vCPU): also fits at 2xl+ (m7i.2xl = 32GB) and
-  leaves room for DW-style workloads. GOOD.
-- c6i/c7g (compute, 2GB/vCPU): cache does not fit -> thrash ->
-  re-fetches -> recreates the request storm. SKIP for scans.
-- i4i/i7ie (local NVMe): place the data ON the instance — ~0.1ms/GET
-  and zero provider requests; fastest path and the natural home for
-  compaction-as-a-service writes; requires data placement.
-
-### 11.3 Bandwidth: single box vs fan-out
-
-SF1 moves ~5GB per sweep and any 6/7-gen Nitro ENA at 2xl+ provides
-10-25Gbps (100x the need) — high-bandwidth classes (m7gn/c7gn,
-200-400Gbps) and multi-node round-robin buy NOTHING at SF1. The
-binding constraint is S3 request rate (~5,500 GET/s per prefix) and
-per-GET latency. At SF10+ GET counts scale ~10x: coalescing (slice C)
-is the first remedy, multi-prefix object layout + 2-4 midsize nodes
-the second. Round-robin small machines before buying a giant
-high-bandwidth node only when both GET hygiene and prefix layout are
-in place.
-
-### 11.4 ENI / networking notes
-
-- ENA on 6/7-gen Nitro: 10-25Gbps at 2xl-4xl — already ~100x SF1 need.
-- S3 Gateway VPC endpoint: REQUIRED — $0 data transfer, no NAT/IGW,
-  ~1-2ms/GET. (NAT gateway would bill $0.045/GB — the hidden cost.)
-- EFA: HPC/rdma, irrelevant for S3 scans.
-- Placement groups: inter-node only; SF1 is single-node.
-
-### 11.5 Prescription
-
-PRIMARY (S3-architected, one box):
-  m7i.2xl (8 vCPU / 32GB) or r7g.2xl (8 / 16)
-  + S3 Gateway VPC endpoint (same region)
-  + lakehouse.cache_max_bytes >= 1GB (up from the 256MB default)
-  + shared_buffers 4-6GB, work_mem 256-512MB (q9 hashes)
-  + slice C.2 coalescing once reviewed (q9 4.6k GETs -> ~10x fewer)
-  -> full-sweep estimate: minutes-class wall, <$0.05 S3 spend per run.
-
-FASTEST (data locality): i4i.2xl (4 / 32 / 1.25TB NVMe) with the
-store on NVMe; S3 gateway only for cold loads.
-
-SCALE-OUT (SF10+ only): 2-4 x m7i.4xl/r7g.4xl round-robin +
-multi-prefix layout + coalescing ON — decide after SF10 receipts.
-
-### 11.6 To verify before locking sizes
-
-1. Full-sweep receipts (all 99 queries) to replace the per-query
-   extrapolation.
-2. Cache-residency experiment on ds3: cache_max_bytes >= dataset size
-   -> measure the storage-operation collapse (proves the r-class
-   cache-sizing argument empirically).
-3. Coalescing receipts (slice C.2).
-
+An x86 m7i.2xlarge has 8 vCPU and 32 GiB. Arm r7g.2xlarge has 8 vCPU
+and 64 GiB. Compare them only after qualifying the target architecture,
+load, memory budget and object path. A larger cache can improve reuse
+inside an authorized handle. Warm cross-execution reuse needs Slice D
+and its provider-validation evidence. Treat AWS's per-prefix read rate
+as published scaling guidance. Check observed throttles and attempts
+before changing prefix layout. [EC2 general-purpose specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html) ·
+[EC2 R7g specifications](https://aws.amazon.com/ec2/instance-types/r7g/) ·
+[EC2 I4i specifications](https://aws.amazon.com/ec2/instance-types/i4i/) ·
+[S3 request-rate guidance](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html)
 
 ## 12. Concurrency receipts (3 parallel backends, 2026-12-01)
 
@@ -647,23 +569,23 @@ xychart-beta
     bar [4628, 46280, 462800]
     bar [85, 858, 8600]
 ```
-(bar 1 = range GETs per execution; bar 2 = range MB. Linear in rows;
-the GET count is granularity-driven — coalescing breaks this line
-DOWNWARD ~10x.)
+The first series is logical ranged reads per execution and the second
+is range MB. These are linear projections. File layout, row-group access
+and coalescing can change their slope. Compare against actual SF10 receipts.
 
 ### 13.2 Cache-residency rule (the class decision)
 
 | scale | dataset | residency box |
 |---|---|---|
-| SF1 | ~300MB | r7g/m7i 2xl (16-32GB RAM) |
-| SF10 | ~3GB | r7g/m7i 2xl-4xl (16-64GB) |
+| SF1 | ~300MB | Candidate m7i.2xlarge (32 GiB) or r7g.2xlarge (64 GiB) |
+| SF10 | ~3GB | Candidate 2xlarge to 4xlarge in each family, subject to SF10 receipts |
 | SF100 | ~30GB | r7g.8xl / r7i.8xl (256GB) or i4i NVMe |
 
-Memory-optimized remains optimal at every scale because the winning
-strategy is CACHE RESIDENCY (warm executions skip the provider), and
-memory is what r-class buys. Bandwidth classes remain unjustified:
-SF100 sweep data (~300GB) crosses any ENA in minutes, while un-coalesced
-GET latency would take hours — hygiene before bandwidth.
+Memory-optimized capacity is a hypothesis for workloads with reusable
+bytes. Per-handle authority still requires fresh authorized reads across
+executions. Measure the projected working set, memory pressure, request
+rate and time spent transferring payloads at the intended scale before
+choosing memory capacity or network capacity.
 
 ### 13.3 Non-linear risk zones (what SF10 receipts must check)
 
@@ -678,7 +600,8 @@ GET latency would take hours — hygiene before bandwidth.
 
 ### 13.4 Decision procedure
 
-1. TODAY: class = r7g/m7i 2xl (SF1 receipts banked).
+1. Choose the smallest candidate that meets the SF1 admission, memory,
+   and throughput gates on the selected architecture.
 2. After slice C.2 lands: generate SF10 (pyiceberg x10, ~3GB) on ds3,
    run the paired rebaseline + sweep, verify §13.3 items.
 3. Only then commit SF100 hardware (r7g.8xl or i4i NVMe by residency)
@@ -692,15 +615,14 @@ GET latency would take hours — hygiene before bandwidth.
 on the emulation stack — aiserver1/ds3 as compute (our postgres,
 32-core, loopback Garage as the S3 stand-in, lakekeeper catalog,
 pinned SF1/SF10 fixtures) at ZERO AWS spend. Real AWS is provisioned
-ONLY for the audit benchmark (§11.5 prescribed sizing), once, with
+ONLY for the audit benchmark (§11 placement qualification), with
 the same binary, the same receipt protocol and the same gates.
 
 ### 14.1 What transfers from emulation to AWS
 
-- Every RELATIVE conclusion: A/B deltas (projection fix 12.3x, pooling
-  neutrality, coalescing's expected GET reduction, fold correctness).
-  The emulation stack's comparability is preserved by measuring both
-  arms on the identical software+hardware.
+- The test protocol and correctness oracle. Reuse the matched A/B on
+  both environments. Report measured request reductions and elapsed
+  time independently on each provider and machine shape.
 - The tooling: origin counters, rebaseline protocol (one backend,
   paired arms, digests, p50/range), gates, fixtures, mermaid receipts.
 - The correctness ladder: revocation, sibling root, generation mixing
@@ -708,50 +630,40 @@ the same binary, the same receipt protocol and the same gates.
 
 ### 14.2 What must be RE-MEASURED on AWS (never extrapolated)
 
-1. Per-GET latency: loopback (~0.1ms) becomes same-region gateway
-   (~1-2ms) — request-latency-bound conclusions shift in magnitude;
-   the DIRECTION (latency-bound, not bandwidth-bound) is expected to
-   hold but gets its own receipt.
+1. Per-attempt latency, effective throughput, and the most expensive
+   phase. Measure each at the target concurrency and route.
 2. Provider semantics: the D0 conditional-read qualification protocol
    re-runs against the real S3 build (If-None-Match x Range ordering,
    encryption modes — SSE-S3/SSE-KMS change validation behavior —
    and IAM role credentials instead of static keys).
-3. Storage medium: rotational RAID vs EBS/NVMe (or S3-only) — absolute
-   bytes/s differ; per-request overhead ratios are the transferable
-   quantity.
+3. Storage medium: measure request overhead and throughput with the
+   target object provider and any local data placement.
 4. Concurrency: no competing services on AWS; the 3-way interference
    receipts re-run at the audit sizing.
 
 ### 14.1a Shape emulation via cgroup-constrained containers (aiserver1)
 
-The host overshoots the prescribed instance shapes (32c / 30Gi vs
-m7i.2xl = 8 vCPU / 32GB). Emulate the SHAPE with cgroup-constrained
-containers on the same host, so parallel-worker scaling and memory
-pressure behave like the target instance:
+The local host has 32 logical CPUs and about 30 GiB of RAM. Use cgroups
+for resource-pressure experiments with headroom for PostgreSQL support,
+provider services and the operating system. Report the actual limits and
+observed memory pressure. These test shapes qualify local behavior.
 
-| profile | cgroup shape | emulates |
+| Lab profile | Container limit | Reference candidate |
 |---|---|---|
-| m7i.2xl | `--cpuset-cpus=0-7 --memory=32g` | 8 vCPU / 32GB |
-| r7g.2xl | `--cpuset-cpus=0-7 --memory=16g` | 8 vCPU / 16GB |
-| m7i.4xl* | `--cpuset-cpus=0-15 --memory=24g` | 16 vCPU / 24GB (memory
-  capped by the host's 30Gi — shapes above ~4xl vCPU-count are
-  emulated CPU-first, memory-shrunk; noted on every receipt) |
+| 8 CPUs / 16 GiB | `--cpuset-cpus=0-7 --memory=16g` | Reduced-memory x86 profile |
+| 8 CPUs / 24 GiB | `--cpuset-cpus=0-7 --memory=24g` | CPU-count match for m7i.2xlarge, reduced memory |
+| 16 CPUs / 24 GiB | `--cpuset-cpus=0-15 --memory=24g` | CPU-count match for m7i.4xlarge, reduced memory |
 
-- The containerized postgres joins the existing `pgdatalake_default`
-  docker network: Garage (`s3:9000`) and lakekeeper (`:8181`) resolve
-  by compose alias — no endpoint remapping needed (the recorded
-  `s3:9000` locations in the manifests resolve natively).
-- No data migration: all TPC-DS data lives in Garage/lakekeeper; the
-  container needs only the fork's postgres binaries (bind-mount
-  `~/ds-install`), a fresh datadir volume, the extension, and the
-  foreign-table DDL dumped from `smoke`.
-- Known emulation limits (stamped on every shape-emulated receipt):
-  (a) cgroup CPU quota throttles in 100ms windows — pin cpuset for
-  smoother scheduling; (b) absolute core speed is the host's Xeon
-  E5-2630L v3, not a Cascade-Lake m7i — SHAPE (count/memory) emulates,
-  ABSOLUTE speed does not; wall-time comparisons remain
-  environment-relative (env=ds3-emulation), never cross-environment;
-  (c) memory bandwidth is the host's.
+The m7i candidates use Sapphire Rapids and 32 or 64 GiB. R7g.2xlarge
+uses Graviton3 and 64 GiB. CPU instruction set, host performance,
+memory bandwidth and the provider path need verification on the target.
+[Amazon EC2 general-purpose specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html) ·
+[Amazon EC2 R7g specifications](https://aws.amazon.com/ec2/instance-types/r7g/)
+
+Reuse an existing fixture network and dataset. Record the actual CPUs,
+memory cap, concurrent services and provider route with every receipt.
+Test provider billing, network performance and the largest memory shape
+on the qualified deployment.
 
 ### 14.3 Auditability rules
 

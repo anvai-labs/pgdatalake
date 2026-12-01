@@ -67,12 +67,16 @@ def main():
                        range_gets, range_bytes,
                        stream_gets, stream_bytes
                 FROM lakehouse.origin_stats();
+                SELECT lakehouse.origin_stats_reset();
+                SELECT head_gets, whole_gets, whole_bytes,
+                       range_gets, range_bytes,
+                       stream_gets, stream_bytes
+                FROM lakehouse.origin_stats();
             """)
             lines = [l for l in out.splitlines() if "|" in l]
-            # the sum prints pipe-less ("2001000"); the only pipe line is
-            # the origin row
-            assert "2001000" in out.split(), out
-            stats = parse(lines[-1])
+            assert [line for line in out.splitlines() if line.isdigit()] == ["2001000"], out
+            assert len(lines) == 2, out
+            stats, after_reset = map(parse, lines)
 
             # every origin must have fired for one full statement:
             # HEADs open the parquet objects, whole-object GETs fetch the
@@ -83,20 +87,8 @@ def main():
             # streams are reconciliation-only: zero in a pure read path
             assert stats["stream_gets"] == 0, stats
 
-            # reset is tested in the SAME backend AFTER a nonzero
-            # reading: reset, then read the counters back with NO scan in
-            # between — they must be zero (the counters are per-backend;
-            # a separate sql() call would open a fresh backend and prove
-            # nothing).
-            out2 = sql(name, """
-                SELECT lakehouse.origin_stats_reset();
-                SELECT head_gets, whole_gets, whole_bytes,
-                       range_gets, range_bytes,
-                       stream_gets, stream_bytes
-                FROM lakehouse.origin_stats();
-            """)
-            stats2 = parse([l for l in out2.splitlines() if "|" in l][-1])
-            assert all(v == 0 for v in stats2.values()), stats2
+            # Both snapshots run in one psql backend, with no scan after reset.
+            assert all(v == 0 for v in after_reset.values()), after_reset
 
             profiled = sql(name, """
                 ALTER EXTENSION lakehouse UPDATE TO '1.27';

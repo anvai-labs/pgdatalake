@@ -1,8 +1,8 @@
 -- 1.26: provider-origin attribution counters (spec 15 §6.3a step 1).
--- True provider-side request/byte totals by origin, counted above the
--- block cache: HEADs (parquet opens), whole-object GETs (metadata),
--- ranged GETs (data), bounded streams (reconciliation). Statement
--- attribution: reset before, snapshot after.
+-- Backend-local logical operation and byte counters. Whole GETs include
+-- REST catalog loads. Bounded streams count attempts and consumed bytes.
+-- Use an independent recorder for HTTP attempts. For a serial statement,
+-- reset before execution and read the counters afterward in the same backend.
 
 CREATE TYPE lakehouse.origin_stats AS (
 	head_gets bigint,

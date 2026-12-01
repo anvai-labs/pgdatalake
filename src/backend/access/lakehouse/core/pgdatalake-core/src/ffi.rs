@@ -1710,8 +1710,8 @@ pub unsafe extern "C" fn pg_datalake_core_cache_stats(out: *mut PgDatalakeCacheS
     };
 }
 
-/// Provider-origin attribution counters (spec 15 §6.3a step 1): true
-/// provider-side request/byte totals by origin, above the block cache.
+/// Process-local logical storage operations and consumed bytes. Use an
+/// independent recorder for individual HTTP attempts.
 #[repr(C)]
 pub struct PgDatalakeOriginStats {
     pub head_gets: u64,
