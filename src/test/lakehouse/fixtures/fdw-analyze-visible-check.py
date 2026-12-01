@@ -69,10 +69,39 @@ def plan_offline(db, tables, offline, catalog_requests, object_requests):
             plan = json.loads(sql(db, f"EXPLAIN (FORMAT JSON) SELECT id FROM {name}"))[0]["Plan"]
             assert plan["Node Type"] == "Foreign Scan", plan
             assert plan["Plan Rows"] == evidence["catalog_rows"], (name, evidence, plan)
+            assert sql(db, f"SELECT id FROM {name} LIMIT 0") == "", name
             evidence.update(plan_rows=plan["Plan Rows"], total_cost=plan["Total Cost"])
+
+        unused = sql(db, """
+            BEGIN;
+            DROP USER MAPPING FOR CURRENT_USER SERVER lake;
+            EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM complete LIMIT 0;
+            ROLLBACK;
+        """)
+        assert json.loads(unused)[0]["Plan"]["Actual Rows"] == 0, unused
+        sql(db, """
+            BEGIN;
+            DROP USER MAPPING FOR CURRENT_USER SERVER lake;
+            SELECT id FROM complete LIMIT 1;
+        """, error="42704")
         assert not catalog_requests and not object_requests, (catalog_requests, object_requests)
     finally:
         offline.clear()
+
+
+def check_deferred_mapping(db):
+    unbound_role = f"{db}_reader"
+    observed = sql(db, f"""
+        BEGIN;
+        CREATE ROLE {unbound_role};
+        GRANT SELECT ON complete TO {unbound_role};
+        DECLARE pinned CURSOR FOR SELECT id FROM complete ORDER BY id;
+        SET LOCAL ROLE {unbound_role};
+        FETCH ALL FROM pinned;
+        RESET ROLE;
+        ROLLBACK;
+    """)
+    assert observed.splitlines() == ["10", "20", "30"], observed
 
 
 def main():
@@ -118,9 +147,12 @@ def main():
                     "fragmented": check_table(db, "fragmented", "fragmented", 4, 1, 3, 3),
                 }
                 plan_offline(db, tables, offline, catalog_requests, object_requests)
+                planning_counts = (len(catalog_requests), len(object_requests))
+                check_deferred_mapping(db)
                 print(json.dumps({"case": "fdw-analyze-visible", **tables,
-                                  "planning_catalog_requests": len(catalog_requests),
-                                  "planning_object_requests": len(object_requests),
+                                  "planning_catalog_requests": planning_counts[0],
+                                  "planning_object_requests": planning_counts[1],
+                                  "deferred_mapping_rows": [10, 20, 30],
                                   "pg": sql(db, "SHOW server_version_num")}))
         finally:
             sql("postgres", f"DROP DATABASE {db} WITH (FORCE)")

@@ -34,6 +34,11 @@ query memory context before opening the session. Normal EndForeignScan
 unregisters the callback and releases the same resources. A context reset
 after SQL error or cancellation closes the row reader before freeing the
 session. Rewind replaces the row reader and retains the selected session.
+Serial scans resolve the effective mapping and open the session on first
+tuple demand. An unused scan and an unused scan rescan stay unopened.
+The first demanded tuple admits the scan under the permission identity
+captured at executor initialization, including a cursor fetched after a
+session role change. The selected pin remains fixed on subsequent rescans.
 
 The stock and fork COUNT fixture forces a SQL projection error and
 cancellation with the ordinary row reader open, rolls back to a savepoint
@@ -84,7 +89,9 @@ four records and one position delete across three data files. The
 fixture checks exact scan counts, the ANALYZE result in pg_class and
 unforced base path cardinality on stock and fork builds. After the
 authorized reads, the catalog and object recorders refuse any new
-requests. Plain EXPLAIN must still use local statistics
-with zero requests. Record the cost and the real scan request count for
+requests. Plain EXPLAIN and LIMIT 0 must still use local statistics
+with zero requests. EXPLAIN ANALYZE LIMIT 0 also succeeds without a
+mapping. Demanding a row with the same mapping removed fails locally.
+Record the cost and the real scan request count for
 the one- and three-file controls. The physical costing slice will
 qualify which differences should affect path selection.
