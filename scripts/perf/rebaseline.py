@@ -31,7 +31,8 @@ def main():
     qdir = os.environ.get("QUERY_DIR", "scripts/perf/tpcds/queries")
     which = sys.argv[1:] or list(QUERIES)
 
-    conn = psycopg2.connect(dsn, autocommit=True)
+    conn = psycopg2.connect(dsn)
+    conn.autocommit = True
     cur = conn.cursor()
     receipts = {"arms": []}
 
@@ -49,7 +50,8 @@ def main():
             for mode in ("off", "on"):
                 cur.execute("SET lakehouse.cache_enabled = %s", (mode,))
                 cur.execute("SELECT lakehouse.origin_stats_reset()")
-                pid = cur.execute("SELECT pg_backend_pid()").fetchone()[0]
+                cur.execute("SELECT pg_backend_pid()")
+                pid = cur.fetchone()[0]
                 arm["backend_pids"].add(pid)
 
                 t0 = time.perf_counter()

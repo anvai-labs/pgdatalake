@@ -68,7 +68,9 @@ def main():
                 FROM lakehouse.origin_stats();
             """)
             lines = [l for l in out.splitlines() if "|" in l]
-            assert lines[0] == "2001000", out  # exact aggregate
+            # the sum prints pipe-less ("2001000"); the only pipe line is
+            # the origin row
+            assert "2001000" in out.split(), out
             stats = parse(lines[-1])
 
             # every origin must have fired for one full statement:
