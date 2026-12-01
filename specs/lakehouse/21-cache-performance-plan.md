@@ -592,3 +592,37 @@ multi-prefix layout + coalescing ON — decide after SF10 receipts.
    -> measure the storage-operation collapse (proves the r-class
    cache-sizing argument empirically).
 3. Coalescing receipts (slice C.2).
+
+
+## 12. Concurrency receipts (3 parallel backends, 2026-12-01)
+
+Three rebaseline arms ran SIMULTANEOUSLY (q1, q9, q10 — disjoint
+backends, each with its own per-backend cache) against the same
+Garage store on the same spindles. Server: 32c Xeon E5-2630L v3.
+
+| query | sequential p50 | concurrent p50 (3-way) | interference | scaling efficiency |
+|---|---|---|---|---|
+| q1 | 3.44s | 3.77s | +9.6% | ~91% |
+| q9 | 67.97s | 72.28s | +6.3% | ~94% |
+| q10 | 36.64s | 37.61s | +2.6% | ~97% |
+
+Origin deltas are IDENTICAL to the sequential runs (same HEAD/whole/
+range counts, same bytes): contention does not cause re-fetching, and
+the per-backend caches are independent. Server relationship: each
+backend's fetch path sat at ~30% CPU with Garage at <9% — the load is
+request-latency bound per backend, NOT CPU- or bandwidth-bound; on a
+32-core box the fetch path of several concurrent backends coexists
+with headroom. Backend-level parallelism (the planner's Parallel Hash
+Joins) composes with session-level concurrency; the per-backend cache
+means warm reuse does NOT carry across concurrent sessions (slice D's
+index is the future cross-session story).
+
+```mermaid
+xychart-beta
+    title "q9/q10/q1 wall time: sequential vs 3-way concurrent (s)"
+    x-axis ["q1", "q10", "q9"]
+    y-axis "seconds" 0 --> 80
+    bar [3.44, 36.64, 67.97]
+    bar [3.77, 37.61, 72.28]
+```
+(First series = sequential; second = concurrent.)
