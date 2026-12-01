@@ -1,0 +1,107 @@
+"""Provider-origin attribution counters (spec 15 §6.3a step 1).
+
+lakehouse.origin_stats() counts provider requests at their ORIGIN —
+above the block cache — with independent origins (HEADs for parquet
+opens, whole-object GETs for manifests/catalog, ranged GETs for data,
+bounded streams for reconciliation), so statement attribution has no
+per-scan interval overlap: reset before a statement, snapshot after.
+The block-cache counters never feed these numbers.
+"""
+
+import importlib
+import os
+from uuid import uuid4
+
+from publication_fixture import sql
+
+trino = importlib.import_module("bound-publication-restart").trino
+
+CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
+S3 = os.getenv("LH_S3", "http://localhost:9000")
+S3_AK = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
+S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("the origin-stats fixture requires Python assertions")
+    ns = "ost_" + uuid4().hex[:12]
+    name = "ost_" + uuid4().hex[:8]
+    table = f"iceberg.{ns}.events"
+    trino(f"CREATE SCHEMA iceberg.{ns}")
+    trino(f"CREATE TABLE {table} (id bigint, grp varchar) "
+          "WITH (format_version = 2)")
+    trino(f"INSERT INTO {table} "
+          "SELECT x, CAST(x % 5 AS varchar) FROM UNNEST(sequence(1, 2000)) u(x)")
+    try:
+        sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
+                        f"ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            sql(name, f"""
+                CREATE EXTENSION lakehouse;
+                ALTER EXTENSION lakehouse UPDATE TO '1.26';
+                CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
+                CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
+                    (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
+                    (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                CREATE FOREIGN TABLE events (id bigint, grp varchar) SERVER s
+                    OPTIONS (table '{ns}.events');
+            """)
+
+            def parse(ln):
+                f = [int(x) for x in ln.split("|")]
+                keys = ("head_gets", "whole_gets", "whole_bytes",
+                        "range_gets", "range_bytes", "stream_gets",
+                        "stream_bytes")
+                return dict(zip(keys, f))
+
+            # reset → scan → snapshot in ONE backend: the counters are
+            # per-backend, so separate sql() calls read zeros.
+            out = sql(name, """
+                SELECT lakehouse.origin_stats_reset();
+                SELECT sum(id) FROM events;
+                SELECT head_gets, whole_gets, whole_bytes,
+                       range_gets, range_bytes,
+                       stream_gets, stream_bytes
+                FROM lakehouse.origin_stats();
+            """)
+            lines = [l for l in out.splitlines() if "|" in l]
+            assert lines[-2] == "2000", out  # the scan's sum
+            stats = parse(lines[-1])
+
+            # every origin must have fired for one full statement:
+            # HEADs open the parquet objects, whole-object GETs fetch the
+            # manifest/catalog JSON, ranged GETs read the data.
+            assert stats["head_gets"] >= 1, stats
+            assert stats["whole_gets"] >= 1 and stats["whole_bytes"] > 0, stats
+            assert stats["range_gets"] >= 1 and stats["range_bytes"] > 0, stats
+            # streams are reconciliation-only: zero in a pure read path
+            assert stats["stream_gets"] == 0, stats
+
+            # reset isolates statements: after a plain-table scan (no
+            # provider I/O) the counters must stay where they were reset
+            out2 = sql(name, """
+                SELECT lakehouse.origin_stats_reset();
+                SELECT count(*) FROM (SELECT 1) t;
+                SELECT head_gets, whole_gets, whole_bytes,
+                       range_gets, range_bytes,
+                       stream_gets, stream_bytes
+                FROM lakehouse.origin_stats();
+            """)
+            stats2 = parse([l for l in out2.splitlines() if "|" in l][-1])
+            assert stats2 == {k: 0 for k in stats2}, stats2
+
+            print(f'{{"case": "origin-stats", "head_gets": {stats["head_gets"]}, '
+                  f'"whole_gets": {stats["whole_gets"]}, '
+                  f'"range_gets": {stats["range_gets"]}, '
+                  f'"range_bytes": {stats["range_bytes"]}}}',
+                  flush=True)
+        finally:
+            sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
+    finally:
+        trino(f"DROP TABLE IF EXISTS {table}; DROP SCHEMA iceberg.{ns}")
+
+
+if __name__ == "__main__":
+    main()

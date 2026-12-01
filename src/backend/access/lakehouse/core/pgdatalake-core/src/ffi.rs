@@ -1707,6 +1707,49 @@ pub unsafe extern "C" fn pg_datalake_core_cache_stats(out: *mut PgDatalakeCacheS
     };
 }
 
+/// Provider-origin attribution counters (spec 15 §6.3a step 1): true
+/// provider-side request/byte totals by origin, above the block cache.
+#[repr(C)]
+pub struct PgDatalakeOriginStats {
+    pub head_gets: u64,
+    pub whole_gets: u64,
+    pub whole_bytes: u64,
+    pub range_gets: u64,
+    pub range_bytes: u64,
+    pub stream_gets: u64,
+    pub stream_bytes: u64,
+}
+
+/// C signature: `void pg_datalake_core_origin_stats(PgDatalakeOriginStats *out)`
+///
+/// # Safety
+/// `out` may be NULL (no-op); otherwise a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_origin_stats(out: *mut PgDatalakeOriginStats) {
+    if out.is_null() {
+        return;
+    }
+    let s = crate::storage::origin_snapshot();
+    *out = PgDatalakeOriginStats {
+        head_gets: s.head_gets,
+        whole_gets: s.whole_gets,
+        whole_bytes: s.whole_bytes,
+        range_gets: s.range_gets,
+        range_bytes: s.range_bytes,
+        stream_gets: s.stream_gets,
+        stream_bytes: s.stream_bytes,
+    };
+}
+
+/// C signature: `void pg_datalake_core_origin_stats_reset(void)`
+///
+/// # Safety
+/// Always safe.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_origin_stats_reset() {
+    crate::storage::origin_reset();
+}
+
 /// Runtime measurement gate (spec 15 §6.3a): false = pass-through reads
 /// (no cache fills, no counter updates). C mirrors
 /// `lakehouse.cache_enabled` here per statement.
