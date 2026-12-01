@@ -722,6 +722,37 @@ the same binary, the same receipt protocol and the same gates.
 4. Concurrency: no competing services on AWS; the 3-way interference
    receipts re-run at the audit sizing.
 
+### 14.1a Shape emulation via cgroup-constrained containers (aiserver1)
+
+The host overshoots the prescribed instance shapes (32c / 30Gi vs
+m7i.2xl = 8 vCPU / 32GB). Emulate the SHAPE with cgroup-constrained
+containers on the same host, so parallel-worker scaling and memory
+pressure behave like the target instance:
+
+| profile | cgroup shape | emulates |
+|---|---|---|
+| m7i.2xl | `--cpuset-cpus=0-7 --memory=32g` | 8 vCPU / 32GB |
+| r7g.2xl | `--cpuset-cpus=0-7 --memory=16g` | 8 vCPU / 16GB |
+| m7i.4xl* | `--cpuset-cpus=0-15 --memory=24g` | 16 vCPU / 24GB (memory
+  capped by the host's 30Gi — shapes above ~4xl vCPU-count are
+  emulated CPU-first, memory-shrunk; noted on every receipt) |
+
+- The containerized postgres joins the existing `pgdatalake_default`
+  docker network: Garage (`s3:9000`) and lakekeeper (`:8181`) resolve
+  by compose alias — no endpoint remapping needed (the recorded
+  `s3:9000` locations in the manifests resolve natively).
+- No data migration: all TPC-DS data lives in Garage/lakekeeper; the
+  container needs only the fork's postgres binaries (bind-mount
+  `~/ds-install`), a fresh datadir volume, the extension, and the
+  foreign-table DDL dumped from `smoke`.
+- Known emulation limits (stamped on every shape-emulated receipt):
+  (a) cgroup CPU quota throttles in 100ms windows — pin cpuset for
+  smoother scheduling; (b) absolute core speed is the host's Xeon
+  E5-2630L v3, not a Cascade-Lake m7i — SHAPE (count/memory) emulates,
+  ABSOLUTE speed does not; wall-time comparisons remain
+  environment-relative (env=ds3-emulation), never cross-environment;
+  (c) memory bandwidth is the host's.
+
 ### 14.3 Auditability rules
 
 - EVERY receipt in this spec is labeled with its environment
