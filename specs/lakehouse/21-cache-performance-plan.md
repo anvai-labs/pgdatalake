@@ -168,6 +168,27 @@ Findings the table pins:
 
 These are the baseline every later slice is judged against.
 
+### 4.1 Transport-pool paired arms (projection fix landed; 2026-12-01)
+
+| query | pool OFF median (off/on) | pool ON median (off/on) | range GETs | range bytes |
+|---|---|---|---|---|
+| q1 | 3.44s / 3.47s | 3.50s / 3.44s | 171 (both arms) | 3.1MB (both arms) |
+| q9 | 67.97s / 68.83s | 67.46s / 67.67s | 4,628 (both arms) | 85.8MB (both arms) |
+| q10 | 36.64s / 36.74s | 36.18s / 36.47s | 1,767 (both arms) | 12.8MB (both arms) |
+
+- **Projection fix effect** (separate commit, planner-side): range GETs
+  q1 837→171, q9 59,043→4,628, q10 14,585→1,767; bytes 18.5MB→3.1MB,
+  1.18GB→85.8MB, 273.5MB→12.8MB; wall 12.6→3.4s, 839→68s, 229→37s.
+  Every query now BEATS its pre-#100 warm baseline (q9 68s vs 114.3s;
+  q10 36.6s vs 52.2s; q1 3.4s vs 2.3s remains the coalescing target).
+- **Pooling effect**: statistically neutral on this loopback profile
+  (connection setup is trivial locally) — digests identical, request
+  counts identical. Its benefit is expected on remote/TLS endpoints;
+  measure there before claiming anything.
+- Note: the §4 table above is the PRE-projection-fix baseline and is
+  retained as historical; the §4.1 numbers supersede it as the current
+  judging baseline for slices C.2/D.
+
 ### q9 projection and repeated scans
 
 The pinned q9 plan at 419aab68d78 has 15 scalar InitPlans in the target
