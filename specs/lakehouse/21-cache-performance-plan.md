@@ -400,7 +400,7 @@ waits on the §6.1 qualification protocol and the §6.3 test ladder.
 5. Read-ahead interaction — INCORPORATED into §5.2: one owner for
    read-ahead; it feeds the merge set.
 
-## 8. Non-goals
+## 9. Non-goals
 
 - Disk-backed cache, cross-backend sharing (per-backend cache stays;
   §6.2's independently-approved-epoch requirement still applies).
