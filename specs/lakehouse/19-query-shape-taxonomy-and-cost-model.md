@@ -221,6 +221,24 @@ Matcher categories decide; no model. Every current behavior stays in this lane u
 ### 6.2 L1 — parametric cost model
 Closed-form cost functions per variant, coefficients fitted by regression on the telemetry dataset: e.g. `cost_pullup ≈ a·M_group + b·N_probe + c·scan`, `cost_subplan ≈ N·(d·M + e)`; choose the cheaper. Inspectable, printable in EXPLAIN, and the reference implementation for L2.
 
+For an Iceberg scan, estimate rows emitted, selected compressed bytes,
+origin operations by kind, and local decode and recheck work separately.
+Use the remote projection and pinned file and row-group statistics when
+available. Model cold and qualified warm reads separately and use a
+conservative estimate when the pin or its statistics are unknown. Keep
+latency in PostgreSQL planner cost units and report estimated provider
+charges separately. Fit latency coefficients from execution telemetry.
+Plan from local statistics without making catalog or object requests.
+
+For repeated reads, compare the estimated cost of independent scans with
+any proven shared-scan alternative. Include startup, local materialization
+and spill, rescans, and expected demand for each branch. A single selective
+branch or early LIMIT can favor independent scans. The q9 experiment in
+[spec 21](21-cache-performance-plan.md#q9-projection-and-repeated-scans)
+demonstrates a candidate for testing. Stock FDW and the managed cut each
+need qualification of their own eligibility and snapshot semantics before
+the candidate is available to a selector.
+
 ### 6.3 L2 — ONNX-compiled variant selector in the hot path
 The decision runs in `lakehouse_count_exec_planner` between matcher pass and standard_planner — ONCE per statement at plan time, never per row. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
 

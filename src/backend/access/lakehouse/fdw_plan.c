@@ -813,8 +813,14 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 
 	/* unwrap RestrictInfos first: TranslateQual wants plain Exprs */
 	scan_clauses = extract_actual_clauses(scan_clauses, false);
-	pull_varattnos((Node *) baserel->reltarget->exprs, baserel->relid, &used_attrs);
-	pull_varattnos((Node *) tlist, baserel->relid, &used_attrs);
+
+	/*
+	 * Core may supply a physical tlist with every column to avoid an executor
+	 * projection. Remote reads need the relation's path target and local
+	 * quals. Retain the core tlist and leave its unused slots null.
+	 */
+	pull_varattnos((Node *) best_path->path.pathtarget->exprs, baserel->relid,
+				   &used_attrs);
 	pull_varattnos((Node *) scan_clauses, baserel->relid, &used_attrs);
 
 	/*

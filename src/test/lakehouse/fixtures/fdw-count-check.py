@@ -141,6 +141,25 @@ def check_scan_measurement_settings(db):
     print(f"Plain-scan block cache counters {counters}", flush=True)
 
 
+def check_aggregate_projection(db, pin):
+    sql(db, f"""
+        CREATE FOREIGN TABLE wide_rows (id bigint, seq integer) SERVER lake
+          OPTIONS (table '{db}.events', snapshot_id '{pin}');
+    """)
+    query = "SELECT sum(id) FROM wide_rows WHERE id >= 20"
+    plan = json.loads(sql(db, f"EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {query}"))[0]["Plan"]
+    scan = plan["Plans"][0]
+    assert scan["Node Type"] == "Foreign Scan" and scan["Actual Rows"] == 3, scan
+    assert json.loads(scan["Projection"]) == ["id"], scan
+    rows = sql(db, f"""
+        {query};
+        SELECT sum(id) FROM wide_rows WHERE seq IN (2, 4);
+        SELECT to_jsonb(w) FROM wide_rows w WHERE id = 10;
+    """).splitlines()
+    assert rows[:2] == ["70", "50"] and json.loads(rows[2]) == {"id": 10, "seq": 1}, rows
+    print(f"Aggregate projection at {pin}: only id; local qual and whole-row controls passed", flush=True)
+
+
 def check_read_transport_pool(db, pin):
     requests = []
 
@@ -353,6 +372,7 @@ def main():
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
             check_scan_measurement_settings(db)
+            check_aggregate_projection(db, parent)
             check_read_transport_pool(db, parent)
             check_scan_abort_cleanup(db)
             # Keep the PG session and generic plan alive across a real external commit.

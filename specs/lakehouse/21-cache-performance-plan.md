@@ -168,6 +168,34 @@ Findings the table pins:
 
 These are the baseline every later slice is judged against.
 
+### q9 projection and repeated scans
+
+The pinned q9 plan at 419aab68d78 has 15 scalar InitPlans in the target
+list. Each of the five surviving CASE expressions runs its COUNT and one
+AVG branch, opening all eight store_sales objects ten times. The ten
+observed fact scans pruned zero files. A representative AVG passes the
+two quantity bounds to the reader, but its FDW projection included all
+23 attributes. Pruning off and on each issued 5,904 range reads for
+117,877,462 bytes at the same pin and returned the same value.
+
+Use the base relation's required target expressions plus local quals to
+form the remote read set. PostgreSQL may supply a physical target list
+containing every attribute for executor tuple layout. Keep that layout
+and its unused slots null. Preserve whole-row requests and retain columns
+needed by local filters. Qualify an aggregate with a narrow projection
+through both stock and fork entry points before measuring origin savings.
+
+A separate, manually authored prototype uses one materialized projection
+for the original CASE branches. On the same reason and store_sales pins,
+one sample returned digest c46fa1f58533 in 24.365 seconds with 929 range
+reads and 25,372,268 range bytes. The original profile returned the same
+digest in 816.427 seconds with 59,043 range reads and 1,178,775,890 range
+bytes. This prototype changes both source scan count and remote
+projection. Compare the projection fix alone on the original SQL to
+price each improvement. A production scan-sharing rule needs separate
+proof for lazy CASE branches, effectful expressions, permissions, pin
+identity, and local spill cost. Qualify the managed cut independently.
+
 ## 5. Slice C (step 2): reduce repeated work WITHIN one authorized execution
 
 Two independent mechanisms; both must preserve I1–I4.
