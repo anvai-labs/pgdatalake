@@ -684,3 +684,54 @@ GET latency would take hours — hygiene before bandwidth.
 3. Only then commit SF100 hardware (r7g.8xl or i4i NVMe by residency)
    and re-tune: block cache = dataset size, shared_buffers/work_mem
    per SF10 join scale, parallel workers per vCPU.
+
+
+## 14. Emulation-first doctrine (aiserver1/ds3 -> AWS audit)
+
+**Binding policy**: all trial, error, tuning and A/B measurement runs
+on the emulation stack — aiserver1/ds3 as compute (our postgres,
+32-core, loopback Garage as the S3 stand-in, lakekeeper catalog,
+pinned SF1/SF10 fixtures) at ZERO AWS spend. Real AWS is provisioned
+ONLY for the audit benchmark (§11.5 prescribed sizing), once, with
+the same binary, the same receipt protocol and the same gates.
+
+### 14.1 What transfers from emulation to AWS
+
+- Every RELATIVE conclusion: A/B deltas (projection fix 12.3x, pooling
+  neutrality, coalescing's expected GET reduction, fold correctness).
+  The emulation stack's comparability is preserved by measuring both
+  arms on the identical software+hardware.
+- The tooling: origin counters, rebaseline protocol (one backend,
+  paired arms, digests, p50/range), gates, fixtures, mermaid receipts.
+- The correctness ladder: revocation, sibling root, generation mixing
+  (re-run on AWS too — see 14.2).
+
+### 14.2 What must be RE-MEASURED on AWS (never extrapolated)
+
+1. Per-GET latency: loopback (~0.1ms) becomes same-region gateway
+   (~1-2ms) — request-latency-bound conclusions shift in magnitude;
+   the DIRECTION (latency-bound, not bandwidth-bound) is expected to
+   hold but gets its own receipt.
+2. Provider semantics: the D0 conditional-read qualification protocol
+   re-runs against the real S3 build (If-None-Match x Range ordering,
+   encryption modes — SSE-S3/SSE-KMS change validation behavior —
+   and IAM role credentials instead of static keys).
+3. Storage medium: rotational RAID vs EBS/NVMe (or S3-only) — absolute
+   bytes/s differ; per-request overhead ratios are the transferable
+   quantity.
+4. Concurrency: no competing services on AWS; the 3-way interference
+   receipts re-run at the audit sizing.
+
+### 14.3 Auditability rules
+
+- EVERY receipt in this spec is labeled with its environment
+  (`env=ds3-emulation` until an AWS audit run exists, then
+  `env=aws-audit`); emulation numbers are never presented as AWS
+  numbers.
+- The AWS audit run re-executes the SAME rebaseline + ladder and
+  produces the same receipt JSON schema, so the two environments are
+  diffable row-for-row.
+- AWS spend control: the audit run is bounded (prescribed sizing,
+  single region, S3 Standard via Gateway endpoint, sweep-sized
+  request volume per §10) — the §10/§13 tables ARE the pre-flight
+  cost estimate for that run.
