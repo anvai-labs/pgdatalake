@@ -72,8 +72,10 @@ physical work from the admitted manifest. Each data file contributes
 its recorded byte size rounded up to a PostgreSQL block. The sum is
 capped at `INT_MAX` and floored at the existing estimate of one page
 per 100 physical records, with a minimum of one page. A floating head,
-a scoped binding, or any missing or nonpositive file size uses the
-existing estimate. This adds no provider operations to ANALYZE.
+a scoped binding, or a nonpositive decoded file size uses the existing
+estimate. A manifest missing the required file-size field fails decoding
+before ANALYZE can estimate pages. Page estimation adds no provider
+operations to ANALYZE.
 `pg_class.relpages` remains a table-level advisory estimate. Planning
 uses it locally. A later attachment change or statement-level pin
 override can use an older estimate. It confers no scan authority and
