@@ -13,7 +13,8 @@
  * Sampling: reservoir (Algorithm R) over rows of whole parquet tasks in
  * randomized task order, reading until rows_seen >= 4×targrows or the
  * table is exhausted. Whole-task reads keep the batch fast path (one
- * map_column call per batch); task randomization removes file-order bias.
+ * map_column call per batch). Task randomization avoids a fixed file
+ * prefix, but the sampled stream can still be clustered by file.
  * Data materialization mirrors lakehouse_BeginForeignScan (batch_fill
  * fast path with input-function fallback) — byte-identical text semantics.
  *
@@ -94,8 +95,8 @@ analyze_setup_column_map(Relation rel,
 }
 
 /*
- * Estimate the table size in page-equivalents for the planner (same
- * ~100-rows-per-page model as GetForeignPaths' relsize slice).
+ * Estimate the table size in page-equivalents for the planner. The pinned
+ * unscoped profile also measures data-file extents from the manifest.
  */
 bool
 lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
@@ -104,16 +105,39 @@ lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
 	Oid			relid = RelationGetRelid(rel);
 	LakehouseOptions opts;
 	ScanSession *session;
-	int64		rows = 0;
+	double		rows = 0;
+	uint64		file_pages = 0;
+	bool		use_file_pages;
 
 	ExtractOptions(relid, GetUserId(), &opts);
 	session = lakehouse_OpenSession(&opts, NULL);
+	/* Every successfully opened bound session requires a table UUID. */
+	use_file_pages = opts.snapshot_id != NULL && opts.read_binding.expected_table_uuid == NULL;
 	for (uint64 i = 0; i < pg_datalake_scan_task_count(session); i++)
-		rows += pg_datalake_scan_task_rows(session, i);
+	{
+		rows += (double) pg_datalake_scan_task_rows(session, i);
+		if (use_file_pages)
+		{
+			int64		bytes = pg_datalake_scan_task_size(session, i);
+
+			if (bytes <= 0)
+				use_file_pages = false;
+			else
+			{
+				/* Round each independently opened file, with no added I/O. */
+				uint64		pages = 1 + ((uint64) bytes - 1) / BLCKSZ;
+
+				file_pages = Min(file_pages + pages, (uint64) INT_MAX);
+			}
+		}
+	}
 	pg_datalake_scan_free(session);
 
-	*totalpages = (BlockNumber) Max(1, (int) Min(rows / 100,
+	*totalpages = (BlockNumber) Max(1, (int) Min(rows / 100.0,
 												 (double) INT_MAX));
+	/* Keep the existing estimate as a floor for highly compressed inputs. */
+	if (use_file_pages)
+		*totalpages = Max(*totalpages, (BlockNumber) file_pages);
 	*func = lakehouse_AcquireSampleRows;
 	return true;
 }
@@ -202,6 +226,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 		{
 			if (rh == NULL)
 			{
+				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
 				rh = pg_datalake_rows_open(session, task_order[task_pos],
 										   projection_json,
@@ -226,9 +251,11 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			{
 				int			nst;
 
+				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
 				nst = pg_datalake_rows_batch_next(rh, &batch,
 												  errbuf, sizeof(errbuf));
+				CHECK_FOR_INTERRUPTS();
 				if (nst == 2)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATA_EXCEPTION),
@@ -273,7 +300,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 						continue;
 					}
 					{
-						const PgDatalakeBatchColumn *col =
+						const		PgDatalakeBatchColumn *col =
 							&batch.cols[pcol];
 
 						if (col->nulls[r])
@@ -340,22 +367,26 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			}
 		}
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
 		if (rh != NULL)
 			pg_datalake_rows_close(rh);
 		pg_datalake_scan_free(session);
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	ereport(DEBUG1,
-			(errmsg("lakehouse ANALYZE \"%s\": sampled %d of %lld rows",
-					RelationGetRelationName(rel), nrows,
-					(long long) total_rows)));
-
-	*totalrows = (double) total_rows;
+	/*
+	 * A complete scan counted the live rows at the sample's pin. For a
+	 * budget-limited scan, the file record counts remain an estimate.
+	 * Extrapolating a live fraction from a task prefix can amplify skew.
+	 */
+	*totalrows = task_pos == ntasks ? (double) streamed : (double) total_rows;
 	*totaldeadrows = 0.0;
+
+	ereport(DEBUG1,
+			(errmsg("lakehouse ANALYZE \"%s\": sampled %d rows, estimated %.0f (%s)",
+					RelationGetRelationName(rel), nrows,
+					*totalrows, task_pos == ntasks ? "complete" : "budget-limited")));
 
 	return nrows;
 }

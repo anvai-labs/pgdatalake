@@ -322,20 +322,27 @@ relsize slice grounds the cost model in Iceberg metadata:
   scripts/perf/telemetry_report.py, adjust scale in postgresql.conf, repeat.
   The model influences planning inputs ONLY; rewrite admission stays with
   the L0 matcher (§6.1 doctrine unchanged).
-- ANALYZE tier (landed 2026-11-26, this slice): the FDW now provides
-  AnalyzeForeignTable + AcquireSampleRows (PG20 hook signature):
+- ANALYZE tier: the FDW provides AnalyzeForeignTable and AcquireSampleRows:
   metadata relsize, then reservoir sampling (Algorithm R) over whole
   parquet tasks in randomized task order, streaming until 4x targrows
   rows are seen. The reservoir samples uniformly within the inspected
   prefix. Random task order and a bounded prefix can bias table-wide
   estimates for skewed file sizes and partitions. Task I/O errors abort
-  explicit ANALYZE. ANALYZE and auto-analyze populate per-column
+  explicit ANALYZE. Explicit ANALYZE populates per-column
   NDV/MCV/histograms into pg_statistic. Fixtures: 5000 rows / 7 distinct
   grp values plans the qual at ~1/7 (~713 rows vs the local fallback of 1,000 rows before ANALYZE); a 5-task/150k-row table exercises
   multi-task advance + the reservoir branch. Stats tiering per profile:
   metadata bounds compose NDV for integer-like columns (§4b
   filterability tiers) as the zero-IO approximation; explicit ANALYZE
   samples for approximate statistics — the composed tier lands as its own slice.
+- Local physical-cost tier (#111): complete samples publish the observed
+  live cardinality. The page-equivalent estimate for an explicitly pinned,
+  unscoped attachment includes independently rounded manifest data-file
+  sizes, with the previous record-based estimate as a floor. The
+  [reader module](modules/02-iceberg-reader.md#foreign-table-statistics-from-live-rows)
+  defines the fallbacks. Use the local estimate as an input to PostgreSQL
+  path comparison. Qualify join selection with held-out pinned workloads
+  before calibrating for projected reads, requests, or cache state.
 - Normal execution and explicit ANALYZE surface origin failures. Plain
   EXPLAIN skips scan initialization. Remote estimate mode can still contact
   the origin while building a plan and may load delete data through the
