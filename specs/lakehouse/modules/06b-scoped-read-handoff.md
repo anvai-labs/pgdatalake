@@ -128,6 +128,12 @@ length. A conditional status alone establishes neither binding nor
 snapshot membership. Never turn a provider refusal into an ordinary
 cache miss and retry with a different authority.
 
+The ordinary ranged read already enforces the SDK-validated range length
+while streaming the body, before the per-handle cache can fill. The
+malformed-response fixture advertises one byte and sends eight, then
+sends zero. Both attempts fail with an empty cache. An exact one-byte
+retry fills one entry, and the next read uses it with no provider GET.
+
 ## Superseded
 
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.

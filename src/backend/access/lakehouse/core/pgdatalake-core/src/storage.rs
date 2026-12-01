@@ -361,12 +361,7 @@ impl StorageIo {
             ..Default::default()
         };
         match runtime().block_on(self.store.get_opts(&path, opts)) {
-            Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
-                    .map_err(|e| StorageError::Http(e.to_string()))?;
-                Ok(bytes.to_vec())
-            }
+            Ok(res) => runtime().block_on(collect_range_body(res)),
             Err(object_store::Error::NotFound { path, source }) => {
                 Err(StorageError::NotFound(format!("{path}: {source}")))
             }
@@ -508,6 +503,28 @@ impl StorageIo {
         }
         Ok(())
     }
+}
+
+/// Validate the delivered body before it can become a cache entry.
+async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
+    // The SDK validates Content-Range and handles EOF clipping. Its bytes()
+    // uses the resulting range as a size hint without enforcing body length.
+    let mut remaining = result.range.end - result.range.start;
+    let mut stream = result.into_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        let chunk = chunk.map_err(|error| StorageError::Http(error.to_string()))?;
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| StorageError::Decode("object body exceeds its declared range".into()))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    if remaining != 0 {
+        return Err(StorageError::Decode(
+            "object body ends before its declared range".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Convenience: fetch + parse a metadata.json in one call. Gzip is decoded

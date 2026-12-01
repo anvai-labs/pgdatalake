@@ -14,6 +14,44 @@ const CASES: [(&str, u16, Option<&str>, &str); 6] = [
     ("If-None-Match", 206, Some("bytes 1-1/8"), "b"),
 ];
 
+fn range_response(
+    status: u16,
+    content_range: Option<&str>,
+    body: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut response = Response::from_string(body).with_status_code(status);
+    let validator = if status == 304 {
+        "\"old\""
+    } else {
+        "\"current\""
+    };
+    for (name, value) in [
+        ("ETag", validator),
+        ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
+    ] {
+        response.add_header(Header::from_bytes(name, value).unwrap());
+    }
+    if let Some(value) = content_range {
+        response.add_header(Header::from_bytes("Content-Range", value).unwrap());
+    }
+    response
+}
+
+fn open_bound_fixture(endpoint: String) -> StorageIo {
+    let location = Location::S3 {
+        bucket: "fixture".into(),
+        key: "table/data.parquet".into(),
+    };
+    let s3 = S3Options {
+        endpoint: Some(endpoint),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("read-fixture".into()),
+        secret_access_key: Some("fixture-secret".into()),
+        path_style: true,
+    };
+    StorageIo::open_bound_s3(&location, &s3).unwrap()
+}
+
 #[test]
 fn scoped_conditional_range_classifies_wire_outcomes() {
     let server = Server::http("127.0.0.1:0").unwrap();
@@ -47,22 +85,9 @@ fn scoped_conditional_range_classifies_wire_outcomes() {
             assert!(signed.split(';').any(|name| name == signed_header));
             assert!(signed.split(';').any(|name| name == "range"));
 
-            let mut response = Response::from_string(body).with_status_code(status);
-            let validator = if status == 304 {
-                "\"old\""
-            } else {
-                "\"current\""
-            };
-            for (name, value) in [
-                ("ETag", validator),
-                ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
-            ] {
-                response.add_header(Header::from_bytes(name, value).unwrap());
-            }
-            if let Some(value) = content_range {
-                response.add_header(Header::from_bytes("Content-Range", value).unwrap());
-            }
-            request.respond(response).unwrap();
+            request
+                .respond(range_response(status, content_range, body))
+                .unwrap();
         }
         assert!(server
             .recv_timeout(Duration::from_millis(100))
@@ -70,20 +95,9 @@ fn scoped_conditional_range_classifies_wire_outcomes() {
             .is_none());
     });
 
-    let location = Location::S3 {
-        bucket: "fixture".into(),
-        key: "table/data.parquet".into(),
-    };
-    let s3 = S3Options {
-        endpoint: Some(endpoint),
-        region: Some("us-east-1".into()),
-        access_key_id: Some("read-fixture".into()),
-        secret_access_key: Some("fixture-secret".into()),
-        path_style: true,
-    };
     let key = StorageIo::full_path("table/data.parquet");
     for (condition, status, content_range, _) in CASES {
-        let io = StorageIo::open_bound_s3(&location, &s3).unwrap();
+        let io = open_bound_fixture(endpoint.clone());
         let mut options = GetOptions {
             range: Some(GetRange::Bounded(0..1)),
             ..Default::default()
@@ -115,5 +129,46 @@ fn scoped_conditional_range_classifies_wire_outcomes() {
             }
         }
     }
+    responder.join().unwrap();
+}
+
+#[test]
+fn malformed_range_bodies_never_fill_the_block_cache() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let io = open_bound_fixture(format!("http://{}", server.server_addr()));
+    let responder = std::thread::spawn(move || {
+        for body in ["abcdefgh", "", "a"] {
+            let request = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .expect("one origin fetch per attempted fill");
+            assert_eq!(request.method(), &Method::Get);
+            assert_eq!(request.url(), "/fixture/table/data.parquet");
+            assert!(request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Range") && h.value.as_str() == "bytes=0-0"));
+            request
+                .respond(range_response(206, Some("bytes 0-0/8"), body))
+                .unwrap();
+        }
+    });
+
+    let cache = crate::cache::BlockCache::new(64);
+    let read = || cache.get_range(&io, "", "table/data.parquet", 0, 1);
+    for message in [
+        "exceeds its declared range",
+        "ends before its declared range",
+    ] {
+        let result = read();
+        assert!(
+            matches!(&result, Err(super::StorageError::Decode(reason)) if reason.contains(message)),
+            "{result:?}"
+        );
+        assert_eq!(cache.stats().3, 0);
+    }
+    assert_eq!(read().unwrap(), b"a");
+    assert_eq!(read().unwrap(), b"a");
+    assert_eq!(cache.stats(), (1, 3, 1, 1, 1));
     responder.join().unwrap();
 }
