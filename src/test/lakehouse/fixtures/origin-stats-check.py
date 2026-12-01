@@ -67,7 +67,7 @@ def main():
                 FROM lakehouse.origin_stats();
             """)
             lines = [l for l in out.splitlines() if "|" in l]
-            assert lines[-2] == "2000", out  # the scan's sum
+            assert "2000" in out.split(), out  # the scan's sum (no pipes)
             stats = parse(lines[-1])
 
             # every origin must have fired for one full statement:
@@ -90,7 +90,7 @@ def main():
                 FROM lakehouse.origin_stats();
             """)
             stats2 = parse([l for l in out2.splitlines() if "|" in l][-1])
-            assert stats2 == {k: 0 for k in stats2}, stats2
+            assert all(v == 0 for v in stats2.values()), stats2
 
             print(f'{{"case": "origin-stats", "head_gets": {stats["head_gets"]}, '
                   f'"whole_gets": {stats["whole_gets"]}, '
