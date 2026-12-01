@@ -10,6 +10,10 @@ use object_store::{ObjectStore, PutPayload};
 
 use crate::catalog::metadata::TableMetadata;
 
+mod transport;
+pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
+use transport::{ReadTransport, ScopedS3Connector};
+
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
 #[derive(Debug)]
 pub enum StorageError {
@@ -188,33 +192,6 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
 }
 
-// object_store's default connector follows redirects. An explicit endpoint
-// is an authority boundary for scoped reads and writes.
-#[derive(Debug)]
-struct ScopedS3Connector;
-
-impl object_store::client::HttpConnector for ScopedS3Connector {
-    fn connect(
-        &self,
-        _: &object_store::ClientOptions,
-    ) -> object_store::Result<object_store::client::HttpClient> {
-        let client = reqwest_s3::Client::builder()
-            .redirect(reqwest_s3::redirect::Policy::none())
-            .no_proxy()
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|source| object_store::Error::Generic {
-                store: "scoped S3",
-                source: Box::new(source),
-            })?;
-        Ok(object_store::client::HttpClient::new(client))
-    }
-}
-
 /// Process-global provider-origin attribution (spec 15 §6.3a, step 1:
 /// statement total + independent origin counts). Counted at the ORIGIN —
 /// above the block cache — so the numbers are true provider-side request
@@ -256,11 +233,15 @@ pub fn origin_reset() {
 
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
-        Self::open_inner(loc, s3, false, None)
+        Self::open_inner(loc, s3, false, None, false)
+    }
+
+    pub(crate) fn open_scan(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
+        Self::open_inner(loc, s3, false, None, transport::enabled())
     }
 
     pub(crate) fn open_bound_s3(loc: &Location, s3: &S3Options) -> Result<Self, StorageError> {
-        Self::open_bound_s3_with_credentials(loc, s3, None)
+        Self::open_bound(loc, s3, None, transport::enabled())
     }
 
     pub(crate) fn open_bound_s3_with_credentials(
@@ -268,12 +249,21 @@ impl StorageIo {
         s3: &S3Options,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
     ) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, credentials, false)
+    }
+
+    fn open_bound(
+        loc: &Location,
+        s3: &S3Options,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+        reuse_transport: bool,
+    ) -> Result<Self, StorageError> {
         if !matches!(loc, Location::S3 { .. }) || s3.endpoint.is_none() || s3.region.is_none() {
             return Err(StorageError::Config(
                 "bound S3 access requires explicit transport".into(),
             ));
         }
-        Self::open_inner(loc, Some(s3), true, credentials)
+        Self::open_inner(loc, Some(s3), true, credentials, reuse_transport)
     }
 
     fn open_inner(
@@ -281,6 +271,7 @@ impl StorageIo {
         s3: Option<&S3Options>,
         scoped: bool,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
+        reuse_transport: bool,
     ) -> Result<Self, StorageError> {
         let store: Box<dyn ObjectStore> = match loc {
             Location::Local { root } => open_local_store(root, local_stores_allowed())?,
@@ -310,9 +301,17 @@ impl StorageIo {
                     b = b.with_region(r);
                 }
                 if scoped {
-                    b = b
-                        .with_virtual_hosted_style_request(false)
-                        .with_http_connector(ScopedS3Connector);
+                    b = b.with_virtual_hosted_style_request(false);
+                }
+                let pooled = opts
+                    .endpoint
+                    .as_deref()
+                    .filter(|_| reuse_transport)
+                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped));
+                if let Some(connector) = pooled {
+                    b = b.with_http_connector(connector);
+                } else if scoped {
+                    b = b.with_http_connector(ScopedS3Connector);
                 }
                 Box::new(b.build().map_err(|e| StorageError::Config(e.to_string()))?)
             }
@@ -736,6 +735,82 @@ mod tests {
             path_style: true,
         };
         StorageIo::open(&loc, Some(&with_keys)).expect("static keys open");
+    }
+
+    #[test]
+    fn pooled_s3_reads_resign_on_the_reused_connection() {
+        for scoped in [false, true] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", server.server_addr());
+            let responder = std::thread::spawn(move || {
+                let mut peers = Vec::new();
+                for (access_id, status) in [
+                    ("first", 200),
+                    ("first", 403),
+                    ("rotated", 403),
+                    ("rotated", 200),
+                ] {
+                    let request = server
+                        .recv_timeout(std::time::Duration::from_secs(4))
+                        .expect("fixture receive")
+                        .expect("one request per reopened handle");
+                    let authorization = request
+                        .headers()
+                        .iter()
+                        .find(|header| header.field.equiv("Authorization"))
+                        .expect("each request is signed");
+                    assert!(authorization
+                        .value
+                        .as_str()
+                        .contains(&format!("Credential={access_id}/")));
+                    assert_eq!(request.method(), &tiny_http::Method::Get);
+                    assert_eq!(request.url(), "/fixture/t/data.parquet");
+                    peers.push(*request.remote_addr().expect("TCP peer"));
+                    let mut reply =
+                        tiny_http::Response::from_string("data").with_status_code(status);
+                    for (name, value) in [
+                        ("ETag", "\"file\""),
+                        ("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT"),
+                    ] {
+                        reply.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
+                    }
+                    request.respond(reply).unwrap();
+                }
+                peers
+            });
+            let location = Location::S3 {
+                bucket: "fixture".into(),
+                key: "t".into(),
+            };
+            let mut scopes = std::collections::HashSet::new();
+            for (access_id, allowed) in [
+                ("first", true),
+                ("first", false),
+                ("rotated", false),
+                ("rotated", true),
+            ] {
+                let s3 = S3Options {
+                    endpoint: Some(endpoint.clone()),
+                    region: Some("us-east-1".into()),
+                    access_key_id: Some(access_id.into()),
+                    secret_access_key: Some(format!("fixture-{access_id}")),
+                    path_style: true,
+                };
+                let io = StorageIo::open_inner(&location, Some(&s3), scoped, None, true).unwrap();
+                assert!(scopes.insert(io.scope_id.clone()));
+                let result = io.get_bytes("t/data.parquet");
+                if allowed {
+                    assert_eq!(result.unwrap(), b"data");
+                } else {
+                    assert!(matches!(result, Err(StorageError::Http(_))));
+                }
+            }
+            let peers = responder.join().unwrap();
+            assert!(
+                peers.windows(2).all(|pair| pair[0] == pair[1]),
+                "scoped={scoped} peers={peers:?}"
+            );
+        }
     }
 
     /// 13-review #6: plain HTTP is allowed ONLY for explicitly configured

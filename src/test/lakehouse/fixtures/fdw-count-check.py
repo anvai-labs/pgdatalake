@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -138,6 +139,74 @@ def check_scan_measurement_settings(db):
     assert counters["off"] == [0, 0, 0], counters
     assert counters["on"][1] > 0 and counters["on"][2] > 0, counters
     print(f"Plain-scan block cache counters {counters}", flush=True)
+
+
+def check_read_transport_pool(db, pin):
+    requests = []
+
+    class ObjectStore(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.relay()
+
+        def do_HEAD(self):
+            self.relay()
+
+        def relay(self):
+            conn = HTTPConnection("localhost:9000", timeout=5)
+            try:
+                conn.request(self.command, self.path, headers=dict(self.headers))
+                response = conn.getresponse()
+                body = response.read()
+                requests.append((self.client_address, self.command, self.path,
+                                 self.headers.get("Range"), response.status, len(body)))
+                self.send_response(response.status)
+                for name, value in response.getheaders():
+                    name_lower = name.lower()
+                    if name_lower in ("connection", "transfer-encoding"):
+                        continue
+                    if name_lower != "content-length" or self.command == "HEAD":
+                        self.send_header(name, value)
+                if self.command == "GET":
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command == "GET":
+                    self.wfile.write(body)
+            finally:
+                conn.close()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ObjectStore) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = sql(db, f"""
+                DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+                SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
+                BEGIN;
+                ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{server.server_port}');
+                SET LOCAL lakehouse.cache_enabled = off;
+                SELECT array_agg(id ORDER BY id) FROM old_rows;
+                SET LOCAL lakehouse.transport_pool = on;
+                SELECT array_agg(id ORDER BY id) FROM old_rows;
+                ROLLBACK;
+            """)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result.splitlines() == ["off", "{10,20,20,30}", "{10,20,20,30}"], result
+    midpoint = len(requests) // 2
+    off, on = requests[:midpoint], requests[midpoint:]
+    assert off and [entry[1:] for entry in off] == [entry[1:] for entry in on], requests
+    connections = [len({entry[0] for entry in arm}) for arm in (off, on)]
+    assert connections[0] > connections[1], (connections, requests)
+    print(json.dumps({"case": "s3-read-transport-pool", "pin": str(pin),
+                      "connections_off_on": connections, "requests_per_arm": len(off),
+                      "bytes_per_arm": sum(entry[-1] for entry in off),
+                      "rows": [10, 20, 20, 30]}), flush=True)
 
 
 @contextmanager
@@ -284,6 +353,7 @@ def main():
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
             check_scan_measurement_settings(db)
+            check_read_transport_pool(db, parent)
             check_scan_abort_cleanup(db)
             # Keep the PG session and generic plan alive across a real external commit.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))

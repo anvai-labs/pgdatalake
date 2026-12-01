@@ -350,23 +350,28 @@ pub fn open_for(
     path_uri: &str,
     s3: Option<&S3Options>,
 ) -> Result<(StorageIo, String), StorageError> {
-    let loc = parse_location(path_uri)?;
-    match &loc {
-        Location::S3 { key, .. } => Ok((StorageIo::open(&loc, s3)?, key.clone())),
+    open_for_location(&parse_location(path_uri)?, s3, StorageIo::open)
+}
+
+fn open_for_location(
+    loc: &Location,
+    s3: Option<&S3Options>,
+    open_s3: fn(&Location, Option<&S3Options>) -> Result<StorageIo, StorageError>,
+) -> Result<(StorageIo, String), StorageError> {
+    match loc {
+        Location::S3 { key, .. } => Ok((open_s3(loc, s3)?, key.clone())),
         Location::Local { root } => {
             let p = std::path::Path::new(root);
             let name = p
                 .file_name()
                 .ok_or_else(|| {
-                    StorageError::Config(format!("local path has no file name: {path_uri}"))
+                    StorageError::Config(format!("local path has no file name: {root}"))
                 })?
                 .to_string_lossy()
                 .into_owned();
             let dir = p
                 .parent()
-                .ok_or_else(|| {
-                    StorageError::Config(format!("local path has no parent: {path_uri}"))
-                })?
+                .ok_or_else(|| StorageError::Config(format!("local path has no parent: {root}")))?
                 .to_string_lossy()
                 .into_owned();
             let io = StorageIo::open(&Location::Local { root: dir }, None)?;
@@ -418,7 +423,7 @@ pub(crate) fn open_read_object(
             uri,
             s3.ok_or_else(|| StorageError::Config("bound scan has no S3 options".into()))?,
         ),
-        None => open_for(uri, s3),
+        None => open_for_location(&parse_location(uri)?, s3, StorageIo::open_scan),
     }
 }
 

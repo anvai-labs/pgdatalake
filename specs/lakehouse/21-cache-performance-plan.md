@@ -166,6 +166,25 @@ UNDER the signer:
 - **Effect**: removes per-scan connection churn; request counts and
   bytes unchanged (verified by the storage-operation counters).
 
+C1's initial implementation is opt-in via `lakehouse.transport_pool`
+(default off). It uses the existing scanner paths for scoped S3 and
+explicit unscoped loopback S3 origins. The latter admits direct
+fixture and same-host Garage endpoints. Both pooled policies disable
+proxying and redirects. Other unscoped endpoints and native publisher
+transports use their existing connectors. Cache identity remains per
+handle. The pool keeps up to eight routes per backend and two idle
+sockets per route, with a 30-second idle timeout. Scoped and loopback
+policies use separate keys for the same origin. Each query still opens
+the signer and asks storage for access on the first object read.
+
+The Rust regression verifies four newly opened handles with distinct
+cache scopes. One HTTP connection carries four separately signed
+requests with access decisions 200, 403, 403 and 200 across an
+unchanged-key denial and credential rotation. The fork and stock SQL
+fixture measures TCP peers and compares the identical pinned result and
+object request sequence with the gate off and on. Measure paired q1
+latency on ds3 before claiming a latency improvement.
+
 ### 5.2 Range coalescing for overlapping Parquet reads
 
 Parquet access pattern per scan: HEAD (size) → footer range →

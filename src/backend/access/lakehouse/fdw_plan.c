@@ -175,6 +175,7 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
+static bool lakehouse_transport_pool = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
 static double lakehouse_plan_rows_max = 1e12;
@@ -183,6 +184,12 @@ static void
 assign_cache_enabled(bool enabled, void *extra)
 {
 	pg_datalake_core_cache_set_enabled(enabled);
+}
+
+static void
+assign_transport_pool(bool enabled, void *extra)
+{
+	pg_datalake_core_read_transport_pool_set_enabled(enabled);
 }
 
 void
@@ -216,6 +223,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 true,
 							 PGC_USERSET, 0,
 							 NULL, assign_cache_enabled, NULL);
+	DefineCustomBoolVariable("lakehouse.transport_pool",
+							 "Reuse direct S3 connections for object reads.",
+							 NULL,
+							 &lakehouse_transport_pool,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_transport_pool, NULL);
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
 							 "Predicate-based pruning (file bounds/partitions AND row-group stats) when a translated predicate exists; rows are always re-checked locally. Off = no plan-time pruning at all.",
 							 NULL,

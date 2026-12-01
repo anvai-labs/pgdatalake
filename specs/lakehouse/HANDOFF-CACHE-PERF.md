@@ -151,8 +151,9 @@ Current baseline (slice A landed; every execution re-fetches):
       memory cap, LIMIT/cancel          table UUID, snapshot,
       safe)                             schema/delete plan)
                                       conditional GET (304=reuse,
-                                        200=refresh, 403=deny,
-                                        206=changed) with If-Match
+                                        full 200=unsupported,
+                                        403=deny, changed 206=error)
+                                        with If-Match
                                         on later misses
 
 Delivery order is binding: A (landed) → B (rebaseline receipts,

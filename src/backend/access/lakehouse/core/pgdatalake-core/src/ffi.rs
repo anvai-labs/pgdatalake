@@ -1761,6 +1761,15 @@ pub unsafe extern "C" fn pg_datalake_core_cache_set_enabled(on: bool) {
     crate::cache::set_enabled(on);
 }
 
+/// Enable direct S3 transport reuse for scan readers in this backend.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_read_transport_pool_set_enabled(on: bool) {
+    crate::storage::set_read_transport_pool_enabled(on);
+}
+
 /// Wipe entries + counters (measurement isolation for cold-warm A/B in
 /// one backend; a cleared entry is a miss, never a wrong answer — §6.2).
 ///
