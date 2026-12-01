@@ -9,6 +9,7 @@ The block-cache counters never feed these numbers.
 """
 
 import importlib
+import json
 import os
 from uuid import uuid4
 
@@ -96,6 +97,33 @@ def main():
             """)
             stats2 = parse([l for l in out2.splitlines() if "|" in l][-1])
             assert all(v == 0 for v in stats2.values()), stats2
+
+            profiled = sql(name, """
+                ALTER EXTENSION lakehouse UPDATE TO '1.27';
+                SET lakehouse.cache_enabled = off;
+                SELECT lakehouse.read_profile(true);
+                SELECT lakehouse.origin_stats_reset();
+                SELECT sum(id) FROM events;
+                SELECT row_to_json(p) FROM lakehouse.origin_stats() p;
+                SELECT row_to_json(p) FROM lakehouse.read_profile(true) p;
+                SET lakehouse.read_profile = on;
+                SELECT lakehouse.origin_stats_reset();
+                SELECT sum(id) FROM events;
+                SELECT row_to_json(p) FROM lakehouse.origin_stats() p;
+                SELECT row_to_json(p) FROM lakehouse.read_profile(true) p;
+                SELECT row_to_json(p) FROM lakehouse.read_profile(false) p;
+            """)
+            assert [line for line in profiled.splitlines() if line.isdigit()] == ["2001000"] * 2, profiled
+            off_ops, off, on_ops, on, reset = [json.loads(line) for line in profiled.splitlines()
+                                                if line.startswith("{")]
+            assert off_ops == on_ops and off_ops["range_gets"] > 0, (off_ops, on_ops)
+            assert all(value == 0 for value in off.values()) and reset == off, (off, reset)
+            for phase in ("scan_open_ns", "catalog_ns", "manifest_plan_ns", "task_open_ns",
+                          "batch_ns", "head_ns", "range_headers_ns", "range_body_ns", "slot_fill_ns"):
+                assert on[phase] > 0, (phase, on)
+            assert on["slot_rows"] == 2000, on
+            print(json.dumps({"case": "read-phase-profile", "sum": 2001000,
+                              "storage_ops": on_ops, "profile_ns": on}), flush=True)
 
             print(f'{{"case": "origin-stats", "head_gets": {stats["head_gets"]}, '
                   f'"whole_gets": {stats["whole_gets"]}, '

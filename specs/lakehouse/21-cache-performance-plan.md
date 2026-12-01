@@ -96,6 +96,31 @@ statement; streams stay zero in a pure read; reset isolates
 statements); Rust monotonic-delta test; first q1 receipt on ds3: one
 statement = HEAD 4 + whole GET 12 + range GET 837 / 18.48MB.
 
+### Opt-in read-phase diagnostic
+
+The fork's 1.27 upgrade adds `lakehouse.read_profile(boolean)` and the
+administrator's `lakehouse.read_profile` setting, off by default. Use one
+serial diagnostic backend. Enable the setting, reset through the function
+with `true`, execute one statement, then read the summary with `false`.
+Use a separate reset and read of `origin_stats()` for counts and bytes.
+The phase summary contains no SQL text, endpoints, object keys, or rows.
+
+Timings are monotonic nanoseconds. Scan open covers catalog, manifest and
+delete work. Task open and native batch times can include object reads.
+These inclusive counters describe nested intervals. Report them alongside
+each other and avoid summing them as elapsed time. Whole, range and bounded
+reads separate the SDK wait through response headers from consuming the
+body. SDK signing, connection setup, retries and scheduler time still contribute
+to the header phase. Report exact HTTP attempts and retry timing through an
+independent recorder. FDW slot timing covers successful row materialization
+and transfers its accumulated count and duration at normal scan end.
+
+The native fixture compares exact rows and the full storage-operation vector
+with profiling off and on. It also checks that completed scan timing appears
+only in the enabled run, and that reading with reset clears the same backend.
+Use paired pinned phases to estimate instrumentation overhead before using the
+profile to compare optimizations.
+
 ## 4. Slice B (tooling landed, receipts to fill): rebaseline protocol
 
 `scripts/perf/rebaseline.py` (P1 review requirements):

@@ -485,6 +485,7 @@ pub(crate) fn plan_snapshot(
     predicate: Option<&ScanPredicate>,
     bound_root: Option<&crate::read_binding::S3ReadRoot>,
 ) -> Result<ScanPlan, StorageError> {
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = open_read_object(&snapshot.manifest_list, s3, bound_root)?;
@@ -660,6 +661,7 @@ fn load_row_deletes_from_files(
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
     use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
 
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.delete_plan_ns);
     let mut loaded = LoadedDeletes::default();
     for t in &plan.delete_tasks {
         let (io, key) = open(&t.entry.data_file.file_path)?;

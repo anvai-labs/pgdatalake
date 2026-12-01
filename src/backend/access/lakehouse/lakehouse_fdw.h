@@ -48,6 +48,8 @@ typedef struct LakehouseExecState
 	ScanSession *session;
 	RowsHandle *rows;
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
+	uint64		profile_slot_ns;
+	uint64		profile_slot_rows;
 	uint64		current_task;
 	uint64		task_count;
 	char	   *projection_csv; /* visible attribute names, comma-joined */
@@ -96,6 +98,7 @@ extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions
 
 /* fdw_plan.c */
 extern bool lakehouse_rowgroup_pruning;
+extern bool lakehouse_read_profile_enabled;
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,

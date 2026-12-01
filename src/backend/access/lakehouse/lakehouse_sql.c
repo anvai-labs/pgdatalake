@@ -90,6 +90,44 @@ pg_lakehouse_origin_stats_reset(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+#ifndef LAKEHOUSE_STOCK_FDW
+PG_FUNCTION_INFO_V1(pg_lakehouse_read_profile);
+
+Datum
+pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
+{
+	PgDatalakeReadProfile profile;
+	TupleDesc	tupdesc;
+	Datum		values[15];
+	bool		nulls[15] = {0};
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE ||
+		tupdesc->natts != lengthof(values))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("unexpected return type for lakehouse.read_profile()")));
+
+	pg_datalake_core_read_profile(&profile, PG_GETARG_BOOL(0));
+	values[0] = Int64GetDatum((int64) profile.scan_open_ns);
+	values[1] = Int64GetDatum((int64) profile.catalog_ns);
+	values[2] = Int64GetDatum((int64) profile.manifest_plan_ns);
+	values[3] = Int64GetDatum((int64) profile.delete_plan_ns);
+	values[4] = Int64GetDatum((int64) profile.task_open_ns);
+	values[5] = Int64GetDatum((int64) profile.batch_ns);
+	values[6] = Int64GetDatum((int64) profile.head_ns);
+	values[7] = Int64GetDatum((int64) profile.whole_headers_ns);
+	values[8] = Int64GetDatum((int64) profile.whole_body_ns);
+	values[9] = Int64GetDatum((int64) profile.range_headers_ns);
+	values[10] = Int64GetDatum((int64) profile.range_body_ns);
+	values[11] = Int64GetDatum((int64) profile.stream_headers_ns);
+	values[12] = Int64GetDatum((int64) profile.stream_body_ns);
+	values[13] = Int64GetDatum((int64) profile.slot_fill_ns);
+	values[14] = Int64GetDatum((int64) profile.slot_rows);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+#endif
+
 /*
  * lakehouse.cache_stats(): the per-backend immutable-path block cache's
  * diagnostic counters (spec 15 §6.3a measurement gate — the R6 result

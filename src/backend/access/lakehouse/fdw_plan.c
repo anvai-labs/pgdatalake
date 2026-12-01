@@ -176,6 +176,7 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
+bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
 static double lakehouse_plan_rows_max = 1e12;
@@ -191,6 +192,14 @@ assign_transport_pool(bool enabled, void *extra)
 {
 	pg_datalake_core_read_transport_pool_set_enabled(enabled);
 }
+
+#ifndef LAKEHOUSE_STOCK_FDW
+static void
+assign_read_profile(bool enabled, void *extra)
+{
+	pg_datalake_core_read_profile_set_enabled(enabled);
+}
+#endif
 
 void
 lakehouse_fdw_plan_guc_init(void)
@@ -230,6 +239,15 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_transport_pool, NULL);
+#ifndef LAKEHOUSE_STOCK_FDW
+	DefineCustomBoolVariable("lakehouse.read_profile",
+							 "Collect backend-local timing for lakehouse reads.",
+							 NULL,
+							 &lakehouse_read_profile_enabled,
+							 false,
+							 PGC_SUSET, 0,
+							 NULL, assign_read_profile, NULL);
+#endif
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
 							 "Predicate-based pruning (file bounds/partitions AND row-group stats) when a translated predicate exists; rows are always re-checked locally. Off = no plan-time pruning at all.",
 							 NULL,

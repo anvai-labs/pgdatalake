@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use object_store::{ObjectStore, PutPayload};
 
 use crate::catalog::metadata::TableMetadata;
+use crate::read_profile::{measure, Timer};
 
 mod transport;
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
@@ -354,10 +355,13 @@ impl StorageIo {
     pub fn get_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        match runtime().block_on(self.store.get(&path)) {
+        let response = measure(
+            |p| &mut p.whole_headers_ns,
+            || runtime().block_on(self.store.get(&path)),
+        );
+        match response {
             Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
+                let bytes = measure(|p| &mut p.whole_body_ns, || runtime().block_on(res.bytes()))
                     .map_err(|e| StorageError::Http(e.to_string()))?;
                 origin_record(|o| {
                     o.whole_gets += 1;
@@ -379,14 +383,16 @@ impl StorageIo {
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        let meta = runtime()
-            .block_on(self.store.head(&path))
-            .map_err(|e| match e {
-                object_store::Error::NotFound { path, source } => {
-                    StorageError::NotFound(format!("{path}: {source}"))
-                }
-                e => StorageError::Http(e.to_string()),
-            })?;
+        let meta = measure(
+            |p| &mut p.head_ns,
+            || runtime().block_on(self.store.head(&path)),
+        )
+        .map_err(|e| match e {
+            object_store::Error::NotFound { path, source } => {
+                StorageError::NotFound(format!("{path}: {source}"))
+            }
+            e => StorageError::Http(e.to_string()),
+        })?;
         origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
@@ -403,10 +409,13 @@ impl StorageIo {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             ..Default::default()
         };
-        match runtime().block_on(self.store.get_opts(&path, opts)) {
+        let response = measure(
+            |p| &mut p.range_headers_ns,
+            || runtime().block_on(self.store.get_opts(&path, opts)),
+        );
+        match response {
             Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
+                let bytes = measure(|p| &mut p.range_body_ns, || runtime().block_on(res.bytes()))
                     .map_err(|e| StorageError::Http(e.to_string()))?;
                 origin_record(|o| {
                     o.range_gets += 1;
@@ -474,7 +483,8 @@ impl StorageIo {
         origin_record(|o| o.stream_gets += 1);
         runtime().block_on(async {
             tokio::time::timeout(deadline, async {
-                let result =
+                let result = {
+                    let _profile = Timer::new(|p| &mut p.stream_headers_ns);
                     self.store
                         .get_opts(&path, options)
                         .await
@@ -483,7 +493,9 @@ impl StorageIo {
                                 StorageError::NotFound("scoped object is unavailable".into())
                             }
                             _ => StorageError::Http("could not read scoped object".into()),
-                        })?;
+                        })?
+                };
+                let _profile = Timer::new(|p| &mut p.stream_body_ns);
                 let expected = result.meta.size;
                 if expected > max_bytes {
                     return Err(StorageError::Config(
