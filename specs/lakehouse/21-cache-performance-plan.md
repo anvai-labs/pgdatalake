@@ -626,3 +626,61 @@ xychart-beta
     bar [3.77, 37.61, 72.28]
 ```
 (First series = sequential; second = concurrent.)
+
+
+## 13. Scale extrapolation: SF10 / SF100 (size by model, decide by SF10 receipts)
+
+The dominant costs (bytes, request counts, wall) scale ~linearly with
+the scale factor; the deciding resources (RAM residency, NVMe
+capacity, ENA bandwidth) have known ceilings. So the INSTANCE CLASS
+is chosen by extrapolation and the TUNING is decided by SF10
+receipts — extrapolation confidence degrades exactly where joins,
+sorts and GET counts concentrate.
+
+### 13.1 Linear model from the SF1 receipts
+
+```mermaid
+xychart-beta
+    title "q9 fetch volume and range GETs by scale (pre-coalescing)"
+    x-axis ["SF1", "SF10", "SF100"]
+    y-axis "log-ish" 0 --> 500000
+    bar [4628, 46280, 462800]
+    bar [85, 858, 8600]
+```
+(bar 1 = range GETs per execution; bar 2 = range MB. Linear in rows;
+the GET count is granularity-driven — coalescing breaks this line
+DOWNWARD ~10x.)
+
+### 13.2 Cache-residency rule (the class decision)
+
+| scale | dataset | residency box |
+|---|---|---|
+| SF1 | ~300MB | r7g/m7i 2xl (16-32GB RAM) |
+| SF10 | ~3GB | r7g/m7i 2xl-4xl (16-64GB) |
+| SF100 | ~30GB | r7g.8xl / r7i.8xl (256GB) or i4i NVMe |
+
+Memory-optimized remains optimal at every scale because the winning
+strategy is CACHE RESIDENCY (warm executions skip the provider), and
+memory is what r-class buys. Bandwidth classes remain unjustified:
+SF100 sweep data (~300GB) crosses any ENA in minutes, while un-coalesced
+GET latency would take hours — hygiene before bandwidth.
+
+### 13.3 Non-linear risk zones (what SF10 receipts must check)
+
+1. Hash/sort memory at SF10 join widths — spill detection from
+   EXPLAIN (planned partitions), work_mem tuning per scale.
+2. GET-count linearity — does the coalescer's merge rate hold at
+   larger row-group counts?
+3. Compaction target size vs file count at SF10 (the write path's
+   file-size target must scale with the data or GET counts re-erupt).
+4. Cost linearity: request cost / 1,000 executions should scale ~x10
+   per 10x; deviations indicate plan-shape changes.
+
+### 13.4 Decision procedure
+
+1. TODAY: class = r7g/m7i 2xl (SF1 receipts banked).
+2. After slice C.2 lands: generate SF10 (pyiceberg x10, ~3GB) on ds3,
+   run the paired rebaseline + sweep, verify §13.3 items.
+3. Only then commit SF100 hardware (r7g.8xl or i4i NVMe by residency)
+   and re-tune: block cache = dataset size, shared_buffers/work_mem
+   per SF10 join scale, parallel workers per vCPU.
