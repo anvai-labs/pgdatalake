@@ -572,12 +572,16 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		PgDatalakeCacheStats now;
 
 		pg_datalake_core_cache_stats(&now);
-		ExplainPropertyInteger("Iceberg cache hits (backend-wide since scan begin)",
+		ExplainPropertyInteger("Iceberg cache hits",
 							   NULL, (int64) (now.hits - state->cache_at_begin.hits), es);
-		ExplainPropertyInteger("Iceberg cache misses (backend-wide since scan begin)",
+		ExplainPropertyInteger("Iceberg cache misses",
 							   NULL, (int64) (now.misses - state->cache_at_begin.misses), es);
-		ExplainPropertyInteger("Iceberg cache fetched bytes (backend-wide since scan begin)",
+		ExplainPropertyInteger("Iceberg cache fetched bytes",
 							   NULL, (int64) (now.fetched_bytes - state->cache_at_begin.fetched_bytes), es);
+		ExplainPropertyText("Iceberg cache counters scope",
+							"backend-wide since scan begin, not per-scan; "
+							"exact provider attribution: "
+							"lakehouse.origin_stats()");
 	}
 	ExplainPropertyText("Projection", state->projection_csv[0]
 						? state->projection_csv : "(all columns)", es);
