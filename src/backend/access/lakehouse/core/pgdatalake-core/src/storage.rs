@@ -198,33 +198,31 @@ static NEXT_REMOTE_CACHE_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Observe interruption on the calling thread without unwinding through Rust.
 pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
 
-pub(crate) fn wait_for_read<T>(
+pub(crate) async fn wait_for_read<T>(
     probe: Option<ReadInterruptProbe>,
     request: impl Future<Output = T>,
 ) -> Result<T, StorageError> {
-    runtime().block_on(async {
-        let Some(interrupted) = probe else {
-            return Ok(request.await);
-        };
-        if interrupted() {
-            return Err(StorageError::ReadInterrupted);
-        }
-        // Poll on the caller's thread. Dropping the future ends the local
-        // wait without moving PostgreSQL state onto a transport thread.
-        let interrupt = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                if interrupted() {
-                    break;
-                }
+    let Some(interrupted) = probe else {
+        return Ok(request.await);
+    };
+    if interrupted() {
+        return Err(StorageError::ReadInterrupted);
+    }
+    // Poll on the caller's thread. Dropping the future ends the local
+    // wait without moving PostgreSQL state onto a transport thread.
+    let interrupt = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if interrupted() {
+                break;
             }
-        };
-        tokio::select! {
-            biased;
-            () = interrupt => Err(StorageError::ReadInterrupted),
-            result = request => Ok(result),
         }
-    })
+    };
+    tokio::select! {
+        biased;
+        () = interrupt => Err(StorageError::ReadInterrupted),
+        result = request => Ok(result),
+    }
 }
 
 /// An open handle to one object-store location.
@@ -397,7 +395,9 @@ impl StorageIo {
         &self,
         request: impl Future<Output = Result<T, E>>,
     ) -> Result<T, StorageError> {
-        wait_for_read(self.read_interrupt, request)?.map_err(Into::into)
+        runtime()
+            .block_on(wait_for_read(self.read_interrupt, request))?
+            .map_err(Into::into)
     }
 
     fn full_path(key: &str) -> object_store::path::Path {

@@ -170,7 +170,11 @@ impl ScopedCatalogReader {
         let too_large =
             || RestError::Decode("scoped catalog response exceeds its size limit".into());
         let url = table_url(&self.endpoint, namespace, table, prefix);
-        let bytes = wait_for_read(interrupt, async {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| RestError::Http(format!("start scoped catalog runtime: {error}")))?;
+        let result = runtime.block_on(wait_for_read(interrupt, async {
             let mut response = self
                 .client
                 .get(&url)
@@ -196,8 +200,12 @@ impl ScopedCatalogReader {
                 bytes.extend_from_slice(&chunk);
             }
             Ok(bytes)
-        })
-        .map_err(|error| RestError::Http(error.to_string()))??;
+        }));
+        // Reqwest can have a connection task in the runtime even after the
+        // request future is dropped. Close its socket before returning to an
+        // idle backend, without waiting on blocking DNS work.
+        runtime.shutdown_background();
+        let bytes = result.map_err(|error| RestError::Http(error.to_string()))??;
         let pointer: MetadataPointer = serde_json::from_slice(&bytes)
             .map_err(|_| RestError::Decode("invalid scoped catalog metadata pointer".into()))?;
         Ok(pointer.location)

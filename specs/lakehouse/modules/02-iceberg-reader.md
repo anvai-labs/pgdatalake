@@ -81,15 +81,18 @@ boundary after the object wait.
 Ordinary FDW startup and execution-time COUNT use the same interrupt probe
 while the enrolled REST LOAD waits for response headers or a body. An
 interrupted LOAD discards the local HTTP wait and lets PostgreSQL report the
-pending interrupt before translating a provider error. A cancelled LOAD
+pending interrupt before translating a provider error. Each LOAD owns a
+current-thread runtime that closes the local catalog connection before
+returning to PostgreSQL, even if the backend stays idle. A cancelled LOAD
 admits no object reads. The retry resolves the same configured snapshot
 through a fresh authorized LOAD. The transport retains the direct route,
 byte limit, request deadline and typed lookup outcomes.
 
 The stock and fork scoped fixture holds headers during an ordinary scan and
-the body during COUNT. Each cancellation returns `57014` and the retry starts
-before the provider deadline with zero object requests from the cancelled
-attempt. Both queries recover their original pinned answer after a savepoint
+the body during COUNT. Each cancellation returns `57014`. The recorder
+observes the held connection close before the provider deadline and before
+it permits a retry. The cancelled attempt makes zero object requests. Both
+queries recover their original pinned answer after a savepoint
 rollback on the same backend. Object-store metadata, manifests and eager
 delete planning still use their provider deadlines during startup. Unscoped
 catalog reads, remote planner estimates, ANALYZE and managed TableAM retain

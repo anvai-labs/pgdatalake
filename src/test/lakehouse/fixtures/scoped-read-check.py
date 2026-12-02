@@ -10,6 +10,8 @@ import os
 import queue
 import re
 import secrets
+import select
+import socket
 import subprocess
 import threading
 import time
@@ -33,16 +35,16 @@ def recorder(callback, response_hold=None):
         def respond(self):
             hold = response_hold() if response_hold else None
             status, headers, data = callback(self.command, self.path, self.headers)
-            if hold:
-                hold("headers")
+            if hold and hold("headers", self.connection):
+                return
             self.send_response(status)
             for name, value in headers:
                 if name.lower() not in ("connection", "transfer-encoding"):
                     self.send_header(name, value)
             self.end_headers()
             if self.command != "HEAD":
-                if hold:
-                    hold("body")
+                if hold and hold("body", self.connection):
+                    return
                 try:
                     self.wfile.write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -83,28 +85,35 @@ def upstream(address, method, path, headers):
 
 
 def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, object_requests, route):
-    entered, release, expired = threading.Event(), threading.Event(), threading.Event()
+    entered, disconnected = threading.Event(), threading.Event()
     object_requests_at_retry = []
 
-    def hold(current_phase):
+    def hold(current_phase, connection):
         if entered.is_set():
             if current_phase == "headers":
                 object_requests_at_retry.append(list(object_requests))
-                release.set()
-            return
+            return False
         if current_phase != phase:
-            return
+            return False
         entered.set()
-        # Expire before the four-second catalog deadline. PostgreSQL could
-        # otherwise report a pending cancel after the HTTP timeout.
-        if not release.wait(3):
-            expired.set()
+        # Observe the client close before the four-second catalog deadline,
+        # with no retry yet to drive the runtime or clean up the socket.
+        readable, _, _ = select.select([connection], [], [], 3)
+        if readable:
+            try:
+                closed = connection.recv(1, socket.MSG_PEEK) == b""
+            except ConnectionResetError:
+                closed = True
+            if closed:
+                disconnected.set()
+                return True
+        return False
 
     catalog_requests.clear()
     object_requests.clear()
     state["catalog_hold"] = hold
     app = f"catalog_cancel_{phase}_{db[-12:]}"
-    script = rf"""
+    first = rf"""
         BEGIN;
         SELECT pg_backend_pid();
         SAVEPOINT before_read;
@@ -112,6 +121,8 @@ def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, ob
         {query};
         \echo :SQLSTATE
         \set ON_ERROR_STOP on
+    """
+    retry = f"""
         ROLLBACK TO before_read;
         SELECT pg_backend_pid();
         {query};
@@ -122,9 +133,8 @@ def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, ob
         stderr=subprocess.PIPE, text=True, env=os.environ | {"PGAPPNAME": app},
     ) as worker:
         try:
-            worker.stdin.write(script)
-            worker.stdin.close()
-            worker.stdin = None
+            worker.stdin.write(first)
+            worker.stdin.flush()
             assert entered.wait(10), f"no held catalog {phase}"
             assert catalog_requests == [("GET", route)] and not object_requests, (
                 catalog_requests, object_requests
@@ -132,15 +142,17 @@ def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, ob
             pid = sql(db, f"SELECT pid FROM pg_stat_activity WHERE application_name = '{app}'")
             start = time.monotonic()
             assert sql(db, f"SELECT pg_cancel_backend({int(pid)})") == "t"
-            stdout, stderr = worker.communicate(timeout=12)
+            assert disconnected.wait(3), f"held catalog {phase} connection did not close before retry"
             elapsed_ms = (time.monotonic() - start) * 1000
-            assert not expired.is_set(), f"cancel waited for catalog {phase} ({elapsed_ms:.1f} ms)"
+            worker.stdin.write(retry)
+            worker.stdin.close()
+            worker.stdin = None
+            stdout, stderr = worker.communicate(timeout=12)
             assert worker.returncode == 0 and "ERROR:  57014:" in stderr, stderr
             assert stdout.splitlines() == [pid, "57014", pid, expected], stdout
             assert catalog_requests == [("GET", route)] * 2, catalog_requests
             assert object_requests_at_retry == [[]], object_requests_at_retry
         finally:
-            release.set()
             state.pop("catalog_hold")
             if worker.poll() is None:
                 worker.kill()
