@@ -5,45 +5,44 @@ anvai-labs/pgdatalake, which has a PostgreSQL 20 development fork and a
 stock PG19 FDW package. The extension lives in
 `src/backend/access/lakehouse/` and its Rust core in
 `src/backend/access/lakehouse/core/pgdatalake-core/`.
-The candidate branch for this work is `feat/origin-stats` (PR #106).
-See spec 21 for the measured revisions, proposals and qualification gates.
+Start a new C.2 branch from merged `lakehouse-dev`. Projection and
+instrumentation landed in #106 at `b96b5c0bccf`. Interruptible FDW task
+reads landed in #105 at `cd30593eedd`. The old `feat/origin-stats` branch
+and pre-projection receipts are historical. The implementation contract,
+dependency map and unresolved decisions are in [spec 21 §5–7](21-cache-performance-plan.md#52-c2--zero-gap-coalescing-after-projection).
 
-## 0. Before you write code: required reasoning pass
+## 0. First task — prove demand before widening reads
 
-Produce a short design-reasoning note FIRST (a comment in the PR or a
-`docs/` note) answering, with thought experiments:
+The projected reader already knows validated physical column extents
+from the admitted Parquet footer. PostgreSQL knows required logical
+columns. Start with a narrow Rust trace of ranges known together at
+the decoder and one row group after projection and pruning. A footer
+extent by itself cannot justify reading a page a LIMIT or predicate
+would skip. If the existing synchronous decoder exposes only one
+request, keep exact reads and test an internal demand-set adapter.
+Bring the GUC and ABI choices to the owner before implementing them.
 
-1. Walk one q9 execution end-to-end under (a) today's code, (b) slice
-   C, (c) slice D. For each, enumerate every provider call (HEAD,
-   whole GET, range GET, conditional GET) with counts and bytes, and
-   where each byte of the 1.18GB goes.
-2. Revocation thought experiment: handle A warms object O's ranges;
-   provider access is revoked WITHOUT changing credentials; handle B
-   (fresh) runs the same query. Under slice D's design, enumerate the
-   exact provider call sequence and prove the query returns zero rows
-   from O. What stops a pooled transport's socket from silently
-   completing a re-signed request?
-3. Generation-mixing thought experiment: object O is replaced after a
-   304 validation but before a later miss in the same execution. Show
-   the If-Match protection firing and the error path. What happens to
-   rows already emitted from O's earlier generation (documented
-   per-object denial semantics)?
-4. LIMIT/cancellation thought experiment: `SELECT ... LIMIT 100` stops
-   after 100 rows mid-merge. Who cancels the in-flight merged GET?
-   What is leaked if cancellation arrives between the merged fetch and
-   the slice?
-5. Credential rotation thought experiment: two handles share a pooled
-   transport but carry different credential providers. Prove a request
-   signed with handle B's revoked credentials cannot be served over a
-   socket warmed by handle A's valid session — or state why the signer
-   re-signs every request so sockets are truly authority-free.
-6. Multi-object scan denial ordering: a streaming scan has emitted
-   authorized rows from objects 1..k when object k+1 is denied. Define
-   and document the contract (error the statement? partial rows are
-   committed to the client? explain the chosen semantics).
+Work through three cases in the design note and test them in order.
 
-Ask the human before coding if any answer feels unsafe. Then implement
-per §4, TDD per §5.
+1. Two authorized requests for adjacent bytes of the active group can
+   use one GET and two exact slices. A sparse projection and a group
+   boundary each prevent the merge. A second consumer shares only the
+   same open object's allocation and budget.
+2. A LIMIT can finish without an unopened group's data. If a consumer
+   cancels while the actual combined body is held, #105's boundary
+   discards the partial read and PostgreSQL reports its original
+   SQLSTATE. A signed same-pin retry returns the exact bag.
+3. At equal output and coverage, charge independently observed wire
+   attempts and bytes. Keep scope, plan, cache state and pool setting
+   matched. Compare q9 against 4,628 logical ranges and 85.8 MB on the
+   projection-corrected historical build, then compare the fresh
+   gate-off arm. Keep scan sharing and cross-execution reuse separate.
+
+Slice D has a separate authorization and generation design review.
+Walk unchanged-credential revocation using a fresh handle, socket
+sharing across credential rotation, replacement after 304 before an
+If-Match miss, and denial of a later object after earlier authorized
+rows streamed. Positive warm timing follows the revocation ladder.
 
 ## 1. Environment laws (violating these has cost us hours)
 
@@ -69,7 +68,7 @@ per §4, TDD per §5.
 
 ## 2. Ground truth (all receipts verified; do not re-derive, extend)
 
-### 2.1 Paired rebaseline (q1/q9/q10, 3 samples × cache-off/on,
+### 2.1 Historical pre-projection receipts (q1/q9/q10, 3 samples × cache-off/on,
 one backend PID 772, digests identical on every arm)
 
 | query | p50 off | p50 on | range (off) | digest | HEAD | whole GET/bytes | range GET/bytes |
@@ -81,6 +80,20 @@ one backend PID 772, digests identical on every arm)
 Banked pre-#100 warm comparisons: q9 114.3s (7.3×), q10 52.2s (4.4×),
 q1 2.3s (5.4×). q4: >900s DNF → 529.8s cold / ~95s warm (fold evidence,
 not cache evidence — PR #102, merged as lakehouse-dev `0215c50672d`).
+
+The projection-corrected local receipt is the comparison reference
+until a fresh exact-package control is available.
+
+| Query | Median on the unpooled, cache-off arm | Logical ranges | Range bytes |
+|---|---:|---:|---:|
+| q1 | 3.44 s | 171 | 3.1 MB |
+| q9 | 67.97 s | 4,628 | 85.8 MB |
+| q10 | 36.64 s | 1,767 | 12.8 MB |
+
+The historical cross-LAN q9 trial took about 59 s. Pooling and the
+per-handle block-cache gate were neutral on the observed profiles.
+Retain the authorization boundary. Treat short q9 runtimes, 40–60
+q1 range reads and tenfold request savings as stretch targets.
 
 ### 2.2 What each layer does today
 
@@ -134,15 +147,15 @@ not cache evidence — PR #102, merged as lakehouse-dev `0215c50672d`).
 
 ## 3. Target architecture (spec 21, slices C & D)
 
-Current baseline (slice A landed; every execution re-fetches):
+Projection-corrected baseline (#106, #105):
 
         SQL auth ──> handle/scan ──> BlockCache (per-handle keys,
                                      ZERO cross-request hits)
         ──> StorageIo (own client + cred provider + sockets per scan)
         ──> Garage (same host, loopback)
-        stats: q9 = 59,043 range GETs / 1.18GB PER EXECUTION
+        observed q9: 4,628 logical range reads / 85.8 MB
 
-    [slice C adds]                    [slice D adds]
+    [C.1 landed, C.2 next]            [slice D later]
     transport pool UNDER signer       byte-identity index
       (sockets only, keyed by           (authority,bucket,key,
        endpoint+conn policy)             isolation domain)
@@ -156,43 +169,35 @@ Current baseline (slice A landed; every execution re-fetches):
                                         with If-Match
                                         on later misses
 
-Delivery order is binding: A (landed) → B (rebaseline receipts,
-landed) → C (in-execution reuse) → D (cross-execution reuse).
-D is gated OFF (`lakehouse.cross_execution_cache`) until every test in
-§5-D is green; C's coalescing also ships gate-off.
+Start with C.2a demand tracing, then C.2b bounded reader integration
+and C.2c exact-pin SF1 receipts. #110 qualifies D0 for its named profiles
+and #112 adds the pinned q1/q9/q10 benchmark preset. Both have their own
+merge gates. Seek SF10 approval after the SF1 receipts. Slice D remains
+separate and follows the revocation and generation ladder.
 
 ## 4. Deliverables
 
-### C1. Transport pool below the signer (slice C.1)
-- Raw HTTP transport (connector/pool) shared across `StorageIo::open`
-  calls, keyed by (endpoint, connection policy: TLS/proxy/redirect/
-  connection-bound identity). Fresh signing state per client. Idle TTL
-  + count eviction.
-- TDD: (t1) two handles on one endpoint share the transport (probe via
-  a test transport hook); (t2) credential rotation: handle with rotated
-  keys over a shared transport gets the provider's decision for the NEW
-  keys; (t3) denial over a reused connection is not sticky (403 for
-  revoked handle, then 200 for a re-authorized handle on the same
-  transport); (t4) origin counters: identical request counts, wall time
-  down on repeat scans in one backend.
-- Smoke: ds3 rebaseline q1 (paired, one backend) shows median down with
-  digests identical and origin counts unchanged.
+### C.1. Transport pool below the signer (landed)
 
-### C2. Zero-gap range coalescer (slice C.2)
-- Per-execution coalescer in front of the cache's miss path: merge
-  ranges already known to overlap or abut (zero gap), same object,
-  cap the merged union (memory budget), one owner for read-ahead
-  (the per-open window feeds the merge set). Cancelled scans must not
-  complete merges they no longer need (LIMIT + cancellation test).
-  Byte-identity: callers slice exactly what they asked for. The cache
-  still keys per (handle, key, range); the coalescer changes HOW a
-  miss is fetched.
-- Gate `lakehouse.read_coalescing` default OFF.
-- TDD: unit tests (overlap/adjacency/cap/cancel/concurrent requesters
-  on one merged GET); fixture: q1 `range_gets` drops materially with
-  identical digest and gate-off == today's numbers.
-- Sweep points (later, separately measured): 64KiB gap, 8MiB union —
-  each on its own budget with request/bytes tradeoff recorded.
+Retain the opt-in scoped connector beneath the signer and fresh scoped
+credentials per client. Neutral lab timings leave it disabled by default.
+A remote or TLS profile needs a separate performance receipt.
+
+### C.2. Zero-gap range coalescer (next)
+
+- Trace jointly known demand at the Rust reader after physical projection
+  and row-group selection. Keep one read-ahead owner; avoid a new ABI
+  for the initial implementation.
+- Red tests cover half-open interval merging, true adjacency, limits and
+  budget, separate scopes/groups, LIMIT, same-window consumers and a held
+  body. Then run stock and fork exact-pin smokes.
+- Proposed `lakehouse.read_coalescing` defaults off. Confirm name/default
+  and the internal read-set seam before implementing the gate. Positive
+  gap and larger-window experiments use their own byte budgets.
+- Report logical reads and independent wire attempts, bytes to first
+  result and total bytes, peak memory and spill, pins, stable backend PID
+  and paired timings. The initial target is materially fewer q1 ranges
+  with matched output and work. See spec 21 §5.3 for sample thresholds.
 
 ### D0. Conditional-read qualification protocol (slice D.0 — BEFORE any D code)
 - Pin provider build (Garage version), encryption mode, credential
@@ -234,7 +239,7 @@ D is gated OFF (`lakehouse.cross_execution_cache`) until every test in
 ### D3. Receipts
 ds3 rebaseline after C and after D (same protocol, paired, one
 backend): digests identical, storage-op counters per §4/§5 targets,
-medians vs the §2.1 baseline, revocation ladder green, gates off
+medians vs the fresh projection-corrected gate-off arm, revocation ladder green, gates off
 reproduce today exactly.
 
 ## 5. Repo etiquette
