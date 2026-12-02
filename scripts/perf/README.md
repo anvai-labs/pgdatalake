@@ -48,21 +48,30 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
 placement — endpoint + s3_endpoint on the SERVER, credentials ONLY on
 the user mapping (RULES §6). `tpcds/queries/` holds q1–q10 verbatim.
 
-### Pinned qualification for q1–q3
+### Pinned TPC-DS qualification
 
-1. On a reference engine, select and retain the exact Iceberg snapshot for
-   `catalog_sales`, `customer`, `date_dim`, `item`, `store`, `store_returns`,
-   `store_sales` and `web_sales`. Run the equivalent q1–q3 SQL with explicit
-   version clauses. Record the engine version, dataset/scale and chosen
-   snapshots. Use an isolated benchmark schema and keep the catalog authority,
-   foreign servers, mappings and fixture DDL fixed during the run.
+The default canaries are q1–q3. Select `--qualification-set q1-q9-q10`
+for the read-I/O workload. Use a separate version 1 oracle with `query1`,
+`query9` and `query10`. q9 reads `reason`, and q10 reads
+`customer_address` and `customer_demographics`. The runner checks their
+foreign bindings and snapshots alongside the fact tables before executing
+any benchmarks.
+
+1. On a reference engine, select and retain exact Iceberg snapshots. The
+   default workload requires `catalog_sales`, `customer`, `date_dim`, `item`,
+   `store`, `store_returns`, `store_sales` and `web_sales`. The read-I/O
+   workload uses the same set with `item` replaced by the three dimensions
+   above. Run the selected SQL with explicit version clauses. Record the
+   engine version, dataset scale and chosen snapshots. Use an isolated
+   benchmark schema and keep the catalog authority, foreign servers,
+   mappings and fixture DDL fixed during the run.
 2. Attach those tables in that schema with the exact `table` and `snapshot_id`
    options from the reference run. Use a bound REST/S3 server per table, with
    the UUID and roots verified from independent enrollment. Prepare an oracle JSON object with
    `version: 1`, `reference_engine` and `dataset` strings, a `tables` map from
    PostgreSQL table name to `{table, snapshot_id, server}`, and a `queries` map from
-   `query1`, `query2` and `query3` to `{sql_sha256, row_count, sha256}`. Snapshot
-   IDs are canonical decimal strings. `server` contains `endpoint`, `warehouse`,
+   each selected query to `{sql_sha256, row_count, sha256}`. Snapshot IDs are
+   canonical decimal strings. `server` contains `endpoint`, `warehouse`,
    `catalog_prefix`, `expected_table_uuid`, `storage_root`, `s3_endpoint` and
    `s3_region`, using the exact values of the [bound read profile](../../specs/lakehouse/modules/06b-scoped-read-handoff.md#bound-server-pilot).
    Keep secrets and credential references out of the oracle. `sql_sha256` hashes the shipped query
@@ -72,6 +81,11 @@ the user mapping (RULES §6). `tpcds/queries/` holds q1–q10 verbatim.
    sorts compact UTF-8 JSON row arrays, retaining duplicate lines, and hashes
    all lines with newline terminators. Numeric values use a `{"numeric":"…"}`
    tag and normalize scale and signed zero.
+   Preserve PostgreSQL numeric precision in the reference result. For example,
+   q9 averages fixed-scale decimals. If the reference engine rounds that
+   average differently, materialize the pinned inputs independently and
+   evaluate the shipped SQL over a PostgreSQL heap oracle. Use exact numeric
+   values in the digest.
 3. Run the driver with the pinned attachments and independently captured
    oracle. Supply the source revision and package digest from the artifact
    under test. Use a non-secret configuration label with build type, fixture,
@@ -81,7 +95,8 @@ the user mapping (RULES §6). `tpcds/queries/` holds q1–q10 verbatim.
 python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --fixture-schema pinned_bench --oracle oracle.json --receipt receipt.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
-    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" --samples 5
+    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
 ```
 
 The driver checks each attachment and the byte hash of each query before

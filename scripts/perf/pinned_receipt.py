@@ -14,6 +14,13 @@ TPCDS_TABLES = {
     "catalog_sales", "customer", "date_dim", "item", "store", "store_returns",
     "store_sales", "web_sales",
 }
+TPCDS_IO_TABLES = (TPCDS_TABLES - {"item"}) | {
+    "customer_address", "customer_demographics", "reason",
+}
+TPCDS_PINNED_SETS = {
+    "q1-q3": ("query1", "query2", "query3"),
+    "q1-q9-q10": ("query1", "query9", "query10"),
+}
 SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uuid",
                   "storage_root", "s3_endpoint", "s3_region"}
 
@@ -67,8 +74,16 @@ def load_oracle(path, query_names, query_dir):
             or not all(isinstance(data[key], str) and data[key].strip()
                        for key in ("reference_engine", "dataset"))):
         raise ValueError("Expected v1 with a reference engine and dataset")
-    if set(data["tables"]) != TPCDS_TABLES or set(data["queries"]) != set(query_names):
-        raise ValueError("Oracle must cover every shipped canary and its tables")
+    selected_queries = set(query_names)
+    expected_tables = (TPCDS_IO_TABLES if selected_queries == set(TPCDS_PINNED_SETS["q1-q9-q10"])
+                       else TPCDS_TABLES)
+    actual_tables = set(data["tables"])
+    if actual_tables != expected_tables:
+        missing = sorted(expected_tables - actual_tables)
+        extra = sorted(actual_tables - expected_tables)
+        raise ValueError(f"Oracle table set does not match the workload (missing {missing}, extra {extra})")
+    if set(data["queries"]) != selected_queries:
+        raise ValueError("Oracle must cover the exact selected query set")
     for name, target in data["tables"].items():
         pin = target["snapshot_id"]
         if (set(target) != {"table", "snapshot_id", "server"} or not isinstance(target["table"], str)
