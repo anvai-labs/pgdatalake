@@ -176,6 +176,7 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
+static bool lakehouse_read_coalescing = false;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
@@ -191,6 +192,12 @@ static void
 assign_transport_pool(bool enabled, void *extra)
 {
 	pg_datalake_core_read_transport_pool_set_enabled(enabled);
+}
+
+static void
+assign_read_coalescing(bool enabled, void *extra)
+{
+	pg_datalake_core_read_coalescing_set_enabled(enabled);
 }
 
 #ifndef LAKEHOUSE_STOCK_FDW
@@ -239,6 +246,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_transport_pool, NULL);
+	DefineCustomBoolVariable("lakehouse.read_coalescing",
+							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
+							 NULL,
+							 &lakehouse_read_coalescing,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_read_coalescing, NULL);
 #ifndef LAKEHOUSE_STOCK_FDW
 	DefineCustomBoolVariable("lakehouse.read_profile",
 							 "Collect backend-local timing for lakehouse reads.",

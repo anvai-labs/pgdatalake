@@ -155,7 +155,7 @@ profile to compare optimizations.
   digest change is a correctness event, never a data point).
 - Raw timings and plans preserved verbatim in the receipts file.
 - With 3 samples report median and range (min–max); percentile claims
-  need ≥ 20 samples (the earlier p95 expression depended on run order).
+  need at least 100 qualified samples per arm under module 08.
 - q4's completion is labeled **evidence for the fold**, not a cache
   result; pre-#100 warm timings are historical comparisons only.
 
@@ -185,7 +185,7 @@ Findings the table pins:
   q10 52.2s (4.4×). q4's completion is fold evidence, not a cache
   result.
 
-These are the baseline every later slice is judged against.
+These are historical pre-projection receipts. Compare new slices against a fresh arm of the projection-corrected build.
 
 ### 4.1 Historical transport-pool trial (projection fix present; 2026-12-01)
 
@@ -207,6 +207,25 @@ These are the baseline every later slice is judged against.
 - Note: the §4 table above is the PRE-projection-fix baseline and is
   retained as historical; the §4.1 numbers supersede it as the current
   judging baseline for slices C.2/D.
+
+The supplied dataserver3 SF1 handoff gives the following paired-shape
+reference for workload qualification. These are old-build observations
+from three samples per arm, with verified digests. Rerun the exact
+current package and pins when calculating C.2 deltas.
+
+| Query | 16-CPU bare median | 8-CPU shaped median range | Completed logical range reads / bytes |
+|---|---:|---:|---:|
+| q1 | 3.44 s | 3.84–3.97 s | 171 / 3.1 MB |
+| q9 | 67.97 s | 91.9–112.6 s | 4,628 / 85.8 MB |
+| q10 | 36.64 s | 40.5–43.1 s | 1,767 / 12.8 MB |
+
+The shaped measurements describe the designated local CPU-pressure
+profile. Real cloud instance and billing evidence remain separate.
+The existing read-ahead window advances within a projected chunk
+and then stops speculating at its end. C.2 joins exactly adjacent
+demands from the active decoder. First measure how often the admitted
+one-group shape occurs on q1/q9/q10 before using the range reductions
+to project end-to-end time or spend.
 
 ### q9 projection and repeated scans
 
@@ -284,39 +303,165 @@ object requests and four versus one TCP connections per run. These
 smokes establish request and result parity. Measure latency for the
 supported scoped profile before claiming a speedup.
 
-### 5.2 Range coalescing for overlapping Parquet reads
+### 5.2 C.2 — zero-gap coalescing after projection
 
-Parquet access pattern per scan: HEAD (size) → footer range →
-metadata ranges → column-chunk ranges + read-ahead windows. These
-overlap and abut heavily; each currently becomes its own ranged GET
-(q1: 837 range GETs / 18.48MB for one statement).
+The projection-corrected baseline in §4.1 already
+removed most avoidable data reads. Local transport pooling had no material
+effect on that baseline. The next experiment changes the number of range
+requests needed to satisfy one authorized Parquet read. Keep the per-handle
+cache identity, SQL projection, scan pins, planner shape and pooling
+setting fixed. Section 6 owns cross-execution reuse.
 
-- **Design (P1 review constraints)**: the Parquet reader requests
-  ranges synchronously — waiting hopefully for adjacent requests adds
-  latency, so v1 merges only ranges ALREADY KNOWN to overlap or abut:
-  the projected ranges within one row group, merged at **zero gap**.
-  One owner for read-ahead (the existing per-open window becomes the
-  sole prefetcher, feeding the merge set). Explicit memory cap on the
-  merge buffer. **The gate ships OFF**; positive gaps (fewer requests,
-  extra bytes) and the 64KiB/8MiB figures are sweep points measured on
-  their own budget, not defaults. Early LIMIT and cancellation
-  behavior must be preserved (a cancelled scan must not complete a
-  merged fetch it no longer needs).
-- **Metrics**: storage-operation `range_gets` must drop at
-  equal-or-lower `range_bytes`; result digests identical; median/range
-  from the repaired rebaseline.
-- **Tests**: Rust unit tests on the merger (overlap, adjacency at zero
-  gap, size cap, LIMIT/cancellation mid-merge); fixture asserting
-  q1's `range_gets` drops with unchanged digest; revocation test
-  untouched.
-- **Gate**: `lakehouse.read_coalescing` (default OFF; on = merged
-  zero-gap fetches).
+#### 5.2.1 Ownership and candidate inputs
 
-### 5.3 Acceptance
+The PostgreSQL planner supplies logical required columns, including columns
+needed for local residual quals. The physical executor target list exists
+to lay out the scan tuple. Inside the Rust reader, the admitted footer and
+field-ID mapping determine actual column locations and expand the internal
+projection for equality deletes. Today's `RangedReader` already derives
+validated projected chunk extents and bounds its 8 KiB read-ahead window
+to one chunk. Extents describe where reads may occur. They do not establish
+which pages or columns this decoder will consume before a LIMIT, filter,
+rescan or cancellation.
 
-On ds3, q1/q9/q10 rebaseline after C: `range_gets` ↓ (target ≥ 40%
-fewer on q1), bytes ≤ baseline, digests identical, p50/p95 improved or
-neutral; revocation test green.
+Use a shared Rust seam after physical projection and row-group selection.
+Give the existing reader sole ownership of range scheduling, read-ahead
+and retained bytes. Pass a row group, file length, authorized task/object
+identity, the exact byte ranges already requested as a batch, and a byte
+budget. Keep footer, manifest, index and delete object reads on their
+existing paths. The group identity and physical projection stay inside the
+read plan. A caller may supply the same projection to FDW or the managed
+published arm. The managed cut, delete membership and the staged arm stay
+with their owning executor. Qualify managed adoption separately
+against its existing cut contract.
+
+| Candidate | Expected behavior and decision |
+|---|---|
+| Reactive transport batching | A synchronous caller normally exposes one missing request at a time. Waiting for hypothetical neighbors adds latency and risks broader request ownership. Leave it out of C.2. |
+| Prefetch adjacent full projected chunks | Footer metadata makes this easy to predict. LIMIT, page filtering and sparse projections can leave some bytes unused. Use this only where the decoder contract makes those exact spans immediately due and the independent trace proves the byte/cancellation budget. |
+| Merge a known demand set at its active row group | Preferred. Choose complete, eligible byte intervals that the active decoder has already requested. Keep batch demand inside the existing reader. If the synchronous entry point cannot expose two known demands, fallback is the existing one-range path. Qualify a demand-set adapter before projecting any request savings. |
+| Positive gap, larger windows, repeated scan reuse | Separate experiments. A larger window or speculative GET can save calls by buying more bytes. Reusing the ten q9 fact scans changes execution shape. Each needs an independent A/B and correctness contract. |
+
+**C.2a fixture receipt.** The locked Parquet 60.1.0 push decoder
+reports an explicit `NeedsData` set without a callback or a new ABI.
+The test supplied already-parsed footer metadata and compared its first
+1,024-row batch with the synchronous reader using a signed loopback
+object fixture and zero-capacity cache. Both returned the exact projected
+values. All data requests stayed within the first row group. Counts
+exclude footer requests.
+
+| Rows per group | Physical projection | Sync data GETs / bytes | Decoder demand spans / bytes | Zero-gap union estimate |
+|---|---|---:|---:|---:|
+| 1,024 | Adjacent columns | 4 / 16,704 | 2 / 16,704 | 1 |
+| 1,024 | Omitted column between requests | 4 / 16,704 | 2 / 16,704 | 2 |
+| 4,096 | Adjacent columns | 4 / 16,704 | 2 / 66,816 | 1 |
+| 4,096 | Omitted column between requests | 4 / 16,704 | 2 / 66,816 | 2 |
+
+The union column is an estimate from the exact spans. The test issues
+those spans separately. A full-chunk decoder can reduce 'GETs' while
+reading four times as many bytes before the first batch. For an initial
+adapter, admit only a group whose relevant ranges fit the proved
+first-batch demand and byte budget. Fall back before changing the read
+path for larger or ambiguous groups. A separate page-index demand
+experiment can test whether larger groups qualify without full-chunk
+overfetch. Record the group-layout distribution on the workload before
+projecting q1/q9/q10 savings.
+
+The confirmed pilot uses an internal Rust demand adapter. The C/FFI
+boundary adds a Boolean setting hook and keeps the scan ABI. The
+`lakehouse.read_coalescing` GUC defaults to off in both packages. Values
+are captured at scan admission and apply to the interruptible FDW path.
+Managed scan applicability requires its own cut and parity receipt.
+
+The implementation admits one row group with 1–1,024 rows and at most
+64 KiB of contiguous compressed demand. This is a compressed-range
+bound per admitted reader. PostgreSQL and Arrow decode memory, the
+block cache and simultaneous readers still need separate measurements.
+The admission proof requires the push decoder's first `NeedsData`
+set to match the validated projected chunks. An existing read-ahead
+window, a gap, a larger group, row-group pruning, legacy index-page
+metadata or ambiguous demand uses the ordinary reader.
+
+**C.2b local receipt.** Stock PG19 and the assertion fork each issued
+four versus three ranged GETs totaling 392 bytes at their fixed
+four-row fixture pin, with caching off and on. The union of byte ranges
+and exact `(id, seq)` pairs matched. `LIMIT 0` issued zero Parquet range
+GETs, and `LIMIT 1` and the selective predicate preserved their rows
+and byte coverage. At the position-delete pin both returned
+`[(10,1),(20,2),(30,4)]` and retained one separate delete-file GET.
+The signed held merged body canceled with `57014`, one context cleanup,
+and an exact retry on a fresh socket. The Rust fixture reduced four
+data ranges to one at 16,704 bytes and exercised a hidden equality key
+together with an absolute position delete. These are local correctness
+and request-shape receipts. Workload coverage and cost stay in §5.3.
+
+
+#### 5.2.2 Admission and lifetime
+
+1. Validate half-open intervals against admitted file size and projected
+   chunk membership. When the decoder's exact first demand equals two
+   or more adjacent chunks of the same small group, take their zero-gap
+   union within the 64 KiB cap.
+2. An existing read-ahead window, ambiguous range offsets, gaps, larger
+   groups, pruning and legacy index-page metadata keep the ordinary
+   page reader. The serial adapter uses a fresh task handle and its
+   existing block cache.
+3. Read the union through the authorized interruptible path, validate the
+   logical length, and pass exact slices of one shared allocation to the
+   decoder. The serial reader has one consumer and one read. Cancellation
+   drops the future and partial bytes before PostgreSQL processes the
+   signal. The provider may finish handling an already-issued request.
+4. The 64 KiB cap bounds one compressed union. Measure decoded batches,
+   cache allocations and concurrently admitted readers separately.
+
+A future generalized adapter must subtract already resident ranges,
+track the retained-byte budget while slices live, and prove that
+concurrent consumers can share one in-flight allocation. Positive gap
+and larger span experiments use independent budgets. The 64 KiB gap
+and 8 MiB span remain sweep points.
+
+
+#### 5.2.3 Work order and tests
+
+| Slice | Boundary and first red | Smoke required before advancing |
+|---|---|---|
+| C.2a demand tracing | Record the decoder's exact first demand and confirm same-group adjacency. Separate omitted columns, larger groups, and legacy index-page metadata. | The tracing fixture adds no provider reads to plan demand. The admission fixture uses ordinary decoding when byte parity is unproven. |
+| C.2b serial bounded adapter | Require one GET for an adjacent data union, preserve the same ranges in sparse and larger-group controls, and reject known legacy index-page metadata before fetching. | Run the pinned stock and assertion-fork tests with cache off/on, LIMIT 0 and first-row LIMIT, selective predicates, position and equality deletes, and cancellation followed by a signed same-pin retry. Generalized overlapping/cache-sharing and concurrent-consumer tests belong to the future adapter. |
+| C.2c measure and bank | Compare a fixed-pin q1 case with roll-forward projection and known contiguous demand. Fail on any digest change, bytes increase at equal coverage, unauthorized request, or additional attempt attributable to the coalescer with the gate off. | Run cache-off paired q1, q9 and q10 first. Repeat cache-on with the same package and pool setting. Repeat the three-backend interference control after serial parity. Publish the two-mode correctness and cost receipts. Keep the gate default off for the first merge. |
+
+Compare the off path to the accepted package at the same pin, caches,
+projection and provider layout. The gate-off smoke requires equal bags,
+signed scope and range identifiers, request count and fetched bytes.
+Run a fixture with no eligible adjacency as a negative control. A trace
+without sufficient eligible demand sends the implementation back to the
+adapter decision. Use the q9 scan-sharing prototype as a separate
+experiment if repeated opens dominate after C.2.
+
+### 5.3 Acceptance and performance sequence
+
+Use §4.1 as a historical projection-corrected reference and take a fresh
+same-package gate-off arm immediately before comparison. Use one backend
+per arm, record its PID and effective flags, and alternate paired trials.
+Use an independent result oracle that pins all tables, including q9
+`reason` and q10's two customer dimensions, and preserves PostgreSQL
+numeric semantics. Compare SQL files byte-for-byte. Swapping plans or
+changing file layout requires its own experiment.
+
+| Measure | Acceptance or proposed target |
+|---|---|
+| Correctness and demand | Identical multiset digest and count, pins, projection and recheck semantics on every sample. Zero unauthorized or unopened-group requests. Exact gate-off request and byte parity. |
+| Wire and logical work | Count HEAD, whole, ranged and conditional attempts and retries separately. Record read, cache, provider/HTTP, decode and PostgreSQL time. Require equal-or-lower fetched bytes at the same coverage and lower applicable range attempts on a positive C.2 fixture. Record first-row and total elapsed time, RSS and spill. |
+| q1 | Target at least 40% fewer successful range reads on the positive workload. 171 to roughly 40–60 GETs is a stretch target for the measured layout. |
+| q9 | Single-digit seconds from the historical 59 s cross-LAN sample is a stretch target. Require the actual eligible union reduction and a measured end-to-end speedup. Fixed phases, serial scheduling and repeated fact opens can set a floor. |
+| Sampling | Three pairs give an exploratory median and range. Five verified samples per arm support a qualified median. Use at least 100 per arm before reporting p95/p99. Record all failures and timeouts. |
+
+After the SF1 paired receipt and explicit approval to generate SF10,
+repeat the same experiment on a pinned SF10 layout and one shaped profile.
+Publish SF100 extrapolations with assumptions about group/file density,
+spill, request prices and reusable working set. Choose a larger instance
+or provider configuration from those observations and the real-provider
+audit. Apply Slice D only after the separate D0/provider and revocation
+gates in §6.
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
 
@@ -439,15 +584,36 @@ repeat statements collapses toward 0, `validate_gets` = distinct
 objects, p50 approaching the pre-#100 warm numbers; gate off
 reproduces today's numbers exactly.
 
-## 7. Next mergeable increment (review framing)
+## 7. Integration order and open decisions
 
-The next MERGEABLE increment is: the #106 fixture fix (exact aggregate
-2001000 for sum(1..2000); reset tested in the same backend after a
-nonzero reading), accurate storage-operation counter labels (narrowed
-claims), and a verified same-backend rebaseline (q1/q9/q10 receipts
-per §4). Transport pooling (§5.1) and range coalescing (§5.2) are then
-reviewed as independent changes against that baseline. Slice D (§6)
-waits on the §6.1 qualification protocol and the §6.3 test ladder.
+Merged #106 supplies required-column projection, completed-operation
+counters and opt-in scoped transport. Merged #105 supplies task object
+read cancellation. #110 merged at `a3395f2f2e8` and supplies logical body
+bounds and conditional range evidence for its stated profiles. The C.2
+trace runs on that accepted tree. #112
+adds the exact-pinned q1/q9/q10 benchmark preset and precision contract.
+Require their accepted revisions before citing their corresponding
+runtime or qualification behavior at release.
+
+```mermaid
+flowchart LR
+    P["Merged #106 and #105"] --> T["C.2a demand trace and zero-gap planner"]
+    T --> C["C.2b single-owner reader integration"]
+    C --> S["C.2c SF1 pin-matched receipts"]
+    Q["#112 pinned q1/q9/q10"] --> S
+    S --> F["Approve and qualify SF10"]
+    S --> R["Optional q9 scan-sharing control"]
+    D0["#110 plus deployed D0 profiles"] --> D["Slice D revocation and generation ladder"]
+    C --> D
+    F --> A["Target provider audit"]
+```
+
+| Decision | Proposed disposition |
+|---|---|
+| C.2 GUC and defaults | Confirmed `lakehouse.read_coalescing` defaults off, with zero gap and a 64 KiB compressed union cap in this slice. |
+| Planned read sets | Confirmed internal Rust demand handling and existing scan ABI, with a Boolean setting hook. Any planned read-set FFI needs its own review. |
+| Slice D index | Decide before implementation. A bounded in-memory, per-backend candidate index fits the first experiment. A catalog table adds durability and new cross-backend authorization and lifecycle requirements. Both require fresh provider proof per execution. |
+| SF10 generation | Approve after the SF1 C.2 receipt. Use exact pins and a recorded file and row-group layout. Hold SF100 spend for the shaped SF10 result. |
 
 ## 8. Review questions (for Codex, v1 — dispositioned)
 
@@ -490,7 +656,13 @@ execution by $0.0004 to estimate this component for 1,000 executions.
 Whole-object counters describe completed storage reads across store types.
 REST traffic, retries and failed attempts require wire-level measurement.
 Apply a provider's billing rules after classifying those attempts.
-Coalescing and validated reuse require their own receipts.
+Coalescing and validated reuse require their own receipts. For example, a
+hypothetical tenfold q9 drop from 4,628 to about 463 successful reads
+would reduce this component from $1.85 to about $0.19 per 1,000
+executions at the illustrative rate. This excludes retries, scan metadata,
+probe and other provider charges. A validated warm execution can still
+issue a request per freshly authorized object as well as HEAD and
+catalog traffic.
 
 | Query | Previous range reads | After projection | Illustrative range component for 1,000 executions |
 |---|---:|---:|---:|
@@ -500,6 +672,11 @@ Coalescing and validated reuse require their own receipts.
 
 ## 11. Placement and sizing hypotheses
 
+The observed q9 cross-LAN trial took about 59 s versus about 68 s
+on loopback with the same observed storage counts and digest. An 8-vCPU
+shaped comparison reported about 39% higher latency in its paired arm.
+These observations motivate reducing waited requests on both placements.
+They do not isolate the signer, SDK, disk or network contribution.
 The measured loopback profile gives request counts, response bytes and
 elapsed wall time. Use per-phase timing and an independent HTTP recorder
 to estimate the contribution of request latency, data transfer, decode,
@@ -604,11 +781,12 @@ choosing memory capacity or network capacity.
 
 1. Choose the smallest candidate that meets the SF1 admission, memory,
    and throughput gates on the selected architecture.
-2. After slice C.2 lands: generate SF10 (pyiceberg x10, ~3GB) on ds3,
-   run the paired rebaseline + sweep, verify §13.3 items.
-3. Only then commit SF100 hardware (r7g.8xl or i4i NVMe by residency)
-   and re-tune: block cache = dataset size, shared_buffers/work_mem
-   per SF10 join scale, parallel workers per vCPU.
+2. After the SF1 C.2 receipt and explicit approval, generate SF10 on ds3.
+   The roughly 3 GB estimate assumes the same generator and layout.
+   Run the paired rebaseline and sweep, including §13.3.
+3. Use the resulting request, memory and spill evidence to pick an SF100
+   shape and cache budget. Size PostgreSQL memory and reader concurrency
+   from the observed pressure and qualified reusable working set.
 
 
 ## 14. Emulation-first doctrine (aiserver1/ds3 -> AWS audit)
