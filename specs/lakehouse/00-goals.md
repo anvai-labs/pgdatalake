@@ -5,9 +5,9 @@
 0. **Format-generic lakehouse, iceberg-first.** The shared core
    (`pgdatalake-core`) and the SQL surface (`lakehouse` schema, `USING
    lakehouse` TableAM with a `FORMAT` reloption, `pg_lakehouse` views,
-   `lakehouse.*` GUCs) are table-format-agnostic: Delta Lake, plain
-   Parquet/Avro and engine integrations (DataFusion, Polars) are future
-   FORMAT layers, not rewrites. Iceberg-specific concepts never leak into
+   `lakehouse.*` GUCs) are table-format-agnostic. Future storage formats extend the format layer.
+   Other execution engines can consume the [published reader](modules/02d-embedded-published-reader.md)
+   through a host adapter. Iceberg-specific concepts never leak into
    generic naming. *(Added 2026-11-19 with the naming generalization.)*
 1. **Iceberg as a native storage engine.** `CREATE TABLE … USING lakehouse FORMAT iceberg` stores the
    table as a real Apache Iceberg table (Parquet data files, `metadata.json`,
@@ -78,3 +78,9 @@
    confined to a reviewed allowlist (see [RULES.md](RULES.md)).
 5. **MinIO is the CI baseline.** Every feature must pass against MinIO first; cloud
    SDK behaviors are layered on top.
+
+## Superseded
+
+On 2026-12-02 the earlier grouping of execution-engine integrations with future
+FORMAT implementations was superseded. Hosts can share Iceberg file semantics
+while keeping distinct planners, transactions, and lifecycles.

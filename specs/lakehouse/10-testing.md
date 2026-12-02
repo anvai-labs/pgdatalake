@@ -1,5 +1,7 @@
 # 10 — Testing Strategy
 
+Cross-host qualification uses the [portable reader oracle](modules/02d-embedded-published-reader.md#portable-oracle-and-handoff). Retain independent counts and row bags at an exact pin, then exercise cancellation, partial errors and outstanding batch lifetimes in each real host.
+
 The [core release gates](modules/08a-core-release-gates.md) define the current milestone fixtures and distinguish merged provider tests, live integration and proposed release evidence.
 
 ## 1. Environment matrix

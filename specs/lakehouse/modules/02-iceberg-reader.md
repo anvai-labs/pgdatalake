@@ -1,5 +1,7 @@
 # Anvai Lake Iceberg reader and batch module
 
+For a new consumer start at [the embedded reader contract](02d-embedded-published-reader.md). It records which typed views PostgreSQL borrows and which Arrow results an external host must own.
+
 **Read** [shared contracts](00-integration-contracts.md). **Own** `scan.rs`, `manifest.rs`, `parquet.rs`, `puffin.rs`, reader-side Rust `ffi.rs` exports and `batch_fill.c`. The catalog module supplies a pin and authorized storage. FDW and TableAM derive required output/qual columns and own PostgreSQL slot lifetime.
 
 For repeated dashboard work, use the [shared published reader and BI reuse contract](02a-bi-reuse.md).

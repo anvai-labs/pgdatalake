@@ -1,5 +1,7 @@
 # 01 — Architecture
 
+The [embedded published reader](modules/02d-embedded-published-reader.md) defines the in-process boundary for host adapters. The PostgreSQL FDW and the managed published arm share admitted Iceberg work. PostgreSQL owns execution permissions, SQL residuals, the managed cut and staged overlay.
+
 ## 1. Two kinds of Iceberg tables, one core
 
 ```

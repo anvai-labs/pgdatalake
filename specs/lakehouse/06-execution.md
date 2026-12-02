@@ -1,5 +1,7 @@
 # 06 — Parquet Execution: Scans, Pushdown, Parallelism
 
+The [physical batch and owned-stream contract](modules/02d-embedded-published-reader.md) governs consumers of a pinned published scan. It distinguishes a filtered physical batch, a visible result and terminal EOF.
+
 ## 1. Scan planning pipeline
 
 ```
