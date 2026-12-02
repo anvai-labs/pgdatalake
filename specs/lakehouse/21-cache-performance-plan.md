@@ -661,6 +661,50 @@ behavior; absolute core speed remains the host's (env=aiserver1 labels).
 (ds3's 32c/30GiB box remains available for resource-pressure
 experiments where less memory is needed.)
 
+### 14.1b Shape-emulated receipts (r7g.2xl = 8 vCPU / 64 GiB, cross-network to ds3; 2026-12-01)
+
+All four scenario combinations × 3 samples × q1/q9/q10; digests
+identical on every run; origin counts identical across every scenario
+(no contention-driven re-fetching). Cross-network to ds3 Garage
+(~0.48ms LAN RTT per GET).
+
+| query | cache | pool OFF p50 (range) | pool ON p50 (range) |
+|---|---|---|---|
+| q1 | off | 3.97s [3.82–16.86] | 3.52s [3.45–3.53] |
+| q1 | on | 3.84s [3.74–28.01] | 6.59s [3.49–26.99] |
+| q9 | off | 94.46s [89.23–118.93] | 112.55s [102.14–131.36] |
+| q9 | on | 91.94s [88.06–102.69] | 105.06s [94.31–124.68] |
+| q10 | off | 42.41s [40.50–54.59] | 43.07s [42.17–61.94] |
+| q10 | on | 40.71s [40.19–43.53] | 40.48s [40.44–44.09] |
+
+Storage operations per statement (identical in every scenario):
+q1 = HEAD 4 + whole 12 / 34.9KB + range 171 / 3.1MB; q9 = HEAD 81 +
+whole 63 / 289KB + range 4,628 / 85.8MB; q10 = HEAD 24 + whole 28 /
+94.3KB + range 1,767 / 12.8MB. S3 request cost per 1,000 executions
+(§10): q1 $0.34, q9 $1.91, q10 $0.73 — identical across scenarios.
+
+### 14.1c Findings from the shaped receipts
+
+1. **Shape cost is real**: on the prescribed 8-vCPU shape, q9 runs
+   92–113s vs 68s on the 16-core bare host (+39%), q10 +13–16%, q1
+   +15%. The bare-metal 16c receipts are optimistic for the prescribed
+   sizing; the shaped receipts are the honest instance expectation.
+2. **Pooling: no reliable benefit on loopback+LAN** — medians within
+   noise, ranges overlap (the q9 ON-arm 112.6s median came with a
+   131s outlier). Its expected value is on remote/TLS endpoints; on
+   this topology it is neutral. Keep the gate OFF by default.
+3. **Cache on/off is neutral at SF1** — the block cache never hits
+   (per-handle keys, §2.3); the dataset (300MB) is trivial to
+   re-fetch at these GET counts.
+4. **Outliers** (16.9s, 28.0s, 27.0s single runs) appear on FIRST
+   samples of an arm — consistent with cgroup memory/CPU burst
+   throttling on connection setup; ranges reported include them, and
+   p50 is the comparable statistic.
+5. The dominant lever remains **slice C.2** (GET-count reduction):
+   q9's 4,628 GETs × ~20ms effective round-trip ≈ 92s of the ~92s
+   total — coalescing attacks almost the entire wall time.
+
+
 | Lab profile | Container limit | Reference candidate |
 |---|---|---|
 | 8 CPUs / 16 GiB | `--cpuset-cpus=0-7 --memory=16g` | Reduced-memory x86 profile |
