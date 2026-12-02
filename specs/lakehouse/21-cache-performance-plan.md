@@ -493,8 +493,8 @@ within C.2's 1,024-row limit. q9's `reason` reference needs only
 `r_reason_sk`. The two q1 `store` columns are `s_store_sk` at
 `[4,153)` and `s_state` at `[3677,3755)`, with omitted bytes between
 them. The expected C.2 coverage for the shipped projections is zero
-on this captured layout. The q9 parity receipt confirmed the prediction
-for its two tables. q1 and q10 still need exact-package workload parity.
+on this captured layout. The exact-package q1/q9/q10 gate parity
+receipts confirmed unchanged logical storage calls for those runs.
 
 The pinned `store_sales` footer census found eight row groups, one
 per file, spanning 237,568–422,804 rows per group. Neither offset
@@ -537,6 +537,14 @@ beats reading the full projection. Require equivalent permissions,
 schema and delete plan across every shared reference. Prove those
 constraints before considering automatic execution or a managed cut.
 
+A PostgreSQL 20devel scratch test now covers the expression boundary.
+Given two copies of `(1, 10, 51)` and `(2, NULL, NULL)`, the original
+CASE and a base-column-only materialized control returned 10. Moving a
+volatile expression from the untaken ELSE into the shared projection
+raised `P0001`. Keep branch expressions downstream of the proposed
+shared input. This test exercises SQL evaluation order. It leaves the
+provider-refusal and selective scan controls open.
+
 #### Measured q9 canary at the saved SF1 pins
 
 The reviewed `5f73bae4e28` package ran extension 1.27 against the ds3
@@ -559,11 +567,39 @@ one observation and a fixed execution order. The receipt has no wire
 attempts, spill totals, latency distribution or production cost result.
 Use it to choose the follow-up experiment. Keep C.2 default off.
 
-The package from the reviewed tree passed a checksum and PostgreSQL 20devel
-startup smoke in the private ds3 socket. Its C.2 GUC showed off, on and
-off across the default, explicit set and reset. This qualifies staging
-and configuration. q9 has a pinned FDW canary. The full workload
-comparison and independent wire accounting remain open.
+#### Independent SF1 oracle
+
+PyIceberg loaded the referenced columns for all ten saved Iceberg pins
+into isolated PostgreSQL heap tables. Each load matched the catalog row
+count. The shipped q1, q9 and q10 SQL ran before the Lakehouse extension
+was loaded. Their result bags were 100, 1 and 3 rows with digest prefixes
+`e0829454ba49`, `54dacef2c4f1` and `7bd978087f29`. The first q1 heap
+attempt reached its 180-second timeout. The retry used 128 MiB
+`work_mem` and a 480-second timeout on the heap only, and q1 completed
+in 321.8 seconds. The heap plan evaluates the correlated subplan over
+the CTE per outer row. The FDW used 4 MiB `work_mem` in a separate phase of the run. The
+heap elapsed time describes the oracle run.
+
+#### q1 and q10 gate parity at the saved SF1 pins
+
+On the same exact package, q1 and q10 matched their independent result
+bags with every cache and coalescing combination. The scoped FDW arms
+ran in one backend, one sample per combination, with transport pooling
+off, read profiling on and `work_mem = 4 MiB`. There was no attempt to
+reset provider caches between samples.
+
+| Query | Result rows | Range reads per arm | Range bytes per arm | Elapsed range across the four arms |
+|---|---:|---:|---:|---:|
+| q1 | 100 | 171 | 3,106,715 | 3.980–4.594 s |
+| q10 | 3 | 1,767 | 12,845,969 | 44.507–45.068 s |
+
+All seven logical storage counters were identical across each query's
+four arms. The q9 gate pair above used cache off. The benchmark package
+also passed its checksum, startup and off/on/off GUC canary before the
+workload. This closes the saved-pin correctness and operation-count
+check on the scoped ds3 fork. The samples do not establish a timing
+distribution or a production storage bill. Base the next scale
+decision on measured q9 sharing costs and shaped SF1 tests.
 
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review

@@ -15,14 +15,15 @@ flowchart LR
 
     C2 --> Package["Exact ds3 package and private socket<br/>DONE · gate canary"]
     Runner --> Pins["Capture 10 candidate snapshots<br/>DONE · ds3"]
-    Pins --> Oracle["Bind saved pins and build heap oracles<br/>q9 ready · q1/q10 open"]
+    Pins --> Oracle["Heap oracle at all ten pins<br/>q1/q9/q10 ready"]
     Pins --> Census["Pinned manifest and footer census<br/>DONE · 25 files"]
-    Package --> SF1["SF1 · gate parity at saved pins<br/>q9 PASS · q1/q10 open"]
+    Package --> SF1["SF1 · gate parity at saved pins<br/>q1/q9/q10 PASS"]
     Oracle --> SF1
     Census --> SF1
-    SF1 --> Decision{"Read shape reaches workload?"}
-    Decision -->|Coverage and gains| SF10["SF10 shape and concurrency trial<br/>LATER · approval"]
-    Decision -->|q9 coverage too narrow| Next["q9 one-scan control: 929 vs 4,628 ranges<br/>Repeat with wire and spill evidence"]
+    SF1 --> Decision["C.2 · same reads on this layout<br/>Keep default off"]
+    Decision --> Next["q9 one-scan control: 929 vs 4,628 ranges<br/>Repeat with wire and spill evidence"]
+    Next --> Shape["Shaped SF1 · latency and I/O budget<br/>Scale decision"]
+    Shape --> SF10["SF10 shape and concurrency trial<br/>LATER · approval"]
     Next --> Requalify["Repeat SF1 parity on next adapter<br/>New receipt"]
     Requalify --> SF10
     SF10 --> Scale["M4 · Cost, sizing and provider audit<br/>LATER"]
@@ -38,25 +39,26 @@ flowchart LR
     classDef merged fill:#dcfce7,stroke:#166534,color:#132f20
     classDef critical fill:#fef3c7,stroke:#a16207,color:#432607,stroke-width:2px
     classDef gated fill:#e0f2fe,stroke:#0369a1,color:#112a3d
-    class Core,Read,C2,Runner,Pins,Census,Package merged
-    class Oracle,SF1,Decision,Next critical
+    class Core,Read,C2,Runner,Pins,Census,Package,Oracle,SF1,Decision merged
+    class Next,Shape critical
     class SF10,Requalify,Scale,Hosted,Managed,Retain,Preview,D0,Reuse,More gated
 ```
 
-The full SF1 qualification remains on the performance critical path.
-The exact-package q9 gate pair matched the independent heap oracle
-and used identical origin operations. The one-scan control cut range
-reads from 4,628 to 929 in one sample per arm. Repeat that comparison
-with wire and spill evidence alongside q1/q10 oracles and gate parity.
-Hosted pilot and managed preview have independent release gates. The dated schedules in the foundation audit preserve their
-original planning assumptions. [Release gates](modules/08a-core-release-gates.md)
+The exact-package q1/q9/q10 gate parity passed at the saved pins.
+Each query matched its independent heap result and kept the same
+logical storage operations with coalescing off and on. The q9
+one-scan control cut range reads from 4,628 to 929 in one sample per
+arm. Repeated q9 wire and spill evidence and shaped SF1 are the
+remaining performance dependencies for the scale decision.
+Hosted pilot and managed preview have independent release gates. The
+foundation audit preserves the original schedule assumptions. [Release gates](modules/08a-core-release-gates.md)
 · [Historical schedule](20-foundation-audit.md#gantt-planning-view)
 
 | Workstream | Verified position | Next exit |
 |---|---|---|
 | M0–M1 Core read foundation | #106 consumes the required projection and exposes per-backend accounting. #105 and #113 cancel provider waits and preserve exact pinned retries. #110 validates ranges alongside cancellation. Both Linux FDW packages have release fixture coverage. | Validate the actual deployed package, provider/client network, rotation, TLS and capacity before a hosted release. |
-| C.2 In-execution coalescing | #114 merged at `5f73bae4e28` after two hosted runs and independent review. The local exact-pin fixture cut four ranged GETs to three at 392 bytes with identical pairs and byte coverage in both cache modes. The merged body canceled with `57014` and retried at the same pin. The GUC defaults off. | Complete the SF1 join and measure workload coverage before selecting the next read-path optimization. [C.2 contract](21-cache-performance-plan.md#52-c2--zero-gap-coalescing-after-projection) |
-| C.2c SF1 fixture | #112 merged the pinned workload preset. The read-only independent census covered 25 manifest files at all ten candidate pins. All eight `store_sales` files exceed 1,024 rows. Two small dimension files pass the file-size screen, with singleton or non-adjacent query projection. The reviewed package passed its checksum, startup and coalescing GUC smoke in an isolated ds3 socket. | q9 gate parity passed at both pins against a heap oracle. Finish q1/q10 parity, then collect repeated q9 one-scan samples with wire and spill counts before expanding beyond SF1. [Pinned qualification](../../scripts/perf/README.md#pinned-tpc-ds-qualification) |
+| C.2 In-execution coalescing | #114 merged at `5f73bae4e28` after two hosted runs and independent review. The local exact-pin fixture cut four ranged GETs to three at 392 bytes with identical pairs and byte coverage in both cache modes. The merged body canceled with `57014` and retried at the same pin. The GUC defaults off. | The pinned SF1 comparison held logical requests flat. Keep coalescing default off and qualify repeated-scan sharing separately. [C.2 contract](21-cache-performance-plan.md#52-c2--zero-gap-coalescing-after-projection) |
+| C.2c SF1 fixture | #112 merged the pinned workload preset. The read-only independent census covered 25 manifest files at all ten candidate pins. All eight `store_sales` files exceed 1,024 rows. Two small dimension files pass the file-size screen, with singleton or non-adjacent query projection. The reviewed package passed its checksum, startup and coalescing GUC smoke in an isolated ds3 socket. | The saved-pin q1/q9/q10 gate comparison passed against the independent heap oracle for all ten tables. Repeat q9 sharing with wire and spill counts, then run shaped SF1 before the scale decision. [Pinned qualification](../../scripts/perf/README.md#pinned-tpc-ds-qualification) |
 | M2 Managed preview | Core fixture evidence covers WAL-backed staging, reply-loss reconciliation, compatible cuts and independent exact rows. | Rejoin effective-role retention, credentials, scheduler and single-writer recovery on the intended deployment. [Managed gates](modules/08a-core-release-gates.md) |
 | M3 Provider parity and Slice D | Exact pins and selected schema/delete profiles are qualified locally. #110 established conditional-read evidence for its named profile. | Qualify each deployed credential and encryption path, then unchanged-credential revocation, generation replacement, and governed row/column enforcement. [Reuse gates](21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review) |
 | M4–M5 Scale, maintenance and expansion | Local diagnostics and targeted fixes are merged. Existing shape and cost numbers come from historical profiles. | Complete shaped SF1 and approved SF10 evidence, then decide SF100. Production maintenance, capacity/soak, additional catalogs and marketplace surfaces follow their own gates. |
@@ -72,9 +74,8 @@ columns predict ordinary-reader fallback for the current canaries.
 All eight `store_sales` files have one large row group. The three q9
 fact columns lack offset and column indexes in all eight groups.
 Statement-local scan sharing is therefore the first follow-on
-experiment on this layout. The exact-package q9 canary verified
-identical gate-off/on calls and rows. q1/q10 still need pinned runtime
-parity. [Layout
+experiment on this layout. Exact-package q1/q9/q10 matched their
+independent result bags and gate-off/on logical storage calls. [Layout
 qualification](21-cache-performance-plan.md#54-pin-capture-and-layout-eligibility)
 
 
@@ -121,10 +122,10 @@ PG19.0. The managed writer and its visibility proof can advance separately.
 | Track | Established evidence | Next dependency and exit |
 |---|---|---|
 | FDW cardinality and physical cost, 02/19 | #111 merged at `552c1e1c67e` after independent review and hosted CI. Pinned one- and three-file layouts returned `[10,20,30]` with 9 and 19 object requests, estimated 1 and 3 pages, and cost 10.07 and 30.07 planner units. The floating control retained 1 page. Plain EXPLAIN issued zero origin requests. The two-arm cursor kept its initialized pins across an append. | Qualify the accepted projection baseline on pinned q1/q9/q10 before fitting request or lookup costs. A lazy-admission design must preserve the authorized pin across matching scans and portal suspension. Managed costing needs separate compatible-cut visibility evidence. [Reader statistics](modules/02-iceberg-reader.md#foreign-table-statistics-from-live-rows) |
-| FDW projection and storage counters, 21 | #106 merged at `b96b5c0bccf` after independent review and hosted CI. The same-pin eight-file broad stock join read 24 ranges and 14,696 bytes versus 48 ranges and 1,635,888 bytes on the baseline. The payload-required control kept the same I/O. The fork verified same-backend counter reset. The paired runner rejects divergent result bags. | Measure pinned q1/q9/q10 on this projection baseline with an independent oracle and wire recorder before calibrating costs. [Cache performance plan](21-cache-performance-plan.md) |
+| FDW projection and storage counters, 21 | #106 merged at `b96b5c0bccf` after independent review and hosted CI. The same-pin eight-file broad stock join read 24 ranges and 14,696 bytes versus 48 ranges and 1,635,888 bytes on the baseline. The payload-required control kept the same I/O. The fork verified same-backend counter reset. The paired runner rejects divergent result bags. | Pinned q1/q9/q10 now have an independent oracle and logical storage receipts. Wire and spill measurements are still needed before calibrating costs. [Cache performance plan](21-cache-performance-plan.md) |
 | FDW in-flight cancellation, 02 | #105 merged at `cd30593eedd` after independent review and hosted CI on both Linux packages. The shared fixture covers task-open, projected-column decode and delete-bearing COUNT fallback, signed same-pin retry, statement timeout (`57014`), administrator termination (`57P01`) and transaction timeout (`25P04`). The held HEAD with a 2 s transaction timeout took 5.09 s before the fix and 1.87 s from the observed hold on stock PG19 after it. | Periodic client-disconnect detection, catalog, scan planning, ANALYZE and managed I/O have separate interruption boundaries. [Reader cancellation](modules/02-iceberg-reader.md#in-flight-object-cancellation) |
 | Conditional ranges, 06b/21 | #110 merged at `a3395f2f2e8` with scoped conditional and logical-range validation, local-file truncation coverage, held-response cancellation and provider-scoped evidence. | Requalify provider issuance, encryption and revocation before enabling cross-execution reuse. [Conditional range evidence](modules/06b-scoped-read-handoff.md#conditional-ranges-for-a-future-cache) |
-| C.2 zero-gap range coalescing, 21 | #114 merged at `5f73bae4e28` with a default-off flag. The exact-head stock and fork fixtures reduced four to three ranged GETs on 392 bytes in both cache modes. They preserved row pairs through LIMIT, predicates and position deletes, plus a fresh signed retry after cancellation. | q9 gate parity passed without request savings. Finish the q1/q10 parity checks and quantify statement-local sharing separately. [C.2 plan](21-cache-performance-plan.md#52-c2--zero-gap-coalescing-after-projection) |
+| C.2 zero-gap range coalescing, 21 | #114 merged at `5f73bae4e28` with a default-off flag. The exact-head stock and fork fixtures reduced four to three ranged GETs on 392 bytes in both cache modes. They preserved row pairs through LIMIT, predicates and position deletes, plus a fresh signed retry after cancellation. | Pinned SF1 q1/q9/q10 gate parity passed with unchanged logical request counts. Quantify statement-local sharing separately. [C.2 plan](21-cache-performance-plan.md#52-c2--zero-gap-coalescing-after-projection) |
 | Stock reader, 01/02/06 | #53 supplies execution-time FDW COUNT and same-pin fallback. #54/#58/#61 cover effective mapping, enrolled root, real SQL logins, rotation and revocation. #70 runs the [TLS smoke](../../src/test/lakehouse/fixtures/stock-scoped-tls.sh) for those reads and reconnect on verified PG-wire with SCRAM. | The scoped reader now bounds catalog and metadata reads and reuses the approved observation for exact-pin planning. The ordinary external pilot needs a deployed client-network, login and grant-generation test. Governed provider identity follows its own gate. Preserve ordinary/pinned count and denied-sibling controls. [External client handoff](modules/10-downstream-handoff.md#external-postgresql-client-handoff) |
 | Governed tables, 01/02/06/08 | #67–69 define BI reuse, provider scope and a verifier for 12 positive SQL executions and six refusals. Current governed results come from synthetic evidence. | Implement and run one provider's protected plan on a real enrolled table. Require exact source pin, actual consumption, masks and distinct effective scopes. Only then qualify reuse and multiple readers. [Verifier](modules/06c-governed-published-read.md) |
 | Managed send and recovery, 01/04 | #75–79 qualified discovery, scoped credentials, bounded ledger loads, stale-work refusal and native lookup/finalize after WAL restart. #80 qualified a native WAL authorization hold with zero provider requests and a lookup-only receipt. #81 rejects assigned launcher XIDs, bounds ledger-lock waits and qualifies a process-local Rust prepare handle that can be dropped without a catalog POST. #83 adds the [C preparation ABI](modules/04b-scoped-send-admission.md#process-local-native-preparation-abi), which exposes the exact bounded proposal. #85’s opt-in native 1.14 diagnostic joins role-bound static Send credentials to it after closing the ledger transaction, then discards the proposal. Opt-in 1.16 [dispatches once](modules/04b-scoped-send-admission.md#native-one-shot-dispatch) through the live handle after durable authorization and proves both reply-loss barriers with the static mapping fixture. Opt-in 1.17 supplies separate purpose-checked native session credentials and rejects mapping rotation during preparation. | Qualify actual provider issuance, renewal and revocation, hard-disable fencing, bounded polling and primary promotion. Keep recovered attempts lookup-only. [Publisher handoff](modules/04b-scoped-send-admission.md#native-worker-integration) |
