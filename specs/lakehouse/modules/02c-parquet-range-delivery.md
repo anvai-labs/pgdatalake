@@ -14,8 +14,8 @@ SF10 guarded q9. The first bounded continuation finishes a projected chunk
 when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
 further requests against the 64 KiB prototype, with the same bytes on
 both the full q9 and short LIMIT control. Independent phase measurements
-point next to PostgreSQL row materialization. Start new executor work
-at R4 after the reader integration gate. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
+point next to PostgreSQL row materialization. R4 owns the slot-materialization experiment. Prepare its workload in parallel.
+Sequence production batch-consumer changes after [E1](02d-embedded-published-reader.md#work-packages-and-integration-order) so both changes preserve empty selections and interrupts. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
 
 ```mermaid
 flowchart LR

@@ -1,5 +1,7 @@
 # 12 — Roadmap (M0 → M5)
 
+The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
+
 The [current milestone status and estimates](20-foundation-audit.md) reconcile this roadmap with the merged runtime and qualification receipts.
 
 Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold. The current schedule states its staffing and access assumptions.

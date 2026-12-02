@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "table": {
+    "table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c",
+    "ref": "main",
+    "snapshot_id": "9007199254740993",
+    "schema_id": 2,
+    "format_version": 2,
+    "partition_spec": []
+  },
+  "schema": [
+    {"id": 7, "name": "score", "type": "long", "required": false},
+    {"id": 11, "name": "customer_key", "type": "string", "required": true}
+  ],
+  "data_files": [
+    {
+      "id": "old.parquet",
+      "data_sequence_number": 3,
+      "physical_fields": [
+        {"id": 11, "name": "customer_key"},
+        {"id": 7, "name": "old_score"}
+      ],
+      "rows": [["keep", 10], ["position", 11], ["erase", 12], ["keep", 20], ["keep", null]]
+    },
+    {
+      "id": "new.parquet",
+      "data_sequence_number": 4,
+      "physical_fields": [
+        {"id": 7, "name": "score"},
+        {"id": 11, "name": "customer_key"}
+      ],
+      "rows": [[12, "erase"], [20, "keep"], [30, "keep"]]
+    }
+  ],
+  "position_deletes": [
+    {"data_sequence_number": 3, "data_file": "old.parquet", "positions": [1]},
+    {"data_sequence_number": 3, "data_file": "new.parquet", "positions": [2]}
+  ],
+  "equality_deletes": [
+    {"data_sequence_number": 4, "equality_ids": [11], "keys": [["erase"]]}
+  ],
+  "cases": [
+    {
+      "id": "renamed-projection-and-deletes",
+      "projection": [7],
+      "expected": {
+        "schema_field_ids": [7],
+        "rows_unordered": [[10], [12], [20], [20], [30], [null]],
+        "row_count": 6
+      }
+    },
+    {
+      "id": "residual-after-deletes",
+      "projection": [7],
+      "residual": {"op": "ge", "field_id": 7, "value": 12},
+      "expected": {
+        "schema_field_ids": [7],
+        "rows_unordered": [[12], [20], [20], [30]],
+        "row_count": 4
+      }
+    },
+    {
+      "id": "zero-column-count-after-deletes",
+      "projection": [],
+      "expected": {"schema_field_ids": [], "row_count": 6}
+    }
+  ],
+  "stream_cases": [
+    {
+      "id": "error-after-first-batch",
+      "steps": ["deliver_first_batch", "fail_next_decode"],
+      "expected": {
+        "delivered_batches": 1,
+        "terminal_status": "error",
+        "complete": false,
+        "implicit_replays": 0,
+        "requests_started_after_terminal": 0
+      }
+    },
+    {
+      "id": "cancel-after-first-batch",
+      "steps": ["deliver_first_batch", "hold_next_read", "cancel"],
+      "expected": {
+        "delivered_batches": 1,
+        "terminal_status": "cancelled",
+        "complete": false,
+        "implicit_replays": 0,
+        "requests_started_after_terminal": 0,
+        "terminal_before_held_read_released": true
+      }
+    }
+  ]
+}

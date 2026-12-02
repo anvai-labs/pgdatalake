@@ -1,5 +1,7 @@
 # PostgreSQL Lakehouse (`pgdatalake`) — Fork Design Specs
 
+For work on reusable Iceberg execution start at the [embedded reader contract and dependency order](modules/02d-embedded-published-reader.md). The released PostgreSQL reader provides the recovery baseline. Python and native Rust adapters are proposed consumers.
+
 The [foundation audit and delivery schedule](20-foundation-audit.md) records the current implementation, release evidence and dependencies.
 
 This directory contains the design specifications for making this PostgreSQL fork
@@ -7,8 +9,8 @@ This directory contains the design specifications for making this PostgreSQL for
 query and manage open table-format tables (external tables that already live in a
 catalog, and internal managed tables whose on-disk format *is* the table format).
 **Apache Iceberg is the first and initially only FORMAT**, implemented on the
-format-generic `pgdatalake-core` Rust core; Delta, Parquet/Avro files and engine
-integrations (DataFusion, Polars) are future FORMAT layers by design — hence the
+format-generic `pgdatalake-core` Rust core; Delta, Parquet/Avro files are possible future format work. Other execution engines
+can consume the published reader through an adapter — hence the
 generic `lakehouse` SQL surface chosen up front (2026-11-19; see
 01-architecture.md, RULES.md §4).
 

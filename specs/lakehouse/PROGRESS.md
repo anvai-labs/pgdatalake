@@ -1,6 +1,22 @@
 # Lakehouse progress and release gates
 
-## Current dependency order
+## Published reader and current dependency order
+
+The [source recovery release](retro/v0.1.0-reader.1.md) is tagged on `lakehouse-dev`
+at `163090b98b1b`. #119 banked the bounded reader and growth-mode page-header
+lifetime fix. Its linked release record distinguishes the Rust suite, stock/fork
+SQL smoke, Trino comparison and the shaped SF10 measurements.
+
+**First open implementation:** E1, physical batch progress at the PostgreSQL
+consumer. Then E2 fallible decode and E3 authorized, owned batches. Q can build
+the [shared vector](modules/fixtures/embedded-reader-v1.json) in parallel.
+Python and downstream Rust host smokes, new managed wiring and cross-host
+performance evidence remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)
+for the file owners and first reds. R4 owns slot cost. Reconcile PR #109's native
+batch/planning proposal on this baseline before it changes a shared interface.
+The upstream sync has its separate integration queue.
+
+## Earlier integration evidence
 
 Public #100 at `d929bdfa9af` integrated the reader audit after
 public #104 at `adea16c04ab`. Its tested tree passed fork, stock and Rust
@@ -17,8 +33,7 @@ planning repairs, scan ownership, release gates and estimated schedule.
 Public #105 covers cancellation while an FDW task object request is
 outstanding. The `feature/m1-interruptible-fdw-session` checkpoint extends
 the probe to scoped REST LOAD during ordinary scans and COUNT. Local stock
-and fork fixtures verify same-session recovery for held headers and bodies. Hosted
-CI and independent PR review remain pending. Object-store reads during scan
+and fork fixtures verify same-session recovery for held headers and bodies. The scoped REST cancellation change subsequently merged in #113. Object-store reads during scan
 startup and unscoped catalog waits retain separate coverage gates. Parallel
 admission depends on an authorized immutable work description and a
 qualified per-worker request and memory budget.
@@ -48,9 +63,8 @@ The default-off serial reader candidate met its local SF10 q9 wire gate
 in five pairs, 9,453 → 995 ranged requests at identical bytes, 32.361 →
 20.951 s median. SF1 grouped q1, LIMIT, deletes and same-backend cancel
 and retry have separate controls. The remaining one-thread DuckDB gap
-is approximately 5.9× on the compared configurations. A slot-materialization
-experiment is next, subject to reader integration and a value-lifetime
-test. [Parquet delivery runbook](modules/02c-parquet-range-delivery.md#r4-measure-postgresql-slot-materialization)
+is approximately 5.9× on the compared configurations. The R4 slot-materialization experiment follows the E1 consumer contract
+and its own value-lifetime test. [Parquet delivery runbook](modules/02c-parquet-range-delivery.md#r4-measure-postgresql-slot-materialization)
 · [Measurement receipt](modules/fixtures/parquet-window-receipt.json)
 
 | Track | Established evidence | Next dependency and exit |
@@ -70,7 +84,7 @@ test. [Parquet delivery runbook](modules/02c-parquet-range-delivery.md#r4-measur
 | Query-shape taxonomy and cost ladder, 19 | Spec 19 fixes the five-family pathology taxonomy (A correlated-agg subplan — q1 fixed by the pullup; B declined correlated subplans — q4/q6 suspected; C row transport — q2/q7; D overfetch — q9/q5; E foreign cardinality), the telemetry contract that makes families self-identifying (fingerprint + per-SubPlan counters + resources, `--telemetry` in the perf driver), the remedy registry (deterministic, equivalence-proven rewrites only), and the cost-model ladder ending in an ONNX-compiled variant selector (≤50 µs p99, fallback-to-L1 on load failure, embedded restricted-ONNX evaluator preferred over a full runtime). | Dependency order is binding: telemetry → taxonomy → registry → L1 regression fit → L2 compiled model; L2 trains only if L1 residuals justify it. First empirical rows land with the 99-query sweep. [Spec 19](19-query-shape-taxonomy-and-cost-model.md) |
 
 | Cross-profile capture, §6.4 (2026-11-26) | **dataserver3 profile stood up and first SF1 medians recorded** (32c Xeon E5-2630L v3, 30Gi, rotational RAID; Garage S3 replacing the twice-wedged SeaweedFS; lakekeeper seeded from the WSL2 catalog dump; same pinned SF1 snapshots). SF1 medians: q1 34.8s, q2 118.5s, q3 18.5s (WSL2 NVMe: 4.8/2.3/~7 — storage-bound ×7-50 as §6.4 predicted). **q6 completed in ~160s** on this profile with pullup-v2 (pre-v2: >1800s timeout) — family-A fix confirmed cross-profile. **q4 classified: NOT family A/B — it is family C/D** (3 materialized CTEs each independently re-scanning the same fact tables from object storage + a 3-way join of the materialized results; no correlated SubPlans). 2-3h on this profile. Collectors captured 195 table_stats + 4,959 column_stats rows across the sweep. | Scan-sharing across CTEs re-scanning the same fact tables is the q4 remedy (registry: C/D lane) — next slice after entry-2. Dataserver3 env recorded in memory: garage S3 on compose alias s3:9000 (no host binding — host:9000 is another service), lakekeeper seeded via full pg_dump (partial seed = broken FKs), datalake flag REQUIRED in meson setup, flex/bison/cbindgen needed, tmp cleaner eats /tmp files. |
-| q4 DNF fix: stats hook + pivot fold, 19 §5 (2026-11-27) | **ALL 10 TPC-DS SF1 queries now complete on dataserver3** (first full-completing sweep on this profile). A1 `cte_stats_hook` (gated `lakehouse.cte_stats_hook`) synthesizes n_distinct for multiply-referenced CTE discriminator columns from reference-qual literals — planning input only. A2 q4-pivot fold (gated `lakehouse.q4_pivot`) rewrites the UNION-ALL-of-grouped-SELECTs CTE referenced 6× into per-key FILTERed aggregate clones over a coarsened GROUP BY (spec 19 §5 entry 3 contract: RTE_GROUP groupexprs lockstep law, per-branch FILTER conds, width-descriptor law, mixed numeric/float8 branch coercion). ds3 receipts (3 samples each, fold on, branch `feat/q4-pivot` @ `4d8b467f27e`, CI green): **q4 370.1s median (3/3 consistent; pre-fold: >900s DNF every run)**, q1 2.3s, q2 3.5s, q3 28.1s, q5 23.4s, q6 21.7s, q7 23.2s, q8 0.9s, q9 114.3s, q10 52.2s. EXPLAIN: "folded 6 references into 6 keys", NL chains → Merge/Parallel-Hash joins. Fixture `q4-pivot-check.py` (oracle A/B + decline preservation + mixed types + r7-r9 regression cases). Rounds 7-9 adversarial review: walker NULL-children convention bug (NULL from `CASE` with no outer expression aborted the whole traversal — why ds3's secyear CASE-only refs declined while the fixture passed) found via the ds3 receipt, fixed, CI-verified. **PR #102 open awaiting human merge.** | q4 residual: outer join still Merge-Joins with CASE Join Filters at ~95s warm / ~370s cold vs 191ms manual-rewrite experiment — candidate slice: stats on the appended clone columns or join-order work. LATERAL-in-subselect sweep hardening (reviewer-judged ship-safe). Gate-off A/B numbers not re-run post-fix (pre-fix gate-off = 900s DNF baseline). |
+| q4 DNF fix: stats hook + pivot fold, 19 §5 (2026-11-27) | **ALL 10 TPC-DS SF1 queries now complete on dataserver3** (first full-completing sweep on this profile). A1 `cte_stats_hook` (gated `lakehouse.cte_stats_hook`) synthesizes n_distinct for multiply-referenced CTE discriminator columns from reference-qual literals — planning input only. A2 q4-pivot fold (gated `lakehouse.q4_pivot`) rewrites the UNION-ALL-of-grouped-SELECTs CTE referenced 6× into per-key FILTERed aggregate clones over a coarsened GROUP BY (spec 19 §5 entry 3 contract: RTE_GROUP groupexprs lockstep law, per-branch FILTER conds, width-descriptor law, mixed numeric/float8 branch coercion). ds3 receipts (3 samples each, fold on, branch `feat/q4-pivot` @ `4d8b467f27e`, CI green): **q4 370.1s median (3/3 consistent; pre-fold: >900s DNF every run)**, q1 2.3s, q2 3.5s, q3 28.1s, q5 23.4s, q6 21.7s, q7 23.2s, q8 0.9s, q9 114.3s, q10 52.2s. EXPLAIN: "folded 6 references into 6 keys", NL chains → Merge/Parallel-Hash joins. Fixture `q4-pivot-check.py` (oracle A/B + decline preservation + mixed types + r7-r9 regression cases). Rounds 7-9 adversarial review: walker NULL-children convention bug (NULL from `CASE` with no outer expression aborted the whole traversal — why ds3's secyear CASE-only refs declined while the fixture passed) found via the ds3 receipt, fixed, CI-verified. PR #102 subsequently merged at `0215c50672d`. | q4 residual: outer join still Merge-Joins with CASE Join Filters at ~95s warm / ~370s cold vs 191ms manual-rewrite experiment — candidate slice: stats on the appended clone columns or join-order work. LATERAL-in-subselect sweep hardening (reviewer-judged ship-safe). Gate-off A/B numbers not re-run post-fix (pre-fix gate-off = 900s DNF baseline). |
 ### MVP integration order
 
 1. [Stock published reader](modules/10-downstream-handoff.md#external-postgresql-client-handoff) delivers the independent read-only pilot. For hosted use, verify the deployed backend and complete the external grant-rotation and cancellation drill. Provisioning and hosted admission can proceed alongside managed work.
