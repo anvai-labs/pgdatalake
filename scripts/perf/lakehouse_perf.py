@@ -41,18 +41,16 @@ from pathlib import Path
 
 import psycopg2
 
+from pinned_receipt import TPCDS_PINNED_SETS, run_pinned
+
+
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DDL = REPO / "scripts" / "perf" / "tpcds" / "ddl.sql"
 DEFAULT_QUERIES = REPO / "scripts" / "perf" / "tpcds" / "queries"
 DEFAULT_TPCH_DDL = REPO / "scripts" / "perf" / "tpch" / "ddl.sql"
 DEFAULT_TPCH_QUERIES = REPO / "scripts" / "perf" / "tpch" / "queries"
 
-# q1/q2/q3 = the recorded §5.1 comparison set
-# Full sweep set (q1-q10, DNF-and-continue) vs the pinned qualification
-# canaries (q1-q3; run_pinned oracle validation is strict on set equality,
-# so growing the pinned set would silently invalidate recorded oracles).
 TPCDS_QUERIES = [f"query{i}" for i in range(1, 11)]
-TPCDS_PINNED_CANARIES = ["query1", "query2", "query3"]
 
 # TPC-H SF=1 (duckdb dbgen): the full 22-branch lineitem fact
 TPCH_QUERIES = [f"query{i}" for i in range(1, 11)]
@@ -510,6 +508,8 @@ def main():
     ap.add_argument("--queries", default=str(DEFAULT_QUERIES))
     ap.add_argument("--oracle", help="independent pinned oracle JSON for qualified TPC-DS timings")
     ap.add_argument("--receipt", help="output JSON receipt for the qualified run")
+    ap.add_argument("--qualification-set", choices=TPCDS_PINNED_SETS,
+                    help="exact workload in the pinned oracle (default: q1-q3)")
     ap.add_argument("--fixture-schema", default="public", help="schema of pinned attachments")
     ap.add_argument("--source-sha", help="40-digit Git revision of the build under test")
     ap.add_argument("--package-sha256", help="64-digit digest of the package under test")
@@ -517,7 +517,7 @@ def main():
     ap.add_argument("--samples", type=int, default=5, help="measured attempts per qualified canary")
     args = ap.parse_args()
 
-    if args.oracle or args.receipt:
+    if args.oracle or args.receipt or args.qualification_set:
         if args.suite != "tpcds" or not all((args.oracle, args.receipt, args.configuration,
                                             args.source_sha, args.package_sha256)):
             ap.error("qualification requires the TPC-DS suite, oracle, receipt, configuration and both build IDs")
@@ -531,13 +531,11 @@ def main():
         if not args.profile_id:
             ap.error("--profile-id is required for receipts (spec 19 §6.4: "
                      "receipts without a hardware profile are not comparable)")
-        from pinned_receipt import run_pinned
-
         args.workload = "shipped_tpcds_canaries" if Path(args.queries).resolve() == DEFAULT_QUERIES \
             else "custom_exploratory"
+        query_names = TPCDS_PINNED_SETS[args.qualification_set or "q1-q3"]
         try:
-            passed = run_pinned(lambda: connect(args.dsn), args,
-                                TPCDS_PINNED_CANARIES, psycopg2.Error)
+            passed = run_pinned(lambda: connect(args.dsn), args, query_names, psycopg2.Error)
         except FileExistsError:
             ap.error("receipt path already exists; choose a new file")
         print(f"{'PASS' if passed else 'FAIL'}: {args.receipt}")
