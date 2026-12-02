@@ -128,7 +128,7 @@ length. A conditional status alone establishes neither binding nor
 snapshot membership. Never turn a provider refusal into an ordinary
 cache miss and retry with a different authority.
 
-The ordinary ranged read already enforces the SDK-validated range length
+The ordinary remote ranged read enforces the SDK-validated range length
 while streaming the body, before the per-handle cache can fill. The
 malformed-response fixture advertises one byte and sends eight, then
 sends zero. Both attempts fail without filling the cache or incrementing completed
@@ -136,7 +136,9 @@ range operations. An exact one-byte retry counts one completed range,
 fills one entry, and the next read uses it without a provider GET.
 The bounded body uses the same interruptible wait as the response
 headers. Scan cancellation discards partial bytes before cache insertion.
-Both waits retain their separate phase timers.
+Both waits retain their separate phase timers. Local fixture reads use
+the SDK's direct range read. If a file shrinks after opening, that read
+returns an error without entering the SDK's file stream loop.
 
 ## Superseded
 

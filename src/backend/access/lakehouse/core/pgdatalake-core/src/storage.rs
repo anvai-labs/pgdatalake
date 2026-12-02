@@ -597,6 +597,12 @@ impl StorageIo {
 
 /// Validate the delivered body before it can become a cache entry.
 async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
+    if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
+        // The SDK's direct file read detects truncation. Its stream can
+        // repeatedly yield empty chunks if the file shrinks after opening.
+        return Ok(result.bytes().await?.to_vec());
+    }
+
     // The SDK validates Content-Range and handles EOF clipping. Its bytes()
     // uses the resulting range as a size hint without enforcing body length.
     let mut remaining = result.range.end - result.range.start;

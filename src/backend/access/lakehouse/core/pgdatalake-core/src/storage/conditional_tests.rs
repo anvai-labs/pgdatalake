@@ -172,3 +172,38 @@ fn malformed_range_bodies_never_fill_the_block_cache() {
     assert_eq!(cache.stats(), (1, 3, 1, 1, 1));
     responder.join().unwrap();
 }
+
+#[test]
+fn local_range_returns_an_error_if_the_open_file_shrinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.parquet");
+    std::fs::write(&file, b"abcd").unwrap();
+    let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let path = object_store::path::Path::from("data.parquet");
+
+    runtime().block_on(async {
+        use object_store::ObjectStore;
+        let range = store
+            .get_opts(
+                &path,
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..4)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.range, 0..4);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(2)
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(1), super::collect_range_body(range))
+            .await
+            .expect("an incomplete local range must return promptly");
+        assert!(result.is_err(), "{result:?}");
+    });
+}
