@@ -641,6 +641,20 @@ flowchart LR
 - Page-index/bloom work (spec 15 §6.3a Layer 2a) — independent slice.
 
 
+### 14.4 Placement falsification experiment (q9, 2026-12-01)
+
+Cross-network q9 ran **59.0s** vs ds3-loopback **68.0s** — same
+statement, same digest values, identical origin profile (81 HEAD /
+63 whole / 4,628 range / 85.8MB). Cross-network FASTER than loopback:
+the localhost-bandwidth hypothesis is falsified. 85.8MB crosses the
+LAN in ~1–2s; the bottleneck is the placement-independent per-GET
+pipeline overhead (signing + object_store + rotational seeks + serial
+scheduling): ~14–26ms per GET observed in every environment.
+Same-statement controls (single-column store_sales sum, 325 range
+GETs / 10.19MB): loopback 8.31s (25.6ms/GET), cross-network 6.94s
+(21.3ms/GET). Wall time = GET count × per-GET pipeline latency in
+every placement.
+
 ## 10. Range-request cost sensitivity per query
 
 Apply a dated provider, region and storage-class price to separately
@@ -858,3 +872,56 @@ on the qualified deployment.
   single region, S3 Standard via Gateway endpoint, sweep-sized
   request volume per §10) — the §10/§13 tables ARE the pre-flight
   cost estimate for that run.
+
+
+## 15. Full-sweep SF1 qualification receipts (binary=d83d1b44a23, 2026-12-02)
+
+**Result: 99/103 statement fragments qualify on SF1 (95/99 queries
+green)** (99 official queries; q39/74/90 are multi-statement forms
+counted per statement fragment). All digests consistent within each
+query; storage-operation counters attributed per statement; runs on
+ds3-local (loopback Garage), 3 parallel workers, statement_timeout
+caps.
+
+### 15.1 The 4 DNFs (documented findings, not bugs)
+
+q14, q15, q76, q89 — DNF at 3600s caps. Heavy multi-join; do not
+complete at SF1 with this fixture's data distribution. Compute/join-
+bound (fetch volume small) — the I/O levers (C.2/D) do not apply;
+remediation is a join-shape/parallelism lane (separate slice).
+
+### 15.2 Heavy-query leaderboard (fetch-bound, slice C.2 targets)
+
+| query | wall | range GETs / bytes | note |
+|---|---|---|---|
+| **q95** | **2,437.4s (40.6 min)** | **110,471 / 1.05GB** | suite monster: 574 HEADs too; 1 row returned |
+| q54 | 1,494.6s | **52,265 / 484.6MB** | second-heaviest GET count |
+| q28 | 648.5s | 636.3MB | |
+| q18 | 175.4s | 120.3MB | |
+| q35 | 153.4s | 153.5MB | |
+| q31 | 124.8s | 102.6MB | |
+| q9 | 74.1s | 4,628 / 58.1MB | |
+
+q95 alone: 110k serial round trips at the observed ~20ms/GET ≈ its
+entire 2,437s wall. The coalescer (C.2) is projected to cut these
+queries ~10x; warm reuse (D) toward zero.
+
+### 15.3 Failure classes found and FIXED during qualification
+
+| class | queries | fix |
+|---|---|---|
+| interval dialect (`interval "N" days` -> PG) | q5, 12, 17, 21, 22, 35, 40, 44, 54, 66, 102, 103 | `interval 'N days'` (sed across queries99) |
+| ORDER BY output-alias-in-expression | q39, q74, q90 | `grouping(...)` expression substitution (PG aliases are not visible inside ORDER BY expressions) |
+| `round(double precision, integer)` removed in PG | q82 | `::numeric` cast on the divided argument |
+| missing fixture tables | inventory, ship_mode queries | generated via pyiceberg (inventory 11,688,966 rows; ship_mode 30) |
+| statement cap unenforced | (sweep harness) | `statement_timeout` set per session — the CAP env var was previously defined but never applied |
+
+### 15.4 SF10-readiness verdict
+
+**READY with two reservations.** (1) The 4 DNFs are SF1 compute/join
+outliers — at SF10 they are strictly worse; they need the join-shape
+lane before an SF10 sweep can be all-green. (2) The heavy fetch
+queries (q95/q54/q28 class) scale ~linearly in GET count — without
+slice C.2 an SF10 sweep multiplies the request storm ~10x; with C.2
+the extrapolation (§13) holds. Everything else (93 statements) is
+receipt-clean and projects linearly.
