@@ -257,6 +257,49 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
+    pg_datalake_scan_new_bound_interruptible(
+        endpoint,
+        warehouse,
+        token,
+        namespace,
+        table,
+        s3_endpoint,
+        s3_access_key,
+        s3_secret_key,
+        predicate_json,
+        snapshot_selector_json,
+        binding,
+        None,
+        status_out,
+        err_buf,
+        err_len,
+    )
+}
+
+/// Plan a scan with an optional probe during the scoped REST LOAD.
+///
+/// # Safety
+/// Same pointer requirements as [`pg_datalake_scan_new_bound`]. The probe
+/// must run on the caller's thread and never unwind or raise a PostgreSQL
+/// error. It is used only during this call and is not retained.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    token: *const c_char,
+    namespace: *const c_char,
+    table: *const c_char,
+    s3_endpoint: *const c_char,
+    s3_access_key: *const c_char,
+    s3_secret_key: *const c_char,
+    predicate_json: *const c_char,
+    snapshot_selector_json: *const c_char,
+    binding: *const PgDatalakeReadBinding,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    status_out: *mut PgDatalakeReadStatus,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut ScanSession {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.scan_open_ns);
     let result = std::panic::catch_unwind(|| -> Result<ScanSession, ReadError> {
         let endpoint = unsafe { borrow_string(endpoint) };
@@ -313,6 +356,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound(
                 s3,
                 predicate.as_ref(),
                 selector.as_ref(),
+                read_interrupt,
             )?;
             (
                 bound.plan,

@@ -230,7 +230,8 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	if (state->predicate_json != NULL)
 		state->opts.predicate_json = state->predicate_json;
 	CHECK_FOR_INTERRUPTS();
-	state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
+	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
+													lakehouse_foreign_read_interrupted);
 	CHECK_FOR_INTERRUPTS();
 	state->task_count = pg_datalake_scan_task_count(state->session);
 }
@@ -240,7 +241,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
  * snapshot. The reader applies the same delete semantics as a normal scan.
  */
 static int64
-lakehouse_count_pinned_rows(ScanSession * session, uint64 tasks)
+lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
 {
 	RowsHandle *volatile rows = NULL;
 	int64		count = 0;
@@ -305,15 +306,17 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 	ScanSession *session;
 
 	ExtractOptions(state->count_ftid, fscan->checkAsUser, &state->opts);
-	session = lakehouse_OpenSession(&state->opts,
-									state->count_selector[0] != '\0'
-									? state->count_selector : NULL);
+	session = lakehouse_OpenSessionWithProbe(&state->opts,
+											 state->count_selector[0] != '\0'
+											 ? state->count_selector : NULL,
+											 lakehouse_foreign_read_interrupted);
 	PG_TRY();
 	{
 		int64		total = 0;
 		uint64		tasks = pg_datalake_scan_task_count(session);
 		bool		proved = pg_datalake_scan_manifest_count_safe(session);
 
+		CHECK_FOR_INTERRUPTS();
 		for (uint64 task = 0; task < tasks && proved; task++)
 		{
 			int64		rows = pg_datalake_scan_task_rows(session, task);
@@ -476,7 +479,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						continue;
 					}
 					{
-						const		PgDatalakeBatchColumn *col =
+						const PgDatalakeBatchColumn *col =
 							&state->batch.cols[pcol];
 
 						if (col->nulls[r])

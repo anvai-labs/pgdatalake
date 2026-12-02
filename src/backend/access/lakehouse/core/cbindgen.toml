@@ -50,6 +50,7 @@ include = [
     "ScanSession",
     "pg_datalake_scan_new",
     "pg_datalake_scan_new_bound",
+    "pg_datalake_scan_new_bound_interruptible",
     "PgDatalakeReadBinding",
     "PgDatalakeManagedReadRequest",
   "PgDatalakeManagedPendingMember",

@@ -196,7 +196,36 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 static NEXT_REMOTE_CACHE_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Observe interruption on the calling thread without unwinding through Rust.
-type ReadInterruptProbe = extern "C" fn() -> bool;
+pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
+
+pub(crate) fn wait_for_read<T>(
+    probe: Option<ReadInterruptProbe>,
+    request: impl Future<Output = T>,
+) -> Result<T, StorageError> {
+    runtime().block_on(async {
+        let Some(interrupted) = probe else {
+            return Ok(request.await);
+        };
+        if interrupted() {
+            return Err(StorageError::ReadInterrupted);
+        }
+        // Poll on the caller's thread. Dropping the future ends the local
+        // wait without moving PostgreSQL state onto a transport thread.
+        let interrupt = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if interrupted() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = interrupt => Err(StorageError::ReadInterrupted),
+            result = request => Ok(result),
+        }
+    })
+}
 
 /// An open handle to one object-store location.
 ///
@@ -368,31 +397,7 @@ impl StorageIo {
         &self,
         request: impl Future<Output = Result<T, E>>,
     ) -> Result<T, StorageError> {
-        runtime().block_on(async {
-            let result = if let Some(interrupted) = self.read_interrupt {
-                if interrupted() {
-                    return Err(StorageError::ReadInterrupted);
-                }
-                // Keep the wait and probe on the caller's thread. Dropping
-                // the read future also ends any pending provider retry.
-                let interrupt = async {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        if interrupted() {
-                            break;
-                        }
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    () = interrupt => return Err(StorageError::ReadInterrupted),
-                    result = request => result,
-                }
-            } else {
-                request.await
-            };
-            result.map_err(Into::into)
-        })
+        wait_for_read(self.read_interrupt, request)?.map_err(Into::into)
     }
 
     fn full_path(key: &str) -> object_store::path::Path {

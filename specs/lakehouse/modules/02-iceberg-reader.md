@@ -74,11 +74,26 @@ is a separate integration gate. Its timer can fire for a healthy connection,
 and PostgreSQL must inspect the socket and re-arm the timer. Processing
 that timer inside the Rust call would put PostgreSQL error handling on the
 Rust stack. The pending check is serviced at the next PostgreSQL interrupt
-boundary after the object wait. Catalog HTTP, scan planning and ANALYZE
-still rely on their existing provider deadlines while blocked. Managed TableAM
-has its own lifecycle qualification. Extend admission at those call sites with
-separate held-response tests. Keep publication sends under their existing
-one-shot authorization and reconciliation rules.
+boundary after the object wait.
+
+### In-flight scoped catalog cancellation
+
+Ordinary FDW startup and execution-time COUNT use the same interrupt probe
+while the enrolled REST LOAD waits for response headers or a body. An
+interrupted LOAD discards the local HTTP wait and lets PostgreSQL report the
+pending interrupt before translating a provider error. A cancelled LOAD
+admits no object reads. The retry resolves the same configured snapshot
+through a fresh authorized LOAD. The transport retains the direct route,
+byte limit, request deadline and typed lookup outcomes.
+
+The stock and fork scoped fixture holds headers during an ordinary scan and
+the body during COUNT. Each cancellation returns `57014`. Both queries
+recover their original pinned answer after a savepoint rollback on the same
+backend. Object-store metadata, manifests and eager delete planning still
+use their provider deadlines during startup. Unscoped catalog reads, remote
+planner estimates, ANALYZE and managed TableAM retain separate lifecycle
+gates. Keep publication sends under their existing one-shot authorization
+and reconciliation rules.
 
 Both FDW packages use a serial task list while parallel pinning is gated.
 The fork smoke advances the catalog ref after capturing a LOAD response.

@@ -22,7 +22,7 @@ trino = import_module("stock-fdw-check").trino
 
 
 @contextlib.contextmanager
-def recorder(callback):
+def recorder(callback, response_hold=None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.respond()
@@ -31,13 +31,18 @@ def recorder(callback):
             self.respond()
 
         def respond(self):
+            hold = response_hold() if response_hold else None
             status, headers, data = callback(self.command, self.path, self.headers)
+            if hold:
+                hold("headers")
             self.send_response(status)
             for name, value in headers:
                 if name.lower() not in ("connection", "transfer-encoding"):
                     self.send_header(name, value)
             self.end_headers()
             if self.command != "HEAD":
+                if hold:
+                    hold("body")
                 try:
                     self.wfile.write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -75,6 +80,62 @@ def upstream(address, method, path, headers):
         conn.request(method, path, headers=headers)
         response = conn.getresponse()
         return response.status, response.getheaders(), response.read()
+
+
+def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, object_requests, route):
+    entered, release, expired = threading.Event(), threading.Event(), threading.Event()
+
+    def hold(current_phase):
+        if current_phase == phase and not entered.is_set():
+            entered.set()
+            if not release.wait(5):
+                expired.set()
+
+    catalog_requests.clear()
+    object_requests.clear()
+    state["catalog_hold"] = hold
+    app = f"catalog_cancel_{phase}_{db[-12:]}"
+    script = rf"""
+        BEGIN;
+        SELECT pg_backend_pid();
+        SAVEPOINT before_read;
+        \set ON_ERROR_STOP off
+        {query};
+        \echo :SQLSTATE
+        \set ON_ERROR_STOP on
+        ROLLBACK TO before_read;
+        SELECT pg_backend_pid();
+        {query};
+        ROLLBACK;
+    """
+    with subprocess.Popen(
+        PSQL + ["-d", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env=os.environ | {"PGAPPNAME": app},
+    ) as worker:
+        try:
+            worker.stdin.write(script)
+            worker.stdin.close()
+            worker.stdin = None
+            assert entered.wait(10), f"no held catalog {phase}"
+            assert catalog_requests == [("GET", route)] and not object_requests, (
+                catalog_requests, object_requests
+            )
+            pid = sql(db, f"SELECT pid FROM pg_stat_activity WHERE application_name = '{app}'")
+            start = time.monotonic()
+            assert sql(db, f"SELECT pg_cancel_backend({int(pid)})") == "t"
+            stdout, stderr = worker.communicate(timeout=12)
+            elapsed_ms = (time.monotonic() - start) * 1000
+            assert not expired.is_set(), f"cancel waited for catalog {phase} ({elapsed_ms:.1f} ms)"
+            assert worker.returncode == 0 and "ERROR:  57014:" in stderr, stderr
+            assert stdout.splitlines() == [pid, "57014", pid, expected], stdout
+            assert catalog_requests == [("GET", route)] * 2, catalog_requests
+        finally:
+            release.set()
+            state.pop("catalog_hold")
+            if worker.poll() is None:
+                worker.kill()
+    print(json.dumps({"case": "inflight-catalog-cancel", "phase": phase, "sqlstate": "57014",
+                      "elapsed_ms": round(elapsed_ms, 1), "retry_result": expected}), flush=True)
 
 
 def exercise(db, parent, child, prefix, route, enrolled):
@@ -204,7 +265,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
             # original request.
             return upstream("127.0.0.1:9000", method, path, dict(headers))
 
-        with recorder(catalog_response) as catalog, recorder(object_response) as storage:
+        with (recorder(catalog_response, lambda: state.get("catalog_hold")) as catalog,
+              recorder(object_response) as storage):
             sql(db, f"""
                 CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
                     (endpoint '{catalog}', warehouse 'smoke', s3_endpoint '{storage}',
@@ -239,6 +301,13 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 ), object_requests
                 assert object_requests.count(("GET", metadata_path)) == 1, object_requests
                 print(f"{name}: {len(object_requests)} scoped storage requests", flush=True)
+
+            check_catalog_cancel(db, "headers", "SELECT array_agg(id ORDER BY id) FROM parent_rows",
+                                 "{10,20,20,30}", state, catalog_requests, object_requests, route)
+            explain = sql(db, "EXPLAIN (FORMAT JSON) SELECT count(*) FROM parent_rows")
+            assert '"Lakehouse count": "resolved on demand"' in explain, explain
+            check_catalog_cancel(db, "body", "SELECT count(*) FROM parent_rows", "4",
+                                 state, catalog_requests, object_requests, route)
 
             # Keep the pin and its original Trino-written files fixed. The
             # single-schema observation names the same physical field by ID.

@@ -4,13 +4,13 @@
 //! `TokenProvider` (`OAuth2` client-credentials flow with proactive refresh
 //! lands in the next slice; `SigV4` profiles after that).
 
-use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use super::types::CatalogConfig;
+use crate::storage::{wait_for_read, ReadInterruptProbe};
 
 /// Source of the `Authorization: Bearer …` value for each request.
 pub trait TokenProvider: Send + Sync {
@@ -92,6 +92,116 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
             ))
         }
     })
+}
+
+fn table_url(endpoint: &str, namespace: &[&str], table: &str, prefix: Option<&str>) -> String {
+    let ns = namespace
+        .iter()
+        .map(|c| urlencoding::encode(c))
+        .collect::<Vec<_>>()
+        .join("%1F");
+    format!(
+        "{endpoint}/v1{}/namespaces/{ns}/tables/{}",
+        prefix.map_or_default(|p| format!("/{p}")),
+        urlencoding::encode(table),
+    )
+}
+
+fn check_table_status(
+    status: reqwest::StatusCode,
+    url: &str,
+    scoped: bool,
+) -> Result<(), RestError> {
+    use reqwest::StatusCode;
+    let message = || format!("GET {} -> {status}", redact_url(url));
+    match status {
+        StatusCode::NOT_FOUND => Err(RestError::NotFound(message())),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if scoped => {
+            Err(RestError::Denied(message()))
+        }
+        _ if !status.is_success() => Err(RestError::Http(message())),
+        _ => Ok(()),
+    }
+}
+
+/// Read only the metadata pointer within the enrolled route and byte budget.
+/// The asynchronous transport lets an FDW drop the entire response wait on
+/// its backend thread. Publication uses the separate commit client.
+pub(crate) struct ScopedCatalogReader {
+    endpoint: String,
+    token: String,
+    client: reqwest::Client,
+}
+
+impl ScopedCatalogReader {
+    pub(crate) fn new(endpoint: &str, token: String) -> Result<Self, RestError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()
+            .map_err(|e| RestError::Http(e.to_string()))?;
+        Ok(Self {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            token,
+            client,
+        })
+    }
+
+    pub(crate) fn load_metadata_location(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        prefix: Option<&str>,
+        max_bytes: usize,
+        deadline: Duration,
+        interrupt: Option<ReadInterruptProbe>,
+    ) -> Result<String, RestError> {
+        #[derive(Deserialize)]
+        struct MetadataPointer {
+            #[serde(rename = "metadata-location")]
+            location: String,
+        }
+
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
+        if deadline.is_zero() || max_bytes == 0 {
+            return Err(RestError::Http("invalid scoped catalog load budget".into()));
+        }
+        let too_large =
+            || RestError::Decode("scoped catalog response exceeds its size limit".into());
+        let url = table_url(&self.endpoint, namespace, table, prefix);
+        let bytes = wait_for_read(interrupt, async {
+            let mut response = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.token)
+                .timeout(deadline)
+                .send()
+                .await
+                .map_err(|error| RestError::Http(error.without_url().to_string()))?;
+            check_table_status(response.status(), &url, true)?;
+            if response
+                .content_length()
+                .is_some_and(|length| length > max_bytes as u64)
+            {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                RestError::Http("scoped catalog body read failed or exceeded its deadline".into())
+            })? {
+                if chunk.len() > max_bytes - bytes.len() {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        })
+        .map_err(|error| RestError::Http(error.to_string()))??;
+        let pointer: MetadataPointer = serde_json::from_slice(&bytes)
+            .map_err(|_| RestError::Decode("invalid scoped catalog metadata pointer".into()))?;
+        Ok(pointer.location)
+    }
 }
 
 /// HTTP client for one REST catalog endpoint.
@@ -243,54 +353,9 @@ impl RestCatalog {
         prefix: Option<&str>,
     ) -> Result<super::types::LoadTableResult, RestError> {
         let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
-        self.get_table_response(namespace, table, prefix, None)?
+        self.get_table_response(namespace, table, prefix)?
             .json()
             .map_err(|e| RestError::Decode(e.to_string()))
-    }
-
-    /// Resolve only the object pointer. Delegated credentials and inline
-    /// metadata in the REST envelope cannot change a scoped read's authority.
-    pub(crate) fn load_scoped_metadata_location(
-        &self,
-        namespace: &[&str],
-        table: &str,
-        prefix: Option<&str>,
-        max_bytes: usize,
-        deadline: Duration,
-    ) -> Result<String, RestError> {
-        #[derive(Deserialize)]
-        struct MetadataPointer {
-            #[serde(rename = "metadata-location")]
-            location: String,
-        }
-
-        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
-        if !self.scoped || deadline.is_zero() || max_bytes == 0 {
-            return Err(RestError::Http("invalid scoped catalog load budget".into()));
-        }
-        let limit = u64::try_from(max_bytes)
-            .ok()
-            .and_then(|bytes| bytes.checked_add(1))
-            .ok_or_else(|| RestError::Http("invalid scoped catalog load budget".into()))?;
-        let too_large =
-            || RestError::Decode("scoped catalog response exceeds its size limit".into());
-        let response = self.get_table_response(namespace, table, prefix, Some(deadline))?;
-        if response
-            .content_length()
-            .is_some_and(|length| length >= limit)
-        {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        response.take(limit).read_to_end(&mut bytes).map_err(|_| {
-            RestError::Http("scoped catalog body read failed or exceeded its deadline".into())
-        })?;
-        if bytes.len() > max_bytes {
-            return Err(too_large());
-        }
-        let pointer: MetadataPointer = serde_json::from_slice(&bytes)
-            .map_err(|_| RestError::Decode("invalid scoped catalog metadata pointer".into()))?;
-        Ok(pointer.location)
     }
 
     fn get_table_response(
@@ -298,53 +363,19 @@ impl RestCatalog {
         namespace: &[&str],
         table: &str,
         prefix: Option<&str>,
-        timeout: Option<Duration>,
     ) -> Result<reqwest::blocking::Response, RestError> {
-        let ns = namespace
-            .iter()
-            .map(|c| urlencoding::encode(c))
-            .collect::<Vec<_>>()
-            .join("%1F");
-        // branch/snapshot pinning via query params lands with time travel (doc 02 §4)
-        let url = format!(
-            "{}/v1{}/namespaces/{ns}/tables/{}",
-            self.endpoint,
-            prefix.map_or_default(|p| format!("/{p}")),
-            urlencoding::encode(table),
-        );
-        let mut request = self.inner.get(&url).bearer_auth(
-            self.tokens
-                .token()
-                .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-        );
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
-        let resp = request.send().map_err(|e| RestError::Http(e.to_string()))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(RestError::NotFound(format!(
-                "GET {} -> {status}",
-                redact_url(&url)
-            )));
-        }
-        if self.scoped
-            && matches!(
-                status,
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        let url = table_url(&self.endpoint, namespace, table, prefix);
+        let resp = self
+            .inner
+            .get(&url)
+            .bearer_auth(
+                self.tokens
+                    .token()
+                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
             )
-        {
-            return Err(RestError::Denied(format!(
-                "GET {} -> {status}",
-                redact_url(&url)
-            )));
-        }
-        if !status.is_success() {
-            return Err(RestError::Http(format!(
-                "GET {} -> {status}",
-                redact_url(&url)
-            )));
-        }
+            .send()
+            .map_err(|e| RestError::Http(e.to_string()))?;
+        check_table_status(resp.status(), &url, self.scoped)?;
         Ok(resp)
     }
 
@@ -731,10 +762,9 @@ mod tests {
                 request.respond(response).unwrap();
             });
 
-            let catalog =
-                RestCatalog::new_scoped(&endpoint, Box::new(StaticToken("test".into()))).unwrap();
+            let catalog = ScopedCatalogReader::new(&endpoint, "test".into()).unwrap();
             let error = catalog
-                .load_scoped_metadata_location(&["ns"], "events", None, 256, Duration::from_secs(2))
+                .load_metadata_location(&["ns"], "events", None, 256, Duration::from_secs(2), None)
                 .unwrap_err();
             worker.join().unwrap();
             match (status, error) {
@@ -768,15 +798,15 @@ mod tests {
                 ));
             });
 
-            let catalog =
-                RestCatalog::new_scoped(&endpoint, Box::new(StaticToken("test".into()))).unwrap();
+            let catalog = ScopedCatalogReader::new(&endpoint, "test".into()).unwrap();
             let error = catalog
-                .load_scoped_metadata_location(
+                .load_metadata_location(
                     &["ns"],
                     "events",
                     Some("fixed"),
                     256,
                     Duration::from_secs(2),
+                    None,
                 )
                 .unwrap_err();
             assert!(
@@ -804,10 +834,16 @@ mod tests {
             assert!(completed.recv_timeout(Duration::from_secs(3)).is_ok());
         });
 
-        let catalog =
-            RestCatalog::new_scoped(&endpoint, Box::new(StaticToken("test".into()))).unwrap();
+        let catalog = ScopedCatalogReader::new(&endpoint, "test".into()).unwrap();
         let error = catalog
-            .load_scoped_metadata_location(&["ns"], "events", None, 256, Duration::from_millis(250))
+            .load_metadata_location(
+                &["ns"],
+                "events",
+                None,
+                256,
+                Duration::from_millis(250),
+                None,
+            )
             .unwrap_err();
         finished.send(()).unwrap();
         assert!(matches!(error, RestError::Http(ref reason) if reason.contains("deadline")));

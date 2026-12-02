@@ -145,6 +145,7 @@ unsafe fn observe(
                 .filter(|value| !value.is_empty()),
             ..Default::default()
         },
+        None,
     )?;
     let scope = ManagedReadScope {
         authority_id,
