@@ -4,7 +4,7 @@
 //! ADLS/GCS land in M3). Blocking surface: the C glue is synchronous, so a
 //! shared single-thread tokio runtime lives behind these calls.
 
-use std::sync::OnceLock;
+use std::{future::Future, sync::OnceLock, time::Duration};
 
 use object_store::{ObjectStore, PutPayload};
 
@@ -23,6 +23,7 @@ pub enum StorageError {
     Http(String),
     Decode(String),
     Config(String),
+    ReadInterrupted,
     /// REST catalog 409 CommitFailedException-equivalent: a concurrent
     /// writer won, or the object already exists. Distinct so callers react
     /// by TYPE, never by searching error strings for "409" (13-review #6).
@@ -38,6 +39,7 @@ impl std::fmt::Display for StorageError {
             StorageError::Http(m) => write!(f, "storage IO error: {m}"),
             StorageError::Decode(m) => write!(f, "storage decode error: {m}"),
             StorageError::Config(m) => write!(f, "storage config error: {m}"),
+            StorageError::ReadInterrupted => write!(f, "storage read interrupted"),
             StorageError::Conflict(m) => write!(f, "storage conflict: {m}"),
             StorageError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
         }
@@ -182,6 +184,9 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 // A newly opened network client must re-establish access with the provider.
 static NEXT_REMOTE_CACHE_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Observe interruption on the calling thread without unwinding through Rust.
+type ReadInterruptProbe = extern "C" fn() -> bool;
+
 /// An open handle to one object-store location.
 ///
 /// Cheap to CLONE (the store is behind an Arc): P0b's `RangedReader` owns
@@ -191,6 +196,7 @@ pub struct StorageIo {
     /// Storage cache identity. Clones share an open handle's identity.
     pub(crate) scope_id: std::sync::Arc<str>,
     store: std::sync::Arc<dyn ObjectStore>,
+    read_interrupt: Option<ReadInterruptProbe>,
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
@@ -338,6 +344,48 @@ impl StorageIo {
         Ok(Self {
             scope_id: scope_id.into(),
             store: std::sync::Arc::from(store),
+            read_interrupt: None,
+        })
+    }
+
+    pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
+        self.read_interrupt = probe;
+        self
+    }
+
+    fn read<T>(
+        &self,
+        request: impl Future<Output = object_store::Result<T>>,
+    ) -> Result<T, StorageError> {
+        runtime().block_on(async {
+            let result = if let Some(interrupted) = self.read_interrupt {
+                if interrupted() {
+                    return Err(StorageError::ReadInterrupted);
+                }
+                // Keep the wait and probe on the caller's thread. Dropping
+                // the read future also ends any pending provider retry.
+                let interrupt = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        if interrupted() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = interrupt => return Err(StorageError::ReadInterrupted),
+                    result = request => result,
+                }
+            } else {
+                request.await
+            };
+            result.map_err(|error| match error {
+                object_store::Error::NotFound { path, source } => {
+                    StorageError::NotFound(format!("{path}: {source}"))
+                }
+                error => StorageError::Http(error.to_string()),
+            })
         })
     }
 
@@ -351,23 +399,14 @@ impl StorageIo {
         let path = Self::full_path(key);
         let response = measure(
             |p| &mut p.whole_headers_ns,
-            || runtime().block_on(self.store.get(&path)),
-        );
-        match response {
-            Ok(res) => {
-                let bytes = measure(|p| &mut p.whole_body_ns, || runtime().block_on(res.bytes()))
-                    .map_err(|e| StorageError::Http(e.to_string()))?;
-                origin_record(|o| {
-                    o.whole_gets += 1;
-                    o.whole_bytes += bytes.len() as u64;
-                });
-                Ok(bytes.to_vec())
-            }
-            Err(object_store::Error::NotFound { path, source }) => {
-                Err(StorageError::NotFound(format!("{path}: {source}")))
-            }
-            Err(e) => Err(StorageError::Http(e.to_string())),
-        }
+            || self.read(self.store.get(&path)),
+        )?;
+        let bytes = measure(|p| &mut p.whole_body_ns, || self.read(response.bytes()))?;
+        origin_record(|o| {
+            o.whole_gets += 1;
+            o.whole_bytes += bytes.len() as u64;
+        });
+        Ok(bytes.to_vec())
     }
 
     /// Object length via HEAD (P0b): the parquet `ChunkReader` needs the
@@ -377,16 +416,7 @@ impl StorageIo {
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        let meta = measure(
-            |p| &mut p.head_ns,
-            || runtime().block_on(self.store.head(&path)),
-        )
-        .map_err(|e| match e {
-            object_store::Error::NotFound { path, source } => {
-                StorageError::NotFound(format!("{path}: {source}"))
-            }
-            e => StorageError::Http(e.to_string()),
-        })?;
+        let meta = measure(|p| &mut p.head_ns, || self.read(self.store.head(&path)))?;
         origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
@@ -405,23 +435,14 @@ impl StorageIo {
         };
         let response = measure(
             |p| &mut p.range_headers_ns,
-            || runtime().block_on(self.store.get_opts(&path, opts)),
-        );
-        match response {
-            Ok(res) => {
-                let bytes = measure(|p| &mut p.range_body_ns, || runtime().block_on(res.bytes()))
-                    .map_err(|e| StorageError::Http(e.to_string()))?;
-                origin_record(|o| {
-                    o.range_gets += 1;
-                    o.range_bytes += bytes.len() as u64;
-                });
-                Ok(bytes.to_vec())
-            }
-            Err(object_store::Error::NotFound { path, source }) => {
-                Err(StorageError::NotFound(format!("{path}: {source}")))
-            }
-            Err(e) => Err(StorageError::Http(e.to_string())),
-        }
+            || self.read(self.store.get_opts(&path, opts)),
+        )?;
+        let bytes = measure(|p| &mut p.range_body_ns, || self.read(response.bytes()))?;
+        origin_record(|o| {
+            o.range_gets += 1;
+            o.range_bytes += bytes.len() as u64;
+        });
+        Ok(bytes.to_vec())
     }
 
     /// Hash a complete object without retaining its contents or using the scan cache.
@@ -661,6 +682,7 @@ mod tests {
         let io = StorageIo {
             scope_id: std::sync::Arc::from("test-origin".to_string()),
             store: store.into(),
+            read_interrupt: None,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
 
