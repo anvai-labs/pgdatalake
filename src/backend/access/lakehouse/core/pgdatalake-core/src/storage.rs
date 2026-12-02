@@ -48,6 +48,17 @@ impl std::fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
+impl From<object_store::Error> for StorageError {
+    fn from(error: object_store::Error) -> Self {
+        match error {
+            object_store::Error::NotFound { path, source } => {
+                Self::NotFound(format!("{path}: {source}"))
+            }
+            error => Self::Http(error.to_string()),
+        }
+    }
+}
+
 /// A parsed table/file location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
@@ -353,9 +364,9 @@ impl StorageIo {
         self
     }
 
-    fn read<T>(
+    fn read<T, E: Into<StorageError>>(
         &self,
-        request: impl Future<Output = object_store::Result<T>>,
+        request: impl Future<Output = Result<T, E>>,
     ) -> Result<T, StorageError> {
         runtime().block_on(async {
             let result = if let Some(interrupted) = self.read_interrupt {
@@ -380,12 +391,7 @@ impl StorageIo {
             } else {
                 request.await
             };
-            result.map_err(|error| match error {
-                object_store::Error::NotFound { path, source } => {
-                    StorageError::NotFound(format!("{path}: {source}"))
-                }
-                error => StorageError::Http(error.to_string()),
-            })
+            result.map_err(Into::into)
         })
     }
 
@@ -437,12 +443,15 @@ impl StorageIo {
             |p| &mut p.range_headers_ns,
             || self.read(self.store.get_opts(&path, opts)),
         )?;
-        let bytes = measure(|p| &mut p.range_body_ns, || self.read(response.bytes()))?;
+        let bytes = measure(
+            |p| &mut p.range_body_ns,
+            || self.read(collect_range_body(response)),
+        )?;
         origin_record(|o| {
             o.range_gets += 1;
             o.range_bytes += bytes.len() as u64;
         });
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     /// Hash a complete object without retaining its contents or using the scan cache.
@@ -586,6 +595,34 @@ impl StorageIo {
     }
 }
 
+/// Validate the delivered body before it can become a cache entry.
+async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
+    if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
+        // The SDK's direct file read detects truncation. Its stream can
+        // repeatedly yield empty chunks if the file shrinks after opening.
+        return Ok(result.bytes().await?.to_vec());
+    }
+
+    // The SDK validates Content-Range and handles EOF clipping. Its bytes()
+    // uses the resulting range as a size hint without enforcing body length.
+    let mut remaining = result.range.end - result.range.start;
+    let mut stream = result.into_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        let chunk = chunk?;
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| StorageError::Decode("object body exceeds its declared range".into()))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    if remaining != 0 {
+        return Err(StorageError::Decode(
+            "object body ends before its declared range".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Convenience: fetch + parse a metadata.json in one call. Gzip is decoded
 /// transparently (Lakekeeper writes `.gz.metadata.json`).
 pub fn fetch_metadata(
@@ -651,6 +688,10 @@ fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>, StorageError> {
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "storage/conditional_tests.rs"]
+mod conditional_tests;
 
 #[cfg(test)]
 mod tests {
