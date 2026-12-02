@@ -3066,6 +3066,134 @@ mod pos_delete_applicability_tests {
         );
     }
 
+    // Compare demand exposed up front by the locked Arrow push decoder
+    // with bytes actually consumed by the current synchronous reader.
+    #[test]
+    fn push_decoder_range_demand_for_first_batch() {
+        use arrow::array::Int64Array;
+        use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+        use parquet::file::properties::WriterProperties;
+        use parquet::DecodeResult;
+
+        for group_rows in [1024, 4096] {
+            let n = group_rows * 3;
+            let values = 0..i64::try_from(n).unwrap();
+            let column = |offset| -> arrow::array::ArrayRef {
+                std::sync::Arc::new(Int64Array::from_iter_values(
+                    values.clone().map(|v| v + offset),
+                ))
+            };
+            let batch = arrow::record_batch::RecordBatch::try_from_iter([
+                ("id", column(0)),
+                ("score", column(10)),
+                ("other", column(20)),
+            ])
+            .unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(group_rows))
+                .set_data_page_row_count_limit(128)
+                .set_write_batch_size(128)
+                .set_dictionary_enabled(false)
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            let data = Bytes::from(writer.into_inner().unwrap());
+            let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+            let metadata = reader.metadata().clone();
+            assert_eq!(metadata.num_row_groups(), 3);
+            let first_group = metadata.row_group(0);
+            let ranges_for = |columns: [usize; 2]| {
+                columns.map(|i| {
+                    let (start, len) = first_group.column(i).byte_range();
+                    start..start + len
+                })
+            };
+            let fixture = RangeFixture::new(data.to_vec());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            for columns in [[0, 1], [0, 2]] {
+                let names = columns.map(|i| batch.schema().field(i).name().clone());
+                let mut current = ParquetRows::open_internal(
+                    &fixture.io,
+                    "data",
+                    &[&names[0], &names[1]],
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let after_footer = fixture.ranges().len();
+                let offset = if columns[1] == 1 { 10 } else { 20 };
+                for row in 0..1024 {
+                    assert!(current.next());
+                    assert_eq!(current.value(0), CellValue::Int64(row));
+                    assert_eq!(current.value(1), CellValue::Int64(row + offset));
+                }
+                drop(current);
+                let wire = fixture.ranges();
+                let first_batch_reads = &wire[after_footer..];
+
+                // The adapter receives already-parsed footer metadata. Count
+                // data ranges separately from opening the file in both paths.
+                let mask = ProjectionMask::roots(reader.parquet_schema(), columns);
+                let mut push = ParquetPushDecoderBuilder::try_new_decoder(metadata.clone())
+                    .unwrap()
+                    .with_projection(mask)
+                    .build()
+                    .unwrap();
+                let DecodeResult::NeedsData(due) = push.try_decode().unwrap() else {
+                    panic!("expected a demand set before the first batch");
+                };
+                let expected = ranges_for(columns);
+                assert_eq!(due, expected);
+                let adjacent = due[0].end == due[1].start;
+                assert_eq!(adjacent, columns[1] == 1);
+                assert!(first_batch_reads.iter().all(|r| expected
+                    .iter()
+                    .any(|span| span.start <= r.start as u64 && r.end as u64 <= span.end)));
+                let candidate = RangedReader::new(&fixture.io, cache, "data", data.len() as u64);
+                let bytes = due
+                    .iter()
+                    .map(|range| Bytes::from(candidate.fetch(range.clone()).unwrap()))
+                    .collect();
+                push.push_ranges(due.clone(), bytes).unwrap();
+                let DecodeResult::Data(first) = push.try_decode().unwrap() else {
+                    panic!("expected the first batch after supplying the demand set");
+                };
+                assert_eq!(first.num_rows(), 1024);
+                for (index, source) in columns.into_iter().enumerate() {
+                    let actual = first
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let want = batch
+                        .column(source)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    assert_eq!(actual.values().as_ref(), &want.values()[..1024]);
+                }
+                let actual: usize = first_batch_reads.iter().map(std::ops::Range::len).sum();
+                let proposed: u64 = due.iter().map(|r| r.end - r.start).sum();
+                if group_rows == 1024 {
+                    assert_eq!(proposed, u64::try_from(actual).unwrap());
+                    assert!(first_batch_reads.len() > due.len());
+                } else {
+                    assert!(proposed > u64::try_from(actual).unwrap());
+                }
+                eprintln!(
+                    "C.2 trace group_rows={group_rows} columns={columns:?} sync_ranges={} sync_bytes={actual} push_ranges={} push_bytes={proposed} exact_union_ranges={}",
+                    first_batch_reads.len(),
+                    due.len(),
+                    if adjacent { 1 } else { due.len() },
+                );
+            }
+        }
+    }
+
     #[test]
     fn range_window_resumes_and_shares_bytes_after_the_stream_is_dropped() {
         let start = 8;

@@ -322,6 +322,31 @@ against its existing cut contract.
 | Merge a known demand set at its active row group | Preferred. Choose complete, eligible byte intervals that the active decoder has already requested. Keep batch demand inside the existing reader. If the synchronous entry point cannot expose two known demands, fallback is the existing one-range path. Qualify a demand-set adapter before projecting any request savings. |
 | Positive gap, larger windows, repeated scan reuse | Separate experiments. A larger window or speculative GET can save calls by buying more bytes. Reusing the ten q9 fact scans changes execution shape. Each needs an independent A/B and correctness contract. |
 
+**C.2a fixture receipt.** The locked Parquet 60.1.0 push decoder
+reports an explicit `NeedsData` set without a callback or a new ABI.
+The test supplied already-parsed footer metadata and compared its first
+1,024-row batch with the synchronous reader using a signed loopback
+object fixture and zero-capacity cache. Both returned the exact projected
+values. All data requests stayed within the first row group. Counts
+exclude footer requests.
+
+| Rows per group | Physical projection | Sync data GETs / bytes | Decoder demand spans / bytes | Zero-gap union estimate |
+|---|---|---:|---:|---:|
+| 1,024 | Adjacent columns | 4 / 16,704 | 2 / 16,704 | 1 |
+| 1,024 | Omitted column between requests | 4 / 16,704 | 2 / 16,704 | 2 |
+| 4,096 | Adjacent columns | 4 / 16,704 | 2 / 66,816 | 1 |
+| 4,096 | Omitted column between requests | 4 / 16,704 | 2 / 66,816 | 2 |
+
+The union column is an estimate from the exact spans. The test issues
+those spans separately. A full-chunk decoder can reduce 'GETs' while
+reading four times as many bytes before the first batch. For an initial
+adapter, admit only a group whose relevant ranges fit the proved
+first-batch demand and byte budget. Fall back before changing the read
+path for larger or ambiguous groups. A separate page-index demand
+experiment can test whether larger groups qualify without full-chunk
+overfetch. Record the group-layout distribution on the workload before
+projecting q1/q9/q10 savings.
+
 An internal Rust adapter can discover demand and test the planner without a
 new C/FFI read-set ABI. Native PostgreSQL sees the session flag and the same
 scan API. Add an ABI only if a specific caller can prove information the
@@ -538,8 +563,9 @@ reproduces today's numbers exactly.
 
 Merged #106 supplies required-column projection, completed-operation
 counters and opt-in scoped transport. Merged #105 supplies task object
-read cancellation. The C.2 PR starts from their accepted tree. #110
-qualifies conditional ranges and logical body bounds separately. #112
+read cancellation. #110 merged at `a3395f2f2e8` and supplies logical body
+bounds and conditional range evidence for its stated profiles. The C.2
+trace runs on that accepted tree. #112
 adds the exact-pinned q1/q9/q10 benchmark preset and precision contract.
 Require their accepted revisions before citing their corresponding
 runtime or qualification behavior at release.
