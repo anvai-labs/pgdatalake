@@ -1265,6 +1265,121 @@ choosing memory capacity or network capacity.
    from the observed pressure and qualified reusable working set.
 
 
+### 13.5 Matched WSL stock PG19 scale comparison
+
+The approved run generated the ten q1/q9/q10 input tables with
+DuckDB 1.4.4 at both scales. An Arrow batch reader imported each
+table into a new, owned Iceberg v2 namespace with Lakekeeper and
+SeaweedFS. All 20 manifest row totals matched the source and the
+recorded Parquet footers. SF1 sealed 2,880,404 store_sales rows and
+SF10 sealed 28,800,991. The SF1 layout has 19 data files and
+6 store_sales files covering 12 row groups. SF10 has
+122 data files and 55 store_sales files covering
+110 row groups. Aggregate Iceberg data sizes were
+289,771,912 and 2,883,098,676 compressed bytes.
+
+The independent PostgreSQL heap oracle loaded typed projections
+directly from the generated Parquet, before FDW access. Grouped q1
+and shipped q10 used their respective SQL text on heap and FDW.
+Reason-gated q9 compared against shipped q9 on heap. Every measured
+execution matched its own scale's result bag. This is a WSL scale
+pair with fresh data and pins. The earlier ds3 Garage measurements
+are a separate profile.
+
+Both scales used the same stock PG19.0 package at `5f73bae4e28`,
+eight logical CPUs, a 16 GiB cgroup limit, zero swap, 4 MiB
+`work_mem` and an owned ext4 temporary tablespace with a 2 GiB
+per-backend cap. Cache, coalescing and transport pooling were off.
+The provider processes ran outside the reader cgroup on the same
+host. The provider and OS caches were left in their existing state.
+The query plans used fresh foreign attachments without a separate
+FDW ANALYZE phase.
+
+| SQL | Scale | Samples | Client seconds | Rows | Range attempts | Ext4 temp MiB |
+|---|---|---:|---:|---:|---:|---:|
+| q1 grouped | SF1 | 1 | 0.66 | 100 | 183 | 12.9 |
+| q1 grouped | SF10 | 1 | 4.54 | 100 | 1,397 | 172.6 |
+| q9 reason-gated | SF1 | 5 | 3.47 | 1 | 958 | 0.0 |
+| q9 reason-gated | SF10 | 5 | 38.31 | 1 | 9,453 | 0.0 |
+| q10 shipped | SF1 | 1 | 5.77 | 3 | 1,856 | 123.3 |
+| q10 shipped | SF10 | 1 | 33.62 | 100 | 8,190 | 1233.9 |
+
+Single-session q9 times are medians of five alternated pairs. The
+other times are individual observations. The range counter includes
+ranged metadata and data requests. q9 range attempts rose
+9.87× and its median rose
+11.03× under this layout.
+
+The original one-connection-per-request observer returned 502s
+under SF10 concurrency, which PostgreSQL reported as `22000`.
+The diagnostic collected 33 upstream connection resets (Linux errno
+104). Single-session receipts and the original SF1 burst were valid.
+With a bounded upstream HTTP connection pool in the observer,
+both three-session bursts matched the oracle. SF1 completed in
+3.75 seconds with 2,874 range attempts.
+SF10 completed in 35.59 seconds with
+28,359 range attempts. Neither burst spilled.
+Use these burst times together because both use the repaired relay.
+
+Tail percentiles and
+sustained capacity still need their own workload.
+
+SF10 q10 used 1233.9 MiB of ext4 temp
+files in one execution. Use q10 for the next plan and memory
+comparison before sizing SF100. Keep the q9 query and request counts
+as controls when changing estimates, query shape or work memory.
+
+
+### 13.6 DuckDB on the same SF1 and SF10 snapshots
+
+DuckDB 1.4.4 used the signed Iceberg, Avro and HTTPFS extensions.
+Each input view resolved to the same Iceberg metadata and exact
+snapshot ID as stock PG19. The SQL text was byte-identical. The
+provider, relay, CPU affinity and cgroup limit matched the stock
+single-session trial. DuckDB ran eight threads with a 12 GiB memory
+limit, a 6 GiB temp ceiling, and its external-file and HTTP metadata
+caches off. PG19 ran one serial FDW backend with 4 MiB work memory.
+OS and provider caches were left in their existing state.
+
+The DuckDB direct-scan setup resolved REST metadata and bound its
+views outside the timer. It made 10 HEAD, 10 whole GET and 10
+range requests per scale during view binding. PG19's measured
+statements include catalog lookup. Compare the figures as two
+workload execution paths under equal outer resource caps. They
+include differences in binding, parallelism and operator memory.
+
+| Query | Scale | Stock PG19 seconds | DuckDB seconds | PG19 range attempts | DuckDB range attempts | PG19 range bytes | DuckDB range bytes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| q1 grouped | SF1 | 0.66 | 0.17 | 183 | 64 | 3,183,257 | 7,184,891 |
+| q1 grouped | SF10 | 4.54 | 0.44 | 1,397 | 133 | 30,440,579 | 50,524,551 |
+| q9 reason-gated | SF1 | 3.47 | 0.17 | 958 | 46 | 26,224,545 | 26,345,074 |
+| q9 reason-gated | SF10 | 38.31 | 1.11 | 9,453 | 389 | 261,993,944 | 263,240,193 |
+| q10 shipped | SF1 | 5.77 | 1.34 | 1,856 | 152 | 14,104,755 | 12,054,709 |
+| q10 shipped | SF10 | 33.62 | 2.82 | 8,190 | 506 | 73,009,742 | 51,311,068 |
+
+q9 records client medians from five samples per scale per engine.
+q1 and q10 have one sample per scale per engine. q1 and q10 matched
+the oracle as exact result bags. For q9, the independent decimal
+result matched the existing PostgreSQL heap digest. The DuckDB
+floating AVG output matched that decimal reference within the
+1e-12 tolerance, with observed maximum absolute error below
+6e-13. DuckDB reported zero temporary bytes on all recorded arms.
+
+A five-pair one-thread DuckDB control took 0.38 s at SF1 and
+3.53 s at SF10. Its range counts and bytes matched the eight-thread
+control. At SF10, DuckDB read through 24.3× fewer range requests for an additional
+0.48% of ranged bytes, with about 661 KiB per request versus 27 KiB
+for stock PG19. One thread still showed a 10.8× elapsed-time gap.
+
+Prioritize the shared Rust projected-range plan. Test larger
+bounded unions for the same pinned q9 physical work while
+preserving cancellation, authorization and delete handling. Keep a
+q1 overfetch control since its faster DuckDB arm transferred more
+range bytes. Run the q10 plan and work-memory comparison separately
+under the same cgroup before attributing its spill gap to the engine.
+Tail latency and cold-cache throughput have separate gates.
+
+
 ## 14. Emulation-first doctrine (aiserver1/ds3 -> AWS audit)
 
 **Binding policy**: all trial, error, tuning and A/B measurement runs
