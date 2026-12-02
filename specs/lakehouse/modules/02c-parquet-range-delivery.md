@@ -9,21 +9,20 @@ wire recorder. Each change has one code owner and one measurement owner.
 
 ## Current decision
 
-Keep the four-slot, default-off candidate. The single-slot experiment
-failed the byte budget. The four-slot candidate reduced SF10 guarded q9
-from 9,453 to 1,105 total ranged HTTP attempts. Parquet and metadata byte
-totals matched, and all same-pin result digests matched. The proposed
-1,000-request gate remains open. The experiment did not qualify
-parallel reads, an AWS profile, managed visibility, or a default-on
-setting. Use the pinned stock FDW fixture to answer one question at a
-time before expanding the execution surface.
+The default-off four-slot reader reached the local 1,000-request gate on
+SF10 guarded q9. The first bounded continuation finishes a projected chunk
+when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
+further requests against the 64 KiB prototype, with the same bytes on
+both the full q9 and short LIMIT control. Independent phase measurements
+point next to PostgreSQL row materialization. Start new executor work
+at R4 after the reader integration gate. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
 
 ```mermaid
 flowchart LR
   A["R0 · qualify attribution parent"] --> B["R1 · bank bounded serial candidate"]
-  B --> C["R2 · find 105 avoidable ranged requests"]
-  B --> D["R3 · attribute residual query latency"]
-  C --> E["R4 · select the next native operator"]
+  B --> C["R2 · 995 ranged requests"]
+  B --> D["R3 · 7.14 s filling 28.8M slots"]
+  C --> E["R4 · test slot materialization"]
   D --> E
 ```
 
@@ -60,6 +59,10 @@ shows how to bind the temporary profiler.
 
 **Owner and files.** Native qualification, PR #118, `datalake-ci`,
 and `src/test/lakehouse/fixtures/stock-scoped-tls.sh` if needed.
+Merged at `a68b9713635` after both hosted native lanes passed and the
+independent review approved head `f1a3ea0164c`. The diagnostic checks
+the SQL binding before it resets counters.
+
 The first hosted failure reached both stock SQL smokes, then the separate
 TCP TLS fixture failed to bind IPv4 port 52594.
 
@@ -88,7 +91,8 @@ tests for this experiment. Preserve the existing coalescer admission.
 
 1. Run the single-chunk red test and the interleaved red test. The former
    expected three grown reads and saw ten. The latter expected four and
-   saw twelve with a shared slot. Keep both tests green.
+   saw twelve with a shared slot. The chunk-finish rule subsequently reduced the single-chunk
+   fixture to two grown reads. Keep both tests green.
 2. Run the hidden equality-key and absolute-position delete fixture.
    It uses 4,096 input rows and excludes positions 1, 3 and 2,048.
    The first batch must not open later-group ranges. The five-leaf
@@ -187,11 +191,37 @@ recorder. Keep measurement-only bindings out of the installed SQL API.
 **Stop.** A read-count reduction alone does not establish which phase
 now dominates or justify a planner rewrite.
 
-## R4. Decide the next delivery slice
+## R4. Measure PostgreSQL slot materialization
 
-Use the R2 and R3 receipts to pick a single experiment. Start with the
-failing proof for its boundary. Run the pinned stock and fork parity
-controls at integration. Cross-execution reuse remains subject to
-[provider qualification and revocation](../21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review).
-The managed cut needs its own exact visibility and eligibility evidence
-before it can consume a new FDW optimization by default.
+**Owner and boundary.** The FDW executor owner controls tuple materialization
+in `fdw_exec.c` and `batch_fill.c`. The qualifier owns SQL, pins, wire
+counts and the row oracle. Use serial published stock FDW scans first.
+The existing Arrow batch ABI supplies values and live indices.
+
+1. Establish two controls before changing the executor. Bind the phase
+   diagnostic only in a disposable build. Check that a plain LIMIT 1
+   reports one slot and the guarded q9 reports 28,800,992. In stock
+   PG19 the slot-counter flush at EndForeignScan is fork-guarded; enable
+   it in the diagnostic build before using slot timing. Record the
+   profiling mode and run an unprofiled timing pair for observer cost.
+2. Write a failing, allocation-oriented test for a narrow typed scan
+   currently forming a heap tuple for every row. Record tuples formed
+   and rows returned. First prototype populating a scan slot directly
+   for admitted base SELECTs. Respect the executor's slot operations
+   and per-tuple lifetime. Demonstrate that a consumer which saves a
+   tuple across batch reuse gets an independent copy.
+3. Retain the heap path for unproved shapes. Exercise NULL, large
+   by-reference values, fallback type input, dropped columns, hidden
+   delete keys, qualified predicates, whole-row and system-column
+   requests. Test a cursor across suspension, rescan and cancellation.
+   Verify stock and fork rows, multiplicities, permissions and digest.
+4. Keep storage and planner settings fixed. The proposed go/no-go gate
+   is smaller per-row slot work and a lower five-pair q9 median, with
+   995 ranged requests, the same byte totals, no added spill and no
+   regression in the q1 and LIMIT controls. A failed slot or lifetime
+   test keeps the heap path. Repeat at the approved provider and scale
+   before changing defaults. Profile batch decode separately if the
+   measured saving is too small to justify the extra executor path.
+
+No managed-cut admission follows from the FDW receipt. Cross-execution
+reuse retains its separate [provider and revocation gates](../21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review).

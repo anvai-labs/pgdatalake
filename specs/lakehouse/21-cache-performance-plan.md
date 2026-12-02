@@ -277,12 +277,69 @@ from six ranges / 592,346 bytes to four ranges / 619,746 bytes
 some early bytes for fewer requests. Keep that trade visible in any
 probe-size sweep.
 
-**Disposition.** At 1,105 total ranged requests, q9 remains above the
-proposed 1,000-request target. Keep the candidate default-off and
-separate the request-floor investigation from phase profiling of the
-remaining latency. The [delivery runbook](modules/02c-parquet-range-delivery.md)
-assigns these as separate work packages with explicit red tests,
-commands, outputs and stop conditions.
+#### Finishing a nearly consumed projected chunk
+
+The 64 KiB policy left 330 of 331 q9 chunks at three requests each. On
+an instrumented stock PG19 build we recorded each logical body, consumed
+header span and completed fetch, using file-local offsets and run-local
+reader IDs. Replaying the 64 KiB policy reproduced the ordered start and
+end of every Parquet fetch for q1, q9 and the two LIMIT controls. The
+following alternatives are **replay estimates**. Counts include q9's two
+JSON ranges. LIMIT bytes cover Parquet only.
+
+| First continuation | SF10 q9 ranges | SF1 q1 Parquet ranges | Cold LIMIT 1 Parquet bytes |
+|---|---:|---:|---:|
+| 64 KiB | 1,105 | 40 | 619,746 |
+| 128 KiB | 1,105 | 39 | 685,282 |
+| 256 KiB | 995 | 36 | 816,354 |
+| Finish within 256 KiB, otherwise 64 KiB | 995 | 36 | 619,746 |
+
+The last rule runs only after a demanded body crosses the initial 8 KiB
+window. Spend the larger tail if this GET can reach the end of the current
+projected chunk and the resulting window fits in 1 MiB. At 256 KiB plus
+one byte of remaining tail, or if the 1 MiB limit would prevent finishing,
+keep the 64 KiB probe. The existing subsequent-growth and four-slot limits
+apply. A short scan on a different qualifying chunk can discard up to
+256 KiB from this first continuation.
+
+**Measured on the stock module.** Five alternating pairs, one backend
+(PID 2323202), 8 CPUs, 16 GiB, serial, 4 MiB work_mem, profiler on.
+The block cache, transport pool and coalescer were off. The local
+Lakekeeper and SeaweedFS services were restarted with their retained
+data. Provider caches were not cleared between arms.
+
+| Pinned query | Range attempts off → on, including JSON | Ranged bytes off → on, including JSON | Client median seconds off → on | Min–max seconds off → on |
+|---|---:|---:|---:|---|
+| SF1 grouped q1 | 183 → 40 | 3,183,257 → 3,182,066 | 0.598 → 0.366 | 0.572–0.641 → 0.357–0.413 |
+| SF10 guarded q9 | 9,453 → 995 | 261,993,944 → 261,993,944 | 32.361 → 20.951 | 31.563–39.384 → 20.938–24.528 |
+
+The q9 arm made 993 Parquet ranged GETs, two JSON ranged GETs, 56 object
+HEADs, four whole object GETs and two catalog GETs. Every pair matched
+the independent oracle, including multiplicity. The short scan retained
+the 64 KiB policy's four ranges and 619,746 Parquet bytes with cache on
+and off. LIMIT 0 issued zero object HEADs and zero Parquet ranged reads.
+A signed held response cancelled with SQLSTATE `57014`; same-backend
+retry returned the exact q9 result. See the [measurement receipt](modules/fixtures/parquet-window-receipt.json)
+for package hashes, query hashes, snapshot IDs and samples.
+
+The local request and byte gate passed. Keep window growth opt-in. The
+banked DuckDB 1.4.4 comparison on the same SF10 SQL and snapshot pins
+had a 3.532 s median at one thread and 1.110 s at eight, with 389 ranges
+in each case (five samples each). DuckDB opened pinned Iceberg metadata
+directly with a 12 GiB buffer limit. Its numeric q9 answer was checked
+against the decimal reference within `1e-12`. These runs establish a
+remaining performance gap under the stated configurations.
+
+In a separate diagnostic stock module, enabling the existing phase
+binding and publishing its per-scan slot counters on EndForeignScan
+gave 28,800,992 emitted slots in both q9 arms. The original stock build
+accumulated slot time locally and omitted the final flush. Its reported
+zero was unusable. The optimized diagnostic run took 21.557 s, including
+7.460 s in batch acquisition and 7.143 s filling slots. Range headers
+and body took 1.501 s and 0.359 s, overlapping the open/batch work.
+There was no recorded temporary spill. The single LIMIT 1 run took
+27.0 ms, produced one measured slot and matched the pinned value.
+These are single samples. [Next executor experiment](modules/02c-parquet-range-delivery.md#r4-measure-postgresql-slot-materialization)
 
 ## 4. Slice B (tooling landed, receipts to fill): rebaseline protocol
 

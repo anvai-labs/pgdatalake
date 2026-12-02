@@ -27,6 +27,7 @@ mod coalescing;
 // and fetch just the missing prefix or suffix.
 const PARQUET_READ_AHEAD: u64 = 8 * 1024;
 const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
+const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
 const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
 const PARQUET_WINDOW_SLOTS: usize = 4;
 
@@ -172,7 +173,11 @@ impl RangedReader {
         if body.start < window.start || body.start >= window_end || body.end <= window_end {
             return Ok(None);
         }
-        let budget = if window.bytes.len() as u64 <= PARQUET_READ_AHEAD {
+        // On first demand, spend the larger tail only when this read can
+        // finish the projected chunk within one retained window.
+        let can_finish = chunk_end.saturating_sub(body.end) <= PARQUET_FINISH_TAIL
+            && chunk_end - body.start <= PARQUET_WINDOW_CAP;
+        let budget = if window.bytes.len() as u64 <= PARQUET_READ_AHEAD && !can_finish {
             PARQUET_GROWTH_PROBE
         } else {
             PARQUET_WINDOW_CAP
@@ -3582,7 +3587,7 @@ mod pos_delete_applicability_tests {
                 if page == 0 {
                     let initial = fixture.ranges();
                     assert_eq!(initial.len(), 2);
-                    assert!(initial[1].end <= body_end + 64 * 1024);
+                    assert_eq!(initial[1].end, if growth { end } else { body_end });
                 }
             }
             let ranges = fixture.ranges();
@@ -3603,7 +3608,51 @@ mod pos_delete_applicability_tests {
             assert_eq!(including_next.len(), ranges.len() + 1);
             assert_eq!(including_next.last().unwrap(), &(next..file_len));
         }
-        assert_eq!(attempts, [10, 3]);
+        assert_eq!(attempts, [10, 2]);
+    }
+
+    #[test]
+    fn first_continuation_only_expands_when_it_can_finish_the_chunk() {
+        let start = 8_usize;
+        let body_start = start + 4;
+        for (body_len, tail, expected_tail) in [
+            (32 * 1024, 256 * 1024, 256 * 1024),
+            (32 * 1024, 256 * 1024 + 1, 64 * 1024),
+            (900 * 1024, 180 * 1024, 64 * 1024),
+        ] {
+            let body_end = body_start + body_len;
+            let end = body_end + tail;
+            let fixture = RangeFixture::new(vec![42; end]);
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let reader = RangedReader::new(&fixture.io, cache, "data", end as u64);
+            reader.ahead.growth.set(()).unwrap();
+            reader
+                .ahead
+                .projected_chunks
+                .set(std::iter::once(start as u64..end as u64).collect())
+                .unwrap();
+            reader
+                .get_read(start as u64)
+                .unwrap()
+                .read_exact(&mut [0; 4])
+                .unwrap();
+            let page = reader.get_bytes(body_start as u64, body_len).unwrap();
+            assert!(page.iter().all(|&byte| byte == 42));
+            assert_eq!(page.len(), body_len);
+            let first_end = start + PARQUET_READ_AHEAD as usize;
+            assert_eq!(
+                fixture.ranges(),
+                [start..first_end, first_end..body_end + expected_tail]
+            );
+            if expected_tail == tail {
+                reader
+                    .get_read((end - 1) as u64)
+                    .unwrap()
+                    .read_exact(&mut [0; 1])
+                    .unwrap();
+                assert_eq!(fixture.ranges().len(), 2);
+            }
+        }
     }
 
     #[test]
