@@ -80,6 +80,28 @@ def check_parquet_range_profile(db):
         SET lakehouse.read_profile = on;
         SET lakehouse.cache_enabled = off;
         SELECT array_agg(id ORDER BY id) FROM old_rows;
+        DO $check$
+        DECLARE
+            binding text[];
+        BEGIN
+            FOREACH binding SLICE 1 IN ARRAY ARRAY[
+                ['boolean', 'path text, reads bigint', 'true'],
+                ['boolean', 'path text, reads bigint, bytes bigint, reused bigint, reread integer', 'true'],
+                ['integer', 'path text, reads bigint, bytes bigint, reused bigint, reread bigint', '1'],
+                ['', 'path text, reads bigint, bytes bigint, reused bigint, reread bigint', ''],
+                ['boolean', 'path text, reads bigint, bytes bigint, reused bigint, reread bigint', 'NULL']
+            ] LOOP
+                EXECUTE format('CREATE FUNCTION pg_temp.bad_profile(%s) RETURNS TABLE (%s) '
+                               'AS %L, %L LANGUAGE C', binding[1], binding[2],
+                               'anvai_lake_fdw', 'pg_lakehouse_parquet_range_profile');
+                BEGIN
+                    EXECUTE format('SELECT * FROM pg_temp.bad_profile(%s)', binding[3]);
+                    RAISE EXCEPTION 'invalid profile declaration or argument was accepted';
+                EXCEPTION WHEN datatype_mismatch OR null_value_not_allowed THEN NULL;
+                END;
+                EXECUTE format('DROP FUNCTION pg_temp.bad_profile(%s)', binding[1]);
+            END LOOP;
+        END $check$;
         SELECT count(*) = 5 AND sum(reads) FILTER (WHERE path = 'footer') > 0
             AND sum(reads) FILTER (WHERE path <> 'footer') > 0
             AND sum(reads) FILTER (WHERE path = 'coalesced') = 0

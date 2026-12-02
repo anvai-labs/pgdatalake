@@ -11,6 +11,7 @@
 #include "executor/spi.h"
 #include "utils/snapmgr.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
@@ -58,18 +59,43 @@ pg_lakehouse_parquet_range_profile(PG_FUNCTION_ARGS)
 	const char *paths[] = {"footer", "exact", "window", "sequential_exact", "coalesced"};
 	const PgDatalakeRangeTotals *totals[] = {&profile.footer, &profile.exact,
 	&profile.window, &profile.sequential_exact, &profile.coalesced};
-	bool		nulls[5] = {false};
+	static const Oid result_types[] = {TEXTOID, INT8OID, INT8OID, INT8OID, INT8OID};
+	bool		nulls[lengthof(result_types)] = {false};
 
 	if (!superuser())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("only superusers can inspect the lakehouse Parquet range profile")));
 
+	/* The benchmark binds this symbol by hand in pg_temp. */
+	if (PG_NARGS() != 1 ||
+		get_fn_expr_argtype(fcinfo->flinfo, 0) != BOOLOID)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("lakehouse Parquet range profile requires one boolean argument")));
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("lakehouse Parquet range profile requires a non-null reset flag")));
+
 	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	if (rsinfo->setDesc->natts != lengthof(result_types))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("unexpected result columns for lakehouse Parquet range profile")));
+	for (int i = 0; i < lengthof(result_types); i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(rsinfo->setDesc, i);
+
+		if (attr->attisdropped || attr->atttypid != result_types[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("unexpected type for lakehouse Parquet range profile column %d", i + 1)));
+	}
 	pg_datalake_core_parquet_ranges(&profile, PG_GETARG_BOOL(0));
 	for (int i = 0; i < lengthof(paths); i++)
 	{
-		Datum		values[5];
+		Datum		values[lengthof(result_types)];
 		bool		exact = totals[i] == &profile.exact;
 
 		values[0] = CStringGetTextDatum(paths[i]);

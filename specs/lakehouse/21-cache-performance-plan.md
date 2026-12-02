@@ -145,7 +145,9 @@ range profile in both packages. Lab fixtures bind the native diagnostic in
 `pg_temp` and reset it immediately before a serial query. The diagnostic
 requires a superuser and adds no installed SQL API or extension upgrade.
 The [stock smoke](../../src/test/lakehouse/fixtures/stock-fdw-check.py)
-shows the temporary binding and checks the default, enable and reset paths.
+checks the default, enable and reset paths. The binding accepts one non-null
+boolean and returns five columns of types text, bigint, bigint, bigint and
+bigint in that order. An invalid binding must error before counters reset.
 The five mutually exclusive paths are footer loading, exact decoder reads,
 sequential window fills, sequential exact reads and coalesced reads.
 Each successful, length-checked logical range adds one to its path and
