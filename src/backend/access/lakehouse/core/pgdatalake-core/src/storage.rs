@@ -9,6 +9,11 @@ use std::sync::OnceLock;
 use object_store::{ObjectStore, PutPayload};
 
 use crate::catalog::metadata::TableMetadata;
+use crate::read_profile::{measure, Timer};
+
+mod transport;
+pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
+use transport::{ReadTransport, ScopedS3Connector};
 
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
 #[derive(Debug)]
@@ -188,40 +193,50 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
 }
 
-// object_store's default connector follows redirects. An explicit endpoint
-// is an authority boundary for scoped reads and writes.
-#[derive(Debug)]
-struct ScopedS3Connector;
+/// Process-local storage-operation counters for serial diagnostics.
+/// Completed HEADs, whole-object reads and range reads are counted
+/// separately. Bounded streams count logical opens and consumed bytes,
+/// including partial bodies. REST catalog calls bypass these counters.
+/// An independent recorder observes wire attempts.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginCounters {
+    pub head_gets: u64,
+    pub whole_gets: u64,
+    pub whole_bytes: u64,
+    pub range_gets: u64,
+    pub range_bytes: u64,
+    pub stream_gets: u64,
+    pub stream_bytes: u64,
+}
 
-impl object_store::client::HttpConnector for ScopedS3Connector {
-    fn connect(
-        &self,
-        _: &object_store::ClientOptions,
-    ) -> object_store::Result<object_store::client::HttpClient> {
-        let client = reqwest_s3::Client::builder()
-            .redirect(reqwest_s3::redirect::Policy::none())
-            .no_proxy()
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|source| object_store::Error::Generic {
-                store: "scoped S3",
-                source: Box::new(source),
-            })?;
-        Ok(object_store::client::HttpClient::new(client))
-    }
+static ORIGIN: std::sync::Mutex<Option<OriginCounters>> = std::sync::Mutex::new(None);
+
+fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
+    let mut guard = ORIGIN.lock().unwrap();
+    let counters = guard.get_or_insert_with(OriginCounters::default);
+    f(counters);
+}
+
+/// Snapshot the process-global origin counters.
+pub fn origin_snapshot() -> OriginCounters {
+    let guard = ORIGIN.lock().unwrap();
+    guard.unwrap_or_default()
+}
+
+/// Zero the origin counters (measurement harness: attribute a statement
+/// or sweep cleanly by resetting around it).
+pub fn origin_reset() {
+    let mut guard = ORIGIN.lock().unwrap();
+    *guard = Some(OriginCounters::default());
 }
 
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
-        Self::open_inner(loc, s3, false, None)
+        Self::open_inner(loc, s3, false, None, false)
     }
 
     pub(crate) fn open_bound_s3(loc: &Location, s3: &S3Options) -> Result<Self, StorageError> {
-        Self::open_bound_s3_with_credentials(loc, s3, None)
+        Self::open_bound(loc, s3, None, transport::enabled())
     }
 
     pub(crate) fn open_bound_s3_with_credentials(
@@ -229,12 +244,21 @@ impl StorageIo {
         s3: &S3Options,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
     ) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, credentials, false)
+    }
+
+    fn open_bound(
+        loc: &Location,
+        s3: &S3Options,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+        reuse_transport: bool,
+    ) -> Result<Self, StorageError> {
         if !matches!(loc, Location::S3 { .. }) || s3.endpoint.is_none() || s3.region.is_none() {
             return Err(StorageError::Config(
                 "bound S3 access requires explicit transport".into(),
             ));
         }
-        Self::open_inner(loc, Some(s3), true, credentials)
+        Self::open_inner(loc, Some(s3), true, credentials, reuse_transport)
     }
 
     fn open_inner(
@@ -242,6 +266,7 @@ impl StorageIo {
         s3: Option<&S3Options>,
         scoped: bool,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
+        reuse_transport: bool,
     ) -> Result<Self, StorageError> {
         let store: Box<dyn ObjectStore> = match loc {
             Location::Local { root } => open_local_store(root, local_stores_allowed())?,
@@ -271,9 +296,17 @@ impl StorageIo {
                     b = b.with_region(r);
                 }
                 if scoped {
-                    b = b
-                        .with_virtual_hosted_style_request(false)
-                        .with_http_connector(ScopedS3Connector);
+                    b = b.with_virtual_hosted_style_request(false);
+                }
+                let pooled = opts
+                    .endpoint
+                    .as_deref()
+                    .filter(|_| reuse_transport)
+                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped));
+                if let Some(connector) = pooled {
+                    b = b.with_http_connector(connector);
+                } else if scoped {
+                    b = b.with_http_connector(ScopedS3Connector);
                 }
                 Box::new(b.build().map_err(|e| StorageError::Config(e.to_string()))?)
             }
@@ -316,11 +349,18 @@ impl StorageIo {
     pub fn get_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        match runtime().block_on(self.store.get(&path)) {
+        let response = measure(
+            |p| &mut p.whole_headers_ns,
+            || runtime().block_on(self.store.get(&path)),
+        );
+        match response {
             Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
+                let bytes = measure(|p| &mut p.whole_body_ns, || runtime().block_on(res.bytes()))
                     .map_err(|e| StorageError::Http(e.to_string()))?;
+                origin_record(|o| {
+                    o.whole_gets += 1;
+                    o.whole_bytes += bytes.len() as u64;
+                });
                 Ok(bytes.to_vec())
             }
             Err(object_store::Error::NotFound { path, source }) => {
@@ -337,14 +377,17 @@ impl StorageIo {
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        let meta = runtime()
-            .block_on(self.store.head(&path))
-            .map_err(|e| match e {
-                object_store::Error::NotFound { path, source } => {
-                    StorageError::NotFound(format!("{path}: {source}"))
-                }
-                e => StorageError::Http(e.to_string()),
-            })?;
+        let meta = measure(
+            |p| &mut p.head_ns,
+            || runtime().block_on(self.store.head(&path)),
+        )
+        .map_err(|e| match e {
+            object_store::Error::NotFound { path, source } => {
+                StorageError::NotFound(format!("{path}: {source}"))
+            }
+            e => StorageError::Http(e.to_string()),
+        })?;
+        origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
 
@@ -360,11 +403,18 @@ impl StorageIo {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             ..Default::default()
         };
-        match runtime().block_on(self.store.get_opts(&path, opts)) {
+        let response = measure(
+            |p| &mut p.range_headers_ns,
+            || runtime().block_on(self.store.get_opts(&path, opts)),
+        );
+        match response {
             Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
+                let bytes = measure(|p| &mut p.range_body_ns, || runtime().block_on(res.bytes()))
                     .map_err(|e| StorageError::Http(e.to_string()))?;
+                origin_record(|o| {
+                    o.range_gets += 1;
+                    o.range_bytes += bytes.len() as u64;
+                });
                 Ok(bytes.to_vec())
             }
             Err(object_store::Error::NotFound { path, source }) => {
@@ -424,9 +474,11 @@ impl StorageIo {
             range: Some(GetRange::Bounded(0..probe_end)),
             ..Default::default()
         };
+        origin_record(|o| o.stream_gets += 1);
         runtime().block_on(async {
             tokio::time::timeout(deadline, async {
-                let result =
+                let result = {
+                    let _profile = Timer::new(|p| &mut p.stream_headers_ns);
                     self.store
                         .get_opts(&path, options)
                         .await
@@ -435,7 +487,9 @@ impl StorageIo {
                                 StorageError::NotFound("scoped object is unavailable".into())
                             }
                             _ => StorageError::Http("could not read scoped object".into()),
-                        })?;
+                        })?
+                };
+                let _profile = Timer::new(|p| &mut p.stream_body_ns);
                 let expected = result.meta.size;
                 if expected > max_bytes {
                     return Err(StorageError::Config(
@@ -457,6 +511,7 @@ impl StorageIo {
                     remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
                         StorageError::Decode("scoped object exceeds its reported size".into())
                     })?;
+                    origin_record(|o| o.stream_bytes += chunk.len() as u64);
                     consume(&chunk);
                 }
                 if remaining != 0 {
@@ -594,6 +649,54 @@ mod tests {
 
     use super::*;
 
+    /// Step-1 attribution: the origin counters count provider requests at
+    /// their origin — HEAD, whole-object GETs, ranged GETs and bounded
+    /// streams — independent of the block cache (hits must not hide
+    /// origin traffic, misses must not double it).
+    #[test]
+    fn origin_counters_count_provider_requests_by_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let store = open_local_store(&root, true).expect("opted-in local store");
+        let io = StorageIo {
+            scope_id: std::sync::Arc::from("test-origin".to_string()),
+            store: store.into(),
+        };
+        std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
+
+        // The counters are process-global and the test harness runs tests
+        // in parallel, so sibling tests may interleave increments between
+        // our calls. Attribution asserts MONOTONIC deltas: each of our
+        // calls contributes at least its own count.
+        origin_reset();
+        let before = origin_snapshot();
+
+        io.stat_len("o.bin").expect("head");
+        let s = origin_snapshot();
+        assert!(s.head_gets > before.head_gets);
+
+        io.get_bytes("o.bin").expect("whole get");
+        let s = origin_snapshot();
+        assert!(s.whole_gets > before.whole_gets);
+        assert!(s.whole_bytes >= before.whole_bytes + 16);
+
+        io.get_range("o.bin", 4, 8).expect("range get");
+        let s = origin_snapshot();
+        assert!(s.range_gets > before.range_gets);
+        assert!(s.range_bytes >= before.range_bytes + 8);
+
+        io.get_bytes_bounded("o.bin", 64, std::time::Duration::from_secs(5))
+            .expect("bounded stream");
+        let s = origin_snapshot();
+        assert!(s.stream_gets > before.stream_gets);
+        assert!(s.stream_bytes >= before.stream_bytes + 16);
+
+        // a failed origin call must not count our missing key
+        assert!(io.get_bytes("missing.bin").is_err());
+        let s = origin_snapshot();
+        assert!(s.whole_gets > before.whole_gets);
+    }
+
     /// 13-review #6: file:// object stores are refused unless explicitly
     /// opted in — and the opt-in API is cfg(test) only, so the shipped
     /// binary structurally cannot open catalog/manifest-supplied local
@@ -638,6 +741,85 @@ mod tests {
             path_style: true,
         };
         StorageIo::open(&loc, Some(&with_keys)).expect("static keys open");
+    }
+
+    #[test]
+    fn unscoped_reads_keep_the_default_transport_policy() {
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", false).is_none());
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", true).is_some());
+    }
+
+    #[test]
+    fn pooled_s3_reads_resign_on_the_reused_connection() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let responder = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            for (access_id, status) in [
+                ("first", 200),
+                ("first", 403),
+                ("rotated", 403),
+                ("rotated", 200),
+            ] {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .expect("fixture receive")
+                    .expect("one request per reopened handle");
+                let authorization = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Authorization"))
+                    .expect("each request is signed");
+                assert!(authorization
+                    .value
+                    .as_str()
+                    .contains(&format!("Credential={access_id}/")));
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert_eq!(request.url(), "/fixture/t/data.parquet");
+                peers.push(*request.remote_addr().expect("TCP peer"));
+                let mut reply = tiny_http::Response::from_string("data").with_status_code(status);
+                for (name, value) in [
+                    ("ETag", "\"file\""),
+                    ("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT"),
+                ] {
+                    reply.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
+                }
+                request.respond(reply).unwrap();
+            }
+            peers
+        });
+        let location = Location::S3 {
+            bucket: "fixture".into(),
+            key: "t".into(),
+        };
+        let mut scopes = std::collections::HashSet::new();
+        for (access_id, allowed) in [
+            ("first", true),
+            ("first", false),
+            ("rotated", false),
+            ("rotated", true),
+        ] {
+            let s3 = S3Options {
+                endpoint: Some(endpoint.clone()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some(access_id.into()),
+                secret_access_key: Some(format!("fixture-{access_id}")),
+                path_style: true,
+            };
+            let io = StorageIo::open_inner(&location, Some(&s3), true, None, true).unwrap();
+            assert!(scopes.insert(io.scope_id.clone()));
+            let result = io.get_bytes("t/data.parquet");
+            if allowed {
+                assert_eq!(result.unwrap(), b"data");
+            } else {
+                assert!(matches!(result, Err(StorageError::Http(_))));
+            }
+        }
+        let peers = responder.join().unwrap();
+        assert!(
+            peers.windows(2).all(|pair| pair[0] == pair[1]),
+            "peers={peers:?}"
+        );
     }
 
     /// 13-review #6: plain HTTP is allowed ONLY for explicitly configured

@@ -350,23 +350,28 @@ pub fn open_for(
     path_uri: &str,
     s3: Option<&S3Options>,
 ) -> Result<(StorageIo, String), StorageError> {
-    let loc = parse_location(path_uri)?;
-    match &loc {
-        Location::S3 { key, .. } => Ok((StorageIo::open(&loc, s3)?, key.clone())),
+    open_for_location(&parse_location(path_uri)?, s3, StorageIo::open)
+}
+
+fn open_for_location(
+    loc: &Location,
+    s3: Option<&S3Options>,
+    open_s3: fn(&Location, Option<&S3Options>) -> Result<StorageIo, StorageError>,
+) -> Result<(StorageIo, String), StorageError> {
+    match loc {
+        Location::S3 { key, .. } => Ok((open_s3(loc, s3)?, key.clone())),
         Location::Local { root } => {
             let p = std::path::Path::new(root);
             let name = p
                 .file_name()
                 .ok_or_else(|| {
-                    StorageError::Config(format!("local path has no file name: {path_uri}"))
+                    StorageError::Config(format!("local path has no file name: {root}"))
                 })?
                 .to_string_lossy()
                 .into_owned();
             let dir = p
                 .parent()
-                .ok_or_else(|| {
-                    StorageError::Config(format!("local path has no parent: {path_uri}"))
-                })?
+                .ok_or_else(|| StorageError::Config(format!("local path has no parent: {root}")))?
                 .to_string_lossy()
                 .into_owned();
             let io = StorageIo::open(&Location::Local { root: dir }, None)?;
@@ -418,7 +423,7 @@ pub(crate) fn open_read_object(
             uri,
             s3.ok_or_else(|| StorageError::Config("bound scan has no S3 options".into()))?,
         ),
-        None => open_for(uri, s3),
+        None => open_for_location(&parse_location(uri)?, s3, StorageIo::open),
     }
 }
 
@@ -480,6 +485,7 @@ pub(crate) fn plan_snapshot(
     predicate: Option<&ScanPredicate>,
     bound_root: Option<&crate::read_binding::S3ReadRoot>,
 ) -> Result<ScanPlan, StorageError> {
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = open_read_object(&snapshot.manifest_list, s3, bound_root)?;
@@ -655,6 +661,7 @@ fn load_row_deletes_from_files(
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
     use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
 
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.delete_plan_ns);
     let mut loaded = LoadedDeletes::default();
     for t in &plan.delete_tasks {
         let (io, key) = open(&t.entry.data_file.file_path)?;

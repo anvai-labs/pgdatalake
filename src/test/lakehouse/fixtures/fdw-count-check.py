@@ -3,7 +3,9 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import shlex
 import subprocess
 import time
 from threading import Thread
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -132,12 +135,113 @@ def check_scan_measurement_settings(db):
             EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM old_rows;
         """))[0]["Plan"]
         assert plan["Actual Rows"] == 4, plan
+        assert plan["Iceberg cache counters scope"] == (
+            "backend-wide block-cache deltas since scan begin. Intervals may overlap."
+        ), plan
         counters[mode] = [plan["Iceberg cache " + field]
                           for field in ("hits", "misses", "fetched bytes")]
     assert registered == ["lakehouse.cache_enabled", "lakehouse.rowgroup_pruning"], (registered, counters)
     assert counters["off"] == [0, 0, 0], counters
     assert counters["on"][1] > 0 and counters["on"][2] > 0, counters
     print(f"Plain-scan block cache counters {counters}", flush=True)
+
+
+def check_aggregate_projection(db, pin):
+    sql(db, f"""
+        CREATE FOREIGN TABLE wide_rows (id bigint, seq integer) SERVER lake
+          OPTIONS (table '{db}.events', snapshot_id '{pin}');
+    """)
+    query = "SELECT sum(id) FROM wide_rows WHERE id >= 20"
+    plan = json.loads(sql(db, f"EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {query}"))[0]["Plan"]
+    scan = plan["Plans"][0]
+    assert scan["Node Type"] == "Foreign Scan" and scan["Actual Rows"] == 3, scan
+    assert json.loads(scan["Projection"]) == ["id"], scan
+    rows = sql(db, f"""
+        {query};
+        SELECT sum(id) FROM wide_rows WHERE seq IN (2, 4);
+        SELECT to_jsonb(w) FROM wide_rows w WHERE id = 10;
+    """).splitlines()
+    assert rows[:2] == ["70", "50"] and json.loads(rows[2]) == {"id": 10, "seq": 1}, rows
+    print(f"Aggregate projection at {pin}: only id; local qual and whole-row controls passed", flush=True)
+
+
+def check_read_transport_pool(db, pin):
+    requests = []
+    catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
+    s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
+    prefix, _, enrolled = import_module("scoped-read-check").catalog_identity(db)
+    metadata = enrolled["metadata"]
+
+    class ObjectStore(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.relay()
+
+        def do_HEAD(self):
+            self.relay()
+
+        def relay(self):
+            conn = HTTPConnection(s3.netloc, timeout=5)
+            try:
+                conn.request(self.command, self.path, headers=dict(self.headers))
+                response = conn.getresponse()
+                body = response.read()
+                requests.append((self.client_address, self.command, self.path,
+                                 self.headers.get("Range"), response.status, len(body)))
+                self.send_response(response.status)
+                for name, value in response.getheaders():
+                    name_lower = name.lower()
+                    if name_lower in ("connection", "transfer-encoding"):
+                        continue
+                    if name_lower != "content-length" or self.command == "HEAD":
+                        self.send_header(name, value)
+                if self.command == "GET":
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command == "GET":
+                    self.wfile.write(body)
+            finally:
+                conn.close()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ObjectStore) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = sql(db, f"""
+                DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+                SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
+                BEGIN;
+                CREATE SERVER transport_scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                    (endpoint '{catalog}', warehouse 'smoke', catalog_prefix '{prefix}',
+                     s3_endpoint 'http://127.0.0.1:{server.server_port}', s3_region 'us-east-1',
+                     expected_table_uuid '{metadata["table-uuid"]}', storage_root '{metadata["location"]}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER transport_scoped OPTIONS
+                    (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+                CREATE FOREIGN TABLE transport_rows (id bigint) SERVER transport_scoped
+                    OPTIONS (table '{db}.events', snapshot_id '{pin}');
+                SET LOCAL lakehouse.cache_enabled = off;
+                SELECT array_agg(id ORDER BY id) FROM transport_rows;
+                SET LOCAL lakehouse.transport_pool = on;
+                SELECT array_agg(id ORDER BY id) FROM transport_rows;
+                ROLLBACK;
+            """)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result.splitlines() == ["off", "{10,20,20,30}", "{10,20,20,30}"], result
+    midpoint = len(requests) // 2
+    off, on = requests[:midpoint], requests[midpoint:]
+    assert off and [entry[1:] for entry in off] == [entry[1:] for entry in on], requests
+    connections = [len({entry[0] for entry in arm}) for arm in (off, on)]
+    assert connections[0] > connections[1], (connections, requests)
+    print(json.dumps({"case": "s3-read-transport-pool", "pin": str(pin),
+                      "connections_off_on": connections, "requests_per_arm": len(off),
+                      "bytes_per_arm": sum(entry[-1] for entry in off),
+                      "rows": [10, 20, 20, 30]}), flush=True)
 
 
 @contextmanager
@@ -284,6 +388,8 @@ def main():
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
             check_scan_measurement_settings(db)
+            check_aggregate_projection(db, parent)
+            check_read_transport_pool(db, parent)
             check_scan_abort_cleanup(db)
             # Keep the PG session and generic plan alive across a real external commit.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))

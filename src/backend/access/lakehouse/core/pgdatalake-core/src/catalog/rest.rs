@@ -242,6 +242,7 @@ impl RestCatalog {
         table: &str,
         prefix: Option<&str>,
     ) -> Result<super::types::LoadTableResult, RestError> {
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
         self.get_table_response(namespace, table, prefix, None)?
             .json()
             .map_err(|e| RestError::Decode(e.to_string()))
@@ -263,6 +264,7 @@ impl RestCatalog {
             location: String,
         }
 
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
         if !self.scoped || deadline.is_zero() || max_bytes == 0 {
             return Err(RestError::Http("invalid scoped catalog load budget".into()));
         }
@@ -456,6 +458,7 @@ impl RestCatalog {
     /// Lakekeeper) require it — doc 03 §2: profile quirks are data, and the
     /// caller supplies the right value per profile.
     pub fn fetch_config(&self, warehouse: Option<&str>) -> Result<CatalogConfig, RestError> {
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
         let mut url = format!("{}/v1/config", self.endpoint);
         if let Some(w) = warehouse {
             use std::fmt::Write as _;

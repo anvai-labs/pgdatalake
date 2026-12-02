@@ -257,6 +257,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.scan_open_ns);
     let result = std::panic::catch_unwind(|| -> Result<ScanSession, ReadError> {
         let endpoint = unsafe { borrow_string(endpoint) };
         let warehouse = unsafe { borrow_string(warehouse) };
@@ -674,6 +675,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut RowsHandle {
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.task_open_ns);
     let result = std::panic::catch_unwind(|| -> Result<RowsHandle, String> {
         let Some(s) = session.as_ref() else {
             return Err("NULL scan session".into());
@@ -853,6 +855,7 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
     pub const BATCH: i32 = 0;
     pub const EOF: i32 = 1;
     pub const ERROR: i32 = 2;
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.batch_ns);
     let Some(h) = rows.as_mut() else {
         unsafe { set_err(err_buf, err_len, "NULL rows handle") };
         return ERROR;
@@ -1707,6 +1710,75 @@ pub unsafe extern "C" fn pg_datalake_core_cache_stats(out: *mut PgDatalakeCacheS
     };
 }
 
+/// Process-local logical storage operations and consumed bytes. Use an
+/// independent recorder for individual HTTP attempts.
+#[repr(C)]
+pub struct PgDatalakeOriginStats {
+    pub head_gets: u64,
+    pub whole_gets: u64,
+    pub whole_bytes: u64,
+    pub range_gets: u64,
+    pub range_bytes: u64,
+    pub stream_gets: u64,
+    pub stream_bytes: u64,
+}
+
+/// C signature: `void pg_datalake_core_origin_stats(PgDatalakeOriginStats *out)`
+///
+/// # Safety
+/// `out` may be NULL (no-op); otherwise a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_origin_stats(out: *mut PgDatalakeOriginStats) {
+    if out.is_null() {
+        return;
+    }
+    let s = crate::storage::origin_snapshot();
+    *out = PgDatalakeOriginStats {
+        head_gets: s.head_gets,
+        whole_gets: s.whole_gets,
+        whole_bytes: s.whole_bytes,
+        range_gets: s.range_gets,
+        range_bytes: s.range_bytes,
+        stream_gets: s.stream_gets,
+        stream_bytes: s.stream_bytes,
+    };
+}
+
+/// C signature: `void pg_datalake_core_origin_stats_reset(void)`
+///
+/// # Safety
+/// Always safe.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_origin_stats_reset() {
+    crate::storage::origin_reset();
+}
+
+/// Toggle phase timing on this backend thread.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_profile_set_enabled(on: bool) {
+    crate::read_profile::set_enabled(on);
+}
+
+/// Read phase totals, optionally clearing them after copying.
+///
+/// # Safety
+/// `out` must be null or writable for one phase summary.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_read_profile(
+    out: *mut crate::read_profile::PgDatalakeReadProfile,
+    reset: bool,
+) {
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = crate::read_profile::snapshot(reset);
+    }
+}
+
+/// Add the timed PostgreSQL slot materialization work for one finished scan.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_profile_slots(ns: u64, rows: u64) {
+    crate::read_profile::add_slots(ns, rows);
+}
+
 /// Runtime measurement gate (spec 15 §6.3a): false = pass-through reads
 /// (no cache fills, no counter updates). C mirrors
 /// `lakehouse.cache_enabled` here per statement.
@@ -1716,6 +1788,15 @@ pub unsafe extern "C" fn pg_datalake_core_cache_stats(out: *mut PgDatalakeCacheS
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_cache_set_enabled(on: bool) {
     crate::cache::set_enabled(on);
+}
+
+/// Enable direct S3 transport reuse for scan readers in this backend.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_read_transport_pool_set_enabled(on: bool) {
+    crate::storage::set_read_transport_pool_enabled(on);
 }
 
 /// Wipe entries + counters (measurement isolation for cold-warm A/B in

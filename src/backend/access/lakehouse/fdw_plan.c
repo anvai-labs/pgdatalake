@@ -175,6 +175,8 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
+static bool lakehouse_transport_pool = false;
+bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
 static double lakehouse_plan_rows_max = 1e12;
@@ -184,6 +186,20 @@ assign_cache_enabled(bool enabled, void *extra)
 {
 	pg_datalake_core_cache_set_enabled(enabled);
 }
+
+static void
+assign_transport_pool(bool enabled, void *extra)
+{
+	pg_datalake_core_read_transport_pool_set_enabled(enabled);
+}
+
+#ifndef LAKEHOUSE_STOCK_FDW
+static void
+assign_read_profile(bool enabled, void *extra)
+{
+	pg_datalake_core_read_profile_set_enabled(enabled);
+}
+#endif
 
 void
 lakehouse_fdw_plan_guc_init(void)
@@ -216,6 +232,22 @@ lakehouse_fdw_plan_guc_init(void)
 							 true,
 							 PGC_USERSET, 0,
 							 NULL, assign_cache_enabled, NULL);
+	DefineCustomBoolVariable("lakehouse.transport_pool",
+							 "Reuse direct S3 connections for scoped object reads.",
+							 NULL,
+							 &lakehouse_transport_pool,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_transport_pool, NULL);
+#ifndef LAKEHOUSE_STOCK_FDW
+	DefineCustomBoolVariable("lakehouse.read_profile",
+							 "Collect backend-local timing for lakehouse reads.",
+							 NULL,
+							 &lakehouse_read_profile_enabled,
+							 false,
+							 PGC_SUSET, 0,
+							 NULL, assign_read_profile, NULL);
+#endif
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
 							 "Predicate-based pruning (file bounds/partitions AND row-group stats) when a translated predicate exists; rows are always re-checked locally. Off = no plan-time pruning at all.",
 							 NULL,
@@ -781,8 +813,14 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 
 	/* unwrap RestrictInfos first: TranslateQual wants plain Exprs */
 	scan_clauses = extract_actual_clauses(scan_clauses, false);
-	pull_varattnos((Node *) baserel->reltarget->exprs, baserel->relid, &used_attrs);
-	pull_varattnos((Node *) tlist, baserel->relid, &used_attrs);
+
+	/*
+	 * Core may supply a physical tlist with every column to avoid an executor
+	 * projection. Remote reads need the relation's path target and local
+	 * quals. Retain the core tlist and leave its unused slots null.
+	 */
+	pull_varattnos((Node *) best_path->path.pathtarget->exprs, baserel->relid,
+				   &used_attrs);
 	pull_varattnos((Node *) scan_clauses, baserel->relid, &used_attrs);
 
 	/*
