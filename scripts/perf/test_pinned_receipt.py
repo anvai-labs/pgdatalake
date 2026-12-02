@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from pinned_receipt import (
+    TPCDS_IO_TABLES,
     TPCDS_TABLES,
     compare_result,
     load_oracle,
@@ -71,6 +72,37 @@ class PinnedReceiptTest(unittest.TestCase):
             oracle_file.write_text(json.dumps(oracle))
             with self.assertRaisesRegex(ValueError, "store: .*snapshot ID"):
                 load_oracle(oracle_file, ["query1"], directory)
+
+    def test_io_canaries_require_every_pinned_dimension(self):
+        names = ("query1", "query9", "query10")
+        raw = b"SELECT 1;\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in names:
+                (directory / f"{name}.sql").write_bytes(raw)
+            oracle_file = directory / "oracle.json"
+            count, digest = result_digest([(1,)])
+            server = {"endpoint": "http://127.0.0.1:8181/catalog", "warehouse": "fixture",
+                      "catalog_prefix": "", "expected_table_uuid": "b84bfbda-e52a-479c-afca-2718eac04df2",
+                      "storage_root": "s3://warehouse/sales", "s3_endpoint": "http://127.0.0.1:9000",
+                      "s3_region": "us-east-1"}
+            oracle = {"version": 1, "dataset": "fixture", "reference_engine": "oracle",
+                      "tables": {name: {"table": "lake." + name, "snapshot_id": "10",
+                                        "server": dict(server)} for name in TPCDS_IO_TABLES},
+                      "queries": {name: {"row_count": count, "sha256": digest,
+                                         "sql_sha256": hashlib.sha256(raw).hexdigest()} for name in names}}
+            for name in ("reason", "customer_address", "customer_demographics"):
+                original = oracle["tables"].pop(name)
+                oracle_file.write_text(json.dumps(oracle))
+                with self.subTest(table=name), self.assertRaisesRegex(ValueError, name):
+                    load_oracle(oracle_file, names, directory)
+                oracle["tables"][name] = original
+
+            oracle["tables"]["reason"]["snapshot_id"] = "11"
+            oracle_file.write_text(json.dumps(oracle))
+            parsed, queries = load_oracle(oracle_file, names, directory)
+            self.assertEqual(parsed["tables"]["reason"]["snapshot_id"], "11")
+            self.assertEqual(set(queries), set(names))
 
     def test_matching_rows_and_pin_cannot_substitute_catalog_authority(self):
         target = {"table": "fixture.orders", "snapshot_id": "1", "server": {"endpoint": "primary"}}

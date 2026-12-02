@@ -24,12 +24,17 @@ Only one change modifies the shared fixture vocabulary and CI integration while 
 
 ## Pinned performance receipt
 
-The [canary runner](../../../scripts/perf/README.md#pinned-qualification-for-q1q3)
-accepts a trusted independent-engine oracle for the shipped TPC-DS q1–q3 SQL.
-The oracle records the dataset, engine version, eight table locators and
-explicit Iceberg snapshot IDs, bound REST/S3 server identities, exact result
-multiplicity, typed row digest and SQL hashes. Use PREPARE to hold relation locks
-before inspecting the local attachments without starting an FDW scan. Run
+The [canary runner](../../../scripts/perf/README.md#pinned-tpc-ds-qualification)
+accepts a trusted independent-engine oracle for either the default TPC-DS
+q1–q3 canaries or the q1/q9/q10 read-I/O workload. Both use version 1
+oracles. The default requires its existing eight table bindings. The
+read-I/O workload requires ten bindings, including the q9 `reason` table
+and q10 `customer_address` and `customer_demographics`. Missing or floating
+bindings fail before timing. The oracle records the dataset, engine
+version, locators and explicit Iceberg snapshot IDs, bound REST/S3 server
+identities, exact result multiplicity, typed row digest and SQL hashes.
+Use PREPARE to hold relation locks before inspecting local attachments
+without starting an FDW scan. Run
 against a fixed catalog/profile, server mapping and fixture schema. Validate
 every timed result against the same oracle. Keep raw elapsed samples and the
 first mismatch or SQLSTATE per query in a fresh JSON output file. Bind the surrounding

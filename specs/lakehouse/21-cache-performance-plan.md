@@ -147,7 +147,8 @@ profile to compare optimizations.
 - The script produces exploratory on/off receipts. A qualified run
   separately verifies the dataset, each snapshot and attachment, the
   package, the independent result oracle, and the effective settings.
-  Use the [pinned receipt contract](../../scripts/perf/README.md#pinned-qualification-for-q1q3).
+  Use the [pinned receipt contract](../../scripts/perf/README.md#pinned-tpc-ds-qualification)
+  with `--qualification-set q1-q9-q10` for the read-I/O workload.
 - **Paired cache-on/off runs alternate** within the same arm structure
   so drift affects both arms equally.
 - **Exact result digest per sample; the run FAILS on a mismatch** (a
