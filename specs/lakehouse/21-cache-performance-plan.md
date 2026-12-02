@@ -644,10 +644,22 @@ the same binary, the same receipt protocol and the same gates.
 
 ### 14.1a Shape emulation via cgroup-constrained containers (aiserver1)
 
-The local host has 32 logical CPUs and about 30 GiB of RAM. Use cgroups
-for resource-pressure experiments with headroom for PostgreSQL support,
-provider services and the operating system. Report the actual limits and
-observed memory pressure. These test shapes qualify local behavior.
+AISERVER1 (the local compute host) has 16 logical CPUs and 125 GiB of
+RAM — it emulates r7g.4xlarge (16 vCPU / 128 GiB) EXACTLY, and can
+emulate r7g.2xlarge (8 vCPU / 64 GiB) via cpuset+memory cgroups. Use
+cgroups for resource-pressure experiments with headroom for PostgreSQL
+support, provider services and the operating system. Report the actual
+limits and observed memory pressure. These test shapes qualify local
+behavior; absolute core speed remains the host's (env=aiserver1 labels).
+
+| emulated shape | cgroup limits | fidelity |
+|---|---|---|
+| r7g.4xlarge (16 vCPU / 128 GiB) | full host (no limit needed) | exact (CPU count + memory) |
+| r7g.2xlarge (8 vCPU / 64 GiB) | `--cpuset-cpus=0-7 --memory=64g` | exact CPU count; memory exact |
+| m7i.2xlarge (8 vCPU / 32 GiB) | `--cpuset-cpus=0-7 --memory=32g` | exact CPU count; memory exact |
+| m7i.4xlarge (16 vCPU / 64 GiB) | `--cpuset-cpus=0-15 --memory=64g` | exact CPU count; memory exact |
+(ds3's 32c/30GiB box remains available for resource-pressure
+experiments where less memory is needed.)
 
 | Lab profile | Container limit | Reference candidate |
 |---|---|---|
