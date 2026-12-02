@@ -54,7 +54,10 @@ extern char *lakehouse_BuildSelectorJson(const char *sel);
  * ERRCODE_CONNECTION_EXCEPTION on failure — the FDW and the AM share the
  * same fail-fast contract (doc 03 §5).
  */
-extern ScanSession * lakehouse_OpenSession(LakehouseOptions *opts,
-										   const char *rte_selector);
+extern ScanSession *lakehouse_OpenSession(LakehouseOptions *opts,
+										  const char *rte_selector);
+extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
+												   const char *rte_selector,
+												   bool (*read_interrupt) (void));
 
 #endif							/* LAKEHOUSE_H */

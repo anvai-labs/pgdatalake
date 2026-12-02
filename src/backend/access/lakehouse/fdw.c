@@ -382,11 +382,18 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 ScanSession *
 lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
 {
+	return lakehouse_OpenSessionWithProbe(opts, rte_selector, NULL);
+}
+
+ScanSession *
+lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
+							   bool (*read_interrupt) (void))
+{
 	char		errbuf[1024];
 	ScanSession *session;
 	char	   *sel_json;
 	PgDatalakeReadStatus status;
-	const		PgDatalakeReadBinding *binding = NULL;
+	const PgDatalakeReadBinding *binding = NULL;
 
 	if (opts->read_binding.expected_table_uuid != NULL ||
 		opts->read_binding.storage_root != NULL ||
@@ -408,22 +415,26 @@ lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
 		sel_json = "";
 
 	errbuf[0] = '\0';
-	session = pg_datalake_scan_new_bound(opts->endpoint,
-										 opts->warehouse,
-										 opts->token ? opts->token : "",
-										 opts->namespace,
-										 opts->table,
-										 opts->s3_endpoint,
-										 opts->s3_access_key,
-										 opts->s3_secret_key,
-										 opts->predicate_json ? opts->predicate_json : "",
-										 sel_json,
-										 binding,
-										 &status,
-										 errbuf,
-										 sizeof(errbuf));
+	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,
+													   opts->warehouse,
+													   opts->token ? opts->token : "",
+													   opts->namespace,
+													   opts->table,
+													   opts->s3_endpoint,
+													   opts->s3_access_key,
+													   opts->s3_secret_key,
+													   opts->predicate_json ? opts->predicate_json : "",
+													   sel_json,
+													   binding,
+													   read_interrupt,
+													   &status,
+													   errbuf,
+													   sizeof(errbuf));
 	if (session == NULL)
 	{
+		/* A cancelled read returned without a native handle to release. */
+		if (read_interrupt != NULL)
+			CHECK_FOR_INTERRUPTS();
 		if (binding != NULL)
 		{
 			int			sqlstate = ERRCODE_CONNECTION_EXCEPTION;
