@@ -463,6 +463,33 @@ or provider configuration from those observations and the real-provider
 audit. Apply Slice D only after the separate D0/provider and revocation
 gates in §6.
 
+### 5.4 Pin capture and layout eligibility
+
+Public #114 merged at `5f73bae4e28` after both hosted runs and exact
+independent review. The first ds3 read-only capture found current
+catalog snapshots for all ten q1/q9/q10 tables. The public attachments
+are floating, and the installed package lacks the C.2 gate. Freeze
+the candidate pins in a separate scoped benchmark fixture. Each table
+has its own snapshot ID. Keep that exact set of pins across all arms
+and record the oracle, SQL hashes and package digest before timing.
+
+Inventory data-file record counts from manifests at each selected pin.
+A file with more than 1,024 records cannot pass C.2's one-group limit.
+For each remaining file, record group count, the projected contiguous
+compressed bytes, and the reason for admission or decline. Keep
+wire attempts separate from completed storage operations. Include the
+eligible-file fraction and its share of baseline range traffic in the
+receipt. File counts and row weight alone cannot establish the savings.
+
+The first catalog summary for `store_sales` gives 2,880,404 records
+and eight data files. At least one file exceeds the C.2 limit. Even
+if the remaining seven qualify, this version can cover at most 7,168
+records, about 0.25% of that snapshot. This bound measures record
+coverage. Establish actual file and I/O coverage before projecting
+q9 speedup. If the admissible coverage is too narrow, run an exact
+gate-off/on parity smoke and take page-range demand or statement-local
+scan sharing through a separate correctness and request-count test.
+
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
 
 Two concerns that the v1 design conflated are now SEPARATE, and the

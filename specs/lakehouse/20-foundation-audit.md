@@ -1,5 +1,8 @@
 # Foundation audit and delivery schedule
 
+The [active delivery path](PROGRESS.md#active-delivery-path) tracks the
+current milestones and critical path.
+
 Reviewed on 2026-11-27. The public integration branch was
 `fee55cb83e4e0ba9d39f2210ea9995442ed755cb` and the downstream main branch
 was `9b5ed0909198c2aa7e6d105865ebbde897a13fda`. The downstream release
