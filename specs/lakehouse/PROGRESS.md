@@ -41,13 +41,17 @@ The #81 foundation has its own [CI receipt](https://github.com/anvai-labs/pgdata
 The first independently shippable path is a serial, read-only FDW on stock
 PG19.0. The managed writer and its visibility proof can advance separately.
 
-The [Parquet request split](21-cache-performance-plan.md#parquet-range-attribution)
-is locally verified for stock PG19 with SF1 grouped q1 and SF10 guarded
-q9. In the latter, 4,832 sequential window fills and 4,507 exact decoder
-reads dominate the 9,451 Parquet requests. The next implementation
-milestone is a bounded window grown on continued demand within one
-projected chunk. Keep provider-qualified reuse and reader concurrency
-behind that serial-read experiment.
+The range-attribution parent (#118) merged at `a68b9713635` after
+exact-head hosted CI and an independent clean review. Its lab diagnostic
+checks argument and result types before reading or resetting counters.
+The default-off serial reader candidate met its local SF10 q9 wire gate
+in five pairs, 9,453 → 995 ranged requests at identical bytes, 32.361 →
+20.951 s median. SF1 grouped q1, LIMIT, deletes and same-backend cancel
+and retry have separate controls. The remaining one-thread DuckDB gap
+is approximately 5.9× on the compared configurations. A slot-materialization
+experiment is next, subject to reader integration and a value-lifetime
+test. [Parquet delivery runbook](modules/02c-parquet-range-delivery.md#r4-measure-postgresql-slot-materialization)
+· [Measurement receipt](modules/fixtures/parquet-window-receipt.json)
 
 | Track | Established evidence | Next dependency and exit |
 |---|---|---|

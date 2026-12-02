@@ -57,7 +57,7 @@ impl CoalescedRead {
         let [first, _, ..] = ranges.as_slice() else {
             return None;
         };
-        if reader.ahead.last.lock().unwrap().is_some()
+        if !reader.ahead.windows.lock().unwrap().is_empty()
             || !ranges.windows(2).all(|pair| pair[0].end == pair[1].start)
         {
             return None;

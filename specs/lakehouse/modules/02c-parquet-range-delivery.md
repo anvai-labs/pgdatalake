@@ -1,0 +1,227 @@
+# Parquet range delivery
+
+This is the execution plan for the serial native Parquet reader. Start
+with one work package below. Read [spec 21](../21-cache-performance-plan.md#parquet-range-attribution)
+for benchmark history and [module 02](02-iceberg-reader.md) for Iceberg
+scan semantics. The shared Rust reader owns byte scheduling. PostgreSQL
+owns snapshot and SQL execution. Module 08 owns the benchmark oracle and
+wire recorder. Each change has one code owner and one measurement owner.
+
+## Current decision
+
+The default-off four-slot reader reached the local 1,000-request gate on
+SF10 guarded q9. The first bounded continuation finishes a projected chunk
+when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
+further requests against the 64 KiB prototype, with the same bytes on
+both the full q9 and short LIMIT control. Independent phase measurements
+point next to PostgreSQL row materialization. Start new executor work
+at R4 after the reader integration gate. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
+
+```mermaid
+flowchart LR
+  A["R0 · qualify attribution parent"] --> B["R1 · bank bounded serial candidate"]
+  B --> C["R2 · 995 ranged requests"]
+  B --> D["R3 · 7.14 s filling 28.8M slots"]
+  C --> E["R4 · test slot materialization"]
+  D --> E
+```
+
+R2 and R3 can run independently after R1. Use separate worktrees. Run
+timed trials serially on a shared testbed. R2 owns range sizing and R3
+owns measurement. Changes to public SQL, reader authority, remote byte
+validation, planner cost, and decoder ABI remain separate work.
+
+For every work package, hand back the source and package SHAs, the red
+test and observed failure, the verification command and result, and
+the receipt location. Label each item as measured, proposed, or pending.
+Include the first unmet stop condition when handing off a blocked package.
+
+## Fixed contracts
+
+| Boundary | Required behavior |
+|---|---|
+| Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. Gate growth through the authorized, interruptible reader and keep it off by default. |
+| Physical range | Half-open offsets within one validated projected chunk. Include hidden equality-delete leaves in projection-width admission. Empty or ambiguous extents and wider projections follow the legacy reader. A body larger than the cap uses the exact read. |
+| Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
+| Memory | At most four retained window payloads, up to 1 MiB each, per admitted open file. Measure additional live response buffers, page bodies, block cache, and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
+| Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |
+| Measurement | Count wire attempts and response body bytes independently. A backend-local logical counter covers only successfully served Parquet ranges and may include cache hits. Record JSON metadata ranges separately. |
+
+References for code review. The file-local reader and its HTTP fixtures are
+in [parquet.rs](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs).
+The [FDW GUC](../../../src/backend/access/lakehouse/fdw_plan.c) is captured
+by [the existing FFI session](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs).
+The [storage wait](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage.rs)
+owns cancellation and response handling. [The stock smoke](../../../src/test/lakehouse/fixtures/stock-fdw-check.py)
+shows how to bind the temporary profiler.
+
+## R0. Qualify the attribution parent
+
+**Owner and files.** Native qualification, PR #118, `datalake-ci`,
+and `src/test/lakehouse/fixtures/stock-scoped-tls.sh` if needed.
+Merged at `a68b9713635` after both hosted native lanes passed and the
+independent review approved head `f1a3ea0164c`. The diagnostic checks
+the SQL binding before it resets counters.
+
+The first hosted failure reached both stock SQL smokes, then the separate
+TCP TLS fixture failed to bind IPv4 port 52594.
+
+1. Read the failed job step and confirm `Address already in use` at the
+   fixture start. Check its paired run before attributing the failure.
+2. If a runner retry reproduces it, fix the TLS fixture in a separate
+   CI-only change. Keep a real localhost TLS connection. Honor an explicit
+   `SCOPED_TLS_PORT`. For default allocation, use a fresh loopback port
+   and a bounded retry only for an address collision, or an equivalent
+   race-safe isolated runner setup. Preserve the first server failure log
+   for all other failures. The red test must occupy the candidate port.
+3. Recheck exact-head hosted Rust and native jobs and the independent
+   review verdict. Record the merged tree before promoting R1. Do not
+   count a passing SQL substep as a green native job.
+
+**Produces.** Merged attribution SHA, workflow run and review verdict.
+**Stop.** A native assertion, unexpected server failure or stale head
+requires diagnosis before promotion. Rebase an unpublished R1 worktree
+against the merged tree, or publish a new branch for a changed parent.
+
+## R1. Qualify and bank the bounded serial candidate
+
+**Owner and files.** Reader, with the qualifier owning the receipt.
+Touch `parquet.rs`, the existing FDW session setting and the corresponding
+tests for this experiment. Preserve the existing coalescer admission.
+
+1. Run the single-chunk red test and the interleaved red test. The former
+   expected three grown reads and saw ten. The latter expected four and
+   saw twelve with a shared slot. The chunk-finish rule subsequently reduced the single-chunk
+   fixture to two grown reads. Keep both tests green.
+2. Run the hidden equality-key and absolute-position delete fixture.
+   It uses 4,096 input rows and excludes positions 1, 3 and 2,048.
+   The first batch must not open later-group ranges. The five-leaf
+   fixture requires exact gate-off HTTP ranges, even with growth enabled.
+3. Run signed HTTP body cancellation, same-backend retry, and `LIMIT 0/1`
+   with cache off/on. `LIMIT 0` must send zero object HEAD or Parquet range
+   requests. For `LIMIT 1` record the fetched-byte delta and verify its
+   result on the same pin. Keep the no-later-group assertion in the
+   controlled fixture.
+4. Reconcile the range profile with the recorder and save the result
+   digest, module digest, active pins, flags, PID, request/status counts,
+   bytes, sample count, median and min/max. Use five alternating pairs
+   per query and a consistent cache and profiler mode. Don't compute
+   p95 or p99 from this sample count.
+
+Run from a configured clean worktree:
+
+```sh
+cd src/backend/access/lakehouse/core
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release
+```
+
+The HTTP tests need loopback. Then build the existing stock package
+through PGXS and run the shared-source guard and native CI. Install into
+a disposable PG19 prefix before starting that cluster. Benchmark a
+serial backend with 8 CPUs, a 16 GiB cap, and 4 MiB `work_mem`. Disable
+transport pooling, coalescing and the block cache for the paired workload.
+Record whether the provider was restarted and whether its caches were
+cleared. Use the existing pinned fixture rather than generating a new
+layout during the same comparison. [Stock build](../../../src/backend/access/lakehouse/stock/README.md)
+· [Qualification](08-qualification.md)
+
+**Produces.** One default-off candidate, with controls from both pinned
+queries and cancellation evidence. **Stop.** Any result, pin, scope,
+gate-off parity, cancellation, or delete mismatch blocks the slice.
+The 1,000-range target and release promotion remain separate gates.
+
+## R2. Reduce the request floor within the byte budget
+
+**Owner and files.** Reader and wire-recorder owners. Begin with fixture
+geometry and a trace. Keep the C scan ABI and PostgreSQL planner out of
+this work package.
+
+1. Explain the observed 1,105 attempts as 991 window ranges, 112
+   footer ranges, and two JSON metadata ranges. Exact body GETs were
+   zero with growth enabled. Separate the fixed footprint from the
+   continuation choices in the per-file trace. Record chunk-relative
+   offsets and requested end, fetched end, cap, and discarded bytes.
+   Keep raw object keys and credentials out of receipts.
+2. Compare the current initial 8 KiB read and 64 KiB continuation probe
+   with 128 and 256 KiB probe candidates. Start with replay on the
+   actual decoder-demand trace. A footer-only census can predict
+   coverage, but cannot prove the decoder will consume a tail. Count
+   early-stop overfetch separately. Retain the 1 MiB window and four
+   slot caps, and make one policy change per patch.
+3. Give a changed policy a red test showing fewer range attempts on
+   the relevant shape. Run the R1 controls with the candidate on/off
+   using the same pins and module. Require `<= 1,000` total ranged
+   attempts and `<= 1.05x` total ranged bytes on SF10 q9, identical
+   digests, and a lower five-pair median. Keep SF1 q1 full-scan bytes
+   at or below baseline and report the cold `LIMIT 1` byte delta.
+   A first continuation may fetch at most its explicit tail budget.
+4. If no candidate passes, retain the 64 KiB default-off prototype and
+   write down the observed request floor. Separate footer-read tuning
+   from body sizing. Require its own red test and its own early-stop and
+   byte proof. Seek agreement on a revised threshold before promoting.
+
+**Produces.** Wire receipt, exact trace, a selected bounded policy or an
+explicit unresolved floor. **Stop.** No setting passes by transferring
+work into whole-object GETs, broader projection or redundant reads.
+
+## R3. Explain the latency remaining after request reduction
+
+**Owner and files.** Qualification. Use `read_profile.rs`,
+`lakehouse_sql.c`, the existing serial SQL harness and the HTTP
+recorder. Keep measurement-only bindings out of the installed SQL API.
+
+1. Measure q9 with the same pins and rebuilt module in both arms.
+   Reset phase totals immediately before each query. Record catalog,
+   task open, SDK header/body waits, native batch, slot fill, total SQL
+   time and temp bytes. Capture first-row latency on a separate simple
+   scan. Record the backend and effective `work_mem`.
+2. Attribute inclusive timers without summing overlapping intervals.
+   Compare an oracle-checked DuckDB execution on the same data and
+   labeled thread count when the local comparison environment is
+   available. Keep the single-thread comparator separate from
+   multi-thread DuckDB and the PostgreSQL burst experiment.
+3. Recommend one R4 work package based on the largest remaining
+   measured phase. Per-GET waiting points to bounded read concurrency.
+   A batch/slot cost points to typed batch materialization. A sort or
+   join spill points to the independent planner and spill experiment.
+
+**Produces.** Phase receipt and a single next-work decision.
+**Stop.** A read-count reduction alone does not establish which phase
+now dominates or justify a planner rewrite.
+
+## R4. Measure PostgreSQL slot materialization
+
+**Owner and boundary.** The FDW executor owner controls tuple materialization
+in `fdw_exec.c` and `batch_fill.c`. The qualifier owns SQL, pins, wire
+counts and the row oracle. Use serial published stock FDW scans first.
+The existing Arrow batch ABI supplies values and live indices.
+
+1. Establish two controls before changing the executor. Bind the phase
+   diagnostic only in a disposable build. Check that a plain LIMIT 1
+   reports one slot and the guarded q9 reports 28,800,992. In stock
+   PG19 the slot-counter flush at EndForeignScan is fork-guarded; enable
+   it in the diagnostic build before using slot timing. Record the
+   profiling mode and run an unprofiled timing pair for observer cost.
+2. Write a failing, allocation-oriented test for a narrow typed scan
+   currently forming a heap tuple for every row. Record tuples formed
+   and rows returned. First prototype populating a scan slot directly
+   for admitted base SELECTs. Respect the executor's slot operations
+   and per-tuple lifetime. Demonstrate that a consumer which saves a
+   tuple across batch reuse gets an independent copy.
+3. Retain the heap path for unproved shapes. Exercise NULL, large
+   by-reference values, fallback type input, dropped columns, hidden
+   delete keys, qualified predicates, whole-row and system-column
+   requests. Test a cursor across suspension, rescan and cancellation.
+   Verify stock and fork rows, multiplicities, permissions and digest.
+4. Keep storage and planner settings fixed. The proposed go/no-go gate
+   is smaller per-row slot work and a lower five-pair q9 median, with
+   995 ranged requests, the same byte totals, no added spill and no
+   regression in the q1 and LIMIT controls. A failed slot or lifetime
+   test keeps the heap path. Repeat at the approved provider and scale
+   before changing defaults. Profile batch decode separately if the
+   measured saving is too small to justify the extra executor path.
+
+No managed-cut admission follows from the FDW receipt. Cross-execution
+reuse retains its separate [provider and revocation gates](../21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review).

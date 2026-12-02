@@ -236,6 +236,7 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterruptProbe>,
     pub(crate) read_coalescing: bool,
+    pub(crate) read_window_growth: bool,
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
@@ -385,6 +386,7 @@ impl StorageIo {
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             read_coalescing: false,
+            read_window_growth: false,
         })
     }
 
@@ -732,6 +734,7 @@ mod tests {
             store: store.into(),
             read_interrupt: None,
             read_coalescing: false,
+            read_window_growth: false,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
 
