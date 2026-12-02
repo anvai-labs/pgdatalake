@@ -10,7 +10,7 @@ use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{ChunkReader, Length};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as StdRead};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,6 +26,9 @@ mod coalescing;
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
 // and fetch just the missing prefix or suffix.
 const PARQUET_READ_AHEAD: u64 = 8 * 1024;
+const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
+const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
+const PARQUET_WINDOW_SLOTS: usize = 4;
 
 /// Parquet footer probes and page ranges use the same authorized storage
 /// handle and immutable-object cache. The additional read window is local
@@ -42,7 +45,40 @@ struct RangedReader {
 #[derive(Default)]
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
-    last: Mutex<Option<ReadWindow>>,
+    growth: OnceLock<()>,
+    windows: Mutex<ReadWindows>,
+}
+
+#[derive(Default)]
+struct ReadWindows {
+    legacy: Option<ReadWindow>,
+    // At most PARQUET_WINDOW_SLOTS projected chunks, least recent first.
+    // Non-overlapping nonempty chunks have unique end offsets.
+    chunks: VecDeque<(u64, Option<ReadWindow>)>,
+}
+
+impl ReadWindows {
+    fn is_empty(&self) -> bool {
+        self.legacy.is_none() && self.chunks.is_empty()
+    }
+
+    fn slot(&mut self, chunk_end: Option<u64>) -> &mut Option<ReadWindow> {
+        let Some(end) = chunk_end else {
+            return &mut self.legacy;
+        };
+        if self.chunks.back().is_none_or(|(key, _)| *key != end) {
+            let previous = self
+                .chunks
+                .iter()
+                .position(|(key, _)| *key == end)
+                .and_then(|index| self.chunks.remove(index));
+            if self.chunks.len() == PARQUET_WINDOW_SLOTS {
+                self.chunks.pop_front();
+            }
+            self.chunks.push_back(previous.unwrap_or((end, None)));
+        }
+        &mut self.chunks.back_mut().unwrap().1
+    }
 }
 
 struct ReadWindow {
@@ -51,9 +87,13 @@ struct ReadWindow {
 }
 
 impl ReadWindow {
+    fn end(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
+
     fn intersection(&self, range: Range<u64>) -> Option<(u64, Bytes)> {
         let start = self.start.max(range.start);
-        let end = (self.start + self.bytes.len() as u64).min(range.end);
+        let end = self.end().min(range.end);
         (start < end).then(|| {
             (
                 start,
@@ -96,8 +136,9 @@ impl RangedReader {
         Ok(bytes)
     }
 
-    fn fill_window(&self, range: Range<u64>) -> io::Result<Bytes> {
-        let mut last = self.ahead.last.lock().unwrap();
+    fn fill_window(&self, range: Range<u64>, chunk_end: u64) -> io::Result<Bytes> {
+        let mut windows = self.ahead.windows.lock().unwrap();
+        let last = windows.slot(self.ahead.growth.get().map(|()| chunk_end));
         if let Some((start, overlap)) = last
             .as_ref()
             .and_then(|window| window.intersection(range.clone()))
@@ -118,6 +159,46 @@ impl RangedReader {
         Ok(bytes)
     }
 
+    // Only grow when an exact body consumes a buffered prefix and needs
+    // more bytes from the same projected chunk. Keep the old bytes until
+    // the extended range completes and passes the usual validation.
+    fn grow_window(
+        &self,
+        window: &mut ReadWindow,
+        body: Range<u64>,
+        chunk_end: u64,
+    ) -> io::Result<Option<Bytes>> {
+        let window_end = window.end();
+        if body.start < window.start || body.start >= window_end || body.end <= window_end {
+            return Ok(None);
+        }
+        let budget = if window.bytes.len() as u64 <= PARQUET_READ_AHEAD {
+            PARQUET_GROWTH_PROBE
+        } else {
+            PARQUET_WINDOW_CAP
+        };
+        let fetch_end = body
+            .end
+            .saturating_add(budget)
+            .min(body.start.saturating_add(PARQUET_WINDOW_CAP))
+            .min(chunk_end);
+        if fetch_end <= body.end {
+            return Ok(None);
+        }
+        let prefix = &window.bytes[(body.start - window.start) as usize..];
+        let suffix = self.fetch(window_end..fetch_end, ParquetRangePath::Window)?;
+        let bytes = Bytes::from(prepend_range(suffix, prefix));
+        read_profile::add_exact_overlap(prefix.len() as u64, 0);
+        // A decoder can retain the exact page after advancing this slot.
+        // Give it just that page so it cannot pin the speculative allocation.
+        let result = Bytes::copy_from_slice(&bytes[..(body.end - body.start) as usize]);
+        *window = ReadWindow {
+            start: body.start,
+            bytes,
+        };
+        Ok(Some(result))
+    }
+
     fn chunk_end(&self, start: u64) -> Option<u64> {
         let chunks = self.ahead.projected_chunks.get()?;
         let index = chunks.partition_point(|chunk| chunk.start <= start);
@@ -126,6 +207,15 @@ impl RangedReader {
             .map(|i| chunks[i].end)
             .filter(|end| start < *end)
     }
+}
+
+fn prepend_range(mut suffix: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
+    let suffix_len = suffix.len();
+    suffix.reserve_exact(prefix.len());
+    suffix.resize(suffix_len + prefix.len(), 0);
+    suffix.copy_within(..suffix_len, prefix.len());
+    suffix[..prefix.len()].copy_from_slice(prefix);
+    suffix
 }
 
 /// Use column chunk extents from the existing footer. Keep exact reads if
@@ -197,36 +287,40 @@ impl ChunkReader for RangedReader {
             .checked_add(length as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| ParquetError::EOF("Parquet object range is outside the file".into()))?;
-        let overlap = self
-            .ahead
-            .last
-            .lock()
-            .unwrap()
+        let key = self.ahead.growth.get().and_then(|()| self.chunk_end(start));
+        let mut windows = self.ahead.windows.lock().unwrap();
+        let last = windows.slot(key);
+        let external = |e| ParquetError::External(Box::new(e));
+        if let (Some(chunk_end), Some(window)) = (key, last.as_mut()) {
+            if let Some(grown) = self
+                .grow_window(window, start..end, chunk_end)
+                .map_err(external)?
+            {
+                return Ok(grown);
+            }
+        }
+        let overlap = last
             .as_ref()
             .and_then(|window| window.intersection(start..end));
-        let fetch = |range| {
-            self.fetch(range, ParquetRangePath::Exact)
-                .map_err(|e| ParquetError::External(Box::new(e)))
-        };
+        drop(windows);
+        let fetch = |range| self.fetch(range, ParquetRangePath::Exact).map_err(external);
         let Some((buffer_start, bytes)) = overlap else {
             return fetch(start..end).map(Bytes::from);
         };
         if bytes.len() == length {
             read_profile::add_exact_overlap(length as u64, 0);
-            return Ok(bytes);
+            return Ok(if key.is_some() {
+                Bytes::copy_from_slice(&bytes)
+            } else {
+                bytes
+            });
         }
         let buffer_end = buffer_start + bytes.len() as u64;
         let reuse_overlap = buffer_start == start || buffer_end == end;
         let result = if buffer_start == start {
             // Forward reads grow the existing suffix allocation by at most
             // one window rather than allocating a second full page body.
-            let mut result = fetch(buffer_end..end)?;
-            let suffix_len = result.len();
-            result.reserve_exact(bytes.len());
-            result.resize(length, 0);
-            result.copy_within(..suffix_len, bytes.len());
-            result[..bytes.len()].copy_from_slice(&bytes);
-            result
+            prepend_range(fetch(buffer_end..end)?, &bytes)
         } else if buffer_end == end {
             let mut result = fetch(start..buffer_start)?;
             result.reserve_exact(bytes.len());
@@ -261,8 +355,8 @@ impl StdRead for RangedSeqRead {
         }
         if self.buffer.is_empty() {
             self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
-                let end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
-                self.reader.fill_window(self.pos..end)?
+                let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
+                self.reader.fill_window(self.pos..window_end, end)?
             } else {
                 // The chunk boundary clips speculation only. A reader
                 // remains a sequential view through the end of the file.
@@ -1168,6 +1262,15 @@ impl ParquetRows {
         let proj_mask =
             ProjectionMask::roots(builder.parquet_schema(), read_field_indices.iter().copied());
         let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
+        if io.read_window_growth && !chunks.is_empty() {
+            let leaf_count = (0..builder.parquet_schema().num_columns())
+                .filter(|&index| proj_mask.leaf_included(index))
+                .take(PARQUET_WINDOW_SLOTS + 1)
+                .count();
+            if leaf_count <= PARQUET_WINDOW_SLOTS {
+                let _ = ranged.ahead.growth.set(());
+            }
+        }
         let _ = ranged.ahead.projected_chunks.set(chunks);
         let coalescing_projection = io.read_coalescing.then(|| proj_mask.clone());
         let builder = builder.with_projection(proj_mask);
@@ -3426,6 +3529,286 @@ mod pos_delete_applicability_tests {
         }
         assert_eq!(reads[1], (1, reads[0].1), "{reads:?}");
         assert!(reads[0].0 > 1, "{reads:?}");
+    }
+
+    #[test]
+    fn continued_page_demand_grows_a_shared_window_in_one_projected_chunk() {
+        let start = 8;
+        let page_bytes = 29 * 1024;
+        let end = start + 5 * page_bytes;
+        let next = end + 4096;
+        let file_len = next + 1024;
+        let payload: Vec<u8> = (0..file_len).map(|offset| (offset % 127) as u8).collect();
+        let mut attempts = Vec::new();
+
+        for growth in [false, true] {
+            let fixture = RangeFixture::new(payload.clone());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let reader = RangedReader::new(&fixture.io, cache, "data", file_len as u64);
+            if growth {
+                reader.ahead.growth.set(()).unwrap();
+            }
+            reader
+                .ahead
+                .projected_chunks
+                .set(vec![start as u64..end as u64, next as u64..file_len as u64])
+                .unwrap();
+
+            drop(reader.get_read(start as u64).unwrap());
+            assert_eq!(fixture.ranges().len(), 0);
+            for page in 0..5 {
+                let page_start = start + page * page_bytes;
+                let body_start = page_start + 4;
+                let body_end = page_start + page_bytes;
+                let mut header = [0; 4];
+                reader
+                    .get_read(page_start as u64)
+                    .unwrap()
+                    .read_exact(&mut header)
+                    .unwrap();
+                assert_eq!(header, payload[page_start..body_start]);
+                if page == 0 {
+                    assert_eq!(
+                        fixture.ranges(),
+                        vec![start..start + PARQUET_READ_AHEAD as usize]
+                    );
+                }
+                assert_eq!(
+                    reader
+                        .get_bytes(body_start as u64, body_end - body_start)
+                        .unwrap()[..],
+                    payload[body_start..body_end]
+                );
+                if page == 0 {
+                    let initial = fixture.ranges();
+                    assert_eq!(initial.len(), 2);
+                    assert!(initial[1].end <= body_end + 64 * 1024);
+                }
+            }
+            let ranges = fixture.ranges();
+            let mut covered = start;
+            for range in &ranges {
+                assert_eq!(range.start, covered, "gap, overlap or cross-chunk fetch");
+                covered = range.end;
+            }
+            assert_eq!(covered, end);
+            attempts.push(ranges.len());
+
+            reader
+                .get_read(next as u64)
+                .unwrap()
+                .read_exact(&mut [0; 1])
+                .unwrap();
+            let including_next = fixture.ranges();
+            assert_eq!(including_next.len(), ranges.len() + 1);
+            assert_eq!(including_next.last().unwrap(), &(next..file_len));
+        }
+        assert_eq!(attempts, [10, 3]);
+    }
+
+    #[test]
+    fn growing_windows_survive_interleaved_projected_chunks() {
+        let page_bytes = 29 * 1024;
+        let chunk_bytes = 3 * page_bytes;
+        let starts = [8, 8 + chunk_bytes + 4096];
+        let file_end = starts[1] + chunk_bytes;
+        let fixture = RangeFixture::new(vec![42; file_end]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let reader = RangedReader::new(&fixture.io, cache, "data", file_end as u64);
+        reader.ahead.growth.set(()).unwrap();
+        reader
+            .ahead
+            .projected_chunks
+            .set(
+                starts
+                    .iter()
+                    .map(|&start| start as u64..(start + chunk_bytes) as u64)
+                    .collect(),
+            )
+            .unwrap();
+        for page in 0..3 {
+            for start in starts {
+                let pos = start + page * page_bytes;
+                let mut header = [0; 4];
+                reader
+                    .get_read(pos as u64)
+                    .unwrap()
+                    .read_exact(&mut header)
+                    .unwrap();
+                assert_eq!(header, [42; 4]);
+                let body = reader.get_bytes((pos + 4) as u64, page_bytes - 4).unwrap();
+                assert!(body.iter().all(|value| *value == 42));
+            }
+        }
+        let initial = PARQUET_READ_AHEAD as usize;
+        assert_eq!(
+            fixture.ranges(),
+            vec![
+                starts[0]..starts[0] + initial,
+                starts[0] + initial..starts[0] + chunk_bytes,
+                starts[1]..starts[1] + initial,
+                starts[1] + initial..starts[1] + chunk_bytes,
+            ]
+        );
+    }
+
+    #[test]
+    fn window_growth_refusal_preserves_prefix_and_oversized_body_stays_exact() {
+        let start = 8;
+        let length = 2 * PARQUET_WINDOW_CAP as usize;
+        let body_end = start + 4 + length;
+        let file_end = body_end + 16 * 1024;
+        let fixture = RangeFixture::new(vec![42; file_end]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let reader = RangedReader::new(&fixture.io, cache, "data", file_end as u64);
+        reader.ahead.growth.set(()).unwrap();
+        reader
+            .ahead
+            .projected_chunks
+            .set(std::iter::once(start as u64..file_end as u64).collect())
+            .unwrap();
+        reader
+            .get_read(start as u64)
+            .unwrap()
+            .read_exact(&mut [0; 1])
+            .unwrap();
+        let initial_end = start + PARQUET_READ_AHEAD as usize;
+        fixture
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.get_bytes((start + 4) as u64, 32 * 1024).is_err());
+        reader
+            .get_read(start as u64)
+            .unwrap()
+            .read_exact(&mut [0; 1])
+            .unwrap();
+        let large = reader.get_bytes((start + 4) as u64, length).unwrap();
+        assert_eq!(large.len(), length);
+        assert!(large.iter().all(|value| *value == 42));
+        let ranges = fixture.ranges();
+        assert_eq!(ranges[0], start..initial_end);
+        assert_eq!(ranges[1], initial_end..start + 4 + (32 + 64) * 1024);
+        assert_eq!(ranges[2], initial_end..body_end);
+        assert_eq!(ranges.len(), 3);
+    }
+
+    #[test]
+    fn window_growth_keeps_delete_positions_and_later_groups_lazy() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::file::properties::WriterProperties;
+
+        let group_rows = 2048;
+        let count = 2 * group_rows;
+        let values: Vec<_> = (0..count).map(|row| format!("{:0>512}", row / 2)).collect();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..count as i64)) as _,
+            ),
+            (
+                "payload",
+                Arc::new(StringArray::from_iter_values(&values)) as _,
+            ),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(group_rows))
+            .set_data_page_row_count_limit(64)
+            .set_write_batch_size(64)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let payload = Bytes::from(writer.into_inner().unwrap());
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(payload.clone()).unwrap();
+        let later_group = metadata.metadata().row_group(1).column(0).byte_range().0;
+        let mut requests = Vec::new();
+        for growth in [false, true] {
+            let fixture = RangeFixture::new(payload.to_vec());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let mut io = fixture.io.clone();
+            io.read_window_growth = growth;
+            let mut deletes = RowDeletes::default();
+            deletes.positions.extend([1, group_rows as u64]);
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            let mut rows =
+                ParquetRows::open_internal(&io, "data", &["payload"], deletes, None, cache, None)
+                    .unwrap();
+            let footer_count = fixture.ranges().len();
+            assert!(rows.next());
+            let first = fixture.ranges();
+            assert!(first.len() > footer_count);
+            assert!(first[footer_count..]
+                .iter()
+                .all(|r| r.end as u64 <= later_group));
+            assert_eq!(rows.value(0), CellValue::Str(values[0].clone()));
+            for (pos, expected) in values.iter().enumerate().skip(1) {
+                if [1, 3, group_rows].contains(&pos) {
+                    continue;
+                }
+                assert!(rows.next());
+                assert_eq!(rows.value(0), CellValue::Str(expected.clone()));
+            }
+            assert!(!rows.next());
+            let all_ranges = fixture.ranges();
+            requests.push((
+                all_ranges.len(),
+                all_ranges.iter().map(Range::len).sum::<usize>(),
+            ));
+        }
+        assert!(requests[1].0 < requests[0].0, "{requests:?}");
+        assert_eq!(requests[1].1, requests[0].1, "{requests:?}");
+    }
+
+    #[test]
+    fn window_growth_declines_wide_projections_without_changing_ranges() {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::file::properties::WriterProperties;
+
+        let columns = ["a", "b", "c", "d", "e"];
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..1024).map(|row| format!("{row:0>512}")),
+        ));
+        let batch =
+            RecordBatch::try_from_iter(columns.iter().map(|&column| (column, values.clone())))
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(64)
+            .set_write_batch_size(64)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let payload = writer.into_inner().unwrap();
+        let mut ranges = Vec::new();
+        for growth in [false, true] {
+            let fixture = RangeFixture::new(payload.clone());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let mut io = fixture.io.clone();
+            io.read_window_growth = growth;
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &columns,
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap();
+            assert!(rows.next());
+            assert_eq!(rows.value(4), CellValue::Str("0".repeat(512)));
+            ranges.push(fixture.ranges());
+        }
+        assert_eq!(ranges[1], ranges[0]);
     }
 
     #[test]

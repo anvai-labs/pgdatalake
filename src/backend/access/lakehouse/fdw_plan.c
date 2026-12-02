@@ -177,6 +177,7 @@ static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
 static bool lakehouse_read_coalescing = false;
+static bool lakehouse_read_window_growth = false;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
@@ -198,6 +199,12 @@ static void
 assign_read_coalescing(bool enabled, void *extra)
 {
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
+}
+
+static void
+assign_read_window_growth(bool enabled, void *extra)
+{
+	pg_datalake_core_read_window_growth_set_enabled(enabled);
 }
 
 static void
@@ -251,6 +258,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
+	DefineCustomBoolVariable("lakehouse.read_window_growth",
+							 "Grow a bounded Parquet read window on continued demand within a projected chunk.",
+							 NULL,
+							 &lakehouse_read_window_growth,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_read_window_growth, NULL);
 	DefineCustomBoolVariable("lakehouse.read_profile",
 							 "Collect backend-local timing and Parquet range diagnostics.",
 							 NULL,

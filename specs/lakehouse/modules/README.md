@@ -15,6 +15,7 @@ Start with the module you are implementing and [the shared contracts](00-integra
 
 Cross-cutting module specs (owned by their work package, indexed here for
 discoverability): [BI reuse](02a-bi-reuse.md) (02),
+[Parquet range delivery](02c-parquet-range-delivery.md) (02/08),
 [capture binding](03b-managed-capture-binding.md) (03),
 [client receipts](03a-client-receipts.md) (03),
 [scoped send admission](04b-scoped-send-admission.md) (04),

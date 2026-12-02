@@ -70,15 +70,23 @@ fn column_stat_slot(
 }
 
 static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static READ_WINDOW_GROWTH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_coalescing_set_enabled(enabled: bool) {
     READ_COALESCING.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_window_growth_set_enabled(enabled: bool) {
+    READ_WINDOW_GROWTH.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct ScanSession {
     plan: ScanPlan,
     read_coalescing: bool,
+    read_window_growth: bool,
     predicate: Option<crate::scan::ScanPredicate>,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
@@ -138,6 +146,7 @@ impl ScanSession {
         Ok(Self {
             predicate: predicate.cloned(),
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
+            read_window_growth: READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
             file_paths: plan
                 .tasks
                 .iter()
@@ -782,6 +791,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
         .map_err(|e| e.to_string())?;
         let mut io = io.with_read_interrupt(read_interrupt);
         io.read_coalescing = read_interrupt.is_some() && s.read_coalescing;
+        io.read_window_growth = read_interrupt.is_some() && s.read_window_growth;
         // slice 20: apply this task's delete set (position positions for the
         // file + sequence-applicable equality deletes)
         let task = s

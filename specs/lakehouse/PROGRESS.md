@@ -41,13 +41,17 @@ The #81 foundation has its own [CI receipt](https://github.com/anvai-labs/pgdata
 The first independently shippable path is a serial, read-only FDW on stock
 PG19.0. The managed writer and its visibility proof can advance separately.
 
-The [Parquet request split](21-cache-performance-plan.md#parquet-range-attribution)
-is locally verified for stock PG19 with SF1 grouped q1 and SF10 guarded
-q9. In the latter, 4,832 sequential window fills and 4,507 exact decoder
-reads dominate the 9,451 Parquet requests. The next implementation
-milestone is a bounded window grown on continued demand within one
-projected chunk. Keep provider-qualified reuse and reader concurrency
-behind that serial-read experiment.
+The [Parquet delivery runbook](modules/02c-parquet-range-delivery.md)
+is the handoff for the serial I/O lane. The attribution parent (#118)
+has local receipts. One hosted native run passed the stock SQL smokes
+and encountered a loopback port collision in the following TLS fixture.
+Exact-head hosted qualification and independent review remain open.
+The default-off four-slot candidate reduced SF10 guarded q9 from 9,453
+to 1,105 total ranges at identical bytes. Five local pairs and a
+same-backend cancellation retry matched the independent digest. The
+1,000-range target remains open. R2 reduces the request floor while R3
+accounts for residual latency. Their receipts determine the next
+execution experiment.
 
 | Track | Established evidence | Next dependency and exit |
 |---|---|---|
