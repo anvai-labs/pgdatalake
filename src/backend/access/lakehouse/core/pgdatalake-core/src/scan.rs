@@ -423,7 +423,7 @@ pub(crate) fn open_read_object(
             uri,
             s3.ok_or_else(|| StorageError::Config("bound scan has no S3 options".into()))?,
         ),
-        None => open_for_location(&parse_location(uri)?, s3, StorageIo::open_scan),
+        None => open_for_location(&parse_location(uri)?, s3, StorageIo::open),
     }
 }
 

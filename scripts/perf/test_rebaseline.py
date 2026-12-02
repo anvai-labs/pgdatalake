@@ -1,9 +1,46 @@
 import unittest
 
-from rebaseline import verify_paired_results
+from rebaseline import collect_samples, verify_paired_results
 
 
 class PairedResultsTests(unittest.TestCase):
+    def test_paired_measurement_uses_one_transaction_and_records_effective_mode(self):
+        class TransactionPoolCursor:
+            backend = None
+            mode = None
+
+            def execute(self, statement, args=()):
+                if statement == "BEGIN":
+                    self.backend = 37
+                elif statement == "ROLLBACK":
+                    self.backend = None
+                else:
+                    assert self.backend is not None, statement
+                    if statement.startswith("SET LOCAL"):
+                        self.mode, = args
+                    elif statement.startswith("EXPLAIN"):
+                        self.rows = [("Foreign Scan",)]
+                    elif statement.startswith("SELECT pg_backend_pid()"):
+                        self.rows = [(self.backend, self.mode)]
+                    elif statement == "SELECT measurement":
+                        self.rows = [(10,), (20,), (20,)]
+                    elif statement.endswith("FROM lakehouse.origin_stats()"):
+                        self.rows = [(1, 2, 3, 4, 5, 0, 0)]
+
+            def fetchone(self):
+                return self.rows[0]
+
+            def fetchall(self):
+                return self.rows
+
+        cursor = TransactionPoolCursor()
+        plan, samples = collect_samples(cursor, "SELECT measurement", 2)
+        self.assertEqual(plan, "Foreign Scan")
+        self.assertEqual([sample["mode"] for sample in samples], ["off", "on", "on", "off"])
+        self.assertEqual({sample["backend_pid"] for sample in samples}, {37})
+        self.assertTrue(all(sample["rows"] == 3 for sample in samples))
+        self.assertIsNone(cursor.backend)
+
     def test_matches_with_reordered_duplicate_rows(self):
         self.check_results([(10,), (20,), (20,)], [(20,), (10,), (20,)])
 

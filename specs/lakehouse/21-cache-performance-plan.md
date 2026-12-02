@@ -103,9 +103,9 @@ in `storage.rs` — `stat_len` (HEADs), `get_bytes` (whole-object GETs +
 response bytes), `get_range` (ranged GETs + response bytes),
 `stream_bounded` (bounded open attempts and bytes consumed, including
 partial bodies). The first three buckets count completed operations.
-The whole-object bucket also includes REST catalog loads. Counters are
-recorded above the block cache. Measure attempts, retries and billing
-with an independent recorder. FFI: `pg_datalake_core_origin_stats{,_reset}`.
+Counters are recorded above the block cache. REST catalog calls bypass
+these counters. Measure catalog requests, storage attempts, retries and
+billing with an independent recorder. FFI: `pg_datalake_core_origin_stats{,_reset}`.
 EXPLAIN per-scan cache lines relabeled "backend-wide since scan begin"
 with a scope-note property pointing at `origin_stats()`.
 
@@ -142,10 +142,9 @@ profile to compare optimizations.
 ## 4. Slice B (tooling landed, receipts to fill): rebaseline protocol
 
 `scripts/perf/rebaseline.py` (P1 review requirements):
-- **One live connection per experimental arm** — the block cache and
-  the storage-operation counters are per-backend, so a subprocess psql
-  per call is invalid. The arm records `pg_backend_pid()` and that PID
-  must be identical for every sample.
+- **One explicit transaction per query arm.** Perform planning, mode
+  selection, counter resets, reads, and timed queries on its backend.
+  Each sample records the effective cache setting and backend PID.
 - The script produces exploratory on/off receipts. A qualified run
   separately verifies the dataset, each snapshot and attachment, the
   package, the independent result oracle, and the effective settings.
@@ -188,7 +187,7 @@ Findings the table pins:
 
 These are the baseline every later slice is judged against.
 
-### 4.1 Transport-pool paired arms (projection fix landed; 2026-12-01)
+### 4.1 Historical transport-pool trial (projection fix present; 2026-12-01)
 
 | query | pool OFF median (off/on) | pool ON median (off/on) | range GETs | range bytes |
 |---|---|---|---|---|
@@ -203,7 +202,8 @@ These are the baseline every later slice is judged against.
   compared with the historical warm 2.3s.
 - **Pooling effect**: the loopback samples showed similar timings,
   identical digests and identical logical operation counts. Measure
-  remote and TLS profiles independently.
+  the supported scoped profile independently. This trial predates the
+  transport-policy correction and used an unscoped loopback attachment.
 - Note: the §4 table above is the PRE-projection-fix baseline and is
   retained as historical; the §4.1 numbers supersede it as the current
   judging baseline for slices C.2/D.
@@ -259,24 +259,25 @@ UNDER the signer:
 - **Effect**: removes per-scan connection churn; request counts and
   bytes unchanged (verified by the storage-operation counters).
 
-C1's initial implementation is opt-in via `lakehouse.transport_pool`
-(default off). It uses the existing scanner paths for scoped S3 and
-explicit unscoped loopback S3 origins. The latter admits direct
-fixture and same-host Garage endpoints. Both pooled policies disable
-proxying and redirects. Other unscoped endpoints and native publisher
-transports use their existing connectors. Cache identity remains per
-handle. The pool keeps up to eight routes per backend and two idle
-sockets per route, with a 30-second idle timeout. Scoped and loopback
-policies use separate keys for the same origin. Each query still opens
-the signer and asks storage for access on the first object read.
+C1 is opt-in via `lakehouse.transport_pool` (default off). It applies to
+scoped HTTPS and scoped loopback S3 reads, whose direct connection
+policy already disables proxies and redirects. Unscoped readers and
+native publishers use their existing connectors. A loopback origin
+alone gives no permission to bypass a configured proxy. Cache identity
+remains per handle. The pool keeps up to eight routes per backend and two
+idle sockets per route, with a 30-second idle timeout. Each query builds
+its signer and asks storage for access before consuming object bytes.
 
 The Rust regression verifies four newly opened handles with distinct
 cache scopes. One HTTP connection carries four separately signed
 requests with access decisions 200, 403, 403 and 200 across an
 unchanged-key denial and credential rotation. The fork and stock SQL
 fixture measures TCP peers and compares the identical pinned result and
-object request sequence with the gate off and on. Measure paired q1
-latency on ds3 before claiming a latency improvement.
+object request sequence with the gate off and on. Local stock and fork
+runs returned `[10,20,20,30]` at their respective fixed pins, with seven
+object requests and four versus one TCP connections per run. These
+smokes establish request and result parity. Measure latency for the
+supported scoped profile before claiming a speedup.
 
 ### 5.2 Range coalescing for overlapping Parquet reads
 
@@ -481,9 +482,10 @@ separate line items. [AWS S3 pricing](https://aws.amazon.com/s3/pricing/) ·
 The table shows only successful logical ranged reads at the illustrative
 input of $0.0004 per 1,000 requests. Multiply the measured count per
 execution by $0.0004 to estimate this component for 1,000 executions.
-Mixed whole-object counts include REST traffic and cannot price S3 GETs.
-Retries and failed attempts require wire-level measurement and provider
-billing rules. Coalescing and validated reuse require their own receipts.
+Whole-object counters describe completed storage reads across store types.
+REST traffic, retries and failed attempts require wire-level measurement.
+Apply a provider's billing rules after classifying those attempts.
+Coalescing and validated reuse require their own receipts.
 
 | Query | Previous range reads | After projection | Illustrative range component for 1,000 executions |
 |---|---:|---:|---:|
@@ -528,16 +530,11 @@ Garage store on the same spindles. Server: 32c Xeon E5-2630L v3.
 | q9 | 67.97s | 72.28s | +6.3% | ~94% |
 | q10 | 36.64s | 37.61s | +2.6% | ~97% |
 
-Origin deltas are IDENTICAL to the sequential runs (same HEAD/whole/
-range counts, same bytes): contention does not cause re-fetching, and
-the per-backend caches are independent. Server relationship: each
-backend's fetch path sat at ~30% CPU with Garage at <9% — the load is
-request-latency bound per backend, NOT CPU- or bandwidth-bound; on a
-32-core box the fetch path of several concurrent backends coexists
-with headroom. Backend-level parallelism (the planner's Parallel Hash
-Joins) composes with session-level concurrency; the per-backend cache
-means warm reuse does NOT carry across concurrent sessions (slice D's
-index is the future cross-session story).
+The concurrent and sequential runs recorded the same completed HEAD,
+whole-object and range counts and bytes. The observed CPU utilization
+was about 30% per query backend and below 9% for Garage in this trial.
+Determine the limiting phase and check wire retries independently.
+The per-backend cache remains local to each session.
 
 ```mermaid
 xychart-beta

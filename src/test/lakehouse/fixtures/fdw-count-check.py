@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import hashlib
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import shlex
 import subprocess
 import time
 from threading import Thread
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -162,6 +164,10 @@ def check_aggregate_projection(db, pin):
 
 def check_read_transport_pool(db, pin):
     requests = []
+    catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
+    s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
+    prefix, _, enrolled = import_module("scoped-read-check").catalog_identity(db)
+    metadata = enrolled["metadata"]
 
     class ObjectStore(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -173,7 +179,7 @@ def check_read_transport_pool(db, pin):
             self.relay()
 
         def relay(self):
-            conn = HTTPConnection("localhost:9000", timeout=5)
+            conn = HTTPConnection(s3.netloc, timeout=5)
             try:
                 conn.request(self.command, self.path, headers=dict(self.headers))
                 response = conn.getresponse()
@@ -206,11 +212,18 @@ def check_read_transport_pool(db, pin):
                 DO $$ BEGIN PERFORM lakehouse.version(); END $$;
                 SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
                 BEGIN;
-                ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{server.server_port}');
+                CREATE SERVER transport_scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                    (endpoint '{catalog}', warehouse 'smoke', catalog_prefix '{prefix}',
+                     s3_endpoint 'http://127.0.0.1:{server.server_port}', s3_region 'us-east-1',
+                     expected_table_uuid '{metadata["table-uuid"]}', storage_root '{metadata["location"]}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER transport_scoped OPTIONS
+                    (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+                CREATE FOREIGN TABLE transport_rows (id bigint) SERVER transport_scoped
+                    OPTIONS (table '{db}.events', snapshot_id '{pin}');
                 SET LOCAL lakehouse.cache_enabled = off;
-                SELECT array_agg(id ORDER BY id) FROM old_rows;
+                SELECT array_agg(id ORDER BY id) FROM transport_rows;
                 SET LOCAL lakehouse.transport_pool = on;
-                SELECT array_agg(id ORDER BY id) FROM old_rows;
+                SELECT array_agg(id ORDER BY id) FROM transport_rows;
                 ROLLBACK;
             """)
         finally:

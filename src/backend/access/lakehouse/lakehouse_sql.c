@@ -42,12 +42,11 @@ pg_lakehouse_version(PG_FUNCTION_ARGS)
 
 /*
  * lakehouse.origin_stats(): provider-origin STORAGE-OPERATION counters
- * (spec 15 §6.3a step 1) — successful HEAD / whole-object GET / ranged
- * GET / bounded-stream operations counted above the block cache, with
- * no per-scan interval overlap. NOT wire-level attribution: successful
- * operations hide retries and transport errors, bounded streams
- * increment before completion, the REST catalog client bypasses
- * StorageIo, and a scoped SQL read may itself stream bounded metadata.
+ * (spec 15 §6.3a step 1). Completed HEAD, whole-object and ranged reads
+ * are counted above the block cache. Bounded streams count logical opens
+ * and consumed bytes. They include metadata reads in scoped scans.
+ * REST catalog calls bypass StorageIo. Logical operations hide retries
+ * and transport errors.
  * Wire-attempt claims need an independent HTTP-attempt recorder.
  * Reset with lakehouse.origin_stats_reset() around a statement or sweep.
  */

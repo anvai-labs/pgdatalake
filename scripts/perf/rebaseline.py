@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Step-1 rebaseline (spec 21 §4, P1-review requirements).
 
-One LIVE connection per experimental arm: the block cache and the
-storage-operation counters are per-backend, so every sample, reset and
-counter read runs on the same backend, whose pg_backend_pid() is
-recorded per sample. Arms are paired cache-on/off, alternating per
+One explicit transaction per query keeps its paired samples, resets and
+counter reads on the same backend, including through a transaction pool.
+Each sample records its backend PID and effective mode. The order alternates per
 sample. Each sample records storage-operation counters, elapsed time,
 and a duplicate-preserving result digest. Any disagreement within or
 across cache modes fails the run. This exploratory runner does not
@@ -33,6 +32,35 @@ def verify_paired_results(query, samples):
         raise ValueError(f"{query}: result count or digest mismatch across samples")
 
 
+def collect_samples(cur, query_sql, sample_count):
+    measured = []
+    cur.execute("BEGIN")
+    try:
+        cur.execute("SELECT lakehouse.version()")
+        cur.execute("EXPLAIN (COSTS OFF) " + query_sql)
+        plan_text = "\n".join(row[0] for row in cur.fetchall())
+        for index in range(sample_count):
+            for mode in (("off", "on") if index % 2 == 0 else ("on", "off")):
+                cur.execute("SET LOCAL lakehouse.cache_enabled = %s", (mode,))
+                cur.execute("SELECT pg_backend_pid(), current_setting('lakehouse.cache_enabled')")
+                pid, effective_mode = cur.fetchone()
+                if effective_mode != mode:
+                    raise ValueError(f"expected cache {mode}, observed {effective_mode}")
+                cur.execute("SELECT lakehouse.origin_stats_reset()")
+                start = time.perf_counter()
+                cur.execute(query_sql)
+                rows = cur.fetchall()
+                elapsed = time.perf_counter() - start
+                count, digest = result_digest(rows)
+                cur.execute("SELECT " + ", ".join(ORIGIN_FIELDS) + " FROM lakehouse.origin_stats()")
+                origin = dict(zip(ORIGIN_FIELDS, cur.fetchone()))
+                measured.append({"mode": effective_mode, "backend_pid": pid, "run": index,
+                                 "wall_s": elapsed, "digest": digest, "rows": count, "origin": origin})
+        return plan_text, measured
+    finally:
+        cur.execute("ROLLBACK")
+
+
 def main():
     import psycopg2
 
@@ -52,37 +80,12 @@ def main():
         with open(os.path.join(qdir, QUERIES[q])) as f:
             query_sql = f.read().rstrip().rstrip(";")
 
-        cur.execute("EXPLAIN (COSTS OFF) " + query_sql)
-        plan_text = "\n".join(r[0] for r in cur.fetchall())
-
-        arm = {"query": q, "backend_pids": set(), "samples": [],
-               "plan_text": plan_text}
-        cur.execute("SELECT lakehouse.origin_stats_reset()")
-        for i in range(samples):
-            for mode in (("off", "on") if i % 2 == 0 else ("on", "off")):
-                cur.execute("SET lakehouse.cache_enabled = %s", (mode,))
-                cur.execute("SELECT lakehouse.origin_stats_reset()")
-                cur.execute("SELECT pg_backend_pid()")
-                pid = cur.fetchone()[0]
-                arm["backend_pids"].add(pid)
-
-                t0 = time.perf_counter()
-                cur.execute(query_sql)
-                rows = cur.fetchall()
-                wall = time.perf_counter() - t0
-                count, digest = result_digest(rows)
-                arm["samples"].append({"mode": mode, "run": i,
-                                       "wall_s": wall,
-                                       "digest": digest,
-                                       "rows": count})
-                cur.execute("SELECT " + ", ".join(ORIGIN_FIELDS) + " FROM lakehouse.origin_stats()")
-                arm["samples"][-1]["origin"] = dict(zip(ORIGIN_FIELDS, cur.fetchone()))
-
-        verify_paired_results(q, arm["samples"])
-        arm["backend_pids"] = sorted(arm["backend_pids"])
-        if len(arm["backend_pids"]) != 1:
-            raise SystemExit(f"{q}: backend changed mid-arm: "
-                             f"{arm['backend_pids']}")
+        plan_text, measured = collect_samples(cur, query_sql, samples)
+        verify_paired_results(q, measured)
+        pids = sorted({sample["backend_pid"] for sample in measured})
+        if len(pids) != 1:
+            raise SystemExit(f"{q}: backend changed mid-arm: {pids}")
+        arm = {"query": q, "backend_pids": pids, "samples": measured, "plan_text": plan_text}
 
         for mode in ("off", "on"):
             walls = [s["wall_s"] for s in arm["samples"] if s["mode"] == mode]
@@ -103,8 +106,6 @@ def main():
 
     cur.execute("SELECT version()")
     receipts["engine"] = cur.fetchone()[0]
-    cur.execute("SHOW lakehouse.cache_enabled")
-    receipts["cache_enabled_end"] = cur.fetchone()[0]
     with open("rebaseline-receipts.json", "w") as f:
         json.dump(receipts, f, indent=1)
     print("receipts: rebaseline-receipts.json")

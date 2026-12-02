@@ -61,7 +61,7 @@ def recorder(callback):
 def catalog_identity(namespace, table="events"):
     # Only this fixture enrolls from a freshly created fixture table. Real
     # deployments take these values from their independent enrollment record.
-    catalog = "http://127.0.0.1:8181/catalog"
+    catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
     with urllib.request.urlopen(catalog + "/v1/config?warehouse=smoke", timeout=10) as response:
         config = json.load(response)
     prefix = (config.get("defaults", {}) | config.get("overrides", {})).get("prefix", "")

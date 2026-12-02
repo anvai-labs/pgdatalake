@@ -25,16 +25,9 @@ pub(crate) fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConnectionPolicy {
-    Scoped,
-    Loopback,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ReadTransport {
     origin: String,
-    policy: ConnectionPolicy,
 }
 
 struct IdleTransport {
@@ -45,6 +38,10 @@ struct IdleTransport {
 
 impl ReadTransport {
     pub(super) fn for_endpoint(endpoint: &str, scoped: bool) -> Option<Self> {
+        // Reuse only connections that already use the direct scoped policy.
+        if !scoped {
+            return None;
+        }
         let url = reqwest_s3::Url::parse(endpoint).ok()?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
@@ -63,16 +60,11 @@ impl ReadTransport {
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
         });
-        let policy = if scoped && (url.scheme() == "https" || loopback) {
-            ConnectionPolicy::Scoped
-        } else if !scoped && loopback {
-            ConnectionPolicy::Loopback
-        } else {
+        if url.scheme() != "https" && !loopback {
             return None;
-        };
+        }
         Some(Self {
             origin: url.origin().ascii_serialization(),
-            policy,
         })
     }
 }
@@ -87,14 +79,13 @@ impl HttpConnector for ReadTransport {
             entry.used = now;
             entry
         } else {
-            let client = direct_client(self.policy, true)?;
+            let client = direct_client(true)?;
             if transports.len() == MAX_ROUTES {
                 transports.pop_front();
             }
             IdleTransport {
                 key: Self {
                     origin: self.origin.clone(),
-                    policy: self.policy,
                 },
                 client,
                 used: now,
@@ -106,9 +97,8 @@ impl HttpConnector for ReadTransport {
     }
 }
 
-/// Fresh scoped clients and pooled reads share the direct connection policy.
-/// The unscoped loopback profile keeps `object_store`'s HTTP/1 and connect timeout.
-fn direct_client(policy: ConnectionPolicy, pooled: bool) -> object_store::Result<HttpClient> {
+/// Fresh and pooled scoped clients share the direct connection policy.
+fn direct_client(pooled: bool) -> object_store::Result<HttpClient> {
     let mut builder = reqwest_s3::Client::builder()
         .redirect(reqwest_s3::redirect::Policy::none())
         .no_proxy()
@@ -117,9 +107,6 @@ fn direct_client(policy: ConnectionPolicy, pooled: bool) -> object_store::Result
         .no_zstd()
         .no_deflate()
         .timeout(Duration::from_secs(30));
-    if policy == ConnectionPolicy::Loopback {
-        builder = builder.http1_only().connect_timeout(Duration::from_secs(5));
-    }
     if pooled {
         builder = builder
             .pool_idle_timeout(IDLE_TTL)
@@ -140,6 +127,6 @@ pub(super) struct ScopedS3Connector;
 
 impl HttpConnector for ScopedS3Connector {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
-        direct_client(ConnectionPolicy::Scoped, false)
+        direct_client(false)
     }
 }

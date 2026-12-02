@@ -194,9 +194,10 @@ pub struct StorageIo {
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
-/// Completed HEADs, whole-object/REST loads and range reads are counted
+/// Completed HEADs, whole-object reads and range reads are counted
 /// separately. Bounded streams count logical opens and consumed bytes,
-/// including partial bodies. An independent recorder observes wire attempts.
+/// including partial bodies. REST catalog calls bypass these counters.
+/// An independent recorder observes wire attempts.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginCounters {
     pub head_gets: u64,
@@ -232,10 +233,6 @@ pub fn origin_reset() {
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
         Self::open_inner(loc, s3, false, None, false)
-    }
-
-    pub(crate) fn open_scan(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
-        Self::open_inner(loc, s3, false, None, transport::enabled())
     }
 
     pub(crate) fn open_bound_s3(loc: &Location, s3: &S3Options) -> Result<Self, StorageError> {
@@ -747,79 +744,82 @@ mod tests {
     }
 
     #[test]
+    fn unscoped_reads_keep_the_default_transport_policy() {
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", false).is_none());
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", true).is_some());
+    }
+
+    #[test]
     fn pooled_s3_reads_resign_on_the_reused_connection() {
-        for scoped in [false, true] {
-            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let endpoint = format!("http://{}", server.server_addr());
-            let responder = std::thread::spawn(move || {
-                let mut peers = Vec::new();
-                for (access_id, status) in [
-                    ("first", 200),
-                    ("first", 403),
-                    ("rotated", 403),
-                    ("rotated", 200),
-                ] {
-                    let request = server
-                        .recv_timeout(std::time::Duration::from_secs(4))
-                        .expect("fixture receive")
-                        .expect("one request per reopened handle");
-                    let authorization = request
-                        .headers()
-                        .iter()
-                        .find(|header| header.field.equiv("Authorization"))
-                        .expect("each request is signed");
-                    assert!(authorization
-                        .value
-                        .as_str()
-                        .contains(&format!("Credential={access_id}/")));
-                    assert_eq!(request.method(), &tiny_http::Method::Get);
-                    assert_eq!(request.url(), "/fixture/t/data.parquet");
-                    peers.push(*request.remote_addr().expect("TCP peer"));
-                    let mut reply =
-                        tiny_http::Response::from_string("data").with_status_code(status);
-                    for (name, value) in [
-                        ("ETag", "\"file\""),
-                        ("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT"),
-                    ] {
-                        reply.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
-                    }
-                    request.respond(reply).unwrap();
-                }
-                peers
-            });
-            let location = Location::S3 {
-                bucket: "fixture".into(),
-                key: "t".into(),
-            };
-            let mut scopes = std::collections::HashSet::new();
-            for (access_id, allowed) in [
-                ("first", true),
-                ("first", false),
-                ("rotated", false),
-                ("rotated", true),
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let responder = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            for (access_id, status) in [
+                ("first", 200),
+                ("first", 403),
+                ("rotated", 403),
+                ("rotated", 200),
             ] {
-                let s3 = S3Options {
-                    endpoint: Some(endpoint.clone()),
-                    region: Some("us-east-1".into()),
-                    access_key_id: Some(access_id.into()),
-                    secret_access_key: Some(format!("fixture-{access_id}")),
-                    path_style: true,
-                };
-                let io = StorageIo::open_inner(&location, Some(&s3), scoped, None, true).unwrap();
-                assert!(scopes.insert(io.scope_id.clone()));
-                let result = io.get_bytes("t/data.parquet");
-                if allowed {
-                    assert_eq!(result.unwrap(), b"data");
-                } else {
-                    assert!(matches!(result, Err(StorageError::Http(_))));
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .expect("fixture receive")
+                    .expect("one request per reopened handle");
+                let authorization = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Authorization"))
+                    .expect("each request is signed");
+                assert!(authorization
+                    .value
+                    .as_str()
+                    .contains(&format!("Credential={access_id}/")));
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert_eq!(request.url(), "/fixture/t/data.parquet");
+                peers.push(*request.remote_addr().expect("TCP peer"));
+                let mut reply = tiny_http::Response::from_string("data").with_status_code(status);
+                for (name, value) in [
+                    ("ETag", "\"file\""),
+                    ("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT"),
+                ] {
+                    reply.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
                 }
+                request.respond(reply).unwrap();
             }
-            let peers = responder.join().unwrap();
-            assert!(
-                peers.windows(2).all(|pair| pair[0] == pair[1]),
-                "scoped={scoped} peers={peers:?}"
-            );
+            peers
+        });
+        let location = Location::S3 {
+            bucket: "fixture".into(),
+            key: "t".into(),
+        };
+        let mut scopes = std::collections::HashSet::new();
+        for (access_id, allowed) in [
+            ("first", true),
+            ("first", false),
+            ("rotated", false),
+            ("rotated", true),
+        ] {
+            let s3 = S3Options {
+                endpoint: Some(endpoint.clone()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some(access_id.into()),
+                secret_access_key: Some(format!("fixture-{access_id}")),
+                path_style: true,
+            };
+            let io = StorageIo::open_inner(&location, Some(&s3), true, None, true).unwrap();
+            assert!(scopes.insert(io.scope_id.clone()));
+            let result = io.get_bytes("t/data.parquet");
+            if allowed {
+                assert_eq!(result.unwrap(), b"data");
+            } else {
+                assert!(matches!(result, Err(StorageError::Http(_))));
+            }
         }
+        let peers = responder.join().unwrap();
+        assert!(
+            peers.windows(2).all(|pair| pair[0] == pair[1]),
+            "peers={peers:?}"
+        );
     }
 
     /// 13-review #6: plain HTTP is allowed ONLY for explicitly configured

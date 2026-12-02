@@ -233,7 +233,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_USERSET, 0,
 							 NULL, assign_cache_enabled, NULL);
 	DefineCustomBoolVariable("lakehouse.transport_pool",
-							 "Reuse direct S3 connections for object reads.",
+							 "Reuse direct S3 connections for scoped object reads.",
 							 NULL,
 							 &lakehouse_transport_pool,
 							 false,

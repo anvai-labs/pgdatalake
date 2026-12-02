@@ -2,7 +2,7 @@
 
 lakehouse.origin_stats() counts provider requests at their ORIGIN —
 above the block cache — with independent origins (HEADs for parquet
-opens, whole-object GETs for manifests/catalog, ranged GETs for data,
+opens, whole-object GETs for metadata objects, ranged GETs for data,
 bounded streams for reconciliation), so statement attribution has no
 per-scan interval overlap: reset before a statement, snapshot after.
 The block-cache counters never feed these numbers.
@@ -80,7 +80,7 @@ def main():
 
             # every origin must have fired for one full statement:
             # HEADs open the parquet objects, whole-object GETs fetch the
-            # manifest/catalog JSON, ranged GETs read the data.
+            # metadata objects, and ranged GETs read the data.
             assert stats["head_gets"] >= 1, stats
             assert stats["whole_gets"] >= 1 and stats["whole_bytes"] > 0, stats
             assert stats["range_gets"] >= 1 and stats["range_bytes"] > 0, stats
