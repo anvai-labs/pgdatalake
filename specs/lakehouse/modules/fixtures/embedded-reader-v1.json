@@ -34,7 +34,7 @@
   ],
   "position_deletes": [
     {"data_sequence_number": 3, "data_file": "old.parquet", "positions": [1]},
-    {"data_sequence_number": 3, "data_file": "new.parquet", "positions": [2]}
+    {"data_sequence_number": 3, "data_file": "new.parquet", "positions": [0]}
   ],
   "equality_deletes": [
     {"data_sequence_number": 4, "equality_ids": [11], "keys": [["erase"]]}
@@ -60,31 +60,76 @@
       }
     },
     {
+      "id": "residual-on-unprojected-field",
+      "projection": [7],
+      "transport_projection": [7, 11],
+      "residual": {"op": "eq", "field_id": 11, "value": "keep"},
+      "expected": {
+        "schema_field_ids": [7],
+        "rows_unordered": [[10], [20], [null], [20], [30]],
+        "row_count": 5
+      }
+    },
+    {
       "id": "zero-column-count-after-deletes",
       "projection": [],
       "expected": {"schema_field_ids": [], "row_count": 6}
     }
   ],
+  "stream_fixture": {
+    "id": "same-file-two-groups",
+    "schema": [{"id": 7, "name": "score", "type": "long", "required": true}],
+    "data_file": "stream.parquet",
+    "row_groups": [
+      {"ordinal": 0, "values": {"start_inclusive": 0, "stop_exclusive": 1024, "step": 1}},
+      {"ordinal": 1, "values": {"start_inclusive": 1024, "stop_exclusive": 2048, "step": 1}}
+    ],
+    "position_deletes": [],
+    "equality_deletes": [],
+    "projection": [7],
+    "batch_size": 1024,
+    "max_in_flight_pulls": 1,
+    "data_read_ahead": false
+  },
   "stream_cases": [
     {
       "id": "error-after-first-batch",
-      "steps": ["deliver_first_batch", "fail_next_decode"],
+      "fixture": "same-file-two-groups",
+      "steps": [
+        {"action": "pull_and_deliver", "row_group_ordinal": 0},
+        {"action": "pull_and_fail_decode", "row_group_ordinal": 1},
+        {"action": "attempt_pull_after_terminal"}
+      ],
       "expected": {
         "delivered_batches": 1,
+        "delivered_row_group_ordinals": [0],
+        "delivered_row_count": 1024,
         "terminal_status": "error",
+        "post_terminal_pull_status": "error",
         "complete": false,
         "implicit_replays": 0,
+        "pulls_started_after_terminal": 0,
         "requests_started_after_terminal": 0
       }
     },
     {
       "id": "cancel-after-first-batch",
-      "steps": ["deliver_first_batch", "hold_next_read", "cancel"],
+      "fixture": "same-file-two-groups",
+      "steps": [
+        {"action": "pull_and_deliver", "row_group_ordinal": 0},
+        {"action": "pull_and_hold_data_read", "row_group_ordinal": 1},
+        {"action": "cancel"},
+        {"action": "attempt_pull_after_terminal"}
+      ],
       "expected": {
         "delivered_batches": 1,
+        "delivered_row_group_ordinals": [0],
+        "delivered_row_count": 1024,
         "terminal_status": "cancelled",
+        "post_terminal_pull_status": "cancelled",
         "complete": false,
         "implicit_replays": 0,
+        "pulls_started_after_terminal": 0,
         "requests_started_after_terminal": 0,
         "terminal_before_held_read_released": true
       }

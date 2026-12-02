@@ -11,11 +11,19 @@ current crate. The pin, authorization and result must have the same meaning to e
 | Boundary | Producer → consumer | Contract |
 |---|---|---|
 | Admission | Host + catalog/storage → reader | Open only through a scoped, authorized capability. Bind table UUID, ref, exact signed 64-bit snapshot (or a proved empty table), schema, permitted roots and features. Keep a live capability in the process. A serializable descriptor carries identities, never authority. Reauthorize each new open. |
-| Request | Host → reader | Ordered output field IDs, optional conservative pruning hints, per-scan budgets and cooperative cancellation. Bind by ID before physical projection. Separate output, residual inputs and hidden delete keys. A duplicate output must map back to each requested position or be explicitly declined at admission. |
+| Request | Host → reader | Ordered transport field IDs, optional conservative pruning hints, per-scan budgets and cooperative cancellation. Bind by ID before physical projection. Separate output, residual inputs and hidden delete keys. A duplicate output must map back to each requested position or be explicitly declined at admission. |
 | Physical step | Decoder → host adapter | Project the authorized data and delete files. A completed batch may have zero candidates after selection. Positive row count with zero projected columns is valid. Only explicit EOF finishes the file. Apply supported delete sequence/path/partition rules and preserve duplicate rows. |
-| Predicate | Reader → host | Candidates have passed Iceberg visibility. Every supplied expression remains a host residual in v1. Reject a filtered request from a caller unable to evaluate the residual, or let it request an unfiltered visible scan. Conservatively keep unknowns. Admission of a type, comparison or collation for pruning needs a no-false-negative proof. |
+| Predicate | Reader → host | Candidates have passed Iceberg visibility. Every supplied query predicate remains a host residual in v1. Reject a filtered request from a caller unable to evaluate the residual, or let it request an unfiltered visible scan. Conservatively keep unknowns. Admission of a type, comparison or collation for pruning needs a no-false-negative proof. |
 | Value ownership | Reader → consumer | PostgreSQL can borrow buffers until advance/close and must follow the selection vector. An external Arrow batch exposes only selected visible rows and requested columns. Each returned array has independent release ownership across advance, cancellation and stream destruction. Compaction may allocate; record bytes copied and outstanding allocations. |
-| Resource and error | Host ↔ reader | Pull on demand. Bound per-file buffers, outstanding batches and in-flight requests separately. On a later object, decode or permission failure, surface the terminal error after any previously delivered prefix; never report successful completion or implicitly restart. Cancellation stops new scheduling and drops held operations. An error on the first object yields zero rows from it. |
+| Resource and error | Host ↔ reader | Pull on demand. Bound per-file buffers, outstanding batches and in-flight requests separately. On a later object, decode or permission failure, surface the terminal error after any previously delivered prefix; never report successful completion or implicitly restart. Cancellation stops new scheduling and drops held operations. A denial before first data delivery yields zero rows. The atomic unit of delivery is a batch. A failure decoding a later page in the first file can follow earlier batches from that file. |
+
+The host forms the transport projection from final output IDs plus the IDs it needs
+to evaluate residuals. Preserve a map to the requested output positions. The reader
+returns exactly this transport schema. It may privately read additional delete keys.
+The host evaluates the entire residual on the returned candidates, then projects
+to the requested result. For a count with a residual, the transport projection can
+therefore be nonempty even when the result projects zero source columns. A raw
+unfiltered visible scan requests its output IDs directly.
 
 PostgreSQL resolves roles and statement pins, executes SQL residuals and owns slots.
 For the TableAM, module 03 certifies a compatible pin using the executor snapshot
@@ -41,7 +49,7 @@ per-file window limit separate from an end-to-end process memory target.
 
 | Slice and owner | Input, output and files owned | First red and exit smoke |
 |---|---|---|
-| E1 · PostgreSQL batch consumers (02/06) | Preserve the existing status ABI. A physical BATCH with zero candidates means continue. Share this rule across tuple-producing consumers. Check interrupts between filtered batches in C, outside Rust frames. | Hold one decoded batch with zero selected rows before a batch with two matching values. Check exact multiplicity, true EOF and a terminal error. Cover a fully filtered scan; COUNT must agree. Existing SQL packages retain the same plan and pin. |
+| E1 · PostgreSQL batch consumers (02/06) | Preserve the existing status ABI. A physical BATCH with zero candidates means continue. Share this rule across tuple-producing consumers. Check interrupts between filtered batches in C, outside Rust frames. | At the ABI record BATCH/count=0 → BATCH/count=2 → EOF for a row-hint-empty physical batch. At the C adapter supply those events and assert its first pull returns the two candidates. Also drive empty → EOF and empty → error. Observe a pending interrupt between pulls. In stock and fork SQL verify duplicates, fully filtered input and COUNT at the same pin. |
 | E2 · Fallible Rust decoder (02), after E1 | Replace lazy panic-to-error control flow in ordinary and coalesced batch sources with a typed fallible advance. Row and batch adapters share the decode result. Keep legacy outer panic containment at the PostgreSQL ABI. | Corrupt a later data page while keeping its valid footer. First batch then close succeeds. Full traversal returns that prefix and a decode error in each eligible mode. A held body can be cancelled and a fresh scan can reuse the backend. |
 | E3 · Scoped owned stream (01/02), after E2 | Build on the admitted read plan. Keep projection, delete applicability and sampling of physical ordinals in one reader. Export a stable schema and owned, compact visible batches. The first host can select no pruning hints. Document unsupported types/features up front. | Run the portable vector below through the scoped reader. Retain batch A across advance and stream close. Denied new open, wrong root, unsupported required delete and expired pin must fail explicitly. Close after the first batch must leave later files unopened. |
 | P · Python adapter (downstream), after E3 | Thin iterator over the owned stream using the Arrow C Stream / PyCapsule protocol. Specify ownership transfer, per-array release, close and cancellation. | Import two batches, close the stream, read batch A, then release both. Verify schema/duplicates/nulls and cancellation with a real Python client. |
@@ -67,7 +75,12 @@ a decimal string so hosts can preserve all 64 bits. Translate symbolic files to 
 fixture's authorized root; record the actual provider snapshot separately for a live
 catalog fixture. File data is in physical field order. Compare multisets with nulls and
 multiplicity. The renamed score column has six visible rows, including two copies of
-20 and one null. The SQL residual leaves four. Empty projection preserves six rows.
+20 and one null. The score residual leaves four. A residual on the unprojected
+customer key uses transport fields [7,11], then returns five scores. Empty projection
+preserves six rows. Both stream cases use a second, two-group file. After observing
+the terminal failure, repeat a pull and verify the source performs zero additional
+work and the operation retains its failed or cancelled outcome. The vector counts
+underlying source pulls separately from a caller asking for the terminal result again.
 Exercise position and equality deletes in this v2 fixture; v3 deletion-vector support
 requires its own physical vector in every host claiming it.
 
