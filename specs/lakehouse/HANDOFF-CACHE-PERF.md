@@ -1,12 +1,12 @@
 # HANDOFF — Cache performance implementation (spec 21 slices C & D)
 
 You are taking over the cache-performance implementation of
-anvai-labs/pgdatalake (a PostgreSQL 18 fork with a native Iceberg
-lakehouse; lakehouse extension in `src/backend/access/lakehouse/`,
-Rust core in `src/backend/access/lakehouse/core/pgdatalake-core/`).
-Work branch: `feat/origin-stats` (PR #106, CI green). Everything below
-is measured, reviewed ground truth — reason from it, not from generic
-Postgres/S3 folklore.
+anvai-labs/pgdatalake, which has a PostgreSQL 20 development fork and a
+stock PG19 FDW package. The extension lives in
+`src/backend/access/lakehouse/` and its Rust core in
+`src/backend/access/lakehouse/core/pgdatalake-core/`.
+The candidate branch for this work is `feat/origin-stats` (PR #106).
+See spec 21 for the measured revisions, proposals and qualification gates.
 
 ## 0. Before you write code: required reasoning pass
 
@@ -99,11 +99,11 @@ not cache evidence — PR #102, merged as lakehouse-dev `0215c50672d`).
 - `parquet.rs` `RangedReader`: synchronous ranged fetches through the
   cache + one per-open read-ahead window (`ahead`). No dedupe across
   windows; no coalescing; cancellation/LIMIT stops reads.
-- `lakehouse.origin_stats()` / `origin_stats_reset()` (extension 1.26):
-  the attribution counters. `lakehouse.cache_stats()`: the per-backend
-  cache counters. EXPLAIN shows "Iceberg cache hits/misses/fetched
-  bytes (backend-wide since scan begin)" — overlapping intervals by
-  construction; exact provider reads come from origin_stats.
+- `lakehouse.origin_stats()` and `origin_stats_reset()` in fork
+  extension 1.26 measure logical StorageIo operations in one serial
+  backend. The EXPLAIN cache lines are backend-wide block-cache deltas
+  since scan begin. Their intervals can overlap. Record HTTP requests,
+  retries and REST catalog traffic independently for wire evidence.
 
 ### 2.3 Prior review corrections (DO NOT re-propose the rejected designs)
 

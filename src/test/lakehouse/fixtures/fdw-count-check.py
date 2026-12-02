@@ -135,6 +135,9 @@ def check_scan_measurement_settings(db):
             EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM old_rows;
         """))[0]["Plan"]
         assert plan["Actual Rows"] == 4, plan
+        assert plan["Iceberg cache counters scope"] == (
+            "backend-wide block-cache deltas since scan begin. Intervals may overlap."
+        ), plan
         counters[mode] = [plan["Iceberg cache " + field]
                           for field in ("hits", "misses", "fetched bytes")]
     assert registered == ["lakehouse.cache_enabled", "lakehouse.rowgroup_pruning"], (registered, counters)

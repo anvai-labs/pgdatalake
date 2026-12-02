@@ -230,7 +230,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
  * snapshot. The reader applies the same delete semantics as a normal scan.
  */
 static int64
-lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
+lakehouse_count_pinned_rows(ScanSession * session, uint64 tasks)
 {
 	RowsHandle *volatile rows = NULL;
 	int64		count = 0;
@@ -462,7 +462,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						continue;
 					}
 					{
-						const PgDatalakeBatchColumn *col =
+						const		PgDatalakeBatchColumn *col =
 							&state->batch.cols[pcol];
 
 						if (col->nulls[r])
@@ -577,13 +577,8 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 						   (int64) rows, es);
 	{
 		/*
-		 * Backend-wide block-cache counters since THIS scan began (spec 15
-		 * §6.3a measurement gate). NOT per-scan attribution: every scan's
-		 * delta is measured against the same backend-wide counters, so
-		 * sibling scans' intervals overlap — per-scan provider reads are
-		 * not derivable from these. Exact provider-side attribution lives in
-		 * lakehouse.origin_stats() / origin_stats_reset() (step-1 counters;
-		 * reset around a statement or sweep).
+		 * Each scan measures deltas against the same backend-wide block
+		 * cache. Intervals for sibling scans can overlap.
 		 */
 		PgDatalakeCacheStats now;
 
@@ -595,9 +590,8 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		ExplainPropertyInteger("Iceberg cache fetched bytes",
 							   NULL, (int64) (now.fetched_bytes - state->cache_at_begin.fetched_bytes), es);
 		ExplainPropertyText("Iceberg cache counters scope",
-							"backend-wide storage-operation counters since "
-							"scan begin, not per-scan and not wire attempts; "
-							"origin attribution: lakehouse.origin_stats()",
+							"backend-wide block-cache deltas since scan begin. "
+							"Intervals may overlap.",
 							es);
 	}
 	ExplainPropertyText("Projection", state->projection_csv[0]

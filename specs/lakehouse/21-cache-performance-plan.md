@@ -39,14 +39,13 @@ network). TPC-DS SF1, 3 samples per query, one pinned snapshot set:
    CTE self-join collapses to per-key FILTERed aggregate clones over a
    coarsened GROUP BY. >900s DNF → completes at both cache
    temperatures.
-2. **EXPLAIN cache counters were not per-scan attribution** (fixed in
-   PR #106): each scan node subtracted a Begin snapshot from
-   backend-wide counters, so sibling scans' intervals overlapped and
-   every node's byte figure double-counted the same I/O. Replaced by
-   `lakehouse.origin_stats()` / `origin_stats_reset()` (extension 1.26):
-   provider requests counted at their ORIGIN — HEAD / whole-object GET
-   / ranged GET / bounded stream, with response bytes — above the
-   cache, immune to cache hits and to interval overlap.
+2. **EXPLAIN cache counters are backend-wide deltas**. Sibling scans'
+   intervals can overlap, so their cache hits, misses and fetched bytes
+   cannot be added as per-scan I/O. PR #106 keeps the values with an
+   explicit scope note. Separately, the fork's extension 1.26 exposes
+   `lakehouse.origin_stats()` and `origin_stats_reset()` to measure
+   logical StorageIo operations around a serial statement. HTTP
+   attempts and REST catalog traffic need an independent recorder.
 3. **The cache currently yields ~zero cross-request reuse on this
    profile**, by design of #100: network cache entries belong to one
    open storage handle; a fresh handle (per scan / per execution)
@@ -264,9 +263,14 @@ scoped HTTPS and scoped loopback S3 reads, whose direct connection
 policy already disables proxies and redirects. Unscoped readers and
 native publishers use their existing connectors. A loopback origin
 alone gives no permission to bypass a configured proxy. Cache identity
-remains per handle. The pool keeps up to eight routes per backend and two
-idle sockets per route, with a 30-second idle timeout. Each query builds
-its signer and asks storage for access before consuming object bytes.
+remains per handle. The pool keeps up to eight retained routes per
+backend and two idle sockets per retained route. A pooled open evicts
+routes last selected at least 30 seconds earlier. The HTTP idle timer
+is processed when the backend's I/O runtime is driven. An idle backend can
+retain a socket beyond 30 seconds until later storage activity, peer
+closure, or backend exit. Turning the gate off applies to new opens.
+Each query builds its signer and asks storage for access before
+consuming object bytes.
 
 The Rust regression verifies four newly opened handles with distinct
 cache scopes. One HTTP connection carries four separately signed

@@ -1,11 +1,9 @@
 """Provider-origin attribution counters (spec 15 §6.3a step 1).
 
-lakehouse.origin_stats() counts provider requests at their ORIGIN —
-above the block cache — with independent origins (HEADs for parquet
-opens, whole-object GETs for metadata objects, ranged GETs for data,
-bounded streams for reconciliation), so statement attribution has no
-per-scan interval overlap: reset before a statement, snapshot after.
-The block-cache counters never feed these numbers.
+lakehouse.origin_stats() counts logical StorageIo operations above
+the block cache. Reset before a serial statement and snapshot after it
+in the same backend. Wire attempts and REST catalog calls use separate
+evidence.
 """
 
 import importlib
