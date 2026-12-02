@@ -109,9 +109,10 @@ request. A loopback recorder checks the exact object path, credentials
 used to sign, signed range and conditional headers, and request count.
 Keep 304, 403 and 412 distinguishable as `NotModified`,
 `PermissionDenied` and `Precondition`. A valid 206 carries one byte,
-the exact range, the full object size and the new validator. The SDK
-must refuse a full 200 or a 206 with a different range. These checks
-qualify the wire adapter and do not grant permission to reuse bytes.
+the exact range, the full object size and the new validator. On the
+initial conditional response, the SDK refuses a full 200 or a 206 with
+a different range. This fixture qualifies initial wire responses.
+Authorizing reuse requires the separate execution and generation proofs.
 
 An independent real Garage 1.1.0 probe on image
 `sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26`
@@ -128,8 +129,11 @@ length. A conditional status alone establishes neither binding nor
 snapshot membership. Never turn a provider refusal into an ordinary
 cache miss and retry with a different authority.
 
-The ordinary remote ranged read enforces the SDK-validated range length
-while streaming the body, before the per-handle cache can fill. The
+The ordinary remote ranged read checks the length of the logical stream
+delivered by the SDK against its validated range before the per-handle cache
+can fill. The SDK can normalize resumed reads internally. This check measures
+delivered bytes, while independent wire qualification measures each response
+and provider attempt. The
 malformed-response fixture advertises one byte and sends eight, then
 sends zero. Both attempts fail without filling the cache or incrementing completed
 range operations. An exact one-byte retry counts one completed range,
