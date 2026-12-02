@@ -21,6 +21,10 @@ For an explicit scoped FDW pin with schema history, use the schema identified by
 
 ## Independent test package
 
+For changes to the Parquet range scheduler, start with the
+[range delivery runbook](02c-parquet-range-delivery.md). It owns the
+window admission, request-count and byte-budget fixtures.
+
 - Exercise the shared `cow-delete-safe` vector using actual Parquet plus a delete fixture. Verify survivor IDs and ordinals. Cover position/equality/DV applicability, rename and nullable evolution, unknown delete features, large integer comparison and empty projection.
 - In the scoped SQL drill, alter the logical spelling of one field in a single-schema observation. Keep the same pin and Trino-written data and position deletes. A predicate on the new spelling must produce the original values. A same-named physical field with an incorrect ID must fail open. In the equality test, let an unrelated physical column reuse the logical key name and give it a different value. Require the real field ID's survivor multiset.
 - Rename a field with Trino and append under the new schema while keeping older data files and a position delete. Compare exact filtered rows and counts under both schemas. The Rust fixture reverses physical field order and checks an unprojected equality key. COUNT opens evolved file footers even on a delete-free pin. Missing IDs fail with empty projection.

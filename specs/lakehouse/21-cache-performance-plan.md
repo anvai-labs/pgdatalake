@@ -207,6 +207,81 @@ and at most 1.05× baseline ranged bytes for SF10 q9. Require identical
 digests, a lower five-pair median, and the SF1 q1 guard before considering
 read concurrency or cross-execution reuse.
 
+#### Demand-grown window candidate
+
+The single-window-per-file candidate reproduced a false positive in
+the synthetic fixture. It reduced five consecutive pages from ten
+requests to three, but the real decoder alternated among projected
+chunks. Replacing the window on each switch discarded unread tails.
+The pinned SF10 q9 pilot used 9,011 Parquet requests and 501,882,445
+bytes. The same-build gate-off arm used 9,451 and 261,992,424.
+SF1 grouped q1 moved from 3,179,820 bytes to 6,527,353. Both query
+digests matched. The single-slot design failed the read-byte guard.
+
+The revised Rust owner retains one window per admitted chunk, keyed by
+the validated chunk end within the open file. The FDW snapshots
+`lakehouse.read_window_growth` at scan open, defaults it to off and
+requires the existing interruptible read entry point. Admission uses
+the effective Parquet projection including hidden equality-delete
+columns. More than four projected leaves or unproved chunk extents
+use the legacy path. There is no new scan descriptor or storage
+authority, and the existing bounded whole-group coalescer retains
+priority where it is eligible.
+
+Each slot starts with the existing 8 KiB header window. An exact
+request consuming its prefix can request the missing suffix plus
+up to 64 KiB, clipped at the chunk end and a 1 MiB window bound.
+Further continuation can use the rest of the 1 MiB budget. At most
+four staged window payloads are retained per open file. The bound
+excludes the in-flight response, exact page allocations, the block
+cache and Arrow batches. Copied page bodies cannot hold on to retired
+speculative allocations. A failed or cancelled response cannot replace
+its slot. Oversized exact pages use the normal exact path.
+
+The interleaved HTTP fixture reproduced twelve attempts on the
+single-slot policy and now requires four while keeping both chunks
+byte-exact. The multibatch fixture verifies position and hidden equality
+deletes, output multiplicity, and no range fetch from the second row
+group on the first batch. The denial fixture checks that an HTTP 403
+leaves the previous prefix available and a 2 MiB exact body leaves
+speculation outside its span disabled.
+
+**Five-pair local receipt.** Same pinned stock PG19 backend and
+isolation profile as the attribution run, with the profiler enabled
+in both arms. No provider cache reset between trials. The Parquet
+read and byte results were stable across all five pairs and agreed
+with the HTTP recorder. Native Parquet bytes exclude scoped JSON
+metadata. The q1 and q9 arms respectively also had four and two
+unchanged JSON ranged requests.
+
+| Query | Parquet requests off → on | Parquet bytes off → on | Median seconds off → on | Min–max seconds off → on |
+|---|---:|---:|---:|---:|
+| SF1 grouped q1 | 179 → 40 | 3,179,820 → 3,178,629 | 0.535 → 0.354 | 0.530–0.560 → 0.349–0.363 |
+| SF10 guarded q9 | 9,451 → 1,103 | 261,992,424 → 261,992,424 | 36.442 → 22.319 | 33.196–46.537 → 22.064–22.625 |
+
+The timing sweep module SHA-256 begins `ffe7234a10ae`. A separate
+stock rebuild (`1a8bd6b45085`) reproduced the q9 request and byte
+totals in both arms. Its local cancellation smoke held a signed
+76,124-byte grown response. PostgreSQL reported `57014` before the
+body was released, after 27.5 ms in one sample. No rows were returned.
+The same backend retried at the same pins and recovered the expected
+one-row digest. These samples do not establish latency tails.
+
+The stock `LIMIT 0` smoke made zero object HEAD or Parquet ranged
+requests with cache and growth both toggled. `LIMIT 1` returned the
+same pinned value across all four arms. Growth changed Parquet work
+from six ranges / 592,346 bytes to four ranges / 619,746 bytes
+(+27,400 bytes, 4.6%) in both cache modes. The bounded policy trades
+some early bytes for fewer requests. Keep that trade visible in any
+probe-size sweep.
+
+**Disposition.** At 1,105 total ranged requests, q9 remains above the
+proposed 1,000-request target. Keep the candidate default-off and
+separate the request-floor investigation from phase profiling of the
+remaining latency. The [delivery runbook](modules/02c-parquet-range-delivery.md)
+assigns these as separate work packages with explicit red tests,
+commands, outputs and stop conditions.
+
 ## 4. Slice B (tooling landed, receipts to fill): rebaseline protocol
 
 `scripts/perf/rebaseline.py` (P1 review requirements):
