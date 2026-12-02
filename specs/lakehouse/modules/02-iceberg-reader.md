@@ -39,9 +39,46 @@ The stock and fork COUNT fixture forces a SQL projection error and
 cancellation with the ordinary row reader open, rolls back to a savepoint
 and reads the same pinned rows on the same backend. Debug evidence counts
 both context-reset releases. PostgreSQL checks interrupts before and
-after ordinary session open, task open and batch decode. Interruption
-while a blocking provider request is in flight still depends on the
-provider deadline.
+after ordinary session open, task open and batch decode.
+
+### In-flight object cancellation
+
+The FDW ordinary scan and COUNT fallback attach a nonthrowing probe to
+the task's storage handle. Its clones retain the probe. The object wait
+checks for pending user or statement cancellation, administrator termination,
+an enabled transaction timeout, or a client loss PostgreSQL already detected.
+It checks on the backend thread before polling and every 25 ms while the
+future waits. Whole-object reads and ranged reads drive both the header and
+body waits through the probe. HEAD uses the same boundary. PostgreSQL services
+the interrupt after Rust returns, using its own SQLSTATE and handle cleanup.
+Discarding the future stops the local wait and retry. The provider can still
+finish handling a request it already received.
+
+The fork and stock smoke hold a Parquet HEAD before headers and a footer
+range after headers, each unscoped and with the scoped pool off and on.
+Two additional scoped, pool-on cases hold a projected-column body with a
+live row reader and a data HEAD on the COUNT fallback at a position-delete
+pin. User cancellation and statement timeout report `57014` before the
+five-second hold expires. Ordinary scans release their handles once on
+context reset. COUNT closes its local handles in its executor cleanup.
+A savepoint rollback on the same backend returns exactly `[10,20,20,30]`
+at the original ordinary-scan pin or `3` at the delete-bearing COUNT pin.
+The held pooled request uses a reused socket. Its retry is signed and uses
+a different socket. Separate cases assert that administrator termination
+(`57P01`) and transaction timeout (`25P04`) end the session without another
+object request. The fixture records one elapsed sample per case. The 25 ms
+probe cadence is a design parameter.
+
+Periodic client disconnect detection via `client_connection_check_interval`
+is a separate integration gate. Its timer can fire for a healthy connection,
+and PostgreSQL must inspect the socket and re-arm the timer. Processing
+that timer inside the Rust call would put PostgreSQL error handling on the
+Rust stack. The pending check is serviced at the next PostgreSQL interrupt
+boundary after the object wait. Catalog HTTP, scan planning and ANALYZE
+still rely on their existing provider deadlines while blocked. Managed TableAM
+has its own lifecycle qualification. Extend admission at those call sites with
+separate held-response tests. Keep publication sends under their existing
+one-shot authorization and reconciliation rules.
 
 Both FDW packages use a serial task list while parallel pinning is gated.
 The fork smoke advances the catalog ref after capturing a LOAD response.
