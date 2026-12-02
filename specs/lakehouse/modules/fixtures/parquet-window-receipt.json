@@ -274,7 +274,7 @@
     "sqlstate": "57014",
     "cancel_ms": 26.402,
     "held_signed": true,
-    "held_response_bytes": 235916,
+    "held_response_bytes": 235915,
     "rows_before_cancel": 0,
     "retry_rows": 1,
     "retry_digest": "19bd367c7d70da0a0b75638854d434f5a0aaa41a2ea9507080fd26db51b6a0ee",

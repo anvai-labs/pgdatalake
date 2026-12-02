@@ -322,6 +322,14 @@ A signed held response cancelled with SQLSTATE `57014`; same-backend
 retry returned the exact q9 result. See the [measurement receipt](modules/fixtures/parquet-window-receipt.json)
 for package hashes, query hashes, snapshot IDs and samples.
 
+Review found that a decoder could hold an 8 KiB header slice while
+its backing 1 MiB window was replaced. The header stream now holds an
+independent buffer of at most 8 KiB in growth mode. The lifetime test
+retains a header across the next body read and checks that the header
+does not share the window allocation. The stock and fork CI fixture
+pins a 4,096-row Trino-written Parquet table and checks the result,
+signed byte coverage and range count with growth off and on.
+
 The local request and byte gate passed. Keep window growth opt-in. The
 banked DuckDB 1.4.4 comparison on the same SF10 SQL and snapshot pins
 had a 3.532 s median at one thread and 1.110 s at eight, with 389 ranges

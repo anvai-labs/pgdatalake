@@ -21,9 +21,9 @@ import uuid
 from publication_fixture import sql
 
 
-def trino_command(statement):
+def trino_command(statement, *options):
     return ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
-           "trino", "--output-format", "TSV", "--execute", statement]
+           "trino", "--output-format", "TSV", *options, "--execute", statement]
 
 
 def trino(statement):
@@ -165,9 +165,9 @@ def check_aggregate_projection(db, pin):
     print(f"Aggregate projection at {pin}: only id; local qual and whole-row controls passed", flush=True)
 
 
-def scoped_transport_sql(db, pin, port, table):
+def scoped_transport_sql(db, pin, port, table, remote_table="events"):
     catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
-    prefix, _, enrolled = import_module("scoped-read-check").catalog_identity(db)
+    prefix, _, enrolled = import_module("scoped-read-check").catalog_identity(db, remote_table)
     metadata = enrolled["metadata"]
     return f"""
         CREATE SERVER transport_scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
@@ -177,7 +177,7 @@ def scoped_transport_sql(db, pin, port, table):
         CREATE USER MAPPING FOR CURRENT_USER SERVER transport_scoped OPTIONS
             (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
         CREATE FOREIGN TABLE {table} (id bigint) SERVER transport_scoped
-            OPTIONS (table '{db}.events', snapshot_id '{pin}');
+            OPTIONS (table '{db}.{remote_table}', snapshot_id '{pin}');
     """
 
 
@@ -287,6 +287,48 @@ def checked_parquet_ranges(requests):
                 union.append((lo, hi))
         coverage[path] = union
     return coverage, count, byte_count, sorted(whole)
+
+
+def check_demand_window(db):
+    # Fix page row counts so both packages exercise a continued body read.
+    table = f"iceberg.{db}.window_input"
+    insert = (f"INSERT INTO {table} SELECT x, lower(to_hex(sha256(to_utf8(CAST(x AS varchar))))) "
+              "FROM UNNEST(sequence(1, 4096)) t(x)")
+    trino(f"CREATE TABLE {table} (id bigint, payload varchar) WITH (format='PARQUET')")
+    try:
+        command = trino_command(insert, "--session", "iceberg.parquet_writer_batch_size=1024",
+                               "--session", "iceberg.parquet_writer_page_value_count=1024")
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=90)
+        _, _, enrolled = import_module("scoped-read-check").catalog_identity(db, "window_input")
+        pin = enrolled["metadata"]["current-snapshot-id"]
+        payloads = "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(1, 4097))
+        expected = hashlib.md5(payloads.encode()).hexdigest()
+        with observe_object_store() as (port, requests):
+            setup = scoped_transport_sql(db, pin, port, "window_rows", "window_input")
+            arms = []
+            for mode in ("off", "on"):
+                offset = len(requests)
+                result = sql(db, f"""
+                    BEGIN;
+                    {setup}
+                    ALTER FOREIGN TABLE window_rows ADD COLUMN payload text;
+                    SHOW lakehouse.read_window_growth;
+                    SET LOCAL lakehouse.read_window_growth = {mode};
+                    SET LOCAL lakehouse.cache_enabled = off;
+                    SET LOCAL lakehouse.read_coalescing = off;
+                    SELECT count(*), md5(string_agg(payload, '' ORDER BY id)) FROM window_rows;
+                    ROLLBACK;
+                """)
+                assert result.splitlines() == ["off", f"4096|{expected}"], result
+                arms.append(checked_parquet_ranges(requests[offset:]))
+        (before, off, off_bytes, whole_off), (after, on, on_bytes, whole_on) = arms
+        assert before == after and on_bytes <= off_bytes and not (whole_off or whole_on), arms
+        assert 0 < on < off, (on, off)
+        print(json.dumps({"case": "projected-window", "pin": str(pin), "rows": 4096,
+                          "md5": expected, "range_gets_off_on": [off, on],
+                          "parquet_bytes_off_on": [off_bytes, on_bytes]}), flush=True)
+    finally:
+        trino(f"DROP TABLE {table}")
 
 
 def check_coalesced_range_parity(db, pin, expected, *, limits=False):
@@ -662,6 +704,7 @@ def main():
             check_scan_measurement_settings(db)
             check_aggregate_projection(db, parent)
             check_read_transport_pool(db, parent)
+            check_demand_window(db)
             check_coalesced_range_parity(db, parent, [[10, 1], [20, 2], [20, 3], [30, 4]], limits=True)
             check_scan_abort_cleanup(db)
             for method in ("HEAD", "GET"):

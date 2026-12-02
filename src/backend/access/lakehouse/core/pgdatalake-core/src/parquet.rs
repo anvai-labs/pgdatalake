@@ -361,7 +361,14 @@ impl StdRead for RangedSeqRead {
         if self.buffer.is_empty() {
             self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
                 let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
-                self.reader.fill_window(self.pos..window_end, end)?
+                let bytes = self.reader.fill_window(self.pos..window_end, end)?;
+                // A page header stream can outlive a slot replacement by
+                // get_bytes. Retain at most its own small header buffer.
+                if self.reader.ahead.growth.get().is_some() {
+                    Bytes::copy_from_slice(&bytes)
+                } else {
+                    bytes
+                }
             } else {
                 // The chunk boundary clips speculation only. A reader
                 // remains a sequential view through the end of the file.
@@ -3609,6 +3616,41 @@ mod pos_delete_applicability_tests {
             assert_eq!(including_next.last().unwrap(), &(next..file_len));
         }
         assert_eq!(attempts, [10, 2]);
+    }
+
+    #[test]
+    fn live_page_header_does_not_pin_a_replaced_window() {
+        let end = 2 * PARQUET_WINDOW_CAP;
+        let fixture = RangeFixture::new(vec![42; end as usize]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let reader = RangedReader::new(&fixture.io, cache, "data", end);
+        reader.ahead.growth.set(()).unwrap();
+        reader
+            .ahead
+            .projected_chunks
+            .set(std::iter::once(0..end).collect())
+            .unwrap();
+
+        let mut pos = 0;
+        for body_len in [64 * 1024, 128 * 1024, 1_000_000] {
+            let mut header = reader.get_read(pos).unwrap();
+            header.read_exact(&mut [0; 4]).unwrap();
+            {
+                let windows = reader.ahead.windows.lock().unwrap();
+                let window = windows.chunks.back().unwrap().1.as_ref().unwrap();
+                assert!(
+                    window.bytes.is_unique(),
+                    "the live header still owns the speculative allocation"
+                );
+            }
+            // The page reader keeps this stream alive across get_bytes.
+            let body = reader.get_bytes(pos + 4, body_len).unwrap();
+            assert_eq!(body.len(), body_len);
+            let mut byte = [0];
+            header.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [42]);
+            pos += 4 + body_len as u64;
+        }
     }
 
     #[test]
