@@ -181,7 +181,8 @@ def scoped_transport_sql(db, pin, port, table):
     """
 
 
-def check_read_transport_pool(db, pin):
+@contextmanager
+def observe_object_store():
     requests = []
     s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
 
@@ -201,7 +202,9 @@ def check_read_transport_pool(db, pin):
                 response = conn.getresponse()
                 body = response.read()
                 requests.append((self.client_address, self.command, self.path,
-                                 self.headers.get("Range"), response.status, len(body)))
+                                 self.headers.get("Range"), response.status,
+                                 self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 "),
+                                 len(body)))
                 self.send_response(response.status)
                 for name, value in response.getheaders():
                     name_lower = name.lower()
@@ -224,20 +227,25 @@ def check_read_transport_pool(db, pin):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            result = sql(db, f"""
-                DO $$ BEGIN PERFORM lakehouse.version(); END $$;
-                SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
-                BEGIN;
-                {scoped_transport_sql(db, pin, server.server_port, 'transport_rows')}
-                SET LOCAL lakehouse.cache_enabled = off;
-                SELECT array_agg(id ORDER BY id) FROM transport_rows;
-                SET LOCAL lakehouse.transport_pool = on;
-                SELECT array_agg(id ORDER BY id) FROM transport_rows;
-                ROLLBACK;
-            """)
+            yield server.server_port, requests
         finally:
             server.shutdown()
             thread.join()
+
+
+def check_read_transport_pool(db, pin):
+    with observe_object_store() as (port, requests):
+        result = sql(db, f"""
+            DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+            SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
+            BEGIN;
+            {scoped_transport_sql(db, pin, port, 'transport_rows')}
+            SET LOCAL lakehouse.cache_enabled = off;
+            SELECT array_agg(id ORDER BY id) FROM transport_rows;
+            SET LOCAL lakehouse.transport_pool = on;
+            SELECT array_agg(id ORDER BY id) FROM transport_rows;
+            ROLLBACK;
+        """)
     assert result.splitlines() == ["off", "{10,20,20,30}", "{10,20,20,30}"], result
     midpoint = len(requests) // 2
     off, on = requests[:midpoint], requests[midpoint:]
@@ -250,8 +258,87 @@ def check_read_transport_pool(db, pin):
                       "rows": [10, 20, 20, 30]}), flush=True)
 
 
+def checked_parquet_ranges(requests):
+    coverage = {}
+    count = 0
+    byte_count = 0
+    whole = []
+    for _, method, path, byte_range, status, signed, length in requests:
+        assert signed, (method, path, status)
+        if method != "GET" or not path.partition("?")[0].endswith(".parquet"):
+            continue
+        if byte_range is None:
+            assert status == 200, (status, path)
+            whole.append((path, length))
+            continue
+        assert status == 206 and byte_range.startswith("bytes="), (status, byte_range)
+        lo, hi = map(int, byte_range.removeprefix("bytes=").split("-"))
+        assert length == hi - lo + 1, (byte_range, length)
+        coverage.setdefault(path, []).append((lo, hi + 1))
+        count += 1
+        byte_count += length
+
+    for path, intervals in coverage.items():
+        union = []
+        for lo, hi in sorted(intervals):
+            if union and lo <= union[-1][1]:
+                union[-1] = (union[-1][0], max(hi, union[-1][1]))
+            else:
+                union.append((lo, hi))
+        coverage[path] = union
+    return coverage, count, byte_count, sorted(whole)
+
+
+def check_coalesced_range_parity(db, pin, expected, *, limits=False):
+    table = "coalescing_rows"
+    full = f"SELECT jsonb_agg(jsonb_build_array(id, seq) ORDER BY seq) FROM {table}"
+    queries = {"full": (full, expected)}
+    if limits:
+        queries.update({
+            "limit0": (f"SELECT id, seq FROM {table} LIMIT 0", ""),
+            "limit1": (f"SELECT id, seq FROM {table} LIMIT 1", "10|1"),
+            "predicate": (full + " WHERE seq >= 2", expected[1:]),
+        })
+
+    with observe_object_store() as (port, requests):
+        setup = scoped_transport_sql(db, pin, port, table)
+        for cache in ("off", "on"):
+            for name, (query, result) in queries.items():
+                stats = []
+                for gate in ("off", "on"):
+                    start = len(requests)
+                    output = sql(db, f"""
+                        DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+                        BEGIN;
+                        {setup}
+                        ALTER FOREIGN TABLE {table} ADD COLUMN seq integer;
+                        SET LOCAL lakehouse.transport_pool = off;
+                        SET LOCAL lakehouse.cache_enabled = {cache};
+                        SET LOCAL lakehouse.read_coalescing = {gate};
+                        {query};
+                        ROLLBACK;
+                    """)
+                    actual = json.loads(output) if isinstance(result, list) else output
+                    assert actual == result, (name, cache, gate, actual, result)
+                    stats.append(checked_parquet_ranges(requests[start:]))
+                (off_coverage, off_gets, off_bytes, off_whole), (on_coverage, on_gets, on_bytes, on_whole) = stats
+                assert on_coverage == off_coverage and on_bytes == off_bytes, (name, cache, stats)
+                # The child pin additionally opens its position-delete Parquet object as a whole GET.
+                assert off_whole == on_whole and len(off_whole) == (0 if limits else 1), (name, cache, stats)
+                if name == "limit0":
+                    assert off_gets == on_gets == 0, stats
+                elif name == "full":
+                    assert 0 < on_gets < off_gets, stats
+                else:
+                    assert on_gets <= off_gets, (name, cache, stats)
+                print(json.dumps({"case": "coalescing-pinned-parity", "pin": str(pin), "query": name,
+                                  "cache": cache, "off_gets": off_gets, "on_gets": on_gets,
+                                  "range_bytes": on_bytes, "whole_parquet_gets": len(on_whole),
+                                  "result": result}), flush=True)
+
 def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
-                                 column_body=False, count_data_path=None, interrupt="cancel"):
+                                 column_body=False, count_data_path=None, interrupt="cancel",
+                                 coalesced=False):
     entered, release, expired = Event(), Event(), Event()
     requests, stalled = [], []
     parquet_data_ends = {}
@@ -261,6 +348,12 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
     query = f"SELECT count(*) FROM {table}" if count_data_path else (
         f"SELECT array_agg(id ORDER BY id) FROM {table}"
     )
+    expected = "3" if count_data_path else "{10,20,20,30}"
+    if coalesced:
+        case = "coalesced-body"
+        query = (f"SELECT array_agg(id ORDER BY id)::text || ':' || "
+                 f"array_agg(seq ORDER BY seq)::text FROM {table}")
+        expected = "{10,20,20,30}:{1,2,3,4}"
     fatal_state = {"terminate": "57P01", "transaction-timeout": "25P04"}.get(interrupt)
     timeout_sql = {
         "statement-timeout": "SET LOCAL statement_timeout = '2s';",
@@ -338,6 +431,9 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
                 setup = f"ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{server.server_port}');"
             else:
                 setup = scoped_transport_sql(db, pin, server.server_port, table)
+            if coalesced:
+                setup += (f"ALTER FOREIGN TABLE {table} ADD COLUMN seq integer;"
+                          "SET LOCAL lakehouse.read_coalescing = on;")
             if count_data_path:
                 explain = sql(db, f"BEGIN; {setup} EXPLAIN (FORMAT JSON) {query}; ROLLBACK;")
                 assert '"Lakehouse count": "resolved on demand"' in explain, explain
@@ -394,14 +490,16 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
                         retry_result = None
                     else:
                         assert psql.returncode == 0, stderr
-                        expected = "3" if count_data_path else "{10,20,20,30}"
                         assert stdout.splitlines() == [mode, str(pid), "57014", str(pid), expected], stdout
                         if not count_data_path:
                             assert cleanup_count == 1, stderr
                         if column_body:
                             assert "released FDW scan session and row reader during context reset" in stderr, stderr
                         assert retry and retry[0][0] != held[0] and retry[0][4], requests
-                        retry_result = 3 if count_data_path else [10, 20, 20, 30]
+                        retry_result = (
+                            {"id": [10, 20, 20, 30], "seq": [1, 2, 3, 4]} if coalesced
+                            else 3 if count_data_path else [10, 20, 20, 30]
+                        )
                 finally:
                     release.set()
                     if psql.poll() is None:
@@ -415,6 +513,7 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
                       "fresh_retry_socket": bool(retry), "context_reset_count": cleanup_count,
                       "elapsed_ms": round(elapsed_ms, 1), "stalled_requests": len(stalled),
                       "sqlstate": fatal_state or "57014", "retry_result": retry_result}), flush=True)
+    return held[3]
 
 
 @contextmanager
@@ -563,11 +662,17 @@ def main():
             check_scan_measurement_settings(db)
             check_aggregate_projection(db, parent)
             check_read_transport_pool(db, parent)
+            check_coalesced_range_parity(db, parent, [[10, 1], [20, 2], [20, 3], [30, 4]], limits=True)
             check_scan_abort_cleanup(db)
             for method in ("HEAD", "GET"):
                 for scoped_pool in (None, "off", "on"):
                     check_inflight_object_cancel(db, parent, method, scoped_pool)
-            check_inflight_object_cancel(db, parent, "GET", "on", column_body=True)
+            single = check_inflight_object_cancel(db, parent, "GET", "on", column_body=True)
+            merged = check_inflight_object_cancel(db, parent, "GET", "on", column_body=True,
+                                                    coalesced=True)
+            first_start, first_end = single.removeprefix("bytes=").split("-")
+            merged_start, merged_end = merged.removeprefix("bytes=").split("-")
+            assert first_start == merged_start and int(merged_end) > int(first_end), (single, merged)
             for interrupt in ("statement-timeout", "terminate", "transaction-timeout"):
                 check_inflight_object_cancel(db, parent, "HEAD", "on", interrupt=interrupt)
             # Keep the PG session and generic plan alive across a real external commit.
@@ -586,6 +691,7 @@ def main():
             assert reads.splitlines() == ["{10,20,20,30}", "4", "{10,20,30}", "3"], reads
             child = int(trino(history))
             assert child != parent
+            check_coalesced_range_parity(db, child, [[10, 1], [20, 2], [30, 4]])
             assert int(trino(f'SELECT count(*) FROM iceberg.{db}."events$files" WHERE content=1')) > 0
             data_paths = trino(f'SELECT file_path FROM iceberg.{db}."events$files" WHERE content=0').splitlines()
             assert len(data_paths) == 1, data_paths

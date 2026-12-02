@@ -208,6 +208,25 @@ These are historical pre-projection receipts. Compare new slices against a fresh
   retained as historical; the §4.1 numbers supersede it as the current
   judging baseline for slices C.2/D.
 
+The supplied dataserver3 SF1 handoff gives the following paired-shape
+reference for workload qualification. These are old-build observations
+from three samples per arm, with verified digests. Rerun the exact
+current package and pins when calculating C.2 deltas.
+
+| Query | 16-CPU bare median | 8-CPU shaped median range | Completed logical range reads / bytes |
+|---|---:|---:|---:|
+| q1 | 3.44 s | 3.84–3.97 s | 171 / 3.1 MB |
+| q9 | 67.97 s | 91.9–112.6 s | 4,628 / 85.8 MB |
+| q10 | 36.64 s | 40.5–43.1 s | 1,767 / 12.8 MB |
+
+The shaped measurements describe the designated local CPU-pressure
+profile. Real cloud instance and billing evidence remain separate.
+The existing read-ahead window advances within a projected chunk
+and then stops speculating at its end. C.2 joins exactly adjacent
+demands from the active decoder. First measure how often the admitted
+one-group shape occurs on q1/q9/q10 before using the range reductions
+to project end-to-end time or spend.
+
 ### q9 projection and repeated scans
 
 The pinned q9 plan at 419aab68d78 has 15 scalar InitPlans in the target
@@ -348,13 +367,34 @@ experiment can test whether larger groups qualify without full-chunk
 overfetch. Record the group-layout distribution on the workload before
 projecting q1/q9/q10 savings.
 
-An internal Rust adapter can discover demand and test the planner without a
-new C/FFI read-set ABI. Native PostgreSQL sees the session flag and the same
-scan API. Add an ABI only if a specific caller can prove information the
-Rust seam lacks, with explicit versioning, lifetime and parity review.
-The proposed control is `lakehouse.read_coalescing = off` by default in
-both packages. Capture its value once for the admitted execution and reuse
-it on rescan. The off case uses the existing reader path and counters.
+The confirmed pilot uses an internal Rust demand adapter. The C/FFI
+boundary adds a Boolean setting hook and keeps the scan ABI. The
+`lakehouse.read_coalescing` GUC defaults to off in both packages. Values
+are captured at scan admission and apply to the interruptible FDW path.
+Managed scan applicability requires its own cut and parity receipt.
+
+The implementation admits one row group with 1–1,024 rows and at most
+64 KiB of contiguous compressed demand. This is a compressed-range
+bound per admitted reader. PostgreSQL and Arrow decode memory, the
+block cache and simultaneous readers still need separate measurements.
+The admission proof requires the push decoder's first `NeedsData`
+set to match the validated projected chunks. An existing read-ahead
+window, a gap, a larger group, row-group pruning or ambiguous demand
+uses the ordinary reader.
+
+**C.2b local receipt.** Stock PG19 and the assertion fork each issued
+four versus three ranged GETs totaling 392 bytes at their fixed
+four-row fixture pin, with caching off and on. The union of byte ranges
+and exact `(id, seq)` pairs matched. `LIMIT 0` issued zero Parquet range
+GETs, and `LIMIT 1` and the selective predicate preserved their rows
+and byte coverage. At the position-delete pin both returned
+`[(10,1),(20,2),(30,4)]` and retained one separate delete-file GET.
+The signed held merged body canceled with `57014`, one context cleanup,
+and an exact retry on a fresh socket. The Rust fixture reduced four
+data ranges to one at 16,704 bytes and exercised a hidden equality key
+together with an absolute position delete. These are local correctness
+and request-shape receipts. Workload coverage and cost stay in §5.3.
+
 
 #### 5.2.2 Merge rules and lifetime
 
@@ -586,8 +626,8 @@ flowchart LR
 
 | Decision | Proposed disposition |
 |---|---|
-| C.2 GUC and defaults | Confirm `lakehouse.read_coalescing` with default off and zero gap. Record an independent explicit byte budget. |
-| Planned read sets | Confirm an internal Rust seam with existing C scan ABI for the first slice. Review a new FFI surface only if the demand-trace fixture proves it is needed. |
+| C.2 GUC and defaults | Confirmed `lakehouse.read_coalescing` defaults off, with zero gap and a 64 KiB compressed union cap in this slice. |
+| Planned read sets | Confirmed internal Rust demand handling and existing scan ABI, with a Boolean setting hook. Any planned read-set FFI needs its own review. |
 | Slice D index | Decide before implementation. A bounded in-memory, per-backend candidate index fits the first experiment. A catalog table adds durability and new cross-backend authorization and lifecycle requirements. Both require fresh provider proof per execution. |
 | SF10 generation | Approve after the SF1 C.2 receipt. Use exact pins and a recorded file and row-group layout. Hold SF100 spend for the shaped SF10 result. |
 
