@@ -481,14 +481,90 @@ wire attempts separate from completed storage operations. Include the
 eligible-file fraction and its share of baseline range traffic in the
 receipt. File counts and row weight alone cannot establish the savings.
 
-The first catalog summary for `store_sales` gives 2,880,404 records
-and eight data files. At least one file exceeds the C.2 limit. Even
-if the remaining seven qualify, this version can cover at most 7,168
-records, about 0.25% of that snapshot. This bound measures record
-coverage. Establish actual file and I/O coverage before projecting
-q9 speedup. If the admissible coverage is too narrow, run an exact
-gate-off/on parity smoke and take page-range demand or statement-local
-scan sharing through a separate correctness and request-count test.
+The independent PyIceberg manifest and PyArrow footer census resolved
+the ten captured pins. It matched 25 data files and their exact record
+totals to the capture. It opened 21 manifest inputs and two candidate
+Parquet footers. These counts describe FileIO inputs. Billable wire
+attempts need a separate recorder.
+
+All eight `store_sales` files hold 237,568–422,804 records each.
+The 35-row `reason` and 12-row `store` files are the only files
+within C.2's 1,024-row limit. q9's `reason` reference needs only
+`r_reason_sk`. The two q1 `store` columns are `s_store_sk` at
+`[4,153)` and `s_state` at `[3677,3755)`, with omitted bytes between
+them. The expected C.2 coverage for the shipped projections is zero
+on this captured layout. The q9 parity receipt confirmed the prediction
+for its two tables. q1 and q10 still need exact-package workload parity.
+
+The pinned `store_sales` footer census found eight row groups, one
+per file, spanning 237,568–422,804 rows per group. Neither offset
+nor column indexes are present for `ss_quantity`,
+`ss_ext_list_price` or `ss_net_profit` in any group. Start with the
+statement-local scan-sharing control for this layout. Hold the
+original SQL fixed for the reference. Compare a manually materialized
+projection with the same pins and independent numeric oracle, recording
+origin attempts and bytes, first-row latency, spill and full latency.
+Revisit an indexed page-demand path on a profile with verified coverage.
+Keep the C.2 and provider authorization contracts through both experiments.
+
+The independent q9 heap oracle loaded 2,880,404 projected fact rows and
+35 reason rows from the saved pins using PyIceberg. PostgreSQL evaluated
+the shipped SQL with its numeric types. The shipped SQL and a control
+that replaces 15 fact references with one materialized projection both
+returned one row with the same complete result digest, `54dacef2c4f1`
+(prefix). That verifies the control's result at these pins on heap.
+All three FDW arms matched the heap oracle.
+
+#### q9 sharing experiment
+
+Keep the shipped SQL and an explicit materialized control as separate
+arms. The control keeps the original CASE and AVG expressions and
+materializes the union of their projected fact columns. Reuse ends at
+statement teardown. Keep the existing stock FDW interface, binding and
+authorization on the input scan.
+
+Next, alternate the two shapes on the same backend with the same
+`work_mem`, cache setting and provider path. Record wire attempts,
+range bytes, temporary blocks, time to first row and full latency.
+Vary `work_mem` separately to quantify spill. A fewer-requests result
+with higher bytes or worse latency needs its own cost comparison.
+
+An automatic path needs a separate negative fixture. Give one CASE
+branch a provider failure or an effectful expression and show that the
+original query with an untaken branch completes without evaluating it.
+Add a highly selective reference for which separate predicate pruning
+beats reading the full projection. Require equivalent permissions,
+schema and delete plan across every shared reference. Prove those
+constraints before considering automatic execution or a managed cut.
+
+#### Measured q9 canary at the saved SF1 pins
+
+The reviewed `5f73bae4e28` package ran extension 1.27 against the ds3
+scoped Lakekeeper/Garage fixture in a private memory-backed cluster.
+The same backend ran each arm once in the order shown. Cache and
+transport pooling were off. Read profiling was on and `work_mem` was
+4 MiB. The result bag matched the independent heap oracle in every
+arm. Timing excludes EXPLAIN and counter reads.
+
+| Query and gate | Full latency, s | Logical HEAD | Whole GET | Range GET | Range bytes | Stream GET |
+|---|---:|---:|---:|---:|---:|---:|
+| Shipped, off | 71.712 | 81 | 47 | 4,628 | 85,781,225 | 16 |
+| Shipped, on | 71.007 | 81 | 47 | 4,628 | 85,781,225 | 16 |
+| Materialized control, off | 26.942 | 9 | 5 | 929 | 25,372,268 | 2 |
+
+The shipped arms also matched in whole and stream bytes. Materializing
+once cut logical range calls by 79.9% and their bytes by 70.4% in this
+canary. It is a query-level control within the FDW path. Each arm has
+one observation and a fixed execution order. The receipt has no wire
+attempts, spill totals, latency distribution or production cost result.
+Use it to choose the follow-up experiment. Keep C.2 default off.
+
+The package from the reviewed tree passed a checksum and PostgreSQL 20devel
+startup smoke in the private ds3 socket. Its C.2 GUC showed off, on and
+off across the default, explicit set and reset. This qualifies staging
+and configuration. q9 has a pinned FDW canary. The full workload
+comparison and independent wire accounting remain open.
+
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
 
