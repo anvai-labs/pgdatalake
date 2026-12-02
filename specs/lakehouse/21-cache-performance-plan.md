@@ -679,3 +679,34 @@ on the qualified deployment.
   single region, S3 Standard via Gateway endpoint, sweep-sized
   request volume per §10) — the §10/§13 tables ARE the pre-flight
   cost estimate for that run.
+
+
+### 14.4 First cross-server receipts (env=aiserver1-cross-network, 2026-12-01)
+
+Topology: pgdatalake compute (bare-metal aiserver1, r7g.4xl-shaped
+16c/125GB) ↔ Garage/lakekeeper on dataserver3 (192.168.1.89, garage
+published :19000, lakekeeper :8181) over the LAN (RTT 0.48ms avg).
+Setup notes: recorded `s3:9000` locations remap via the server's
+`s3_endpoint` option (`http://192.168.1.89:19000`); the ds3 Garage
+native key (GK8b...) must replace the CI fixture keys in the user
+mapping; full 27-table FT schema dumped from `smoke`.
+
+| statement (cross-network) | wall | HEAD | whole GET / bytes | range GET / bytes |
+|---|---|---|---|---|
+| count(date_dim) — metadata path | 0.35ms | 0 | 3 / 8.9KB | **0** |
+| sum(ss_ext_sales_price) store_sales | **6.74s** | 8 | 4 / 18.8KB | **325 / 10.19MB** |
+| q1 (full, 6 scans) | **3.47s** | 4 | 12 / 34.9KB | 171 / 3.1MB |
+
+Findings:
+- **q1 cross-network ≈ ds3-loopback** (3.47s vs 3.44s): the read-ahead
+  window pipelines range GETs, amortizing the 0.48ms RTT at these
+  sizes — network placement is NOT yet the binding constraint.
+- **Single-column full scans ARE round-trip bound cross-network**:
+  6,736ms / 325 GETs = ~20.7ms effective per GET (10.2MB would move in
+  ~0.1s). Same signature as ds3-local (4,628 × ~14.7ms ≈ 68s on q9).
+  Wall = GET_count × per-GET latency ⇒ **slice C.2 (coalescing) and
+  D (warm reuse) are the levers; pooling alone cannot fix serial
+  round trips.**
+- Per-object denial contract note: the 403 path was exercised
+  incidentally here (wrong credentials → AccessDenied surfaced as a
+  storage IO error) — the authorization boundary works cross-server.
