@@ -84,12 +84,21 @@ def upstream(address, method, path, headers):
 
 def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, object_requests, route):
     entered, release, expired = threading.Event(), threading.Event(), threading.Event()
+    object_requests_at_retry = []
 
     def hold(current_phase):
-        if current_phase == phase and not entered.is_set():
-            entered.set()
-            if not release.wait(5):
-                expired.set()
+        if entered.is_set():
+            if current_phase == "headers":
+                object_requests_at_retry.append(list(object_requests))
+                release.set()
+            return
+        if current_phase != phase:
+            return
+        entered.set()
+        # Expire before the four-second catalog deadline. PostgreSQL could
+        # otherwise report a pending cancel after the HTTP timeout.
+        if not release.wait(3):
+            expired.set()
 
     catalog_requests.clear()
     object_requests.clear()
@@ -129,6 +138,7 @@ def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, ob
             assert worker.returncode == 0 and "ERROR:  57014:" in stderr, stderr
             assert stdout.splitlines() == [pid, "57014", pid, expected], stdout
             assert catalog_requests == [("GET", route)] * 2, catalog_requests
+            assert object_requests_at_retry == [[]], object_requests_at_retry
         finally:
             release.set()
             state.pop("catalog_hold")

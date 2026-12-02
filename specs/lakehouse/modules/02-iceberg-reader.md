@@ -87,13 +87,14 @@ through a fresh authorized LOAD. The transport retains the direct route,
 byte limit, request deadline and typed lookup outcomes.
 
 The stock and fork scoped fixture holds headers during an ordinary scan and
-the body during COUNT. Each cancellation returns `57014`. Both queries
-recover their original pinned answer after a savepoint rollback on the same
-backend. Object-store metadata, manifests and eager delete planning still
-use their provider deadlines during startup. Unscoped catalog reads, remote
-planner estimates, ANALYZE and managed TableAM retain separate lifecycle
-gates. Keep publication sends under their existing one-shot authorization
-and reconciliation rules.
+the body during COUNT. Each cancellation returns `57014` and the retry starts
+before the provider deadline with zero object requests from the cancelled
+attempt. Both queries recover their original pinned answer after a savepoint
+rollback on the same backend. Object-store metadata, manifests and eager
+delete planning still use their provider deadlines during startup. Unscoped
+catalog reads, remote planner estimates, ANALYZE and managed TableAM retain
+separate lifecycle gates. Keep publication sends under their existing
+one-shot authorization and reconciliation rules.
 
 Both FDW packages use a serial task list while parallel pinning is gated.
 The fork smoke advances the catalog ref after capturing a LOAD response.
