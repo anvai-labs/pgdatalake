@@ -31,7 +31,12 @@ flowchart LR
     Shape --> Requalify["Stock PG19 · pinned q9 and q10 PASS<br/>q1 grouped PASS · shipped timeout"]
     Requalify --> StockLoad["Stock repeated load and tail latency<br/>OPEN"]
     SF10 --> Duck["DuckDB · same SQL and exact pins<br/>Measured range and latency gap"]
-    Duck --> Scale["M4 · q9 range planning and q10 spill<br/>NEXT · before SF100 sizing"]
+    Duck --> Trace["Native range attribution<br/>NEXT · pinned wire and decoder counts"]
+    Trace --> Windows["Demand-grown projected windows<br/>NEXT · stock + fork, bytes bounded"]
+    Windows --> Parity["Serial parity → 8-CPU parity<br/>OPEN · exact-pin and latency gates"]
+    Duck --> Join["q10 plan estimates and spill<br/>OPEN · independent work memory sweep"]
+    Join --> Parity
+    Parity --> Scale["SF100 sizing and wider query coverage<br/>LATER"]
 
     Read --> Hosted["M1 · External TLS, rotation and isolation<br/>Deployment gate"]
     Core --> Managed["M2 · Managed append fixture<br/>LOCAL EVIDENCE"]
@@ -45,8 +50,8 @@ flowchart LR
     classDef critical fill:#fef3c7,stroke:#a16207,color:#432607,stroke-width:2px
     classDef gated fill:#e0f2fe,stroke:#0369a1,color:#112a3d
     class Core,Read,C2,Runner,Pins,Census,Package,Oracle,SF1,Decision,Next,Shape,Filter,Guard,Requalify,SF10Setup,SF10,Duck merged
-    class Scale,FilterRepeat critical
-    class StockLoad,Hosted,Managed,Retain,Preview,D0,Reuse,More gated
+    class Trace,Windows,Join,Parity,FilterRepeat critical
+    class StockLoad,Scale,Hosted,Managed,Retain,Preview,D0,Reuse,More gated
 ```
 
 The exact-package q1/q9/q10 gate parity passed at the saved pins.
@@ -66,8 +71,11 @@ The small owned REST/S3 fixture retained both fact pins after a
 restart and three stock sessions spilled 405 MiB to ext4. The matched
 stock SF1/SF10 run qualified the single-session controls across
 ten sealed pins per scale. Reason-gated q9 medians were 3.47 s at SF1 and
-38.31 s at SF10. The SF10 q10 plan and spill profile
-now gates the next sizing decision.
+38.31 s at SF10. The DuckDB prefetch ablation and footer census
+put demand-grown windows inside each projected chunk on the
+critical path. The q10 plan and work-memory sweep can run in
+parallel. Serial parity and then eight-CPU parity are proposed
+gates. [Native parity path](21-cache-performance-plan.md#137-what-the-duckdb-reader-did-well-and-the-native-parity-path)
 Hosted pilot and managed preview have independent release gates. The
 foundation audit preserves the original schedule assumptions. [Release gates](modules/08a-core-release-gates.md)
 · [Historical schedule](20-foundation-audit.md#gantt-planning-view)

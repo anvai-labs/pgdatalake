@@ -1380,6 +1380,102 @@ under the same cgroup before attributing its spill gap to the engine.
 Tail latency and cold-cache throughput have separate gates.
 
 
+### 13.7 What the DuckDB reader did well and the native parity path
+
+#### Evidence from the pinned profile
+
+DuckDB 1.4.4 plans reads from the surviving row group's projected
+compressed column spans. Its file transport registers requested ranges
+before fetching and can merge nearby ranges. Its Parquet reader can
+defer payload columns on filtered scans and sometimes read a whole
+group for a dense projection. For remote prefetch it gives buffering
+ownership to the Parquet reader using direct I/O. The reader serves
+vectors to operators and uses selection vectors to avoid decoding
+output values for rejected rows. [Parquet reader at v1.4.4](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp)
+· [Read-ahead transport at v1.4.4](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/thrift_tools.hpp)
+· [Execution format](https://duckdb.org/docs/current/internals/vector)
+
+On the saved SF10 pins, the DuckDB Parquet-prefetch setting changed
+the end-to-end I/O profile with the same query and eight threads.
+Turning the setting off also changes lower-level HTTP buffering
+because the Parquet reader stops requesting direct I/O. The receipt
+measures that combined switch.
+
+| Query | Prefetch | Samples | Client seconds | Ranged reads | Ranged bytes |
+|---|---|---:|---:|---:|---:|
+| q9 reason-gated | On | 3 | 1.07 median | 389 | 263,240,193 |
+| q9 reason-gated | Off | 3 | 16.13 median | 4,726 | 4,285,332,890 |
+| q1 grouped | On | 1 | 0.54 | 133 | 50,524,551 |
+| q1 grouped | Off | 1 | 3.61 | 724 | 921,976,169 |
+
+Exact q1 result bags and the q9 decimal-reference tolerance passed
+in every arm. The DuckDB profile for shipped q10 returned the exact
+100 rows and showed date predicates at the scan plus inner, mark
+and right semi hash joins. It recorded no temp spill. This evidence
+supports checking early cardinality reduction, repeated join work
+and memory budgets on PG19. The PG19 comparison sets
+`work_mem = 4 MiB` and the DuckDB run has a 12 GiB engine memory
+limit within the same outer cap.
+
+The native Parquet sequential reader uses an 8 KiB read-ahead window
+clipped to the projected column chunk. It retains one shared last
+window per file reader. The existing opt-in coalescer requires one
+small row group, an adjacent projected union, and exact first-batch
+decoder demand. Increasing the small-file gate alone has no measured
+coverage gain on these q9 facts. [Native reader](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+· [Current coalescer](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/coalescing.rs)
+
+The SF10 fact footer census found 330 projected chunks across 110
+row groups in 55 files, covering 261,434,152 compressed bytes.
+Zero-gap merging within each row group changed none of the projected
+window counts. Static full-chunk coverage requires 1,099 windows
+at 256 KiB, 659 at 512 KiB and 439 at 1 MiB. This is a geometry
+calculation for fact data. Decoder page reads, catalogs, manifests,
+footers, retries and the reason input have separate work. For example,
+static 8 KiB coverage gives 32,026 fact windows while the observed
+native path issued 9,453 total ranges. Use the census to select
+sweep points. Measure actual calls to compare variants.
+
+#### Native dependency order
+
+| Priority and owner | Boundary and implementation slice | First red and acceptance evidence |
+|---|---|---|
+| 1. Rust reader and benchmark harness | Attribute wire calls to catalog, manifest, footer, delete and data reads. Split data requests by decoder exact reads, sequential window fills and overlapping rereads. Record request size distribution, bytes, first row, full runtime, decode time and live bytes. Use the same exact pins and bounded observation relay for both engines. | A fragmented reader fixture must expose repeated small reads separately from exact reads and retries. Run guarded q9, selective q1 and a cold LIMIT on stock PG19. Reject overlapping or double-counted counters. |
+| 2. Rust Parquet reader | Prototype demand-grown windows inside the current, authorized projected chunk using the existing decoder and storage handle. Keep the normal first batch demand boundary. Sweep 64, 256, 512 and 1,024 KiB behind a default-off experiment. Keep one buffering owner and bound compressed bytes per active scan and backend. Retain the existing scoped range validation and ABI. | Reproduce the pinned large-group q9 range count first. Scan exact projected bytes and preserve cold LIMIT, rescan, partial-read, range mismatch, cancellation, expiry and sibling-scope outcomes. Test decoded ordinals and delete visibility, including hidden equality keys. Validate stock and fork independently. |
+| 3. Rust scan scheduler | If per-chunk windows leave request or latency gaps, group only provably demanded ranges. Admit gap bytes through an explicit overfetch budget. Prefer filter keys first for selective scans. Once the serial path is stable, overlap a bounded set of independent reads under the same snapshot, credential scope and byte budget. | Read an empty selection with a denied payload range. Preserve no-payload behavior. Verify cancellation drains in-flight ownership, signed retry stays pinned, and LIMIT keeps its first-batch budget. Measure one reader and three simultaneous readers before adding workers. |
+| Parallel. PostgreSQL planner and executor | Explain q10 at fixed pins. Compare current estimates with pin-scoped statistics, then sweep work memory within the same cgroup. Measure join rows and loops, temp bytes, peak memory and first row. Consider batch aggregates for a proven expression subset after profiling the residual CPU cost. | Reproduce the q10 spill and all exact result rows at 4 MiB. Control for plan shape and independent query memory. Keep the q9 inner-CASE error and role-equivalence fixtures as admission tests for any automatic rewrite. |
+| After the serial receipt. FDW and managed read integration | Reuse the same Rust read path. Qualify a shared immutable pinned task list and bounded scanner parallelism separately for stock and fork. Managed readers prove the compatible cut, deletes and retained overlay independently before using the changed read policy. | Worker startup after a catalog advance must preserve the leader's exact pin with each task consumed once. Compare exact result bags and failure order in the managed cut. Qualify recovery, cancellation and memory with load. |
+
+#### Proposed goals and promotion gates
+
+1. The first q9 prototype targets **at most 1,000 SF10 range
+   attempts**, at most **1.05× baseline ranged bytes**, and a lower
+   five-pair median on the same profile. These are proposed exit targets.
+   Keep the selective q1 byte count within its own 5% budget and
+   enforce the existing cold LIMIT and refusal contracts. Record
+   overfetch separately from required compressed bytes.
+2. Establish serial parity first, using the measured DuckDB
+   one-thread q9 median of **3.53 s** as a reference. Then compare
+   under the full eight-CPU cap, where the eight-thread reference
+   was **1.11 s**. Remeasure both engines with the accepted
+   instrumentation and comparable setup accounting. Publish ready
+   query and connection-to-result measurements separately. Include
+   each engine's binding and authorization work in the latter.
+3. A meet claim requires accepted q1/q9/q10 result bags and no higher
+   median in the stated lane. A beat claim targets at least 10% lower
+   median and comparable or better p95, throughput and cost per
+   successful query at the same resource limits. Collect the full
+   sample count for tails after the candidate is stable. The stock
+   PG numeric result remains exact. Float comparisons document their
+   own tolerances. Record origin requests, transferred bytes,
+   peak memory, temp bytes, queue time and failures alongside latency.
+4. Qualify the representative grouped, selective and join workloads,
+   then use the mainline 99-query harness from #115/#116 for the
+   broader coverage gate. Count failures and timeouts. Keep the
+   selective, authorization and managed-visibility gates through
+   promotion. Advance SF100 sizing after the SF10 q9 request and
+   q10 spill experiments, using the measured competitive profile.
+
 ## 14. Emulation-first doctrine (aiserver1/ds3 -> AWS audit)
 
 **Binding policy**: all trial, error, tuning and A/B measurement runs

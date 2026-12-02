@@ -356,6 +356,19 @@ accept identical credentials; the compose fixture stack (CI-fast tier)
 remains SeaweedFS until the compose-swap slice lands.
 
 
+### 6.6 Use measured physical work before selecting join or scan shapes
+
+The pinned DuckDB comparison exposed a large q9 request-granularity
+gap on almost the same compressed bytes. Model required bytes,
+range attempts, overfetch, and per-request wait independently.
+The first native slice measures these costs within our existing
+Rust reader. PostgreSQL keeps its join and aggregate semantics.
+For q10, isolate estimates and operator memory under the same
+reader cgroup before choosing a future path. The measured DuckDB
+plan is a comparison input for profiling these cases. A larger
+logical relation alone cannot determine the cheaper physical plan.
+[Parity path and qualification](21-cache-performance-plan.md#137-what-the-duckdb-reader-did-well-and-the-native-parity-path)
+
 ## 7. Exit criteria per layer
 
 | Layer | Exit receipt |
