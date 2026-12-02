@@ -23,10 +23,11 @@ flowchart LR
     SF1 --> Decision["C.2 · same reads on this layout<br/>Keep default off"]
     Decision --> Next["q9 repeated pairs · 931 vs 4,644 range attempts<br/>DONE · 85 MiB tmpfs spill"]
     Next --> Shape["Shaped SF1 · ext4 spill + 3-session burst<br/>DONE · scoped fork"]
-    Shape --> Filter["q9 filtered aggregate · 931 ranges / zero spill<br/>ONE pinned smoke"]
-    Filter --> FilterRepeat["Repeat and test refusal ordering<br/>Before any automatic rewrite"]
-    Filter --> SF10["SF10 shape and concurrency trial<br/>OPEN · eligible pins and capacity"]
-    Shape --> Requalify["Stock PG19 · pinned parity and latency<br/>Separate release evidence"]
+    Shape --> Filter["q9 filtered aggregate · 5 pairs and 3 paired bursts<br/>DONE · eager read changes refusal order"]
+    Filter --> Guard["Reason-gated SQL · pinned smoke<br/>PASS · no Parquet on empty reason"]
+    Guard --> FilterRepeat["Branch demand, selective work and role equivalence<br/>Before any automatic rewrite"]
+    Guard --> SF10["SF10 shape and concurrency trial<br/>OPEN · eligible pins and capacity"]
+    Shape --> Requalify["Stock PG19 package smoke passed<br/>Pinned workload qualification open"]
     SF10 --> Scale["M4 · Cost, sizing and provider audit<br/>LATER"]
 
     Read --> Hosted["M1 · External TLS, rotation and isolation<br/>Deployment gate"]
@@ -40,7 +41,7 @@ flowchart LR
     classDef merged fill:#dcfce7,stroke:#166534,color:#132f20
     classDef critical fill:#fef3c7,stroke:#a16207,color:#432607,stroke-width:2px
     classDef gated fill:#e0f2fe,stroke:#0369a1,color:#112a3d
-    class Core,Read,C2,Runner,Pins,Census,Package,Oracle,SF1,Decision,Next,Shape,Filter merged
+    class Core,Read,C2,Runner,Pins,Census,Package,Oracle,SF1,Decision,Next,Shape,Filter,Guard merged
     class SF10,FilterRepeat critical
     class Requalify,Scale,Hosted,Managed,Retain,Preview,D0,Reuse,More gated
 ```
@@ -52,9 +53,11 @@ then cut observed range attempts from 4,644 to 931 and created one
 85 MiB temp file per control execution. The shaped SF1 run repeated
 the comparison on ext4 at eight logical CPUs. q9 medians were 72.9 s
 shipped and 28.3 s materialized. Both three-session bursts matched
-the oracle and retained their per-query request counts. A separate
-filtered-aggregate smoke had 931 range attempts and zero temp files.
-Repeat that arm and qualify SF10 pins and spill capacity separately.
+the oracle and retained their per-query request counts. The repeated
+filtered aggregate ran at 24.82 s median with 931 range attempts
+and zero spill. Its Parquet refusal on an empty reason blocks a
+transparent rewrite. The reason-gated SQL passed that pinned
+case. SF10 still needs qualified pins and spill capacity.
 Hosted pilot and managed preview have independent release gates. The
 foundation audit preserves the original schedule assumptions. [Release gates](modules/08a-core-release-gates.md)
 · [Historical schedule](20-foundation-audit.md#gantt-planning-view)

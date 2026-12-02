@@ -702,7 +702,10 @@ source manifest excludes that module. Qualify stock timings with
 their own SQL shapes and release artifact before using them for a
 pilot latency target. The stock install script also omits the
 fork SQL counters, so use the independent HTTP recorder for a
-cross-build request comparison.
+cross-build request comparison. The local stock 19.0 package loaded
+extension 1.0-fdw in a private socket, defaulted coalescing off,
+accepted an explicit enable and confirmed the absence of the fork's
+origin-stats SQL function. The saved-pin stock workload stays open.
 
 For SF10, prefer an existing qualified pin set. The ds3 smoke
 database inventory on this run contained only SF1 attachments.
@@ -770,6 +773,78 @@ cluster, one sample and a different trial order. The new control is
 the next candidate for repeated q9 comparison. The result does not
 qualify automatic rewriting, provider refusal order or concurrent
 performance of the filtered form.
+
+
+#### Separate scan admission from Parquet demand
+
+The shaped fork test injected HTTP 403 on one fact-only loopback
+relay. The relay kept the reason attachment and pinned catalog routes
+unchanged. With all fact object reads refused, both shipped and
+filtered q9 failed with `08000` at scan startup, even for an empty
+reason predicate. Each received one refused fact GET. This agrees
+with the ordinary FDW's session open in `BeginForeignScan`.
+
+The second fault allowed fact metadata and manifests and refused
+only Parquet object requests. The test independently verified no
+reason row at `r_reason_sk = -1` at the saved reason pin.
+
+| SQL arm under the Parquet-only fault | Outcome | Whole fact metadata GETs | Ranged fact metadata GETs | Refused Parquet HEADs |
+|---|---|---:|---:|---:|
+| Shipped q9, no matching reason | Zero rows | 45 | 15 | 0 |
+| Filtered aggregate, no matching reason | `58030` | 3 | 1 | 1 |
+| Shipped q9, matching reason | `58030` | 45 | 15 | 1 |
+
+These are deliberately different failure outcomes. The original
+initializes its fact scans, then skips their Parquet reads when
+the reason predicate is empty. The observed plan put the aggregate on the outer side of the join.
+It attempted the fact read before applying the reason predicate. Keep
+the eager filtered aggregate as explicit SQL. A candidate that
+preserves demand needs a separate proof for the outer reason
+gate, and the CASE branches, effective permissions and selective
+work controls still apply.
+
+A local SQL control places one aggregate array in a scalar subquery
+on the qualifying reason projection. A materialized CTE carries
+that narrow projection for array expansion. The local fixture
+matched duplicates, nulls and empty inputs, and passed an empty
+reason case with an effectful fact expression. The CTE contains
+reason results and leaves fact aggregation in PostgreSQL.
+
+
+#### Repeated filtered and materialized q9 comparison
+
+Five single-session pairs alternated order. Three paired bursts
+started three independent sessions per arm. The scope was the
+reviewed fork, the same two pins, eight logical CPUs, a 16 GiB cap,
+zero swap and 4 MiB work memory. All 28 executions matched the
+independent oracle. Each made 931 range attempts and consumed
+25,373,857 ranged response bytes.
+
+| Explicit SQL | Median of five single runs | Single range | Three-session burst range | Queries per minute across bursts | Ext4 spill per execution |
+|---|---:|---:|---:|---:|---:|
+| Materialized fact projection | 29.95 s | 29.77–30.03 s | 32.36–32.64 s | 5.53 | 85.0 MiB |
+| Eager filtered aggregate | 24.82 s | 24.64–25.19 s | 26.90–27.37 s | 6.65 | 0.0 MiB |
+
+The same cgroup contained PostgreSQL and the client and relays.
+Burst throughput divides nine completed queries by summed burst
+windows per arm. The local timing samples leave tail percentiles
+open. Temp files come from the isolated ext4 tablespace log and
+PostgreSQL counters.
+
+#### Reason-gated SQL smoke
+
+On the same pins and shape, the explicit reason-gated control
+returned the independent one-row result in 24.62 seconds.
+It made 931 range attempts with 25,373,857 ranged response bytes and
+zero temp files. The plan opened one fact scan and one reason scan.
+With Parquet denied and no matching reason, it returned zero rows
+after 3 whole and 1 ranged fact metadata GETs
+and issued no Parquet request. The matching-reason positive control
+reached Parquet and failed with `58030`, confirming the fault route.
+This is a single matching input and a single empty-reason fault
+case. Fixed query shapes can carry this guard explicitly. Extending
+it to automatic sharing still requires branch-demand, selective-work
+and permission-equivalence tests.
 
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review

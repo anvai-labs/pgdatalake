@@ -116,6 +116,15 @@ mixed snapshots in this same cursor. Before deferring ordinary admission,
 preserve the authorized pin across matching scans, including an explicit
 no-snapshot observation, and qualify the result across portal suspension.
 
+Startup admission and Parquet demand have separate failure boundaries.
+The pinned q9 fixture returned zero rows with no fact Parquet requests
+when the reason predicate was empty. Its initialized scans still read
+fact metadata. A fact metadata refusal failed startup with `08000`.
+With metadata allowed, the eager filtered-aggregate SQL attempted a
+Parquet read on the empty-reason case and failed with `58030`.
+Any automatic sharing must preserve both boundaries. [Refusal-order
+receipt](../21-cache-performance-plan.md#separate-scan-admission-from-parquet-demand)
+
 ## Foreign-table statistics from live rows
 
 The existing FDW ANALYZE is the first producer of planner cardinality.
