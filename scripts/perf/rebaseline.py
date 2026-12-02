@@ -20,7 +20,9 @@ import statistics
 import sys
 import time
 
-import psycopg2
+# psycopg2 imports lazily inside main(): the docs-sentinel job imports
+# this module in a minimal environment without the driver, and a
+# module-level import breaks module discovery there.
 
 QUERIES = {"q1": "query1.sql", "q9": "query9.sql", "q10": "query10.sql"}
 
@@ -30,6 +32,8 @@ def main():
     samples = int(os.environ.get("SAMPLES", "3"))
     qdir = os.environ.get("QUERY_DIR", "scripts/perf/tpcds/queries")
     which = sys.argv[1:] or list(QUERIES)
+
+    import psycopg2
 
     conn = psycopg2.connect(dsn)
     conn.autocommit = True
