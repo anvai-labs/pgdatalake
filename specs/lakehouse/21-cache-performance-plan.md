@@ -925,3 +925,28 @@ queries (q95/q54/q28 class) scale ~linearly in GET count — without
 slice C.2 an SF10 sweep multiplies the request storm ~10x; with C.2
 the extrapolation (§13) holds. Everything else (93 statements) is
 receipt-clean and projects linearly.
+
+
+### 15.5 Correction from the C.2 red-test evidence (2026-12-02)
+
+The pre-#114 receipts (q9 4,628 GETs; q95 110,471 GETs / 1.05GB) were
+measured on binaries WITHOUT the per-row-group-span coalescing that
+#114/#118 landed in the ordinary reader. The C.2 red test shows the
+CURRENT head already coalesces to one ranged GET per row-group
+projected SPAN (a 2-RG x 2-col file: 4 chunk-exact GETs gate-off —
+wait, gate-off and gate-on are IDENTICAL: 4 GETs / 24,620 bytes both
+arms, digests equal). The walk stops at the ~22-byte row-group
+boundary GAP (zero-gap rule). Consequences:
+
+1. The historical GET counts (q9 4,628; q95 110,471) are
+   PRE-coalescing measurements — do not project from them. Re-measure
+   q9/q95 GET counts on the current head before any cost claims.
+2. The remaining GET-count lever is the GAP-THRESHOLD sweep (§5.2):
+   gap-tolerant fetches trade ~tens of bytes per row-group boundary
+   for one fewer ranged GET per boundary. The red test
+   (coalescing_merges_adjacent_chunks_across_row_groups_gate_on) stays
+   red as the TDD marker for that slice.
+3. The placement falsification (§14.4) is UNAFFECTED: per-GET pipeline
+   overhead remains the bottleneck at every placement; fewer GETs is
+   still the lever, just from a lower base than the historical
+   receipts suggest.
