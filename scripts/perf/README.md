@@ -81,6 +81,11 @@ any benchmarks.
    sorts compact UTF-8 JSON row arrays, retaining duplicate lines, and hashes
    all lines with newline terminators. Numeric values use a `{"numeric":"…"}`
    tag and normalize scale and signed zero.
+   Preserve PostgreSQL numeric precision in the reference result. For example,
+   q9 averages fixed-scale decimals. If the reference engine rounds that
+   average differently, materialize the pinned inputs independently and
+   evaluate the shipped SQL over a PostgreSQL heap oracle. Use exact numeric
+   values in the digest.
 3. Run the driver with the pinned attachments and independently captured
    oracle. Supply the source revision and package digest from the artifact
    under test. Use a non-secret configuration label with build type, fixture,
@@ -90,7 +95,8 @@ any benchmarks.
 python3 scripts/perf/lakehouse_perf.py --suite tpcds \
     --fixture-schema pinned_bench --oracle oracle.json --receipt receipt.json \
     --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
-    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" --samples 5
+    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
 ```
 
 The driver checks each attachment and the byte hash of each query before
