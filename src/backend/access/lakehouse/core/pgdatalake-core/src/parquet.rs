@@ -19,6 +19,8 @@ use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
 use crate::storage::{StorageError, StorageIo};
 
+mod coalescing;
+
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
 // and fetch just the missing prefix or suffix.
@@ -1148,6 +1150,7 @@ impl ParquetRows {
             ProjectionMask::roots(builder.parquet_schema(), read_field_indices.iter().copied());
         let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
         let _ = ranged.ahead.projected_chunks.set(chunks);
+        let coalescing_projection = io.read_coalescing.then(|| proj_mask.clone());
         let builder = builder.with_projection(proj_mask);
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
@@ -1201,9 +1204,30 @@ impl ParquetRows {
 
         // P0b3: the reader is stored LAZILY — row groups decode on demand
         // as the consumer walks rows (early termination skips the rest).
-        let reader = builder
-            .build()
-            .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
+        let coalesced = coalescing_projection
+            .filter(|_| row_groups_pruned == 0)
+            .and_then(|mask| {
+                coalescing::CoalescedRead::prepare(
+                    &ranged,
+                    builder.metadata(),
+                    mask,
+                    binding.is_some(),
+                )
+            });
+        let batches: Box<dyn Iterator<Item = arrow::record_batch::RecordBatch> + Send> =
+            if let Some(read) = coalesced {
+                Box::new(std::iter::once_with(move || {
+                    read.read(&ranged)
+                        .unwrap_or_else(|e| panic!("lakehouse: coalesced parquet decode: {e}"))
+                }))
+            } else {
+                let reader = builder
+                    .build()
+                    .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
+                Box::new(reader.map(|batch| {
+                    batch.unwrap_or_else(|e| panic!("lakehouse: parquet decode mid-scan: {e}"))
+                }))
+            };
 
         // A ProjectionMask SELECTS columns, it does not reorder them:
         // masked batches hold the selected set in FILE order. Position of
@@ -1258,11 +1282,7 @@ impl ParquetRows {
             .collect();
         Ok(Self {
             num_rows_in_current: 0,
-            batches: Box::new(
-                reader.map(|b| {
-                    b.unwrap_or_else(|e| panic!("lakehouse: parquet decode mid-scan: {e}"))
-                }),
-            ),
+            batches,
             current: None,
             row: 0,
             column_names,
@@ -3064,6 +3084,308 @@ mod pos_delete_applicability_tests {
             data_ranges.len(),
             projected.len()
         );
+    }
+
+    // Compare demand exposed up front by the locked Arrow push decoder
+    // with bytes actually consumed by the current synchronous reader.
+    #[test]
+    fn push_decoder_range_demand_for_first_batch() {
+        use arrow::array::Int64Array;
+        use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+        use parquet::file::properties::WriterProperties;
+        use parquet::DecodeResult;
+
+        for group_rows in [1024, 4096] {
+            let n = group_rows * 3;
+            let values = 0..i64::try_from(n).unwrap();
+            let column = |offset| -> arrow::array::ArrayRef {
+                std::sync::Arc::new(Int64Array::from_iter_values(
+                    values.clone().map(|v| v + offset),
+                ))
+            };
+            let batch = arrow::record_batch::RecordBatch::try_from_iter([
+                ("id", column(0)),
+                ("score", column(10)),
+                ("other", column(20)),
+            ])
+            .unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(group_rows))
+                .set_data_page_row_count_limit(128)
+                .set_write_batch_size(128)
+                .set_dictionary_enabled(false)
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            let data = Bytes::from(writer.into_inner().unwrap());
+            let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+            let metadata = reader.metadata().clone();
+            assert_eq!(metadata.num_row_groups(), 3);
+            let first_group = metadata.row_group(0);
+            let ranges_for = |columns: [usize; 2]| {
+                columns.map(|i| {
+                    let (start, len) = first_group.column(i).byte_range();
+                    start..start + len
+                })
+            };
+            let fixture = RangeFixture::new(data.to_vec());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            for columns in [[0, 1], [0, 2]] {
+                let names = columns.map(|i| batch.schema().field(i).name().clone());
+                let mut current = ParquetRows::open_internal(
+                    &fixture.io,
+                    "data",
+                    &[&names[0], &names[1]],
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let after_footer = fixture.ranges().len();
+                let offset = if columns[1] == 1 { 10 } else { 20 };
+                for row in 0..1024 {
+                    assert!(current.next());
+                    assert_eq!(current.value(0), CellValue::Int64(row));
+                    assert_eq!(current.value(1), CellValue::Int64(row + offset));
+                }
+                drop(current);
+                let wire = fixture.ranges();
+                let first_batch_reads = &wire[after_footer..];
+
+                // The adapter receives already-parsed footer metadata. Count
+                // data ranges separately from opening the file in both paths.
+                let mask = ProjectionMask::roots(reader.parquet_schema(), columns);
+                let mut push = ParquetPushDecoderBuilder::try_new_decoder(metadata.clone())
+                    .unwrap()
+                    .with_projection(mask)
+                    .build()
+                    .unwrap();
+                let DecodeResult::NeedsData(due) = push.try_decode().unwrap() else {
+                    panic!("expected a demand set before the first batch");
+                };
+                let expected = ranges_for(columns);
+                assert_eq!(due, expected);
+                let adjacent = due[0].end == due[1].start;
+                assert_eq!(adjacent, columns[1] == 1);
+                assert!(first_batch_reads.iter().all(|r| expected
+                    .iter()
+                    .any(|span| span.start <= r.start as u64 && r.end as u64 <= span.end)));
+                let candidate = RangedReader::new(&fixture.io, cache, "data", data.len() as u64);
+                let bytes = due
+                    .iter()
+                    .map(|range| Bytes::from(candidate.fetch(range.clone()).unwrap()))
+                    .collect();
+                push.push_ranges(due.clone(), bytes).unwrap();
+                let DecodeResult::Data(first) = push.try_decode().unwrap() else {
+                    panic!("expected the first batch after supplying the demand set");
+                };
+                assert_eq!(first.num_rows(), 1024);
+                for (index, source) in columns.into_iter().enumerate() {
+                    let actual = first
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let want = batch
+                        .column(source)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    assert_eq!(actual.values().as_ref(), &want.values()[..1024]);
+                }
+                let actual: usize = first_batch_reads.iter().map(std::ops::Range::len).sum();
+                let proposed: u64 = due.iter().map(|r| r.end - r.start).sum();
+                if group_rows == 1024 {
+                    assert_eq!(proposed, u64::try_from(actual).unwrap());
+                    assert!(first_batch_reads.len() > due.len());
+                } else {
+                    assert!(proposed > u64::try_from(actual).unwrap());
+                }
+                eprintln!(
+                    "C.2 trace group_rows={group_rows} columns={columns:?} sync_ranges={} sync_bytes={actual} push_ranges={} push_bytes={proposed} exact_union_ranges={}",
+                    first_batch_reads.len(),
+                    due.len(),
+                    if adjacent { 1 } else { due.len() },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coalescing_admits_one_small_adjacent_group_without_extra_bytes() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        for (rows, projection, should_merge) in [
+            (1024, ["id", "score"], true),
+            (1024, ["id", "other"], false),
+            (4096, ["id", "score"], false),
+        ] {
+            let col = |offset| -> ArrayRef {
+                Arc::new(Int64Array::from_iter_values(
+                    (0..i64::from(rows)).map(|id| id + offset),
+                ))
+            };
+            let batch = RecordBatch::try_from_iter([
+                ("id", col(0)),
+                ("score", col(10)),
+                ("other", col(20)),
+            ])
+            .unwrap();
+            let properties = WriterProperties::builder()
+                .set_data_page_row_count_limit(128)
+                .set_write_batch_size(128)
+                .set_dictionary_enabled(false)
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            let fixture = RangeFixture::new(writer.into_inner().unwrap());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+
+            let mut stats = Vec::new();
+            for coalescing in [false, true] {
+                let mut io = fixture.io.clone();
+                io.read_coalescing = coalescing;
+                let mut reader = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    &projection,
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let footer_requests = fixture.ranges().len();
+                let offset = if projection[1] == "score" { 10 } else { 20 };
+                for row in 0..1024 {
+                    assert!(reader.next());
+                    assert_eq!(reader.value(0), CellValue::Int64(row));
+                    assert_eq!(reader.value(1), CellValue::Int64(row + offset));
+                }
+                drop(reader);
+                let ranges = fixture.ranges();
+                let data_ranges = &ranges[footer_requests..];
+                stats.push((
+                    data_ranges.len(),
+                    data_ranges.iter().map(std::ops::Range::len).sum::<usize>(),
+                ));
+            }
+            assert_eq!(stats[1].1, stats[0].1, "{projection:?}");
+            if should_merge {
+                assert!(stats[0].0 > 1);
+                assert_eq!(stats[1].0, 1, "{projection:?}");
+            } else {
+                assert_eq!(stats[1], stats[0], "{projection:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn coalescing_declines_legacy_index_page_metadata() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+
+        let values = Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", values.clone()), ("seq", values)]).unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let data = Bytes::from(writer.into_inner().unwrap());
+        let file_len = data.len() as u64;
+        let decoded = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+        let metadata = decoded.metadata();
+        let group = metadata.row_group(0);
+        let mut columns = group.columns().to_vec();
+        columns[0] = columns[0]
+            .clone()
+            .into_builder()
+            .set_index_page_offset(Some(columns[0].data_page_offset()))
+            .build()
+            .unwrap();
+        let indexed = group
+            .clone()
+            .into_builder()
+            .set_column_metadata(columns)
+            .build()
+            .unwrap();
+        let indexed = Arc::new(ParquetMetaData::new(
+            metadata.file_metadata().clone(),
+            vec![indexed],
+        ));
+        let fixture = RangeFixture::new(data.to_vec());
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let ranged = RangedReader::new(&fixture.io, cache, "data", file_len);
+        let mask = ProjectionMask::all();
+        ranged
+            .ahead
+            .projected_chunks
+            .set(projected_chunks(metadata, &mask, file_len))
+            .unwrap();
+        assert!(
+            coalescing::CoalescedRead::prepare(&ranged, metadata, mask.clone(), false).is_some()
+        );
+        assert!(coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false).is_none());
+        assert_eq!(fixture.ranges().len(), 0);
+    }
+
+    #[test]
+    fn coalesced_batch_applies_hidden_equality_key_and_absolute_position_deletes() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let fixture = RangeFixture::new(writer.into_inner().unwrap());
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut reads = Vec::new();
+        for coalescing in [false, true] {
+            let mut io = fixture.io.clone();
+            io.read_coalescing = coalescing;
+            let mut deletes = RowDeletes::default();
+            deletes.positions.insert(1);
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            let mut rows =
+                ParquetRows::open_internal(&io, "data", &["name"], deletes, None, cache, None)
+                    .unwrap();
+            let footer_requests = fixture.ranges().len();
+            for expected in ["a", "d", "e"] {
+                assert!(rows.next());
+                assert_eq!(rows.value(0), CellValue::Str(expected.into()));
+            }
+            assert!(!rows.next());
+            let ranges = fixture.ranges();
+            let data = &ranges[footer_requests..];
+            reads.push((
+                data.len(),
+                data.iter().map(std::ops::Range::len).sum::<usize>(),
+            ));
+        }
+        assert_eq!(reads[1], (1, reads[0].1), "{reads:?}");
+        assert!(reads[0].0 > 1, "{reads:?}");
     }
 
     #[test]
