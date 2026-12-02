@@ -41,6 +41,14 @@ The #81 foundation has its own [CI receipt](https://github.com/anvai-labs/pgdata
 The first independently shippable path is a serial, read-only FDW on stock
 PG19.0. The managed writer and its visibility proof can advance separately.
 
+The [Parquet request split](21-cache-performance-plan.md#parquet-range-attribution)
+is locally verified for stock PG19 with SF1 grouped q1 and SF10 guarded
+q9. In the latter, 4,832 sequential window fills and 4,507 exact decoder
+reads dominate the 9,451 Parquet requests. The next implementation
+milestone is a bounded window grown on continued demand within one
+projected chunk. Keep provider-qualified reuse and reader concurrency
+behind that serial-read experiment.
+
 | Track | Established evidence | Next dependency and exit |
 |---|---|---|
 | FDW cardinality and physical cost, 02/19 | #111 merged at `552c1e1c67e` after independent review and hosted CI. Pinned one- and three-file layouts returned `[10,20,30]` with 9 and 19 object requests, estimated 1 and 3 pages, and cost 10.07 and 30.07 planner units. The floating control retained 1 page. Plain EXPLAIN issued zero origin requests. The two-arm cursor kept its initialized pins across an append. | Qualify the accepted projection baseline on pinned q1/q9/q10 before fitting request or lookup costs. A lazy-admission design must preserve the authorized pin across matching scans and portal suspension. Managed costing needs separate compatible-cut visibility evidence. [Reader statistics](modules/02-iceberg-reader.md#foreign-table-statistics-from-live-rows) |

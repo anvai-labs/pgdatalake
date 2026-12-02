@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
+use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
@@ -74,7 +75,7 @@ impl RangedReader {
         }
     }
 
-    fn fetch(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
+    fn fetch(&self, range: Range<u64>, path: ParquetRangePath) -> io::Result<Vec<u8>> {
         let len = range.end - range.start;
         let bytes = self
             .cache
@@ -86,6 +87,12 @@ impl RangedReader {
                 "short Parquet object range",
             ));
         }
+        let path = if self.ahead.projected_chunks.get().is_none() {
+            ParquetRangePath::Footer
+        } else {
+            path
+        };
+        read_profile::add_parquet_range(path, len);
         Ok(bytes)
     }
 
@@ -98,11 +105,12 @@ impl RangedReader {
             return if start == range.start {
                 Ok(overlap)
             } else {
-                self.fetch(range.start..start).map(Bytes::from)
+                self.fetch(range.start..start, ParquetRangePath::Window)
+                    .map(Bytes::from)
             };
         }
         let start = range.start;
-        let bytes = Bytes::from(self.fetch(range)?);
+        let bytes = Bytes::from(self.fetch(range, ParquetRangePath::Window)?);
         *last = Some(ReadWindow {
             start,
             bytes: bytes.clone(),
@@ -197,16 +205,18 @@ impl ChunkReader for RangedReader {
             .as_ref()
             .and_then(|window| window.intersection(start..end));
         let fetch = |range| {
-            self.fetch(range)
+            self.fetch(range, ParquetRangePath::Exact)
                 .map_err(|e| ParquetError::External(Box::new(e)))
         };
         let Some((buffer_start, bytes)) = overlap else {
             return fetch(start..end).map(Bytes::from);
         };
         if bytes.len() == length {
+            read_profile::add_exact_overlap(length as u64, 0);
             return Ok(bytes);
         }
         let buffer_end = buffer_start + bytes.len() as u64;
+        let reuse_overlap = buffer_start == start || buffer_end == end;
         let result = if buffer_start == start {
             // Forward reads grow the existing suffix allocation by at most
             // one window rather than allocating a second full page body.
@@ -227,6 +237,12 @@ impl ChunkReader for RangedReader {
             // two GETs. One exact GET repeats at most the small window.
             fetch(start..end)?
         };
+        let overlap_len = bytes.len() as u64;
+        if reuse_overlap {
+            read_profile::add_exact_overlap(overlap_len, 0);
+        } else {
+            read_profile::add_exact_overlap(0, overlap_len);
+        }
         Ok(Bytes::from(result))
     }
 }
@@ -251,7 +267,10 @@ impl StdRead for RangedSeqRead {
                 // The chunk boundary clips speculation only. A reader
                 // remains a sequential view through the end of the file.
                 let end = self.pos + (buf.len() as u64).min(self.reader.len - self.pos);
-                Bytes::from(self.reader.fetch(self.pos..end)?)
+                Bytes::from(
+                    self.reader
+                        .fetch(self.pos..end, ParquetRangePath::SequentialExact)?,
+                )
             };
         }
         let count = buf.len().min(self.buffer.len());
@@ -3176,7 +3195,13 @@ mod pos_delete_applicability_tests {
                 let candidate = RangedReader::new(&fixture.io, cache, "data", data.len() as u64);
                 let bytes = due
                     .iter()
-                    .map(|range| Bytes::from(candidate.fetch(range.clone()).unwrap()))
+                    .map(|range| {
+                        Bytes::from(
+                            candidate
+                                .fetch(range.clone(), ParquetRangePath::Exact)
+                                .unwrap(),
+                        )
+                    })
                     .collect();
                 push.push_ranges(due.clone(), bytes).unwrap();
                 let DecodeResult::Data(first) = push.try_decode().unwrap() else {
@@ -3253,6 +3278,8 @@ mod pos_delete_applicability_tests {
             for coalescing in [false, true] {
                 let mut io = fixture.io.clone();
                 io.read_coalescing = coalescing;
+                let prior_requests = fixture.ranges().len();
+                read_profile::set_enabled(true);
                 let mut reader = ParquetRows::open_internal(
                     &io,
                     "data",
@@ -3273,6 +3300,19 @@ mod pos_delete_applicability_tests {
                 drop(reader);
                 let ranges = fixture.ranges();
                 let data_ranges = &ranges[footer_requests..];
+                let attributed = read_profile::parquet_ranges(true);
+                read_profile::set_enabled(false);
+                assert_eq!(
+                    attributed.footer.reads,
+                    (footer_requests - prior_requests) as u64
+                );
+                if coalescing && should_merge {
+                    assert_eq!(attributed.coalesced.reads, 1);
+                    assert_eq!(attributed.coalesced.bytes, data_ranges[0].len() as u64);
+                    assert_eq!(attributed.window.reads + attributed.exact.reads, 0);
+                } else {
+                    assert_eq!(attributed.coalesced.reads, 0);
+                }
                 stats.push((
                     data_ranges.len(),
                     data_ranges.iter().map(std::ops::Range::len).sum::<usize>(),
@@ -3386,6 +3426,67 @@ mod pos_delete_applicability_tests {
         }
         assert_eq!(reads[1], (1, reads[0].1), "{reads:?}");
         assert!(reads[0].0 > 1, "{reads:?}");
+    }
+
+    #[test]
+    fn range_profile_partitions_successful_reads_and_reuse() {
+        use crate::read_profile::{
+            parquet_ranges, set_enabled, PgDatalakeParquetRanges, PgDatalakeRangeTotals,
+        };
+
+        let fixture = RangeFixture::new(vec![4; 64]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let reader = RangedReader::new(&fixture.io, cache, "data", 64);
+        set_enabled(true);
+        reader.get_bytes(60, 4).unwrap();
+        reader
+            .ahead
+            .projected_chunks
+            .set(std::iter::once(8..24).collect())
+            .unwrap();
+        reader.get_read(8).unwrap().read_exact(&mut [0; 1]).unwrap();
+        reader.get_bytes(12, 18).unwrap();
+        reader.get_bytes(4, 28).unwrap();
+        reader
+            .get_read(40)
+            .unwrap()
+            .read_exact(&mut [0; 3])
+            .unwrap();
+        fixture
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.get_bytes(44, 5).is_err());
+        set_enabled(false);
+        reader.get_bytes(44, 5).unwrap();
+
+        let profile = parquet_ranges(true);
+        assert_eq!(profile.footer, PgDatalakeRangeTotals { reads: 1, bytes: 4 });
+        assert_eq!(
+            profile.exact,
+            PgDatalakeRangeTotals {
+                reads: 2,
+                bytes: 34
+            }
+        );
+        assert_eq!(
+            profile.window,
+            PgDatalakeRangeTotals {
+                reads: 1,
+                bytes: 16
+            }
+        );
+        assert_eq!(
+            profile.sequential_exact,
+            PgDatalakeRangeTotals { reads: 1, bytes: 3 }
+        );
+        assert_eq!(profile.coalesced, PgDatalakeRangeTotals::default());
+        assert_eq!(profile.exact_reused_bytes, 12);
+        assert_eq!(profile.exact_reread_bytes, 16);
+        assert_eq!(parquet_ranges(false), PgDatalakeParquetRanges::default());
+        assert_eq!(
+            fixture.ranges(),
+            vec![60..64, 8..24, 24..30, 4..32, 40..43, 44..49, 44..49]
+        );
     }
 
     #[test]

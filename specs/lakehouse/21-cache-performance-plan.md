@@ -138,6 +138,77 @@ only in the enabled run, and that reading with reset clears the same backend.
 Use paired pinned phases to estimate instrumentation overhead before using the
 profile to compare optimizations.
 
+#### Parquet range attribution
+
+The same default-off administrator setting enables a backend-local Parquet
+range profile in both packages. Lab fixtures bind the native diagnostic in
+`pg_temp` and reset it immediately before a serial query. The diagnostic
+requires a superuser and adds no installed SQL API or extension upgrade.
+The [stock smoke](../../src/test/lakehouse/fixtures/stock-fdw-check.py)
+checks the default, enable and reset paths. The binding accepts one non-null
+boolean and returns five columns of types text, bigint, bigint, bigint and
+bigint in that order. An invalid binding must error before counters reset.
+The five mutually exclusive paths are footer loading, exact decoder reads,
+sequential window fills, sequential exact reads and coalesced reads.
+Each successful, length-checked logical range adds one to its path and
+credits the range length once. Block cache hits can count as logical reads.
+Exact decoder reads separately report bytes reused from the current window
+and bytes fetched again when an exact read encloses that window. The
+overlap counters are separate from the path byte totals.
+
+For controlled cache-off comparisons, independently count HTTP attempts
+and completed bytes for Parquet objects. Count scoped catalog-pointer
+JSON ranges separately, even when they also return HTTP 206. Include HEAD,
+catalog, and whole GETs in the end-to-end bill. Label profiling totals as
+successful logical reads and keep retry, cancellation and partial-body
+counts in the wire receipt.
+
+**WSL pinned stock PG19 FDW receipt, 2026-12-02.** The benchmark used the
+existing Lakekeeper and SeaweedFS fixtures with eight CPUs, a 16 GiB reader
+cap, 4 MiB `work_mem`, serial PostgreSQL execution, and the block cache,
+transport pool and coalescer all off. Three runs per query toggled the
+profile on/off/on in the same backend. Every digest matched the independent
+oracle. Both enabled runs per query had identical path totals. The
+disabled run returned zero profile counters with the same HTTP counts and
+bytes.
+
+| Query | Footer reads / bytes | Exact reads / bytes | Window fills / bytes | Parquet HTTP 206s / bytes | JSON range HTTP 206s / bytes |
+|---|---:|---:|---:|---:|---:|
+| SF1 grouped q1 | 8 / 30,968 | 80 / 2,474,817 | 91 / 674,035 | 179 / 3,179,820 | 4 / 3,437 |
+| SF10 guarded q9 | 112 / 558,064 | 4,507 / 223,256,634 | 4,832 / 38,177,726 | 9,451 / 261,992,424 | 2 / 1,520 |
+
+Sequential exact and coalesced reads were zero in this profile. Exact
+reads reused 667,079 bytes for q1 and 37,898,763 for q9. The enclosing-window
+reread counter stayed at zero. The q9 `store_sales` and `reason` pins were
+`4465591256272772111` and `6022565482785397505`. Its one-row digest was
+`19bd367c7d70da0a0b75638854d434f5a0aaa41a2ea9507080fd26db51b6a0ee`.
+The q1 result had 100 rows with digest
+`e0829454ba49698031aec04c5a8395b29271ed887c4b492a0635021923dbcd69`.
+These samples qualify attribution. The performance comparison needs
+five paired samples per arm with the same profiler setting and pins.
+
+**Next read-path experiment.** Window fills account for 51% of SF10 q9
+Parquet attempts, and exact reads account for 85% of its bytes. A policy
+that reduces only header window fills would still leave 4,507 body reads
+and 112 footer reads. Use the existing Rust read window for a single
+projected chunk, with the initial demand unchanged. On continued contiguous
+page demand, test growing the window and serving the following exact body
+from that same buffer. Clip growth at the chunk and file boundary and set
+an explicit retained-byte ceiling. Large exact reads beyond the ceiling
+must still succeed without staging multiple windows. Keep authorization,
+ranged validation, local rechecks and cancellation on the existing call
+path. Keep the candidate default-off.
+
+Before trying the SF10 workload, use a multi-page fixture in which each
+8 KiB header window leaves an exact body suffix. Require fewer attempts,
+the same compressed bytes on a full scan, the same rows after deletes,
+and bounded first-batch bytes on early stop. Also exercise disjoint
+chunks, an oversized body and cancellation during a grown window fetch.
+On the pinned controls, target at most 1,000 total ranged HTTP attempts
+and at most 1.05× baseline ranged bytes for SF10 q9. Require identical
+digests, a lower five-pair median, and the SF1 q1 guard before considering
+read concurrency or cross-execution reuse.
+
 ## 4. Slice B (tooling landed, receipts to fill): rebaseline protocol
 
 `scripts/perf/rebaseline.py` (P1 review requirements):

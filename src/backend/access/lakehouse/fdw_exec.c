@@ -11,6 +11,7 @@
 #include "executor/spi.h"
 #include "utils/snapmgr.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
@@ -35,6 +36,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/tuplestore.h"
 #include "utils/json.h"
 #include "port/atomics.h"
 
@@ -45,6 +47,66 @@
 #endif
 #include "batch_fill.h"
 #include "pg_datalake_core.h"
+
+/* Benchmark-only entry point. Lab fixtures bind it in pg_temp. */
+PG_FUNCTION_INFO_V1(pg_lakehouse_parquet_range_profile);
+
+Datum
+pg_lakehouse_parquet_range_profile(PG_FUNCTION_ARGS)
+{
+	PgDatalakeParquetRanges profile;
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	const char *paths[] = {"footer", "exact", "window", "sequential_exact", "coalesced"};
+	const PgDatalakeRangeTotals *totals[] = {&profile.footer, &profile.exact,
+	&profile.window, &profile.sequential_exact, &profile.coalesced};
+	static const Oid result_types[] = {TEXTOID, INT8OID, INT8OID, INT8OID, INT8OID};
+	bool		nulls[lengthof(result_types)] = {false};
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("only superusers can inspect the lakehouse Parquet range profile")));
+
+	/* The benchmark binds this symbol by hand in pg_temp. */
+	if (PG_NARGS() != 1 ||
+		get_fn_expr_argtype(fcinfo->flinfo, 0) != BOOLOID)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("lakehouse Parquet range profile requires one boolean argument")));
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("lakehouse Parquet range profile requires a non-null reset flag")));
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	if (rsinfo->setDesc->natts != lengthof(result_types))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("unexpected result columns for lakehouse Parquet range profile")));
+	for (int i = 0; i < lengthof(result_types); i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(rsinfo->setDesc, i);
+
+		if (attr->attisdropped || attr->atttypid != result_types[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("unexpected type for lakehouse Parquet range profile column %d", i + 1)));
+	}
+	pg_datalake_core_parquet_ranges(&profile, PG_GETARG_BOOL(0));
+	for (int i = 0; i < lengthof(paths); i++)
+	{
+		Datum		values[lengthof(result_types)];
+		bool		exact = totals[i] == &profile.exact;
+
+		values[0] = CStringGetTextDatum(paths[i]);
+		values[1] = Int64GetDatum(Min(totals[i]->reads, (uint64) PG_INT64_MAX));
+		values[2] = Int64GetDatum(Min(totals[i]->bytes, (uint64) PG_INT64_MAX));
+		values[3] = Int64GetDatum(exact ? Min(profile.exact_reused_bytes, (uint64) PG_INT64_MAX) : 0);
+		values[4] = Int64GetDatum(exact ? Min(profile.exact_reread_bytes, (uint64) PG_INT64_MAX) : 0);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
+	PG_RETURN_NULL();
+}
 
 /* Called from a native object read on the backend thread. Never throw here. */
 static bool

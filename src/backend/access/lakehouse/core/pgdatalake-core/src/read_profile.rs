@@ -40,6 +40,71 @@ pub(crate) fn snapshot(reset: bool) -> PgDatalakeReadProfile {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct PgDatalakeRangeTotals {
+    pub reads: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct PgDatalakeParquetRanges {
+    pub footer: PgDatalakeRangeTotals,
+    pub exact: PgDatalakeRangeTotals,
+    pub window: PgDatalakeRangeTotals,
+    pub sequential_exact: PgDatalakeRangeTotals,
+    pub coalesced: PgDatalakeRangeTotals,
+    pub exact_reused_bytes: u64,
+    pub exact_reread_bytes: u64,
+}
+
+thread_local! {
+    static PARQUET_RANGES: Cell<PgDatalakeParquetRanges> = Cell::new(PgDatalakeParquetRanges::default());
+}
+
+pub(crate) fn parquet_ranges(reset: bool) -> PgDatalakeParquetRanges {
+    if reset {
+        PARQUET_RANGES.take()
+    } else {
+        PARQUET_RANGES.get()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ParquetRangePath {
+    Footer,
+    Exact,
+    Window,
+    SequentialExact,
+    Coalesced,
+}
+
+pub(crate) fn add_parquet_range(path: ParquetRangePath, bytes: u64) {
+    if ENABLED.get() {
+        let mut profile = PARQUET_RANGES.get();
+        let totals = match path {
+            ParquetRangePath::Footer => &mut profile.footer,
+            ParquetRangePath::Exact => &mut profile.exact,
+            ParquetRangePath::Window => &mut profile.window,
+            ParquetRangePath::SequentialExact => &mut profile.sequential_exact,
+            ParquetRangePath::Coalesced => &mut profile.coalesced,
+        };
+        totals.reads = totals.reads.saturating_add(1);
+        totals.bytes = totals.bytes.saturating_add(bytes);
+        PARQUET_RANGES.set(profile);
+    }
+}
+
+pub(crate) fn add_exact_overlap(reused: u64, reread: u64) {
+    if ENABLED.get() {
+        let mut profile = PARQUET_RANGES.get();
+        profile.exact_reused_bytes = profile.exact_reused_bytes.saturating_add(reused);
+        profile.exact_reread_bytes = profile.exact_reread_bytes.saturating_add(reread);
+        PARQUET_RANGES.set(profile);
+    }
+}
+
 pub(crate) fn add_slots(ns: u64, rows: u64) {
     let mut totals = TOTALS.get();
     totals.slot_fill_ns = totals.slot_fill_ns.saturating_add(ns);

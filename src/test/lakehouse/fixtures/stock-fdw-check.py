@@ -66,6 +66,52 @@ def check_view_mappings(db):
     assert actual.splitlines() == ["{10,20,30}"] * 3, actual
 
 
+def check_parquet_range_profile(db):
+    actual = sql(db, """
+        LOAD 'anvai_lake_fdw';
+        CREATE FUNCTION pg_temp.parquet_ranges(reset boolean)
+        RETURNS TABLE (path text, reads bigint, bytes bigint,
+                       exact_reused_bytes bigint, exact_reread_bytes bigint)
+        AS 'anvai_lake_fdw', 'pg_lakehouse_parquet_range_profile'
+        LANGUAGE C STRICT;
+        SHOW lakehouse.read_profile;
+        SELECT array_agg(id ORDER BY id) FROM old_rows;
+        SELECT sum(reads) = 0 AND sum(bytes) = 0 FROM pg_temp.parquet_ranges(true);
+        SET lakehouse.read_profile = on;
+        SET lakehouse.cache_enabled = off;
+        SELECT array_agg(id ORDER BY id) FROM old_rows;
+        DO $check$
+        DECLARE
+            binding text[];
+        BEGIN
+            FOREACH binding SLICE 1 IN ARRAY ARRAY[
+                ['boolean', 'path text, reads bigint', 'true'],
+                ['boolean', 'path text, reads bigint, bytes bigint, reused bigint, reread integer', 'true'],
+                ['integer', 'path text, reads bigint, bytes bigint, reused bigint, reread bigint', '1'],
+                ['', 'path text, reads bigint, bytes bigint, reused bigint, reread bigint', ''],
+                ['boolean', 'path text, reads bigint, bytes bigint, reused bigint, reread bigint', 'NULL']
+            ] LOOP
+                EXECUTE format('CREATE FUNCTION pg_temp.bad_profile(%s) RETURNS TABLE (%s) '
+                               'AS %L, %L LANGUAGE C', binding[1], binding[2],
+                               'anvai_lake_fdw', 'pg_lakehouse_parquet_range_profile');
+                BEGIN
+                    EXECUTE format('SELECT * FROM pg_temp.bad_profile(%s)', binding[3]);
+                    RAISE EXCEPTION 'invalid profile declaration or argument was accepted';
+                EXCEPTION WHEN datatype_mismatch OR null_value_not_allowed THEN NULL;
+                END;
+                EXECUTE format('DROP FUNCTION pg_temp.bad_profile(%s)', binding[1]);
+            END LOOP;
+        END $check$;
+        SELECT count(*) = 5 AND sum(reads) FILTER (WHERE path = 'footer') > 0
+            AND sum(reads) FILTER (WHERE path <> 'footer') > 0
+            AND sum(reads) FILTER (WHERE path = 'coalesced') = 0
+            AND sum(bytes) >= sum(reads)
+        FROM pg_temp.parquet_ranges(true);
+        SELECT sum(reads) = 0 AND sum(bytes) = 0 FROM pg_temp.parquet_ranges(false);
+    """)
+    assert actual.splitlines() == ["off", "{10,20,20,30}", "t", "{10,20,20,30}", "t", "t"], actual
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, help="write evidence from this successful run")
@@ -141,6 +187,7 @@ def main():
                 snapshots.append({"snapshot_id": str(pin), "rows": [int(r) for r in actual.splitlines()]})
                 print(f"snapshot={pin} rows={expected} stock/restore/Trino=equal", flush=True)
             check_view_mappings(db)
+            check_parquet_range_profile(db)
             for statement in ("INSERT INTO new_rows VALUES (42)", "UPDATE new_rows SET id=42",
                               "DELETE FROM new_rows"):
                 sql(db, statement, error="0A000")
