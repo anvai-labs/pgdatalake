@@ -87,6 +87,10 @@ def upstream(address, method, path, headers):
 def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, object_requests, route):
     entered, disconnected = threading.Event(), threading.Event()
     object_requests_at_retry = []
+    close_deadline = 0.0
+
+    def remaining():
+        return max(0, close_deadline - time.monotonic())
 
     def hold(current_phase, connection):
         if entered.is_set():
@@ -96,16 +100,15 @@ def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, ob
         if current_phase != phase:
             return False
         entered.set()
-        # Observe the client close before the four-second catalog deadline,
-        # with no retry yet to drive the runtime or clean up the socket.
-        readable, _, _ = select.select([connection], [], [], 3)
+        readable, _, _ = select.select([connection], [], [], remaining())
         if readable:
             try:
                 closed = connection.recv(1, socket.MSG_PEEK) == b""
             except ConnectionResetError:
                 closed = True
             if closed:
-                disconnected.set()
+                if remaining():
+                    disconnected.set()
                 return True
         return False
 
@@ -133,16 +136,21 @@ def check_catalog_cancel(db, phase, query, expected, state, catalog_requests, ob
         stderr=subprocess.PIPE, text=True, env=os.environ | {"PGAPPNAME": app},
     ) as worker:
         try:
+            # Start before submitting SQL so work in the recorder cannot
+            # make the HTTP client's four-second timeout look like a cancel.
+            close_deadline = time.monotonic() + 3
             worker.stdin.write(first)
             worker.stdin.flush()
-            assert entered.wait(10), f"no held catalog {phase}"
+            assert entered.wait(remaining()), f"no held catalog {phase}"
             assert catalog_requests == [("GET", route)] and not object_requests, (
                 catalog_requests, object_requests
             )
             pid = sql(db, f"SELECT pid FROM pg_stat_activity WHERE application_name = '{app}'")
             start = time.monotonic()
             assert sql(db, f"SELECT pg_cancel_backend({int(pid)})") == "t"
-            assert disconnected.wait(3), f"held catalog {phase} connection did not close before retry"
+            assert disconnected.wait(remaining()), (
+                f"held catalog {phase} connection did not close before the deadline and retry"
+            )
             elapsed_ms = (time.monotonic() - start) * 1000
             worker.stdin.write(retry)
             worker.stdin.close()
