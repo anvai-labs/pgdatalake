@@ -766,3 +766,23 @@ Findings:
 - Per-object denial contract note: the 403 path was exercised
   incidentally here (wrong credentials → AccessDenied surfaced as a
   storage IO error) — the authorization boundary works cross-server.
+- **Placement falsification experiment (q9)**: cross-network q9 ran
+  **59.0s** vs ds3-loopback **68.0s** — same statement, same digest
+  values, identical origin profile (81 HEAD / 63 whole / 4,628 range
+  / 85.8MB). Cross-network FASTER than loopback: the
+  localhost-bandwidth hypothesis is falsified. 85.8MB crosses the LAN
+  in ~1–2s, and aiserver1's newer CPU parses rows faster than ds3's
+  E5-2630L. The bottleneck is the placement-independent per-GET
+  pipeline overhead (signing + object_store + rotational seeks +
+  serial scheduling): ~14–26ms per GET observed in EVERY environment
+  (loopback 25.6ms, cross-LAN 21.3ms, q9 pattern 14.7ms).
+- Same-statement placement controls (single-column store_sales sum,
+  325 range GETs / 10.19MB): loopback 8.31s (25.6ms/GET),
+  cross-network 6.94s (21.3ms/GET), digest identical. 10.2MB would
+  move over the LAN in ~0.1–1s — transfer is negligible; the wall
+  time is the serial round trips.
+- Consequence: wall time = GET count × per-GET pipeline latency in
+  every placement. Slice C.2 (coalescing, ~10× GET reduction) is the
+  dominant lever; slice D removes the fetches on warm repeats; AWS
+  per-GET latency (~1–2ms) should run these queries FASTER than the
+  emulation, and bandwidth classes remain unjustified (§11.3).
