@@ -545,6 +545,15 @@ raised `P0001`. Keep branch expressions downstream of the proposed
 shared input. This test exercises SQL evaluation order. It leaves the
 provider-refusal and selective scan controls open.
 
+The next comparison retains explicit materialization as the positive
+control. An extension-owned shared input would have to bind the exact
+catalog authority, enrolled root, table UUID, snapshot, resolved field
+IDs, delete plan and effective permission identity before reuse. Keep
+consumer predicates and effectful expressions in PostgreSQL. Test a
+selective consumer separately because a union projection can read wider
+ranges and create temp files that individual scans would avoid. Managed
+reads add the executor snapshot and retained overlay cut to the proof.
+
 #### Measured q9 canary at the saved SF1 pins
 
 The reviewed `5f73bae4e28` package ran extension 1.27 against the ds3
@@ -600,6 +609,71 @@ workload. This closes the saved-pin correctness and operation-count
 check on the scoped ds3 fork. The samples do not establish a timing
 distribution or a production storage bill. Base the next scale
 decision on measured q9 sharing costs and shaped SF1 tests.
+
+#### Repeated q9 comparison with HTTP attempts and spill
+
+Five pairs alternated the execution order on one backend at the same
+two q9 pins. The exact `5f73bae4e28` fork package ran extension 1.27.
+Cache, coalescing and transport pooling were off. The read profiler was
+on and `work_mem` was 4 MiB. Each arm returned the one-row heap digest.
+An independent loopback relay counted complete catalog and S3-compatible
+HTTP requests and response body bytes. An isolated PostgreSQL database
+reported temp files and bytes after each sample. The relay preserved
+the signed request headers and was checked separately for `206` and
+`403` response handling.
+
+| Per execution | Shipped q9 | Materialized fact projection |
+|---|---:|---:|
+| Median client latency, s | 76.433 | 28.560 |
+| Minimum–maximum client latency, s | 76.085–76.515 | 28.165–29.515 |
+| Catalog GETs | 16 | 2 |
+| Object HEADs | 81 | 9 |
+| Whole object GETs | 47 | 5 |
+| Ranged object GETs | 4,644 | 931 |
+| Ranged response bytes | 85,796,436 | 25,373,857 |
+| Temp files / bytes | 0 / 0 | 1 / 89,151,150 |
+
+The counts and bytes matched within each arm. Every expected response
+completed as `200` or `206`. The wire total includes 16 and 2 streamed
+ranges that the Lakehouse logical accounting tracks separately. At
+this pin, the control saved 3,827 object requests and 14 catalog
+requests per execution. It also created an 85 MiB temp file at the
+chosen memory budget. The private cluster used memory-backed storage
+for that spill. The elapsed times describe the local relay path.
+First-row latency and tail percentiles were not measured. The shaped
+run must measure the disk spill before proposing automatic sharing.
+
+#### Shaped SF1 lab preflight
+
+The shape helper on the historical optimization branch mounts the host
+root and deletes a fixed benchmark data directory. Use a fresh private
+cluster for this comparison. Keep the reviewed binaries read-only and
+bind PostgreSQL only to its private Unix socket.
+
+A transient user service on ds3 passed an effective affinity check
+for logical CPUs 0–7 through `taskset`, a 16 GiB cgroup memory limit
+and zero swap allowance. The user service lacks the cpuset controller,
+so asking systemd for `AllowedCPUs` alone did not constrain it. Verify
+the limits again on the actual PostgreSQL backend and label the result
+as local x86_64 shape emulation. The preflight ran no workload.
+
+Use a separately owned, bounded, disk-backed tablespace for temporary
+execution files when testing spill cost. Record its storage type and
+keep the credential-bearing scratch PGDATA memory-backed. Compare the
+same pins, SQL hashes and authority with `work_mem` held fixed before
+changing it. Stamp provider path, attempt counts, temp files, temp
+bytes and process limits on each receipt.
+A local scratch materialization hit `temp_file_limit` with SQLSTATE
+`53400`. A bounded query immediately afterward returned 10,240 on the
+same backend. Use that limit for the shaped spill fixture and record
+any capped attempt as a failed sample.
+
+First compare the two q9 SQL shapes at 4 MiB with disk-backed spill
+under the verified limits. Then sweep `work_mem` with the logical
+query shape fixed and sample concurrent sessions separately. Include
+total temp bytes and peak process or cgroup memory in the decision.
+A higher per-node memory budget can trade away concurrency. Keep the
+pinned q1/q10 control queries to catch collateral regressions.
 
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
