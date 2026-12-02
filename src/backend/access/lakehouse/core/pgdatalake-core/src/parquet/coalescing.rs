@@ -96,7 +96,7 @@ impl CoalescedRead {
         let start = self.union.start;
         let data = Bytes::from(
             reader
-                .fetch(self.union)
+                .fetch(self.union, super::ParquetRangePath::Coalesced)
                 .map_err(|e| StorageError::Http(e.to_string()))?,
         );
         let parts = self

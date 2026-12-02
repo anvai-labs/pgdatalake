@@ -35,6 +35,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/tuplestore.h"
 #include "utils/json.h"
 #include "port/atomics.h"
 
@@ -45,6 +46,41 @@
 #endif
 #include "batch_fill.h"
 #include "pg_datalake_core.h"
+
+/* Benchmark-only entry point. Lab fixtures bind it in pg_temp. */
+PG_FUNCTION_INFO_V1(pg_lakehouse_parquet_range_profile);
+
+Datum
+pg_lakehouse_parquet_range_profile(PG_FUNCTION_ARGS)
+{
+	PgDatalakeParquetRanges profile;
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	const char *paths[] = {"footer", "exact", "window", "sequential_exact", "coalesced"};
+	const PgDatalakeRangeTotals *totals[] = {&profile.footer, &profile.exact,
+	&profile.window, &profile.sequential_exact, &profile.coalesced};
+	bool		nulls[5] = {false};
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("only superusers can inspect the lakehouse Parquet range profile")));
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	pg_datalake_core_parquet_ranges(&profile, PG_GETARG_BOOL(0));
+	for (int i = 0; i < lengthof(paths); i++)
+	{
+		Datum		values[5];
+		bool		exact = totals[i] == &profile.exact;
+
+		values[0] = CStringGetTextDatum(paths[i]);
+		values[1] = Int64GetDatum(Min(totals[i]->reads, (uint64) PG_INT64_MAX));
+		values[2] = Int64GetDatum(Min(totals[i]->bytes, (uint64) PG_INT64_MAX));
+		values[3] = Int64GetDatum(exact ? Min(profile.exact_reused_bytes, (uint64) PG_INT64_MAX) : 0);
+		values[4] = Int64GetDatum(exact ? Min(profile.exact_reread_bytes, (uint64) PG_INT64_MAX) : 0);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
+	PG_RETURN_NULL();
+}
 
 /* Called from a native object read on the backend thread. Never throw here. */
 static bool

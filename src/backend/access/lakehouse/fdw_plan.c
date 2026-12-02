@@ -200,13 +200,11 @@ assign_read_coalescing(bool enabled, void *extra)
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
 }
 
-#ifndef LAKEHOUSE_STOCK_FDW
 static void
 assign_read_profile(bool enabled, void *extra)
 {
 	pg_datalake_core_read_profile_set_enabled(enabled);
 }
-#endif
 
 void
 lakehouse_fdw_plan_guc_init(void)
@@ -253,15 +251,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
-#ifndef LAKEHOUSE_STOCK_FDW
 	DefineCustomBoolVariable("lakehouse.read_profile",
-							 "Collect backend-local timing for lakehouse reads.",
+							 "Collect backend-local timing and Parquet range diagnostics.",
 							 NULL,
 							 &lakehouse_read_profile_enabled,
 							 false,
 							 PGC_SUSET, 0,
 							 NULL, assign_read_profile, NULL);
-#endif
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
 							 "Predicate-based pruning (file bounds/partitions AND row-group stats) when a translated predicate exists; rows are always re-checked locally. Off = no plan-time pruning at all.",
 							 NULL,

@@ -18,6 +18,8 @@ include = [
     "pg_datalake_core_read_profile_set_enabled",
     "pg_datalake_core_read_profile",
     "pg_datalake_core_read_profile_slots",
+    "PgDatalakeParquetRanges",
+    "pg_datalake_core_parquet_ranges",
     "pg_datalake_core_cache_clear",
     "PgDatalakeCacheStats",
     "pg_datalake_publish_segment",

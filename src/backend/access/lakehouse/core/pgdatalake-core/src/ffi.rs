@@ -1849,6 +1849,20 @@ pub unsafe extern "C" fn pg_datalake_core_read_profile(
     }
 }
 
+/// Read backend-local successful logical Parquet ranges, optionally resetting.
+///
+/// # Safety
+/// `out` must be null or writable for one range summary.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_parquet_ranges(
+    out: *mut crate::read_profile::PgDatalakeParquetRanges,
+    reset: bool,
+) {
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = crate::read_profile::parquet_ranges(reset);
+    }
+}
+
 /// Add the timed PostgreSQL slot materialization work for one finished scan.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_profile_slots(ns: u64, rows: u64) {
