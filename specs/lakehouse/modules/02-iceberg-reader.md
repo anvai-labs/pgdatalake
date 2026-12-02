@@ -39,9 +39,37 @@ The stock and fork COUNT fixture forces a SQL projection error and
 cancellation with the ordinary row reader open, rolls back to a savepoint
 and reads the same pinned rows on the same backend. Debug evidence counts
 both context-reset releases. PostgreSQL checks interrupts before and
-after ordinary session open, task open and batch decode. Interruption
-while a blocking provider request is in flight still depends on the
-provider deadline.
+after ordinary session open, task open and batch decode.
+
+### In-flight object cancellation
+
+The FDW ordinary scan and COUNT fallback attach a nonthrowing probe to
+the task's storage handle. Its clones retain that probe. The object wait
+checks for pending query cancellation or backend exit on the backend
+thread before polling the read and every 25 ms while the future waits.
+Whole-object and ranged reads drive both the header and body waits
+through the probe. HEAD uses the same boundary. The probe reads PostgreSQL state
+and returns a Boolean. PostgreSQL services the pending interrupt after
+the Rust call returns, using its own SQLSTATE and existing handle cleanup.
+A discarded read future stops the local wait and retry, and the provider
+can still finish handling a request it already received.
+
+The fork and stock smoke hold a real Parquet HEAD response and a 206
+range body in separate cases. Each runs unscoped and with the scoped pool
+off and on. A separate SQL connection cancels the backend after the relay
+observes the held request. The query must report `57014` before the
+five-second hold expires and release its scan once. A savepoint rollback
+on the same backend must return exactly `[10,20,20,30]` at the original
+pin. The held request in the pooled case uses an already reused socket.
+The matching retry is signed and uses a different socket. The fixture
+records cancel plus retry time as one sample per case. The 25 ms probe
+cadence is a design parameter.
+
+Catalog HTTP, scan planning and ANALYZE still rely on their existing
+provider deadlines while blocked. Managed TableAM has its own lifecycle
+qualification. Extend admission at those call sites with separate held
+response tests. Keep publication sends under their existing one-shot
+authorization and reconciliation rules.
 
 Both FDW packages use a serial task list while parallel pinning is gated.
 The fork smoke advances the catalog ref after capturing a LOAD response.

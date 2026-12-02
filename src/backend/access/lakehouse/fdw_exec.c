@@ -45,6 +45,14 @@
 #include "batch_fill.h"
 #include "pg_datalake_core.h"
 
+/* Called from a native object read on the backend thread. Never throw here. */
+static bool
+lakehouse_foreign_read_interrupted(void)
+{
+	return INTERRUPTS_CAN_BE_PROCESSED() &&
+		(QueryCancelPending || ProcDiePending || ClientConnectionLost);
+}
+
 static void
 lakehouse_release_foreign_scan(LakehouseExecState *state)
 {
@@ -242,8 +250,10 @@ lakehouse_count_pinned_rows(ScanSession * session, uint64 tasks)
 			char		errbuf[1024] = "";
 
 			CHECK_FOR_INTERRUPTS();
-			rows = pg_datalake_rows_open(session, task, "[]",
-										 errbuf, sizeof(errbuf));
+			rows = pg_datalake_rows_open_interruptible(session, task, "[]",
+													   lakehouse_foreign_read_interrupted,
+													   errbuf, sizeof(errbuf));
+			CHECK_FOR_INTERRUPTS();
 			if (rows == NULL)
 				ereport(ERROR,
 						(errcode(ERRCODE_IO_ERROR),
@@ -259,6 +269,7 @@ lakehouse_count_pinned_rows(ScanSession * session, uint64 tasks)
 				errbuf[0] = '\0';
 				status = pg_datalake_rows_batch_next(rows, &batch, errbuf,
 													 sizeof(errbuf));
+				CHECK_FOR_INTERRUPTS();
 				if (status == 1)
 					break;
 				if (status != 0)
@@ -376,11 +387,12 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			file = pg_datalake_scan_task_file(state->session,
 											  state->current_task);
 			CHECK_FOR_INTERRUPTS();
-			state->rows = pg_datalake_rows_open(state->session,
-												state->current_task,
-												state->projection_csv,
-												errbuf,
-												sizeof(errbuf));
+			state->rows = pg_datalake_rows_open_interruptible(state->session,
+															  state->current_task,
+															  state->projection_csv,
+															  lakehouse_foreign_read_interrupted,
+															  errbuf,
+															  sizeof(errbuf));
 			CHECK_FOR_INTERRUPTS();
 			if (state->rows == NULL)
 				ereport(ERROR,

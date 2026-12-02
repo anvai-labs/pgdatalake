@@ -2,17 +2,22 @@
 
 ## Current dependency order
 
-The latest integrated core is public #99 at `569cd9b60c4`. Its
-native and Rust CI passed. Scoped table lookup now distinguishes
+Public #100 at `d929bdfa9af` integrated the reader audit after
+public #104 at `adea16c04ab`. Its tested tree passed fork, stock and Rust
+CI. Fork and stock FDW scans are serial. Explicit scoped pins support
+approved rename and reorder changes at stable Iceberg field IDs. The
+catalog outcomes first qualified by #99 distinguish
 missing or concealed tables (`42P01`), explicit refusal (`42501`),
 provider failure (`08000`) and an absent selected pin (`22023`).
 The downstream deployment lock remains on public `c104bd72f90`
 at service main `9b5ed0909198`.
 
-The [foundation audit](20-foundation-audit.md) records the candidate
-cache and planning repairs, scan ownership, release gates and working-day
-schedule. The next reader dependency is a shared immutable work
-description and cancellation while a provider request is outstanding.
+The [foundation audit](20-foundation-audit.md) traces the cache and
+planning repairs, scan ownership, release gates and estimated schedule.
+The first reader follow-up covers cancellation while an FDW task object
+request is outstanding. Scan planning and catalog waits require their
+own coverage. Parallel admission depends on an authorized immutable
+work description and a qualified per-worker request and memory budget.
 [Scoped lookup](modules/06b-scoped-read-handoff.md) ·
 [Reader ownership](modules/02-iceberg-reader.md#fdw-scan-ownership)
 
@@ -35,7 +40,8 @@ PG19.0. The managed writer and its visibility proof can advance separately.
 | Track | Established evidence | Next dependency and exit |
 |---|---|---|
 | FDW cardinality and physical cost, 02/19 | #111 merged at `552c1e1c67e` after independent review and hosted CI. Pinned one- and three-file layouts returned `[10,20,30]` with 9 and 19 object requests, estimated 1 and 3 pages, and cost 10.07 and 30.07 planner units. The floating control retained 1 page. Plain EXPLAIN issued zero origin requests. The two-arm cursor kept its initialized pins across an append. | Qualify the accepted projection baseline on pinned q1/q9/q10 before fitting request or lookup costs. A lazy-admission design must preserve the authorized pin across matching scans and portal suspension. Managed costing needs separate compatible-cut visibility evidence. [Reader statistics](modules/02-iceberg-reader.md#foreign-table-statistics-from-live-rows) |
-| FDW projection and storage counters, 21 | The #106 trial integrated with #111 and matched all 40 stock PG19 executions against Trino at the same pins. The eight-file broad join read 24 ranges and 14,696 bytes versus 48 ranges and 1,635,888 bytes on the baseline. The payload-required control kept the same I/O. The fork verified counter reset in the same backend. The paired runner rejects divergent result bags. | Require independent review and hosted CI for the updated #106 head. Measure the merged projection baseline with an independent oracle and wire recorder before calibrating costs. Rebase #105 afterward for interrupted reads and signer reuse. [Cache performance plan](21-cache-performance-plan.md) |
+| FDW projection and storage counters, 21 | #106 merged at `b96b5c0bccf` after independent review and hosted CI. The same-pin eight-file broad stock join read 24 ranges and 14,696 bytes versus 48 ranges and 1,635,888 bytes on the baseline. The payload-required control kept the same I/O. The fork verified same-backend counter reset. The paired runner rejects divergent result bags. | Measure pinned q1/q9/q10 on this projection baseline with an independent oracle and wire recorder before calibrating costs. [Cache performance plan](21-cache-performance-plan.md) |
+| FDW in-flight cancellation, 02 | #105 integrates with merged #106 and preserves its scoped connector policy and phase counters. The fixture covers stalled Parquet HEAD and range-body responses with pooling off and on, and checks one cleanup, a signed retry on a different socket and exact same-pin rows. | Require both native CI packages and independent review. Catalog, scan planning, ANALYZE and managed I/O have separate interruption boundaries. [Reader cancellation](modules/02-iceberg-reader.md#in-flight-object-cancellation) |
 | Stock reader, 01/02/06 | #53 supplies execution-time FDW COUNT and same-pin fallback. #54/#58/#61 cover effective mapping, enrolled root, real SQL logins, rotation and revocation. #70 runs the [TLS smoke](../../src/test/lakehouse/fixtures/stock-scoped-tls.sh) for those reads and reconnect on verified PG-wire with SCRAM. | The scoped reader now bounds catalog and metadata reads and reuses the approved observation for exact-pin planning. The ordinary external pilot needs a deployed client-network, login and grant-generation test. Governed provider identity follows its own gate. Preserve ordinary/pinned count and denied-sibling controls. [External client handoff](modules/10-downstream-handoff.md#external-postgresql-client-handoff) |
 | Governed tables, 01/02/06/08 | #67–69 define BI reuse, provider scope and a verifier for 12 positive SQL executions and six refusals. Current governed results come from synthetic evidence. | Implement and run one provider's protected plan on a real enrolled table. Require exact source pin, actual consumption, masks and distinct effective scopes. Only then qualify reuse and multiple readers. [Verifier](modules/06c-governed-published-read.md) |
 | Managed send and recovery, 01/04 | #75–79 qualified discovery, scoped credentials, bounded ledger loads, stale-work refusal and native lookup/finalize after WAL restart. #80 qualified a native WAL authorization hold with zero provider requests and a lookup-only receipt. #81 rejects assigned launcher XIDs, bounds ledger-lock waits and qualifies a process-local Rust prepare handle that can be dropped without a catalog POST. #83 adds the [C preparation ABI](modules/04b-scoped-send-admission.md#process-local-native-preparation-abi), which exposes the exact bounded proposal. #85’s opt-in native 1.14 diagnostic joins role-bound static Send credentials to it after closing the ledger transaction, then discards the proposal. Opt-in 1.16 [dispatches once](modules/04b-scoped-send-admission.md#native-one-shot-dispatch) through the live handle after durable authorization and proves both reply-loss barriers with the static mapping fixture. Opt-in 1.17 supplies separate purpose-checked native session credentials and rejects mapping rotation during preparation. | Qualify actual provider issuance, renewal and revocation, hard-disable fencing, bounded polling and primary promotion. Keep recovered attempts lookup-only. [Publisher handoff](modules/04b-scoped-send-admission.md#native-worker-integration) |

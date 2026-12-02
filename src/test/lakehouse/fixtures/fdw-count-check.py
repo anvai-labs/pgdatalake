@@ -13,7 +13,7 @@ import platform
 import shlex
 import subprocess
 import time
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import uuid
@@ -165,12 +165,25 @@ def check_aggregate_projection(db, pin):
     print(f"Aggregate projection at {pin}: only id; local qual and whole-row controls passed", flush=True)
 
 
-def check_read_transport_pool(db, pin):
-    requests = []
+def scoped_transport_sql(db, pin, port, table):
     catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
-    s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
     prefix, _, enrolled = import_module("scoped-read-check").catalog_identity(db)
     metadata = enrolled["metadata"]
+    return f"""
+        CREATE SERVER transport_scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{catalog}', warehouse 'smoke', catalog_prefix '{prefix}',
+             s3_endpoint 'http://127.0.0.1:{port}', s3_region 'us-east-1',
+             expected_table_uuid '{metadata["table-uuid"]}', storage_root '{metadata["location"]}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER transport_scoped OPTIONS
+            (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+        CREATE FOREIGN TABLE {table} (id bigint) SERVER transport_scoped
+            OPTIONS (table '{db}.events', snapshot_id '{pin}');
+    """
+
+
+def check_read_transport_pool(db, pin):
+    requests = []
+    s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
 
     class ObjectStore(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -215,14 +228,7 @@ def check_read_transport_pool(db, pin):
                 DO $$ BEGIN PERFORM lakehouse.version(); END $$;
                 SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
                 BEGIN;
-                CREATE SERVER transport_scoped FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                    (endpoint '{catalog}', warehouse 'smoke', catalog_prefix '{prefix}',
-                     s3_endpoint 'http://127.0.0.1:{server.server_port}', s3_region 'us-east-1',
-                     expected_table_uuid '{metadata["table-uuid"]}', storage_root '{metadata["location"]}');
-                CREATE USER MAPPING FOR CURRENT_USER SERVER transport_scoped OPTIONS
-                    (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
-                CREATE FOREIGN TABLE transport_rows (id bigint) SERVER transport_scoped
-                    OPTIONS (table '{db}.events', snapshot_id '{pin}');
+                {scoped_transport_sql(db, pin, server.server_port, 'transport_rows')}
                 SET LOCAL lakehouse.cache_enabled = off;
                 SELECT array_agg(id ORDER BY id) FROM transport_rows;
                 SET LOCAL lakehouse.transport_pool = on;
@@ -242,6 +248,129 @@ def check_read_transport_pool(db, pin):
                       "connections_off_on": connections, "requests_per_arm": len(off),
                       "bytes_per_arm": sum(entry[-1] for entry in off),
                       "rows": [10, 20, 20, 30]}), flush=True)
+
+
+def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
+    entered, release, expired = Event(), Event(), Event()
+    requests, stalled = [], []
+    mode = scoped_pool or "off"
+    table = "old_rows" if scoped_pool is None else "cancel_rows"
+    s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
+
+    class ObjectStore(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0" if scoped_pool is None else "HTTP/1.1"
+
+        def do_GET(self):
+            self.relay()
+
+        def do_HEAD(self):
+            self.relay()
+
+        def relay(self):
+            conn = HTTPConnection(s3.netloc, timeout=5)
+            try:
+                conn.request(self.command, self.path, headers=dict(self.headers))
+                upstream = conn.getresponse()
+                body = upstream.read()
+                hold = (not entered.is_set() and self.command == method
+                        and self.path.split("?", 1)[0].endswith(".parquet")
+                        and upstream.status == (200 if method == "HEAD" else 206))
+                request = (self.client_address, self.command, self.path, self.headers.get("Range"),
+                           self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 "))
+                requests.append(request)
+
+                def hold_reply():
+                    stalled.append(request)
+                    entered.set()
+                    if not release.wait(5):
+                        expired.set()
+                if hold and method == "HEAD":
+                    hold_reply()
+                self.send_response(upstream.status)
+                for name, value in upstream.getheaders():
+                    if name.lower() in ("connection", "transfer-encoding"):
+                        continue
+                    if name.lower() != "content-length" or self.command == "HEAD":
+                        self.send_header(name, value)
+                if self.command == "GET":
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if hold and method == "GET":
+                    hold_reply()
+                if self.command == "GET":
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                conn.close()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ObjectStore) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            app = f"cancel_{db[-16:]}_{method.lower()}_{scoped_pool or 'unscoped'}"
+            if scoped_pool is None:
+                setup = f"ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{server.server_port}');"
+            else:
+                setup = scoped_transport_sql(db, pin, server.server_port, table)
+            with subprocess.Popen(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=os.environ | {"PGAPPNAME": app},
+            ) as psql:
+                try:
+                    psql.stdin.write(rf"""
+                        SET client_min_messages = debug1;
+                        DO $$ BEGIN PERFORM lakehouse.version(); END $$;
+                        BEGIN;
+                        {setup}
+                        SET LOCAL lakehouse.transport_pool = {mode};
+                        SET LOCAL lakehouse.cache_enabled = off;
+                        SHOW lakehouse.transport_pool;
+                        SELECT pg_backend_pid();
+                        SAVEPOINT before_read;
+                        \set ON_ERROR_STOP off
+                        SELECT array_agg(id ORDER BY id) FROM {table};
+                        \echo :SQLSTATE
+                        \set ON_ERROR_STOP on
+                        ROLLBACK TO before_read;
+                        SELECT pg_backend_pid();
+                        SELECT array_agg(id ORDER BY id) FROM {table};
+                        ROLLBACK;
+                    """)
+                    psql.stdin.close()
+                    psql.stdin = None
+                    assert entered.wait(10), f"no stalled Parquet {method} request"
+                    pid = int(sql(db, f"SELECT pid FROM pg_stat_activity WHERE application_name = '{app}'"))
+                    start = time.monotonic()
+                    assert sql(db, f"SELECT pg_cancel_backend({pid})") == "t"
+                    stdout, stderr = psql.communicate(timeout=12)
+                    elapsed_ms = (time.monotonic() - start) * 1000
+                    assert psql.returncode == 0, stderr
+                    assert stdout.splitlines() == [mode, str(pid), "57014", str(pid), "{10,20,20,30}"], stdout
+                    assert not expired.is_set(), f"cancellation waited for held {method} after {elapsed_ms:.1f} ms"
+                    assert len(stalled) == 1 and stderr.count("during context reset") == 1, (stalled, stderr)
+                    held = stalled[0]
+                    held_index = requests.index(held)
+                    if mode == "on":
+                        assert any(r[0] == held[0] for r in requests[:held_index]), requests
+                    retry = [r for r in requests[held_index + 1:] if r[1:4] == held[1:4]]
+                    assert retry and retry[0][0] != held[0] and held[4] and retry[0][4], requests
+                finally:
+                    release.set()
+                    if psql.poll() is None:
+                        psql.kill()
+        finally:
+            server.shutdown()
+            thread.join()
+    print(json.dumps({"case": "inflight-object-cancel", "method": method, "pin": str(pin),
+                      "scope": "unscoped" if scoped_pool is None else "scoped", "pool": mode,
+                      "fresh_retry_socket": True, "cleanup_count": 1,
+                      "cancel_and_retry_ms": round(elapsed_ms, 1), "stalled_requests": len(stalled),
+                      "sqlstate": "57014", "retry_rows": [10, 20, 20, 30]}), flush=True)
 
 
 @contextmanager
@@ -391,6 +520,9 @@ def main():
             check_aggregate_projection(db, parent)
             check_read_transport_pool(db, parent)
             check_scan_abort_cleanup(db)
+            for method in ("HEAD", "GET"):
+                for scoped_pool in (None, "off", "on"):
+                    check_inflight_object_cancel(db, parent, method, scoped_pool)
             # Keep the PG session and generic plan alive across a real external commit.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""
