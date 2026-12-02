@@ -122,7 +122,11 @@ when the reason predicate was empty. Its initialized scans still read
 fact metadata. A fact metadata refusal failed startup with `08000`.
 With metadata allowed, the eager filtered-aggregate SQL attempted a
 Parquet read on the empty-reason case and failed with `58030`.
-Any automatic sharing must preserve both boundaries. [Refusal-order
+The reason-gated SQL repeated the empty-reason behavior on both
+packages. A separate synthetic test showed that combining aggregates
+can still evaluate an unused inner branch after the outer gate succeeds.
+Any automatic path must preserve startup admission, outer data demand
+and the selected inner expressions. [Refusal-order
 receipt](../21-cache-performance-plan.md#separate-scan-admission-from-parquet-demand)
 
 ## Foreign-table statistics from live rows

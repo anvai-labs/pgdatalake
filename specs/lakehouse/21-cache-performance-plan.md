@@ -705,7 +705,7 @@ fork SQL counters, so use the independent HTTP recorder for a
 cross-build request comparison. The local stock 19.0 package loaded
 extension 1.0-fdw in a private socket, defaulted coalescing off,
 accepted an explicit enable and confirmed the absence of the fork's
-origin-stats SQL function. The saved-pin stock workload stays open.
+origin-stats SQL function. The saved-pin workload evidence is recorded below.
 
 For SF10, prefer an existing qualified pin set. The ds3 smoke
 database inventory on this run contained only SF1 attachments.
@@ -717,7 +717,15 @@ generation and record its scope and consumed bytes. The WSL workspace
 had 165 GiB free. Its cached DuckDB 1.4.4 generator produced 28,810
 store_sales rows at SF0.01 and round-tripped all rows through a
 252,661-byte three-column Parquet projection. This checks the local
-generator on a small input. Iceberg import and SF10 pins are open.
+generator on a small input. A follow-up created the two q9 tables
+in a fresh local Iceberg v2 warehouse with a SQLite catalog. The
+sealed 28,810 fact rows and one reason row retained exact typed
+multiplicities. Duplicate table creation failed. An append moved the
+current fact snapshot and the original pin still returned exactly
+28,810 rows. This qualifies the small create-and-pin sequence.
+An isolated REST/S3 destination, concurrent spill capacity and SF10
+pins are still needed. Keep the scale namespace separate from SF1
+and load it with create-only table semantics.
 
 
 #### Measured shaped SF1 with ext4 temp files
@@ -846,6 +854,56 @@ case. Fixed query shapes can carry this guard explicitly. Extending
 it to automatic sharing still requires branch-demand, selective-work
 and permission-equivalence tests.
 
+#### Guarded q9 repeat and stock PG19 evidence
+
+On the reviewed fork at the same two pins, the reason-gated and
+eager forms matched the heap result in all 28 executions. Five
+single-session pairs alternated order. Three paired bursts per arm
+started three sessions concurrently. Every execution issued 931 range
+attempts, received 25,373,857 ranged bytes and created zero temp files.
+The eight-logical-CPU profile used a 16 GiB cap, no swap and 4 MiB work
+memory. The guarded case preserved the no-Parquet empty-reason outcome.
+
+| q9 SQL shape | Five single runs, median | Single-run range | Three-session burst range | Queries/min across bursts |
+|---|---:|---:|---:|---:|
+| Reason-gated aggregate | 24.94 s | 24.85–24.99 s | 27.06–27.52 s | 6.61 |
+| Eager filtered aggregate | 25.08 s | 24.90–25.15 s | 26.90–27.18 s | 6.65 |
+
+A separate synthetic inner-branch test returned 15 from the original
+CASE with two qualifying price rows. The guarded aggregate moved
+the alternate profit expression into its input aggregate and raised
+`P0001` although CASE would select price. The outer reason guard
+preserves that outer demand boundary. Automatic sharing still
+requires proof for the selected inner branches, provider reads,
+selective work and effective permissions.
+
+The checksummed stock PG19.0 artifact loaded extension 1.0-fdw and
+ran on the same saved ten pins and shape, using the independent HTTP
+recorder. The table reports one attempt per SQL shape. Every completed
+query matched its independent heap result bag.
+
+| Stock SQL | Outcome | Range attempts | Ext4 temp bytes |
+|---|---:|---:|---:|
+| q1 shipped | 90 s deadline, `57014` | 175 | 13,508,608 |
+| q1 grouped | 100 rows in 3.32 s | 175 | 13,508,608 |
+| q9 shipped | One row in 73.20 s | 4,644 | 0 |
+| q9 reason-gated | One row in 21.85 s | 931 | 0 |
+| q10 shipped | Three rows in 31.66 s | 1,776 | 129,261,568 |
+
+The timed-out and grouped q1 arms matched in all observed origin
+request and byte counts as well as temp files and sizes. Plain
+EXPLAIN made zero provider requests for both. Shipped q1 retained
+the correlated aggregate subplan over the CTE. Grouping the store
+mean once removed that subplan. Use the grouped SQL as the stock
+q1 qualification candidate. The shipped stock q1 has no verified
+result within this deadline.
+
+Under the same Parquet-only fault, stock shipped and guarded q9
+returned zero rows with no fact Parquet attempt on empty reason.
+Both reached the fault on matching reason and reported `58030`.
+These stock samples qualify correctness for the completed canaries
+and the tested refusal order. Measure stock tail latency and scale
+separately.
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
 
