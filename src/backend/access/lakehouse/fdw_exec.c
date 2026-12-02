@@ -28,6 +28,7 @@
 #include "optimizer/tlist.h"
 #include "parser/parse_collate.h"
 #include "portability/instr_time.h"
+#include "storage/proc.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -50,7 +51,8 @@ static bool
 lakehouse_foreign_read_interrupted(void)
 {
 	return INTERRUPTS_CAN_BE_PROCESSED() &&
-		(QueryCancelPending || ProcDiePending || ClientConnectionLost);
+		(QueryCancelPending || ProcDiePending || ClientConnectionLost ||
+		 (TransactionTimeoutPending && TransactionTimeout > 0));
 }
 
 static void

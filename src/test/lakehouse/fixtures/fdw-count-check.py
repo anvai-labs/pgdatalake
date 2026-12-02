@@ -250,11 +250,22 @@ def check_read_transport_pool(db, pin):
                       "rows": [10, 20, 20, 30]}), flush=True)
 
 
-def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
+def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
+                                 column_body=False, count_data_path=None, interrupt="cancel"):
     entered, release, expired = Event(), Event(), Event()
     requests, stalled = [], []
+    parquet_data_ends = {}
     mode = scoped_pool or "off"
     table = "old_rows" if scoped_pool is None else "cancel_rows"
+    case = "count-open" if count_data_path else "column-body" if column_body else "task-open"
+    query = f"SELECT count(*) FROM {table}" if count_data_path else (
+        f"SELECT array_agg(id ORDER BY id) FROM {table}"
+    )
+    fatal_state = {"terminate": "57P01", "transaction-timeout": "25P04"}.get(interrupt)
+    timeout_sql = {
+        "statement-timeout": "SET LOCAL statement_timeout = '2s';",
+        "transaction-timeout": "SET LOCAL transaction_timeout = '2s';",
+    }.get(interrupt, "")
     s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
 
     class ObjectStore(BaseHTTPRequestHandler):
@@ -272,8 +283,19 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
                 conn.request(self.command, self.path, headers=dict(self.headers))
                 upstream = conn.getresponse()
                 body = upstream.read()
+                path = self.path.split("?", 1)[0]
+                is_parquet = path.endswith(".parquet")
+                data_range = False
+                # Identify column reads from the actual Parquet metadata boundary.
+                if column_body and is_parquet and upstream.status == 206:
+                    span, size_text = upstream.getheader("Content-Range").split()[1].split("/")
+                    end, size = int(span.split("-")[1]), int(size_text)
+                    data_range = end < parquet_data_ends.get(path, 0)
+                    if end + 1 == size and len(body) >= 8 and body.endswith(b"PAR1"):
+                        parquet_data_ends[path] = size - 8 - int.from_bytes(body[-8:-4], "little")
                 hold = (not entered.is_set() and self.command == method
-                        and self.path.split("?", 1)[0].endswith(".parquet")
+                        and is_parquet and (not column_body or data_range)
+                        and (count_data_path is None or path == count_data_path)
                         and upstream.status == (200 if method == "HEAD" else 206))
                 request = (self.client_address, self.command, self.path, self.headers.get("Range"),
                            self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 "))
@@ -311,13 +333,16 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            app = f"cancel_{db[-16:]}_{method.lower()}_{scoped_pool or 'unscoped'}"
+            app = f"cancel_{db[-16:]}_{interrupt}_{method.lower()}_{scoped_pool or 'unscoped'}"
             if scoped_pool is None:
                 setup = f"ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{server.server_port}');"
             else:
                 setup = scoped_transport_sql(db, pin, server.server_port, table)
+            if count_data_path:
+                explain = sql(db, f"BEGIN; {setup} EXPLAIN (FORMAT JSON) {query}; ROLLBACK;")
+                assert '"Lakehouse count": "resolved on demand"' in explain, explain
             with subprocess.Popen(
-                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db],
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-d", db],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, env=os.environ | {"PGAPPNAME": app},
             ) as psql:
@@ -332,13 +357,14 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
                         SHOW lakehouse.transport_pool;
                         SELECT pg_backend_pid();
                         SAVEPOINT before_read;
+                        {timeout_sql}
                         \set ON_ERROR_STOP off
-                        SELECT array_agg(id ORDER BY id) FROM {table};
+                        {query};
                         \echo :SQLSTATE
                         \set ON_ERROR_STOP on
                         ROLLBACK TO before_read;
                         SELECT pg_backend_pid();
-                        SELECT array_agg(id ORDER BY id) FROM {table};
+                        {query};
                         ROLLBACK;
                     """)
                     psql.stdin.close()
@@ -346,19 +372,36 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
                     assert entered.wait(10), f"no stalled Parquet {method} request"
                     pid = int(sql(db, f"SELECT pid FROM pg_stat_activity WHERE application_name = '{app}'"))
                     start = time.monotonic()
-                    assert sql(db, f"SELECT pg_cancel_backend({pid})") == "t"
+                    if interrupt in ("cancel", "terminate"):
+                        signal = "pg_cancel_backend" if interrupt == "cancel" else "pg_terminate_backend"
+                        assert sql(db, f"SELECT {signal}({pid})") == "t"
                     stdout, stderr = psql.communicate(timeout=12)
                     elapsed_ms = (time.monotonic() - start) * 1000
-                    assert psql.returncode == 0, stderr
-                    assert stdout.splitlines() == [mode, str(pid), "57014", str(pid), "{10,20,20,30}"], stdout
-                    assert not expired.is_set(), f"cancellation waited for held {method} after {elapsed_ms:.1f} ms"
-                    assert len(stalled) == 1 and stderr.count("during context reset") == 1, (stalled, stderr)
+                    assert not expired.is_set(), (
+                        f"{interrupt} waited for held {method} after {elapsed_ms:.1f} ms"
+                    )
+                    assert len(stalled) == 1, stalled
+                    cleanup_count = stderr.count("during context reset")
                     held = stalled[0]
                     held_index = requests.index(held)
+                    assert held[4], held
                     if mode == "on":
                         assert any(r[0] == held[0] for r in requests[:held_index]), requests
                     retry = [r for r in requests[held_index + 1:] if r[1:4] == held[1:4]]
-                    assert retry and retry[0][0] != held[0] and held[4] and retry[0][4], requests
+                    if fatal_state:
+                        assert psql.returncode != 0 and f"FATAL:  {fatal_state}:" in stderr, stderr
+                        assert not requests[held_index + 1:], requests
+                        retry_result = None
+                    else:
+                        assert psql.returncode == 0, stderr
+                        expected = "3" if count_data_path else "{10,20,20,30}"
+                        assert stdout.splitlines() == [mode, str(pid), "57014", str(pid), expected], stdout
+                        if not count_data_path:
+                            assert cleanup_count == 1, stderr
+                        if column_body:
+                            assert "released FDW scan session and row reader during context reset" in stderr, stderr
+                        assert retry and retry[0][0] != held[0] and retry[0][4], requests
+                        retry_result = 3 if count_data_path else [10, 20, 20, 30]
                 finally:
                     release.set()
                     if psql.poll() is None:
@@ -367,10 +410,11 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None):
             server.shutdown()
             thread.join()
     print(json.dumps({"case": "inflight-object-cancel", "method": method, "pin": str(pin),
+                      "phase": case, "range": held[3], "interrupt": interrupt,
                       "scope": "unscoped" if scoped_pool is None else "scoped", "pool": mode,
-                      "fresh_retry_socket": True, "cleanup_count": 1,
-                      "cancel_and_retry_ms": round(elapsed_ms, 1), "stalled_requests": len(stalled),
-                      "sqlstate": "57014", "retry_rows": [10, 20, 20, 30]}), flush=True)
+                      "fresh_retry_socket": bool(retry), "context_reset_count": cleanup_count,
+                      "elapsed_ms": round(elapsed_ms, 1), "stalled_requests": len(stalled),
+                      "sqlstate": fatal_state or "57014", "retry_result": retry_result}), flush=True)
 
 
 @contextmanager
@@ -523,6 +567,9 @@ def main():
             for method in ("HEAD", "GET"):
                 for scoped_pool in (None, "off", "on"):
                     check_inflight_object_cancel(db, parent, method, scoped_pool)
+            check_inflight_object_cancel(db, parent, "GET", "on", column_body=True)
+            for interrupt in ("statement-timeout", "terminate", "transaction-timeout"):
+                check_inflight_object_cancel(db, parent, "HEAD", "on", interrupt=interrupt)
             # Keep the PG session and generic plan alive across a real external commit.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""
@@ -540,6 +587,12 @@ def main():
             child = int(trino(history))
             assert child != parent
             assert int(trino(f'SELECT count(*) FROM iceberg.{db}."events$files" WHERE content=1')) > 0
+            data_paths = trino(f'SELECT file_path FROM iceberg.{db}."events$files" WHERE content=0').splitlines()
+            assert len(data_paths) == 1, data_paths
+            data_file = urlsplit(data_paths[0])
+            assert data_file.scheme == "s3" and data_file.path.endswith(".parquet"), data_file
+            check_inflight_object_cancel(db, child, "HEAD", "on",
+                                         count_data_path=f"/{data_file.netloc}{data_file.path}")
             sql(db, f"""
                 CREATE FOREIGN TABLE new_rows(id bigint) SERVER lake OPTIONS
                   (table '{db}.events', snapshot_id '{child}');
