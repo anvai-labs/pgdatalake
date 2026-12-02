@@ -252,3 +252,128 @@ reproduce today exactly.
 - Ask, don't guess: if a design question in §0 or the review notes in
   spec 21 (`specs/lakehouse/21-cache-performance-plan.md`, v2) is
   unresolved, ask the human before coding.
+
+
+---
+
+# HANDOFF ADDENDUM v2 (2026-12-01) — insights after slices A/B/C.1; resume at C.2
+
+This addendum supersedes conflicting text above. Everything here is
+measured and banked in spec 21 (§4.1, §10, §11, §12, §13, §14).
+
+## A. Confirmed insights (all receipt-backed — reason from these)
+
+1. **The projection fix was the dominant win, not the cache.**
+   Landing "keep physical target lists out of FDW projection" cut
+   q9 839s -> 68s (12.3x), q10 229s -> 36.6s (6.2x), q1 12.6s ->
+   3.4s (3.7x); range GETs 59,043 -> 4,628 (q9). Root cause: the FDW
+   computed its read-set from the core PHYSICAL target list (every
+   column), over-projecting remote reads. Lesson: audit what the
+   storage layer is ASKED to read before optimizing HOW it reads.
+2. **Per-GET pipeline overhead is placement-independent and is THE
+   bottleneck.** Controlled falsification: cross-network q9 (59.0s)
+   BEAT loopback q9 (68.0s), identical origin profile (4,628 GETs /
+   85.8MB) and digest. Same-statement controls: 25.6ms/GET loopback,
+   21.3ms/GET cross-LAN. The overhead is OUR storage layer (signing,
+   object_store bookkeeping, rotational seeks, SERIAL scheduling) —
+   not the network (85.8MB crosses the LAN in ~1-2s). Consequence:
+   wall time = GET count x per-GET latency in every placement.
+3. **Pooling: neutral on loopback+LAN** (medians within noise, ranges
+   overlap; q9 ON-arm carried a 131s outlier). Keep
+   `lakehouse.transport_pool` default OFF. Its expected value is on
+   remote/TLS endpoints — measurable there, not here.
+4. **The block cache: zero hits by design at present** (per-handle
+   keys — #100's authorization boundary, KEPT: the revocation test
+   pins it). Cache on/off is neutral at SF1. Do not re-litigate the
+   keying; slice D's conditional-read design is the sanctioned path
+   to reuse.
+5. **Concurrency scales 91-97%** (3 parallel backends, origin deltas
+   identical under contention, backends ~30% CPU, Garage <9%). The
+   fetch path is request-latency bound per backend, NOT CPU- or
+   bandwidth-bound. 32 cores are mostly idle; parallel-worker shape
+   matters more than core count.
+6. **Shape emulation is honest**: the prescribed 8-vCPU shape costs
+   q9 +39% (92-113s), q10/q1 +13-16% vs the 16-core host. Bare-metal
+   16c receipts are optimistic; shape-emulated receipts (spec 21
+   §14.1b) are the instance expectation.
+7. **Cost model (S3 Gateway VPC endpoint, same region => transfer
+   $0)**: the REQUEST COUNT is the entire bill. Projection fix cut
+   q9's 1,000-execution request cost 12.4x ($23.67 -> $1.91). Slice
+   C.2 cuts it ~10x more. Slice D cuts it toward zero for warm
+   repeats. Full table: spec 21 §10.
+8. **Scale model (spec 21 §13)**: linear bytes/GET-count scaling puts
+   SF100 at ~460k GETs/run WITHOUT coalescing — the coalescer is what
+   makes SF10/SF100 tractable. Cache-residency rule (dataset <= RAM)
+   keeps memory-optimized instances optimal SF1 -> SF100.
+
+## B. THE OPTIMAL DIRECTION (resume here)
+
+**Next mergeable unit: slice C.2 — zero-gap range coalescing.**
+- Red tests FIRST: coalescer unit tests (overlap/adjacency/size cap/
+  concurrent requesters on one merged GET/LIMIT+cancellation
+  mid-merge); fixture: q1 `range_gets` drops materially with
+  identical digest; gate-off == today exactly.
+- Design constraints (from review, binding): merge ranges ALREADY
+  KNOWN to overlap or abut within a row group (the reader is
+  synchronous — do not wait on hypothetical requests); zero gap
+  first; ONE owner for read-ahead; explicit memory cap; preserve
+  early LIMIT and cancellation. Gate `lakehouse.read_coalescing`
+  default OFF. 64KiB-gap / 8MiB-union are sweep points, not defaults.
+- Receipt target: q9 cross-network 59s -> single-digit seconds; q1
+  171 -> ~40-60 GETs; digests identical; gate-off parity.
+
+**Then: slice D** (cross-execution reuse) — but ONLY after D0:
+the conditional-read qualification protocol (pin provider build/
+encryption/credential path; `bytes=0-0` probe; reject full bodies;
+account 206) and the byte-identity index + execution-permission
+binding redesign (spec 21 §6.2). The revocation-first ladder's first
+failing test (warm repeat after revocation = zero rows) comes before
+any speedup measurement. Gate `lakehouse.cross_execution_cache`
+default OFF.
+
+**Also queued**: the projection fix revealed the read-set is
+computable at plan time — consider exposing planned column-chunk
+read sets to the coalescer (it turns C.2 from reactive merging into
+planned batch reads; design note first, it changes the coalescer
+interface).
+
+## C. Environment laws (unchanged, all binding)
+
+- ds3 laws (vsingh role, :5595, DESTDIR, stop-before-install,
+  never cp a live .so, tmp-cleaner hazard, pkill self-match trap).
+- aiserver1 shape emulation: cgroup containers via `scripts/perf/
+  emulate-shape.sh` (r7g.2xl = 8 cpus/64GB verified end-to-end; see
+  §14.1a table). Emulation limits stamped on receipts (100ms cgroup
+  windows, host core speed, host memory bandwidth).
+- Receipt labeling: env=ds3-emulation vs env=aiserver1-cross-network
+  vs env=aws-audit — never cross-env compare absolutes.
+- Benchmark discipline: ONE live backend per arm (counters are
+  per-backend), pg_backend_pid recorded, digests FAIL the run on
+  mismatch, median+range (p95 needs >=20 samples), plans preserved.
+- Merge law: TDD red->green same commit, specs same commit,
+  squash-merge, clean-context adversarial review + green datalake-ci
+  (RULES §5).
+
+## D. Artifacts map
+
+- spec 21 (v2 + §4.1/§10/§11/§12/§13/§14.x): the plan + receipts.
+- `scripts/perf/rebaseline.py`: live-connection paired rebaseline
+  (EXTRA_SET arm hook).
+- `scripts/perf/emulate-shape.sh`: shape-emulated container launcher.
+- `scripts/perf/tpcds/queries/`: q1-q10 canonical (SF1).
+- Fixture: `origin-stats-check.py` (attribution), `q4-pivot-check.py`
+  (fold), `fdw-count-check.py` (EXPLAIN names — keep property names
+  stable), `cache-counters-check.py`.
+- Branch state: feat/origin-stats = origin/lakehouse-dev (b96b5c0bccf,
+  has #102/#106/#111) + rebaseline driver + handoff/spec docs.
+  PR #106 was merged; open a NEW PR per mergeable unit.
+
+## E. Ask-list (decide with the human, don't guess)
+
+1. C.2 gate name/default confirm (`lakehouse.read_coalescing`, OFF).
+2. Coalescer interface change if planned read-sets are exposed
+   (B.2 note) — new FFI surface, small ABI review.
+3. Slice D: confirm the byte-identity index storage (in-memory per
+   backend vs a small table) before implementation.
+4. SF10 dataset generation timing (pyiceberg x10 ~3GB on ds3) —
+   after C.2 receipts, per spec 21 §13.4.
