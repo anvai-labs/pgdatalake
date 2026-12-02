@@ -723,9 +723,39 @@ sealed 28,810 fact rows and one reason row retained exact typed
 multiplicities. Duplicate table creation failed. An append moved the
 current fact snapshot and the original pin still returned exactly
 28,810 rows. This qualifies the small create-and-pin sequence.
-An isolated REST/S3 destination, concurrent spill capacity and SF10
-pins are still needed. Keep the scale namespace separate from SF1
-and load it with create-only table semantics.
+A dedicated WSL Lakekeeper/SeaweedFS project then qualified the same
+create-only sequence over REST/S3. Both services used cached image
+digests and loopback-only host bindings on an owned bridge. Stock
+PG19 as a non-superuser matched the exact bags at the retained
+28,810-row fact pin and the 28,811-row head. The reason table had
+one row at its pin. The store read recorded 19 and 24 ranged
+requests for the fact pin and head. A deliberately enrolled sibling
+root returned `42501` with one catalog request and zero S3 requests.
+
+After restarting the two owned services, the first read attempted
+after REST discovery returned a scoped object-read deadline error.
+After a signed reader verified an actual Parquet result, new PG19
+connections matched the exact pins, rows and request counts. A
+fixture readiness check must include both the REST route and an
+authenticated data read.
+
+Three concurrent stock PostgreSQL backends each processed 262,144
+synthetic rows under a 192 MiB temp-file cap. PostgreSQL reported
+six ext4 temp files totalling 405 MiB in the owned tablespace.
+The workspace measured 163.5 GiB free. The proposed SF10 admission
+budget is 36 GiB on that filesystem, with 12 GiB for generation and
+export, 8 GiB for import, 6 GiB for concurrent spill and 10 GiB
+of reserve. The 405 MiB result qualifies the spill path. Full-scale
+space use and spill latency still require a workload receipt.
+
+Use the repository's SeaweedFS fixture for inexpensive protocol
+and pin checks. The prior ds3 latency measurements used Garage.
+Keep the object store, version, placement and reader settings fixed
+across a scale comparison. If the WSL SeaweedFS fixture hosts SF10,
+collect a matching SF1 baseline there first. Conditional requests,
+credentials and retry behavior need independent provider-specific
+qualification. Keep the scale namespace separate from SF1 and
+load it with create-only table semantics.
 
 
 #### Measured shaped SF1 with ext4 temp files
@@ -1223,9 +1253,13 @@ choosing memory capacity or network capacity.
 
 1. Choose the smallest candidate that meets the SF1 admission, memory,
    and throughput gates on the selected architecture.
-2. After the SF1 C.2 receipt and explicit approval, generate SF10 on ds3.
-   The roughly 3 GB estimate assumes the same generator and layout.
-   Run the paired rebaseline and sweep, including §13.3.
+2. After the SF1 C.2 receipt and explicit approval, generate SF10
+   in an isolated fixture with measured free space and a recorded
+   spill budget. The local WSL REST/S3 preflight now qualifies the
+   small create-and-pin sequence. Collect SF1 and SF10 on the same
+   provider profile for a comparable scale result. The roughly 3 GB
+   dataset estimate assumes the same generator and layout. Run the
+   paired rebaseline and sweep, including §13.3.
 3. Use the resulting request, memory and spill evidence to pick an SF100
    shape and cache budget. Size PostgreSQL memory and reader concurrency
    from the observed pressure and qualified reusable working set.

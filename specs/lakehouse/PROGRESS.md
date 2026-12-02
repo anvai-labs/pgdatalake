@@ -26,8 +26,8 @@ flowchart LR
     Shape --> Filter["q9 filtered aggregate · 5 pairs and 3 paired bursts<br/>DONE · eager read changes refusal order"]
     Filter --> Guard["Reason-gated SQL · 5 pairs and 3 paired bursts<br/>DONE · 931 ranges and zero spill"]
     Guard --> FilterRepeat["Inner-branch red case reproduced<br/>Selective work and roles remain open"]
-    Guard --> SF10Setup["SF10 fixture · tiny local Iceberg seal PASS<br/>OPEN · isolated REST/S3 and spill capacity"]
-    SF10Setup --> SF10["SF10 shape and concurrency trial<br/>OPEN · eligible pins"]
+    Guard --> SF10Setup["WSL REST/S3 fixture · pinned reads after restart<br/>PASS · 3 concurrent spills"]
+    SF10Setup --> SF10["SF10 generation and matched SF1 baseline<br/>OPEN · approval and full-scale receipt"]
     Shape --> Requalify["Stock PG19 · pinned q9 and q10 PASS<br/>q1 grouped PASS · shipped timeout"]
     Requalify --> StockLoad["Stock repeated load and tail latency<br/>OPEN"]
     SF10 --> Scale["M4 · Cost, sizing and provider audit<br/>LATER"]
@@ -43,8 +43,8 @@ flowchart LR
     classDef merged fill:#dcfce7,stroke:#166534,color:#132f20
     classDef critical fill:#fef3c7,stroke:#a16207,color:#432607,stroke-width:2px
     classDef gated fill:#e0f2fe,stroke:#0369a1,color:#112a3d
-    class Core,Read,C2,Runner,Pins,Census,Package,Oracle,SF1,Decision,Next,Shape,Filter,Guard,Requalify merged
-    class SF10Setup,SF10,FilterRepeat critical
+    class Core,Read,C2,Runner,Pins,Census,Package,Oracle,SF1,Decision,Next,Shape,Filter,Guard,Requalify,SF10Setup merged
+    class SF10,FilterRepeat critical
     class StockLoad,Scale,Hosted,Managed,Retain,Preview,D0,Reuse,More gated
 ```
 
@@ -61,8 +61,10 @@ and zero spill. Its Parquet refusal on an empty reason blocks a
 transparent rewrite. The reason-gated SQL repeated at 24.94 s median
 and passed the empty-reason case on fork and stock. The stock q1
 shipped shape timed out with the same origin work as grouped q1.
-The small local Iceberg fixture sealed and retained its original
-pin. SF10 still needs an isolated REST/S3 fixture and spill capacity.
+The small owned REST/S3 fixture retained both fact pins after a
+restart and three stock sessions spilled 405 MiB to ext4. SF10
+generation and the same-provider SF1 baseline are the next scale
+dependencies.
 Hosted pilot and managed preview have independent release gates. The
 foundation audit preserves the original schedule assumptions. [Release gates](modules/08a-core-release-gates.md)
 · [Historical schedule](20-foundation-audit.md#gantt-planning-view)
@@ -71,7 +73,7 @@ foundation audit preserves the original schedule assumptions. [Release gates](mo
 |---|---|---|
 | M0–M1 Core read foundation | #106 consumes the required projection and exposes per-backend accounting. #105 and #113 cancel provider waits and preserve exact pinned retries. #110 validates ranges alongside cancellation. Both Linux FDW packages have release fixture coverage. | Validate the actual deployed package, provider/client network, rotation, TLS and capacity before a hosted release. |
 | C.2 In-execution coalescing | #114 merged at `5f73bae4e28` after two hosted runs and independent review. The local exact-pin fixture cut four ranged GETs to three at 392 bytes with identical pairs and byte coverage in both cache modes. The merged body canceled with `57014` and retried at the same pin. The GUC defaults off. | The pinned SF1 comparison held logical requests flat. Keep coalescing default off and qualify repeated-scan sharing separately. [C.2 contract](21-cache-performance-plan.md#52-c2--zero-gap-coalescing-after-projection) |
-| C.2c SF1 fixture | #112 merged the pinned workload preset. The read-only independent census covered 25 manifest files at all ten candidate pins. All eight `store_sales` files exceed 1,024 rows. Two small dimension files pass the file-size screen, with singleton or non-adjacent query projection. The reviewed package passed its checksum, startup and coalescing GUC smoke in an isolated ds3 socket. | The saved-pin q1/q9/q10 gate comparison passed against the independent heap oracle for all ten tables. Five q9 pairs verified lower HTTP requests with an 85 MiB memory-backed spill. The shaped scoped-fork comparison passed with ext4 temp files and three concurrent sessions. Stock pinned q9/q10 and grouped q1 passed. Shipped stock q1 exceeded 90 seconds. Prepare the isolated SF10 fixture and measure repeated stock load. [Pinned qualification](../../scripts/perf/README.md#pinned-tpc-ds-qualification) |
+| C.2c SF1 fixture | #112 merged the pinned workload preset. The read-only independent census covered 25 manifest files at all ten candidate pins. All eight `store_sales` files exceed 1,024 rows. Two small dimension files pass the file-size screen, with singleton or non-adjacent query projection. The reviewed package passed its checksum, startup and coalescing GUC smoke in an isolated ds3 socket. | The saved-pin q1/q9/q10 gate comparison passed against the independent heap oracle for all ten tables. Five q9 pairs verified lower HTTP requests with an 85 MiB memory-backed spill. The shaped scoped-fork comparison passed with ext4 temp files and three concurrent sessions. Stock pinned q9/q10 and grouped q1 passed. Shipped stock q1 exceeded 90 seconds. The owned WSL REST/S3 smoke passed pinned reads and the ext4 spill drill. Generate the approved SF10 fixture and capture a matching SF1 baseline. [Pinned qualification](../../scripts/perf/README.md#pinned-tpc-ds-qualification) |
 | M2 Managed preview | Core fixture evidence covers WAL-backed staging, reply-loss reconciliation, compatible cuts and independent exact rows. | Rejoin effective-role retention, credentials, scheduler and single-writer recovery on the intended deployment. [Managed gates](modules/08a-core-release-gates.md) |
 | M3 Provider parity and Slice D | Exact pins and selected schema/delete profiles are qualified locally. #110 established conditional-read evidence for its named profile. | Qualify each deployed credential and encryption path, then unchanged-credential revocation, generation replacement, and governed row/column enforcement. [Reuse gates](21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review) |
 | M4–M5 Scale, maintenance and expansion | Local diagnostics and targeted fixes are merged. Existing shape and cost numbers come from historical profiles. | Complete shaped SF1 and approved SF10 evidence, then decide SF100. Production maintenance, capacity/soak, additional catalogs and marketplace surfaces follow their own gates. |
