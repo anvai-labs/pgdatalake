@@ -8,10 +8,12 @@ use std::{
 use crate::catalog::metadata::{
     FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
 };
-use crate::catalog::rest::{RestCatalog, RestError, StaticToken};
+use crate::catalog::rest::{RestError, ScopedCatalogReader};
 use crate::parquet::ScopedFieldMode;
 use crate::scan::{ScanPlan, ScanPredicate};
-use crate::storage::{fetch_metadata_bounded, Location, S3Options, StorageError, StorageIo};
+use crate::storage::{
+    fetch_metadata_bounded, Location, ReadInterruptProbe, S3Options, StorageError, StorageIo,
+};
 
 const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
@@ -170,7 +172,7 @@ pub(crate) struct ReadBinding {
     table_uuid: uuid::Uuid,
     catalog_prefix: String,
     region: String,
-    catalog: RestCatalog,
+    catalog: ScopedCatalogReader,
 }
 
 /// One metadata observation fetched from the enrolled route and storage root.
@@ -349,10 +351,7 @@ impl ReadBinding {
             table_uuid: uuid,
             catalog_prefix,
             region,
-            catalog: RestCatalog::new_scoped(
-                &checked_endpoint(endpoint, false)?,
-                Box::new(StaticToken(token)),
-            )?,
+            catalog: ScopedCatalogReader::new(&checked_endpoint(endpoint, false)?, token)?,
         })
     }
 
@@ -363,13 +362,14 @@ impl ReadBinding {
         client: crate::session::S3ClientOptions,
         predicate: Option<&ScanPredicate>,
         selector: Option<&SnapshotSelector>,
+        interrupt: Option<ReadInterruptProbe>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         let Some(SnapshotSelector::Id { value }) = selector else {
             return Err(ReadError::unsupported(
                 "bound reads require an explicit snapshot ID",
             ));
         };
-        self.observe(namespace, table, client)?
+        self.observe(namespace, table, client, interrupt)?
             .plan_snapshot(*value, predicate)
     }
 
@@ -378,6 +378,7 @@ impl ReadBinding {
         namespace: &[&str],
         table: &str,
         client: crate::session::S3ClientOptions,
+        interrupt: Option<ReadInterruptProbe>,
     ) -> Result<BoundReadObservation, ReadError> {
         // Names form URL path segments. Refuse dot segments before URL handling.
         if namespace.is_empty()
@@ -410,12 +411,13 @@ impl ReadBinding {
         // The operator provides the exact route. Fetching configuration could
         // accept delegated storage credentials or change the route or profile.
         let prefix = (!self.catalog_prefix.is_empty()).then_some(self.catalog_prefix.as_str());
-        let metadata_location = self.catalog.load_scoped_metadata_location(
+        let metadata_location = self.catalog.load_metadata_location(
             namespace,
             table,
             prefix,
             SCOPED_METADATA_BYTES,
             SCOPED_METADATA_DEADLINE,
+            interrupt,
         )?;
 
         let (io, key) = self.root.open(&metadata_location, &s3)?;
@@ -486,6 +488,7 @@ mod tests {
                     secret_access_key: Some("fixture".into()),
                     ..Default::default()
                 },
+                None,
             ) else {
                 panic!("catalog HTTP {code} must refuse the read before S3");
             };
@@ -596,6 +599,7 @@ mod tests {
                     secret_access_key: Some("test-secret".into()),
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         assert_eq!(observation.metadata().current_snapshot_id, Some(PIN + 1));

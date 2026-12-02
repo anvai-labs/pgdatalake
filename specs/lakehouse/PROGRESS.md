@@ -14,10 +14,14 @@ at service main `9b5ed0909198`.
 
 The [foundation audit](20-foundation-audit.md) traces the cache and
 planning repairs, scan ownership, release gates and estimated schedule.
-The first reader follow-up covers cancellation while an FDW task object
-request is outstanding. Scan planning and catalog waits require their
-own coverage. Parallel admission depends on an authorized immutable
-work description and a qualified per-worker request and memory budget.
+Public #105 covers cancellation while an FDW task object request is
+outstanding. The `feature/m1-interruptible-fdw-session` checkpoint extends
+the probe to scoped REST LOAD during ordinary scans and COUNT. Local stock
+and fork fixtures verify same-session recovery for held headers and bodies. Hosted
+CI and independent PR review remain pending. Object-store reads during scan
+startup and unscoped catalog waits retain separate coverage gates. Parallel
+admission depends on an authorized immutable work description and a
+qualified per-worker request and memory budget.
 [Scoped lookup](modules/06b-scoped-read-handoff.md) ·
 [Reader ownership](modules/02-iceberg-reader.md#fdw-scan-ownership)
 
