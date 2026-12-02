@@ -1,0 +1,37 @@
+Anvai Lake published-reader recovery prerelease v0.1.0-reader.1
+
+Code under test  e25699d00f4d59583f774858ca37cefcbfa405aa
+Integration SHA  c92391ef0d5f2d146d2c8c5a83f82da7fe5afa1a
+Identical tree   4d72a641ec883ba006efb636372f5998616a21c1
+Build profile    WSL Linux, fresh clone and target, CC=/usr/bin/gcc, CCACHE_DISABLE=1
+Rust             Locked dependencies from the local source registry, fresh compiled target
+Services         Fresh project-specific volumes and loopback ports. Local container images.
+Fixture smoke    SeaweedFS S3, Azurite and fake GCS object round trips. Lakekeeper + Trino.
+
+$ meson setup build -Ddatalake=enabled -Dcassert=true
+$ ninja -j12 -C build
+$ meson install -C build --destdir <fresh-clone>/build/tmp_install
+$ meson test -C build --suite setup
+1/3 setup - postgresql:tmp_install        OK               0.25s
+2/3 setup - postgresql:install_test_files OK               0.05s
+3/3 setup - postgresql:initdb_cache       OK               0.69s
+$ meson test -C build --suite regress
+1/1 regress - postgresql:regress/regress OK               11.84s   243 subtests passed
+$ meson test -C build --suite lakehouse
+1/1 lakehouse - postgresql:lakehouse/regress OK               3.91s   12 subtests passed
+$ cargo test --offline --locked --release --target-dir <fresh-compiled-target>
+test result: ok. 202 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.61s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Manual SQL and independent engine output (new fixture and new local PGDATA for each package)
+Trino pinned snapshot 8394846345179977377 rows ['10', '20', '20', '30']
+fork postgres (PostgreSQL) 20devel snapshot 8394846345179977377
+SHOW lakehouse.read_window_growth => off
+SELECT array_agg(id ORDER BY id) FROM events => {10,20,20,30} (off and on)
+stock postgres (PostgreSQL) 19.0 snapshot 8394846345179977377
+SHOW lakehouse.read_window_growth => off
+SELECT array_agg(id ORDER BY id) FROM events => {10,20,20,30} (off and on)
+
+Native CI and Rust CI
+https://github.com/anvai-labs/pgdatalake/actions/runs/46988812257
+https://github.com/anvai-labs/pgdatalake/actions/runs/46988821867
