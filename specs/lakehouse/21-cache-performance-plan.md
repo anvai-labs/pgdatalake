@@ -554,6 +554,25 @@ selective consumer separately because a union projection can read wider
 ranges and create temp files that individual scans would avoid. Managed
 reads add the executor snapshot and retained overlay cut to the proof.
 
+#### Explicit filtered-aggregate control
+
+Keep a second SQL-only control for q9. Compute the count and both
+fixed-scale numeric averages per quantity interval in a scalar
+PostgreSQL aggregate with `FILTER`. The outer CASE applies the
+original thresholds and the reason scan retains its result
+multiplicity. This control can stream the projection without
+materializing fact rows. It may evaluate an average or fetch a
+column that the shipped query would skip. Keep it explicit and
+measure its real work before considering a planner path.
+
+In a local SQL fixture, the control matched the shipped q9 result
+bag with duplicate fact rows, duplicate reason rows, null quantities
+and values, empty intervals, no facts and no reason rows. The test
+included a threshold-crossing interval and retained two output rows
+for duplicate reasons. Provider failure order needs its own receipt. The shaped pinned
+smoke below records the initial cost evidence. Keep the original scalar expressions in
+PostgreSQL for the control so it uses the existing numeric semantics.
+
 #### Measured q9 canary at the saved SF1 pins
 
 The reviewed `5f73bae4e28` package ran extension 1.27 against the ds3
@@ -672,8 +691,85 @@ First compare the two q9 SQL shapes at 4 MiB with disk-backed spill
 under the verified limits. Then sweep `work_mem` with the logical
 query shape fixed and sample concurrent sessions separately. Include
 total temp bytes and peak process or cgroup memory in the decision.
-A higher per-node memory budget can trade away concurrency. Keep the
-pinned q1/q10 control queries to catch collateral regressions.
+A higher per-node memory budget can trade away concurrency. The scoped
+q9 one-shot sweeps at 32 and 128 MiB both retained the same 85 MiB
+temp file as 4 MiB. A higher default has no demonstrated benefit here.
+Keep the pinned q1/q10 control queries to catch collateral regressions.
+
+This profile uses the fork package. Its build includes the
+correlated-aggregate planner hook that q1 can use. The stock PG19
+source manifest excludes that module. Qualify stock timings with
+their own SQL shapes and release artifact before using them for a
+pilot latency target. The stock install script also omits the
+fork SQL counters, so use the independent HTTP recorder for a
+cross-build request comparison.
+
+For SF10, prefer an existing qualified pin set. The ds3 smoke
+database inventory on this run contained only SF1 attachments.
+The ext4 volume had about 3.3 GiB free, close to the existing
+estimated compressed SF10 size alone. A new fixture also needs
+room for generation, import and the authorized concurrent temp
+budget. Choose an adequately sized isolated destination before
+generation and record its scope and consumed bytes. The WSL workspace
+had 165 GiB free. Its cached DuckDB 1.4.4 generator produced 28,810
+store_sales rows at SF0.01 and round-tripped all rows through a
+252,661-byte three-column Parquet projection. This checks the local
+generator on a small input. Iceberg import and SF10 pins are open.
+
+
+#### Measured shaped SF1 with ext4 temp files
+
+The reviewed fork at `5f73bae4e28` ran on x86_64 with affinity to
+eight logical CPUs, 16 GiB of cgroup memory and zero swap. Each
+PostgreSQL backend was checked before execution. PGDATA stayed on
+tmpfs and logged temp files resolved to the owned ext4 tablespace.
+A 50,000-row SQL smoke verified the path before timing. The cgroup
+also included the benchmark client and local HTTP relays. The
+provider caches were left in their existing state.
+
+Cache, coalescing and transport pooling were off. Read profiling
+was on and parallel workers were disabled so the session count
+describes the database workers. The 192 MiB temp-file limit applied
+per backend. Every execution matched the heap result at the saved
+pins. Five q9 pairs alternated order in one backend. The other rows
+are one-shot controls or bursts with the tabulated session count.
+
+| Query | Sessions | work_mem MiB | Groups | Group elapsed s | Group range attempts | Group temp MiB | Highest sampled cgroup MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| q1 | 1 | 4 | 1 | 3.53 | 175 | 12.9 | 239 |
+| q10 | 1 | 4 | 1 | 35.22 | 1,776 | 123.3 | 364 |
+| q9 shipped | 1 | 4 | 5 | 72.91 | 4,644 | 0.0 | 232 |
+| q9 materialized | 1 | 4 | 5 | 28.33 | 931 | 85.0 | 318 |
+| q9 materialized | 1 | 32 | 1 | 28.08 | 931 | 85.0 | 321 |
+| q9 materialized | 1 | 128 | 1 | 28.62 | 931 | 85.0 | 438 |
+| q9 shipped | 3 | 4 | 1 | 84.04 | 13,932 | 0.0 | 245 |
+| q9 materialized | 3 | 4 | 1 | 30.76 | 2,793 | 255.1 | 507 |
+
+With five groups, elapsed time is the median. For one group it is
+the time from the first issued query through the final completed
+query. Temp MiB counts sizes recorded against PostgreSQL's
+tablespace and confirmed by database counters. File sizes measure
+spill allocation. Device writes and cold-cache disk latency were
+outside this run. The sampled cgroup high includes cache pages
+and relay memory. It describes service usage within the trial.
+
+The shipped q9 single-session range was 72.56–72.97 seconds. The
+materialized range was 28.15–28.50 seconds. In the three-session
+bursts, the client spans were 83.93–84.04 and 30.64–30.76 seconds.
+The bursts completed at 2.14 and 5.85 queries per minute respectively. Treat those rates as single-burst
+observations. Tail percentiles and independent first-row timing
+remain open.
+
+A separate one-session filtered-aggregate smoke used the same two q9
+pins, 4 MiB work memory and the same shaped profile. It returned the
+same one-row heap digest in 24.95 seconds, with 931 range attempts
+and 25,373,857 range bytes. The plan contained an aggregate and
+exactly one foreign scan of each input. PostgreSQL counters and the
+tablespace log both recorded zero query temp files. This was a fresh
+cluster, one sample and a different trial order. The new control is
+the next candidate for repeated q9 comparison. The result does not
+qualify automatic rewriting, provider refusal order or concurrent
+performance of the filtered form.
 
 
 ## 6. Slice D (step 3): cross-execution reuse — P0 redesign from review
