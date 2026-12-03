@@ -94,6 +94,11 @@ V3_SCHEMA = [{"id": 7, "name": "score", "type": "long", "required": False}]
 V3_PARENT = 9_007_199_254_740_993
 V3_CHILD = 9_007_199_254_740_994
 V3_UUID = "ed26c8ba-5767-494e-aac6-d06a615d65b6"
+V3_PARTITIONED_UUID = "77480d63-e199-4d77-a2cb-2d83d5bb3119"
+V3_PARTITION_SPEC = [
+    {"source-id": 7, "field-id": 1000, "name": "score_value", "transform": "identity"},
+    {"source-id": 7, "field-id": 1001, "name": "score_bucket", "transform": "bucket[1]"},
+]
 
 
 def write_avro(path, schema, metadata, records):
@@ -311,7 +316,7 @@ def materialize(vector, root, location=None):
     return metadata_path
 
 
-def materialize_v3(root, location):
+def materialize_v3(root, location, *, partitioned=False):
     """Write a v3 parent and a child with one live slice in a two-blob Puffin."""
     data_dir, metadata_dir = root / "data", root / "metadata"
     data_dir.mkdir()
@@ -321,8 +326,10 @@ def materialize_v3(root, location):
         return f"{location}/{path.relative_to(root).as_posix()}"
 
     a, b = data_dir / "a.parquet", data_dir / "b.parquet"
-    write_parquet(a, V3_SCHEMA, [(10,), (20,)])
-    write_parquet(b, V3_SCHEMA, [(20,), (30,)])
+    write_parquet(a, V3_SCHEMA, [(10,), (10 if partitioned else 20,)])
+    write_parquet(b, V3_SCHEMA, [(20,), (20 if partitioned else 30,)])
+    partition_spec = V3_PARTITION_SPEC if partitioned else []
+    score_by_path = {uri(a): 10, uri(b): 20}
 
     # One portable Roaring array container with position 1 and high key 0.
     # https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
@@ -356,10 +363,30 @@ def materialize_v3(root, location):
 
     def manifest(name, pin, sequence, content, files, first_row_id):
         path = metadata_dir / f"{name}.avro"
-        write_avro(path, manifest_schema, {
-            "schema": json.dumps(schema), "schema-id": "0", "partition-spec": "[]",
+        avro_schema = manifest_schema
+        if partitioned:
+            # Both manifests use the same partition IDs. The data manifest's
+            # physical names are swapped, while the delete manifest uses the spec names.
+            identity_name, bucket_name = (
+                ("score_value", "score_bucket") if content else ("score_bucket", "score_value")
+            )
+            avro_schema = deepcopy(manifest_schema)
+            partition = next(field for field in avro_schema["fields"][-1]["type"]["fields"]
+                             if field["name"] == "partition")
+            partition["type"]["fields"] = [
+                avro_field(identity_name, 1000, "long", optional=True),
+                avro_field(bucket_name, 1001, "int", optional=True),
+            ]
+            files = [file | {"partition": {
+                identity_name: score_by_path[file.get("referenced_data_file", file["file_path"])],
+                bucket_name: 0,
+            }} for file in files]
+        # ADDED entries inherit the manifest's added_snapshot_id from each
+        # snapshot's manifest list, including when the child carries data forward.
+        write_avro(path, avro_schema, {
+            "schema": json.dumps(schema), "schema-id": "0", "partition-spec": json.dumps(partition_spec),
             "partition-spec-id": "0", "format-version": "3", "content": name,
-        }, [{"status": 1, "snapshot_id": pin, "data_file": file} for file in files])
+        }, [{"status": 1, "snapshot_id": None, "data_file": file} for file in files])
         return {"manifest_path": uri(path), "manifest_length": path.stat().st_size,
                 "partition_spec_id": 0, "content": content, "sequence_number": sequence,
                 "min_sequence_number": sequence, "added_snapshot_id": pin,
@@ -394,10 +421,13 @@ def materialize_v3(root, location):
 
     pointer = metadata_dir / "v3.metadata.json"
     pointer.write_text(json.dumps({
-        "format-version": 3, "table-uuid": V3_UUID, "location": location,
+        "format-version": 3, "table-uuid": V3_PARTITIONED_UUID if partitioned else V3_UUID,
+        "location": location,
         "last-sequence-number": 2, "last-updated-ms": timestamp + 2, "last-column-id": 7,
-        "schemas": [schema], "current-schema-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
-        "default-spec-id": 0, "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
+        "schemas": [schema], "current-schema-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": partition_spec}],
+        "default-spec-id": 0, "last-partition-id": 1001 if partitioned else 999,
+        "sort-orders": [{"order-id": 0, "fields": []}],
         "default-sort-order-id": 0, "next-row-id": 4, "current-snapshot-id": V3_CHILD,
         "refs": {"main": {"type": "branch", "snapshot-id": V3_CHILD}}, "snapshots": snapshots,
         "snapshot-log": [
