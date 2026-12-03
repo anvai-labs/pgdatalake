@@ -1563,6 +1563,47 @@ mod scoped_v3_delete_tests {
     }
 
     #[test]
+    fn mutation_refuses_ambiguous_superseded_blob_before_open() {
+        use crate::managed_delete::{prepare_from_plan, CapturedFilePositions};
+        use crate::published_reader::{ReadCancellation, VisibleReadError};
+        let mut plan = plan(vector());
+        let mut data = vector();
+        data.partitioned = false;
+        data.entry.data_file.file_path = DATA.into();
+        data.entry.data_file.file_format = "PARQUET".into();
+        data.entry.data_file.content = DataContent::Data;
+        data.entry.data_file.record_count = 4;
+        plan.tasks.push(data);
+        let captured = CapturedFilePositions {
+            table_uuid: plan.table_uuid,
+            parent_snapshot_id: plan.snapshot_id,
+            data_file: DATA,
+            data_sequence_number: 2,
+            positions: &[0],
+        };
+        let mut sibling = vector();
+        sibling.entry.data_file.referenced_data_file = Some(format!("{ROOT}/other.parquet"));
+        plan.delete_tasks.push(sibling);
+        // B owns [4,36). Its live sibling cannot claim identical or overlapping bytes.
+        // Adjacent bytes are a separate blob; in that case the test reaches its open.
+        for offset in [4, 28, 36] {
+            plan.delete_tasks[1].entry.data_file.content_offset = Some(offset);
+            let called = std::cell::Cell::new(false);
+            let result = prepare_from_plan(&plan, &captured, &ReadCancellation::default(), |_| {
+                called.set(true);
+                Err(StorageError::ReadInterrupted)
+            });
+            assert_eq!(called.get(), offset == 36, "sibling offset {offset}");
+            if offset != 36 {
+                assert!(matches!(
+                    result,
+                    Err(VisibleReadError::Storage(StorageError::Decode(_)))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn validates_snapshot_vector_scope_even_for_a_pruned_target() {
         let root = S3ReadRoot::parse(ROOT.into()).unwrap();
         let mut plan = plan(vector());

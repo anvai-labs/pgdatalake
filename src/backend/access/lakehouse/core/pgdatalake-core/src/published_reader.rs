@@ -208,15 +208,15 @@ impl PublishedTable {
             ));
         }
         let observed = self.observe(namespace, table, credentials, &token)?;
-        let plan = observed.plan_snapshot(request.snapshot_id, None);
-        token.check()?;
-        plan?.into_visible_stream(
-            request.field_ids,
-            request.max_outstanding_batches,
-            request.max_retained_bytes,
-            token,
-            request.read_window_growth,
-        )
+        observed
+            .plan_for_host(request.snapshot_id, &token)?
+            .into_visible_stream(
+                request.field_ids,
+                request.max_outstanding_batches,
+                request.max_retained_bytes,
+                token,
+                request.read_window_growth,
+            )
     }
 }
 

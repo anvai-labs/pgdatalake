@@ -388,6 +388,17 @@ fn snapshot_schema<'a>(
 }
 
 impl BoundReadObservation {
+    /// Preserve native cancellation when scoped storage errors cross the PostgreSQL status boundary.
+    pub(crate) fn plan_for_host(
+        self,
+        snapshot_id: i64,
+        token: &ReadCancellation,
+    ) -> Result<BoundSnapshotPlan, crate::published_reader::VisibleReadError> {
+        let plan = self.plan_snapshot(snapshot_id, None);
+        token.check()?;
+        Ok(plan?)
+    }
+
     pub(crate) fn metadata(&self) -> &TableMetadata {
         &self.metadata
     }

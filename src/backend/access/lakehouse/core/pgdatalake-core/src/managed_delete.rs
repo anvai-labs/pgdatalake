@@ -92,7 +92,20 @@ pub fn prepare_file_deletion(
             "current schema differs from the recorded parent schema",
         ));
     }
-    let parent = observed.plan_snapshot(captured.parent_snapshot_id, None)?;
+    // Read planning tolerates an implicit empty spec for older tables. A writer
+    // result names actual spec IDs. Requiring a declared default also ensures
+    // planning verifies every manifest spec against a nonempty inventory.
+    if md
+        .default_partition_spec_id
+        .filter(|id| *id >= 0)
+        .and_then(|id| md.partition_spec(id))
+        .is_none()
+    {
+        return Err(conflict(
+            "current default partition spec is missing or undeclared",
+        ));
+    }
+    let parent = observed.plan_for_host(captured.parent_snapshot_id, cancellation)?;
     parent.prepare_file_deletion(captured, cancellation)
 }
 
@@ -109,6 +122,9 @@ pub(crate) fn prepare_from_plan(
         .find(|task| task.entry.data_file.file_path == captured.data_file)
         .filter(|task| task.sequence_number == captured.data_sequence_number)
         .ok_or_else(|| conflict("captured data file or data sequence is absent at the parent"))?;
+    if target.partition_spec_id < 0 {
+        return Err(conflict("captured file has an invalid partition spec ID"));
+    }
     if target.partitioned {
         return Err(VisibleReadError::Unsupported(
             "deletion-vector preparation currently requires an unpartitioned target".into(),
@@ -144,6 +160,25 @@ pub(crate) fn prepare_from_plan(
         }
     }
     let superseded = if let Some((puffin_file, old)) = previous {
+        // One old selector retires one live entry. A second file must not claim
+        // any of these bytes, even if that file's vector would never be read.
+        // Range ends have already been overflow checked against the object size.
+        for task in &plan.delete_tasks {
+            let sibling = &task.entry.data_file;
+            if &sibling.file_path == puffin_file
+                && sibling.referenced_data_file.as_deref() != Some(captured.data_file)
+            {
+                let other = DeletionVectorDescriptor::read(sibling)?;
+                if old.offset < other.offset + other.length
+                    && other.offset < old.offset + old.length
+                {
+                    return Err(StorageError::Decode(
+                        "superseded deletion vector overlaps another live manifest entry".into(),
+                    )
+                    .into());
+                }
+            }
+        }
         let (io, key) = open_object(puffin_file)?;
         let reader = PuffinDvReader::open(io, key, old.file_size)?;
         let mut positions = reader.read_dv(old.target, old.offset, old.length, old.cardinality)?;

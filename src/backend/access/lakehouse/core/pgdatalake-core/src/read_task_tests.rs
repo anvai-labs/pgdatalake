@@ -1543,6 +1543,9 @@ fn managed_file_delete_material_refuses_replaced_enrollment_or_ambiguous_main() 
         "wrong-main",
         "tag-main",
         "changed-schema",
+        "undeclared-specs",
+        "missing-default",
+        "unknown-default",
         "cancelled",
     ] {
         let mut objects = file_delete_input(3, false);
@@ -1553,6 +1556,11 @@ fn managed_file_delete_material_refuses_replaced_enrollment_or_ambiguous_main() 
             "uuid" => request.table_uuid = uuid::Uuid::from_u128(1),
             "wrong-main" => md["refs"] = json!({"main": {"type":"branch","snapshot-id":PIN-1}}),
             "tag-main" => md["refs"] = json!({"main": {"type":"tag","snapshot-id":PIN}}),
+            "undeclared-specs" => md["partition-specs"] = json!([]),
+            "missing-default" => {
+                md.as_object_mut().unwrap().remove("default-spec-id");
+            }
+            "unknown-default" => md["default-spec-id"] = json!(39),
             "changed-schema" => {
                 let mut changed = md["schemas"][0].clone();
                 changed["schema-id"] = json!(1);
@@ -1591,5 +1599,40 @@ fn managed_file_delete_material_refuses_replaced_enrollment_or_ambiguous_main() 
                 .iter()
                 .all(|r| r.name == CATALOG || r.name == "metadata.json"));
         }
+    }
+}
+
+#[test]
+fn managed_file_delete_material_cancels_during_manifest_planning() {
+    for object in ["list.avro", "data.avro"] {
+        let token = ReadCancellation::default();
+        let (release, held) = mpsc::channel();
+        let fixture = SignedFixture::new(
+            file_delete_input(3, false),
+            ProviderResponse::Held {
+                object,
+                cancellation: token.clone(),
+                release: Some(held),
+            },
+        );
+        let target = format!("{ROOT}/{FIRST}");
+        let result = crate::managed_delete::prepare_file_deletion(
+            &fixture.published_table(),
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            &file_delete_request(&target, &[1]),
+            &token,
+        );
+        release.send(()).unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+            ),
+            "{object}: {:?}",
+            result.err()
+        );
+        assert_eq!(fixture.requests().last().unwrap().name, object);
     }
 }
