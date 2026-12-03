@@ -546,6 +546,26 @@ impl Drop for SignedFixture {
     }
 }
 
+/// Give the ABI test an exact retained pin, with two equal-valued data files and
+/// a loaded equality delete. Count requests on this fixture's own provider.
+pub(crate) fn with_retained_locator_plan(
+    check: impl FnOnce(crate::read_binding::PreparedReadPlan),
+) {
+    let mut objects = fixture_objects(Some(7));
+    let mut md: serde_json::Value = serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    md["current-snapshot-id"] = json!(PIN + 1);
+    md["snapshots"].as_array_mut().unwrap().push(json!({
+        "snapshot-id": PIN + 1, "parent-snapshot-id": PIN, "schema-id": 0,
+        "timestamp-ms": 2, "manifest-list": format!("{ROOT}/current-list.avro")
+    }));
+    objects.insert("metadata.json", serde_json::to_vec(&md).unwrap());
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let read = fixture.plan(None).prepare().unwrap();
+    let before = fixture.requests().len();
+    check(read);
+    assert_eq!(fixture.requests().len(), before, "locator contacted origin");
+}
+
 #[test]
 fn scoped_prepare_preserves_postgresql_interrupt_probe() {
     use std::cell::Cell;

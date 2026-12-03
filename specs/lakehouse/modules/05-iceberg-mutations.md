@@ -37,6 +37,14 @@ oracle: [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundar
 Concurrent-conflict (`40001`) and neighboring-delete-resurrection controls
 remain in [cow-delete-guard.sh](../../../src/test/lakehouse/fixtures/cow-delete-guard.sh).
 
+### Resolving a physical row during a PostgreSQL mutation
+
+The TableAM carries an executor `ctid` between its scan and the DELETE or UPDATE callback. For an addressable base row, it encodes the task number and the **file-absolute** position from the visible batch (`start_abs + live_idx[k]`). The block-number field must fit below PostgreSQL's reserved block and the offset must round-trip through the 11-bit layout. At an 8 KiB block size, positions 0 through 4,194,303 fit for task 0. Position 4,194,304 remains readable and gets the marker `(4294967295,1)`. Both mutation callbacks reject that marker with `55000` before looking up a task. Several unaddressable rows can have this marker. The existing staged-row marker is `(4294967295,0)`.
+
+Copy-on-write resolves the decoded coordinates in the live scan. One lookup returns the table UUID, selected snapshot, file path, data sequence, absolute position, record count and file size. The path belongs to the scan session. The lookup reads in-memory plan metadata. The COW path still checks for a delete-free scan and checks the write session against the selected scan before recording the tombstone.
+
+For a **durable managed DELETE**, capture the locator from the authorized target scan while the visible row can still be identified and copy its path. Persist the binding generation, table UUID, parent snapshot, file, data sequence and absolute position in the same PostgreSQL transaction as the tombstone. A task number or SQL `ctid` cannot be replayed against a new scan. Bounds checks alone do not prove visibility. Before enabling capture, handle multiple live scans of one relation explicitly: the target row must resolve through its originating scan, or the operation must decline. Exercise a self-join and an open cursor across a pin change, in addition to duplicate values in different files. [Managed DELETE promotion test](../18-anvai-lake-dml.md#promotion-test-for-one-managed-v3-delete)
+
 ### Preparing one v3 file deletion
 
 A trusted executor captures a table UUID, the exact main snapshot, an immutable data-file URI, its data sequence number, and absolute physical row positions. SQL values and temporary PostgreSQL TIDs cannot identify an Iceberg row across snapshots. The caller must already have established that each position belongs to a row visible and authorized for the mutation. The in-process Rust entry point is `managed_delete::prepare_file_deletion`. A read enrollment provides its only provider access.

@@ -15,6 +15,8 @@ use std::ffi::{c_char, CStr, CString};
 mod managed_read;
 #[cfg(test)]
 mod managed_read_tests;
+#[cfg(test)]
+mod physical_row_tests;
 pub use managed_read::*;
 mod native_send;
 mod publication_material;
@@ -163,6 +165,32 @@ impl ScanSession {
             column_stats,
             read,
         }
+    }
+
+    fn resolve_row(&self, task_idx: u64, row_position: u64) -> Option<PgDatalakePhysicalRow> {
+        let index = usize::try_from(task_idx).ok()?;
+        let plan = self.read.plan();
+        let task = plan.tasks.get(index)?;
+        let file = &task.entry.data_file;
+        let path = self.file_paths.get(index)?;
+        if row_position >= u64::try_from(file.record_count).ok()?
+            || path.as_bytes().is_empty()
+            || task.sequence_number < 0
+            || file.file_size_in_bytes < 0
+            || plan.table_uuid.is_nil()
+            || plan.snapshot_id < 0
+        {
+            return None;
+        }
+        Some(PgDatalakePhysicalRow {
+            table_uuid: *plan.table_uuid.as_bytes(),
+            parent_snapshot_id: plan.snapshot_id,
+            file_path: path.as_ptr(),
+            data_sequence_number: task.sequence_number,
+            row_position,
+            record_count: file.record_count,
+            file_size_in_bytes: file.file_size_in_bytes,
+        })
     }
 }
 
@@ -481,6 +509,45 @@ pub unsafe extern "C" fn pg_datalake_scan_task_file(
         Some(c) => c.as_ptr(),
         None => std::ptr::null(),
     }
+}
+
+/// One absolute row position in a data file at the scan's selected snapshot.
+/// The file path borrows from the live scan session.
+#[repr(C)]
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, Clone, Copy, PartialEq, Eq))]
+pub struct PgDatalakePhysicalRow {
+    pub table_uuid: [u8; 16],
+    pub parent_snapshot_id: i64,
+    pub file_path: *const c_char,
+    pub data_sequence_number: i64,
+    pub row_position: u64,
+    pub record_count: i64,
+    pub file_size_in_bytes: i64,
+}
+
+/// Resolve task metadata from this session without I/O. The caller supplies
+/// the absolute file position and establishes visibility separately, e.g. by
+/// taking the position of a row returned by this scan after delete filtering.
+/// Returns false on invalid input and clears the output when supplied.
+///
+/// # Safety
+/// A non-null session must be live for the call and while its returned path
+/// is used. A non-null output must point to one writable, aligned struct.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_resolve_row(
+    session: *const ScanSession,
+    task_idx: u64,
+    row_position: u64,
+    out: *mut PgDatalakePhysicalRow,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let row = unsafe { session.as_ref() }.and_then(|s| s.resolve_row(task_idx, row_position));
+    let found = row.is_some();
+    unsafe { out.write(row.unwrap_or_default()) };
+    found
 }
 
 /// Number of schema fields in the scanned table (spec 19 §4b).

@@ -78,6 +78,7 @@
 
 #include "batch_fill.h"
 #include "lakehouse_tableam.h"
+#include "lakehouse_tid.h"
 #include "managed_credentials.h"
 
 /*
@@ -405,14 +406,6 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
  * original committed as a DELETED manifest entry — copy-on-write, doc 07
  * §3). Rows are never modified in place; the file's bytes are history.
  */
-
-/*
- * TID encoding (slice 28): block = task_idx * MAX_OFFSET + (rowidx >> 11),
- * offset = (rowidx & 0x7FF) + 1 — offset stays within MaxOffsetNumber,
- * rowidx up to ~4M per task, task_idx up to ~1M. Row indexes beyond the
- * encoding range error loudly at DML time rather than mis-targeting.
- */
-#define LAKEHOUSE_TID_FANOUT MaxOffsetNumber
 
 /*
  * Scan↔DML registry: the scan that produced a tid, per relid. DELETE/
@@ -1620,15 +1613,15 @@ tomb_file_note_meta(LakehouseTombFile *tf, int64 record_count,
 	tf->file_size_in_bytes = file_size_in_bytes;
 }
 
-/* Decode a tid produced by the managed scan into (task, rowidx). */
+/* Both tombstone capture and UPDATE's old-row fetch require an addressable TID. */
 static void
-decode_lakehouse_tid(ItemPointer tid, uint64 *task_idx, uint64 *rowidx)
+decode_lakehouse_tid_for_dml(ItemPointer tid, uint64 *task_idx, uint64 *rowidx)
 {
-	BlockNumber blk = ItemPointerGetBlockNumber(tid);
-	OffsetNumber off = ItemPointerGetOffsetNumber(tid);
-
-	*task_idx = (uint64) blk / LAKEHOUSE_TID_FANOUT;
-	*rowidx = ((uint64) (blk % LAKEHOUSE_TID_FANOUT) << 11) | (uint64) (off - 1);
+	if (!lakehouse_decode_tid(tid, task_idx, rowidx))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: cannot modify a row without a representable CTID"),
+				 errdetail("The CTID must identify a scan task and physical row position within the managed table's CTID range.")));
 }
 
 /* The live managed scan for `relid`, or NULL (error reported by caller). */
@@ -2279,12 +2272,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				 * tuple_delete/tuple_update decode back into the base
 				 * snapshot's file + row position
 				 */
-				ItemPointerSetBlockNumber(&slot->tts_tid,
-										  (BlockNumber) (scan->current_task *
-														 LAKEHOUSE_TID_FANOUT +
-														 (r >> 11)));
-				ItemPointerSetOffsetNumber(&slot->tts_tid,
-										   (OffsetNumber) ((r & 0x7FF) + 1));
+				lakehouse_encode_tid(&slot->tts_tid, scan->current_task, r);
 				for (i = 0; i < tupdesc->natts; i++)
 				{
 					int			pcol = scan->slot_index[i];
@@ -3758,6 +3746,8 @@ capture_tombstone(Relation rel, ItemPointer tid)
 	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
 	uint64		task_idx;
 	uint64		rowidx;
+	PgDatalakePhysicalRow row;
+	LakehouseTombFile *tf;
 
 	if (scan == NULL || scan->session == NULL)
 		ereport(ERROR,
@@ -3769,43 +3759,28 @@ capture_tombstone(Relation rel, ItemPointer tid)
 						   "committed but not yet published under staged append, are not "
 						   "addressable for mutation.")));
 	check_cow_scan(scan->session);
-	if (ItemPointerGetOffsetNumber(tid) == 0)
+	if (!ItemPointerIsValid(tid))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("lakehouse: cannot modify a row inserted in this transaction"),
 				 errdetail("Rows staged by INSERT in the same transaction have no remote "
 						   "identity yet; commit first.")));
-	decode_lakehouse_tid(tid, &task_idx, &rowidx);
-	if (task_idx >= pg_datalake_scan_task_count(scan->session))
+	decode_lakehouse_tid_for_dml(tid, &task_idx, &rowidx);
+	if (!pg_datalake_scan_resolve_row(scan->session, task_idx, rowidx, &row))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("lakehouse: DELETE/UPDATE tid names task %llu, "
-						"outside the pinned snapshot's %llu tasks",
-						(unsigned long long) task_idx,
-						(unsigned long long) pg_datalake_scan_task_count(scan->session))));
-	{
-		int64		nrows = pg_datalake_scan_task_rows(scan->session, task_idx);
-		int64		size = pg_datalake_scan_task_size(scan->session, task_idx);
-		const char *file = pg_datalake_scan_task_file(scan->session, task_idx);
-		LakehouseTombFile *tf;
-
-		if (rowidx >= (uint64) nrows)
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("lakehouse: DELETE/UPDATE tid row %llu is outside "
-							"task %llu (%lld rows)",
-							(unsigned long long) rowidx,
-							(unsigned long long) task_idx,
-							(long long) nrows)));
-		open_write_session(entry, entry->tupdesc);
-		if (!pg_datalake_write_matches_scan(entry->ws, scan->session))
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("lakehouse: copy-on-write source changed between scan and write")));
-		tf = tomb_file_get(entry, file, true);
-		tomb_file_add_row(entry, tf, rowidx);
-		tomb_file_note_meta(tf, nrows, size);
-	}
+				 errmsg("lakehouse: cannot resolve the physical row in the pinned scan"),
+				 errdetail("Task %llu, file position %llu.",
+						   (unsigned long long) task_idx,
+						   (unsigned long long) rowidx)));
+	open_write_session(entry, entry->tupdesc);
+	if (!pg_datalake_write_matches_scan(entry->ws, scan->session))
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("lakehouse: copy-on-write source changed between scan and write")));
+	tf = tomb_file_get(entry, row.file_path, true);
+	tomb_file_add_row(entry, tf, row.row_position);
+	tomb_file_note_meta(tf, row.record_count, row.file_size_in_bytes);
 }
 
 /*
@@ -4186,6 +4161,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
 	uint64		task_idx;
 	uint64		rowidx;
+	PgDatalakePhysicalRow row;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	char		errbuf[1024];
 	RowsHandle *rows;
@@ -4202,14 +4178,12 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 						   "committed but not yet published under staged append, are not "
 						   "addressable for mutation.")));
 	check_cow_scan(scan->session);
-	if (ItemPointerGetOffsetNumber(tid) == 0)
+	if (!ItemPointerIsValid(tid))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("lakehouse: cannot fetch a row inserted in this transaction")));
-	decode_lakehouse_tid(tid, &task_idx, &rowidx);
-	if (task_idx >= pg_datalake_scan_task_count(scan->session))
-		return false;
-	if (rowidx >= (uint64) pg_datalake_scan_task_rows(scan->session, task_idx))
+	decode_lakehouse_tid_for_dml(tid, &task_idx, &rowidx);
+	if (!pg_datalake_scan_resolve_row(scan->session, task_idx, rowidx, &row))
 		return false;
 
 	errbuf[0] = '\0';
@@ -4222,7 +4196,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 				 errmsg("lakehouse: row-version fetch could not open task %llu: %s",
 						(unsigned long long) task_idx,
 						errbuf[0] != '\0' ? errbuf : "unknown error")));
-	for (i = 0; i <= rowidx; i++)
+	for (i = 0; i <= row.row_position; i++)
 	{
 		char		nst_err[1024];
 		int			nst;
