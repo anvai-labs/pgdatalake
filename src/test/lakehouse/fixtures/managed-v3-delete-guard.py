@@ -111,7 +111,7 @@ def exercise(db, reader, directory, anchor):
             SELECT lakehouse.enroll_managed_capture_with_anchor('managed', '{db}.events',
                 'managed_catalog', '{uuid4()}', '{binding}', '{uuid4()}', '{V3_UUID}',
                 '{location}', 0, 0, {anchor});
-            GRANT SELECT, DELETE ON managed TO {reader};
+            GRANT SELECT, INSERT, DELETE ON managed TO {reader};
             GRANT USAGE ON SCHEMA lakehouse TO {reader};
             CREATE SERVER reader FOREIGN DATA WRAPPER lakehouse_publication_credentials;
             CREATE USER MAPPING FOR {reader} SERVER reader OPTIONS (
@@ -148,7 +148,40 @@ def exercise(db, reader, directory, anchor):
         managed(count_query, error="58030")
         assert any(item == missing for _, item in calls[mark:])
         objects[missing] = saved
-        managed("DELETE FROM managed WHERE score = 20", error="0A000")
+        with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
+            run(f"SET ROLE {reader}")
+            run("BEGIN")
+            target = f"({int(run('SHOW block_size')[0]) // 4},1)"
+            qual = f"WHERE score=20 AND ctid::text='{target}'"
+            assert run("SELECT ctid::text FROM managed " + qual) == [target]
+            run("SAVEPOINT attempt")
+            run("DELETE FROM managed " + qual + " RETURNING score", "0A000")
+            run("ROLLBACK TO attempt")
+            row_query = "SELECT score FROM managed ORDER BY score"
+            assert run(row_query) == list(map(str, rows))
+            assert run(count_query) == [str(len(rows))]
+
+            # A rolled-back INSERT can leave an allocated writer entry too.
+            # Preserve refusal while an outer savepoint still owns a live row.
+            run("INSERT INTO managed VALUES (98)")
+            run("SAVEPOINT inner_insert")
+            run("INSERT INTO managed VALUES (99)")
+            for statement in (row_query, count_query):
+                run("ROLLBACK TO inner_insert")
+                mark = len(calls)
+                run(statement, "0A000")
+                assert calls[mark:] == []
+            run("ROLLBACK TO attempt")
+            assert run(row_query) == list(map(str, rows))
+            assert run(count_query) == [str(len(rows))]
+            run("DECLARE held_base NO SCROLL CURSOR FOR SELECT score FROM managed")
+            first = run("FETCH 1 FROM held_base")
+            assert len(first) == 1
+            run("INSERT INTO managed VALUES (97)")
+            assert sorted(map(int, first + run("FETCH ALL FROM held_base"))) == rows
+            run("CLOSE held_base")
+            run("ROLLBACK TO attempt")
+            run("COMMIT")
 
         # Enrollment zero and a genuinely unpartitioned table are both
         # common. The wire declaration must distinguish them from absence.
@@ -175,12 +208,37 @@ def exercise(db, reader, directory, anchor):
                 'attempts', (SELECT count(*) FROM lakehouse.publication_attempts))
         """))
         assert ledger == {"segments": 0, "claims": 0, "attempts": 0}, ledger
-        # Bound INSERT already captures locally. A visible segment must make
-        # this base-only reader decline, including the COUNT plan.
-        # Both cursors take the same statement snapshot at DECLARE. Fetch
-        # after a concurrent commit to distinguish it from a fresh snapshot.
         with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
             run(f"SET ROLE {reader}")
+            # Rollback releases the insert's relation lock. A new binding can
+            # be granted while this transaction still remembers the old one.
+            run("BEGIN")
+            run("SAVEPOINT rebind")
+            run("INSERT INTO managed VALUES (97)")
+            run("ROLLBACK TO rebind")
+            replacement = uuid4()
+            sql(db, f"""
+                BEGIN;
+                SET LOCAL lock_timeout = '5s';
+                SELECT lakehouse.revoke_managed_capture('managed', '{binding}', 1);
+                SELECT lakehouse.enroll_managed_capture('managed', target_identity, 'managed_catalog',
+                    incarnation_id, '{replacement}', 2, authority_id, table_uuid, storage_root, schema_id, spec_id)
+                  FROM lakehouse.managed_capture_bindings WHERE binding_id = '{binding}';
+                SELECT lakehouse.grant_managed_read('{replacement}', '{reader}', umid, 'enrolled')
+                  FROM pg_user_mappings WHERE srvname = 'reader' AND usename = '{reader}';
+                COMMIT;
+            """)
+            mark = len(calls)
+            for statement in (row_query, count_query):
+                run(statement, "55000")
+                run("ROLLBACK TO rebind")
+            assert calls[mark:] == []
+            run("ROLLBACK")
+
+            # Bound INSERT already captures locally. A visible segment must make
+            # this base-only reader decline, including the COUNT plan.
+            # Both cursors take the same statement snapshot at DECLARE. Fetch
+            # after a concurrent commit to distinguish it from a fresh snapshot.
             run("BEGIN ISOLATION LEVEL READ COMMITTED")
             run("DECLARE base_rows NO SCROLL CURSOR FOR SELECT score FROM managed ORDER BY score")
             run("DECLARE base_count NO SCROLL CURSOR FOR " + count_query)
@@ -196,6 +254,8 @@ def exercise(db, reader, directory, anchor):
                           "managed_and_fdw_rows": rows, "count": len(rows), "count_catalog_gets": 1,
                           "missing_schema_id_or_spec_fields_sqlstate": "0A000",
                           "missing_required_parquet_count_sqlstate": "58030",
+                          "single_delete_target_ctid": target, "matched_delete_rows": 1,
+                          "count_after_savepoint_rollback": len(rows), "rotated_binding_sqlstate": "55000",
                           "delete_sqlstate": "0A000", "moved_anchor_sqlstate": "0A000",
                           "cursor_count_before_concurrent_append": len(rows),
                           "visible_append_sqlstate": "55000", "origin_writes": len(writes),
