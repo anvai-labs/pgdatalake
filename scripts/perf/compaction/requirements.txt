@@ -1,0 +1,2 @@
+duckdb==1.4.4
+pyarrow==20.0.0

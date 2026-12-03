@@ -733,6 +733,15 @@ Use an independent result oracle that pins all tables, including q9
 numeric semantics. Compare SQL files byte-for-byte. Swapping plans or
 changing file layout requires its own experiment.
 
+The local DuckDB 1.4.4 guarded-q9 compaction control held rows and row
+groups fixed across five pairs per scale. SF1 went from seven files to
+two, and its median fell from 64.75 to 63.71 ms. SF10 went from 56 files
+to ten, and its median rose from 599.12 to 621.79 ms. The control measures
+physical packing and local query time. Native window growth and any
+request-cost proxy need separate measurements with the explicit off and
+on settings on held-out workloads before an automatic default is considered.
+[Compaction control and paired receipts](../../scripts/perf/compaction/README.md)
+
 | Measure | Acceptance or proposed target |
 |---|---|
 | Correctness and demand | Identical multiset digest and count, pins, projection and recheck semantics on every sample. Zero unauthorized or unopened-group requests. Exact gate-off request and byte parity. |

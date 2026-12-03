@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "guarded_sql_sha256": "b7047a9585ddd4d8597ebf0cb5ac2b94bc4de929e8413a354927444c1ee3eee9",
+  "oracle_sha256": "ec79f826fa3cf4a64dfc38c10e0539401b701a2dc1b2f41059c801c3b8cd3653",
+  "packing": {
+    "uncompact": 2,
+    "compact": 12
+  },
+  "source_generation": "DuckDB 1.4.4 dsdgen(sf=scale), default seed, TPC-DS full scale",
+  "inputs": {
+    "1": {
+      "fact_rows": 2880404,
+      "reason_rows": 35,
+      "reason": [
+        {
+          "file": "data_0.parquet",
+          "size_bytes": 1111,
+          "sha256": "3c5a29f1265c1a2ec4bf075989c3c8b9e6fe171b9756c11864d6a7d7da3d210b"
+        }
+      ],
+      "store_sales": [
+        {
+          "file": "data_0.parquet",
+          "size_bytes": 86927300,
+          "sha256": "678914f5c8f8c614d1f9bf94b0485e1537e57ec44b8f6f3d4ad0092b6ce51f2b"
+        },
+        {
+          "file": "data_1.parquet",
+          "size_bytes": 17065111,
+          "sha256": "8529d267dce8ba4656871bcf90459a92787e06ae78d28d629c69ddb577144c04"
+        }
+      ]
+    },
+    "10": {
+      "fact_rows": 28800991,
+      "reason_rows": 45,
+      "reason": [
+        {
+          "file": "data_0.parquet",
+          "size_bytes": 1179,
+          "sha256": "23d80556806123ed9c6527b955652ea4877e2b30c5e1b1c8faf1a214641c3246"
+        }
+      ],
+      "store_sales": [
+        {
+          "file": "data_0.parquet",
+          "size_bytes": 103610624,
+          "sha256": "f92f022967768b423d6c2096551a34916ff5594011333cefcdf3f44c78971bfd"
+        },
+        {
+          "file": "data_1.parquet",
+          "size_bytes": 103624842,
+          "sha256": "2d8129a97dce1bd238e2c91f9105643c039f0c7723040cb116a467aa503a0d9e"
+        },
+        {
+          "file": "data_2.parquet",
+          "size_bytes": 103609238,
+          "sha256": "87424e3c9f92468ac2da32a4a4645c8f9bb112abde44f3f8547563f5f0eadcfb"
+        },
+        {
+          "file": "data_3.parquet",
+          "size_bytes": 103604181,
+          "sha256": "62381f79af1c6751df6c00c853be7594d00fd3ccfe11d7fe09d0d10341b6cf64"
+        },
+        {
+          "file": "data_4.parquet",
+          "size_bytes": 94191339,
+          "sha256": "a2b7ff748545d123906c1cdd670e1510d40f6201d2c7f85ec884c1dd0fa16c75"
+        },
+        {
+          "file": "data_5.parquet",
+          "size_bytes": 103586258,
+          "sha256": "bd968c80a4955df4a30f329c8eefb34e15c99bbd31ab26e65b717d7055a5c658"
+        },
+        {
+          "file": "data_6.parquet",
+          "size_bytes": 103600578,
+          "sha256": "e1e2de7ed4416383afe64777503a7f1efbbfc3ebc870eb1f283617cd8e466f77"
+        },
+        {
+          "file": "data_7.parquet",
+          "size_bytes": 103604057,
+          "sha256": "658bac6f3010d859adaab37f682605c9a3ac249cab390a5b3d14a658c69391b3"
+        },
+        {
+          "file": "data_8.parquet",
+          "size_bytes": 103603488,
+          "sha256": "671d7230869775056656719cbed9f09da766ba728bc68d606e58cfe424bd4b1f"
+        },
+        {
+          "file": "data_9.parquet",
+          "size_bytes": 101078952,
+          "sha256": "c68776a922024210b6e0f09f27b81f010e1e423caca088861196c08492ff3781"
+        },
+        {
+          "file": "data_10.parquet",
+          "size_bytes": 11171495,
+          "sha256": "f71ca213e4562fc75650ba5f5fb13c0044377f08551878b930c878c5fcefa9b9"
+        }
+      ]
+    }
+  }
+}
