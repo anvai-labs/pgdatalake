@@ -311,6 +311,16 @@ def commit_fixture_replacement(prepared, snapshot, route, rest):
     return commit["metadata-location"]
 
 
+def check_write_observer(endpoint, calls):
+    # This path belongs only to the loopback probe. Exercise an extension
+    # method too, so observing attempted writes cannot depend on a verb list.
+    path = "/fixture-write-observer"
+    for method in ("PUT", "DELETE", "POST", "PATCH", "COPY"):
+        status, _, _ = scoped.upstream(urlsplit(endpoint).netloc, method, path, {})
+        assert status == 405 and calls == [(method, path)], (method, status, calls)
+        calls.clear()
+
+
 def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_writer=None, managed_reader=None):
     root = f"warehouse/{db}"
     location = "s3://" + root
@@ -347,7 +357,9 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
 
             def load_table(method, path, headers):
                 catalog_calls.append((method, path))
-                if (method, path) != ("GET", route):
+                if method != "GET":
+                    return 405, [], b""
+                if path != route:
                     return 404, [], b""
                 return scoped.upstream(upstream.netloc, method, upstream.path + path, dict(headers))
 
@@ -360,8 +372,14 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
                     return 403, [], b""
                 return scoped.upstream(address.netloc, method, path, dict(headers))
 
-            object_origin = scoped.recorder(load_object, record_post=bool(managed_reader)) if vector is None else nullcontext(endpoint)
-            with scoped.recorder(load_table, record_post=bool(dv_writer)) as catalog, object_origin as storage:
+            object_origin = (scoped.recorder(load_object, record_all_methods=bool(managed_reader))
+                             if vector is None else nullcontext(endpoint))
+            catalog_origin = scoped.recorder(load_table, record_post=bool(dv_writer),
+                                             record_all_methods=bool(managed_reader))
+            with catalog_origin as catalog, object_origin as storage:
+                if managed_reader:
+                    check_write_observer(storage, object_calls)
+                    check_write_observer(catalog, catalog_calls)
                 sql(db, f"""
                     CREATE EXTENSION lakehouse;
                     CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (

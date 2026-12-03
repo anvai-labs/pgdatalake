@@ -60,22 +60,29 @@
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 
+#include "lakehouse_tableam.h"
+
 extern bool lakehouse_telemetry_enabled;
 extern int	lakehouse_telemetry_retention;
-
-void		install_lakehouse_telemetry(void);
-void		lakehouse_telemetry_guc_init(void);
 
 bool		lakehouse_telemetry_enabled = true;
 int			lakehouse_telemetry_retention = 100000;
 
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ExecutorRun_hook_type prev_executor_run_hook = NULL;
+static ExecutorFinish_hook_type prev_executor_finish_hook = NULL;
 static ExecutorEnd_hook_type prev_executor_end_hook = NULL;
 static bool hooks_installed = false;
 
 /* the outermost in-flight execution: NULL means "not capturing" */
 static QueryDesc *active_desc = NULL;
+
+/*
+ * The TableAM needs the currently executing query, including nested SPI
+ * queries and cursor fetches. Keep this separate from the outer telemetry
+ * record, and restore it when each executor call returns or throws.
+ */
+static QueryDesc *executing_desc = NULL;
 
 /* true while our own SPI flush runs: captured inserts skip capture */
 static bool in_telemetry_flush = false;
@@ -240,14 +247,24 @@ telemetry_capture_end(QueryDesc *queryDesc, TimestampTz started_at,
 	MemoryContextSwitchTo(oldcxt);
 }
 
+MemoryContext
+lakehouse_executor_context(void)
+{
+	if (executing_desc && executing_desc->estate)
+		return executing_desc->estate->es_query_cxt;
+	return NULL;
+}
+
 static void
 lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 {
+	QueryDesc  *saved = executing_desc;
 	bool		outer = (active_desc == NULL);
 
 	if (outer)
 		active_desc = queryDesc;
 
+	executing_desc = queryDesc;
 	PG_TRY();
 	{
 		if (prev_executor_start_hook != NULL)
@@ -259,15 +276,20 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 	{
 		if (outer)
 			active_desc = NULL;
+		executing_desc = saved;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	executing_desc = saved;
 }
 
 static void
 lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 							 uint64 count)
 {
+	QueryDesc  *saved = executing_desc;
+
+	executing_desc = queryDesc;
 	PG_TRY();
 	{
 		if (prev_executor_run_hook != NULL)
@@ -284,7 +306,30 @@ lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 		 */
 		if (queryDesc == active_desc)
 			active_desc = NULL;
+		executing_desc = saved;
 		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	executing_desc = saved;
+}
+
+/* ExecutorFinish runs deferred ModifyTable nodes and statement triggers. */
+static void
+lakehouse_executor_finish(QueryDesc *queryDesc)
+{
+	QueryDesc  *saved = executing_desc;
+
+	executing_desc = queryDesc;
+	PG_TRY();
+	{
+		if (prev_executor_finish_hook != NULL)
+			(*prev_executor_finish_hook) (queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		executing_desc = saved;
 	}
 	PG_END_TRY();
 }
@@ -292,6 +337,7 @@ lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 static void
 lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 {
+	QueryDesc  *saved = executing_desc;
 	TimestampTz started_at = GetCurrentStatementStartTimestamp();
 	int			n_foreign = 0;
 	bool		outer = (queryDesc == active_desc);
@@ -325,6 +371,7 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 		PG_END_TRY();
 	}
 
+	executing_desc = queryDesc;
 	PG_TRY();
 	{
 		if (prev_executor_end_hook != NULL)
@@ -340,9 +387,11 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 		 */
 		if (outer)
 			active_desc = NULL;
+		executing_desc = saved;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	executing_desc = saved;
 
 	if (outer)
 		active_desc = NULL;
@@ -506,6 +555,8 @@ install_lakehouse_telemetry(void)
 	ExecutorStart_hook = lakehouse_telemetry_exec_start;
 	prev_executor_run_hook = ExecutorRun_hook;
 	ExecutorRun_hook = lakehouse_telemetry_exec_run;
+	prev_executor_finish_hook = ExecutorFinish_hook;
+	ExecutorFinish_hook = lakehouse_executor_finish;
 	prev_executor_end_hook = ExecutorEnd_hook;
 	ExecutorEnd_hook = lakehouse_telemetry_exec_end;
 

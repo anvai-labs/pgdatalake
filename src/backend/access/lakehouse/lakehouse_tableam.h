@@ -63,8 +63,6 @@ extern char *lakehouse_publish_database;
  *    found=false repeatedly for an identical key on the same HTAB, and
  *    hash_get_num_entries climbs with duplicates. That is key aliasing,
  *    not a teardown/registration/iteration bug.
- *
- * (LakehouseScanRegistryEntry below follows the same idiom correctly.)
  */
 typedef struct LakehouseWriteEntry
 {
@@ -126,6 +124,7 @@ lakehouse_commit_errcode(LakehouseWriteEntry *entry)
 extern Oid	lakehouse_am_oid(void);
 extern void install_lakehouse_count_exec(void);
 extern void install_lakehouse_telemetry(void);
+extern MemoryContext lakehouse_executor_context(void);
 extern void install_lakehouse_scan_stats(void);
 extern void lakehouse_scan_stats_record(Oid relid, const char *endpoint,
 										const char *ns_table,

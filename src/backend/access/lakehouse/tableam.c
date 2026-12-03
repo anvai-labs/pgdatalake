@@ -410,8 +410,8 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 
 /*
  * A CTID contains no scan identity. Keep a record for each relation scanned
- * in a portal, including scans that have ended: their CTIDs can still be in
- * an executor tuplestore. Nested SPI executors can share the same portal.
+ * in an executor, including scans that have ended: their CTIDs can still
+ * be in a tuplestore until the executor itself ends.
  */
 typedef struct LakehouseScanOrigin
 {
@@ -420,7 +420,7 @@ typedef struct LakehouseScanOrigin
 	MemoryContextCallback cleanup;
 	Oid			relid;
 	bool		ambiguous;
-	dlist_head	scans;			/* live scan descriptors in this portal */
+	dlist_head	scans;			/* live descriptors in this executor */
 } LakehouseScanOrigin;
 
 static dlist_head scan_origins = DLIST_STATIC_INIT(scan_origins);
@@ -1723,10 +1723,16 @@ typedef struct LakehouseTableScanDescData
 } LakehouseTableScanDescData;
 typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
 
-/* Also used by callers outside a portal, for the duration of their xact. */
+/* SPI commands can share a portal while using independent EStates. */
 static MemoryContext
 scan_origin_context(void)
 {
+	MemoryContext owner = lakehouse_executor_context();
+
+	if (owner != NULL)
+		return owner;
+
+	/* A direct TableAM caller outside the executor has no narrower scope. */
 	return PortalContext != NULL ? PortalContext : TopTransactionContext;
 }
 
@@ -1780,8 +1786,6 @@ register_scan_for_dml(Oid relid, LakehouseTableScanDesc scan)
 			continue;
 		if (other->owner == owner)
 			origin = other;
-		else if (dlist_is_empty(&other->scans))
-			continue;
 
 		/* Ending either scan cannot disambiguate an already-buffered CTID. */
 		other->ambiguous = true;

@@ -137,6 +137,26 @@ def exercise(db, directory):
                     refuses(run, f"{command} AND nested_scan({fail})")
             controls(run)
 
+            # Each SPI command in a DO block has its own executor. Once it ends
+            # its CTIDs cannot supply a target tuple to the following command.
+            run("SET LOCAL lakehouse.telemetry = off")
+            delete_a = f"DELETE FROM events WHERE ctid::text = '({fanout},1)'"
+            # An unreferenced data-modifying CTE executes at ExecutorFinish.
+            def at_finish(command):
+                return f"WITH removed AS ({command} RETURNING 1) SELECT 1 INTO ignored"
+
+            for first, second, survivors in (
+                (delete_a, delete, a_rows[1:]),
+                ("PERFORM score FROM events LIMIT 1", delete, a_rows),
+                (at_finish(delete_a), at_finish(delete), a_rows[1:]),
+            ):
+                run("SAVEPOINT sequential_spi")
+                run(f"DO $$ DECLARE ignored int; BEGIN {first}; {second}; END $$")
+                assert run(select_rows) == survivors, first
+                run("ROLLBACK TO sequential_spi")
+                run("RELEASE sequential_spi")
+                assert run(select_rows) == head_rows
+
             # A top-level abort closes the portal too. Reuse the backend so
             # stale process-local registrations would affect the control.
             run("DECLARE until_abort CURSOR FOR SELECT score FROM events")
@@ -152,7 +172,7 @@ def exercise(db, directory):
         print(json.dumps({"case": "managed-scan-origin", "parent": parent_pin,
                           "head": head["snapshot-id"], "portal_sqlstate": "55000",
                           "sorted_self_join_sqlstate": "55000", "nested_scan_sqlstate": "55000",
-                          "ledger_rows": 0, "origin_writes": 0}))
+                          "sequential_spi_sqlstate": "00000", "ledger_rows": 0, "origin_writes": 0}))
 
 
 if __name__ == "__main__":
