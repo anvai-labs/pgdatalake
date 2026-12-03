@@ -233,6 +233,41 @@ def observe_object_store():
             thread.join()
 
 
+def check_empty_filtered_batch(db, pin):
+    # Both equalities are in the file's bounds, but no row matches both.
+    empty = "id = 10::bigint AND seq = 4::int"
+    winners = "id = 20::bigint AND seq >= 2::int AND seq <= 3::int"
+    with observe_object_store() as (port, _):
+        setup = scoped_transport_sql(db, pin, port, "scoped_wide_rows")
+        setup += "ALTER FOREIGN TABLE scoped_wide_rows ADD COLUMN seq integer;"
+        for table, enrollment in (("wide_rows", ""), ("scoped_wide_rows", setup)):
+            for mode, removed in (("off", 4), ("on", 0)):
+                output = sql(db, f"""
+                    BEGIN;
+                    {enrollment}
+                    SET LOCAL max_parallel_workers_per_gather = 0;
+                    SET LOCAL lakehouse.rowgroup_pruning = {mode};
+                    EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+                        SELECT id, seq FROM {table} WHERE {empty};
+                    SELECT (SELECT count(*) FROM {table} WHERE {empty}),
+                           count(*), jsonb_agg(jsonb_build_array(id, seq) ORDER BY seq)
+                    FROM {table} WHERE {winners};
+                    ROLLBACK;
+                """)
+                plan, results = output.rsplit("\n", 1)
+                scan = json.loads(plan)[0]["Plan"]
+                assert scan["Node Type"] == "Foreign Scan" and scan["Actual Rows"] == 0, scan
+                assert scan["Iceberg scan tasks"] == 1, scan
+                assert scan["Iceberg rows (parquet metadata)"] == 4, scan
+                assert "Filter" in scan and scan.get("Rows Removed by Filter", 0) == removed, scan
+                empty_count, winner_count, rows = results.split("|")
+                assert (empty_count, winner_count, json.loads(rows)) == (
+                    "0", "2", [[20, 2], [20, 3]]
+                ), (table, mode, results)
+    print(f"Empty filtered batch at {pin}: scoped and unscoped FDW rows and counts agree",
+          flush=True)
+
+
 def check_read_transport_pool(db, pin):
     with observe_object_store() as (port, requests):
         result = sql(db, f"""
@@ -703,6 +738,7 @@ def main():
             """)
             check_scan_measurement_settings(db)
             check_aggregate_projection(db, parent)
+            check_empty_filtered_batch(db, parent)
             check_read_transport_pool(db, parent)
             check_demand_window(db)
             check_coalesced_range_parity(db, parent, [[10, 1], [20, 2], [20, 3], [30, 4]], limits=True)

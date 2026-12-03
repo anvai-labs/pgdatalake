@@ -49,6 +49,15 @@ typedef struct LakehouseBatchMap
 } LakehouseBatchMap;
 
 /*
+ * Skip physical batches with no row candidates, checking interrupts on
+ * both sides of each native call. Return the native BATCH/EOF/ERROR
+ * status. Batch output is valid only on BATCH.
+ */
+extern int	lakehouse_next_nonempty_batch(RowsHandle *rows,
+										  PgDatalakeRowBatch *batch,
+										  char *err, size_t err_len);
+
+/*
  * Decide the target once per batch for one attribute. `nrows` is the
  * batch's total row count (range prechecks scan the whole buffer).
  */

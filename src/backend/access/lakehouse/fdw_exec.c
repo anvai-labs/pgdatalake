@@ -330,11 +330,9 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
 				PgDatalakeRowBatch batch;
 				int			status;
 
-				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
-				status = pg_datalake_rows_batch_next(rows, &batch, errbuf,
-													 sizeof(errbuf));
-				CHECK_FOR_INTERRUPTS();
+				status = lakehouse_next_nonempty_batch(rows, &batch, errbuf,
+													   sizeof(errbuf));
 				if (status == 1)
 					break;
 				if (status != 0)
@@ -470,12 +468,8 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		}
 
 		/*
-		 * M3-R1: batch cursor — one pg_datalake_rows_batch_next call per
-		 * arrow batch; rows are served from the materialized typed views with
-		 * Datums built directly (batch_fill.c). The explicit ROW/EOF/ERROR
-		 * tri-state carries over: EOF advances the task, ERROR aborts the
-		 * statement (13-review #8 — a caught panic is never mistaken for
-		 * EOF).
+		 * Build Datums from batches with row candidates. EOF advances the
+		 * task and ERROR aborts the statement.
 		 */
 		{
 			char		next_err[1024];
@@ -483,11 +477,9 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 
 			if (!state->batch_valid || state->batch_cursor >= state->batch.live_count)
 			{
-				CHECK_FOR_INTERRUPTS();
 				next_err[0] = '\0';
-				nst = pg_datalake_rows_batch_next(state->rows, &state->batch,
-												  next_err, sizeof(next_err));
-				CHECK_FOR_INTERRUPTS();
+				nst = lakehouse_next_nonempty_batch(state->rows, &state->batch,
+													next_err, sizeof(next_err));
 				if (nst == 2)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATA_EXCEPTION),
