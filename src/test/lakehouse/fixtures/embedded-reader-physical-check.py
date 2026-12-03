@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Scan the portable Iceberg v2 fixture independently of its materializer."""
 
+import argparse
 from collections import Counter
+from copy import deepcopy
 import json
 import operator
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
@@ -21,7 +24,7 @@ POSITION_ORDINAL_ID = 2147483545
 
 def local_path(uri):
     parts = urlsplit(uri)
-    assert parts.scheme == "file" and not parts.netloc, uri
+    assert parts.scheme == "file" and not (parts.netloc or parts.query or parts.fragment), uri
     return Path(unquote(parts.path))
 
 
@@ -30,8 +33,16 @@ def read_avro(path):
         return dict(reader.meta), list(reader)
 
 
-def read_snapshot(metadata_path, pin):
+def fixture_object(uri, directory):
+    path = local_path(uri).resolve()
+    if path.parent != directory or path.as_uri() != uri:
+        raise ValueError(f"unexpected fixture object location: {uri}")
+    return path
+
+
+def read_snapshot(root, metadata_path, pin):
     metadata = json.loads(metadata_path.read_text())
+    assert metadata["location"] == root.as_uri()
     assert metadata["format-version"] == pin["format_version"]
     assert metadata["table-uuid"] == pin["table_uuid"]
     snapshot_id = int(pin["snapshot_id"])
@@ -44,7 +55,7 @@ def read_snapshot(metadata_path, pin):
     schema = schemas[snapshot["schema-id"]]
     fields = {field["id"]: field for field in schema["fields"]}
 
-    manifest_list = local_path(snapshot["manifest-list"])
+    manifest_list = fixture_object(snapshot["manifest-list"], root / "metadata")
     headers, manifests = read_avro(manifest_list)
     assert headers["snapshot-id"].decode() == pin["snapshot_id"]
     assert int(headers["sequence-number"]) == snapshot["sequence-number"]
@@ -52,7 +63,7 @@ def read_snapshot(metadata_path, pin):
 
     files = []
     for manifest in manifests:
-        path = local_path(manifest["manifest_path"])
+        path = fixture_object(manifest["manifest_path"], root / "metadata")
         assert path.stat().st_size == manifest["manifest_length"]
         assert manifest["added_snapshot_id"] == snapshot_id
         spec_id = manifest["partition_spec_id"]
@@ -79,10 +90,11 @@ def read_snapshot(metadata_path, pin):
             assert sequence <= file_sequence <= snapshot["sequence-number"]
             sequences.append(sequence)
             file = entry["data_file"]
-            assert bool(file["content"]) == bool(manifest["content"])
+            assert file["content"] in ((0,) if manifest["content"] == 0 else (1, 2))
             assert file["partition"] == {}
             assert file["file_format"] == "PARQUET"
-            assert local_path(file["file_path"]).stat().st_size == file["file_size_in_bytes"]
+            file_path = fixture_object(file["file_path"], root / "data")
+            assert file_path.stat().st_size == file["file_size_in_bytes"]
             files.append((sequence, file))
         assert min(sequences) == manifest["min_sequence_number"]
     return fields, files, schemas
@@ -159,18 +171,14 @@ def scan(files, projection, residual):
     return transport, [tuple(row[i] for i in projection) for row in visible]
 
 
-def check_delete_files(vector, files):
+def check_delete_files(root, vector, files):
     # The deliberately inapplicable position delete must still be in the
     # physical table. Its absence alone would leave the query results unchanged.
-    data_uris = {}
-    for _, file in files:
-        if file["content"] == 0:
-            uri = file["file_path"]
-            file_id = local_path(uri).name
-            assert file_id not in data_uris, f"ambiguous manifest data file ID: {file_id}"
-            data_uris[file_id] = uri
-    vector_ids = [file["id"] for file in vector["data_files"]]
-    assert len(data_uris) == len(vector_ids) and data_uris.keys() == set(vector_ids)
+    data_uris = {file["id"]: (root / "data" / file["id"]).as_uri() for file in vector["data_files"]}
+    assert len(data_uris) == len(vector["data_files"])
+    assert Counter(file["file_path"] for _, file in files if file["content"] == 0) == Counter(
+        data_uris.values()
+    )
 
     positions = Counter()
     equalities = Counter()
@@ -222,7 +230,7 @@ def check_misdirected_position_delete(root, vector, files):
         raise AssertionError("fixture lacks the stale delete for new.parquet")
 
     try:
-        check_delete_files(vector, files)
+        check_delete_files(root, vector, files)
     except AssertionError as error:
         if not str(error).startswith("position delete target mismatch:"):
             raise
@@ -242,12 +250,59 @@ def check_stream_file(root, spec):
         )
 
 
+def check_apache_schema(metadata_path, classpath):
+    # Reuse the same immutable manifests/data while varying table metadata.
+    source = Path(__file__).with_name("EmbeddedReaderApacheCheck.java")
+    command = ["java", "--class-path", classpath, str(source)]
+    metadata = json.loads(metadata_path.read_text())
+    snapshot = metadata["snapshots"][0]
+    schema = next(s for s in metadata["schemas"] if s["schema-id"] == snapshot["schema-id"])
+
+    def replay(name, document, expected_error=None):
+        path = metadata_path.with_name(name + ".metadata.json")
+        path.write_text(json.dumps(document))
+        result = subprocess.run(
+            command + [str(path), str(VECTOR_PATH)], capture_output=True, text=True, timeout=90
+        )
+        if expected_error is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0 and expected_error in result.stderr, (name, result)
+        print(f"Apache Iceberg {name}: verified")
+
+    newer = deepcopy(schema)
+    newer["schema-id"] = max(s["schema-id"] for s in metadata["schemas"]) + 1
+    for field in newer["fields"]:
+        field["name"] = "new_" + field["name"]
+    replay(
+        "later-rename",
+        metadata
+        | {"current-schema-id": newer["schema-id"], "schemas": metadata["schemas"] + [newer]},
+    )
+    other_schema = next(s for s in metadata["schemas"] if s["schema-id"] != schema["schema-id"])
+    replay(
+        "wrong-pin-schema",
+        metadata | {"snapshots": [snapshot | {"schema-id": other_schema["schema-id"]}]},
+        "Expected Iceberg schema ID",
+    )
+    replay(
+        "wrong-table",
+        metadata | {"table-uuid": "00000000-0000-0000-0000-000000000001"},
+        "Expected Iceberg table UUID",
+    )
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--apache-classpath", help="also run the optional Apache historical-schema controls"
+    )
+    args = parser.parse_args()
     vector = json.loads(VECTOR_PATH.read_text())
     with TemporaryDirectory(prefix="embedded-reader-") as tmp:
         root = Path(tmp).resolve()
         metadata_path = materialize(vector, root)
-        fields, files, schemas = read_snapshot(metadata_path, vector["table"])
+        fields, files, schemas = read_snapshot(root, metadata_path, vector["table"])
         assert list(fields.values()) == vector["schema"]
         oldest_data = min(vector["data_files"], key=lambda file: file["data_sequence_number"])
         prior_schema_id = vector["table"]["schema_id"] - 1
@@ -268,21 +323,36 @@ def main():
             )
             for file in vector["data_files"]
         }
-        check_delete_files(vector, files)
+        check_delete_files(root, vector, files)
         for case in vector["cases"]:
             projection = case["projection"]
             transport, rows = scan(files, projection, case.get("residual"))
             expected = case["expected"]
-            assert [fields[i]["id"] for i in projection] == expected["schema_field_ids"], case[
-                "id"
-            ]
+            assert [fields[i]["id"] for i in projection] == expected["schema_field_ids"], case["id"]
             assert transport == case.get("transport_projection", projection), case["id"]
             assert len(rows) == expected["row_count"], (case["id"], rows)
             expected_rows = expected.get("rows_unordered", [[]] * expected["row_count"])
             assert Counter(rows) == Counter(map(tuple, expected_rows)), (case["id"], rows)
             print(f"{case['id']}: {len(rows)} rows")
+        if args.apache_classpath:
+            check_apache_schema(metadata_path, args.apache_classpath)
         check_stream_file(root, vector["stream_fixture"])
         print("same-file-two-groups: 2 physical row groups")
+        # A fully consistent sibling manifest redirects both the data file and
+        # its delete target. Even matching row bags cannot prove table location.
+        with TemporaryDirectory(prefix="embedded-sibling-") as tmp_sibling:
+            sibling_path = materialize(vector, Path(tmp_sibling))
+            sibling_list = json.loads(sibling_path.read_text())["snapshots"][0]["manifest-list"]
+            moved = json.loads(metadata_path.read_text())
+            moved["snapshots"][0]["manifest-list"] = sibling_list
+            probe = metadata_path.with_name("sibling-list.metadata.json")
+            probe.write_text(json.dumps(moved))
+            try:
+                read_snapshot(root, probe, vector["table"])
+            except ValueError as error:
+                assert str(error) == f"unexpected fixture object location: {sibling_list}", error
+            else:
+                raise AssertionError("accepted a sibling table's manifests")
         check_misdirected_position_delete(root, vector, files)
         print("stale-position-delete: rejected sibling table URI")
 

@@ -185,7 +185,8 @@ the position delete for position zero in the newer file is too old to apply.
 The equality delete removes the older `erase` row and preserves the newer one.
 Both scores are 12, so swapping which generation survives can produce the same
 visible bag. A second SQL control changes the older score to 120 under a
-distinct table UUID and pin `9007199254740995`. Only 12 may survive. The local file checker also verifies physical field IDs, file targets,
+distinct table UUID and pin `9007199254740995`. Only 12 may survive. The local file checker validates each manifest and data/delete URI against the
+fixture root before opening the object. It also verifies physical field IDs, file targets,
 data sequences and the two 1,024-row groups used for stream tests.
 
 With PyArrow 20.0.0 and avro-python3 1.10.2 installed, run
@@ -211,11 +212,16 @@ java --class-path "$ICEBERG_CLASSPATH" src/test/lakehouse/fixtures/EmbeddedReade
   "$METADATA_PATH" specs/lakehouse/modules/fixtures/embedded-reader-v1.json
 ```
 
-The Java checker verifies the table UUID, ref, snapshot and schema. The local run used JDK 23, Apache Iceberg data and parquet 1.10.0 with their
+The Java checker verifies the table UUID, ref, snapshot and that snapshot’s
+ordered fields, including type and requiredness. The local run used JDK 23, Apache Iceberg data and parquet 1.10.0 with their
 transitive dependencies, and Hadoop client API/runtime 3.4.1. Iceberg's
-generic reader applied the deletes at the pinned snapshot. It agreed with
+generic reader applied the deletes at the pinned snapshot. The replay applied
+the residual to the transported fields using the pinned schema. It agreed with
 the expected bags and count. CI runs the Python physical check and the SQL
-replays. This Java run is separate interoperability evidence.
+replays. To repeat the Java historical-schema controls, run
+`embedded-reader-physical-check.py --apache-classpath "$ICEBERG_CLASSPATH"`.
+The later rename must retain the same four results. A different UUID or a
+different schema on the selected snapshot must fail before scanning.
 
 A handoff names the slice, base commit, owner, changed interface, failing observation,
 green test/fixture and outstanding gate. Reviewers can replay the synthetic vector
