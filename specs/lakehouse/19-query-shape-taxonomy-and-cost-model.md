@@ -356,8 +356,9 @@ identical table pins. It verifies eligible plan shapes before timing and
 compares every result against an independently supplied row count and
 multiset digest. The order alternates. A separate analyzed plan records
 actual loops without adding its execution to the timed samples. In both
-plans the inner AVG must consume the pinned `catalog_sales` and `date_dim`
-scans. Qualification accepts the grouped aggregate with or without the
+plans the inner AVG must consume an inner join of the pinned `catalog_sales`
+and `date_dim` scans. InitPlan and SubPlan branches cannot supply either side
+of that join. Qualification accepts the grouped aggregate with or without the
 planner's wrapper alias. It retains plans that fail this check for diagnosis.
 The receipt captures effective planner and reader settings, local table
 estimates and visible join/filter column statistics, source and package

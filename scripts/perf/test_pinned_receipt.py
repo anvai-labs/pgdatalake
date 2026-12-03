@@ -149,10 +149,11 @@ class PinnedReceiptTest(unittest.TestCase):
 
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
-            def __init__(self, same_plan=False, late_mismatch=False, missing_join=None):
+            def __init__(self, same_plan=False, late_mismatch=False, missing_join=None, initplan=None):
                 self.same_plan = same_plan
                 self.late_mismatch = late_mismatch
                 self.missing_join = missing_join
+                self.initplan = initplan
                 self.mode = None
                 self.modes = []
                 self.origin_resets = 0
@@ -170,11 +171,18 @@ class PinnedReceiptTest(unittest.TestCase):
                     plan = (self.mode if not self.same_plan else "off")
                     if self.late_mismatch and "ANALYZE" in self.query and self.mode == "on":
                         plan = "off"
-                    inputs = [{"Node Type": "Foreign Scan", "Relation Name": "catalog_sales",
-                               "Alias": "sales_inner"}]
-                    date = {"Node Type": "Foreign Scan", "Relation Name": "date_dim"}
-                    if plan != self.missing_join:
-                        inputs.append(date)
+                    sales = {"Node Type": "Foreign Scan", "Relation Name": "catalog_sales",
+                             "Alias": "sales_inner", "Parent Relationship": "Outer"}
+                    date = {"Node Type": "Foreign Scan", "Relation Name": "date_dim",
+                            "Parent Relationship": "Inner"}
+                    if plan == self.initplan:
+                        inputs = [sales, {"Node Type": "Aggregate", "Parent Relationship": "InitPlan",
+                                          "Plans": [date]}]
+                    elif plan == self.missing_join:
+                        inputs = [sales]
+                    else:
+                        inputs = [{"Node Type": "Merge Join", "Join Type": "Inner",
+                                   "Parent Relationship": "Outer", "Plans": [sales, date]}]
                     node = {"Node Type": "Aggregate", "Plans": inputs,
                             "Output": ["(1.3 * avg(sales_inner.cs_ext_discount_amt))"]}
                     if plan == "on":
@@ -209,9 +217,11 @@ class PinnedReceiptTest(unittest.TestCase):
 
         with patch("pinned_receipt.attempt", return_value=sample) as run:
             for mode in ("off", "on"):
-                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, f"pullup {mode}"):
-                    collect_pullup_samples(Cursor(missing_join=mode), "SELECT 1", {}, 1, False,
-                                           {}, capture_origin=False)
+                for cursor in (Cursor(missing_join=mode), Cursor(initplan=mode)):
+                    with self.subTest(mode=mode, initplan=cursor.initplan):
+                        with self.assertRaisesRegex(ValueError, f"pullup {mode}"):
+                            collect_pullup_samples(cursor, "SELECT 1", {}, 1, False,
+                                                   {}, capture_origin=False)
             run.assert_not_called()
 
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):

@@ -217,19 +217,32 @@ def collect_pullup_statistics(cur, schema):
     return tables
 
 
-def plan_nodes(node):
+def plan_nodes(node, *, row_inputs_only=False):
     yield node
     for child in node.get("Plans", ()):
-        yield from plan_nodes(child)
+        if not row_inputs_only or child.get("Parent Relationship") not in ("InitPlan", "SubPlan"):
+            yield from plan_nodes(child, row_inputs_only=row_inputs_only)
 
 
 def q35_inner_average(node):
     if node.get("Node Type") != "Aggregate":
         return False
-    scans = [child for child in plan_nodes(node) if child.get("Node Type") == "Foreign Scan"]
+    # InitPlans and SubPlans may scan either table without feeding rows to AVG.
+    inputs = list(plan_nodes(node, row_inputs_only=True))
+    scans = [child for child in inputs if child.get("Node Type") == "Foreign Scan"]
     if sorted(scan.get("Relation Name", "") for scan in scans) != ["catalog_sales", "date_dim"]:
         return False
-    sales = next(scan for scan in scans if scan["Relation Name"] == "catalog_sales")
+    sales, date = sorted(scans, key=lambda scan: scan["Relation Name"])
+    for join in inputs:
+        if join.get("Join Type") != "Inner":
+            continue
+        sides = {child["Parent Relationship"]: list(plan_nodes(child, row_inputs_only=True))
+                 for child in join.get("Plans", ()) if child.get("Parent Relationship") in ("Outer", "Inner")}
+        outer, inner = sides.get("Outer", ()), sides.get("Inner", ())
+        if (sales in outer and date in inner) or (sales in inner and date in outer):
+            break
+    else:
+        return False
     alias = sales.get("Alias", "catalog_sales")
     # VERBOSE prints the alias of the actual sales scan, even when the wrapper is pruned.
     grouped_keys = node.get("Group Key", [])
