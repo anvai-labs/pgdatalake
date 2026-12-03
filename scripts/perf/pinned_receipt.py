@@ -225,6 +225,10 @@ def plan_nodes(node, *, row_inputs_only=False):
 
 
 def q35_inner_average(node):
+    def expression(text):
+        # The fixture uses plain identifiers. EXPLAIN may quote them.
+        return "".join(text.replace('"', "").split())
+
     if node.get("Node Type") != "Aggregate":
         return False
     # InitPlans and SubPlans may scan either table without feeding rows to AVG.
@@ -233,6 +237,10 @@ def q35_inner_average(node):
     if sorted(scan.get("Relation Name", "") for scan in scans) != ["catalog_sales", "date_dim"]:
         return False
     sales, date = sorted(scans, key=lambda scan: scan["Relation Name"])
+    sales_alias = sales.get("Alias", "catalog_sales")
+    date_alias = date.get("Alias", "date_dim")
+    sales_key, date_key = f"{sales_alias}.cs_sold_date_sk", f"{date_alias}.d_date_sk"
+    equalities = {f"{sales_key}={date_key}", f"{date_key}={sales_key}"}
     for join in inputs:
         if join.get("Join Type") != "Inner":
             continue
@@ -240,14 +248,16 @@ def q35_inner_average(node):
                  for child in join.get("Plans", ()) if child.get("Parent Relationship") in ("Outer", "Inner")}
         outer, inner = sides.get("Outer", ()), sides.get("Inner", ())
         if (sales in outer and date in inner) or (sales in inner and date in outer):
-            break
+            if any(expression(join.get(key, "")).strip("()") in equalities
+                   for key in ("Hash Cond", "Merge Cond", "Join Filter")):
+                break
     else:
         return False
-    alias = sales.get("Alias", "catalog_sales")
     # VERBOSE prints the alias of the actual sales scan, even when the wrapper is pruned.
-    grouped_keys = node.get("Group Key", [])
-    return (grouped_keys in ([], [f"{alias}.cs_item_sk"])
-            and any(f"avg({alias}.cs_ext_discount_amt)" in value for value in node.get("Output", ())))
+    grouped_keys = [expression(key) for key in node.get("Group Key", ())]
+    return (grouped_keys in ([], [f"{sales_alias}.cs_item_sk"])
+            and any(f"avg({sales_alias}.cs_ext_discount_amt)" in expression(value)
+                    for value in node.get("Output", ())))
 
 
 def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin):
@@ -343,7 +353,7 @@ def write_receipt(connect, args, query_names, database_error, output):
                             "lakehouse.read_profile", "lakehouse.telemetry",
                             "lakehouse.cte_stats_hook", "lakehouse.q4_pivot",
                             "from_collapse_limit", "join_collapse_limit", "plan_cache_mode",
-                            "hash_mem_multiplier", "effective_cache_size"]
+                            "hash_mem_multiplier", "effective_cache_size", "quote_all_identifiers"]
                 cur.execute("SELECT name, current_setting(name) FROM pg_settings "
                             "WHERE name = ANY(%s) OR starts_with(name, 'enable_') "
                             "OR starts_with(name, 'geqo')", (settings,))

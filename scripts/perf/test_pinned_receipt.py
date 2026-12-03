@@ -149,11 +149,14 @@ class PinnedReceiptTest(unittest.TestCase):
 
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
-            def __init__(self, same_plan=False, late_mismatch=False, missing_join=None, initplan=None):
+            def __init__(self, same_plan=False, late_mismatch=False, missing_join=None,
+                         initplan=None, cartesian=None, quoted=False):
                 self.same_plan = same_plan
                 self.late_mismatch = late_mismatch
                 self.missing_join = missing_join
                 self.initplan = initplan
+                self.cartesian = cartesian
+                self.quoted = quoted
                 self.mode = None
                 self.modes = []
                 self.origin_resets = 0
@@ -174,19 +177,25 @@ class PinnedReceiptTest(unittest.TestCase):
                     sales = {"Node Type": "Foreign Scan", "Relation Name": "catalog_sales",
                              "Alias": "sales_inner", "Parent Relationship": "Outer"}
                     date = {"Node Type": "Foreign Scan", "Relation Name": "date_dim",
-                            "Parent Relationship": "Inner"}
+                            "Alias": "date_inner", "Parent Relationship": "Inner"}
                     if plan == self.initplan:
                         inputs = [sales, {"Node Type": "Aggregate", "Parent Relationship": "InitPlan",
                                           "Plans": [date]}]
                     elif plan == self.missing_join:
                         inputs = [sales]
                     else:
-                        inputs = [{"Node Type": "Merge Join", "Join Type": "Inner",
-                                   "Parent Relationship": "Outer", "Plans": [sales, date]}]
-                    node = {"Node Type": "Aggregate", "Plans": inputs,
-                            "Output": ["(1.3 * avg(sales_inner.cs_ext_discount_amt))"]}
+                        join = {"Node Type": "Merge Join", "Join Type": "Inner",
+                                "Parent Relationship": "Outer", "Plans": [sales, date]}
+                        if self.cartesian != plan:
+                            join["Merge Cond"] = ('("date_inner"."d_date_sk" = "sales_inner"."cs_sold_date_sk")'
+                                                  if self.quoted else
+                                                  "(sales_inner.cs_sold_date_sk = date_inner.d_date_sk)")
+                        inputs = [join]
+                    expression = ('(1.3 * "avg"("sales_inner"."cs_ext_discount_amt"))' if self.quoted else
+                                  "(1.3 * avg(sales_inner.cs_ext_discount_amt))")
+                    node = {"Node Type": "Aggregate", "Plans": inputs, "Output": [expression]}
                     if plan == "on":
-                        node["Group Key"] = ["sales_inner.cs_item_sk"]
+                        node["Group Key"] = ['"sales_inner"."cs_item_sk"' if self.quoted else "sales_inner.cs_item_sk"]
                     else:
                         node["Parent Relationship"] = "SubPlan"
                     return ([{"Plan": {"Plans": [date, node]}}],)
@@ -217,15 +226,15 @@ class PinnedReceiptTest(unittest.TestCase):
 
         with patch("pinned_receipt.attempt", return_value=sample) as run:
             for mode in ("off", "on"):
-                for cursor in (Cursor(missing_join=mode), Cursor(initplan=mode)):
-                    with self.subTest(mode=mode, initplan=cursor.initplan):
+                for cursor in (Cursor(missing_join=mode), Cursor(initplan=mode), Cursor(cartesian=mode)):
+                    with self.subTest(mode=mode, initplan=cursor.initplan, cartesian=cursor.cartesian):
                         with self.assertRaisesRegex(ValueError, f"pullup {mode}"):
                             collect_pullup_samples(cursor, "SELECT 1", {}, 1, False,
                                                    {}, capture_origin=False)
             run.assert_not_called()
 
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
-            cur = Cursor()
+            cur = Cursor(quoted=True)
             record = {}
             collect_pullup_samples(cur, "SELECT 1", {}, 1, False, record, capture_origin=False)
             self.assertEqual(record["origin_counters"], "unavailable")
