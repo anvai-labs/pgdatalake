@@ -17,9 +17,13 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 -- CREATE EXTENSION must land on the CURRENT chain top, carrying the newest
 -- SQL objects. default_version in lakehouse.control tracks the highest
 -- lakehouse--<v>--<v+1>.sql; bump it in the same commit that adds a script.
+-- (count_elision.out's ALTER EXTENSION UPDATE notice also follows
+-- default_version — update that expectation in the same commit.)
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
 
-SELECT count(*) AS newest_sql_objects FROM information_schema.routines
- WHERE routine_name IN ('origin_stats_reset', 'origin_stats', 'read_profile');
+SELECT count(DISTINCT routine_name) AS newest_sql_objects
+  FROM information_schema.routines
+ WHERE routine_schema = 'lakehouse'
+   AND routine_name IN ('origin_stats_reset', 'origin_stats', 'read_profile');
 
 DROP EXTENSION lakehouse;
