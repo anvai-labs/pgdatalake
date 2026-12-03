@@ -19,7 +19,11 @@ TPCDS_IO_TABLES = (TPCDS_TABLES - {"item"}) | {
     "customer_address", "customer_demographics", "reason",
 }
 TPCDS_PULLUP_SET = ("query35",)
-TPCDS_PULLUP_TABLES = {"catalog_sales", "date_dim", "item"}
+TPCDS_PULLUP_COLUMNS = {
+    "catalog_sales": ("cs_ext_discount_amt", "cs_item_sk", "cs_sold_date_sk"),
+    "date_dim": ("d_date", "d_date_sk"),
+    "item": ("i_item_sk", "i_manufact_id"),
+}
 TPCDS_PINNED_SETS = {
     "q1-q3": ("query1", "query2", "query3"),
     "q1-q9-q10": ("query1", "query9", "query10"),
@@ -89,7 +93,7 @@ def load_oracle(path, query_names, query_dir):
         raise ValueError("Expected v1 with a reference engine and dataset")
     selected_queries = set(query_names)
     if selected_queries == set(TPCDS_PULLUP_SET):
-        expected_tables = TPCDS_PULLUP_TABLES
+        expected_tables = set(TPCDS_PULLUP_COLUMNS)
     elif selected_queries == set(TPCDS_PINNED_SETS["q1-q9-q10"]):
         expected_tables = TPCDS_IO_TABLES
     else:
@@ -198,6 +202,31 @@ def attempt(cur, query, expected):
 
 
 
+def collect_pullup_statistics(cur, schema):
+    """Record the local estimates and statistics available to this role."""
+    cur.execute("""
+        SELECT c.relname, c.reltuples, c.relpages, a.attname, s.attname IS NOT NULL,
+               s.n_distinct, s.null_frac, s.avg_width
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+                           AND s.attname = a.attname AND NOT s.inherited
+        WHERE n.nspname = %s AND c.relname = ANY(%s)
+        ORDER BY c.relname, a.attname
+    """, (schema, list(TPCDS_PULLUP_COLUMNS)))
+    tables = {}
+    for table, reltuples, relpages, column, present, ndistinct, null_frac, avg_width in cur.fetchall():
+        if column in TPCDS_PULLUP_COLUMNS[table]:
+            stats = tables.setdefault(table, {"reltuples": reltuples, "relpages": relpages, "columns": {}})
+            stats["columns"][column] = {"visible": present, "n_distinct": ndistinct,
+                                        "null_frac": null_frac, "avg_width": avg_width}
+    for table, columns in TPCDS_PULLUP_COLUMNS.items():
+        if tables.get(table, {}).get("columns", {}).keys() != set(columns):
+            raise ValueError(f"{table}: missing columns required for q35 qualification")
+    return tables
+
+
 def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin):
     """Collect paired q35 observations. The caller holds the preflight transaction."""
     def set_mode(mode):
@@ -207,30 +236,34 @@ def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, cap
         if observed_mode != mode or pid != record.setdefault("backend_pid", pid):
             raise ValueError("backend or effective pullup mode changed during q35 qualification")
 
-    def read_plan(mode, analyze=False):
+    def record_plan(mode, arm, analyze=False):
         options = "ANALYZE, TIMING OFF, " if analyze else ""
         cur.execute(f"EXPLAIN ({options}COSTS, SETTINGS, VERBOSE, FORMAT JSON) " + query)
         (plan,) = cur.fetchone()
+        arm["analyzed_plan" if analyze else "plan"] = plan
         pending = [plan[0]["Plan"]]
         grouped = False
         subplan = False
         while pending:
             node = pending.pop()
-            grouped |= node.get("Alias") == "agg_pullup"
+            # PostgreSQL may remove the Subquery Scan alias and retain its aggregate.
+            group_keys = node.get("Group Key", ())
+            grouped |= (node.get("Node Type") == "Aggregate"
+                        and len(group_keys) == 1
+                        and group_keys[0].rsplit(".", 1)[-1] == "cs_item_sk")
             subplan |= node.get("Parent Relationship") == "SubPlan"
             pending.extend(node.get("Plans", ()))
         if mode == "on" and (not grouped or subplan):
             raise ValueError("q35 pullup on: expected the grouped aggregate without a SubPlan")
         if mode == "off" and (grouped or not subplan):
             raise ValueError("q35 pullup off: expected the correlated SubPlan")
-        return plan
 
     record.update(status="FAIL", arms={mode: {"samples": []} for mode in ("off", "on")},
                   origin_counters="storage_operations" if capture_origin else "unavailable")
     arms = record["arms"]
     for mode, arm in arms.items():
         set_mode(mode)
-        arm["plan"] = read_plan(mode)
+        record_plan(mode, arm)
 
     for index in range(-int(warmup), samples):
         for mode in (("on", "off") if index % 2 else ("off", "on")):
@@ -250,9 +283,10 @@ def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, cap
                 (sample["origin"],) = cur.fetchone()
 
     for mode, arm in arms.items():
-        arm["summary"] = summarize_samples(arm["samples"])
         set_mode(mode)
-        arm["analyzed_plan"] = read_plan(mode, analyze=True)
+        record_plan(mode, arm, analyze=True)
+    for arm in arms.values():
+        arm["summary"] = summarize_samples(arm["samples"])
     record["status"] = "PASS"
 
 
@@ -285,12 +319,19 @@ def write_receipt(connect, args, query_names, database_error, output):
             receipt["observed_settings"] = dict(zip(keys, cur.fetchone()))
             paired_pullup = tuple(query_names) == TPCDS_PULLUP_SET
             if paired_pullup:
-                settings = ["lakehouse.cache_enabled", "lakehouse.read_window_growth",
-                            "lakehouse.read_coalescing", "lakehouse.parallel_small_ranges",
-                            "lakehouse.transport_pool", "lakehouse.plan_rows_mode",
-                            "from_collapse_limit", "join_collapse_limit", "geqo"]
-                cur.execute("SELECT name, current_setting(name) FROM unnest(%s::text[]) AS opts(name)",
-                            (settings,))
+                receipt["foreign_table_statistics"] = collect_pullup_statistics(cur, args.fixture_schema)
+                settings = ["lakehouse.cache_enabled", "lakehouse.cache_max_bytes",
+                            "lakehouse.read_window_growth", "lakehouse.read_coalescing",
+                            "lakehouse.parallel_small_ranges", "lakehouse.transport_pool",
+                            "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale",
+                            "lakehouse.plan_rows_max", "lakehouse.rowgroup_pruning",
+                            "lakehouse.read_profile", "lakehouse.telemetry",
+                            "lakehouse.cte_stats_hook", "lakehouse.q4_pivot",
+                            "from_collapse_limit", "join_collapse_limit", "plan_cache_mode",
+                            "hash_mem_multiplier", "effective_cache_size"]
+                cur.execute("SELECT name, current_setting(name) FROM pg_settings "
+                            "WHERE name = ANY(%s) OR starts_with(name, 'enable_') "
+                            "OR starts_with(name, 'geqo')", (settings,))
                 receipt["observed_settings"].update(cur.fetchall())
                 cur.execute("SELECT to_regprocedure('lakehouse.origin_stats()') IS NOT NULL "
                             "AND to_regprocedure('lakehouse.origin_stats_reset()') IS NOT NULL")

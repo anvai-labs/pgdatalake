@@ -117,7 +117,9 @@ three bound tables (`catalog_sales`, `date_dim`, `item`). Capture the
 numeric result on independently pinned inputs. Use the fork or stock PG19
 build that includes #141. Use the same session settings in both arms. The
 runner changes only `lakehouse.agg_pullup` and records the plans, verified
-results, and effective settings.
+results, effective settings, and local statistics coverage for the join
+and filter columns. A column records whether statistics are visible to the
+benchmark role. The receipt omits histogram and most-common-value data.
 
 ```sh
 python3 scripts/perf/lakehouse_perf.py --suite tpcds \
