@@ -254,5 +254,340 @@
         }
       ]
     }
-  ]
+  ],
+  "wire_qualification": {
+    "protocol": "Five alternating off/on pairs in one backend over scoped, pin-verified foreign tables through loopback HTTP recorders at catalog and object origins. Each row records all observed attempts, status counts and body bytes. Growth was the only factor. Cache, transport pool and zero-gap coalescing were off. Provider and OS caches were not flushed.",
+    "observation": {
+      "package_sha256": "1e3b734c48b7aba3851d0450bfac8060289c7e30b239759c64edc9ad43d24375",
+      "scope": "bound tables via loopback HTTP recorder, cache/coalescing/pool off",
+      "pid": 3033906,
+      "sql_sha256": "a2f1578c173f268f28d9ec33fce1e2bcfd79b4e1641c8d129151691072f02c0d",
+      "pins": {
+        "reason": "6225549278108064641",
+        "store_sales": "7550140865775105066"
+      }
+    },
+    "samples": [
+      {
+        "pair": 1,
+        "growth": "off",
+        "seconds": 74.605,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          4628,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 4628,
+            "s3/parquet_range/attempts": 4628
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 1,
+        "growth": "on",
+        "seconds": 24.094,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          513,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 513,
+            "s3/parquet_range/attempts": 513
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 2,
+        "growth": "on",
+        "seconds": 24.059,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          513,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 513,
+            "s3/parquet_range/attempts": 513
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 2,
+        "growth": "off",
+        "seconds": 73.928,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          4628,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 4628,
+            "s3/parquet_range/attempts": 4628
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 3,
+        "growth": "off",
+        "seconds": 73.046,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          4628,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 4628,
+            "s3/parquet_range/attempts": 4628
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 3,
+        "growth": "on",
+        "seconds": 24.098,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          513,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 513,
+            "s3/parquet_range/attempts": 513
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 4,
+        "growth": "on",
+        "seconds": 24.017,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          513,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 513,
+            "s3/parquet_range/attempts": 513
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 4,
+        "growth": "off",
+        "seconds": 74.343,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          4628,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 4628,
+            "s3/parquet_range/attempts": 4628
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 5,
+        "growth": "off",
+        "seconds": 74.247,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          4628,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 4628,
+            "s3/parquet_range/attempts": 4628
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      },
+      {
+        "pair": 5,
+        "growth": "on",
+        "seconds": 24.446,
+        "rows": 1,
+        "sha256": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+        "logical_range_ops_bytes": [
+          513,
+          85781225
+        ],
+        "wire": {
+          "counts": {
+            "catalog/get/200": 16,
+            "catalog/get/attempts": 16,
+            "s3/HEAD/200": 81,
+            "s3/HEAD/attempts": 81,
+            "s3/get/200": 47,
+            "s3/get/attempts": 47,
+            "s3/metadata_range/206": 16,
+            "s3/metadata_range/attempts": 16,
+            "s3/parquet_range/206": 513,
+            "s3/parquet_range/attempts": 513
+          },
+          "body_bytes": {
+            "catalog/get": 72053,
+            "s3/HEAD": 0,
+            "s3/get": 273836,
+            "s3/metadata_range": 15211,
+            "s3/parquet_range": 85781225
+          }
+        }
+      }
+    ]
+  }
 }

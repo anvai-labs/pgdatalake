@@ -15,6 +15,10 @@ class GeometryError(ValueError):
     """A pinned manifest or its footer geometry cannot be qualified."""
 
 
+class _FileLengthMismatch(Exception):
+    """The file length observed by the footer reader disagrees with the manifest."""
+
+
 def _uuid(value):
     try:
         return str(UUID(str(value)))
@@ -38,10 +42,16 @@ def _projections(projections):
 
 
 def _read_footer(table, data_file):
-    import pyarrow.parquet as pq
-
     with table.io.new_input(str(data_file.file_path)).open(seekable=True) as stream:
-        return pq.read_metadata(stream)
+        stream.seek(0, 2)
+        file_bytes = stream.tell()
+        if file_bytes != data_file.file_size_in_bytes:
+            raise _FileLengthMismatch
+        stream.seek(0)
+
+        import pyarrow.parquet as pq
+
+        return pq.read_metadata(stream), file_bytes
 
 
 def _pin(table, expected_uuid, snapshot_id):
@@ -65,7 +75,7 @@ def _checked_ranges(columns, file_end):
     return ordered
 
 
-def _capture_footer(footer, data_file, selected):
+def _capture_footer(footer, data_file, data_end, selected):
     schema = [footer.schema.column(i) for i in range(footer.num_columns)]
     names = [leaf.name for leaf in schema]
     if any(leaf.path != leaf.name or "." in leaf.name or leaf.max_repetition_level
@@ -106,14 +116,18 @@ def _capture_footer(footer, data_file, selected):
                          "unknown" if None in legacy_indexes else "absent")
         groups.append({"rows": group.num_rows, "legacy_index_pages": legacy_status,
                        "columns": [column for column in columns if column["name"] in selected]})
-    _checked_ranges(extents, data_file.file_size_in_bytes - footer.serialized_size - 8)
+    _checked_ranges(extents, data_end)
     if footer.num_rows != data_file.record_count:
         raise GeometryError("Parquet footer row count differs from manifest")
     return groups
 
 
 def collect_geometry(table, *, expected_uuid, snapshot_id, projections, read_footer=None):
-    """Read footers through the enrolled table's FileIO or a supplied (table, file) callback."""
+    """Read pinned footers using the enrolled FileIO.
+
+    An optional read_footer(table, file) returns (metadata, observed_file_bytes).
+    Its length must come from the same authorized object as its footer.
+    """
     expected_uuid = _uuid(expected_uuid)
     if type(snapshot_id) is not int or not -(2**63) <= snapshot_id < 2**63:
         raise GeometryError("expected a signed 64-bit Iceberg snapshot ID")
@@ -122,7 +136,19 @@ def collect_geometry(table, *, expected_uuid, snapshot_id, projections, read_foo
     selected = {name for projection in projections for name in projection}
 
     try:
-        tasks = list(table.scan(snapshot_id=snapshot_id).plan_files())
+        scan = table.scan(snapshot_id=snapshot_id)
+        resolved = scan.snapshot()
+    except Exception:
+        raise GeometryError("could not resolve the pinned Iceberg scan") from None
+    if _uuid(scan.table_metadata.table_uuid) != expected_uuid:
+        raise GeometryError("scan table UUID differs from the expected enrollment")
+    # The raw ID is used by REST planning. Local planning resolves the snapshot
+    # again, and some PyIceberg versions resolve an explicit 0 as a floating pin.
+    if (scan.snapshot_id != snapshot_id or resolved is None
+            or resolved.snapshot_id != snapshot_id or resolved.manifest_list != manifest_list):
+        raise GeometryError("scan snapshot differs from the expected snapshot and manifest")
+    try:
+        tasks = list(scan.plan_files())
     except Exception:
         raise GeometryError("could not plan the pinned Iceberg snapshot") from None
     if _pin(table, expected_uuid, snapshot_id) != manifest_list:
@@ -142,17 +168,25 @@ def collect_geometry(table, *, expected_uuid, snapshot_id, projections, read_foo
         if str(data_file.file_format).upper().rsplit(".", 1)[-1] != "PARQUET":
             raise GeometryError(f"{file_id}: expected a Parquet data file")
         try:
-            footer = read_footer(table, data_file)
+            footer, file_bytes = read_footer(table, data_file)
+            if type(file_bytes) is not int or file_bytes != data_file.file_size_in_bytes:
+                raise _FileLengthMismatch
+        except _FileLengthMismatch:
+            raise GeometryError(f"{file_id}: Parquet source length differs from the manifest") from None
         except Exception:
             raise GeometryError(f"{file_id}: could not read Parquet metadata") from None
         try:
-            groups = _capture_footer(footer, data_file, selected)
+            if type(footer.serialized_size) is not int or footer.serialized_size <= 0:
+                raise GeometryError("invalid serialized Parquet footer size")
+            data_end = file_bytes - footer.serialized_size - 8
+            groups = _capture_footer(footer, data_file, data_end, selected)
         except GeometryError as error:
             raise GeometryError(f"{file_id}: {error}") from None
         except Exception:
             raise GeometryError(f"{file_id}: could not read Parquet footer geometry") from None
-        files.append({"file_id": file_id, "file_bytes": data_file.file_size_in_bytes,
-                      "records": data_file.record_count, "groups": groups})
+        files.append({"file_id": file_id, "file_bytes": file_bytes, "data_end_exclusive": data_end,
+                      "records": data_file.record_count,
+                      "groups": groups})
     if _pin(table, expected_uuid, snapshot_id) != manifest_list:
         raise GeometryError("snapshot manifest changed during collection")
     return analyze_geometry({"version": 1, "table_uuid": expected_uuid,
@@ -201,6 +235,9 @@ def analyze_geometry(receipt):
         if (type(records) is not int or type(file_bytes) is not int or file_bytes < 12
                 or sum(group["rows"] for group in groups) != records):
             raise GeometryError("invalid manifest file bounds or row count")
+        data_end = file.get("data_end_exclusive")
+        if type(data_end) is not int or not 4 <= data_end < file_bytes - 8:
+            raise GeometryError("invalid or missing Parquet file data bound")
         analyzed = []
         extents = []
         for group in groups:
@@ -213,7 +250,7 @@ def analyze_geometry(receipt):
                 for column in group["columns"]
             ]
             _projections([[column["name"] for column in columns]])
-            columns = _checked_ranges(columns, file_bytes - 8)
+            columns = _checked_ranges(columns, data_end)
             extents.extend(columns)
             reasons = []
             if len(groups) != 1:
@@ -223,6 +260,8 @@ def analyze_geometry(receipt):
             legacy_status = group["legacy_index_pages"]
             if legacy_status not in {"present", "absent", "unknown"}:
                 raise GeometryError("invalid legacy index-page status")
+            if any(type(c[key]) is not bool for c in columns for key in ("offset_index", "column_index")):
+                raise GeometryError("invalid Parquet index flags")
             projected_legacy = [c["legacy_index_page"] for c in columns]
             if (any(type(value) is not bool and value is not None for value in projected_legacy)
                     or (True in projected_legacy and legacy_status != "present")
@@ -236,9 +275,9 @@ def analyze_geometry(receipt):
                                  _projection_geometry(columns, projection, reasons)
                                  for projection in projections
                              ]})
-        _checked_ranges(extents, file_bytes - 8)
-        files.append({"file_id": file_id, "file_bytes": file_bytes, "records": records,
-                      "groups": analyzed})
+        _checked_ranges(extents, data_end)
+        files.append({"file_id": file_id, "file_bytes": file_bytes, "data_end_exclusive": data_end,
+                      "records": records, "groups": analyzed})
     totals = []
     for index, projection in enumerate(projections):
         outcomes = [group["projections"][index] for file in files for group in file["groups"]]

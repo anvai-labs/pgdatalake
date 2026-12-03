@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from types import SimpleNamespace as Record
@@ -47,18 +48,24 @@ class FakeTable:
             delete_files=[]) for i, f in enumerate(footers)]
         self.footers = {str(t.file.file_path): f for t, f in zip(self.tasks, footers)}
         self.opens = []
+        self.plan_calls = 0
 
     def snapshot_by_id(self, pin):
-        return self.snapshot if pin == PIN else None
+        return self.snapshot if pin == self.snapshot.snapshot_id else None
 
     def scan(self, *, snapshot_id):
-        assert snapshot_id == PIN
-        return Record(plan_files=lambda: iter(self.tasks))
+        assert snapshot_id == self.snapshot.snapshot_id
+        return Record(table_metadata=self.metadata, snapshot_id=snapshot_id,
+                      snapshot=lambda: self.snapshot, plan_files=self.plan_files)
+
+    def plan_files(self):
+        self.plan_calls += 1
+        return iter(self.tasks)
 
     def read_footer(self, table, data_file):
         assert self is table
         self.opens.append(str(data_file.file_path))
-        return self.footers[self.opens[-1]]
+        return self.footers[self.opens[-1]], data_file.file_size_in_bytes
 
 
 def collect(table, projections=(("a", "b"),), pin=PIN, uuid=UUID):
@@ -120,6 +127,34 @@ class CoalescingGeometryTest(unittest.TestCase):
             collect(table, pin=PIN - 1)
         self.assertEqual(table.opens, [])
 
+    def test_resolved_scan_snapshot_must_match_before_manifest_reads(self):
+        table = FakeTable(footer(column("a", 4, 10), column("b", 14, 8)))
+        table.snapshot = Record(snapshot_id=0, manifest_list="historical manifest")
+        scan = table.scan(snapshot_id=0)
+        table.scan = lambda **_: scan
+        # PyIceberg 0.12 resolves a falsy scan ID through the current snapshot.
+        for resolved, raw_id in ((Record(snapshot_id=42, manifest_list="current manifest"), 0),
+                                 (Record(snapshot_id=0, manifest_list="different manifest"), 0),
+                                 (table.snapshot, None), (None, 0)):
+            with self.subTest(resolved=resolved, raw_id=raw_id):
+                scan.snapshot = lambda: resolved
+                scan.snapshot_id = raw_id
+                with self.assertRaisesRegex(GeometryError, "scan snapshot differs"):
+                    collect(table, pin=0)
+                self.assertEqual(table.plan_calls, 0)
+                self.assertEqual(table.opens, [])
+
+        scan.snapshot = lambda: table.snapshot
+        scan.snapshot_id = 0
+        scan.table_metadata = Record(table_uuid="88888888-8888-4888-8888-888888888888")
+        with self.assertRaisesRegex(GeometryError, "scan table UUID"):
+            collect(table, pin=0)
+        self.assertEqual(table.plan_calls, 0)
+        self.assertEqual(table.opens, [])
+
+        scan.table_metadata = table.metadata
+        self.assertEqual(collect(table, pin=0)["snapshot_id"], "0")
+
     def test_rejects_replaced_manifest_during_collection(self):
         table = FakeTable(footer(column("a", 4, 10), column("b", 14, 8)))
 
@@ -140,6 +175,43 @@ class CoalescingGeometryTest(unittest.TestCase):
         receipt["files"][0]["groups"][0]["columns"][0]["range_start"] = 3
         with self.assertRaisesRegex(GeometryError, "invalid Parquet column chunk range"):
             analyze_geometry(receipt)
+
+    def test_replay_requires_footer_boundary_and_excludes_footer_bytes(self):
+        table = FakeTable(footer(column("a", 4, 10), column("b", 14, 8)))
+        receipt = collect(table)
+        file = receipt["files"][0]
+        self.assertEqual(file["data_end_exclusive"], 199892)
+        file["groups"][0]["columns"][1]["range_end_exclusive"] = 199930
+        with self.assertRaisesRegex(GeometryError, "invalid Parquet column chunk range"):
+            analyze_geometry(receipt)
+        file.pop("data_end_exclusive")
+        with self.assertRaisesRegex(GeometryError, "data bound"):
+            analyze_geometry(receipt)
+
+    def test_default_reader_refuses_short_seekable_object(self):
+        table = FakeTable(footer(column("a", 4, 10), column("b", 14, 8)))
+        table.io = Record(new_input=lambda _: Record(open=lambda **_: io.BytesIO(b"tiny object")))
+        with self.assertRaisesRegex(GeometryError, "length differs from the manifest"):
+            collect_geometry(table, expected_uuid=UUID, snapshot_id=PIN, projections=[("a", "b")])
+
+    def test_callback_refuses_wrong_observed_length(self):
+        metadata = footer(column("a", 4, 10), column("b", 14, 8))
+        table = FakeTable(metadata)
+        with self.assertRaisesRegex(GeometryError, "length differs from the manifest"):
+            collect_geometry(table, expected_uuid=UUID, snapshot_id=PIN, projections=[("a", "b")],
+                             read_footer=lambda *_: (metadata, 775))
+
+    def test_replay_validates_index_flag_types_and_legacy_status(self):
+        table = FakeTable(footer(column("a", 4, 10), column("b", 14, 8)))
+        expected = collect(table)
+        for key, value in (("offset_index", 1), ("column_index", "false"),
+                           ("legacy_index_page", 1), ("legacy_index_page", True),
+                           ("legacy_index_page", None)):
+            with self.subTest(key=key, value=value):
+                receipt = json.loads(json.dumps(expected))
+                receipt["files"][0]["groups"][0]["columns"][0][key] = value
+                with self.assertRaisesRegex(GeometryError, "index"):
+                    analyze_geometry(receipt)
 
     def test_rejects_duplicate_tasks_and_deletes(self):
         table = FakeTable(footer(column("a", 4, 10), column("b", 14, 8)))

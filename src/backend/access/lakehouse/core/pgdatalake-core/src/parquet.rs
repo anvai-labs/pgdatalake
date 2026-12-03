@@ -3725,6 +3725,7 @@ mod pos_delete_applicability_tests {
             let cache = Box::leak(Box::new(BlockCache::new(0)));
             for columns in [[0, 1], [0, 2]] {
                 let names = columns.map(|i| batch.schema().field(i).name().clone());
+                let baseline_start = fixture.ranges().len();
                 let mut current = ParquetRows::open_internal(
                     &fixture.io,
                     "data",
@@ -3862,6 +3863,7 @@ mod pos_delete_applicability_tests {
                     // must preserve the original wire demand on these groups.
                     let mut io = fixture.io.clone();
                     io.read_coalescing = true;
+                    let enabled_start = fixture.ranges().len();
                     let mut enabled = ParquetRows::open_internal(
                         &io,
                         "data",
@@ -3872,12 +3874,11 @@ mod pos_delete_applicability_tests {
                         None,
                     )
                     .unwrap();
-                    let footer_requests = fixture.ranges().len();
                     assert!(enabled.next().unwrap());
                     assert_eq!(enabled.value(0), CellValue::Int64(0));
                     assert_eq!(enabled.value(1), CellValue::Int64(offset));
                     drop(enabled);
-                    assert_eq!(&fixture.ranges()[footer_requests..], first_batch_reads);
+                    assert_eq!(&fixture.ranges()[enabled_start..], &wire[baseline_start..]);
 
                     eprintln!(
                         "C.2 indexed first-batch trace columns={columns:?} page_runs={} page_bytes={actual}",

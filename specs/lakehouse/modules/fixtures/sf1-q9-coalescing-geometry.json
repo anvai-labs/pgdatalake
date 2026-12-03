@@ -37,7 +37,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 910
       }
     ]
   },
@@ -103,7 +104,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 16675616
       },
       {
         "file_id": "0b4dafe33fb6e480",
@@ -140,7 +142,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 15016997
       },
       {
         "file_id": "4f9ef78fbcf36d2f",
@@ -177,7 +180,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 14426708
       },
       {
         "file_id": "525b6ba3eb6b58a6",
@@ -214,7 +218,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 14425655
       },
       {
         "file_id": "55bc8f8bb2eae422",
@@ -251,7 +256,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 15044912
       },
       {
         "file_id": "a0ea173e508fb2db",
@@ -288,7 +294,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 15051760
       },
       {
         "file_id": "cffedd506fe1f587",
@@ -325,7 +332,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 9827641
       },
       {
         "file_id": "f2b712b941028392",
@@ -362,7 +370,8 @@
               }
             ]
           }
-        ]
+        ],
+        "data_end_exclusive": 14722847
       }
     ]
   }

@@ -697,6 +697,19 @@ source SHA was unavailable. No feature default changes from these timings.
 | Off | 4,628 / 70.898 s | 4,628 / 70.949 s | 513 / 27.459 s |
 | On | 4,628 / 71.756 s | 4,628 / 71.164 s | 513 / 27.723 s |
 
+An independent signed-request recorder then ran five alternating pairs on one
+backend with cache, pooling and zero-gap coalescing off. Median completion
+time with growth off was 74.247 s (73.046–74.605). With growth on it was
+24.094 s (24.017–24.446). Every execution returned the same numeric digest
+and transferred 85,781,225 Parquet range bytes. Parquet ranges fell from
+4,628 to 513. Each execution also issued 81 object HEADs, 47 whole-object
+GETs, 16 metadata ranges and 16 catalog GETs. Total S3 GET/HEAD attempts
+were 4,772 and 657 respectively. These are five pairs on this pinned
+Garage workload. The observed frontier uses request counts as a cost proxy.
+Tariffs, maintenance and CPU costs need separate inputs.
+[Per-arm requests and observed latency frontiers](modules/fixtures/tpcds-read-frontier.svg) ·
+[Proposed cost and latency policy](modules/02e-read-window-policy.md)
+
 For another workload, record the SQL digest, verified pins, actual scan
 projections including delete keys, and footer geometry. A touching edge is
 only a candidate. Capture the decoder's already-due intervals for a single
@@ -722,7 +735,7 @@ changing file layout requires its own experiment.
 | Correctness and demand | Identical multiset digest and count, pins, projection and recheck semantics on every sample. Zero unauthorized or unopened-group requests. Exact gate-off request and byte parity. |
 | Wire and logical work | Count HEAD, whole, ranged and conditional attempts and retries separately. Record read, cache, provider/HTTP, decode and PostgreSQL time. Require equal-or-lower fetched bytes at the same coverage and lower applicable range attempts on a positive C.2 fixture. Record first-row and total elapsed time, RSS and spill. |
 | q1 | Target at least 40% fewer successful range reads on the positive workload. 171 to roughly 40–60 GETs is a stretch target for the measured layout. |
-| q9 | The pinned SF1 canary has zero touching projected-column pairs (§5.2.4). Measure within-column window growth separately. An end-to-end latency target needs same-query paired samples. |
+| q9 | The pinned SF1 canary has zero touching projected-column pairs (§5.2.4). Five recorded pairs qualify within-column growth at this pin. Requalify other workloads and layouts before promoting a default. |
 | Sampling | Three pairs give an exploratory median and range. Five verified samples per arm support a qualified median. Use at least 100 per arm before reporting p95/p99. Record all failures and timeouts. |
 
 After the SF1 paired receipt and explicit approval to generate SF10,

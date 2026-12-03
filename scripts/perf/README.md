@@ -149,3 +149,24 @@ edge count rules out cross-column zero-gap merges for those inputs. A
 positive count still requires an actual same-pull demand trace and a
 cache-off/on replay with identical output. Footer counts and compressed
 extent lengths do not measure billable attempts or time to first row.
+
+### Recheck the pinned q9 range counts
+
+Use a fork with the origin counters installed and a pre-enrolled, read-only
+fixture. Supply a v1 pinned oracle containing the shipped SQL digest, an
+independent numeric result digest, and the bindings of both `reason` and
+`store_sales`. The runner uses libpq connection settings, checks the SQL
+types and bindings, executes six cache/coalescing/growth configurations in
+one backend and rolls back. `--check-banked-sf1` selects the exact pins and
+counts in the archived receipt. Omit it for a different layout.
+
+```sh
+python3 scripts/perf/check_q9_ranges.py --fixture-schema "$FIXTURE_SCHEMA" \
+  --oracle "$Q9_ORACLE" --package-sha256 "$PACKAGE_SHA256" \
+  --configuration ds3-emulation --check-banked-sf1 --require-growth-reduction
+```
+
+Rebuild the three-panel latency and request-count figure with
+`python3 scripts/perf/plot_read_frontier.py` (Matplotlib). The plotted
+ranges are observed extrema for the measured samples. Compare settings
+within a panel at the same SQL, dataset and deployment.
