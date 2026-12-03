@@ -1,0 +1,258 @@
+{
+  "dataset": "TPC-DS SF1",
+  "fixture": "dataserver3, Garage, existing installed fork",
+  "query": "scripts/perf/tpcds/queries/query9.sql",
+  "date_utc": "2026-12-03",
+  "protocol": "One pass per setting triple in listed order on one backend. Each uses explicit snapshot selectors, canonical TPC-DS DDL, an independent heap digest, serial execution and 4 MB work_mem. Origin counters are logical successful storage calls. No p95 or p99 estimates.",
+  "setup_rejection": "A preliminary copy of the demo table schema used double precision for quantity and prices and failed the heap digest. All accepted trials used the canonical bigint and numeric definitions.",
+  "observation": {
+    "environment": "ds3-emulation",
+    "pid": 3020411,
+    "engine": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-15.2.0, 64-bit",
+    "pins": {
+      "reason": "6225549278108064641",
+      "store_sales": "7550140865775105066"
+    },
+    "table_uuids": {
+      "reason": "01a20b45-6240-716e-ad36-7177ce2a5e11",
+      "store_sales": "01a20b45-63f8-7509-b601-909afa2b48b1"
+    },
+    "package_sha256": "1e3b734c48b7aba3851d0450bfac8060289c7e30b239759c64edc9ad43d24375",
+    "sql_sha256": "a2f1578c173f268f28d9ec33fce1e2bcfd79b4e1641c8d129151691072f02c0d",
+    "settings": [
+      "pg_temp, public",
+      "0",
+      "4MB"
+    ],
+    "foreign_schema": "scripts/perf/tpcds/ddl.sql",
+    "allowed_cpus": 32,
+    "profile": "on",
+    "transport_pool": "off",
+    "binding": "temporary foreign tables over smoke_server, explicit snapshot; verified catalog table UUID prior to query",
+    "source_sha": null
+  },
+  "samples": [
+    {
+      "cache": "off",
+      "coalescing": "off",
+      "growth": "off",
+      "backend": 3020411,
+      "rows": 1,
+      "digest": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+      "seconds": 70.898,
+      "logical": {
+        "heads": 81,
+        "whole_gets": 126,
+        "whole_bytes": 578094,
+        "range_gets": 4628,
+        "range_bytes": 85781225,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      },
+      "read_profile": [
+        {
+          "scan_open_ns": 1784724830,
+          "catalog_ns": 402878160,
+          "manifest_plan_ns": 1054049241,
+          "delete_plan_ns": 19548,
+          "task_open_ns": 4778313423,
+          "batch_ns": 57160044308,
+          "head_ns": 163321373,
+          "whole_headers_ns": 239988226,
+          "whole_body_ns": 101000365,
+          "range_headers_ns": 6509885624,
+          "range_body_ns": 43717151503,
+          "stream_headers_ns": 0,
+          "stream_body_ns": 0,
+          "slot_fill_ns": 4639719280,
+          "slot_rows": 6799513
+        }
+      ]
+    },
+    {
+      "cache": "off",
+      "coalescing": "on",
+      "growth": "off",
+      "backend": 3020411,
+      "rows": 1,
+      "digest": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+      "seconds": 70.949,
+      "logical": {
+        "heads": 81,
+        "whole_gets": 126,
+        "whole_bytes": 578094,
+        "range_gets": 4628,
+        "range_bytes": 85781225,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      },
+      "read_profile": [
+        {
+          "scan_open_ns": 1754436456,
+          "catalog_ns": 385068395,
+          "manifest_plan_ns": 1047746580,
+          "delete_plan_ns": 16656,
+          "task_open_ns": 4797385843,
+          "batch_ns": 57154197421,
+          "head_ns": 164538242,
+          "whole_headers_ns": 238930961,
+          "whole_body_ns": 97556343,
+          "range_headers_ns": 6518501238,
+          "range_body_ns": 43641251664,
+          "stream_headers_ns": 0,
+          "stream_body_ns": 0,
+          "slot_fill_ns": 4694678951,
+          "slot_rows": 6799513
+        }
+      ]
+    },
+    {
+      "cache": "off",
+      "coalescing": "off",
+      "growth": "on",
+      "backend": 3020411,
+      "rows": 1,
+      "digest": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+      "seconds": 27.459,
+      "logical": {
+        "heads": 81,
+        "whole_gets": 126,
+        "whole_bytes": 578094,
+        "range_gets": 513,
+        "range_bytes": 85781225,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      },
+      "read_profile": [
+        {
+          "scan_open_ns": 1741163808,
+          "catalog_ns": 395398825,
+          "manifest_plan_ns": 1032910618,
+          "delete_plan_ns": 17038,
+          "task_open_ns": 4659238523,
+          "batch_ns": 14423611535,
+          "head_ns": 159823969,
+          "whole_headers_ns": 235282304,
+          "whole_body_ns": 94399041,
+          "range_headers_ns": 706794295,
+          "range_body_ns": 7836447054,
+          "stream_headers_ns": 0,
+          "stream_body_ns": 0,
+          "slot_fill_ns": 4301699872,
+          "slot_rows": 6799513
+        }
+      ]
+    },
+    {
+      "cache": "on",
+      "coalescing": "off",
+      "growth": "on",
+      "backend": 3020411,
+      "rows": 1,
+      "digest": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+      "seconds": 27.723,
+      "logical": {
+        "heads": 81,
+        "whole_gets": 126,
+        "whole_bytes": 578094,
+        "range_gets": 513,
+        "range_bytes": 85781225,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      },
+      "read_profile": [
+        {
+          "scan_open_ns": 1757016196,
+          "catalog_ns": 394088439,
+          "manifest_plan_ns": 1036073713,
+          "delete_plan_ns": 18312,
+          "task_open_ns": 4659668435,
+          "batch_ns": 14568100898,
+          "head_ns": 154427661,
+          "whole_headers_ns": 242136242,
+          "whole_body_ns": 99865557,
+          "range_headers_ns": 702092911,
+          "range_body_ns": 7857929481,
+          "stream_headers_ns": 0,
+          "stream_body_ns": 0,
+          "slot_fill_ns": 4373600716,
+          "slot_rows": 6799513
+        }
+      ]
+    },
+    {
+      "cache": "on",
+      "coalescing": "on",
+      "growth": "off",
+      "backend": 3020411,
+      "rows": 1,
+      "digest": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+      "seconds": 71.164,
+      "logical": {
+        "heads": 81,
+        "whole_gets": 126,
+        "whole_bytes": 578094,
+        "range_gets": 4628,
+        "range_bytes": 85781225,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      },
+      "read_profile": [
+        {
+          "scan_open_ns": 1807344620,
+          "catalog_ns": 413068292,
+          "manifest_plan_ns": 1062300489,
+          "delete_plan_ns": 20903,
+          "task_open_ns": 4802249601,
+          "batch_ns": 57395709789,
+          "head_ns": 167045950,
+          "whole_headers_ns": 238002578,
+          "whole_body_ns": 93809074,
+          "range_headers_ns": 6548164734,
+          "range_body_ns": 43679576550,
+          "stream_headers_ns": 0,
+          "stream_body_ns": 0,
+          "slot_fill_ns": 4648628711,
+          "slot_rows": 6799513
+        }
+      ]
+    },
+    {
+      "cache": "on",
+      "coalescing": "off",
+      "growth": "off",
+      "backend": 3020411,
+      "rows": 1,
+      "digest": "54dacef2c4f1ffb02a617e937ab99de920743796cd71ddb09010bd7cab89cfcc",
+      "seconds": 71.756,
+      "logical": {
+        "heads": 81,
+        "whole_gets": 126,
+        "whole_bytes": 578094,
+        "range_gets": 4628,
+        "range_bytes": 85781225,
+        "stream_gets": 0,
+        "stream_bytes": 0
+      },
+      "read_profile": [
+        {
+          "scan_open_ns": 1795814961,
+          "catalog_ns": 400287487,
+          "manifest_plan_ns": 1070687520,
+          "delete_plan_ns": 18875,
+          "task_open_ns": 4802560695,
+          "batch_ns": 57935381339,
+          "head_ns": 163409269,
+          "whole_headers_ns": 239149913,
+          "whole_body_ns": 98333473,
+          "range_headers_ns": 6613901235,
+          "range_body_ns": 43800327622,
+          "stream_headers_ns": 0,
+          "stream_body_ns": 0,
+          "slot_fill_ns": 4702240560,
+          "slot_rows": 6799513
+        }
+      ]
+    }
+  ]
+}

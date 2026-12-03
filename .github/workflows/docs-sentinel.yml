@@ -22,6 +22,9 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/perf -p test_pinned_receipt.py -v
           python3 -m unittest discover -s scripts/perf -p test_rebaseline.py -v
+          python3 -m unittest discover -s scripts/perf -p test_coalescing_geometry.py -v
+          python3 scripts/perf/coalescing_geometry.py --replay \
+            specs/lakehouse/modules/fixtures/sf1-q9-coalescing-geometry.json > /dev/null
       - name: Check governed-read SQL examples
         run: python3 specs/lakehouse/modules/fixtures/test_governed_read.py -v
       - name: Check governed-read observation replay

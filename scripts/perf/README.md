@@ -129,3 +129,23 @@ Regressions > 10% on two consecutive runs block merge. Wall-clock is
 runner-noisy; the deterministic P0b metrics (bytes fetched, GET counts,
 cold/warm ratio via the `fetched_bytes` cache counter) are the primary
 regression signal for read-path changes.
+
+
+### Check whether projected Parquet chunks can be merged
+
+Replay the signed-footer census for the shipped SF1 q9 canary locally:
+
+```sh
+python3 scripts/perf/coalescing_geometry.py --replay \
+  specs/lakehouse/modules/fixtures/sf1-q9-coalescing-geometry.json
+```
+
+For another fixed snapshot, supply a configured PyIceberg catalog, expected
+table UUID, signed 64-bit snapshot ID and the flat **physical** leaves for each
+scan projection. Use the actual executor and include hidden columns needed
+by the decoder. The current collector declines attached delete files. Run
+`python3 scripts/perf/coalescing_geometry.py --help` for the CLI. A zero
+edge count rules out cross-column zero-gap merges for those inputs. A
+positive count still requires an actual same-pull demand trace and a
+cache-off/on replay with identical output. Footer counts and compressed
+extent lengths do not measure billable attempts or time to first row.
