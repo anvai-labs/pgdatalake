@@ -50,7 +50,7 @@ def seed(db, source, operation):
 
 
 def check(db, role, endpoint, directory, baseline):
-    sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
+    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
     assert sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'") == "1.6"
     sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.12';")
     sql(db, f"SELECT {HOLD}(NULL::uuid, 1, NULL::bytea, NULL::bigint, 101, "

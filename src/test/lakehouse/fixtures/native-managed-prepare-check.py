@@ -165,7 +165,7 @@ def main():
     role = f"{db}_worker"
     sql(admin, f"CREATE DATABASE {db}")
     try:
-        sql(db, "CREATE EXTENSION lakehouse; ALTER EXTENSION lakehouse UPDATE TO '1.13';")
+        sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; ALTER EXTENSION lakehouse UPDATE TO '1.13';")
         sql(db, f"SELECT {PREPARE}(NULL::uuid, 1)", error="42883")
         print("expected red: extension 1.13 has no native prepare entry point", flush=True)
         if args.baseline:

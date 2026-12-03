@@ -93,7 +93,7 @@ def exercise(db, reader, directory):
 
     with origins(objects, route, pointer) as (endpoint, calls):
         sql(db, f"""
-            CREATE EXTENSION lakehouse;
+            CREATE EXTENSION lakehouse VERSION '1.6';
             ALTER EXTENSION lakehouse UPDATE TO '1.20';
             CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
                 endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',

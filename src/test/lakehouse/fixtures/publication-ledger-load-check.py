@@ -25,7 +25,7 @@ def members(db, op, generation, rows, size):
 
 
 def exercise(db, role, baseline):
-    sql(db, "CREATE EXTENSION lakehouse; ALTER EXTENSION lakehouse UPDATE TO '1.9';")
+    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; ALTER EXTENSION lakehouse UPDATE TO '1.9';")
     if baseline:
         sql(db, f"SELECT * FROM {JOB}(NULL);", error="42883")
         sql(db, f"SELECT * FROM {MEMBERS}(NULL, 1, 1, 1);", error="42883")

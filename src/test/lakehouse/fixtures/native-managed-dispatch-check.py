@@ -412,7 +412,7 @@ def main():
         role, lookup = f"{db}_send", f"{db}_lookup"
         sql(admin, f"CREATE DATABASE {db}")
         try:
-            sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
+            sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
             install(db, role, lookup, baseline=args.baseline)
             if args.baseline:
                 break

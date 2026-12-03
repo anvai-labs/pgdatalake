@@ -48,7 +48,14 @@ def run(db, data):
     sql(db, f"SELECT lakehouse.advance_publication_generation('{old_op}', 0);"
         f"CALL lakehouse.authorize_publication_send('{old_op}', 1, decode('{old_digest}', 'hex'),"
         f"NULL, 95, decode('{old_hash}', 'hex'), NULL);")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE;")
+    # Pinned upgrade-surface drill: this fixture walks 1.4 -> 1.5 -> 1.6 (the then-top when calibrated)
+    # and its expectations are calibrated for the 1.6-era send semantics
+    # (plain BEGIN gets 2D000 from the old authorize path). An unpinned
+    # UPDATE now reaches 1.27 (default_version tracks the chain top) and
+    # crosses the 1.7--1.8 send-admission gate, which legitimately raises
+    # 55000 first. The admission-gated semantics are drilled by
+    # managed-capture-binding-check / publication-claim-check.
+    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.6';")
     assert sql(db, f"SELECT proposal_body IS NULL FROM {ATTEMPTS} WHERE operation_id='{old_op}'") == "t"
     assert sql(db, f"SELECT encode(proposal_digest, 'hex') FROM {ATTEMPTS} "
                f"WHERE operation_id='{old_op}'") == old_hash

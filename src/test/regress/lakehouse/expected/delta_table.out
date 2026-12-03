@@ -34,7 +34,8 @@ SELECT attname, format_type(atttypid, atttypmod) AS typ
  authority_id          | uuid
  table_uuid            | uuid
  payload_digest        | bytea
-(11 rows)
+ capture_binding_id    | uuid
+(12 rows)
 
 -- PUBLIC may not touch it
 SELECT has_table_privilege('public',

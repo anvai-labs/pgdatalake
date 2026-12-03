@@ -328,7 +328,7 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
     sql(db, f"""
         CREATE EXTENSION lakehouse VERSION '1.18';
         DROP EXTENSION lakehouse;
-        CREATE EXTENSION lakehouse;
+        CREATE EXTENSION lakehouse VERSION '1.6';
         ALTER EXTENSION lakehouse UPDATE TO '1.14';
         CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'smoke',
