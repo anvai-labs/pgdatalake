@@ -525,6 +525,7 @@ impl CatalogClient {
                 required: false,
                 r#type: ty.clone(),
                 doc: None,
+                initial_default: None,
             })
             .collect();
         let schema = Schema {
@@ -806,10 +807,8 @@ mod tests {
         assert_eq!(plan.tasks.len(), 0, "fresh table: empty manifest list");
     }
 
-    /// v3 conformance (doc 14): the V0 read gate is LIFTED in slice V1 —
-    /// deletion vectors are decoded and applied, so format-version 3
-    /// tables scan (this fixture: an empty v3 table; the DV-apply matrix
-    /// is the Java-written fixture test in scan.rs).
+    /// A legacy session can scan an empty v3 table. The scan fixtures exercise
+    /// deletion-vector application on populated tables.
     #[test]
     fn v3_tables_scan_after_gate_lift() {
         let dir = tempfile::tempdir().unwrap();

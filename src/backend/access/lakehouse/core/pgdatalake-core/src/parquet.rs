@@ -553,8 +553,9 @@ pub struct RowDeletes {
     /// Absolute row positions to skip — v2 position deletes for THIS data
     /// file (keyed per file at load time).
     pub positions: std::collections::BTreeSet<u64>,
-    /// Equality delete tuples (applied to unpartitioned data files only in
-    /// M1; partition-scoped application is a later slice).
+    deletion_vector: Option<std::sync::Arc<roaring::RoaringTreemap>>,
+    check_position_bounds: bool,
+    /// Equality delete tuples applicable to this data file.
     pub equality: Vec<EqDeleteMatch>,
 }
 
@@ -571,6 +572,11 @@ pub struct LoadedDeletes {
         String,
         std::collections::BTreeMap<i64, std::collections::BTreeSet<u64>>,
     >,
+    pub(crate) deletion_vectors:
+        std::collections::BTreeMap<String, (i64, std::sync::Arc<roaring::RoaringTreemap>)>,
+    pub(crate) scoped_v3: bool,
+    /// Every equality delete in this scan uses an unpartitioned delete spec.
+    pub(crate) global_equality: bool,
     /// equality delete tuples (from every eq delete file of the snapshot)
     pub equality: Vec<EqDeleteMatch>,
 }
@@ -578,38 +584,38 @@ pub struct LoadedDeletes {
 impl LoadedDeletes {
     /// The delete set for one data file. Applicability rules (doc 07,
     /// slice 20): position deletes are file-scoped (exact path match);
-    /// equality deletes apply only to data files with a strictly lower
-    /// sequence number, and only to unpartitioned data files in M1 —
-    /// partition-scoped application errors loudly rather than silently
-    /// mis-deleting across partitions.
+    /// equality deletes apply to data files with a strictly lower sequence
+    /// number. Scoped admission verifies that equality deletes are global.
     pub fn for_task(
         &self,
         file_path: &str,
         task_sequence_number: i64,
         partitioned: bool,
     ) -> Result<RowDeletes, StorageError> {
-        if partitioned && !self.equality.is_empty() {
+        if partitioned && !self.global_equality && !self.equality.is_empty() {
             return Err(StorageError::Config(format!(
                 "equality deletes on partitioned data file {file_path} are not supported yet \
                  (partition-scoped application is a later M1 slice)"
             )));
         }
-        let positions = self
-            .positions_by_file
+        let deletion_vector = self
+            .deletion_vectors
             .get(file_path)
-            .map_or_default(|by_seq| {
-                let mut out = std::collections::BTreeSet::new();
-                // v2 applicability: delete seq N applies to data files
-                // with sequence <= N
-                for (seq, set) in by_seq {
-                    if *seq >= task_sequence_number {
-                        out.extend(set.iter().copied());
-                    }
+            .filter(|(seq, _)| *seq >= task_sequence_number)
+            .map(|(_, bitmap)| bitmap.clone());
+        // An applicable DV already represents the inherited position deletes.
+        let mut positions = std::collections::BTreeSet::new();
+        if deletion_vector.is_none() {
+            if let Some(by_seq) = self.positions_by_file.get(file_path) {
+                for (_, set) in by_seq.range(task_sequence_number..) {
+                    positions.extend(set.iter().copied());
                 }
-                out
-            });
+            }
+        }
         Ok(RowDeletes {
             positions,
+            deletion_vector,
+            check_position_bounds: self.scoped_v3,
             equality: self
                 .equality
                 .iter()
@@ -1325,6 +1331,25 @@ impl ParquetRows {
             ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
             "parquet open",
         )?;
+        let last_position = deletes
+            .deletion_vector
+            .as_ref()
+            .and_then(|bitmap| bitmap.max())
+            .or_else(|| {
+                if deletes.check_position_bounds {
+                    deletes.positions.last().copied()
+                } else {
+                    None
+                }
+            });
+        if let Some(last_position) = last_position {
+            let record_count = builder.metadata().file_metadata().num_rows();
+            if record_count < 0 || last_position >= record_count as u64 {
+                return Err(StorageError::Decode(
+                    "delete position exceeds the Parquet row count".into(),
+                ));
+            }
+        }
         let arrow_schema = builder.schema().clone();
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), &arrow_schema, binding)?;
@@ -1416,7 +1441,11 @@ impl ParquetRows {
             // live-verified repro. Equality deletes are value-based and
             // survive pruning. Conservative gate: prune only while no
             // position deletes exist for the file.
-            let deletes_safe = deletes.positions.is_empty();
+            let deletes_safe = deletes.positions.is_empty()
+                && deletes
+                    .deletion_vector
+                    .as_ref()
+                    .is_none_or(|bitmap| bitmap.is_empty());
             let md = builder.metadata();
             let flat = deletes_safe
                 && md.num_row_groups() > 0
@@ -1689,7 +1718,13 @@ impl ParquetRows {
     fn row_deleted_at(&self, row: usize) -> bool {
         use arrow::array::Array as _;
         let abs = self.batch_start_abs + row as u64;
-        if self.deletes.positions.contains(&abs) {
+        if self.deletes.positions.contains(&abs)
+            || self
+                .deletes
+                .deletion_vector
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.contains(abs))
+        {
             return true;
         }
         for (eq_idx, eq) in self.deletes.equality.iter().enumerate() {
@@ -3263,6 +3298,114 @@ mod pos_delete_applicability_tests {
         // data file seq 7 > 5: written after the delete -> NOT applied
         let rd = ld.for_task("file:///t/data/f.parquet", 7, false).unwrap();
         assert!(rd.positions.is_empty());
+    }
+
+    #[test]
+    fn applicable_vector_replaces_position_deletes_and_keeps_global_equality() {
+        let file = "file:///t/data/f.parquet";
+        let sibling = "file:///t/data/sibling.parquet";
+        let mut loaded = loaded_with_seq(9, &[0, 4]);
+        let bitmap: roaring::RoaringTreemap = [2, 4].into();
+        let bitmap = std::sync::Arc::new(bitmap);
+        loaded
+            .deletion_vectors
+            .insert(file.into(), (5, bitmap.clone()));
+        loaded.equality.push(EqDeleteMatch {
+            columns: vec!["id".into()],
+            values: vec![CellValue::Int64(7)],
+            sequence_number: 6,
+        });
+        assert!(matches!(
+            loaded.for_task(file, 5, true),
+            Err(StorageError::Config(_))
+        ));
+        loaded.scoped_v3 = true;
+        loaded.global_equality = true;
+
+        let matching = loaded.for_task(file, 5, true).unwrap();
+        assert!(matching.positions.is_empty());
+        assert!(std::sync::Arc::ptr_eq(
+            matching.deletion_vector.as_ref().unwrap(),
+            &bitmap
+        ));
+        assert_eq!(matching.equality.len(), 1);
+
+        let later = loaded.for_task(file, 6, true).unwrap();
+        assert_eq!(later.positions, [0, 4].into());
+        assert!(later.deletion_vector.is_none());
+        assert_eq!(later.equality, [] as [EqDeleteMatch; 0]);
+
+        let sibling = loaded.for_task(sibling, 5, true).unwrap();
+        assert!(sibling.deletion_vector.is_none());
+        assert!(sibling.positions.is_empty());
+        assert_eq!(sibling.equality.len(), 1);
+    }
+
+    #[test]
+    fn deletion_vector_preserves_file_positions_with_empty_projection() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let file = std::fs::File::create(dir.path().join("rg.parquet")).unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties)).unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![10, 11, 12, 13]))],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let io = StorageIo::open(
+            &crate::storage::Location::Local {
+                root: dir.path().to_str().unwrap().to_owned(),
+            },
+            None,
+        )
+        .unwrap();
+        let predicate = crate::scan::ScanPredicate::Ge {
+            field: "id".into(),
+            value: serde_json::json!(12),
+        };
+        let deletes = RowDeletes {
+            deletion_vector: Some(Arc::new([0, 2].into())),
+            ..RowDeletes::default()
+        };
+        let mut rows =
+            ParquetRows::open_with_deletes(&io, "rg.parquet", &[], deletes, Some(&predicate))
+                .unwrap();
+        assert_eq!(rows.row_groups_pruned, 0);
+        let mut positions = Vec::new();
+        while let Some(batch) = rows.next_batch().unwrap() {
+            assert!(batch.cols.is_empty());
+            positions.extend(
+                batch
+                    .live_idx
+                    .into_iter()
+                    .map(|row| batch.start_abs + u64::from(row)),
+            );
+        }
+        assert_eq!(positions, [1, 3]);
+
+        let invalid = RowDeletes {
+            deletion_vector: Some(Arc::new([4].into())),
+            ..RowDeletes::default()
+        };
+        assert!(
+            matches!(ParquetRows::open_with_deletes(&io, "rg.parquet", &[], invalid, None), Err(StorageError::Decode(message)) if message.contains("Parquet row count"))
+        );
     }
 
     /// Empty-projection scans must still apply position deletes: the old

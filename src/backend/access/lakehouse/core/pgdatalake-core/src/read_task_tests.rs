@@ -4,14 +4,16 @@ use crate::manifest::{
 };
 use crate::parquet::{BatchKind, CellValue, ReadWindowGrowth};
 use crate::published_reader::{
-    PublishedTable, PublishedTableConfig, ReadCancellation, StorageCredentials, VisibleReadError,
-    VisibleScanRequest,
+    PublishedTable, PublishedTableConfig, ReadCancellation, StorageCredentials, VisibleBatchStream,
+    VisibleReadError, VisibleScanRequest,
 };
-use crate::read_binding::{BoundSnapshotPlan, ReadBinding, ReadTaskOptions, TaskOpenError};
+use crate::read_binding::{
+    BoundSnapshotPlan, PgDatalakeReadStatus, ReadBinding, ReadTaskOptions, TaskOpenError,
+};
 use crate::scan::ScanPredicate;
 use crate::session::S3ClientOptions;
 use crate::snapshot_write::{build_manifest_bytes_entries, build_manifest_list_bytes};
-use crate::storage::StorageError;
+use crate::storage::{ReadInterruptProbe, StorageError};
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
@@ -122,6 +124,9 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
             split_offsets: None,
             equality_ids,
             sort_order_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
         },
     };
     let data_manifest = build_manifest_bytes_entries(&[
@@ -178,6 +183,136 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
         (LATER, later),
         (FIRST, first),
     ])
+}
+
+fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static str, Vec<u8>> {
+    use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
+    use arrow::array::Decimal128Array;
+
+    let mut objects = fixture_objects(Some(7));
+    for (name, price, scores, labels) in [
+        (
+            FIRST,
+            1234,
+            vec![10, 20, 20],
+            vec![Some("keep"), Some("erase"), Some("erase")],
+        ),
+        (
+            LATER,
+            2500,
+            vec![99, 20, 20],
+            vec![Some("erase"), None, Some("keep")],
+        ),
+    ] {
+        objects.insert(
+            name,
+            parquet(vec![
+                ("old_score", Some(7), Arc::new(Int64Array::from(scores))),
+                ("old_label", Some(11), Arc::new(StringArray::from(labels))),
+                (
+                    "price",
+                    Some(23),
+                    Arc::new(
+                        Decimal128Array::from(vec![price; 3])
+                            .with_precision_and_scale(9, 2)
+                            .unwrap(),
+                    ),
+                ),
+            ]),
+        );
+    }
+    let manifest = |partitioned: bool, content: i32, files: &[(&str, i64, i64, i32)]| {
+        let partition_fields = if partitioned {
+            json!([{"name":"price_part","field-id":1000,"type":{
+                "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
+            }}])
+        } else {
+            json!([])
+        };
+        let schema = AvroSchema::parse(&json!({
+            "type":"record", "name":"manifest_entry", "fields":[
+                {"name":"status","type":"int"},
+                {"name":"snapshot_id","type":"long"},
+                {"name":"sequence_number","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"content","type":"int"},
+                    {"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"},
+                    {"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
+                    {"name":"partition","type":{"type":"record","name":"r102","fields":partition_fields}}
+                ]}}
+            ]
+        })).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer
+            .add_user_metadata("format-version".into(), b"2")
+            .unwrap();
+        for &(name, sequence, rows, price) in files {
+            let partition = if partitioned {
+                vec![(
+                    "price_part".into(),
+                    Value::Decimal(Decimal::from(price.to_be_bytes())),
+                )]
+            } else {
+                vec![]
+            };
+            let keys = if content == 2 {
+                Value::Union(1, Box::new(Value::Array(vec![Value::Int(11)])))
+            } else {
+                Value::Union(0, Box::new(Value::Null))
+            };
+            writer
+                .append(Value::Record(vec![
+                    ("status".into(), Value::Int(1)),
+                    ("snapshot_id".into(), Value::Long(PIN)),
+                    ("sequence_number".into(), Value::Long(sequence)),
+                    (
+                        "data_file".into(),
+                        Value::Record(vec![
+                            ("content".into(), Value::Int(content)),
+                            ("file_path".into(), Value::String(format!("{ROOT}/{name}"))),
+                            ("file_format".into(), Value::String("PARQUET".into())),
+                            ("record_count".into(), Value::Long(rows)),
+                            (
+                                "file_size_in_bytes".into(),
+                                Value::Long(objects[name].len() as i64),
+                            ),
+                            ("equality_ids".into(), keys),
+                            ("partition".into(), Value::Record(partition)),
+                        ]),
+                    ),
+                ]))
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    };
+    let data_manifest = manifest(true, 0, &[(FIRST, 1, 3, 1234), (LATER, 2, 3, 2500)]);
+    let delete_manifest = manifest(partitioned_delete, 2, &[(DELETE, 2, 1, 1234)]);
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].partition_spec_id = 1;
+    list[0].manifest_length = data_manifest.len() as i64;
+    list[1].partition_spec_id = i32::from(partitioned_delete);
+    list[1].manifest_length = delete_manifest.len() as i64;
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    objects.insert("data.avro", data_manifest);
+    objects.insert("deletes.avro", delete_manifest);
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["schemas"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":23,"name":"price","type":"decimal(9,2)","required":false
+        }));
+    metadata["partition-specs"] = json!([
+        {"spec-id":0,"fields":[]},
+        {"spec-id":1,"fields":[{"source-id":23,"field-id":1000,"name":"price_part","transform":"identity"}]}
+    ]);
+    metadata["default-spec-id"] = json!(1);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    objects
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +472,14 @@ impl SignedFixture {
     }
 
     fn plan(&self, predicate: Option<&ScanPredicate>) -> BoundSnapshotPlan {
+        self.plan_with_interrupt(predicate, None)
+    }
+
+    fn plan_with_interrupt(
+        &self,
+        predicate: Option<&ScanPredicate>,
+        interrupt: Option<ReadInterruptProbe>,
+    ) -> BoundSnapshotPlan {
         ReadBinding::new(
             UUID,
             ROOT.into(),
@@ -352,7 +495,7 @@ impl SignedFixture {
             self.client(),
             predicate,
             Some(&SnapshotSelector::Id { value: PIN }),
-            None,
+            interrupt,
         )
         .unwrap()
     }
@@ -401,6 +544,34 @@ impl Drop for SignedFixture {
             result.unwrap();
         }
     }
+}
+
+#[test]
+fn scoped_prepare_preserves_postgresql_interrupt_probe() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn pg_interrupt() -> bool {
+        INTERRUPTED.with(Cell::get)
+    }
+
+    let fixture = SignedFixture::ordinary();
+    let plan = fixture.plan_with_interrupt(None, Some(pg_interrupt));
+    let planned = fixture.requests();
+    assert!(planned
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+
+    INTERRUPTED.with(|flag| flag.set(true));
+    let result = plan.prepare();
+    INTERRUPTED.with(|flag| flag.set(false));
+    assert_eq!(fixture.requests(), planned);
+    let error = result.err().expect("preparation must honor the probe");
+    assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable);
+    assert_eq!(error.1, StorageError::ReadInterrupted.to_string());
 }
 
 #[test]
@@ -491,6 +662,66 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
         1
     );
     assert!(opened.iter().all(|request| request.name != LATER));
+}
+
+#[test]
+fn scoped_v2_global_equality_deletes_apply_to_partitioned_files() {
+    let fixture = SignedFixture::new(
+        partitioned_equality_objects(false),
+        ProviderResponse::Available,
+    );
+    let mut stream = open_partitioned_equality_fixture(&fixture, &[7]).unwrap();
+    let mut scores = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        scores.extend(long_column(batch.record_batch(), 0).iter());
+    }
+    scores.sort_unstable();
+    assert_eq!(scores, [Some(10), Some(20), Some(20), Some(99)]);
+
+    let mut stream = open_partitioned_equality_fixture(&fixture, &[]).unwrap();
+    let mut count = 0;
+    while let Some(batch) = stream.next_batch().unwrap() {
+        assert_eq!(batch.record_batch().num_columns(), 0);
+        count += batch.record_batch().num_rows();
+    }
+    assert_eq!(count, 4);
+}
+
+#[test]
+fn scoped_v2_refuses_partitioned_equality_deletes_with_opaque_values() {
+    let fixture = SignedFixture::new(
+        partitioned_equality_objects(true),
+        ProviderResponse::Available,
+    );
+    let Err(VisibleReadError::Unavailable(message)) =
+        open_partitioned_equality_fixture(&fixture, &[7])
+    else {
+        panic!("opaque partition values must not turn a partition-scoped equality delete into a global one");
+    };
+    assert!(message.contains("equality deletes require an unpartitioned delete spec"));
+    assert!(fixture
+        .requests()
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+}
+
+fn open_partitioned_equality_fixture(
+    fixture: &SignedFixture,
+    field_ids: &[i64],
+) -> Result<VisibleBatchStream, VisibleReadError> {
+    fixture.published_table().open(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest {
+            snapshot_id: PIN,
+            field_ids,
+            max_outstanding_batches: 2,
+            max_retained_bytes: BYTE_BUDGET,
+            cancellation: ReadCancellation::default(),
+            read_window_growth: ReadWindowGrowth::Auto,
+        },
+    )
 }
 
 #[test]
@@ -927,6 +1158,39 @@ fn owned_visible_stream_preserves_typed_public_admission_failures() {
     assert!(matches!(result, Err(VisibleReadError::PinUnavailable(_))));
     assert_eq!(
         missing
+            .requests()
+            .iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>(),
+        [CATALOG, "metadata.json"]
+    );
+}
+
+#[test]
+fn owned_visible_stream_refuses_format_v4_before_loading_a_root_manifest() {
+    let fixture = SignedFixture::new(
+        BTreeMap::from([(
+            "metadata.json",
+            serde_json::to_vec(&json!({
+                "format-version": 4, "table-uuid": UUID, "location": ROOT,
+                "current-snapshot-id": PIN,
+                "snapshots": [{"snapshot-id": PIN, "root-manifest": format!("{ROOT}/root.avro")}],
+            }))
+            .unwrap(),
+        )]),
+        ProviderResponse::Available,
+    );
+    let result = fixture.published_table().open(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+    );
+    assert!(
+        matches!(result, Err(VisibleReadError::Unsupported(detail)) if detail.contains("version 4"))
+    );
+    assert_eq!(
+        fixture
             .requests()
             .iter()
             .map(|request| request.name)

@@ -7,7 +7,9 @@
 
 use apache_avro::{Reader as AvroReader, Schema as AvroSchema};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::catalog::metadata::{FormatVersion, PartitionSpec};
 use crate::storage::StorageError;
 
 /// Iceberg manifest-list Avro schema, v2 shape (spec § manifest-list).
@@ -67,19 +69,49 @@ pub struct ManifestListEntry {
 /// schema; we validate it against the spec shape rather than trusting the
 /// embedded schema blindly (metadata fuzz target, doc 10 §4).
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
+    parse_manifest_list_impl(bytes, false)
+}
+
+pub(crate) fn parse_manifest_list_without_encryption(
+    bytes: &[u8],
+) -> Result<Vec<ManifestListEntry>, StorageError> {
+    parse_manifest_list_impl(bytes, true)
+}
+
+fn parse_manifest_list_impl(
+    bytes: &[u8],
+    reject_key_metadata: bool,
+) -> Result<Vec<ManifestListEntry>, StorageError> {
     let reader = AvroReader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest-list avro: {e}")))?;
     validate_schema(reader.writer_schema())?;
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest-list entry: {e}")))?;
-        out.push(entry_from_value(&v)?);
+        out.push(entry_from_value(&v, reject_key_metadata)?);
     }
     Ok(out)
 }
 
-fn entry_from_value(v: &apache_avro::types::Value) -> Result<ManifestListEntry, StorageError> {
+fn entry_from_value(
+    v: &apache_avro::types::Value,
+    reject_key_metadata: bool,
+) -> Result<ManifestListEntry, StorageError> {
     if let apache_avro::types::Value::Record(fields) = v {
+        if reject_key_metadata {
+            use apache_avro::types::Value;
+            let key_metadata = fields.iter().find(|(name, _)| name == "key_metadata");
+            let key_metadata = match key_metadata {
+                Some((_, Value::Union(_, inner))) => inner.as_ref(),
+                Some((_, value)) => value,
+                None => &Value::Null,
+            };
+            if !matches!(key_metadata, Value::Null) {
+                return Err(StorageError::Decode(
+                    "scoped v3 does not support encrypted manifests".into(),
+                ));
+            }
+        }
         // counts/ids are `long` per spec; real writers (pyiceberg 0.12)
         // sometimes emit `int` — accept the Avro promotion (slice 12 interop)
         let get_i64 = |k: &str| -> Result<Option<i64>, StorageError> {
@@ -213,9 +245,8 @@ pub enum ManifestEntryStatus {
     Deleted = 2,
 }
 
-/// File content type: data, position deletes, or equality deletes (v2
-/// read-compat; v3 deletion vectors live in the snapshot summary and land
-/// with their own slice).
+/// File content type: data, position deletes (including v3 deletion vectors),
+/// or equality deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataContent {
     Data = 0,
@@ -239,11 +270,15 @@ pub struct DataFile {
     pub content: DataContent,
     pub file_path: String,
     pub file_format: String,
-    /// Per-table partition values; kept opaque until partition-spec-aware
-    /// pruning (slice with `partition_specs`, doc 06 §2).
+    /// Partition tuple. Scoped readers bind tagged tuples to spec field IDs.
     pub partition: Option<serde_json::Value>,
     pub record_count: i64,
     pub file_size_in_bytes: i64,
+    /// Exact data file URI for a file-scoped position delete or deletion vector.
+    pub referenced_data_file: Option<String>,
+    /// The deletion vector's byte range in the containing Puffin object.
+    pub content_offset: Option<i64>,
+    pub content_size_in_bytes: Option<i64>,
     pub column_sizes: std::collections::BTreeMap<i64, i64>,
     pub value_counts: std::collections::BTreeMap<i64, i64>,
     pub null_value_counts: std::collections::BTreeMap<i64, i64>,
@@ -275,27 +310,83 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 
 /// Parse a manifest Avro blob using its EMBEDDED writer schema (required:
 /// the partition struct is per-table). Known fields are mapped by name;
-/// unknown extra fields are ignored (forward tolerance). Entries carrying
-/// a null `snapshot_id` (older writers) inherit the enclosing manifest's
-/// `added-snapshot-id` container metadata (13-review #5); a null with no
-/// metadata to inherit from is a loud decode error.
+/// unknown extra fields are ignored. Legacy callers without a manifest list
+/// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
+    parse_manifest_impl(bytes, None).map(|(entries, _)| entries)
+}
+
+/// The containing manifest-list entry supplies the committed snapshot ID
+/// for nullable `snapshot_id` fields in v2 and v3 manifests. The second
+/// result indicates whether partition fields were bound by ID.
+pub(crate) fn parse_manifest_with_list_entry(
+    bytes: &[u8],
+    list_entry: &ManifestListEntry,
+    partition_spec: &PartitionSpec,
+    table_format: FormatVersion,
+) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
+    parse_manifest_impl(
+        bytes,
+        Some(ManifestScope {
+            list_entry,
+            partition_spec,
+            table_format,
+        }),
+    )
+}
+
+struct ManifestScope<'a> {
+    list_entry: &'a ManifestListEntry,
+    partition_spec: &'a PartitionSpec,
+    table_format: FormatVersion,
+}
+
+fn parse_manifest_impl(
+    bytes: &[u8],
+    scope: Option<ManifestScope<'_>>,
+) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
-    validate_manifest_schema(reader.writer_schema())?;
-    let added_snapshot = reader
-        .user_metadata()
-        .get("added-snapshot-id")
-        .and_then(|b| container_meta_i64(b));
+    let file_schema = validate_manifest_schema(reader.writer_schema())?;
+    let metadata = reader.user_metadata();
+    let manifest_format = metadata.get("format-version").map(Vec::as_slice);
+    let partition_fields = match &scope {
+        Some(scope) if scope.table_format == FormatVersion::V3 || manifest_format != Some(b"1") => {
+            let require_ids =
+                scope.table_format == FormatVersion::V3 || manifest_format == Some(b"2");
+            partition_field_names(file_schema, scope.partition_spec, require_ids)?
+        }
+        _ => None,
+    };
+    let allow_opaque = scope
+        .as_ref()
+        .is_some_and(|scope| scope.table_format == FormatVersion::V2);
+    let added_snapshot = match scope {
+        // V1 manifests require explicit snapshot IDs.
+        Some(_) if manifest_format == Some(b"1") => None,
+        Some(scope) => Some(scope.list_entry.added_snapshot_id),
+        None => metadata
+            .get("added-snapshot-id")
+            .and_then(|b| container_meta_i64(b)),
+    };
+    let partition_mapping = partition_fields
+        .as_deref()
+        .map(|fields| (fields, allow_opaque));
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
-        out.push(manifest_entry_from_value(&v, added_snapshot)?);
+        out.push(manifest_entry_from_value(
+            &v,
+            added_snapshot,
+            partition_mapping,
+        )?);
     }
-    Ok(out)
+    Ok((out, partition_fields.is_some()))
 }
 
-fn validate_manifest_schema(schema: &AvroSchema) -> Result<(), StorageError> {
+fn validate_manifest_schema(
+    schema: &AvroSchema,
+) -> Result<&apache_avro::schema::RecordSchema, StorageError> {
     let df_required = |names: &[&str], req: &[&str]| req.iter().all(|r| names.contains(r));
     let AvroSchema::Record(top) = schema else {
         return Err(StorageError::Decode("manifest is not a record".into()));
@@ -328,12 +419,136 @@ fn validate_manifest_schema(schema: &AvroSchema) -> Result<(), StorageError> {
             "manifest schema missing required data_file fields".into(),
         ));
     }
-    Ok(())
+    Ok(df_rec)
+}
+
+/// Bind Avro partition names to spec names through each stable partition ID.
+/// Validate the whole schema before using a tuple for pruning or deletes.
+fn partition_field_names<'a>(
+    file: &apache_avro::schema::RecordSchema,
+    spec: &'a PartitionSpec,
+    require_ids: bool,
+) -> Result<Option<Vec<(String, &'a str)>>, StorageError> {
+    let invalid = |reason| StorageError::Decode(format!("manifest partition {reason}"));
+    let mut partition_fields = file.fields.iter().filter(|field| field.name == "partition");
+    let partition = partition_fields.next().map(|field| &field.schema);
+    if partition_fields.next().is_some() {
+        return Err(invalid("field is declared more than once"));
+    }
+    let partition = match partition {
+        Some(AvroSchema::Union(union)) => {
+            let mut variants = union
+                .variants()
+                .iter()
+                .filter(|schema| !matches!(schema, AvroSchema::Null));
+            let record = variants.next();
+            if variants.next().is_some() {
+                return Err(invalid("union has multiple non-null types"));
+            }
+            record
+        }
+        other => other,
+    };
+    let fields = match partition {
+        Some(AvroSchema::Record(record)) => record.fields.as_slice(),
+        None | Some(AvroSchema::Null) => &[],
+        _ => return Err(invalid("is not a record")),
+    };
+    if !require_ids
+        && fields
+            .iter()
+            .all(|field| !field.custom_attributes.contains_key("field-id"))
+    {
+        return Ok(None);
+    }
+    if fields.len() != spec.fields.len() {
+        return Err(invalid("field count differs from the partition spec"));
+    }
+
+    let mut remaining_ids = BTreeMap::new();
+    let mut spec_names = BTreeSet::new();
+    for field in &spec.fields {
+        if remaining_ids
+            .insert(field.field_id, field.name.as_str())
+            .is_some()
+            || !spec_names.insert(field.name.as_str())
+        {
+            return Err(invalid("spec has duplicate field IDs or names"));
+        }
+    }
+    let mut physical_names = BTreeSet::new();
+    let mapping = fields
+        .iter()
+        .map(|field| {
+            let id = field
+                .custom_attributes
+                .get("field-id")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| invalid("field has no integral field-id"))?;
+            let name = remaining_ids
+                .remove(&id)
+                .ok_or_else(|| invalid("field ID is repeated or absent from the partition spec"))?;
+            if !physical_names.insert(field.name.as_str()) {
+                return Err(invalid("schema repeats a field name"));
+            }
+            Ok((field.name.clone(), name))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(mapping))
+}
+
+fn normalize_partition(
+    partition: Option<&apache_avro::types::Value>,
+    field_names: &[(String, &str)],
+    allow_opaque: bool,
+) -> Result<Option<serde_json::Value>, StorageError> {
+    use apache_avro::types::Value as V;
+    let invalid =
+        || StorageError::Decode("manifest partition value does not match its schema".into());
+    let partition = match partition {
+        Some(V::Union(_, value)) => Some(value.as_ref()),
+        other => other,
+    };
+    let values = match partition {
+        None | Some(V::Null) if field_names.is_empty() => return Ok(None),
+        Some(V::Record(values)) if values.len() == field_names.len() => values,
+        _ => return Err(invalid()),
+    };
+    let mut canonical = serde_json::Map::new();
+    // Avro decodes record members in writer schema order. Check each name
+    // against the binding before looking at the value.
+    for ((actual, value), (physical, logical)) in values.iter().zip(field_names) {
+        if actual != physical {
+            return Err(invalid());
+        }
+        let value = if allow_opaque {
+            v2_partition_pruning_value(value)
+        } else {
+            Some(avro_to_json(value).ok_or_else(invalid)?)
+        };
+        if let Some(value) = value {
+            canonical.insert((*logical).into(), value);
+        }
+    }
+    Ok(Some(serde_json::Value::Object(canonical)))
+}
+
+/// V2 can read other user fields when a partition member cannot be compared
+/// to the JSON predicate. Omit those members from pruning, including values
+/// such as decimals or NaN that would lose information if coerced to JSON.
+fn v2_partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
+    use apache_avro::types::Value as V;
+    match value {
+        V::Union(_, inner) => v2_partition_pruning_value(inner),
+        V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) => avro_to_json(value),
+        _ => None,
+    }
 }
 
 fn manifest_entry_from_value(
     v: &apache_avro::types::Value,
     added_snapshot_fallback: Option<i64>,
+    partition_mapping: Option<(&[(String, &str)], bool)>,
 ) -> Result<ManifestEntry, StorageError> {
     use apache_avro::types::Value as V;
     let V::Record(fields) = v else {
@@ -351,29 +566,16 @@ fn manifest_entry_from_value(
         },
         other => return Err(StorageError::Decode(format!("status: {other:?}"))),
     };
-    // pyiceberg writes snapshot_id as a nullable union; accept bare
-    // Int/Long too (same promotion rules as the manifest-list counts).
-    // A null entry ID inherits the manifest's added-snapshot-id container
-    // metadata (13-review #5); no fallback either is a loud error.
-    let snapshot_id = match find("snapshot_id") {
-        Some((_, V::Union(_, inner))) => match inner.as_ref() {
-            V::Long(n) => *n,
-            V::Int(n) => i64::from(*n),
-            V::Null => added_snapshot_fallback.ok_or_else(|| {
-                StorageError::Decode(
-                    "snapshot_id is null and manifest container metadata has no added-snapshot-id to inherit"
-                        .into(),
-                )
-            })?,
-            other => return Err(StorageError::Decode(format!("snapshot_id: {other:?}"))),
-        },
-        Some((_, V::Long(n))) => *n,
-        Some((_, V::Int(n))) => i64::from(*n),
-        Some((_, V::Null)) => added_snapshot_fallback.ok_or_else(|| {
-            StorageError::Decode(
-                "snapshot_id is null and manifest container metadata has no added-snapshot-id to inherit"
-                    .into(),
-            )
+    let snapshot_id = find("snapshot_id").map(|(_, value)| match value {
+        V::Union(_, inner) => inner.as_ref(),
+        other => other,
+    });
+    // Snapshot IDs inherit across entry statuses. Int values promote to long.
+    let snapshot_id = match snapshot_id {
+        Some(V::Long(n)) => *n,
+        Some(V::Int(n)) => i64::from(*n),
+        Some(V::Null) => added_snapshot_fallback.ok_or_else(|| {
+            StorageError::Decode("snapshot_id is null and has no inherited snapshot ID".into())
         })?,
         other => return Err(StorageError::Decode(format!("snapshot_id: {other:?}"))),
     };
@@ -398,6 +600,11 @@ fn manifest_entry_from_value(
         return Err(StorageError::Decode("data_file is not a record".into()));
     };
     let df_find = |k: &str| df_fields.iter().find(|(fk, _)| fk == k);
+    let df_optional = |k: &str| match df_find(k) {
+        Some((_, V::Union(_, inner))) => inner.as_ref(),
+        Some((_, value)) => value,
+        None => &V::Null,
+    };
     let df_str = |k: &str| -> Result<String, StorageError> {
         match df_find(k) {
             Some((_, V::String(x))) => Ok(x.clone()),
@@ -409,6 +616,11 @@ fn manifest_entry_from_value(
             Some((_, V::Long(x))) => Ok(*x),
             o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
         }
+    };
+    let df_optional_long = |k: &str| match df_optional(k) {
+        V::Null => Ok(None),
+        V::Long(n) => Ok(Some(*n)),
+        other => Err(StorageError::Decode(format!("{k}: {other:?}"))),
     };
     let content = match df_find("content") {
         Some((_, V::Int(0))) | None => DataContent::Data,
@@ -533,9 +745,10 @@ fn manifest_entry_from_value(
             o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
         }
     };
-    let partition = match df_find("partition") {
-        None => None,
-        Some((_, p)) => avro_to_json(p),
+    let raw_partition = df_find("partition").map(|(_, value)| value);
+    let partition = match partition_mapping {
+        Some((fields, allow_opaque)) => normalize_partition(raw_partition, fields, allow_opaque)?,
+        None => raw_partition.and_then(avro_to_json),
     };
     Ok(ManifestEntry {
         status,
@@ -549,6 +762,17 @@ fn manifest_entry_from_value(
             partition,
             record_count: df_long("record_count")?,
             file_size_in_bytes: df_long("file_size_in_bytes")?,
+            referenced_data_file: match df_optional("referenced_data_file") {
+                V::Null => None,
+                V::String(path) => Some(path.clone()),
+                other => {
+                    return Err(StorageError::Decode(format!(
+                        "referenced_data_file: {other:?}"
+                    )))
+                }
+            },
+            content_offset: df_optional_long("content_offset")?,
+            content_size_in_bytes: df_optional_long("content_size_in_bytes")?,
             column_sizes: i64_map("column_sizes")?,
             value_counts: i64_map("value_counts")?,
             null_value_counts: i64_map("null_value_counts")?,
@@ -623,6 +847,51 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_exact_manifest_deletion_vector_descriptors() {
+        use apache_avro::types::Value as V;
+
+        // These values cannot be represented exactly by an f64.
+        let offset = (1_i64 << 53) + 1;
+        let length = (1_i64 << 53) + 3;
+        let entry = |offset_value| {
+            V::Record(vec![
+                ("status".into(), V::Int(1)),
+                ("snapshot_id".into(), V::Long(7)),
+                (
+                    "data_file".into(),
+                    V::Record(vec![
+                        ("content".into(), V::Int(1)),
+                        (
+                            "file_path".into(),
+                            V::String("s3://bucket/t/dv.puffin".into()),
+                        ),
+                        ("file_format".into(), V::String("PUFFIN".into())),
+                        ("record_count".into(), V::Long(2)),
+                        ("file_size_in_bytes".into(), V::Long(i64::MAX)),
+                        (
+                            "referenced_data_file".into(),
+                            V::Union(1, Box::new(V::String("s3://bucket/t/d.parquet".into()))),
+                        ),
+                        ("content_offset".into(), offset_value),
+                        ("content_size_in_bytes".into(), V::Long(length)),
+                    ]),
+                ),
+            ])
+        };
+        let parsed =
+            manifest_entry_from_value(&entry(V::Union(1, Box::new(V::Long(offset)))), None, None)
+                .unwrap()
+                .data_file;
+        assert_eq!(
+            parsed.referenced_data_file.as_deref(),
+            Some("s3://bucket/t/d.parquet")
+        );
+        assert_eq!(parsed.content_offset, Some(offset));
+        assert_eq!(parsed.content_size_in_bytes, Some(length));
+        assert!(manifest_entry_from_value(&entry(V::Double(4.0)), None, None).is_err());
+    }
 
     /// TDD anchor (M1 slice 5): an Avro file written with the Iceberg
     /// manifest-list schema parses into `ManifestListEntry` records. The
@@ -886,10 +1155,45 @@ mod tests {
             entries[0].snapshot_id, 77,
             "null entry snapshot_id inherits added-snapshot-id container metadata"
         );
+        let list_entry = ManifestListEntry {
+            manifest_path: "file:///t/manifest.avro".into(),
+            manifest_length: avro_bytes.len() as i64,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: 11,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(1),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(3),
+            min_sequence_number: Some(3),
+        };
+        let partition_spec = PartitionSpec {
+            spec_id: 0,
+            fields: vec![],
+        };
+        assert_eq!(
+            parse_manifest_with_list_entry(
+                &avro_bytes,
+                &list_entry,
+                &partition_spec,
+                FormatVersion::V3
+            )
+            .unwrap()
+            .0[0]
+                .snapshot_id,
+            11
+        );
 
-        // no container metadata + null entry ID: loud error, not a silent 0
+        // V1 requires explicit IDs. The legacy reader also rejects the null
+        // here because this container has no added-snapshot-id metadata.
         let schema2 = AvroSchema::parse_str(&schema_str).unwrap();
         let mut writer2 = Writer::new(&schema2, Vec::new());
+        writer2
+            .add_user_metadata("format-version".into(), b"1")
+            .unwrap();
         let mut entry2 = Record::new(&schema2).unwrap();
         entry2.put("status", Value::Int(1));
         entry2.put("snapshot_id", Value::Union(0, Box::new(Value::Null)));
@@ -956,10 +1260,21 @@ mod tests {
             ]),
         );
         writer2.append(entry2).unwrap();
-        let err = parse_manifest(&writer2.into_inner().unwrap()).unwrap_err();
+        let avro_bytes = writer2.into_inner().unwrap();
+        let err = parse_manifest(&avro_bytes).unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(_)),
             "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
+        );
+        let err = parse_manifest_with_list_entry(
+            &avro_bytes,
+            &list_entry,
+            &partition_spec,
+            FormatVersion::V3,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))
         );
     }
 

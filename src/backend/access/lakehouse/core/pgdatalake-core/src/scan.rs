@@ -7,11 +7,17 @@
 //! -> task list (ADDED + EXISTING entries; DELETED dropped). Partition and
 //! metrics pruning are the next slice; the FFI exposes this to the FDW.
 
-use crate::catalog::metadata::{IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata};
-use crate::manifest::{parse_manifest, parse_manifest_list, ManifestEntry};
+use crate::catalog::metadata::{
+    FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
+};
+use crate::manifest::{
+    parse_manifest, parse_manifest_list, parse_manifest_list_without_encryption,
+    parse_manifest_with_list_entry, DataContent, DataFile, ManifestEntry, ManifestEntryStatus,
+};
 use crate::parquet::{ScopedFieldMode, ScopedFields};
+use crate::read_binding::{ReadError, S3ReadRoot};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
 /// turns each task into a worker's parquet read (doc 06 §3).
@@ -21,6 +27,8 @@ pub struct ScanTask {
     /// Effective sequence number: the entry's own when present, else the
     /// manifest-list's (v1 files); drives delete-file applicability (doc 07).
     pub sequence_number: i64,
+    partition_spec_id: i32,
+    pub(crate) partitioned: bool,
 }
 
 /// A planned snapshot scan.
@@ -31,8 +39,7 @@ pub struct ScanPlan {
     pub default_spec_id: i32,
     pub snapshot_id: i64,
     pub tasks: Vec<ScanTask>,
-    /// Delete files (v2 position/equality deletes) surviving in the
-    /// snapshot — never data tasks; the row readers apply them (slice 20).
+    /// Delete files and deletion-vector descriptors surviving in the snapshot.
     pub delete_tasks: Vec<ScanTask>,
     /// Sum of `record_count` over surviving DATA files (delete files add rows
     /// at read time; the row-count story is completed by the delete slice).
@@ -44,6 +51,161 @@ pub struct ScanPlan {
     pub files_before_pruning: usize,
     /// Non-deleted entries surviving pruning.
     pub files_after_pruning: usize,
+    /// Validate delete references against the whole v3 snapshot even when
+    /// a predicate prunes some of its data tasks.
+    scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ScopedDataFile {
+    file_format: String,
+    record_count: u64,
+    sequence_number: i64,
+    partition_spec_id: i32,
+    partition: Option<serde_json::Value>,
+    selected: bool,
+}
+
+impl ScopedDataFile {
+    fn same_partition(&self, delete: &ScanTask) -> bool {
+        self.partition_spec_id == delete.partition_spec_id
+            && self.partition.as_ref() == partition_tuple(&delete.entry.data_file)
+    }
+}
+
+fn partition_tuple(file: &DataFile) -> Option<&serde_json::Value> {
+    file.partition
+        .as_ref()
+        .filter(|value| !value.is_null() && value.as_object().is_none_or(|obj| !obj.is_empty()))
+}
+
+struct DeletionVectorDescriptor<'a> {
+    target: &'a str,
+    file_size: u64,
+    offset: u64,
+    length: u64,
+    cardinality: u64,
+}
+
+impl<'a> DeletionVectorDescriptor<'a> {
+    fn read(file: &'a DataFile) -> Result<Self, StorageError> {
+        let invalid = || StorageError::Decode("invalid manifest deletion vector descriptor".into());
+        let target = file.referenced_data_file.as_deref().ok_or_else(invalid)?;
+        let file_size = u64::try_from(file.file_size_in_bytes).map_err(|_| invalid())?;
+        let offset = file
+            .content_offset
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let length = file
+            .content_size_in_bytes
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let cardinality = u64::try_from(file.record_count).map_err(|_| invalid())?;
+        if offset < 4 || length == 0 || offset.checked_add(length).is_none_or(|end| end > file_size)
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            target,
+            file_size,
+            offset,
+            length,
+            cardinality,
+        })
+    }
+}
+
+impl ScanPlan {
+    pub(crate) fn validate_scoped_content(
+        &self,
+        format: FormatVersion,
+        root: &S3ReadRoot,
+    ) -> Result<(), ReadError> {
+        let parquet = |file_format: &str| {
+            if file_format.eq_ignore_ascii_case("parquet") {
+                Ok(())
+            } else {
+                Err(ReadError::unsupported(format!(
+                    "scoped Iceberg reader requires Parquet row files, found {file_format}"
+                )))
+            }
+        };
+        let Some(data_files) = &self.scoped_v3_data else {
+            for task in self.tasks.iter().chain(&self.delete_tasks) {
+                parquet(&task.entry.data_file.file_format)?;
+            }
+            return Ok(());
+        };
+        for file in data_files.values() {
+            parquet(&file.file_format)?;
+        }
+
+        let mut referenced = BTreeSet::new();
+        let mut container_sizes = BTreeMap::new();
+        for task in &self.delete_tasks {
+            let file = &task.entry.data_file;
+            if let Some(target) = file.referenced_data_file.as_deref() {
+                root.check_object(target)?;
+            }
+            if !file.file_format.eq_ignore_ascii_case("puffin") {
+                parquet(&file.file_format)?;
+                if file.content_offset.is_some() || file.content_size_in_bytes.is_some() {
+                    return Err(StorageError::Decode(
+                        "only Puffin deletion vectors may declare a delete blob range".into(),
+                    )
+                    .into());
+                }
+                if file.content == DataContent::EqualityDeletes
+                    && file.referenced_data_file.is_some()
+                {
+                    return Err(StorageError::Decode(
+                        "equality delete file declares a referenced data file".into(),
+                    )
+                    .into());
+                }
+                continue;
+            }
+            if format != FormatVersion::V3 || file.content != DataContent::PositionDeletes {
+                return Err(ReadError::unsupported(
+                    "scoped Puffin requires an Iceberg v3 position-delete manifest entry",
+                ));
+            }
+            let descriptor = DeletionVectorDescriptor::read(file)?;
+            if !referenced.insert(descriptor.target) {
+                return Err(StorageError::Decode(
+                    "multiple live deletion vectors reference one data file".into(),
+                )
+                .into());
+            }
+            let size = container_sizes
+                .entry(&file.file_path)
+                .or_insert(descriptor.file_size);
+            if *size != descriptor.file_size {
+                return Err(StorageError::Decode(
+                    "manifest entries disagree on Puffin file size".into(),
+                )
+                .into());
+            }
+            let target = data_files.get(descriptor.target).ok_or_else(|| {
+                StorageError::Decode("live deletion vector references no live data file".into())
+            })?;
+            if !target.same_partition(task) {
+                return Err(StorageError::Decode(
+                    "deletion vector partition differs from its referenced data file".into(),
+                )
+                .into());
+            }
+            if task.sequence_number >= target.sequence_number
+                && descriptor.cardinality > target.record_count
+            {
+                return Err(StorageError::Decode(
+                    "deletion vector cardinality exceeds the referenced data file row count".into(),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A scan predicate. Slice 8: Eq over identity-transform partitions
@@ -75,15 +237,10 @@ pub enum ScanPredicate {
     },
 }
 
-/// Resolve a data/delete file's opaque partition JSON against a spec: the
-/// manifest's injected field NAMES equal the spec field names (Iceberg
-/// writers inject them in spec order). Matching REQUIRES the spec field's
-/// source-id to equal the predicate column's schema field ID (13-review
-/// #4): a display name reused across schema evolution (drop + re-add with
-/// a new ID) must not compare the new column's values against the old
-/// column's partition member. Only identity transforms participate in
-/// pruning; anything inconclusive is kept (pruning must never drop a
-/// matching file).
+/// Apply identity predicates to a partition tuple keyed by spec field names.
+/// Scoped reads bind those names to Avro field IDs before reaching this step.
+/// The spec source ID also has to match the predicate's schema column ID.
+/// This preserves file eligibility when a name is reused after a schema change.
 fn partition_matches(
     spec: &crate::catalog::metadata::PartitionSpec,
     schema: &crate::catalog::metadata::Schema,
@@ -470,6 +627,7 @@ pub fn plan_scan(
                     data_files: 0,
                     files_before_pruning: 0,
                     files_after_pruning: 0,
+                    scoped_v3_data: None,
                 });
             }
         },
@@ -490,7 +648,12 @@ pub(crate) fn plan_snapshot(
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = open_read_object(&snapshot.manifest_list, s3, bound_root)?;
     let list_bytes = crate::cache::cached_get_bytes(&list_io, &list_key)?;
-    let list_entries = parse_manifest_list(&list_bytes)?;
+    let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
+    let list_entries = if scoped_v3 {
+        parse_manifest_list_without_encryption(&list_bytes)?
+    } else {
+        parse_manifest_list(&list_bytes)?
+    };
 
     // 13-review #4: with a predicate and no current schema (corrupt
     // metadata), planning errors loudly — a per-file `continue` here would
@@ -506,15 +669,28 @@ pub(crate) fn plan_snapshot(
     let mut data_files = 0usize;
     let mut files_before_pruning = 0usize;
     let mut files_after_pruning = 0usize;
+    let mut scoped_v3_data = scoped_v3.then(BTreeMap::new);
+    let mut spec_ids = BTreeSet::new();
+    if bound_root.is_some()
+        && md
+            .partition_specs
+            .iter()
+            .any(|spec| !spec_ids.insert(spec.spec_id))
+    {
+        return Err(StorageError::Decode(
+            "duplicate partition spec ID in scoped table metadata".into(),
+        ));
+    }
+    let implicit_spec = crate::catalog::metadata::PartitionSpec {
+        spec_id: 0,
+        fields: Vec::new(),
+    };
 
     // The scoped Iceberg scan takes the union of live manifest entries.
     // Older Anvai overwrites read through the legacy path relied on a
     // separate tombstone manifest to mask files in a carried manifest.
     let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashSet::new);
-    let mut live: Vec<(
-        &crate::manifest::ManifestListEntry,
-        crate::manifest::ManifestEntry,
-    )> = Vec::new();
+    let mut live = Vec::new();
     for mle in &list_entries {
         // 13-review #4: a manifest-list entry naming a partition spec the
         // table no longer lists is corrupt metadata — a loud error, never a
@@ -524,17 +700,27 @@ pub(crate) fn plan_snapshot(
         // partition specs at all is unpartitioned — its manifests' spec-0
         // references resolve to the implicit empty spec (provably cannot
         // mis-prune; older writers omit partition-specs entirely).
-        if md.partition_spec(mle.partition_spec_id).is_none() && !md.partition_specs.is_empty() {
-            return Err(StorageError::Decode(format!(
-                "manifest {} references partition spec {} missing from table metadata",
-                mle.manifest_path, mle.partition_spec_id
-            )));
-        }
+        let spec = match md.partition_spec(mle.partition_spec_id) {
+            Some(spec) => spec,
+            None if md.partition_specs.is_empty() => &implicit_spec,
+            None => {
+                return Err(StorageError::Decode(format!(
+                    "manifest {} references partition spec {} missing from table metadata",
+                    mle.manifest_path, mle.partition_spec_id
+                )))
+            }
+        };
         check_read_object(&mle.manifest_path, &md.location, bound_root)?;
         let (io, key) = open_read_object(&mle.manifest_path, s3, bound_root)?;
         let bytes = crate::cache::cached_get_bytes(&io, &key)?;
-        for e in parse_manifest(&bytes)? {
-            if e.status == crate::manifest::ManifestEntryStatus::Deleted {
+        let (entries, can_prune_by_partition) = if bound_root.is_some() {
+            parse_manifest_with_list_entry(&bytes, mle, spec, md.format_version)?
+        } else {
+            // Legacy unscoped planning matches partition names directly.
+            (parse_manifest(&bytes)?, true)
+        };
+        for e in entries {
+            if e.status == ManifestEntryStatus::Deleted {
                 if let Some(paths) = &mut legacy_tombstones {
                     paths.insert(e.data_file.file_path.clone());
                 }
@@ -542,75 +728,116 @@ pub(crate) fn plan_snapshot(
             }
             // 13-review #6: data/delete file paths stay inside the root too
             check_read_object(&e.data_file.file_path, &md.location, bound_root)?;
-            live.push((mle, e));
+            live.push((mle, spec, can_prune_by_partition, e));
         }
     }
 
-    // pass 2: pruning + task routing over the surviving live entries
-    // (the loud missing-spec check already ran in pass 1; unwrap_or is
-    // only reachable for the implicit empty spec of unpartitioned tables)
-    let implicit_spec = crate::catalog::metadata::PartitionSpec {
-        spec_id: 0,
-        fields: Vec::new(),
-    };
-    for (mle, e) in live {
-        let spec = md
-            .partition_spec(mle.partition_spec_id)
-            .unwrap_or(&implicit_spec);
+    // Pass 2 prunes and routes surviving live entries.
+    for (mle, spec, can_prune_by_partition, e) in live {
         if legacy_tombstones
             .as_ref()
             .is_some_and(|paths| paths.contains(&e.data_file.file_path))
         {
             continue;
         }
+        // A scoped v2 tuple can omit values that cannot drive pruning. The
+        // manifest spec still determines if the file is partitioned.
+        let partitioned = (bound_root.is_some() && !spec.fields.is_empty())
+            || partition_tuple(&e.data_file).is_some();
         if bound_root.is_some()
-            && e.data_file.content == crate::manifest::DataContent::EqualityDeletes
+            && e.data_file.content == DataContent::EqualityDeletes
+            && partitioned
         {
-            let has_partition = e.data_file.partition.as_ref().is_some_and(|value| {
-                !value.is_null() && value.as_object().is_none_or(|fields| !fields.is_empty())
-            });
-            if !spec.fields.is_empty() || has_partition {
-                return Err(StorageError::Decode(
-                    "scoped equality deletes require an unpartitioned delete spec".into(),
-                ));
-            }
+            return Err(StorageError::Decode(
+                "scoped equality deletes require an unpartitioned delete spec".into(),
+            ));
         }
         files_before_pruning += 1;
-        // slice 20: delete files are never data tasks — the row readers
-        // load and apply them separately. Routing happens BEFORE the
-        // predicate block (13-review #5): the data-file bounds rule
-        // must never eliminate a delete task (a delete file's bounds
-        // are over its keys, not the surviving rows). Deletes are
-        // pruned only by the proven delete-specific rule, partition
-        // applicability.
-        // v3 deletion vectors (slice V1, doc 14): DVs are registered as
-        // manifest entries whose file_format is PUFFIN — the content
-        // value may be POSITION_DELETES (Java writer) but the container
-        // format is the authoritative routing signal. Everything else
-        // keeps the content-based routing with loud unknowns.
-        let is_delete = e.data_file.content != crate::manifest::DataContent::Data
+        // Identify deletes before pruning. Data-file bounds apply only to
+        // data tasks. Scoped v3 keeps all live delete descriptors for
+        // snapshot-wide admission, including those targeting pruned data.
+        // The legacy reader recognizes Puffin by format. Scoped validation
+        // also checks that each Puffin entry has position-delete content.
+        let is_delete = e.data_file.content != DataContent::Data
             || e.data_file.file_format.eq_ignore_ascii_case("puffin");
-        if let Some(pred) = predicate {
-            if let Some(partition) = &e.data_file.partition {
-                if !partition_matches(spec, schema.unwrap(), partition, pred) {
-                    continue;
+        let selected = predicate
+            .filter(|_| !scoped_v3 || !is_delete)
+            .is_none_or(|pred| {
+                let schema = schema.expect("checked that predicates require a schema");
+                let file = &e.data_file;
+                (!can_prune_by_partition
+                    || file
+                        .partition
+                        .as_ref()
+                        .is_none_or(|partition| partition_matches(spec, schema, partition, pred)))
+                    && (is_delete || bounds_keep(file, schema, pred))
+            });
+        let mut sequence_number = e.sequence_number.or(mle.sequence_number).unwrap_or(0);
+        if let Some(data_files) = &mut scoped_v3_data {
+            let file = &e.data_file;
+            if file.key_metadata.is_some() {
+                return Err(StorageError::Decode(
+                    "scoped v3 does not support encrypted files".into(),
+                ));
+            }
+            // Inherited v1 data has sequence zero. A rewritten existing v2/v3
+            // file carries its own sequence even when the manifest is newer.
+            sequence_number = match (e.sequence_number, e.status, mle.sequence_number) {
+                (Some(sequence), _, _) | (None, ManifestEntryStatus::Added, Some(sequence))
+                    if sequence >= 0 =>
+                {
+                    sequence
+                }
+                (None, _, None | Some(0)) if !is_delete => 0,
+                _ => {
+                    return Err(StorageError::Decode(
+                        "missing or invalid file data sequence number".into(),
+                    ))
+                }
+            };
+            let partition = partition_tuple(file);
+            if !is_delete {
+                if file.content_offset.is_some()
+                    || file.content_size_in_bytes.is_some()
+                    || file.referenced_data_file.is_some()
+                {
+                    return Err(StorageError::Decode(
+                        "data file carries delete metadata".into(),
+                    ));
+                }
+                let record_count = u64::try_from(file.record_count)
+                    .map_err(|_| StorageError::Decode("negative data file record_count".into()))?;
+                let data = ScopedDataFile {
+                    file_format: file.file_format.clone(),
+                    record_count,
+                    sequence_number,
+                    partition_spec_id: mle.partition_spec_id,
+                    partition: partition.cloned(),
+                    selected,
+                };
+                if data_files.insert(file.file_path.clone(), data).is_some() {
+                    return Err(StorageError::Decode(
+                        "duplicate live data file path in scoped v3 snapshot".into(),
+                    ));
                 }
             }
-            // bounds are a data-file rule only (13-review #5)
-            if !is_delete && !bounds_keep(&e.data_file, schema.unwrap(), pred) {
-                continue;
-            }
+        }
+        if !selected {
+            continue;
         }
         files_after_pruning += 1;
         let task = ScanTask {
-            sequence_number: e.sequence_number.or(mle.sequence_number).unwrap_or(0),
+            sequence_number,
             entry: e,
+            partition_spec_id: mle.partition_spec_id,
+            partitioned,
         };
         if is_delete {
             delete_tasks.push(task);
             continue;
         }
-        total_rows += task.entry.data_file.record_count;
+        total_rows = i64::checked_add(total_rows, task.entry.data_file.record_count)
+            .ok_or_else(|| StorageError::Decode("snapshot row count exceeds i64".into()))?;
         data_files += 1;
         tasks.push(task);
     }
@@ -626,6 +853,7 @@ pub(crate) fn plan_snapshot(
         data_files,
         files_before_pruning,
         files_after_pruning,
+        scoped_v3_data,
     })
 }
 
@@ -648,9 +876,13 @@ pub(crate) fn load_row_deletes_with_root(
     schema: &crate::catalog::metadata::Schema,
     read_scope: Option<(&crate::read_binding::S3ReadRoot, ScopedFieldMode)>,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
-    load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
-        open_read_object(path, s3, read_scope.map(|(root, _)| root))
-    })
+    let mut loaded =
+        load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
+            open_read_object(path, s3, read_scope.map(|(root, _)| root))
+        })?;
+    // Scoped manifest planning admits equality deletes only from empty specs.
+    loaded.global_equality = read_scope.is_some();
+    Ok(loaded)
 }
 
 fn load_row_deletes_from_files(
@@ -663,14 +895,23 @@ fn load_row_deletes_from_files(
 
     let _profile = crate::read_profile::Timer::new(|p| &mut p.delete_plan_ns);
     let mut loaded = LoadedDeletes::default();
+    if let Some(data_files) = &plan.scoped_v3_data {
+        loaded.scoped_v3 = true;
+        load_scoped_deletion_vectors(plan, data_files, &open, &mut loaded)?;
+    }
     for t in &plan.delete_tasks {
-        let (io, key) = open(&t.entry.data_file.file_path)?;
+        let file = &t.entry.data_file;
+        let puffin = file.file_format.eq_ignore_ascii_case("puffin");
+        if puffin && plan.scoped_v3_data.is_some() {
+            continue;
+        }
+        let (io, key) = open(&file.file_path)?;
 
         // v3 deletion vectors: a PUFFIN-format delete file carries DV
         // blobs, each naming its referenced data file via a blob property;
         // positions apply unconditionally (i64::MAX sentinel sequence).
         // Application itself rides the position-delete machinery.
-        if t.entry.data_file.file_format.eq_ignore_ascii_case("puffin") {
+        if puffin {
             let bytes = crate::cache::cached_get_bytes(&io, &key)?;
             for dv in crate::puffin::decode_dv_container(&bytes)? {
                 loaded
@@ -684,8 +925,8 @@ fn load_row_deletes_from_files(
             continue;
         }
 
-        match t.entry.data_file.content {
-            crate::manifest::DataContent::PositionDeletes => {
+        match file.content {
+            DataContent::PositionDeletes => {
                 // Iceberg's reserved IDs identify these columns independently
                 // of table fields and the optional deleted-row payload.
                 let fields = field_mode.map(|_| {
@@ -734,6 +975,26 @@ fn load_row_deletes_from_files(
                             )))
                         }
                     };
+                    if let Some(data_files) = &plan.scoped_v3_data {
+                        let Some(target) = data_files.get(&fp) else {
+                            continue;
+                        };
+                        if file
+                            .referenced_data_file
+                            .as_ref()
+                            .is_some_and(|path| *path != fp)
+                            || t.sequence_number < target.sequence_number
+                            || !target.same_partition(t)
+                            || loaded.deletion_vectors.contains_key(&fp)
+                        {
+                            continue;
+                        }
+                        if pos >= target.record_count {
+                            return Err(StorageError::Decode(
+                                "position delete exceeds the referenced data file row count".into(),
+                            ));
+                        }
+                    }
                     loaded
                         .positions_by_file
                         .entry(fp)
@@ -743,7 +1004,7 @@ fn load_row_deletes_from_files(
                         .insert(pos);
                 }
             }
-            crate::manifest::DataContent::EqualityDeletes => {
+            DataContent::EqualityDeletes => {
                 let ids = t
                     .entry
                     .data_file
@@ -818,12 +1079,639 @@ fn load_row_deletes_from_files(
                     });
                 }
             }
-            crate::manifest::DataContent::Data => {
+            DataContent::Data => {
                 unreachable!("delete_tasks only holds delete files")
             }
         }
     }
     Ok(loaded)
+}
+
+fn load_scoped_deletion_vectors(
+    plan: &ScanPlan,
+    data_files: &BTreeMap<String, ScopedDataFile>,
+    open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
+    loaded: &mut crate::parquet::LoadedDeletes,
+) -> Result<(), StorageError> {
+    let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for task in &plan.delete_tasks {
+        let file = &task.entry.data_file;
+        if !file.file_format.eq_ignore_ascii_case("puffin") {
+            continue;
+        }
+        let descriptor = DeletionVectorDescriptor::read(file)?;
+        let target = data_files.get(descriptor.target).ok_or_else(|| {
+            StorageError::Decode("live deletion vector references no live data file".into())
+        })?;
+        if target.selected && task.sequence_number >= target.sequence_number {
+            containers.entry(&file.file_path).or_default().push((
+                descriptor,
+                target,
+                task.sequence_number,
+            ));
+        }
+    }
+    for (path, entries) in containers {
+        let (io, key) = open(path)?;
+        let reader = crate::puffin::PuffinDvReader::open(io, key, entries[0].0.file_size)?;
+        for (descriptor, target, sequence_number) in entries {
+            let positions = reader.read_dv(
+                descriptor.target,
+                descriptor.offset,
+                descriptor.length,
+                descriptor.cardinality,
+            )?;
+            if positions
+                .max()
+                .is_some_and(|last| last >= target.record_count)
+            {
+                return Err(StorageError::Decode(
+                    "deletion vector position exceeds the referenced data file row count".into(),
+                ));
+            }
+            loaded.deletion_vectors.insert(
+                descriptor.target.to_owned(),
+                (sequence_number, std::sync::Arc::new(positions)),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod scoped_v3_delete_tests {
+    use super::*;
+    use crate::read_binding::PgDatalakeReadStatus;
+
+    const ROOT: &str = "s3://bucket/table";
+    const DATA: &str = "s3://bucket/table/data/target.parquet";
+
+    #[test]
+    fn scoped_scan_inherits_snapshot_ids_from_the_containing_manifest_list() {
+        use apache_avro::{types::Value, Schema as AvroSchema, Writer};
+
+        let schema = AvroSchema::parse_str(
+            r#"{
+            "type":"record", "name":"manifest_entry", "fields":[
+                {"name":"status","type":"int"},
+                {"name":"snapshot_id","type":["null","long"]},
+                {"name":"sequence_number","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"}
+                ]}}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer
+            .add_user_metadata("format-version".into(), b"3")
+            .unwrap();
+        for (status, entry_snapshot, file) in [
+            (1, Value::Union(0, Box::new(Value::Null)), "added.parquet"),
+            (
+                0,
+                Value::Union(0, Box::new(Value::Null)),
+                "existing.parquet",
+            ),
+            (2, Value::Union(0, Box::new(Value::Null)), "removed.parquet"),
+            (
+                0,
+                Value::Union(1, Box::new(Value::Long(7))),
+                "explicit.parquet",
+            ),
+        ] {
+            writer
+                .append(Value::Record(vec![
+                    ("status".into(), Value::Int(status)),
+                    ("snapshot_id".into(), entry_snapshot),
+                    ("sequence_number".into(), Value::Long(2)),
+                    (
+                        "data_file".into(),
+                        Value::Record(vec![
+                            ("file_path".into(), Value::String(format!("{ROOT}/{file}"))),
+                            ("file_format".into(), Value::String("PARQUET".into())),
+                            ("record_count".into(), Value::Long(1)),
+                            ("file_size_in_bytes".into(), Value::Long(1)),
+                        ]),
+                    ),
+                ]))
+                .unwrap();
+        }
+        let plan = plan_fixture_manifest(
+            FormatVersion::V3,
+            writer.into_inner().unwrap(),
+            &serde_json::json!([]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.snapshot_id, 42);
+        assert_eq!(
+            plan.tasks
+                .iter()
+                .map(|task| task.entry.snapshot_id)
+                .collect::<Vec<_>>(),
+            [11, 11, 7]
+        );
+    }
+
+    fn plan_fixture_manifest(
+        format_version: FormatVersion,
+        manifest: Vec<u8>,
+        partition_fields: &serde_json::Value,
+        predicate: Option<&ScanPredicate>,
+    ) -> Result<ScanPlan, StorageError> {
+        use std::time::Duration;
+        use tiny_http::{Header, Response, Server};
+
+        let list = crate::snapshot_write::build_manifest_list_bytes(&[
+            crate::manifest::ManifestListEntry {
+                manifest_path: format!("{ROOT}/manifest.avro"),
+                manifest_length: manifest.len() as i64,
+                partition_spec_id: 0,
+                content: Some(0),
+                added_snapshot_id: 11,
+                added_files_count: Some(1),
+                existing_files_count: Some(2),
+                deleted_files_count: Some(1),
+                added_rows_count: Some(1),
+                existing_rows_count: Some(2),
+                deleted_rows_count: Some(1),
+                sequence_number: Some(2),
+                min_sequence_number: Some(2),
+            },
+        ])
+        .unwrap();
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let worker = std::thread::spawn(move || {
+            for (path, bytes) in [
+                ("/bucket/table/list.avro", list),
+                ("/bucket/table/manifest.avro", manifest),
+            ] {
+                let request = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), path);
+                request
+                    .respond(
+                        Response::from_data(bytes)
+                            .with_header(Header::from_bytes("ETag", r#""fixture""#).unwrap())
+                            .with_header(
+                                Header::from_bytes(
+                                    "Last-Modified",
+                                    "Mon, 02 Nov 2026 00:00:00 GMT",
+                                )
+                                .unwrap(),
+                            ),
+                    )
+                    .unwrap();
+            }
+        });
+        let mut schema_fields =
+            vec![serde_json::json!({"name": "score", "id": 7, "type": "long", "required": false})];
+        if format_version == FormatVersion::V2 {
+            schema_fields.push(serde_json::json!({"name": "price", "id": 8, "type": "decimal(9,2)", "required": false}));
+        }
+        let md: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": format_version,
+            "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+            "location": ROOT,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": schema_fields}],
+            "current-schema-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": partition_fields}],
+            "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1, "manifest-list": format!("{ROOT}/list.avro")}],
+            "current-snapshot-id": 42,
+        })).unwrap();
+        let s3 = S3Options {
+            endpoint: Some(endpoint),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("fixture".into()),
+            secret_access_key: Some("fixture".into()),
+            path_style: true,
+        };
+        let root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let plan = plan_snapshot(
+            &md,
+            md.current_snapshot().unwrap(),
+            md.current_schema(),
+            Some(&s3),
+            predicate,
+            Some(&root),
+        );
+        worker.join().unwrap();
+        plan
+    }
+
+    fn partitioned_manifest(ids: [Option<i32>; 2], version: Option<&[u8]>) -> Vec<u8> {
+        use apache_avro::{types::Value, Schema as AvroSchema, Writer};
+        use serde_json::json;
+
+        let mut fields = [
+            json!({"name":"score_bucket","type":"long"}),
+            json!({"name":"score_value","type":"int"}),
+        ];
+        for (field, id) in fields.iter_mut().zip(ids) {
+            if let Some(id) = id {
+                field["field-id"] = json!(id);
+            }
+        }
+        let schema = AvroSchema::parse(&json!({
+            "type":"record", "name":"manifest_entry", "fields":[
+                {"name":"status","type":"int"},
+                {"name":"snapshot_id","type":"long"},
+                {"name":"sequence_number","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"},
+                    {"name":"partition","type":{"type":"record","name":"r102","fields":fields}}
+                ]}}
+            ]
+        }))
+        .unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        if let Some(version) = version {
+            writer
+                .add_user_metadata("format-version".into(), version)
+                .unwrap();
+        }
+        for (name, score) in [("first", 10), ("second", 20)] {
+            writer
+                .append(Value::Record(vec![
+                    ("status".into(), Value::Int(1)),
+                    ("snapshot_id".into(), Value::Long(11)),
+                    ("sequence_number".into(), Value::Long(2)),
+                    (
+                        "data_file".into(),
+                        Value::Record(vec![
+                            (
+                                "file_path".into(),
+                                Value::String(format!("{ROOT}/{name}.parquet")),
+                            ),
+                            ("file_format".into(), Value::String("PARQUET".into())),
+                            ("record_count".into(), Value::Long(1)),
+                            ("file_size_in_bytes".into(), Value::Long(1)),
+                            (
+                                "partition".into(),
+                                Value::Record(vec![
+                                    ("score_bucket".into(), Value::Long(score)),
+                                    ("score_value".into(), Value::Int(0)),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]))
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
+    fn partition_fields() -> serde_json::Value {
+        serde_json::json!([
+            {"source-id":7,"field-id":1000,"name":"score_value","transform":"identity"},
+            {"source-id":7,"field-id":1001,"name":"score_bucket","transform":"bucket[1]"},
+        ])
+    }
+
+    #[test]
+    fn scoped_partition_pruning_uses_ids_when_identity_and_bucket_names_swap() {
+        let predicate = ScanPredicate::Eq {
+            field: "score".into(),
+            value: serde_json::json!(20),
+        };
+        for (format, avro_version) in [(FormatVersion::V2, b"2"), (FormatVersion::V3, b"3")] {
+            let plan = plan_fixture_manifest(
+                format,
+                partitioned_manifest([Some(1000), Some(1001)], Some(avro_version)),
+                &partition_fields(),
+                Some(&predicate),
+            )
+            .unwrap();
+            assert_eq!(plan.tasks.len(), 1);
+            let file = &plan.tasks[0].entry.data_file;
+            assert_eq!(file.file_path, format!("{ROOT}/second.parquet"));
+            assert_eq!(
+                file.partition,
+                Some(serde_json::json!({"score_value":20,"score_bucket":0}))
+            );
+        }
+
+        let plan = plan_fixture_manifest(
+            FormatVersion::V2,
+            partitioned_manifest([None, None], None),
+            &partition_fields(),
+            Some(&predicate),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.tasks.len(),
+            2,
+            "untagged v2 fallback keeps both files for local predicate evaluation"
+        );
+    }
+
+    #[test]
+    fn scoped_partition_pruning_refuses_missing_or_duplicate_partition_ids() {
+        let predicate = ScanPredicate::Eq {
+            field: "score".into(),
+            value: serde_json::json!(20),
+        };
+        for (identity_id, bucket_id) in [(None, 1001), (Some(1000), 1000), (Some(1000), 1002)] {
+            let err = plan_fixture_manifest(
+                FormatVersion::V3,
+                partitioned_manifest([identity_id, Some(bucket_id)], Some(b"3")),
+                &partition_fields(),
+                Some(&predicate),
+            )
+            .unwrap_err();
+            assert!(matches!(err, StorageError::Decode(msg) if msg.contains("partition")));
+        }
+    }
+
+    #[test]
+    fn scoped_v2_keeps_data_with_an_opaque_decimal_partition() {
+        use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
+        use serde_json::json;
+
+        let schema = AvroSchema::parse(&json!({
+            "type":"record", "name":"manifest_entry", "fields":[
+                {"name":"status","type":"int"},
+                {"name":"snapshot_id","type":"long"},
+                {"name":"sequence_number","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"},
+                    {"name":"partition","type":{"type":"record","name":"r102","fields":[
+                        {"name":"price_part","field-id":1000,"type":{"type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2}}
+                    ]}}
+                ]}}
+            ]
+        })).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer
+            .add_user_metadata("format-version".into(), b"2")
+            .unwrap();
+        writer
+            .append(Value::Record(vec![
+                ("status".into(), Value::Int(1)),
+                ("snapshot_id".into(), Value::Long(11)),
+                ("sequence_number".into(), Value::Long(2)),
+                (
+                    "data_file".into(),
+                    Value::Record(vec![
+                        (
+                            "file_path".into(),
+                            Value::String(format!("{ROOT}/decimal.parquet")),
+                        ),
+                        ("file_format".into(), Value::String("PARQUET".into())),
+                        ("record_count".into(), Value::Long(3)),
+                        ("file_size_in_bytes".into(), Value::Long(1)),
+                        (
+                            "partition".into(),
+                            Value::Record(vec![(
+                                "price_part".into(),
+                                Value::Decimal(Decimal::from(1234_i32.to_be_bytes())),
+                            )]),
+                        ),
+                    ]),
+                ),
+            ]))
+            .unwrap();
+        let manifest = writer.into_inner().unwrap();
+        let spec =
+            json!([{"source-id":8,"field-id":1000,"name":"price_part","transform":"identity"}]);
+        let predicate = ScanPredicate::Eq {
+            field: "price".into(),
+            value: json!("12.34"),
+        };
+        for filter in [None, Some(&predicate)] {
+            let plan =
+                plan_fixture_manifest(FormatVersion::V2, manifest.clone(), &spec, filter).unwrap();
+            assert_eq!(plan.total_rows, 3);
+            assert_eq!(plan.tasks.len(), 1);
+            assert!(plan.tasks[0].partitioned);
+            assert_eq!(plan.tasks[0].entry.data_file.partition, Some(json!({})));
+        }
+    }
+
+    fn vector() -> ScanTask {
+        ScanTask {
+            sequence_number: 2,
+            partition_spec_id: 1,
+            partitioned: true,
+            entry: ManifestEntry {
+                status: ManifestEntryStatus::Added,
+                snapshot_id: 42,
+                sequence_number: Some(2),
+                file_sequence_number: Some(2),
+                data_file: DataFile {
+                    content: DataContent::PositionDeletes,
+                    file_path: format!("{ROOT}/data/dv.puffin"),
+                    file_format: "PUFFIN".into(),
+                    partition: Some(serde_json::json!({"region": "west"})),
+                    record_count: 1,
+                    file_size_in_bytes: 100,
+                    referenced_data_file: Some(DATA.into()),
+                    content_offset: Some(4),
+                    content_size_in_bytes: Some(32),
+                    column_sizes: BTreeMap::new(),
+                    value_counts: BTreeMap::new(),
+                    null_value_counts: BTreeMap::new(),
+                    nan_value_counts: BTreeMap::new(),
+                    lower_bounds: BTreeMap::new(),
+                    upper_bounds: BTreeMap::new(),
+                    key_metadata: None,
+                    split_offsets: None,
+                    equality_ids: None,
+                    sort_order_id: None,
+                },
+            },
+        }
+    }
+
+    fn plan(task: ScanTask) -> ScanPlan {
+        let data = ScopedDataFile {
+            file_format: "PARQUET".into(),
+            record_count: 4,
+            sequence_number: 3,
+            partition_spec_id: 1,
+            partition: Some(serde_json::json!({"region": "west"})),
+            selected: false,
+        };
+        ScanPlan {
+            table_uuid: uuid::Uuid::nil(),
+            schema_id: 1,
+            default_spec_id: 1,
+            snapshot_id: 42,
+            tasks: vec![],
+            delete_tasks: vec![task],
+            total_rows: 0,
+            data_files: 0,
+            files_before_pruning: 2,
+            files_after_pruning: 1,
+            scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
+        }
+    }
+
+    #[test]
+    fn validates_snapshot_vector_scope_even_for_a_pruned_target() {
+        let root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let mut plan = plan(vector());
+        plan.validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap();
+
+        plan.delete_tasks.push(vector());
+        let error = plan
+            .validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap_err();
+        assert!(error.1.contains("multiple live deletion vectors"));
+        plan.delete_tasks.pop();
+
+        plan.delete_tasks[0].partition_spec_id = 2;
+        let error = plan
+            .validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap_err();
+        assert!(error.1.contains("partition differs"));
+        plan.delete_tasks[0].partition_spec_id = 1;
+
+        plan.delete_tasks[0].entry.data_file.referenced_data_file =
+            Some(format!("{ROOT}/orphan.parquet"));
+        let error = plan
+            .validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap_err();
+        assert!(error.1.contains("no live data file"));
+
+        plan.delete_tasks[0].entry.data_file.referenced_data_file =
+            Some("s3://bucket/table-2/data.parquet".into());
+        let error = plan
+            .validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap_err();
+        assert_eq!(error.0, PgDatalakeReadStatus::ReadDenied);
+    }
+
+    #[test]
+    fn stale_vector_never_opens_its_container() {
+        let plan = plan(vector());
+        let mut loaded = crate::parquet::LoadedDeletes::default();
+        load_scoped_deletion_vectors(
+            &plan,
+            plan.scoped_v3_data.as_ref().unwrap(),
+            |_| panic!("stale deletion vector opened"),
+            &mut loaded,
+        )
+        .unwrap();
+        assert!(loaded.deletion_vectors.is_empty());
+    }
+
+    #[test]
+    fn vector_for_pruned_data_never_opens_its_container() {
+        let mut plan = plan(vector());
+        plan.delete_tasks[0].sequence_number = 3;
+        let mut loaded = crate::parquet::LoadedDeletes::default();
+        load_scoped_deletion_vectors(
+            &plan,
+            plan.scoped_v3_data.as_ref().unwrap(),
+            |_| panic!("Puffin opened for a pruned data file"),
+            &mut loaded,
+        )
+        .unwrap();
+        assert!(loaded.deletion_vectors.is_empty());
+    }
+
+    #[test]
+    fn shared_container_loads_only_selected_target_blobs() {
+        let manifest = include_bytes!(
+            "../tests/fixtures/v3_dv_trino/metadata/c8f3429c-a643-49d5-bb73-b60412927f83-m0.avro"
+        );
+        let entry = parse_manifest(manifest)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let active = ScanTask {
+            entry,
+            sequence_number: 3,
+            partition_spec_id: 0,
+            partitioned: false,
+        };
+        let descriptor = DeletionVectorDescriptor::read(&active.entry.data_file).unwrap();
+        let target = descriptor.target.to_owned();
+        let table = target.split_once("/data/").unwrap().0;
+        let root = S3ReadRoot::parse(table.to_owned()).unwrap();
+
+        let mut pruned = active.clone();
+        let pruned_target = format!("{table}/data/pruned.parquet");
+        pruned.entry.data_file.referenced_data_file = Some(pruned_target.clone());
+        // This structurally valid range has no matching footer entry.
+        // Resolving it would fail if the pruned target reached the loader.
+        pruned.entry.data_file.content_offset =
+            Some((descriptor.offset + descriptor.length) as i64);
+        let selected_data = ScopedDataFile {
+            file_format: "PARQUET".into(),
+            record_count: 6,
+            sequence_number: 3,
+            partition_spec_id: 0,
+            partition: None,
+            selected: true,
+        };
+        let mut plan = plan(active);
+        plan.delete_tasks.push(pruned);
+        plan.scoped_v3_data = Some(BTreeMap::from([
+            (target.clone(), selected_data.clone()),
+            (
+                pruned_target,
+                ScopedDataFile {
+                    selected: false,
+                    ..selected_data
+                },
+            ),
+        ]));
+        plan.validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap();
+
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::open(
+            &Location::Local {
+                root: concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/v3_dv_trino/data"
+                )
+                .into(),
+            },
+            None,
+        )
+        .unwrap();
+        let opened = std::cell::Cell::new(0);
+        let mut loaded = crate::parquet::LoadedDeletes::default();
+        load_scoped_deletion_vectors(
+            &plan,
+            plan.scoped_v3_data.as_ref().unwrap(),
+            |path| {
+                opened.set(opened.get() + 1);
+                Ok((io.clone(), path.rsplit('/').next().unwrap().into()))
+            },
+            &mut loaded,
+        )
+        .unwrap();
+        assert_eq!(opened.get(), 1);
+        assert_eq!(loaded.deletion_vectors.len(), 1);
+        assert_eq!(
+            loaded.deletion_vectors[&target]
+                .1
+                .iter()
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2040,6 +2928,9 @@ mod tests {
                 partition: Some(serde_json::json!({})),
                 record_count: 10,
                 file_size_in_bytes: 1,
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
                 column_sizes: BTreeMap::new(),
                 value_counts: BTreeMap::new(),
                 null_value_counts: BTreeMap::new(),
@@ -2065,6 +2956,7 @@ mod tests {
             required: true,
             r#type: IcebergType::Long,
             doc: None,
+            initial_default: None,
         }]);
 
         let md = TableMetadata {
@@ -2184,6 +3076,9 @@ mod tests {
                 partition: Some(serde_json::json!({})),
                 record_count: 10,
                 file_size_in_bytes: 1,
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
                 column_sizes: BTreeMap::new(),
                 value_counts: BTreeMap::new(),
                 null_value_counts: BTreeMap::new(),
@@ -2212,6 +3107,7 @@ mod tests {
                     required: true,
                     r#type: IcebergType::Long,
                     doc: None,
+                    initial_default: None,
                 }],
             }],
             current_schema_id: 0,
@@ -2449,6 +3345,7 @@ mod prune_i64_tests {
                     required: false,
                     r#type: IcebergType::Long,
                     doc: None,
+                    initial_default: None,
                 }],
             }],
             current_schema_id: 0,
@@ -2469,6 +3366,9 @@ mod prune_i64_tests {
             partition: None,
             record_count: 1,
             file_size_in_bytes: 100,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
             column_sizes: BTreeMap::default(),
             value_counts: BTreeMap::default(),
             null_value_counts: BTreeMap::default(),
@@ -2568,6 +3468,7 @@ mod eq_delete_binding_tests {
                     required: false,
                     r#type: IcebergType::Long,
                     doc: None,
+                    initial_default: None,
                 },
                 Field {
                     id: 2,
@@ -2575,6 +3476,7 @@ mod eq_delete_binding_tests {
                     required: false,
                     r#type: IcebergType::String,
                     doc: None,
+                    initial_default: None,
                 },
             ],
         };
@@ -2918,17 +3820,14 @@ mod eq_delete_binding_tests {
     }
 }
 
-/// V1 acceptance (doc 14): the FULL Java-written v3 fixture — metadata →
-/// plan → DV load (puffin decode) → row read with DVs applied. Ground
-/// truth: positions {2,4} deleted from the 6-row data file → ids
-/// {1, 2, 4, 6} survive. pyiceberg decodes the same blob (see the
-/// fixture provenance note in puffin.rs).
+/// Legacy compatibility for a hand-built v3 fixture with historical blob
+/// framing. Deleting positions 2 and 4 leaves IDs 1, 2, 4 and 6.
 #[cfg(test)]
 mod dv_fixture_tests {
     use super::*;
 
     #[test]
-    fn java_v3_dv_fixture_reads_with_deletions_applied() {
+    fn legacy_v3_dv_fixture_reads_with_deletions_applied() {
         // The fixture's committed metadata carries its generation location
         // (/tmp/v3fixture/table). Reproduce that layout on any machine by
         // copying the checked-in tree there first — portability bug caught

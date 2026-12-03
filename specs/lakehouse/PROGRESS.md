@@ -33,6 +33,7 @@ PostgreSQL checked four cases on each pin and Trino checked the canonical pin.
 Signed controls cover scoped manifest re-addition, hidden floating-point
 equality keys, and migrated files with explicit name mappings. A multi-batch
 delete-file regression checks native cancellation during membership construction.
+Published v2/v3 reads use one API. The [scoped v3 profile](14-v3-conformance.md#current-published-read-profile) adds selected Puffin DVs, manifest-list snapshot inheritance and partition pruning by field ID. The scoped reader and the managed writer have independent promotion gates. The managed target default and its [local-to-published delete test](14-v3-conformance.md#managed-default-and-ownership-of-deletes) are tracked separately.
 The next independent work
 packages are Python Arrow C Stream release semantics and downstream native
 split scheduling. New managed wiring and cross-host performance evidence

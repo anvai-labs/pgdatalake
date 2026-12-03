@@ -4,6 +4,9 @@
 
 **North star.** An application inserts, updates, and deletes using familiar SQL. It can read its own changes in PostgreSQL, observe when each committed change reaches an Iceberg snapshot, and hand that snapshot to Spark, an FDW query, or another qualified consumer. Every reader sees a complete, explainable version. An operator can tell whether a change is locally durable, waiting to publish, published, or needs reconciliation. Fast local mutation, fast publication, and immediate consumer refresh are separate measurable properties.
 
+The chosen default for newly created managed tables is v3 once the writer and managed visibility gates pass. PostgreSQL owns local transactional deltas. At publication the native writer must bind each deletion to the file version and absolute row position it validated, and commit the replacement row of an update atomically with the delete. Every reader applies the DVs named by its own Iceberg snapshot. See the [managed default and two-snapshot acceptance test](14-v3-conformance.md#managed-default-and-ownership-of-deletes).
+
+
 Start with external reads and staged append. Qualify direct copy-on-write (COW) for bounded corrections. Keep frequent point changes on ordinary PostgreSQL heap tables with a transactionally recorded outbox or CDC path until the managed current-state model meets the same workload. Support deferred UPDATE and DELETE only after proving row identity, conflict handling, and recovery. This sequences the product by customer value and allows an integrated UX without making an Iceberg scan the hot path of an operational application. [Product and publication proposal](17-anvai-lake-product.md)
 
 ## 1. Current state and release boundaries

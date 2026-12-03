@@ -29,13 +29,13 @@ managed writes · **D** = deferred, gated loudly until landed ·
 | # | v3 feature | Tier | Status |
 |---|---|---|---|
 | 1 | Metadata model: schemas, snapshots (+`first-row-id`), refs, partition specs, sort orders, summary maps | R/W | **Parsed** — `catalog/metadata.rs` decodes `format-version: 3` and the v3 snapshot fields; unit-tested |
-| 2 | Read gate: v3 tables before semantics are covered | R | **Loud gate** — `scan_table` rejects format-version 3 with a message naming this doc. Lifted by slice V1/V2 (§3) |
-| 3 | Manifest `content` routing: DATA / POSITION_DELETES / EQUALITY_DELETES applied | R | **Done** — slice 20 + 13-review #5 (v2 delete application, live-verified); **unknown content values (e.g. DV = 3) fail the manifest decode loudly** (`manifest.rs` — no silent fallback) |
-| 4 | **Deletion vectors, read** — Puffin `deletion-vector-v1` blobs; manifest DV fields (`referenced-data-file`, `content-offset`, `content-size-in-snapshot`); per-file bitmap build, bloom-filter acceleration | R | **DONE (V1, 2026-11-20)** — `puffin.rs` decodes containers written by the Apache Iceberg JAVA reference writer (fixture checked in at `pgdatalake-core/tests/fixtures/v3_dv_table/`); DV entries route by `file_format=puffin` (content value varies by writer) and apply via the position-delete machinery with an always-applicable sentinel sequence; the V0 read gate is lifted; positions verified by pyiceberg's own DV decoder against the same bytes. Bloom-filter acceleration remains a later refinement (perf, not correctness) |
-| 5 | Deletion vectors, write (`merge_on_read` mode, `lakehouse.write_mode`) | W | **Missing — slice V3.** Managed writes are COW-only today (slice 28), which is v3-legal: DVs are optional for writers |
-| 6 | Equality deletes — v3 DEPRECATES them (DVs replace) | R (read) | Applied (v2 interop requirement). **Re-scope note:** the planned `equality_delete` write mode (doc 06 §3) is interop-only; DVs are the v3-oriented MoR vehicle |
-| 7 | Row lineage (`first-row-id` propagation on writes) | D | Parsed only; the writer does not maintain lineage. v3 writers SHOULD propagate — slice V4 alongside the writer's v3 emission |
-| 8 | Schema default values (`initial-default` / `write-default`) | D | Not modeled. Contained: defaults only appear in v3 tables, which gate #2 refuses to read; managed writes are v2-only. Slice V5 |
+| 2 | Scoped published reads | R | The enrolled FDW and native Rust stream admit v2 and the v3 Parquet profile below. The managed ancestry and publication protocols retain their own version gates. |
+| 3 | Manifest `content` routing: DATA / POSITION_DELETES / EQUALITY_DELETES applied | R | **Done** — slice 20 + 13-review #5 (v2 delete application, live-verified); **unknown numeric content values fail the manifest decode loudly; a v3 DV uses position-delete content and Puffin format** (`manifest.rs` — no silent fallback) |
+| 4 | Manifest-selected Puffin deletion vectors | R | The scoped v3 reader selects the exact blob by target data URI, offset and length and verifies cardinality and CRC. The legacy reader decodes entire containers. Its historical hand-built fixture and the Trino-produced fixture are separate evidence. |
+| 5 | Managed DV emission | W | Target default for newly created managed tables is v3. DV writing, lineage, conflict detection and the local-to-published handoff must pass the managed promotion gate below. |
+| 6 | Equality deletes | R | Apply supported equality deletes using data-sequence and partition applicability, including supported delete files retained during an upgrade. The proposed managed mutation writer emits position-based DVs. |
+| 7 | Row lineage | W | V3 writers must assign lineage to new rows and preserve it across rewrites according to the format rules. The scoped published profile projects user columns. Lineage projection and managed writer maintenance have separate tests. |
+| 8 | Column defaults | R/W | The scoped v3 profile refuses a schema with a non-null initial default at admission. Synthesizing defaults for missing historical columns and applying write defaults remain separate work. |
 | 9 | `timestamp_ns` / `timestamp_ntz_ns` | D | Mapped with documented truncation policy (doc 05 §2, `lakehouse.nanosecond_mode`); **loud** when ns ≠ 0 and mode = error |
 | 10 | `unknown` type | D | Parsed; opaque column; managed-write type gate rejects (loud) |
 | 11 | `variant` | D | Parsed; `jsonb` read via the v2 unshredded path (doc 05 §3); write deferred |
@@ -43,53 +43,33 @@ managed writes · **D** = deferred, gated loudly until landed ·
 | 13 | Metadata transport details (gzipped metadata.json — Lakekeeper serves `.gz`) | R/W | **Works** (observed live since M1) |
 | 14 | v3 snapshot summary keys (DV counts, lineage fields) | R | Parsed as an opaque map — nothing lost, no action |
 
+### Current published-read profile
+
+A caller opens one enrolled, exact snapshot through the existing Rust API. The reader resolves the metadata format from the approved table. Both admitted formats use the same scoped manifest-list planner, serial Parquet task executor and Arrow output. `VisibleBatchStream::format_version()` reports the table metadata version even after EOF. A future layout such as the v4 metadata tree must implement admission and produce a scoped task inventory at the same boundary. An unrecognized version returns unsupported before any manifest or data request.
+
+The first v3 profile covers tagged Boolean, int, long and string user fields and compatible rename/reorder history. It checks required field IDs in the footer, including on empty projections. Each scoped v2/v3 manifest takes inherited entry snapshot IDs from its own manifest-list entry. A manifest carried forward into a child keeps its original adding snapshot. For partitioned v3 manifests, match each Avro partition value to its partition-spec field ID before pruning or comparing delete applicability. Physical names may change or exchange places. A missing or duplicate field ID cannot certify a pruning decision. The selected snapshot determines the applicable delete entries. A Puffin object can carry unused blobs or entries for other data files. The v3 reader binds each live vector to its manifest range, shares the footer within that scan and charges only selected blob reads in addition to structural checks. The 4 MiB footer and 16 MiB per-blob limits are implementation bounds. They do not bound all delete state across a query. COUNT and fully projected scans must agree at the same pin. The enrolled fixture has parent pin `9007199254740993` with [10,20,20,30] and child pin `9007199254740994` with [10,20,20]. Only the vector for the second data file is live at the child. The PostgreSQL, native Rust and Trino fixtures compare the full bag and counts 4 and 3. A second table uses exchanged physical partition names for its identity and bucket fields in the data manifest. The delete manifest uses the partition spec's names. At the two pins, `WHERE score = 20` must retain two equal rows and then one. Both fixtures carry null entry snapshot IDs to exercise manifest-list inheritance. The fixture writer is the repository's Python generator. Trino is the independent reader. The range-level control checks that no unreferenced blob is fetched. A container with only predicate-pruned targets opens zero times. Read-side qualification does not authorize a catalog mutation or an automatic upgrade.
+
+### Managed default and ownership of deletes
+
+The intended default for new Anvai-managed tables is Iceberg v3 **after managed write qualification**. Existing v2 tables retain their declared format until an explicit migration. PostgreSQL heap/WAL, transaction snapshots and the local mutation ledger own pending changes. A published pin supplies immutable files plus the manifest-selected DVs. Each query engine applies those vectors when it reads the pin. A separate Iceberg compute service is optional. The local delta here is PostgreSQL state and requires no Delta Lake transaction log.
+
+Before activating this default, stage a delete of one of two equal-valued rows using its certified file and absolute position. An older PostgreSQL snapshot still sees both. The deleting transaction sees one and rollback restores both. After a local commit, a new session sees one while an external reader pinned to the parent still sees two. Publish the vector and verify that the child has one in PostgreSQL, the native host and an independent reader. Hold old and intermediate PostgreSQL snapshots through publication and reclamation. Repeat with lost catalog reply, restart, compaction moving the target, and a concurrent writer. Recovery must reconcile the original commit or report an explicit conflict. Record the receipt before reclaiming the local tombstone. UPDATE requires the replacement row and the deletion in the same published snapshot.
+
+The writer qualification also covers a row inserted into staging and then deleted before publication. If both changes can be folded before any authorized send, the published child must contain zero occurrences of that row and zero DVs for it. If the earlier insert may already have been accepted, reconcile that intent first. A subsequent delete must identify the published file and row position at the verified pin. Exercise both orders with rollback and restart. This prevents a staging tuple ID from becoming a remote delete target.
+
 ## 3. Hardening slices (severity-ranked; entry point = the blockers table in 13)
 
-**V0 — DONE 2026-11-20 (this pass).**
-- Loud v3 read gate (#2): `scan_table` rejects format-version 3 before any
-  row can be returned (TDD: `v3_tables_are_rejected_loudly_on_read`).
-- Loud unknown-manifest-content decode (#3): a v3 DV manifest entry can
-  never be planned as data (pre-existing behavior, verified this pass).
+**Earlier V0–V2 reader evidence.** The initial version gate was lifted for the legacy path after two fixture reads. The historical hand-built fixture exercises positions 2 and 4 in a six-row file. Its custom blob framing and absent selectors make it a legacy compatibility control. The Trino 484 fixture exercises a standard Puffin object and leaves IDs 1, 2 and 4. The scoped profile above uses the standard framing and verifies its manifest selectors. It does not treat the hand-built fixture as proof of external writer compatibility.
 
-**V1 — DV read/apply: DONE 2026-11-20.** The fixture pipeline: the Apache
-Iceberg Java reference implementation (1.10.0, HadoopTables) wrote a v3
-table + DV puffin (the writer of record for v3 bytes — pyiceberg 0.12
-cannot write DVs); pyiceberg's own DV decoder independently verified the
-blob (positions [2,4]); our `puffin.rs` decodes the same container and the
-end-to-end test applies them through plan → load → row read (6 rows →
-{1,2,4,6}). Wire-format notes captured en route: the DV length field
-covers magic+data only (CRC excluded, LE footer size/count/keys, BE blob
-length); DV manifests carry `content=position-deletes` + `file-format:
-PUFFIN` (Java writes the uppercase form — routing is case-insensitive);
-pyiceberg 0.12's local scan planning does NOT yet apply DVs (our reader
-is the engine that does). Remaining refinement: bloom-filter acceleration
-(perf). Gate #2 lifted.
-
-**V2 — v3 fixture matrix: DONE 2026-11-20.** Two independent v3 writers
-verified against our reader: (1) the Java reference implementation (V1
-fixture), (2) **Trino 484's own v3 DELETE** — Trino emits DVs for v3
-tables, its puffin container decodes with the same layout, and our
-end-to-end fixture test (`dv_trino_fixture_tests`) reads Trino's table
-applying its deletions (ids 3,5 gone). pyiceberg leg is CLOSED as
-impossible-and-moot: pyiceberg 0.12 cannot write v3 at all (upstream
-#1551) — and its local scan planning does not apply DVs anyway; its DV
-blob decoder remains the third independent verifier of the wire format.
-Notable wire facts from the Trino leg: Trino's manifests are COMPRESSED
-avro containers (path remapping requires decode/re-serialize); Trino
-validates the DV blob CRC over magic+data and reads the blob via the
-manifest's content-offset/content-size-in-snapshot fields (which our
-hand-rolled Java writer had to populate — pyiceberg's property-based
-lookup is the lenient variant).
-
-**V3 — DV write mode + v3 emission.** `lakehouse.write_mode =
+**V3 — DV write mode + v3 emission (planned).** `lakehouse.write_mode =
 merge_on_read` emits DVs (Puffin blobs + manifest entries); the writer
 learns the v3 manifest/list schema additions (`first-row-id` carriers,
 DV fields) and honors the `format_version` server/table option (doc 02
 §2) at `create_remote`. New managed tables may then be created as v3.
 
-**V4 — row lineage maintenance.** Writer propagates `first-row-id` on
+**V4 — row lineage maintenance for format v3 (planned).** Writer propagates `first-row-id` on
 appends/rewrites per the v3 lineage rules; summary fields ride along.
-Purely additive; late because nothing reads lineage yet.
+This is required before enabling the managed v3 default.
 
 **V5 — schema default values.** Model `initial-default`/`write-default`;
 managed INSERT honors them only where PG-side column defaults are absent.
@@ -98,37 +78,13 @@ tables; Iceberg defaults are honored on FDW reads of foreign v3 tables.
 
 ## 4. v2→v3 migration plan (tables, not code)
 
-Migration is a **catalog-level table property change** (`updateTable`
-with `AssertRefSnapshotId` + set `format-version` = 3), forward-only per
-the Iceberg spec. Order of operations:
+Use a catalog commit carrying an `upgrade-format-version` update with the appropriate identity and concurrency requirements. The operator must opt in for an existing table. Read support alone is insufficient to preserve lineage and correctness of subsequent managed writes.
 
-1. **Precondition — reader first.** No table under our management may be
-   promoted to v3 before V1+V2 land: our own scanner must read v3 (with
-   DVs) better than any other engine we certify, or the promotion creates
-   a table our writer cannot safely rewrite (the COW commit path is
-   format-sensitive: manifest schemas, DV handling on rewrite).
-2. **Who may promote.** `create_remote` gains the table-level
-   `format_version` option (doc 02 §2) once V3 lands — new tables can be
-   born v3. Existing tables: a `lakehouse.set_format_version(regclass, 3)`
-   helper (REST `updateTable` + assert-ref requirement, retry-safe like
-   commit_append) is the ONLY sanctioned path — never a raw property
-   edit that skips the liveness precondition.
-3. **Consequences to verify at promotion time** (the helper asserts):
-   - no open managed write transaction on the table (same two-phase rule
-     as PREPARE — doc 07);
-   - every engine we certify for the table is v3-capable (pyiceberg 0.12
-     ✓, Trino ✓, this fork after V1/V2 ✓);
-   - the table carries no constructs whose v3 semantics differ (none
-     exist today: equality deletes are read-compatible; v3 keeps v2
-     manifests readable).
-4. **Post-promotion.** Managed writes continue to work unchanged: COW
-   commits are format-agnostic modulo the manifest schema additions
-   (V3 slice). Reads go through the lifted gate. Time travel unaffected
-   (old snapshots keep their own metadata files; forward-only migration
-   does not rewrite history).
+1. Qualify the scoped v3 read profile against an independent writer and reader. Exercise retained v2 files, both pins, deletion vectors and unsupported features.
+2. Qualify v3 append and mutation commits, row lineage assignment and retention on rewrites, and recovery after a lost response. Fence concurrent mutations and validate the original target before publishing a deletion vector.
+3. Allow new managed tables to default to v3 once those gates and the visibility test above pass. Require a table-specific grant and recovery receipt before an existing v2 managed table is promoted. Verify that all deployed engines serving that table can read its actual features.
 
-**Not a migration target:** downgrading v3→v2. Forward-only; the helper
-errors on `3 → 2`.
+The current release has no automatic upgrade or downgrade. [Iceberg table format](https://iceberg.apache.org/spec/) · [Iceberg REST catalog protocol](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml)
 
 ## 5. Cross-references
 

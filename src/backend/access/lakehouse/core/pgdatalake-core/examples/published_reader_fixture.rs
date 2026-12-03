@@ -135,6 +135,7 @@ fn run_fixture(request: FixtureRequest) -> Result<(), &'static str> {
             ),
         )
         .map_err(|_| "could not open exact fixture pin")?;
+    let format_version = stream.format_version();
     let schema = stream.schema().clone();
     let fields = schema
         .fields()
@@ -211,6 +212,7 @@ fn run_fixture(request: FixtureRequest) -> Result<(), &'static str> {
     serde_json::to_writer(
         io::stdout().lock(),
         &serde_json::json!({
+            "format_version": format_version,
             "transport_fields": fields,
             "projected_ids": projected_ids,
             "row_count": result.row_count,

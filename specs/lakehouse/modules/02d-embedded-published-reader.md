@@ -174,8 +174,16 @@ of the admitted task opener. A trusted host constructs `PublishedTable` with
 its expected UUID, approved catalog and storage endpoints, signing region and S3 table root.
 Each `open` takes the caller's mapped static S3 credentials, namespace, table, exact
 snapshot ID and a `VisibleScanRequest`. The API never accepts data-file URLs.
-It uses the same Iceberg v2 enrollment, schema-evolution checks and scoped
-delete handling as the FDW. The grant in this profile covers the enrolled
+It uses the FDW's scoped v2/v3 enrollment, schema-evolution checks and
+delete handling. Callers use the same open and can inspect the admitted table
+version through `format_version()`. On v2, an opaque partition value such as a decimal keeps that file eligible
+for local filtering. Comparable tagged values can still prune files. The manifest’s
+partition spec determines whether the data is partitioned for delete handling.
+Scoped v2 and v3 apply supported equality deletes from unpartitioned delete
+specs globally to data files with an older data sequence number, including
+partitioned data files. Admission refuses partition-scoped equality deletes.
+V3 requires tagged user fields in the supported primitive profile. See [format admission and the managed promotion
+gates](../14-v3-conformance.md#current-published-read-profile). The grant in this profile covers the enrolled
 table and the requested retained snapshot. A branch-scoped or provider-filtered
 grant requires a host that proves those additional restrictions. A retained
 snapshot with zero tasks yields an empty stream. An absent snapshot ID
@@ -196,7 +204,7 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   keys. Unmapped stable files retain the shared reader's documented name
   fallback. For each scoped snapshot, the reader takes the union of live
   manifest entries. A historical `DELETED` entry cannot suppress a later
-  live entry for the same file. The scoped v2 profile checks that every
+  live entry for the same file. The v2 profile checks that every
   retained data and delete task declares Parquet before it opens those
   objects, including for an empty projection. Floating-point equality-delete keys are
   refused even when the output projection omits them. An already pruned

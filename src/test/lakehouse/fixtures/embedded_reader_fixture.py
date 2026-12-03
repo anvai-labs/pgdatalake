@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Materialize the shared vector as a portable Iceberg v2 table and Parquet stream."""
+"""Materialize portable Iceberg reader fixtures."""
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
+from struct import pack
 from urllib.parse import quote
+from zlib import crc32
 
 from avro.datafile import DataFileWriter
 from avro.io import DatumWriter
@@ -86,6 +89,16 @@ MANIFEST_LIST_SCHEMA = avro_record(
         avro_field("deleted_rows_count", 514, "long"),
     ],
 )
+
+V3_SCHEMA = [{"id": 7, "name": "score", "type": "long", "required": False}]
+V3_PARENT = 9_007_199_254_740_993
+V3_CHILD = 9_007_199_254_740_994
+V3_UUID = "ed26c8ba-5767-494e-aac6-d06a615d65b6"
+V3_PARTITIONED_UUID = "77480d63-e199-4d77-a2cb-2d83d5bb3119"
+V3_PARTITION_SPEC = [
+    {"source-id": 7, "field-id": 1000, "name": "score_value", "transform": "identity"},
+    {"source-id": 7, "field-id": 1001, "name": "score_bucket", "transform": "bucket[1]"},
+]
 
 
 def write_avro(path, schema, metadata, records):
@@ -301,6 +314,128 @@ def materialize(vector, root, location=None):
     )
     write_stream(root, vector["stream_fixture"])
     return metadata_path
+
+
+def materialize_v3(root, location, *, partitioned=False):
+    """Write a v3 parent and a child with one live slice in a two-blob Puffin."""
+    data_dir, metadata_dir = root / "data", root / "metadata"
+    data_dir.mkdir()
+    metadata_dir.mkdir()
+
+    def uri(path):
+        return f"{location}/{path.relative_to(root).as_posix()}"
+
+    a, b = data_dir / "a.parquet", data_dir / "b.parquet"
+    write_parquet(a, V3_SCHEMA, [(10,), (10 if partitioned else 20,)])
+    write_parquet(b, V3_SCHEMA, [(20,), (20 if partitioned else 30,)])
+    partition_spec = V3_PARTITION_SPEC if partitioned else []
+    score_by_path = {uri(a): 10, uri(b): 20}
+
+    # One portable Roaring array container with position 1 and high key 0.
+    # https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
+    roaring = pack("<IIHHIH", 12346, 1, 0, 0, 16, 1)
+    payload = bytes.fromhex("d1 d3 39 64") + pack("<QI", 1, 0) + roaring
+    blob = pack(">I", len(payload)) + payload + pack(">I", crc32(payload))
+    puffin = data_dir / "shared.puffin"
+    footer = json.dumps({"blobs": [
+        {"type": "deletion-vector-v1", "fields": [], "snapshot-id": -1, "sequence-number": -1,
+         "offset": 4 + index * len(blob), "length": len(blob),
+         "properties": {"cardinality": "1", "referenced-data-file": uri(target)}}
+        for index, target in enumerate((a, b))
+    ]}).encode()
+    puffin.write_bytes(b"PFA1" + blob * 2 + b"PFA1" + footer + pack("<II", len(footer), 0) + b"PFA1")
+
+    schema = {"type": "struct", "schema-id": 0, "fields": V3_SCHEMA}
+    manifest_schema = deepcopy(MANIFEST_SCHEMA)
+    manifest_schema["fields"][-1]["type"]["fields"].extend([
+        avro_field("first_row_id", 142, "long", optional=True),
+        avro_field("referenced_data_file", 143, "string", optional=True),
+        avro_field("content_offset", 144, "long", optional=True),
+        avro_field("content_size_in_bytes", 145, "long", optional=True),
+    ])
+    list_schema = deepcopy(MANIFEST_LIST_SCHEMA)
+    list_schema["fields"].append(avro_field("first_row_id", 520, "long", optional=True))
+
+    def file_entry(path, count, **fields):
+        return {"content": 0, "file_path": uri(path), "file_format": "PARQUET",
+                "partition": {}, "record_count": count,
+                "file_size_in_bytes": path.stat().st_size, **fields}
+
+    def manifest(name, pin, sequence, content, files, first_row_id):
+        path = metadata_dir / f"{name}.avro"
+        avro_schema = manifest_schema
+        if partitioned:
+            # Both manifests use the same partition IDs. The data manifest's
+            # physical names are swapped, while the delete manifest uses the spec names.
+            identity_name, bucket_name = (
+                ("score_value", "score_bucket") if content else ("score_bucket", "score_value")
+            )
+            avro_schema = deepcopy(manifest_schema)
+            partition = next(field for field in avro_schema["fields"][-1]["type"]["fields"]
+                             if field["name"] == "partition")
+            partition["type"]["fields"] = [
+                avro_field(identity_name, 1000, "long", optional=True),
+                avro_field(bucket_name, 1001, "int", optional=True),
+            ]
+            files = [file | {"partition": {
+                identity_name: score_by_path[file.get("referenced_data_file", file["file_path"])],
+                bucket_name: 0,
+            }} for file in files]
+        # ADDED entries inherit the manifest's added_snapshot_id from each
+        # snapshot's manifest list, including when the child carries data forward.
+        write_avro(path, avro_schema, {
+            "schema": json.dumps(schema), "schema-id": "0", "partition-spec": json.dumps(partition_spec),
+            "partition-spec-id": "0", "format-version": "3", "content": name,
+        }, [{"status": 1, "snapshot_id": None, "data_file": file} for file in files])
+        return {"manifest_path": uri(path), "manifest_length": path.stat().st_size,
+                "partition_spec_id": 0, "content": content, "sequence_number": sequence,
+                "min_sequence_number": sequence, "added_snapshot_id": pin,
+                "added_files_count": len(files), "existing_files_count": 0, "deleted_files_count": 0,
+                "added_rows_count": sum(file["record_count"] for file in files),
+                "existing_rows_count": 0, "deleted_rows_count": 0, "first_row_id": first_row_id}
+
+    data = manifest("data", V3_PARENT, 1, 0, [file_entry(a, 2), file_entry(b, 2)], 0)
+    # Applying the unreferenced first blob would remove one of the equal scores.
+    delete = file_entry(puffin, 1, content=1, file_format="PUFFIN", referenced_data_file=uri(b),
+                        content_offset=4 + len(blob), content_size_in_bytes=len(blob))
+    deletes = manifest("deletes", V3_CHILD, 2, 1, [delete], None)
+    snapshots = []
+    timestamp = 1735689600000
+    for sequence, pin, parent, manifests in (
+        (1, V3_PARENT, None, [data]),
+        (2, V3_CHILD, V3_PARENT, [data, deletes]),
+    ):
+        path = metadata_dir / f"snap-{pin}.avro"
+        first_row_id = 4 if parent else 0
+        write_avro(path, list_schema, {
+            "snapshot-id": str(pin), "parent-snapshot-id": str(parent) if parent else "null",
+            "sequence-number": str(sequence), "format-version": "3", "first-row-id": str(first_row_id),
+        }, manifests)
+        snapshot = {"snapshot-id": pin, "sequence-number": sequence, "schema-id": 0,
+                    "first-row-id": first_row_id, "added-rows": 0 if parent else 4,
+                    "timestamp-ms": timestamp + sequence, "manifest-list": uri(path),
+                    "summary": {"operation": "delete" if parent else "append"}}
+        if parent:
+            snapshot["parent-snapshot-id"] = parent
+        snapshots.append(snapshot)
+
+    pointer = metadata_dir / "v3.metadata.json"
+    pointer.write_text(json.dumps({
+        "format-version": 3, "table-uuid": V3_PARTITIONED_UUID if partitioned else V3_UUID,
+        "location": location,
+        "last-sequence-number": 2, "last-updated-ms": timestamp + 2, "last-column-id": 7,
+        "schemas": [schema], "current-schema-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": partition_spec}],
+        "default-spec-id": 0, "last-partition-id": 1001 if partitioned else 999,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "default-sort-order-id": 0, "next-row-id": 4, "current-snapshot-id": V3_CHILD,
+        "refs": {"main": {"type": "branch", "snapshot-id": V3_CHILD}}, "snapshots": snapshots,
+        "snapshot-log": [
+            {"snapshot-id": snap["snapshot-id"], "timestamp-ms": snap["timestamp-ms"]}
+            for snap in snapshots
+        ],
+    }))
+    return pointer
 
 
 def main():

@@ -1,4 +1,4 @@
-//! One explicitly enrolled, exact-pin Iceberg v2 read over REST and S3.
+//! One explicitly enrolled, exact-pin Iceberg read over REST and S3.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +13,7 @@ use crate::catalog::rest::{RestError, ScopedCatalogReader};
 use crate::parquet::ScopedFieldMode;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{
-    fetch_metadata_bounded, Location, ReadCancellation, ReadInterrupt, ReadInterruptProbe,
+    fetch_metadata_bytes_bounded, Location, ReadCancellation, ReadInterrupt, ReadInterruptProbe,
     S3Options, StorageError, StorageIo,
 };
 
@@ -103,7 +103,7 @@ pub(crate) fn valid_path(path: &str) -> bool {
 /// same bucket and key.
 #[derive(Clone)]
 pub(crate) struct S3ReadRoot {
-    cancellation: Option<ReadCancellation>,
+    interrupt: Option<ReadInterrupt>,
     uri: String,
     bucket: String,
     prefix: String,
@@ -130,7 +130,7 @@ impl S3ReadRoot {
             ));
         }
         Ok(Self {
-            cancellation: None,
+            interrupt: None,
             bucket: bucket.to_owned(),
             prefix: format!("{prefix}/"),
             uri,
@@ -159,11 +159,15 @@ impl S3ReadRoot {
         let Location::S3 { key, .. } = &location else {
             unreachable!("validated S3 root");
         };
-        let mut io = StorageIo::open_bound_s3(&location, s3)?;
-        if let Some(token) = &self.cancellation {
-            token.check()?;
-            io = io.with_cancellation(token.clone());
+        if let Some(interrupt) = &self.interrupt {
+            interrupt.check()?;
         }
+        let io = StorageIo::open_bound_s3(&location, s3)?;
+        let io = match &self.interrupt {
+            Some(ReadInterrupt::Token(token)) => io.with_cancellation(token.clone()),
+            Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
+            None => io,
+        };
         Ok((io, key.clone()))
     }
 
@@ -218,6 +222,7 @@ pub(crate) struct BoundReadObservation {
 }
 
 pub(crate) struct BoundSnapshotPlan {
+    format_version: FormatVersion,
     plan: ScanPlan,
     s3: S3Options,
     schema: Schema,
@@ -246,11 +251,13 @@ impl BoundSnapshotPlan {
             ));
         }
         let schema = transport_schema(&self.schema, field_ids)?;
-        self.root.cancellation = Some(cancellation.clone());
+        self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
+        let format_version = self.format_version;
         let plan = PreparedReadPlan::scoped(self)?;
         cancellation.check()?;
         Ok(VisibleBatchStream::new(
             plan,
+            format_version,
             schema,
             crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
             cancellation,
@@ -289,6 +296,29 @@ fn snapshot_schema<'a>(
 ) -> Result<&'a Schema, ReadError> {
     let mut schemas = BTreeMap::new();
     for schema in &md.schemas {
+        if md.format_version == FormatVersion::V3 {
+            for field in &schema.fields {
+                // The top 200 field IDs belong to Iceberg metadata columns.
+                if !(1..=2_147_483_447).contains(&field.id)
+                    || !matches!(
+                        field.r#type,
+                        IcebergType::Boolean
+                            | IcebergType::Int
+                            | IcebergType::Long
+                            | IcebergType::String
+                    )
+                {
+                    return Err(ReadError::unsupported(
+                        "scoped v3 reads require user fields of type boolean, int, long or string",
+                    ));
+                }
+                if field.initial_default.is_some() {
+                    return Err(ReadError::unsupported(
+                        "scoped v3 reads cannot materialize initial defaults for historical files",
+                    ));
+                }
+            }
+        }
         if schemas.insert(schema.schema_id, schema).is_some() {
             return Err(ReadError(
                 PgDatalakeReadStatus::ReadUnavailable,
@@ -371,33 +401,31 @@ impl BoundReadObservation {
             ));
         }
         let schema = snapshot_schema(md, snapshot)?;
-        let field_mode = if md.schemas.len() > 1 {
+        // v3 always binds by physical ID, including files retained by an upgrade.
+        let field_mode = if md.format_version == FormatVersion::V3 || md.schemas.len() > 1 {
             ScopedFieldMode::Evolved
         } else if md.properties.contains_key("schema.name-mapping.default") {
             ScopedFieldMode::StableWithNameMapping
         } else {
             ScopedFieldMode::Stable
         };
-        let plan = crate::scan::plan_snapshot(
-            md,
-            snapshot,
-            Some(schema),
-            Some(&self.s3),
-            predicate,
-            Some(&self.root),
-        )?;
-        // Validate the whole retained task set before manifest-only COUNT or
-        // eager delete admission can bypass the Parquet data-file decoder.
-        for task in plan.tasks.iter().chain(&plan.delete_tasks) {
-            let format = &task.entry.data_file.file_format;
-            if !format.eq_ignore_ascii_case("parquet") {
-                return Err(ReadError::unsupported(format!(
-                    "scoped Iceberg v2 reader requires Parquet, found {format}"
-                )));
-            }
-        }
+        // Both admitted formats use manifest lists. A new metadata layout
+        // must supply its own pinned task inventory at this boundary.
+        let plan = match md.format_version {
+            FormatVersion::V2 | FormatVersion::V3 => crate::scan::plan_snapshot(
+                md,
+                snapshot,
+                Some(schema),
+                Some(&self.s3),
+                predicate,
+                Some(&self.root),
+            ),
+        }?;
+        plan.validate_scoped_content(md.format_version, &self.root)?;
         let schema = schema.clone();
+        let format_version = md.format_version;
         Ok(BoundSnapshotPlan {
+            format_version,
             plan,
             s3: self.s3,
             schema,
@@ -520,30 +548,82 @@ impl ReadBinding {
         )?;
 
         let mut root = self.root.clone();
-        if let Some(ReadInterrupt::Token(token)) = interrupt {
-            root.cancellation = Some(token);
-        }
+        root.interrupt = interrupt;
         let (io, key) = root.open(&metadata_location, &s3)?;
-        let metadata =
-            fetch_metadata_bounded(&io, &key, SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE)?;
+        let bytes = fetch_metadata_bytes_bounded(
+            &io,
+            &key,
+            SCOPED_METADATA_BYTES,
+            SCOPED_METADATA_DEADLINE,
+        )?;
+        let metadata = parse_published_metadata(&bytes)?;
         if metadata.table_uuid != self.table_uuid || metadata.location != self.root.uri {
             return Err(ReadError(
                 PgDatalakeReadStatus::ReadChangedBinding,
                 "catalog table UUID or location differs from the enrolled binding".into(),
             ));
         }
-        if metadata.format_version != FormatVersion::V2 {
-            return Err(ReadError::unsupported(
-                "bound reads currently require Iceberg v2",
-            ));
-        }
         Ok(BoundReadObservation { root, metadata, s3 })
     }
+}
+
+/// Supported formats share the typed metadata decoder on the normal path.
+/// A future format may change the remainder of the document. Inspect only
+/// its version on failure, without reinterpreting it as an older layout.
+fn parse_published_metadata(bytes: &[u8]) -> Result<TableMetadata, ReadError> {
+    #[derive(serde::Deserialize)]
+    struct VersionTag {
+        #[serde(rename = "format-version")]
+        version: u32,
+    }
+    serde_json::from_slice(bytes).map_err(|_| {
+        if let Ok(tag) = serde_json::from_slice::<VersionTag>(bytes) {
+            if FormatVersion::from_number(tag.version).is_none() {
+                return ReadError::unsupported(format!(
+                    "unsupported Iceberg table format-version {}",
+                    tag.version
+                ));
+            }
+        }
+        ReadError::from(StorageError::Decode("invalid scoped metadata JSON".into()))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v3_rejects_unimplemented_schema_semantics_before_manifest_io() {
+        use serde_json::json;
+
+        let field = json!({"id": 7, "name": "score", "type": "long", "required": false});
+        for (key, value) in [
+            ("initial-default", json!(42)),
+            ("id", json!(2_147_483_540_i64)),
+            ("type", json!("variant")),
+        ] {
+            let mut field = field.clone();
+            field[key] = value;
+            let metadata: TableMetadata = serde_json::from_value(json!({
+                "format-version": 3, "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+                "location": "s3://warehouse/ns/events",
+                "schemas": [{"schema-id": 0, "type": "struct", "fields": [field]}],
+                "current-schema-id": 0,
+                "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1, "schema-id": 0,
+                               "manifest-list": "s3://warehouse/ns/events/list.avro"}]
+            }))
+            .unwrap();
+            let result = snapshot_schema(&metadata, &metadata.snapshots[0]);
+            assert!(
+                matches!(
+                    result,
+                    Err(ReadError(PgDatalakeReadStatus::ReadUnsupported, _))
+                ),
+                "{key}: {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn catalog_refusals_preserve_their_outcomes_without_storage_access() {
