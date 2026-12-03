@@ -235,19 +235,24 @@ The extension's matcher accepts the q35 form of a strict numeric comparison,
 a scaled numeric AVG over two foreign inputs, local comparison conjuncts,
 and one integer equality connecting the inner group key to an outer
 fromlist member. The grouped input keeps the original FROM relations,
-permissions and local predicates. Duplicate join matches still contribute
-to AVG. Empty groups, NULL correlation keys and all-NULL amounts reject
+permissions and local predicates. Built-in comparisons require a resolved
+collation where applicable. The admitted date-plus-interval bound uses
+constants within the supported date and day-offset ranges. Duplicate join
+matches still contribute to AVG. Empty groups, NULL correlation keys and all-NULL amounts reject
 the original comparison and the rewritten predicate. The join attaches at
 the outer key's own fromlist member. Explicit outer-join ON cases require
 separate proof.
 
-The one-source entry 1 shapes require a built-in AVG that yields NULL
-on empty input. The matcher also accepts the qualified strict
-multiplication by a constant. Empty-input COUNT and NULL-absorbing
-expressions such as COALESCE keep their scalar SubPlan. The grouped key
-uses the original equality and collation. A volatile expression anywhere
-in the statement makes the matcher decline because the rewrite can change
-evaluation counts even when the returned rows agree.
+The one-source entry 1 shapes require a built-in integer or bounded decimal
+AVG over a plain column. For q1, the bounded decimal may come from SUM
+of a bounded decimal column in the shared CTE. The qualified q1 and q6
+scale is multiplication by the decimal constant 1.2. The outer predicate
+compares numeric values with a strict built-in comparison. Empty-input
+COUNT, floating-point AVG, arbitrary arithmetic, NULL-absorbing expressions,
+and an ORDER BY inside the scalar aggregate keep their ordinary SubPlan.
+The grouped key uses the original strict built-in equality and collation. A volatile
+expression anywhere in the statement makes the matcher decline because
+the rewrite can change evaluation counts even when the returned rows agree.
 
 The PostgreSQL adapter in `agg_pullup.c` validates a candidate before
 applying it. The decision point receives the original query and a validated

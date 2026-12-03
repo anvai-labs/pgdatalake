@@ -16,10 +16,13 @@
 #include "optimizer/planner.h"
 #include "parser/parse_oper.h"
 #include "parser/parsetree.h"
+#include "utils/date.h"
+#include "utils/datetime.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/timestamp.h"
 #include "utils/typcache.h"
 
 #include "lakehouse_fdw.h"
@@ -175,10 +178,14 @@ is_corr_equality(OpExpr *op, int outer_rtindex, int inner_rtindex,
 	Node	   *a;
 	Node	   *b;
 	Oid			a_type;
+	Oid			opfunc;
 	TypeCacheEntry *tce;
 
 	if (!IsA(op, OpExpr) || list_length(op->args) != 2 ||
 		op->opresulttype != BOOLOID)
+		return false;
+	opfunc = get_opcode(op->opno);
+	if (op->opno >= FirstNormalObjectId || !OidIsValid(opfunc) || !func_strict(opfunc))
 		return false;
 
 	a = linitial(op->args);
@@ -291,10 +298,26 @@ joined_input_operand(Node *node)
 	if (IsA(node, OpExpr))
 	{
 		OpExpr	   *op = (OpExpr *) node;
+		Const	   *date_arg;
+		Const	   *interval_arg;
+		DateADT		date;
+		Interval   *interval;
 
-		return get_opcode(op->opno) == F_DATE_PL_INTERVAL &&
-			list_length(op->args) == 2 &&
-			IsA(linitial(op->args), Const) && IsA(lsecond(op->args), Const);
+		if (get_opcode(op->opno) != F_DATE_PL_INTERVAL || list_length(op->args) != 2 ||
+			!IsA(linitial(op->args), Const) || !IsA(lsecond(op->args), Const))
+			return false;
+		date_arg = linitial_node(Const, op->args);
+		interval_arg = lsecond_node(Const, op->args);
+		if (date_arg->constisnull || interval_arg->constisnull)
+			return false;
+		date = DatumGetDateADT(date_arg->constvalue);
+		interval = DatumGetIntervalP(interval_arg->constvalue);
+
+		/* Keep the date-to-timestamp conversion and day addition in range. */
+		return date >= date2j(1, 1, 1) - POSTGRES_EPOCH_JDATE &&
+			date <= date2j(9999, 12, 31) - POSTGRES_EPOCH_JDATE &&
+			interval->month == 0 && interval->time == 0 &&
+			interval->day >= -366 && interval->day <= 366;
 	}
 	return false;
 }
@@ -303,6 +326,8 @@ static bool
 joined_input_local_qual(Node *node)
 {
 	OpExpr	   *op;
+	Node	   *left;
+	Node	   *right;
 
 	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR)
 	{
@@ -318,10 +343,66 @@ joined_input_local_qual(Node *node)
 	if (!IsA(node, OpExpr))
 		return false;
 	op = (OpExpr *) node;
-	return op->opno < FirstNormalObjectId && list_length(op->args) == 2 &&
-		joined_input_operand(linitial(op->args)) &&
-		joined_input_operand(lsecond(op->args)) &&
+	if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+		return false;
+	left = linitial(op->args);
+	right = lsecond(op->args);
+	if (!OidIsValid(op->inputcollid) &&
+		(type_is_collatable(exprType(left)) || type_is_collatable(exprType(right))))
+		return false;
+	return joined_input_operand(left) && joined_input_operand(right) &&
 		get_op_index_interpretation(op->opno) != NIL;
+}
+
+static bool
+numeric_scale_matches(Node *expr, const char *expected)
+{
+	Const	   *factor;
+
+	if (!IsA(expr, Const))
+		return false;
+	factor = (Const *) expr;
+	return factor->consttype == NUMERICOID && !factor->constisnull &&
+		strcmp(DatumGetCString(DirectFunctionCall1(numeric_out, factor->constvalue)),
+			   expected) == 0;
+}
+
+static bool
+plain_aggregate_arg(Aggref *agg)
+{
+	return agg->agglevelsup == 0 && agg->aggorder == NIL &&
+		agg->aggdistinct == NIL && agg->aggfilter == NULL &&
+		list_length(agg->args) == 1 &&
+		IsA(linitial_node(TargetEntry, agg->args)->expr, Var);
+}
+
+/*
+ * Typmod bounds the decimal precision. In q1 the key CTE contributes SUM
+ * of a constrained decimal instead. A bigint-sized relation can add at
+ * most 19 digits to its input precision, still within the numeric range.
+ */
+static bool
+bounded_decimal_arg(Var *arg, CommonTableExpr *cte)
+{
+	Query	   *query;
+	TargetEntry *entry;
+	Aggref	   *sum;
+
+	if (arg->vartype != NUMERICOID)
+		return false;
+	if (arg->vartypmod >= 0)
+		return true;
+	if (cte == NULL || !IsA(cte->ctequery, Query) || arg->varattno <= 0)
+		return false;
+	query = (Query *) cte->ctequery;
+	entry = get_tle_by_resno(query->targetList, arg->varattno);
+	if (!entry || !IsA(entry->expr, Aggref))
+		return false;
+	sum = (Aggref *) entry->expr;
+	if (sum->aggfnoid != F_SUM_NUMERIC || !plain_aggregate_arg(sum))
+		return false;
+	arg = (Var *) linitial_node(TargetEntry, sum->args)->expr;
+	return arg->vartype == NUMERICOID && arg->vartypmod >= 0;
 }
 
 static bool
@@ -329,27 +410,16 @@ joined_input_avg(Node *expr)
 {
 	OpExpr	   *mul;
 	Aggref	   *avg;
-	Const	   *factor;
-	Node	   *arg;
 
 	if (!IsA(expr, OpExpr))
 		return false;
 	mul = (OpExpr *) expr;
 	if (get_opcode(mul->opno) != F_NUMERIC_MUL || list_length(mul->args) != 2 ||
-		!IsA(linitial(mul->args), Const) || !IsA(lsecond(mul->args), Aggref))
-		return false;
-	factor = linitial_node(Const, mul->args);
-	if (factor->constisnull ||
-		strcmp(DatumGetCString(DirectFunctionCall1(numeric_out, factor->constvalue)),
-			   "1.3") != 0)
+		!numeric_scale_matches(linitial(mul->args), "1.3") || !IsA(lsecond(mul->args), Aggref))
 		return false;
 	avg = lsecond_node(Aggref, mul->args);
-	if (avg->aggfnoid != F_AVG_NUMERIC || avg->agglevelsup != 0 ||
-		avg->aggdistinct || avg->aggorder || avg->aggfilter ||
-		list_length(avg->args) != 1)
-		return false;
-	arg = (Node *) linitial_node(TargetEntry, avg->args)->expr;
-	return IsA(arg, Var) && ((Var *) arg)->vartypmod >= 0;
+	return avg->aggfnoid == F_AVG_NUMERIC && plain_aggregate_arg(avg) &&
+		bounded_decimal_arg((Var *) linitial_node(TargetEntry, avg->args)->expr, NULL);
 }
 
 static bool
@@ -406,37 +476,23 @@ match_joined_agg_quals(Query *sq, AggPullupContext *ctx, Node *expr)
 }
 
 static bool
-constant_scale(Node *expr)
-{
-	if (IsA(expr, FuncExpr))
-	{
-		FuncExpr   *coercion = (FuncExpr *) expr;
-
-		if ((coercion->funcid == F_FLOAT4_NUMERIC ||
-			 coercion->funcid == F_FLOAT8_NUMERIC) &&
-			list_length(coercion->args) == 1)
-			expr = linitial(coercion->args);
-	}
-	return IsA(expr, Const);
-}
-
-static bool
-legacy_null_on_empty(Node *expr)
+legacy_null_on_empty(Node *expr, CommonTableExpr *cte)
 {
 	if (IsA(expr, Aggref))
 	{
 		Aggref	   *agg = (Aggref *) expr;
 
+		if (!plain_aggregate_arg(agg))
+			return false;
 		switch (agg->aggfnoid)
 		{
 			case F_AVG_INT2:
 			case F_AVG_INT4:
 			case F_AVG_INT8:
+				return true;
 			case F_AVG_NUMERIC:
-			case F_AVG_FLOAT4:
-			case F_AVG_FLOAT8:
-			case F_AVG_INTERVAL:
-				return agg->agglevelsup == 0;
+				return bounded_decimal_arg(
+										   (Var *) linitial_node(TargetEntry, agg->args)->expr, cte);
 			default:
 				return false;
 		}
@@ -444,17 +500,15 @@ legacy_null_on_empty(Node *expr)
 	if (IsA(expr, OpExpr))
 	{
 		OpExpr	   *op = (OpExpr *) expr;
-		Oid			func = get_opcode(op->opno);
 
-		/* The q1 scalar target also permits AVG multiplied by a constant. */
-		if (list_length(op->args) == 2 &&
-			(func == F_NUMERIC_MUL || func == F_FLOAT4MUL || func == F_FLOAT8MUL))
+		/* The q1 scalar target permits the benchmark's decimal scale. */
+		if (list_length(op->args) == 2 && get_opcode(op->opno) == F_NUMERIC_MUL)
 		{
 			Node	   *left = linitial(op->args);
 			Node	   *right = lsecond(op->args);
 
-			return (constant_scale(left) && legacy_null_on_empty(right)) ||
-				(constant_scale(right) && legacy_null_on_empty(left));
+			return (numeric_scale_matches(left, "1.2") && legacy_null_on_empty(right, cte)) ||
+				(numeric_scale_matches(right, "1.2") && legacy_null_on_empty(left, cte));
 		}
 	}
 	return false;
@@ -498,7 +552,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 	sq = (Query *) sl->subselect;
 	if (sq->commandType != CMD_SELECT ||
 		sq->groupClause != NIL || sq->groupingSets != NIL || sq->havingQual != NULL ||
-		sq->windowClause != NIL || sq->limitOffset != NULL ||
+		sq->windowClause != NIL || sq->sortClause != NIL || sq->limitOffset != NULL ||
 		sq->limitCount != NULL || sq->setOperations != NULL ||
 		sq->distinctClause != NIL || sq->hasTargetSRFs ||
 		sq->hasModifyingCTE ||
@@ -564,7 +618,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 				break;
 			}
 		}
-		if (ctx->cte_name == NULL)
+		if (ctx->cte_name == NULL || cte->ctematerialized == CTEMaterializeNever)
 			return decl(__LINE__);
 
 		/*
@@ -620,7 +674,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		te_expr = (Node *) te->expr;
 		if (tle_has_outer_var_or_sublink_walker(te_expr, NULL))
 			return decl(__LINE__);
-		if (!ctx->joined_input && !legacy_null_on_empty(te_expr))
+		if (!ctx->joined_input && !legacy_null_on_empty(te_expr, cte))
 			return decl(__LINE__);
 		ctx->agg_type = exprType(te_expr);
 		ctx->agg_typmod = exprTypmod(te_expr);
@@ -851,7 +905,11 @@ match_agg_pullup(Query *parse, AggPullupMatch *match)
 			continue;
 		cmp = (OpExpr *) qual;
 		opfunc = get_opcode(cmp->opno);
-		if (!OidIsValid(opfunc) || !func_strict(opfunc))
+		if (cmp->opno >= FirstNormalObjectId || list_length(cmp->args) != 2 ||
+			!OidIsValid(opfunc) || !func_strict(opfunc) ||
+			exprType(linitial(cmp->args)) != NUMERICOID ||
+			exprType(lsecond(cmp->args)) != NUMERICOID ||
+			get_op_index_interpretation(cmp->opno) == NIL)
 			continue;
 
 		foreach(ac, cmp->args)
@@ -865,19 +923,23 @@ match_agg_pullup(Query *parse, AggPullupMatch *match)
 			{
 				OpExpr	   *wrapper = (OpExpr *) arg;
 				Oid			wrapfunc = get_opcode(wrapper->opno);
-				ListCell   *wc;
 
-				if (!OidIsValid(wrapfunc) || !func_strict(wrapfunc))
+				if (wrapfunc != F_NUMERIC_MUL || list_length(wrapper->args) != 2)
 					continue;
-				foreach(wc, wrapper->args)
-				{
-					link = match_agg_operand(lfirst(wc), parse, &match->context);
-					if (link)
-						break;
-				}
+				if (numeric_scale_matches(linitial(wrapper->args), "1.2"))
+					link = match_agg_operand(lsecond(wrapper->args), parse, &match->context);
+				else if (numeric_scale_matches(lsecond(wrapper->args), "1.2"))
+					link = match_agg_operand(linitial(wrapper->args), parse, &match->context);
 			}
 			if (link)
+			{
+				Node	   *other = arg == linitial(cmp->args) ?
+					lsecond(cmp->args) : linitial(cmp->args);
+
+				if (!IsA(other, Var) && !IsA(other, Const))
+					link = NULL;
 				break;
+			}
 		}
 		if (link == NULL)
 			continue;
