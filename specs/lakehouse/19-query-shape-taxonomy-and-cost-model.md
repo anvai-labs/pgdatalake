@@ -512,8 +512,12 @@ The q35 canary compares the two available plans in one read-only backend at
 identical table pins. It verifies eligible plan shapes before timing and
 compares every result against an independently supplied row count and
 multiset digest. The order alternates. A separate analyzed plan records
-actual loops without adding its execution to the timed samples. The
-receipt captures effective planner and reader settings, source and package
+actual loops without adding its execution to the timed samples. In both
+plans the inner AVG must consume the pinned `catalog_sales` and `date_dim`
+scans. Qualification accepts the grouped aggregate with or without the
+planner's wrapper alias. It retains plans that fail this check for diagnosis.
+The receipt captures effective planner and reader settings, local table
+estimates and visible join/filter column statistics, source and package
 identifiers, and logical storage operation counts when the package exposes
 them. A timeout, result mismatch or unexpected plan disqualifies the pair.
 A passing canary provides evidence for q35 at the recorded settings. The
@@ -662,3 +666,9 @@ and retained them by relation OID for the backend lifetime. The
 estimates to operators and removed the relation-only cache. Rebaseline
 written performance receipts with the effective estimates and cache
 scope recorded.
+
+On 2026-12-03, #141 and the paired q35 canary changed the dependency on
+registry entry 2 for L1. Entry 1 already has two comparable variants (the
+ordinary correlated plan and the grouped rewrite), so entry 2 is required
+only to rank family-B alternatives. The labeled-sweep and cross-profile
+gates still apply to a fitted selector.

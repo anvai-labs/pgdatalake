@@ -227,6 +227,26 @@ def collect_pullup_statistics(cur, schema):
     return tables
 
 
+def plan_nodes(node):
+    yield node
+    for child in node.get("Plans", ()):
+        yield from plan_nodes(child)
+
+
+def q35_inner_average(node):
+    if node.get("Node Type") != "Aggregate":
+        return False
+    scans = [child for child in plan_nodes(node) if child.get("Node Type") == "Foreign Scan"]
+    if sorted(scan.get("Relation Name", "") for scan in scans) != ["catalog_sales", "date_dim"]:
+        return False
+    sales = next(scan for scan in scans if scan["Relation Name"] == "catalog_sales")
+    alias = sales.get("Alias", "catalog_sales")
+    # VERBOSE prints the alias of the actual sales scan, even when the wrapper is pruned.
+    grouped_keys = node.get("Group Key", [])
+    return (grouped_keys in ([], [f"{alias}.cs_item_sk"])
+            and any(f"avg({alias}.cs_ext_discount_amt)" in value for value in node.get("Output", ())))
+
+
 def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin):
     """Collect paired q35 observations. The caller holds the preflight transaction."""
     def set_mode(mode):
@@ -241,22 +261,14 @@ def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, cap
         cur.execute(f"EXPLAIN ({options}COSTS, SETTINGS, VERBOSE, FORMAT JSON) " + query)
         (plan,) = cur.fetchone()
         arm["analyzed_plan" if analyze else "plan"] = plan
-        pending = [plan[0]["Plan"]]
-        grouped = False
-        subplan = False
-        while pending:
-            node = pending.pop()
-            # PostgreSQL may remove the Subquery Scan alias and retain its aggregate.
-            group_keys = node.get("Group Key", ())
-            grouped |= (node.get("Node Type") == "Aggregate"
-                        and len(group_keys) == 1
-                        and group_keys[0].rsplit(".", 1)[-1] == "cs_item_sk")
-            subplan |= node.get("Parent Relationship") == "SubPlan"
-            pending.extend(node.get("Plans", ()))
-        if mode == "on" and (not grouped or subplan):
-            raise ValueError("q35 pullup on: expected the grouped aggregate without a SubPlan")
-        if mode == "off" and (grouped or not subplan):
-            raise ValueError("q35 pullup off: expected the correlated SubPlan")
+        nodes = list(plan_nodes(plan[0]["Plan"]))
+        subplans = [node for node in nodes if node.get("Parent Relationship") == "SubPlan"]
+        grouped = [node for node in nodes if node.get("Group Key")
+                   and node.get("Partial Mode") != "Partial" and q35_inner_average(node)]
+        if mode == "on" and (len(grouped) != 1 or subplans):
+            raise ValueError("q35 pullup on: expected the grouped aggregate over both inputs without a SubPlan")
+        if mode == "off" and (grouped or len(subplans) != 1 or not q35_inner_average(subplans[0])):
+            raise ValueError("q35 pullup off: expected the correlated SubPlan over both inputs")
 
     record.update(status="FAIL", arms={mode: {"samples": []} for mode in ("off", "on")},
                   origin_counters="storage_operations" if capture_origin else "unavailable")

@@ -197,9 +197,10 @@ class PinnedReceiptTest(unittest.TestCase):
 
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
-            def __init__(self, same_plan=False, late_mismatch=False):
+            def __init__(self, same_plan=False, late_mismatch=False, missing_join=None):
                 self.same_plan = same_plan
                 self.late_mismatch = late_mismatch
+                self.missing_join = missing_join
                 self.mode = None
                 self.modes = []
                 self.origin_resets = 0
@@ -217,10 +218,18 @@ class PinnedReceiptTest(unittest.TestCase):
                     plan = (self.mode if not self.same_plan else "off")
                     if self.late_mismatch and "ANALYZE" in self.query and self.mode == "on":
                         plan = "off"
-                    node = {"Node Type": "Aggregate", "Group Key": ["catalog_sales_1.cs_item_sk"]}
-                    if plan == "off":
-                        node = {"Node Type": "Aggregate", "Parent Relationship": "SubPlan"}
-                    return ([{"Plan": {"Plans": [node]}}],)
+                    inputs = [{"Node Type": "Foreign Scan", "Relation Name": "catalog_sales",
+                               "Alias": "sales_inner"}]
+                    date = {"Node Type": "Foreign Scan", "Relation Name": "date_dim"}
+                    if plan != self.missing_join:
+                        inputs.append(date)
+                    node = {"Node Type": "Aggregate", "Plans": inputs,
+                            "Output": ["(1.3 * avg(sales_inner.cs_ext_discount_amt))"]}
+                    if plan == "on":
+                        node["Group Key"] = ["sales_inner.cs_item_sk"]
+                    else:
+                        node["Parent Relationship"] = "SubPlan"
+                    return ([{"Plan": {"Plans": [date, node]}}],)
                 if "pg_backend_pid()" in self.query:
                     return (42, self.mode)
                 if "origin_stats()" in self.query:
@@ -245,6 +254,13 @@ class PinnedReceiptTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected the grouped aggregate"):
                 collect_pullup_samples(cur, "SELECT 1", {}, 1, False, {}, capture_origin=True)
             self.assertEqual(run.call_count, 0)
+
+        with patch("pinned_receipt.attempt", return_value=sample) as run:
+            for mode in ("off", "on"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, f"pullup {mode}"):
+                    collect_pullup_samples(Cursor(missing_join=mode), "SELECT 1", {}, 1, False,
+                                           {}, capture_origin=False)
+            run.assert_not_called()
 
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
             cur = Cursor()
