@@ -171,6 +171,14 @@ def prepare_scale(root, source_files, reason, count, packing, manifest_digest):
     return report
 
 
+def literal_paths(paths):
+    # DuckDB expands glob patterns even in an explicit read_parquet file list.
+    names = [str(path.absolute()) for path in paths]
+    require(all(not any(char in name for char in "*?[]") for name in names),
+            "DuckDB requires literal Parquet paths without glob characters")
+    return names
+
+
 def source_reference(db, paths):
     terms = []
     for lo, hi, _ in BUCKETS:
@@ -179,8 +187,8 @@ def source_reference(db, paths):
             terms.append(f"count({field}) FILTER (WHERE {condition})")
             if field != "*":
                 terms.append(f"sum({field}) FILTER (WHERE {condition})")
-    statement = "SELECT " + ",".join(terms) + " FROM read_parquet(?)"
-    buckets = db.execute(statement, [[str(path) for path in paths]]).fetchone()
+    statement = "SELECT " + ",".join(terms) + " FROM read_parquet(?, hive_partitioning=false)"
+    buckets = db.execute(statement, [literal_paths(paths)]).fetchone()
     values = []
     for index, (_, _, threshold) in enumerate(BUCKETS):
         count, price_n, price_sum, profit_n, profit_sum = buckets[5*index:5*index+5]
@@ -194,8 +202,8 @@ def sql_string(value):
 
 
 def bind(db, table, paths):
-    file_list = "[" + ",".join(sql_string(path) for path in paths) + "]"
-    db.execute(f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet({file_list})")
+    file_list = "[" + ",".join(sql_string(path) for path in literal_paths(paths)) + "]"
+    db.execute(f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet({file_list}, hive_partitioning=false)")
 
 
 def bench_scale(db, root, scale, source, reason, manifest_digest, oracle, query, pairs, directory):

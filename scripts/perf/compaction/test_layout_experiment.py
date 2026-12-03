@@ -11,7 +11,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from layout_experiment import HERE
+from layout_experiment import HERE, bind, source_reference
 
 
 def file_entry(path):
@@ -20,6 +20,39 @@ def file_entry(path):
 
 
 class LayoutControlTest(unittest.TestCase):
+    def test_duckdb_requires_literal_verified_file_paths(self):
+        import duckdb
+
+        with TemporaryDirectory() as scratch, duckdb.connect() as db:
+            root = Path(scratch)
+            verified = root / "trial[1]" / "data.parquet"
+            sibling = root / "trial1" / "data.parquet"
+            for path, value in ((verified, 18), (sibling, 6)):
+                path.parent.mkdir()
+                pq.write_table(pa.table({"ss_quantity": [1], "ss_ext_list_price": [value],
+                                         "ss_net_profit": [value]}), path)
+            # DuckDB can expand a pathname even when passed in a list of one.
+            with self.assertRaisesRegex(ValueError, "literal"):
+                bind(db, "store_sales", [verified])
+            with self.assertRaisesRegex(ValueError, "literal"):
+                source_reference(db, [verified])
+            bind(db, "store_sales", [sibling])
+            self.assertEqual(db.execute("SELECT ss_net_profit FROM store_sales").fetchall(), [(6,)])
+
+    def test_parent_partition_names_cannot_override_verified_columns(self):
+        import duckdb
+        from fractions import Fraction
+
+        with TemporaryDirectory() as scratch, duckdb.connect() as db:
+            path = Path(scratch) / "ss_quantity=13" / "data.parquet"
+            path.parent.mkdir()
+            pq.write_table(pa.table({"ss_quantity": [42, 17], "ss_ext_list_price": [4, 9],
+                                     "ss_net_profit": [100, 30]}), path)
+            bind(db, "store_sales", [path])
+            self.assertEqual(db.execute("SELECT ss_quantity FROM store_sales ORDER BY 1").fetchall(),
+                             [(17,), (42,)])
+            self.assertEqual(source_reference(db, [path]), [Fraction(30), None, Fraction(100), None, None])
+
     def test_prepare_measure_and_input_refusals_with_optimization(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
