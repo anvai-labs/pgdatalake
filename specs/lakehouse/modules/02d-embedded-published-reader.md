@@ -1,7 +1,8 @@
 # Embedded published Iceberg reader
 
-This is a proposed in-process interface for one authorized, serial scan of a
-published Iceberg snapshot. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).
+The public Rust interface opens one authorized, serial scan of a published
+Iceberg snapshot. The work packages below identify the supported Rust profile
+and the pending host integrations. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).
 Use [the shared identities](00-integration-contracts.md), [field binding and deletes](02-iceberg-reader.md)
 and [range delivery](02c-parquet-range-delivery.md). The first implementation stays in the
 current crate. The pin, authorization and result must have the same meaning to every host.
@@ -38,7 +39,7 @@ physical identities needs a mapping to original row groups or a plan that preser
 them. Keep unsupported identity-bearing plans closed. Use the existing per-handle
 storage cache, validated ranges, projection and default-off growth settings.
 
-The proposed first external adapter pulls one batch at a time. Allow one in-flight
+The Rust adapter pulls one batch at a time. Allow one in-flight
 pull per stream. A returned array may outlive the cursor, so charge its retained
 buffers until release. On budget exhaustion, return a documented resource error
 or apply cancellable backpressure before the next pull. Stream close must never
@@ -112,8 +113,9 @@ A subsequent row or batch advance repeats the diagnostic without decoding or
 contacting storage again. PostgreSQL keeps its existing status codes and catches
 unexpected panics at the C ABI. Its borrowed views expire on the next advance.
 Rust source callers of `ParquetRows::next` must now handle
-`Result<bool, StorageError>`; `Ok(false)` is EOF. The external owned-stream API
-and the C Stream export are still proposed.
+`Result<bool, StorageError>`; `Ok(false)` is EOF. The external Rust host uses
+the owned stream described below. The Python adapter still needs the Arrow
+C Stream export and an independent release-callback test.
 
 The ordinary two-group fixture returns the first 1,024 rows, then exercises a
 denied range and a corrupt second group separately. Early close after the prefix
@@ -138,8 +140,8 @@ Repeated advances return the terminal error and issue zero further reads.
 
 This contract is for Rust read operations. PostgreSQL retains the existing
 row/batch ABI and its interrupt checkpoint. The bounded catalog/metadata path
-has its own admission status contract. Provider qualification and the public
-error surface for an external host remain separate gates. A rebuilt stock PG19
+has its own admission status contract. The public Rust stream exposes typed
+admission and read errors. Each provider profile needs separate qualification. A rebuilt stock PG19
 extension canceled a held ordinary body and a held coalesced body at Lakekeeper
 pin `399828466134676865`. Each returned SQLSTATE `57014`. A fresh query on the
 same backend returned [10,20,20,30], with the same multiplicities as Trino.
@@ -165,14 +167,85 @@ in the masked batch. The signed requests show one eager delete-file read and
 zero requests for the later data task.
 Provider denial and unavailable pin controls remain at admission.
 
-**Next integration seam.** Build the internal owned stream over that task
-inventory. Resolve ordered transport field IDs against the admitted schema,
-pull data tasks on demand and compact visible rows using the existing delete
-and selection logic. The host evaluates the residual on the transport schema.
-For an empty projection, retain the visible row count in a zero-column batch.
-Hold batch A, advance to B, drop the stream and read A again. Charge retained
-buffers until the final owner releases them. Qualify stream cancellation and
-close separately before exposing a Rust crate or Arrow C Stream adapter.
+### Owned visible batches in Rust
+
+The `pgdatalake_core::published_reader` module is the first synchronous host
+of the admitted task opener. A trusted host constructs `PublishedTable` with
+its expected UUID, approved catalog and storage endpoints, signing region and S3 table root.
+Each `open` takes the caller's mapped static S3 credentials, namespace, table, exact
+snapshot ID and a `VisibleScanRequest`. The API never accepts data-file URLs.
+It uses the same Iceberg v2 enrollment, schema-evolution checks and scoped
+delete handling as the FDW. The grant in this profile covers the enrolled
+table and the requested retained snapshot. A branch-scoped or provider-filtered
+grant requires a host that proves those additional restrictions. A retained
+snapshot with zero tasks yields an empty stream. An absent snapshot ID
+returns the pin-unavailable error. A fresh open resolves the binding again. Execute
+blocking opens and pulls on a dedicated synchronous worker outside an entered
+Tokio runtime. Scheduling and multi-tenant admission belong to the host.
+
+* **Schema and visibility.** `schema()` is available before the first data-file
+  read and on an empty pin. Provide the complete ordered transport projection.
+  The first profile supports Boolean, Int32, Int64 and UTF-8 fields. Each Arrow
+  field carries the pinned name, requiredness and `PARQUET:field_id`. Repeated
+  IDs share a compact array. A zero-column batch preserves its visible row
+  count. The host requests its residual inputs, evaluates the full predicate
+  and projects away any hidden host fields. The decoder privately reads
+  additional equality keys. When a migrated table declares an Iceberg name
+  mapping, this profile requires physical field IDs on data and equality-delete
+  columns. An ID-less file is refused before it can contribute rows or delete
+  keys. Unmapped stable files retain the shared reader's documented name
+  fallback. For each scoped snapshot, the reader takes the union of live
+  manifest entries. A historical `DELETED` entry cannot suppress a later
+  live entry for the same file. The scoped v2 profile checks that every
+  retained data and delete task declares Parquet before it opens those
+  objects, including for an empty projection. Floating-point equality-delete keys are
+  refused even when the output projection omits them. An already pruned
+  plan is ineligible for this version of the stream.
+* **Ownership.** Each pull opens data tasks as needed and visits physical batches
+  in order. Compute the existing delete selection once, then build compact
+  arrays containing just the live values. Values underlying nulls and deleted
+  rows are excluded from returned data buffers. Strings use checked 32-bit
+  output offsets. Compaction deliberately copies the first implementation's
+  output. PostgreSQL retains its borrowed views and existing executor path.
+* **Resources.** Choose positive `max_outstanding_batches` and a retained
+  Arrow byte budget. A shallow clone of a nonempty payload, including just a
+  sliced data or validity buffer, retains the entire batch's reservation
+  across advance and close. For zero-column results the wrapper carries the
+  batch slot. A raw zero-column Arrow clone holds only schema and row count.
+  A full slot budget returns a terminal resource error before another data
+  pull, including a pull needed to discover EOF. Byte admission uses the
+  actual newly compacted buffer capacities before delivery. Decoder scratch,
+  temporary materialization, eagerly loaded delete state, schema metadata and
+  engine/operator allocations require separate host limits. Stream `stats()`
+  reports current batches and backing bytes, peak backing bytes and cumulative
+  initialized buffer lengths delivered. Those counters measure compact output
+  and exclude intermediate allocations and network bytes.
+* **Cancellation and errors.** The request carries a cloneable, per-open
+  `ReadCancellation`. Cancel from another thread or between pulls. The token
+  is checked during provider waits, between physical batches and before output
+  publication. During admission a whole delete object is fetched first.
+  The native reader then alternates Arrow batch decoding and delete-membership
+  construction, checking cancellation before each batch and at EOF. Finishing
+  the current batch and releasing accumulated membership take time. A typed
+  error ends the stream, drops the active reader and prepared plan, and all
+  later pulls repeat the error without I/O. Previously delivered output keeps
+  its owner. Clean EOF is sticky. To retry, establish a new authorized open.
+  Growth defaults to `off`; a host can request the shared `auto` or `on`
+  policy explicitly. Owned-output storage accounting is independent of
+  Parquet read-ahead and PostgreSQL `work_mem`.
+
+The signed regression holds a later data response while another thread
+cancels the stream. It also holds individual admission-stage requests and
+checks that no data is delivered. Retention tests keep one small Arrow slice
+after all other owners have gone and verify that release returns the original
+batch reservation. External hosts must verify their own release semantics.
+
+**Next integration seam.** Python can adapt this stream to Arrow C Stream.
+Its release callbacks must keep the Rust buffer owners alive. The downstream
+Rust engine can adapt split scheduling and residual evaluation once it proves
+compatible Arrow type identity and a bounded blocking-worker design. Each
+adapter must test backpressure, retained batches, cancellation and exact
+visible bags. The managed overlay still requires its independent MVCC proof.
 
 ### Composing the reader with an external execution engine
 
@@ -184,7 +257,7 @@ At downstream revision `8c6790165d02269f8b27ece9096f57fdffaefbc3`, ProximaDB alr
 | OLTP point read at an explicit lake snapshot | A host with an exact pinned capability can read the published base through E3. It can request conservative first-batch behavior through [the window policy](02e-read-window-policy.md). A probe may still scan multiple physical batches to find its first visible row. | Cancel after one visible row under the caller’s pin, then repeat with a deleted or filtered prefix; verify bytes, multiplicity and pin. |
 | Transactional read following a local write | The engine owning the transaction supplies isolation, commit/rollback, and any overlay reconciliation. Module 03 owns PostgreSQL's certified managed cut. A downstream OLTP engine needs its own commit horizon and visibility proof before combining its writes with the published base. | Two sessions at different horizons, a pending append and a rollback must produce the specified old/new bags without leaking a row to a published-only reader. Until an adapter passes its own test, expose only the explicit published snapshot through this seam. |
 
-Order the integration by the shared dependencies. First qualify the requested window policy at the physical reader. Next bind an admitted immutable file plan to an independently cancellable owned stream (E3). Then the Python and downstream native adapters can implement their own backpressure and ownership tests against the same vector in parallel. The managed adapter depends on the certified visibility cut as well as E3. Publish a standalone library or a downstream performance claim after an independent host exercises that exact contract.
+Order the integration by the shared dependencies. First qualify the requested window policy at the physical reader. The admitted immutable file plan now feeds the independently cancellable owned stream (E3). The Python and downstream native adapters can implement their own backpressure and ownership tests against the same vector in parallel. The managed adapter depends on the certified visibility cut as well as E3. Publish a standalone library or a downstream performance claim after an independent host exercises that exact contract.
 
 ## Portable oracle and handoff
 
@@ -223,8 +296,9 @@ The receipt prints the pin, scores and FDW catalog request count. With
 `--trino`, Trino reads the same canonical objects through that catalog. The
 stock CI lane compares both engines, the fork lane runs the PostgreSQL cases,
 and both run the generation control.
-Qualifying hosted catalog authorization, managed overlays or an external
-owned-batch interface requires their own runs.
+The stock fixture also checks the Rust owned-batch host. Hosted catalog
+authorization, managed overlays, and downstream language adapters have
+separate qualification gates.
 
 For a separate implementation, materialize the vector once with
 `python3 src/test/lakehouse/fixtures/embedded_reader_fixture.py FRESH_DIRECTORY`.
@@ -241,7 +315,11 @@ transitive dependencies, and Hadoop client API/runtime 3.4.1. Iceberg's
 generic reader applied the deletes at the pinned snapshot. The replay applied
 the residual to the transported fields using the pinned schema. It agreed with
 the expected bags and count. CI runs the Python physical check and the SQL
-replays. To repeat the Java historical-schema controls, run
+replays. The stock lane also passes `--rust-reader` pointing to the
+`published_reader_fixture` Cargo example. That separate executable imports the
+public Rust API, evaluates the two residuals, and compares its bags and
+schema with the portable oracle at both pins. Its extra case requests
+reordered and repeated field IDs. To repeat the Java historical-schema controls, run
 `embedded-reader-physical-check.py --apache-classpath "$ICEBERG_CLASSPATH"`.
 The later rename must retain the same four results. A different UUID or a
 different schema on the selected snapshot must fail before scanning.

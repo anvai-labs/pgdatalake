@@ -23,10 +23,20 @@ repeated transport columns, hidden equality keys and typed cancellation.
 Q materializes the [shared vector](modules/fixtures/embedded-reader-v1.json)
 as Iceberg v2 metadata, Avro manifests and Parquet data/delete files. Stock
 PG19 and Trino returned the four expected bags/counts at pin `9007199254740993`.
-The next E3 increment is the owned visible stream with residual transport
-fields, retention budgets and batch ownership across stream close. Python
-and downstream Rust host qualification, new managed wiring and cross-host
-performance evidence remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)
+E3 now exposes a synchronous [owned visible stream](modules/02d-embedded-published-reader.md#owned-visible-batches-in-rust)
+for ordered Boolean, Int32, Int64 and UTF-8 transport fields. Tests exercise
+buffer ownership beyond stream close, bounded retention, typed cancellation,
+residual inputs, and zero-column visible counts. The public Rust example
+matched the field schema and expected bags in ten cases across pins
+`9007199254740993` and `9007199254740995` on the local Lakekeeper fixture.
+PostgreSQL checked four cases on each pin and Trino checked the canonical pin.
+Signed controls cover scoped manifest re-addition, hidden floating-point
+equality keys, and migrated files with explicit name mappings. A multi-batch
+delete-file regression checks native cancellation during membership construction.
+The next independent work
+packages are Python Arrow C Stream release semantics and downstream native
+split scheduling. New managed wiring and cross-host performance evidence
+remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)
 for the file owners and first reds. R4 owns slot cost. Reconcile PR #109's native
 batch/planning proposal on this baseline before it changes a shared interface.
 The upstream sync has its separate integration queue.

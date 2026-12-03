@@ -214,14 +214,52 @@ static NEXT_REMOTE_CACHE_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Observe interruption on the calling thread without unwinding through Rust.
 pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
 
+/// Per-open cooperative cancellation for blocking native readers.
+#[derive(Clone, Default, Debug)]
+pub struct ReadCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ReadCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        if self.is_cancelled() {
+            Err(StorageError::ReadInterrupted)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ReadInterrupt {
+    Probe(ReadInterruptProbe),
+    Token(ReadCancellation),
+}
+
+impl ReadInterrupt {
+    fn interrupted(&self) -> bool {
+        match self {
+            Self::Probe(f) => f(),
+            Self::Token(token) => token.is_cancelled(),
+        }
+    }
+}
+
 pub(crate) async fn wait_for_read<T>(
-    probe: Option<ReadInterruptProbe>,
+    probe: Option<&ReadInterrupt>,
     request: impl Future<Output = T>,
 ) -> Result<T, StorageError> {
     let Some(interrupted) = probe else {
         return Ok(request.await);
     };
-    if interrupted() {
+    if interrupted.interrupted() {
         return Err(StorageError::ReadInterrupted);
     }
     // Poll on the caller's thread. Dropping the future ends the local
@@ -229,7 +267,7 @@ pub(crate) async fn wait_for_read<T>(
     let interrupt = async {
         loop {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            if interrupted() {
+            if interrupted.interrupted() {
                 break;
             }
         }
@@ -250,7 +288,7 @@ pub struct StorageIo {
     /// Storage cache identity. Clones share an open handle's identity.
     pub(crate) scope_id: std::sync::Arc<str>,
     store: std::sync::Arc<dyn ObjectStore>,
-    read_interrupt: Option<ReadInterruptProbe>,
+    read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
     pub(crate) read_window_growth: ReadWindowGrowth,
 }
@@ -414,15 +452,29 @@ impl StorageIo {
     }
 
     pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
-        self.read_interrupt = probe;
+        if let Some(probe) = probe {
+            self.read_interrupt = Some(ReadInterrupt::Probe(probe));
+        }
         self
+    }
+
+    pub(crate) fn with_cancellation(mut self, token: ReadCancellation) -> Self {
+        self.read_interrupt = Some(ReadInterrupt::Token(token));
+        self
+    }
+
+    pub(crate) fn native_cancellation(&self) -> Option<&ReadCancellation> {
+        match &self.read_interrupt {
+            Some(ReadInterrupt::Token(token)) => Some(token),
+            _ => None,
+        }
     }
 
     fn read<T>(
         &self,
         request: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
-        runtime().block_on(wait_for_read(self.read_interrupt, request))?
+        runtime().block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
     }
 
     fn read_object<T>(
@@ -548,7 +600,7 @@ impl StorageIo {
             ..Default::default()
         };
         origin_record(|o| o.stream_gets += 1);
-        runtime().block_on(async {
+        self.read(async {
             tokio::time::timeout(deadline, async {
                 let result = {
                     let _profile = Timer::new(|p| &mut p.stream_headers_ns);

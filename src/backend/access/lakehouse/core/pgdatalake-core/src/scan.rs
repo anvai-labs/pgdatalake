@@ -507,14 +507,10 @@ pub(crate) fn plan_snapshot(
     let mut files_before_pruning = 0usize;
     let mut files_after_pruning = 0usize;
 
-    // M2 slice 28 (COW overwrite): a file ADDED in one manifest and
-    // DELETED in a later manifest of the SAME snapshot must not be
-    // planned. DELETED entries are therefore collected across ALL
-    // manifests first (pass 1) and their paths excluded from the live
-    // set in pass 2 — an inline per-entry skip alone would resurrect
-    // overwritten files from their carrying manifest. (Iceberg file
-    // paths are unique per table, so path-keyed exclusion is exact.)
-    let mut deleted_paths = std::collections::HashSet::new();
+    // The scoped Iceberg scan takes the union of live manifest entries.
+    // Older Anvai overwrites read through the legacy path relied on a
+    // separate tombstone manifest to mask files in a carried manifest.
+    let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashSet::new);
     let mut live: Vec<(
         &crate::manifest::ManifestListEntry,
         crate::manifest::ManifestEntry,
@@ -538,9 +534,10 @@ pub(crate) fn plan_snapshot(
         let (io, key) = open_read_object(&mle.manifest_path, s3, bound_root)?;
         let bytes = crate::cache::cached_get_bytes(&io, &key)?;
         for e in parse_manifest(&bytes)? {
-            // DELETED entries are history, not data (doc 06 §2)
             if e.status == crate::manifest::ManifestEntryStatus::Deleted {
-                deleted_paths.insert(e.data_file.file_path.clone());
+                if let Some(paths) = &mut legacy_tombstones {
+                    paths.insert(e.data_file.file_path.clone());
+                }
                 continue;
             }
             // 13-review #6: data/delete file paths stay inside the root too
@@ -560,7 +557,10 @@ pub(crate) fn plan_snapshot(
         let spec = md
             .partition_spec(mle.partition_spec_id)
             .unwrap_or(&implicit_spec);
-        if deleted_paths.contains(&e.data_file.file_path) {
+        if legacy_tombstones
+            .as_ref()
+            .is_some_and(|paths| paths.contains(&e.data_file.file_path))
+        {
             continue;
         }
         if bound_root.is_some()
@@ -766,6 +766,14 @@ fn load_row_deletes_from_files(
                                 "equality delete file {}: equality_id {} is not in the table schema",
                                 t.entry.data_file.file_path, id
                             )))?;
+                        if field_mode.is_some()
+                            && matches!(field.r#type, IcebergType::Float | IcebergType::Double)
+                        {
+                            return Err(StorageError::Decode(format!(
+                                "equality delete file {}: equality_id {id} uses a floating-point field",
+                                t.entry.data_file.file_path
+                            )));
+                        }
                         Ok(field)
                     }).collect::<Result<Vec<_>, StorageError>>()
                 }).transpose()?;

@@ -1,0 +1,434 @@
+//! Retained Arrow output for the owned reader.
+
+use arrow::array::{make_array, ArrayData, ArrayRef};
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow::datatypes::DataType;
+use arrow::error::ArrowError;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use bytes::Bytes;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetainedBatchError {
+    LimitExceeded {
+        max_batches: usize,
+        max_bytes: usize,
+        retained_batches: usize,
+        retained_bytes: usize,
+        requested_bytes: usize,
+    },
+    ByteCountOverflow,
+    UnsupportedType(DataType),
+    InvalidArrow(String),
+}
+
+impl fmt::Display for RetainedBatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LimitExceeded {
+                max_batches,
+                max_bytes,
+                retained_batches,
+                retained_bytes,
+                requested_bytes,
+            } => write!(
+                formatter,
+                "retained Arrow budget exhausted: holding {retained_batches}/{max_batches} batches \
+                 and {retained_bytes}/{max_bytes} bytes, next batch needs {requested_bytes} bytes"
+            ),
+            Self::ByteCountOverflow => formatter.write_str("retained Arrow byte count overflow"),
+            Self::UnsupportedType(data_type) => {
+                write!(formatter, "unsupported retained Arrow type {data_type}")
+            }
+            Self::InvalidArrow(message) => {
+                write!(formatter, "invalid retained Arrow batch: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RetainedBatchError {}
+
+impl From<ArrowError> for RetainedBatchError {
+    fn from(error: ArrowError) -> Self {
+        Self::InvalidArrow(error.to_string())
+    }
+}
+
+/// A compact visible batch with ownership of its retention reservation.
+#[derive(Clone, Debug)]
+pub struct RetainedBatch {
+    batch: RecordBatch,
+    _reservation: Arc<Reservation>,
+}
+
+impl RetainedBatch {
+    /// The Arrow payload carries its reservation through independent array and
+    /// buffer clones. Keep this wrapper when retaining a zero-column batch,
+    /// since a zero-column `RecordBatch` clone carries only schema and row count.
+    #[must_use]
+    pub fn record_batch(&self) -> &RecordBatch {
+        &self.batch
+    }
+}
+
+/// Output-side observations for one opened stream. These exclude decoder and host working memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisibleBatchStats {
+    pub retained_batches: usize,
+    pub retained_bytes: usize,
+    pub peak_retained_bytes: usize,
+    /// Initialized compact buffer lengths across successful deliveries. Repeated transport fields
+    /// share one compact array. This counter saturates at `u64::MAX`.
+    pub delivered_buffer_bytes: u64,
+}
+
+#[derive(Debug)]
+struct Reservation {
+    usage: Arc<Mutex<VisibleBatchStats>>,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut usage = self
+            .usage
+            .lock()
+            .expect("retention accounting lock poisoned");
+        usage.retained_batches -= 1;
+        usage.retained_bytes -= self.bytes;
+    }
+}
+
+pub(crate) struct RetainedBatchBudget {
+    max_batches: usize,
+    max_bytes: usize,
+    usage: Arc<Mutex<VisibleBatchStats>>,
+}
+
+impl RetainedBatchBudget {
+    pub(crate) fn new(max_batches: usize, max_bytes: usize) -> Self {
+        Self {
+            max_batches,
+            max_bytes,
+            usage: Arc::default(),
+        }
+    }
+
+    /// The owned reader supplies compact, Arrow-allocated transport arrays.
+    /// Charge full backing capacities once per batch, even for projected slices.
+    pub(crate) fn retain(&self, batch: RecordBatch) -> Result<RetainedBatch, RetainedBatchError> {
+        let (schema, columns, num_rows) = batch.into_parts();
+        let mut projections = HashMap::new();
+        let mut backing_buffers = HashSet::new();
+        let mut column_indices = Vec::with_capacity(columns.len());
+        let mut arrays = Vec::new();
+        let mut bytes = 0_usize;
+        let mut delivered_bytes = 0_u64;
+
+        for column in &columns {
+            let identity = Arc::as_ptr(column).cast::<()>();
+            if let Some(&index) = projections.get(&identity) {
+                column_indices.push(index);
+                continue;
+            }
+
+            let data = column.to_data();
+            if !matches!(
+                data.data_type(),
+                DataType::Boolean | DataType::Int32 | DataType::Int64 | DataType::Utf8
+            ) {
+                return Err(RetainedBatchError::UnsupportedType(
+                    data.data_type().clone(),
+                ));
+            }
+            let null_buffer = data.nulls().map(|nulls| nulls.inner().inner());
+            for buffer in data.buffers().iter().chain(null_buffer) {
+                delivered_bytes = delivered_bytes.saturating_add(buffer.len() as u64);
+                let capacity = buffer.capacity();
+                if backing_buffers.insert((buffer.data_ptr(), capacity)) {
+                    bytes = bytes
+                        .checked_add(capacity)
+                        .ok_or(RetainedBatchError::ByteCountOverflow)?;
+                }
+            }
+
+            let index = arrays.len();
+            projections.insert(identity, index);
+            column_indices.push(index);
+            arrays.push(data);
+        }
+
+        let reservation = self.reserve(bytes)?;
+        let arrays = arrays
+            .into_iter()
+            .map(|data| retain_array(data, &reservation))
+            .collect::<Result<Vec<_>, _>>()?;
+        let retained_columns = column_indices
+            .into_iter()
+            .map(|index| arrays[index].clone())
+            .collect();
+        let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+        let batch = RecordBatch::try_new_with_options(schema, retained_columns, &options)?;
+        {
+            let mut usage = self
+                .usage
+                .lock()
+                .expect("retention accounting lock poisoned");
+            usage.delivered_buffer_bytes =
+                usage.delivered_buffer_bytes.saturating_add(delivered_bytes);
+        }
+        Ok(RetainedBatch {
+            batch,
+            _reservation: reservation,
+        })
+    }
+
+    pub(crate) fn stats(&self) -> VisibleBatchStats {
+        *self
+            .usage
+            .lock()
+            .expect("retention accounting lock poisoned")
+    }
+
+    pub(crate) fn check_batch_slot(&self) -> Result<(), RetainedBatchError> {
+        let usage = self
+            .usage
+            .lock()
+            .expect("retention accounting lock poisoned");
+        self.check_limits(&usage, 0)
+    }
+
+    fn check_limits(
+        &self,
+        usage: &VisibleBatchStats,
+        requested_bytes: usize,
+    ) -> Result<(), RetainedBatchError> {
+        if usage.retained_batches >= self.max_batches
+            || requested_bytes > self.max_bytes - usage.retained_bytes
+        {
+            return Err(RetainedBatchError::LimitExceeded {
+                max_batches: self.max_batches,
+                max_bytes: self.max_bytes,
+                retained_batches: usage.retained_batches,
+                retained_bytes: usage.retained_bytes,
+                requested_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, requested_bytes: usize) -> Result<Arc<Reservation>, RetainedBatchError> {
+        let mut usage = self
+            .usage
+            .lock()
+            .expect("retention accounting lock poisoned");
+        self.check_limits(&usage, requested_bytes)?;
+        usage.retained_batches += 1;
+        usage.retained_bytes += requested_bytes;
+        usage.peak_retained_bytes = usage.peak_retained_bytes.max(usage.retained_bytes);
+        Ok(Arc::new(Reservation {
+            usage: self.usage.clone(),
+            bytes: requested_bytes,
+        }))
+    }
+}
+
+fn retain_array(
+    data: ArrayData,
+    reservation: &Arc<Reservation>,
+) -> Result<ArrayRef, RetainedBatchError> {
+    let nulls = data.nulls().map(|nulls| {
+        NullBuffer::new(BooleanBuffer::new(
+            retain_buffer(nulls.inner().inner().clone(), reservation),
+            nulls.offset(),
+            nulls.len(),
+        ))
+    });
+    let buffers = data
+        .buffers()
+        .iter()
+        .map(|buffer| retain_buffer(buffer.clone(), reservation))
+        .collect();
+    let retained = data.into_builder().buffers(buffers).nulls(nulls).build()?;
+    Ok(make_array(retained))
+}
+
+struct BufferOwner {
+    buffer: Buffer,
+    _reservation: Arc<Reservation>,
+}
+
+impl AsRef<[u8]> for BufferOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+}
+
+fn retain_buffer(buffer: Buffer, reservation: &Arc<Reservation>) -> Buffer {
+    // The owner follows Arrow's shared allocation through any shallow clone or
+    // slice. Each buffer shares the whole batch reservation to bound retained
+    // batches even when callers keep just one buffer from each.
+    Buffer::from(Bytes::from_owner(BufferOwner {
+        buffer,
+        _reservation: reservation.clone(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Array, ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray};
+    use arrow::buffer::Buffer;
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::RecordBatchOptions;
+    use std::sync::Arc;
+
+    fn integers() -> RecordBatch {
+        let values = Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef;
+        RecordBatch::try_from_iter([("value", values)]).unwrap()
+    }
+
+    #[test]
+    fn statistics_separate_delivered_buffer_lengths_from_retained_capacity() {
+        let budget = RetainedBatchBudget::new(1, usize::MAX);
+        let source = integers();
+        let capacity = source.column(0).to_data().buffers()[0].capacity();
+        let batch = budget.retain(source).unwrap();
+        let column = batch.record_batch().column(0).clone();
+        drop(batch);
+        let stats = budget.stats();
+        assert_eq!(stats.delivered_buffer_bytes, 12);
+        assert_eq!(stats.retained_batches, 1);
+        assert_eq!(stats.retained_bytes, capacity);
+        drop(column);
+        assert_eq!(budget.stats().retained_bytes, 0);
+        assert_eq!(budget.stats().peak_retained_bytes, capacity);
+    }
+
+    #[test]
+    fn a_buffer_slice_keeps_the_batch_reserved() {
+        let budget = RetainedBatchBudget::new(1, usize::MAX);
+        let batch = budget.retain(integers()).unwrap();
+        let record = batch.record_batch().clone();
+        drop(batch);
+        assert!(budget.retain(integers()).is_err());
+
+        let array = record.column(0).clone();
+        drop(record);
+        assert!(budget.retain(integers()).is_err());
+
+        let buffer = array.to_data().buffers()[0].slice_with_length(4, 4);
+        drop(array);
+        assert_eq!(buffer.typed_data::<i32>(), &[20]);
+        assert!(budget.check_batch_slot().is_err());
+        assert!(budget.retain(integers()).is_err());
+
+        drop(buffer);
+        assert!(budget.check_batch_slot().is_ok());
+        assert!(budget.retain(integers()).is_ok());
+    }
+
+    #[test]
+    fn underlying_capacity_is_charged_once_for_projected_slices() {
+        let mut allocation = Vec::with_capacity(128);
+        allocation.extend(0..12_i64);
+        let values = Int64Array::from(allocation);
+        let capacity = values.values().inner().capacity();
+        let first = Arc::new(values.slice(1, 2)) as ArrayRef;
+        let second = Arc::new(values.slice(3, 2)) as ArrayRef;
+        let projected = RecordBatch::try_from_iter([
+            ("first", first.clone()),
+            ("second", second),
+            ("repeat", first),
+        ])
+        .unwrap();
+
+        let budget = RetainedBatchBudget::new(1, capacity - 1);
+        assert!(budget.retain(projected.clone()).is_err());
+
+        let budget = RetainedBatchBudget::new(2, capacity);
+        let retained = budget.retain(projected.clone()).unwrap();
+        assert_eq!(retained.record_batch(), &projected);
+        assert!(Arc::ptr_eq(
+            retained.record_batch().column(0),
+            retained.record_batch().column(2)
+        ));
+
+        let buffer =
+            retained.record_batch().column(1).to_data().buffers()[0].slice_with_length(8, 8);
+        drop(retained);
+        assert_eq!(buffer.typed_data::<i64>(), &[4]);
+        assert!(budget.check_batch_slot().is_ok());
+        assert_eq!(
+            budget.retain(projected.clone()).unwrap_err(),
+            RetainedBatchError::LimitExceeded {
+                max_batches: 2,
+                max_bytes: capacity,
+                retained_batches: 1,
+                retained_bytes: capacity,
+                requested_bytes: capacity,
+            }
+        );
+        drop(buffer);
+        assert!(budget.retain(projected).is_ok());
+    }
+
+    #[test]
+    fn validity_and_utf8_buffers_are_reserved_and_survive_the_budget_owner() {
+        let flag = Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])) as ArrayRef;
+        let text =
+            Arc::new(StringArray::from(vec![Some("hello"), None, Some("world")])) as ArrayRef;
+        let batch =
+            RecordBatch::try_from_iter([("flag", flag.slice(1, 2)), ("text", text.slice(1, 2))])
+                .unwrap();
+        let bytes = batch
+            .columns()
+            .iter()
+            .map(|array| {
+                let data = array.to_data();
+                data.buffers().iter().map(Buffer::capacity).sum::<usize>()
+                    + data.nulls().unwrap().inner().inner().capacity()
+            })
+            .sum::<usize>();
+
+        let budget = RetainedBatchBudget::new(2, bytes - 1);
+        assert!(budget.retain(batch.clone()).is_err());
+
+        let budget = RetainedBatchBudget::new(2, bytes);
+        let retained = budget.retain(batch.clone()).unwrap();
+        assert_eq!(retained.record_batch(), &batch);
+        let validity = retained.record_batch().column(0).nulls().unwrap().clone();
+        drop(retained);
+        assert!(budget.retain(batch.clone()).is_err());
+        drop(validity);
+        let retained = budget.retain(batch.clone()).unwrap();
+
+        let text = retained.record_batch().column(1).clone();
+        drop(retained);
+        drop(budget);
+        let text = text.as_any().downcast_ref::<StringArray>().unwrap();
+        assert!(text.is_null(0));
+        assert_eq!(text.value(1), "world");
+    }
+
+    #[test]
+    fn zero_column_batch_keeps_its_count_until_final_wrapper_drop() {
+        let empty = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(3)),
+        )
+        .unwrap();
+        let budget = RetainedBatchBudget::new(1, 0);
+        let batch = budget.retain(empty.clone()).unwrap();
+        let retained = batch.clone();
+        drop(batch);
+        assert_eq!(retained.record_batch().num_rows(), 3);
+        assert!(budget.retain(empty.clone()).is_err());
+        drop(retained);
+        assert!(budget.retain(empty).is_ok());
+    }
+}

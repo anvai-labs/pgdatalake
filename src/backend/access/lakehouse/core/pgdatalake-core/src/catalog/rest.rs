@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::types::CatalogConfig;
-use crate::storage::{wait_for_read, ReadInterruptProbe};
+use crate::storage::{wait_for_read, ReadInterrupt};
 
 /// Source of the `Authorization: Bearer …` value for each request.
 pub trait TokenProvider: Send + Sync {
@@ -155,7 +155,7 @@ impl ScopedCatalogReader {
         prefix: Option<&str>,
         max_bytes: usize,
         deadline: Duration,
-        interrupt: Option<ReadInterruptProbe>,
+        interrupt: Option<&ReadInterrupt>,
     ) -> Result<String, RestError> {
         #[derive(Deserialize)]
         struct MetadataPointer {

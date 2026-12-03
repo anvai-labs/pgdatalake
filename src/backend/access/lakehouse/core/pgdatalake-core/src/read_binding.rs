@@ -13,7 +13,8 @@ use crate::catalog::rest::{RestError, ScopedCatalogReader};
 use crate::parquet::ScopedFieldMode;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{
-    fetch_metadata_bounded, Location, ReadInterruptProbe, S3Options, StorageError, StorageIo,
+    fetch_metadata_bounded, Location, ReadCancellation, ReadInterrupt, ReadInterruptProbe,
+    S3Options, StorageError, StorageIo,
 };
 
 const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
@@ -102,6 +103,7 @@ pub(crate) fn valid_path(path: &str) -> bool {
 /// same bucket and key.
 #[derive(Clone)]
 pub(crate) struct S3ReadRoot {
+    cancellation: Option<ReadCancellation>,
     uri: String,
     bucket: String,
     prefix: String,
@@ -128,6 +130,7 @@ impl S3ReadRoot {
             ));
         }
         Ok(Self {
+            cancellation: None,
             bucket: bucket.to_owned(),
             prefix: format!("{prefix}/"),
             uri,
@@ -156,7 +159,12 @@ impl S3ReadRoot {
         let Location::S3 { key, .. } = &location else {
             unreachable!("validated S3 root");
         };
-        Ok((StorageIo::open_bound_s3(&location, s3)?, key.clone()))
+        let mut io = StorageIo::open_bound_s3(&location, s3)?;
+        if let Some(token) = &self.cancellation {
+            token.check()?;
+            io = io.with_cancellation(token.clone());
+        }
+        Ok((io, key.clone()))
     }
 
     pub(crate) fn object_location(&self, uri: &str) -> Result<Location, StorageError> {
@@ -219,6 +227,37 @@ pub(crate) struct BoundSnapshotPlan {
 }
 
 impl BoundSnapshotPlan {
+    pub(crate) fn into_visible_stream(
+        mut self,
+        field_ids: &[i64],
+        max_batches: usize,
+        max_bytes: usize,
+        cancellation: ReadCancellation,
+        growth: crate::parquet::ReadWindowGrowth,
+    ) -> Result<
+        crate::published_reader::VisibleBatchStream,
+        crate::published_reader::VisibleReadError,
+    > {
+        use crate::published_reader::{transport_schema, VisibleBatchStream, VisibleReadError};
+        cancellation.check()?;
+        if self.predicate.is_some() || max_batches == 0 {
+            return Err(VisibleReadError::Unsupported(
+                "owned streams require an unfiltered plan and at least one batch slot".into(),
+            ));
+        }
+        let schema = transport_schema(&self.schema, field_ids)?;
+        self.root.cancellation = Some(cancellation.clone());
+        let plan = PreparedReadPlan::scoped(self)?;
+        cancellation.check()?;
+        Ok(VisibleBatchStream::new(
+            plan,
+            schema,
+            crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
+            cancellation,
+            growth,
+        ))
+    }
+
     pub(crate) fn prepare(self) -> Result<PreparedReadPlan, ReadError> {
         Ok(PreparedReadPlan::scoped(self)?)
     }
@@ -334,6 +373,8 @@ impl BoundReadObservation {
         let schema = snapshot_schema(md, snapshot)?;
         let field_mode = if md.schemas.len() > 1 {
             ScopedFieldMode::Evolved
+        } else if md.properties.contains_key("schema.name-mapping.default") {
+            ScopedFieldMode::StableWithNameMapping
         } else {
             ScopedFieldMode::Stable
         };
@@ -345,6 +386,16 @@ impl BoundReadObservation {
             predicate,
             Some(&self.root),
         )?;
+        // Validate the whole retained task set before manifest-only COUNT or
+        // eager delete admission can bypass the Parquet data-file decoder.
+        for task in plan.tasks.iter().chain(&plan.delete_tasks) {
+            let format = &task.entry.data_file.file_format;
+            if !format.eq_ignore_ascii_case("parquet") {
+                return Err(ReadError::unsupported(format!(
+                    "scoped Iceberg v2 reader requires Parquet, found {format}"
+                )));
+            }
+        }
         let schema = schema.clone();
         Ok(BoundSnapshotPlan {
             plan,
@@ -413,6 +464,21 @@ impl ReadBinding {
         client: crate::session::S3ClientOptions,
         interrupt: Option<ReadInterruptProbe>,
     ) -> Result<BoundReadObservation, ReadError> {
+        self.observe_with_interrupt(
+            namespace,
+            table,
+            client,
+            interrupt.map(ReadInterrupt::Probe),
+        )
+    }
+
+    pub(crate) fn observe_with_interrupt(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        client: crate::session::S3ClientOptions,
+        interrupt: Option<ReadInterrupt>,
+    ) -> Result<BoundReadObservation, ReadError> {
         // Names form URL path segments. Refuse dot segments before URL handling.
         if namespace.is_empty()
             || namespace
@@ -450,10 +516,14 @@ impl ReadBinding {
             prefix,
             SCOPED_METADATA_BYTES,
             SCOPED_METADATA_DEADLINE,
-            interrupt,
+            interrupt.as_ref(),
         )?;
 
-        let (io, key) = self.root.open(&metadata_location, &s3)?;
+        let mut root = self.root.clone();
+        if let Some(ReadInterrupt::Token(token)) = interrupt {
+            root.cancellation = Some(token);
+        }
+        let (io, key) = root.open(&metadata_location, &s3)?;
         let metadata =
             fetch_metadata_bounded(&io, &key, SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE)?;
         if metadata.table_uuid != self.table_uuid || metadata.location != self.root.uri {
@@ -467,11 +537,7 @@ impl ReadBinding {
                 "bound reads currently require Iceberg v2",
             ));
         }
-        Ok(BoundReadObservation {
-            root: self.root.clone(),
-            metadata,
-            s3,
-        })
+        Ok(BoundReadObservation { root, metadata, s3 })
     }
 }
 

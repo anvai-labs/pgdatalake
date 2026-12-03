@@ -1,4 +1,4 @@
-"""Replay the physical v2 vector through the installed PostgreSQL FDW and fixture S3."""
+"""Compare the physical v2 vector through the PostgreSQL FDW and optional Rust and Trino readers."""
 import argparse
 from collections import Counter
 from contextlib import contextmanager
@@ -7,6 +7,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -51,7 +52,25 @@ def registered_table(namespace, pointer):
         rest(f"{namespaces}/{namespace}", "DELETE")
 
 
-def check_queries(db, vector, catalog_calls, route, compare_trino):
+def check_rust_query(reader, binding, schema, case):
+    transport = case.get("transport_projection", case["projection"])
+    request = binding | {
+        "projection": case["projection"], "transport_projection": transport,
+        "residual": case.get("residual"),
+    }
+    result = subprocess.run([reader], input=json.dumps(request), check=True, text=True,
+                            stdout=subprocess.PIPE, timeout=60)
+    actual = json.loads(result.stdout)
+    expected = case["expected"]
+    schema_by_id = {field["id"]: field for field in schema}
+    assert actual["transport_fields"] == [schema_by_id[field_id] for field_id in transport], actual
+    assert actual["projected_ids"] == expected["schema_field_ids"], actual
+    assert actual["row_count"] == expected["row_count"], actual
+    expected_rows = Counter(map(tuple, expected.get("rows_unordered", [])))
+    assert Counter(map(tuple, actual["rows"])) == expected_rows, (case["id"], actual)
+
+
+def check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader, rust_binding):
     pin = vector["table"]
     assert {case["id"] for case in vector["cases"]} == PREDICATES.keys()
     version = sql(db, "SHOW server_version")
@@ -78,10 +97,40 @@ def check_queries(db, vector, catalog_calls, route, compare_trino):
                 assert int(scoped.trino(f"SELECT count(*) FROM {external}")) == count
         assert count == expected["row_count"], (case["id"], count)
         assert catalog_calls == [("GET", route)], catalog_calls
-        print(json.dumps(receipt | {"count": count, "fdw_catalog_loads": len(catalog_calls)}))
+        receipt["fdw_catalog_loads"] = len(catalog_calls)
+        if rust_reader:
+            catalog_calls.clear()
+            check_rust_query(rust_reader, rust_binding, vector["schema"], case)
+            assert catalog_calls == [("GET", route)], catalog_calls
+            receipt["rust_compared"] = True
+            receipt["rust_catalog_loads"] = len(catalog_calls)
+        print(json.dumps(receipt | {"count": count}))
+
+    if rust_reader:
+        # Also read the residual field first and the projected field twice.
+        unprojected = next(case for case in vector["cases"] if case["id"] == "residual-on-unprojected-field")
+        projected, = unprojected["projection"]
+        residual = unprojected["residual"]["field_id"]
+        duplicated = unprojected | {
+            "id": "reordered-and-repeated-transport-fields",
+            "projection": [projected, projected],
+            "transport_projection": [residual, projected, projected],
+            "expected": unprojected["expected"] | {
+                "schema_field_ids": [projected, projected],
+                "rows_unordered": [row * 2 for row in unprojected["expected"]["rows_unordered"]],
+            },
+        }
+        catalog_calls.clear()
+        check_rust_query(rust_reader, rust_binding, vector["schema"], duplicated)
+        assert catalog_calls == [("GET", route)], catalog_calls
+        print(json.dumps({
+            "case": duplicated["id"], "pin": pin["snapshot_id"], "table_uuid": pin["table_uuid"],
+            "count": duplicated["expected"]["row_count"], "rust_compared": True,
+            "rust_catalog_loads": len(catalog_calls),
+        }))
 
 
-def run(db, vector, local, compare_trino):
+def run(db, vector, local, compare_trino, rust_reader):
     pin = vector["table"]
     root = f"warehouse/{db}"
     location = "s3://" + root
@@ -123,18 +172,23 @@ def run(db, vector, local, compare_trino):
                     CREATE FOREIGN TABLE events(score bigint, customer_key text) SERVER enrolled
                         OPTIONS (table '{db}.events', snapshot_id '{pin["snapshot_id"]}');
                 """)
-                check_queries(db, vector, catalog_calls, route, compare_trino)
+                rust_binding = {
+                    "table_uuid": pin["table_uuid"], "storage_root": location,
+                    "catalog_endpoint": catalog, "catalog_prefix": prefix, "object_endpoint": endpoint,
+                    "namespace": db, "snapshot_id": int(pin["snapshot_id"]),
+                }
+                check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader, rust_binding)
     finally:
         for key in uploaded:
             s3.delete_file(key)
 
 
-def check_vector(vector, compare_trino=False):
+def check_vector(vector, compare_trino=False, rust_reader=None):
     db = "embedded_" + uuid.uuid4().hex
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         with TemporaryDirectory() as directory:
-            run(db, vector, Path(directory), compare_trino)
+            run(db, vector, Path(directory), compare_trino, rust_reader)
     finally:
         sql("postgres", f"DROP DATABASE {db}")
 
@@ -143,7 +197,10 @@ if __name__ == "__main__":
     canonical = json.loads(VECTOR_PATH.read_text())
     parser = argparse.ArgumentParser()
     parser.add_argument("--trino", action="store_true", help="also compare the canonical pin in the Trino fixture")
-    check_vector(canonical, parser.parse_args().trino)
+    parser.add_argument("--rust-reader", type=Path, help="also compare the pins using the published_reader_fixture example")
+    args = parser.parse_args()
+    rust_reader = args.rust_reader.resolve() if args.rust_reader else None
+    check_vector(canonical, args.trino, rust_reader)
 
     # The two erase rows have identical projected scores. A delete applied to
     # the wrong generation could still give the expected bag at the canonical pin.
@@ -153,4 +210,4 @@ if __name__ == "__main__":
     old, = (file for file in control["data_files"] if file["id"] == "old.parquet")
     erase, = (row for row in old["rows"] if row == ["erase", 12])
     erase[1] = 120
-    check_vector(control)
+    check_vector(control, rust_reader=rust_reader)
