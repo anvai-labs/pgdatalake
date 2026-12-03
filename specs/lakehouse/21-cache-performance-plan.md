@@ -648,6 +648,81 @@ without sufficient eligible demand sends the implementation back to the
 adapter decision. Use the q9 scan-sharing prototype as a separate
 experiment if repeated opens dominate after C.2.
 
+#### 5.2.4 Large-group handoff review and decision
+
+Retain the default-off C.2b adapter and its existing admission rules. The
+proposed generalization would ask Parquet 60.1.0 for whole projected chunks
+as soon as it needs the first batch. In the signed three-group fixture, the
+ordinary reader fetched 16,704 bytes to deliver 1,024 rows of a 4,096-row
+group. The push decoder requested 66,816 bytes. Loading the offset index on
+its own or limiting rows without the index still requested all 66,816 bytes.
+With both a loaded index and an explicit 1,024-row limit, 16 pages covered
+16,704 bytes in two disjoint runs. The unread suffix of the first physical
+column separated the two prefixes even for neighboring columns. An executor
+can stop at any batch. A permanent decoder limit would also truncate the next
+pull unless the implementation can resume at the correct absolute position.
+
+The signed ds3 SF1 footer census covers all eight `store_sales` data files
+at pin `7550140865775105066` and the single `reason` file at
+`6225549278108064641`. Every fact file has **one** group, with 237,568–422,804
+rows. None of the three projected fact leaves has an offset or column index.
+The tables have no attached deletes at these pins. The shipped canary's counts
+read quantity alone. Its five conditional averages read quantity with either
+list price or profit. The reason projection uses a single leaf.
+[Anonymized footer extents](modules/fixtures/sf1-q9-coalescing-geometry.json)
+
+| Candidate leaf pair | Smallest gap | Largest gap | Touching pairs |
+|---|---:|---:|---:|
+| Quantity and extended list price | 3,486,783 B | 5,895,081 B | 0 of 8 |
+| Quantity and net profit | 7,137,317 B | 12,031,322 B | 0 of 8 |
+
+Removing the row-count gate cannot merge any of these fact-column pairs at
+zero gap. Combining requests within an individual chunk is a different
+optimization, implemented behind `lakehouse.read_window_growth`. The banked
+local SF10 **guarded** q9 comparison used a different SQL shape, snapshot
+and environment. Window growth took it from 9,453 to 995 HTTP range attempts
+at 261,993,944 bytes in both arms. The coalescer was off. See the
+[wire receipt and five paired timings](modules/fixtures/parquet-window-receipt.json).
+
+On the existing ds3 fork package `1e3b734c48b7…`, six serial runs at these
+same pins used the original five-CASE SQL, canonical numeric types and the
+independent heap digest `54dacef2c4f1…`. Values below are successful logical
+range reads and client seconds. Each cell has one sample. All six read
+85,781,225 range bytes. The installed package digest is recorded, its
+source SHA was unavailable. Post-run inspection identified Garage v1.1.0 and
+a Lakekeeper image by local SHA-256; both containers predated the trials.
+The timed recorder did not attest the upstream image. These results qualify
+the observed workload and installation.
+[Per-sample settings, counters and phase timings](modules/fixtures/sf1-q9-range-receipt.json)
+
+| Cache | Both off | Coalescing only | Window growth only |
+|---|---:|---:|---:|
+| Off | 4,628 / 70.898 s | 4,628 / 70.949 s | 513 / 27.459 s |
+| On | 4,628 / 71.756 s | 4,628 / 71.164 s | 513 / 27.723 s |
+
+An independent signed-request recorder then ran five alternating pairs on one
+backend with cache, pooling and zero-gap coalescing off. Median completion
+time with growth off was 74.247 s (73.046–74.605). With growth on it was
+24.094 s (24.017–24.446). Every execution returned the same numeric digest
+and transferred 85,781,225 Parquet range bytes. Parquet ranges fell from
+4,628 to 513. Each execution also issued 81 object HEADs, 47 whole-object
+GETs, 16 metadata ranges and 16 catalog GETs. Total S3 GET/HEAD attempts
+were 4,772 and 657 respectively. These are five pairs on this pinned
+Garage workload. The observed frontier uses request counts as a cost proxy.
+Tariffs, maintenance and CPU costs need separate inputs.
+[Per-arm requests and observed latency frontiers](modules/fixtures/tpcds-read-frontier.svg) ·
+[Proposed cost and latency policy](modules/02e-read-window-policy.md)
+
+For another workload, record the SQL digest, verified pins, actual scan
+projections including delete keys, and footer geometry. A touching edge is
+only a candidate. Capture the decoder's already-due intervals for a single
+group and pull. Subtract resident ranges, apply the allocation cap, then
+verify identical rows, bytes at early stop and full traversal, cancellation,
+and wire attempts with cache off/on. If no edge qualifies, profile work
+within columns or repeated fact scans. q95 needs its own pins, bindings and
+trace. Its 110,471 historical logical reads alone do not identify a mergeable
+pair. Planner, cache permission and managed visibility contracts stay separate.
+
 ### 5.3 Acceptance and performance sequence
 
 Use §4.1 as a historical projection-corrected reference and take a fresh
@@ -663,7 +738,7 @@ changing file layout requires its own experiment.
 | Correctness and demand | Identical multiset digest and count, pins, projection and recheck semantics on every sample. Zero unauthorized or unopened-group requests. Exact gate-off request and byte parity. |
 | Wire and logical work | Count HEAD, whole, ranged and conditional attempts and retries separately. Record read, cache, provider/HTTP, decode and PostgreSQL time. Require equal-or-lower fetched bytes at the same coverage and lower applicable range attempts on a positive C.2 fixture. Record first-row and total elapsed time, RSS and spill. |
 | q1 | Target at least 40% fewer successful range reads on the positive workload. 171 to roughly 40–60 GETs is a stretch target for the measured layout. |
-| q9 | Single-digit seconds from the historical 59 s cross-LAN sample is a stretch target. Require the actual eligible union reduction and a measured end-to-end speedup. Fixed phases, serial scheduling and repeated fact opens can set a floor. |
+| q9 | The pinned SF1 canary has zero touching projected-column pairs (§5.2.4). Five recorded pairs qualify within-column growth at this pin. Requalify other workloads and layouts before promoting a default. |
 | Sampling | Three pairs give an exploratory median and range. Five verified samples per arm support a qualified median. Use at least 100 per arm before reporting p95/p99. Record all failures and timeouts. |
 
 After the SF1 paired receipt and explicit approval to generate SF10,
@@ -1113,9 +1188,9 @@ remediation is a join-shape/parallelism lane (separate slice).
 | q31 | 124.8s | 102.6MB | |
 | q9 | 74.1s | 4,628 / 58.1MB | |
 
-q95 alone: 110k serial round trips at the observed ~20ms/GET ≈ its
-entire 2,437s wall. The coalescer (C.2) is projected to cut these
-queries ~10x; warm reuse (D) toward zero.
+The q95 count identifies a candidate for attribution. Its wire attempts,
+phase times, eligible zero-gap intervals and reuse after reauthorization
+require measurement before making a savings estimate.
 
 ### 15.3 Failure classes found and FIXED during qualification
 
@@ -1129,10 +1204,14 @@ queries ~10x; warm reuse (D) toward zero.
 
 ### 15.4 SF10-readiness verdict
 
-**READY with two reservations.** (1) The 4 DNFs are SF1 compute/join
-outliers — at SF10 they are strictly worse; they need the join-shape
-lane before an SF10 sweep can be all-green. (2) The heavy fetch
-queries (q95/q54/q28 class) scale ~linearly in GET count — without
-slice C.2 an SF10 sweep multiplies the request storm ~10x; with C.2
-the extrapolation (§13) holds. Everything else (93 statements) is
-receipt-clean and projects linearly.
+The sweep established SF1 results for the completed statements. The four
+timeouts and the heavy q95/q54/q28 shapes need separate scale tests. Request
+counts at SF10 depend on file layout, projection, repeated opens and executor
+demand. Use the SF10 measurements in §3 for the qualified workload.
+
+## Superseded
+
+The earlier §15 forecast used a tenfold reduction from adjacent-chunk
+coalescing for the request-heavy suite. The pinned SF1 q9 census and
+large-group first-pull controls in §5.2.4 disqualify that forecast for
+the shipped q9 canary. Other sweep queries have no qualifying receipt.

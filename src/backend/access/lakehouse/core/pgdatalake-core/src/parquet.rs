@@ -3123,6 +3123,10 @@ mod pos_delete_applicability_tests {
                         .unwrap();
                 for req in listener.incoming_requests() {
                     assert_eq!(req.url(), "/fixture/data");
+                    assert!(req.headers().iter().any(|header| {
+                        header.field.equiv("Authorization")
+                            && header.value.as_str().contains("Credential=test-key/")
+                    }));
                     let reply = if req.method() == &tiny_http::Method::Head {
                         if deny_head.swap(false, Ordering::Relaxed) {
                             tiny_http::Response::from_data(Vec::new()).with_status_code(401)
@@ -3655,8 +3659,25 @@ mod pos_delete_applicability_tests {
     fn push_decoder_range_demand_for_first_batch() {
         use arrow::array::Int64Array;
         use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+        use parquet::file::metadata::PageIndexPolicy;
         use parquet::file::properties::WriterProperties;
         use parquet::DecodeResult;
+
+        let adjacent_runs = |mut ranges: Vec<Range<u64>>| {
+            ranges.sort_unstable_by_key(|range| range.start);
+            let mut runs: Vec<Range<u64>> = Vec::new();
+            for range in ranges {
+                if let Some(previous) = runs.last_mut() {
+                    assert!(previous.end <= range.start);
+                    if previous.end == range.start {
+                        previous.end = range.end;
+                        continue;
+                    }
+                }
+                runs.push(range);
+            }
+            runs
+        };
 
         for group_rows in [1024, 4096] {
             let n = group_rows * 3;
@@ -3685,6 +3706,13 @@ mod pos_delete_applicability_tests {
             let data = Bytes::from(writer.into_inner().unwrap());
             let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
             let metadata = reader.metadata().clone();
+            let indexed = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                data.clone(),
+                ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required),
+            )
+            .unwrap()
+            .metadata()
+            .clone();
             assert_eq!(metadata.num_row_groups(), 3);
             let first_group = metadata.row_group(0);
             let ranges_for = |columns: [usize; 2]| {
@@ -3697,6 +3725,7 @@ mod pos_delete_applicability_tests {
             let cache = Box::leak(Box::new(BlockCache::new(0)));
             for columns in [[0, 1], [0, 2]] {
                 let names = columns.map(|i| batch.schema().field(i).name().clone());
+                let baseline_start = fixture.ranges().len();
                 let mut current = ParquetRows::open_internal(
                     &fixture.io,
                     "data",
@@ -3721,11 +3750,19 @@ mod pos_delete_applicability_tests {
                 // The adapter receives already-parsed footer metadata. Count
                 // data ranges separately from opening the file in both paths.
                 let mask = ProjectionMask::roots(reader.parquet_schema(), columns);
-                let mut push = ParquetPushDecoderBuilder::try_new_decoder(metadata.clone())
-                    .unwrap()
-                    .with_projection(mask)
+                let build_push = |metadata: &Arc<ParquetMetaData>, limit| {
+                    let builder = ParquetPushDecoderBuilder::try_new_decoder(metadata.clone())
+                        .unwrap()
+                        .with_projection(mask.clone())
+                        .with_batch_size(1024);
+                    match limit {
+                        Some(limit) => builder.with_limit(limit),
+                        None => builder,
+                    }
                     .build()
-                    .unwrap();
+                    .unwrap()
+                };
+                let mut push = build_push(&metadata, None);
                 let DecodeResult::NeedsData(due) = push.try_decode().unwrap() else {
                     panic!("expected a demand set before the first batch");
                 };
@@ -3772,6 +3809,81 @@ mod pos_delete_applicability_tests {
                     assert!(first_batch_reads.len() > due.len());
                 } else {
                     assert!(proposed > u64::try_from(actual).unwrap());
+                    let page_index = indexed.page_index_for_row_group(0);
+                    for col in columns {
+                        assert_eq!(page_index.page_locations(col).unwrap().len(), 32);
+                    }
+
+                    // Neither a loaded offset index alone nor a limit without
+                    // one narrows a full-chunk demand for this decoder.
+                    for (metadata, limit) in [(&indexed, None), (&metadata, Some(1024))] {
+                        let DecodeResult::NeedsData(ranges) =
+                            build_push(metadata, limit).try_decode().unwrap()
+                        else {
+                            panic!("expected full-chunk demand");
+                        };
+                        assert_eq!(ranges, due);
+                    }
+
+                    // An explicit row limit with a loaded index exposes the
+                    // first eight pages per column. The remaining pages of
+                    // each chunk separate the two runs even for neighbors.
+                    let mut limited = build_push(&indexed, Some(1024));
+                    let DecodeResult::NeedsData(pages) = limited.try_decode().unwrap() else {
+                        panic!("expected first-batch page demand");
+                    };
+                    assert_eq!(pages.len(), 16);
+                    let runs = adjacent_runs(pages.clone());
+                    assert_eq!(runs.len(), 2);
+                    assert_eq!(
+                        runs,
+                        adjacent_runs(
+                            first_batch_reads
+                                .iter()
+                                .map(|range| range.start as u64..range.end as u64)
+                                .collect()
+                        )
+                    );
+                    let parts = pages
+                        .iter()
+                        .map(|range| data.slice(range.start as usize..range.end as usize))
+                        .collect();
+                    limited.push_ranges(pages, parts).unwrap();
+                    let DecodeResult::Data(batch) = limited.try_decode().unwrap() else {
+                        panic!("expected the selected pages to decode the first batch");
+                    };
+                    assert_eq!(batch, first);
+                    assert!(matches!(
+                        limited.try_decode().unwrap(),
+                        DecodeResult::Finished
+                    ));
+
+                    // The FDW consumer can stop after its first row without
+                    // telling this reader an output limit. Its enabled path
+                    // must preserve the original wire demand on these groups.
+                    let mut io = fixture.io.clone();
+                    io.read_coalescing = true;
+                    let enabled_start = fixture.ranges().len();
+                    let mut enabled = ParquetRows::open_internal(
+                        &io,
+                        "data",
+                        &[&names[0], &names[1]],
+                        RowDeletes::default(),
+                        None,
+                        cache,
+                        None,
+                    )
+                    .unwrap();
+                    assert!(enabled.next().unwrap());
+                    assert_eq!(enabled.value(0), CellValue::Int64(0));
+                    assert_eq!(enabled.value(1), CellValue::Int64(offset));
+                    drop(enabled);
+                    assert_eq!(&fixture.ranges()[enabled_start..], &wire[baseline_start..]);
+
+                    eprintln!(
+                        "C.2 indexed first-batch trace columns={columns:?} page_runs={} page_bytes={actual}",
+                        runs.len()
+                    );
                 }
                 eprintln!(
                     "C.2 trace group_rows={group_rows} columns={columns:?} sync_ranges={} sync_bytes={actual} push_ranges={} push_bytes={proposed} exact_union_ranges={}",
