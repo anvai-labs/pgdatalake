@@ -19,7 +19,7 @@ from embedded_reader_fixture import (
     V3_CHILD, V3_GRANDCHILD, V3_PARENT, V3_PARTITIONED_UUID, V3_SCHEMA, V3_UUID, VECTOR_PATH,
     materialize, materialize_v3,
 )
-from publication_fixture import sql
+from publication_fixture import HDR, MEM, SEG, sql
 
 scoped = import_module("scoped-read-check")
 PREDICATES = {
@@ -135,14 +135,35 @@ def check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader, 
         }))
 
 
+def enroll_grandchild(db, reader, binding):
+    binding_id = uuid.uuid4()
+    sql(db, f"""
+        CREATE SERVER managed_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{binding["catalog_endpoint"]}', warehouse 'smoke', s3_endpoint '{binding["object_endpoint"]}');
+        CREATE TABLE managed(score bigint) USING lakehouse WITH (write_mode='staged');
+        SELECT lakehouse.attach_table('managed', '{db}.events', 'managed_catalog');
+        SELECT lakehouse.enroll_managed_capture_with_anchor('managed', '{db}.events', 'managed_catalog',
+            '{uuid.uuid4()}', '{binding_id}', '{uuid.uuid4()}', '{binding["table_uuid"]}',
+            '{binding["storage_root"]}', 0, 0, {V3_GRANDCHILD});
+        GRANT SELECT ON managed TO {reader};
+        GRANT USAGE ON SCHEMA lakehouse TO {reader};
+        CREATE SERVER reader FOREIGN DATA WRAPPER lakehouse_publication_credentials;
+        CREATE USER MAPPING FOR {reader} SERVER reader OPTIONS
+            (purpose 'read', token 'fixture', s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+        SELECT lakehouse.grant_managed_read('{binding_id}', '{reader}', umid, '{binding["catalog_prefix"]}')
+          FROM pg_user_mappings WHERE srvname = 'reader' AND usename = '{reader}';
+    """)
+
+
 def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust_reader, rust_binding,
-                     metadata_uri, *, partitioned=False, replacement=False):
+                     metadata_uri, *, partitioned=False, replacement=False, managed_reader=None):
     version = sql(db, "SHOW server_version")
     prefix = "/" + rust_binding["storage_root"].removeprefix("s3://")
     case_prefix = "v3-partitioned" if partitioned else "v3"
 
     def check_reads(pin, *, pruned=False):
         assert catalog_calls == [("GET", route)], catalog_calls
+        assert all(method in {"GET", "HEAD"} for method, _ in object_calls), object_calls
         paths = {path.removeprefix(prefix) for _, path in object_calls}
         assert {path for path in paths if path.startswith("/metadata/snap-")} == {
             f"/metadata/snap-{pin}.avro"
@@ -165,14 +186,20 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
     for name, pin, expected in pins:
         external = f"iceberg.{db}.events FOR VERSION AS OF {pin}"
         if compare_trino:
-            scores = list(map(int, scoped.trino(f"SELECT score FROM {external} ORDER BY score").splitlines()))
-            assert scores == expected, (name, scores)
+            # These data files inherit row IDs 0..3 and data sequence 1.
+            # A DV-only commit preserves lineage for every surviving row.
+            raw = scoped.trino(f'SELECT version(), score, "$row_id", "$last_updated_sequence_number", '
+                               f'"$path" FROM {external} ORDER BY "$row_id"')
+            lineage = []
+            for line in raw.splitlines():
+                trino_version, score, row_id, sequence, file_path = line.split("\t")
+                lineage.append((int(row_id), int(sequence), int(score), file_path))
+            file_a, file_b = (rust_binding["storage_root"] + "/data/" + file for file in ("a.parquet", "b.parquet"))
+            base = [(0, 1, 10, file_a), (1, 1, 10 if partitioned else 20, file_a),
+                    (2, 1, 20, file_b), (3, 1, 20 if partitioned else 30, file_b)]
+            live = {V3_PARENT: 4, V3_CHILD: 3, V3_GRANDCHILD: 2}[pin]
+            assert lineage == base[:live], (name, lineage, base[:live])
             assert int(scoped.trino(f"SELECT count(*) FROM {external}")) == len(expected), name
-            if pin == V3_GRANDCHILD:
-                trino_version, survivor = scoped.trino(
-                    f'SELECT version(), "$path" FROM {external} WHERE score = 20'
-                ).split("\t")
-                assert survivor == rust_binding["storage_root"] + "/data/a.parquet", survivor
 
         scores = json.loads(sql(db, f"SELECT json_agg(score ORDER BY score) FROM {name}"))
         assert scores == expected, (name, scores)
@@ -199,12 +226,34 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
                    "fixture_writer": "embedded_reader_fixture.py",
                    "manifest_entry_snapshot_ids": "inherited",
                    "trino_compared": compare_trino, "rust_compared": rust_reader is not None}
+        if compare_trino:
+            receipt["trino_version"] = trino_version
+            receipt["trino_row_ids_and_last_updated_sequences"] = [[rid, seq] for rid, seq, _, _ in lineage]
         if pin == V3_GRANDCHILD:
             receipt |= {"puffin_writer": "Rust prepare_file_deletion", "catalog_commit": "Python fixture",
                         "captured_position": ["b.parquet", 0], "prior_deleted_position": ["b.parquet", 1]}
             if compare_trino:
-                receipt["surviving_equal_score_file"] = survivor
-                receipt["trino_version"] = trino_version
+                receipt["surviving_equal_score_file"] = lineage[-1][3]
+            if managed_reader:
+                def managed(statement):
+                    return sql(db, f"SET ROLE {managed_reader}; {statement}")
+
+                managed_rows = json.loads(managed("SELECT json_agg(score ORDER BY score) FROM managed"))
+                assert managed_rows == scores, managed_rows
+                check_reads(pin)
+                query = "SELECT count(*) FROM managed"
+                plan = managed("EXPLAIN (VERBOSE, COSTS OFF) " + query)
+                assert "managed_count_cut" in plan, plan
+                assert not catalog_calls and not object_calls, (catalog_calls, object_calls)
+                managed_count = int(managed(query))
+                assert managed_count == count, managed_count
+                check_reads(pin)
+                ledger = sql(db, f"""SELECT (SELECT count(*) FROM {SEG}), (SELECT count(*) FROM {HDR}),
+                                     (SELECT count(*) FROM {MEM}), (SELECT count(*) FROM lakehouse.publication_attempts)""")
+                assert ledger == "0|0|0|0", ledger
+                receipt |= {"managed_scores": managed_rows, "managed_count": managed_count,
+                            "managed_manifest_list_pin": pin, "managed_catalog_writes": 0,
+                            "managed_object_writes": 0, "managed_publication_ledger_rows": 0}
         if partitioned:
             filtered = [score for score in expected if score == 20]
             rows = json.loads(sql(db, f"""
@@ -262,7 +311,17 @@ def commit_fixture_replacement(prepared, snapshot, route, rest):
     return commit["metadata-location"]
 
 
-def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_writer=None):
+def check_write_observer(endpoint, calls):
+    # This path belongs only to the loopback probe. Exercise an extension
+    # method too, so observing attempted writes cannot depend on a verb list.
+    path = "/fixture-write-observer"
+    for method in ("PUT", "DELETE", "POST", "PATCH", "COPY"):
+        status, _, _ = scoped.upstream(urlsplit(endpoint).netloc, method, path, {})
+        assert status == 405 and calls == [(method, path)], (method, status, calls)
+        calls.clear()
+
+
+def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_writer=None, managed_reader=None):
     root = f"warehouse/{db}"
     location = "s3://" + root
     if vector is None:
@@ -298,19 +357,29 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
 
             def load_table(method, path, headers):
                 catalog_calls.append((method, path))
-                if (method, path) != ("GET", route):
+                if method != "GET":
+                    return 405, [], b""
+                if path != route:
                     return 404, [], b""
                 return scoped.upstream(upstream.netloc, method, upstream.path + path, dict(headers))
 
             def load_object(method, path, headers):
+                object_calls.append((method, path))
+                if method not in {"GET", "HEAD"}:
+                    return 405, [], b""
                 auth = headers.get("Authorization", "")
                 if not auth.startswith("AWS4-HMAC-SHA256 Credential=lakehouse-test/"):
                     return 403, [], b""
-                object_calls.append((method, path))
                 return scoped.upstream(address.netloc, method, path, dict(headers))
 
-            object_origin = scoped.recorder(load_object) if vector is None else nullcontext(endpoint)
-            with scoped.recorder(load_table, record_post=bool(dv_writer)) as catalog, object_origin as storage:
+            object_origin = (scoped.recorder(load_object, record_all_methods=bool(managed_reader))
+                             if vector is None else nullcontext(endpoint))
+            catalog_origin = scoped.recorder(load_table, record_post=bool(dv_writer),
+                                             record_all_methods=bool(managed_reader))
+            with catalog_origin as catalog, object_origin as storage:
+                if managed_reader:
+                    check_write_observer(storage, object_calls)
+                    check_write_observer(catalog, catalog_calls)
                 sql(db, f"""
                     CREATE EXTENSION lakehouse;
                     CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -365,6 +434,8 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
                                           "stale_parent_read_manifests": False, "preparer_catalog_post_requests": 0}))
                         sql(db, f"""CREATE FOREIGN TABLE grandchild(score bigint) SERVER enrolled
                                    OPTIONS (table '{db}.events', snapshot_id '{V3_GRANDCHILD}')""")
+                        if managed_reader:
+                            enroll_grandchild(db, managed_reader, rust_binding)
                     sql(db, f"""
                         CREATE FOREIGN TABLE parent(score bigint) SERVER enrolled
                             OPTIONS (table '{db}.events', snapshot_id '{V3_PARENT}');
@@ -376,20 +447,30 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
                             OPTIONS (table '{db}.events');
                     """)
                     check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust_reader,
-                                     rust_binding, pointer, partitioned=partitioned, replacement=bool(dv_writer))
+                                     rust_binding, pointer, partitioned=partitioned, replacement=bool(dv_writer),
+                                     managed_reader=managed_reader)
+                    if managed_reader:
+                        assert json.loads(rest(route))["metadata-location"] == pointer
     finally:
         for key in uploaded:
             s3.delete_file(key)
 
 
-def check_vector(vector, compare_trino=False, rust_reader=None, *, partitioned=False, dv_writer=None):
+def check_vector(vector, compare_trino=False, rust_reader=None, *, partitioned=False, dv_writer=None, managed_anchor=False):
     db = "embedded_" + uuid.uuid4().hex
-    sql("postgres", f"CREATE DATABASE {db}")
+    reader = f"{db}_reader" if managed_anchor else None
+    db_options = " TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'" if reader else ""
+    sql("postgres", f"CREATE DATABASE {db}{db_options}")
     try:
+        if reader:
+            sql(db, f"CREATE ROLE {reader}")
         with TemporaryDirectory() as directory:
-            run(db, vector, Path(directory), compare_trino, rust_reader, partitioned=partitioned, dv_writer=dv_writer)
+            run(db, vector, Path(directory), compare_trino, rust_reader, partitioned=partitioned, dv_writer=dv_writer,
+                managed_reader=reader)
     finally:
         sql("postgres", f"DROP DATABASE {db}")
+        if reader:
+            sql("postgres", f"DROP ROLE IF EXISTS {reader}")
 
 
 if __name__ == "__main__":
@@ -398,7 +479,11 @@ if __name__ == "__main__":
     parser.add_argument("--trino", action="store_true", help="also compare the canonical v2 and v3 pins in Trino")
     parser.add_argument("--rust-reader", type=Path, help="also compare the pins using the published_reader_fixture example")
     parser.add_argument("--dv-writer", type=Path, help="prepare a replacement DV using the Rust managed API")
+    parser.add_argument("--managed-anchor", action="store_true",
+                        help="also compare the fork's managed SELECT and COUNT at the prepared v3 grandchild")
     args = parser.parse_args()
+    if args.managed_anchor and not (args.trino and args.rust_reader and args.dv_writer):
+        parser.error("--managed-anchor requires --trino, --rust-reader and --dv-writer")
     rust_reader = args.rust_reader.resolve() if args.rust_reader else None
     check_vector(canonical, args.trino, rust_reader)
 
@@ -411,5 +496,6 @@ if __name__ == "__main__":
     erase, = (row for row in old["rows"] if row == ["erase", 12])
     erase[1] = 120
     check_vector(control, rust_reader=rust_reader)
-    check_vector(None, args.trino, rust_reader, dv_writer=args.dv_writer.resolve() if args.dv_writer else None)
+    check_vector(None, args.trino, rust_reader, dv_writer=args.dv_writer.resolve() if args.dv_writer else None,
+                 managed_anchor=args.managed_anchor)
     check_vector(None, args.trino, rust_reader, partitioned=True)

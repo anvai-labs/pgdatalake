@@ -24,8 +24,15 @@ trino = import_module("stock-fdw-check").trino
 
 
 @contextlib.contextmanager
-def recorder(callback, response_hold=None, *, record_post=False):
+def recorder(callback, response_hold=None, *, record_post=False, record_all_methods=False):
     class Handler(http.server.BaseHTTPRequestHandler):
+        def __getattr__(self, name):
+            # BaseHTTPRequestHandler looks up do_<verb> before dispatch. An
+            # auditing callback must see even an unknown verb before rejection.
+            if record_all_methods and name.startswith("do_"):
+                return self.respond
+            raise AttributeError(name)
+
         def do_GET(self):
             self.respond()
 

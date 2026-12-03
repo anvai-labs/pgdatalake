@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{
     select_compatible_pin, ManagedPinCandidate, ManagedReadCut, ManagedReadError, ManagedReadScope,
-    VisibleSegment,
+    PinMembership, VisibleSegment,
 };
 
 pub(super) const MAX_MANAGED_SNAPSHOTS: usize = 4096;
@@ -36,7 +36,7 @@ pub struct ManagedAncestry<'a> {
 }
 
 impl<'a> ManagedAncestry<'a> {
-    /// Certify one fresh response from the approved Iceberg v2 `main` route.
+    /// Certify append ancestry for v2, or just the enrolled main head for v3.
     /// The positive anchor is an operator-enrolled, retained snapshot.
     ///
     /// Callers must bound the catalog response before decoding it and
@@ -58,16 +58,18 @@ impl<'a> ManagedAncestry<'a> {
         {
             return Err(ManagedReadError::ScopeMismatch);
         }
-        if metadata.format_version != FormatVersion::V2 {
-            return Err(ManagedReadError::InvalidProof);
-        }
         let main = metadata
             .refs
             .get(&scope.ref_name)
             .ok_or(ManagedReadError::AncestryUnavailable)?;
+        let head_in_profile = match metadata.format_version {
+            FormatVersion::V2 => true,
+            FormatVersion::V3 => main.snapshot_id == anchor,
+        };
         if main.kind != "branch"
             || main.snapshot_id <= 0
             || metadata.current_snapshot_id != Some(main.snapshot_id)
+            || !head_in_profile
         {
             return Err(ManagedReadError::InvalidProof);
         }
@@ -135,6 +137,20 @@ impl<'a> ManagedAncestry<'a> {
         candidates: &[ManagedPinCandidate<'_>],
         visible: &[VisibleSegment],
     ) -> Result<ManagedReadCut, ManagedReadError> {
+        // The v3 anchor predates managed capture. Only its base rows have a
+        // proof, and a visible local segment cannot be silently dropped.
+        if self.metadata.format_version == FormatVersion::V3
+            && (!visible.is_empty()
+                || !matches!(
+                    candidates,
+                    [ManagedPinCandidate {
+                        membership: PinMembership::Complete([]),
+                        ..
+                    }]
+                ))
+        {
+            return Err(ManagedReadError::NoCompatiblePin);
+        }
         let mut pins = self.pins.iter();
         for candidate in candidates {
             if candidate.scope != self.scope {

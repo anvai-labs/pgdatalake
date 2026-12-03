@@ -60,4 +60,6 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 												   const char *rte_selector,
 												   bool (*read_interrupt) (void));
 
+extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest);
+
 #endif							/* LAKEHOUSE_H */

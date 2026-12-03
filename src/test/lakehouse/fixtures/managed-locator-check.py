@@ -20,7 +20,7 @@ FIELDS = [{"id": 1, "name": "score", "type": "long", "required": False}]
 PARENT, HEAD = 101, 102
 
 
-def materialize(directory, location, table_uuid, boundary):
+def materialize(directory, location, table_uuid, boundary, *, new_file_first=False):
     schema = {"type": "struct", "schema-id": 0, "fields": FIELDS}
     arrow_schema = parquet_schema(FIELDS)
     duplicate = pa.Table.from_arrays([[20]], schema=arrow_schema)
@@ -52,7 +52,7 @@ def materialize(directory, location, table_uuid, boundary):
         write_avro(listing, MANIFEST_LIST_SCHEMA, {
             "snapshot-id": str(pin), "parent-snapshot-id": str(PARENT) if seq == 2 else "null",
             "sequence-number": str(seq), "format-version": "2",
-        }, manifests)
+        }, reversed(manifests) if new_file_first else manifests)
         snapshot = {"snapshot-id": pin, "sequence-number": seq, "schema-id": 0, "timestamp-ms": seq,
                     "manifest-list": f"{location}/{listing.name}", "summary": {"operation": "append"}}
         if seq == 2:
@@ -70,6 +70,18 @@ def materialize(directory, location, table_uuid, boundary):
     }))
 
 
+def attach(db, endpoint):
+    sql(db, f"""
+        CREATE EXTENSION lakehouse VERSION '1.20';
+        CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+            (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        CREATE TABLE events (score bigint) USING lakehouse WITH (write_mode='cow');
+        SELECT lakehouse.attach_table('events', '{db}.events', 'catalog');
+    """)
+
+
 def exercise(db, directory):
     # MaxOffsetNumber is BLCKSZ / sizeof(ItemIdData); each block encodes 2048 ordinals.
     fanout = int(sql(db, "SHOW block_size")) // 4
@@ -81,14 +93,8 @@ def exercise(db, directory):
     objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
     route = f"/v1/enrolled/namespaces/{db}/tables/events"
     with origins(objects, route, f"{location}/metadata.json") as (endpoint, calls):
+        attach(db, endpoint)
         sql(db, f"""
-            CREATE EXTENSION lakehouse VERSION '1.20';
-            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
-            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            CREATE TABLE events (score bigint) USING lakehouse WITH (write_mode='cow');
-            SELECT lakehouse.attach_table('events', '{db}.events', 'catalog');
             CREATE SERVER pinned FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
                  catalog_prefix 'enrolled', s3_region 'us-east-1', storage_root '{location}', expected_table_uuid '{table_uuid}');

@@ -279,6 +279,23 @@ impl BoundSnapshotPlan {
         ))
     }
 
+    pub(crate) fn prepare_managed(self) -> Result<PreparedReadPlan, ReadError> {
+        if self.format_version == FormatVersion::V3
+            && self.plan.delete_tasks.iter().any(|task| {
+                !task
+                    .entry
+                    .data_file
+                    .file_format
+                    .eq_ignore_ascii_case("puffin")
+            })
+        {
+            return Err(ReadError::unsupported(
+                "managed v3 reads require Puffin deletion vectors for delete files",
+            ));
+        }
+        self.prepare()
+    }
+
     pub(crate) fn prepare(self) -> Result<PreparedReadPlan, ReadError> {
         Ok(PreparedReadPlan::scoped(self)?)
     }

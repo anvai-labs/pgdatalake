@@ -567,6 +567,26 @@ pub(crate) fn with_retained_locator_plan(
 }
 
 #[test]
+fn managed_v3_refuses_a_parquet_delete_before_opening_its_payload() {
+    let mut objects = fixture_objects(Some(7));
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["format-version"] = json!(3);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let plan = fixture.plan(None);
+    let error = plan
+        .prepare_managed()
+        .err()
+        .expect("accepted a Parquet delete");
+    assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported);
+    assert!(!fixture
+        .requests()
+        .iter()
+        .any(|request| request.name == DELETE));
+}
+
+#[test]
 fn scoped_prepare_preserves_postgresql_interrupt_probe() {
     use std::cell::Cell;
 

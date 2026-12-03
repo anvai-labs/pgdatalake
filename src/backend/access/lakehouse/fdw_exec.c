@@ -359,6 +359,30 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
 	return count;
 }
 
+/* Borrow the caller's exact authorized scan. Only the caller owns its session. */
+int64
+lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest)
+{
+	int64		total = 0;
+	uint64		tasks = pg_datalake_scan_task_count(session);
+	bool		proved = pg_datalake_scan_manifest_count_safe(session);
+
+	CHECK_FOR_INTERRUPTS();
+	for (uint64 task = 0; task < tasks && proved; task++)
+	{
+		int64		rows = pg_datalake_scan_task_rows(session, task);
+
+		CHECK_FOR_INTERRUPTS();
+		if (rows < 0 || rows > PG_INT64_MAX - total)
+			proved = false;
+		else
+			total += rows;
+	}
+	if (from_manifest != NULL)
+		*from_manifest = proved;
+	return proved ? total : lakehouse_count_pinned_rows(session, tasks);
+}
+
 static void
 lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 {
@@ -372,23 +396,7 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 											 lakehouse_foreign_read_interrupted);
 	PG_TRY();
 	{
-		int64		total = 0;
-		uint64		tasks = pg_datalake_scan_task_count(session);
-		bool		proved = pg_datalake_scan_manifest_count_safe(session);
-
-		CHECK_FOR_INTERRUPTS();
-		for (uint64 task = 0; task < tasks && proved; task++)
-		{
-			int64		rows = pg_datalake_scan_task_rows(session, task);
-
-			CHECK_FOR_INTERRUPTS();
-			if (rows < 0 || rows > PG_INT64_MAX - total)
-				proved = false;
-			else
-				total += rows;
-		}
-		state->count_value = proved ? total : lakehouse_count_pinned_rows(session, tasks);
-		state->count_from_manifest = proved;
+		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest);
 	}
 	PG_FINALLY();
 	{

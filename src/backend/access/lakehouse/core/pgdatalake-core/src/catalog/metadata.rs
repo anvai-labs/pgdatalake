@@ -270,7 +270,6 @@ pub struct Field {
 pub struct Schema {
     #[serde(rename = "type")]
     pub struct_type: IcebergTypeMarker,
-    #[serde(default)]
     pub schema_id: i64,
     pub fields: Vec<Field>,
 }
@@ -302,7 +301,6 @@ pub struct PartitionField {
 #[serde(rename_all = "kebab-case")]
 pub struct PartitionSpec {
     pub spec_id: i32,
-    #[serde(default)]
     pub fields: Vec<PartitionField>,
 }
 

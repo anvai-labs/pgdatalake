@@ -2983,12 +2983,9 @@ static void count_exec_run_ordinary(Oid relid, int64 *result);
 PG_FUNCTION_INFO_V1(lakehouse_managed_count_cut);
 
 /*
- * Metadata-only COUNT for capture-bound tables (spec 03, "managed
- * COUNT"): the planner rewrite routes bound count(*) here. Computes the
- * installed cut's two disjoint parts — the published base from Parquet
- * metadata (no data-file reads) plus the overlay ledger row_count —
- * with the same admission, privileges and snapshot as the resolved
- * scan. Unadmitted/unsupported shapes refuse exactly as the scan does.
+ * The planner routes bound count(*) here. The cut counts published rows
+ * and disjoint visible overlay members under the executor snapshot. An
+ * enrolled v3 base requires physical field checks and applicable deletes.
  */
 Datum
 lakehouse_managed_count_cut(PG_FUNCTION_ARGS)

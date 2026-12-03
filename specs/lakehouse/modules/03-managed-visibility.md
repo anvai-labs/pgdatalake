@@ -255,10 +255,10 @@ ordinary aggregate — the executor's bound scan preserves all three, so
 COUNT returns the resolved scan's multiplicity per held snapshot
 (drill: 1/2/3 with one observation GET each). The metadata-only fast
 path landed (#96): lakehouse.managed_count_cut(regclass) sums the
-plan's Parquet-metadata task rows plus the cut's overlay ledger
+eligible v2 plan's manifest task rows plus the cut's overlay ledger
 `row_count` (disjoint by construction), visible in EXPLAIN (VERBOSE),
-and declines delete-bearing plans, non-staged write mode and parallel
-planning. Add distinct
+and declines v2 delete-bearing plans, non-staged write mode and parallel
+planning. A v3 anchor counts visible batches with an empty projection under the installed cut, validating field IDs and applying any selected DV. Add distinct
 telemetry for the compatibility refusal,
 origin timeout and oversized proof so operators can distinguish a safe
 refusal from a slow authorized read.
@@ -302,11 +302,11 @@ and snapshot after a forced proof error.
 The internal C ABI starts with `pg_datalake_managed_read_observe` after
 PostgreSQL has checked permissions and resolved the statement's approved
 route, table UUID and root, authority and incarnation, retained `main`
-anchor and enrolled Iceberg schema ID. The caller uses the current
+anchor and enrolled Iceberg schema and spec IDs. The caller uses the current
 static S3 credentials from the explicitly approved mapping, as in the
 scoped FDW read profile. Expiring purpose-bound Read grants and provider
 credential issuance require a separate admission gate. The opaque
-process-local owner retains one bounded catalog/storage observation. It certifies the existing
+process-local owner retains one bounded catalog/storage observation. For v2 it certifies the existing
 append ancestry and exposes positive signed 64-bit pins in newest-first
 order, including the retained anchor. It returns zero for an unavailable
 pin index. The existing limits are 4,096 snapshot records and 512 ancestry
@@ -330,9 +330,13 @@ The consume call clears the slot even on error. Use
 its executor error path. The loopback ABI fixture observes one catalog GET
 and one metadata GET, then exactly the selected manifest for an accepted
 pin above 2^53. Bad schema, an off-chain pin and an unused owner make no
-manifest request. The ABI allows a later same-handle pending-head proof.
+manifest request. V2 allows a later same-handle pending-head proof.
 PostgreSQL still owns original-snapshot ledger visibility, payload and
 object retention, statement-wide correctness and all runtime activation.
+
+**V3 anchor admission.** The observation must identify the enrolled pin as both the current snapshot and the explicit `main` branch. The selected snapshot and current schema must identify the sole enrolled schema. The sole partition spec must match the enrollment, be declared as the default and have zero fields. Before exact planning, the ledger owner must select that single pin with complete empty membership and no segments visible under the original PostgreSQL snapshot. A pending append edge or a sibling cannot qualify. The scoped planner admits supported Parquet data and selected Puffin vectors. Parquet position/equality deletes produce a refusal before their payloads are opened. [Native ABI tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/managed_read_tests.rs)
+
+The loopback TableAM fixture uses two enrollments, one with each pin as head. For the admitted reader, SELECT returned four rows at the parent and three at the child. COUNT agreed at each pin. Each COUNT opened both data files, and only the child required the Puffin container. A changed head failed after one catalog GET and one metadata GET. Under READ COMMITTED, two cursors declared before another backend committed a bound INSERT kept their original statement snapshots on first fetch. The row cursor and COUNT cursor agreed at 4 or 3 for their enrolled pin. Fresh SELECT and COUNT saw the local segment and returned `55000`. Removing required `b.parquet` made COUNT return `58030` even at the delete-free parent. The insert capture and native v2 publication protocol predate this reader. Managed v3 append or mutation overlays require their own membership and visibility rules. [SQL anchor fixture](../../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
 #### SQL executor acceptance
 
