@@ -71,8 +71,11 @@ distributed scheduling have separate owners and gates.
 ## PostgreSQL batch progress
 
 E1 uses `lakehouse_next_nonempty_batch` in the shared stock/fork C source.
-It checks interrupts before and after each physical pull, returns errors with
-the original diagnostic, and reads the selection count only on BATCH. The
+It checks interrupts before and after each call to the Rust batch ABI, returns
+errors with the original diagnostic, and reads the selection count only on
+BATCH. A row hint can return an empty selection to C. Rust may skip zero-row
+or fully deleted decoder batches inside a single ABI call; those internal skips
+do not yield a C interrupt checkpoint. The
 file, cursor and pin survive an empty selection. The legacy Rust ABI and
 its buffer lifetime stay intact. The FFI test
 `filtered_physical_batch_is_progress_before_two_candidates` uses 1,026
