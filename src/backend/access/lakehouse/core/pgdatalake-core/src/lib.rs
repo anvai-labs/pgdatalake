@@ -24,6 +24,8 @@ pub mod publication_worker;
 pub mod puffin;
 mod read_binding;
 mod read_profile;
+#[cfg(test)]
+mod read_task_tests;
 pub mod scan;
 pub mod session;
 pub mod snapshot_write;

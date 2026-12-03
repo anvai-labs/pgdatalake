@@ -144,24 +144,35 @@ extension canceled a held ordinary body and a held coalesced body at Lakekeeper
 pin `399828466134676865`. Each returned SQLSTATE `57014`. A fresh query on the
 same backend returned [10,20,20,30], with the same multiplicities as Trino.
 
-**Next integration seam.** Module 01 owns producing the admitted snapshot plan
-and table root. Module 02 consumes that capability by value, opens one data
-task at a time, and returns owned Arrow batches for the requested transport
-field IDs in order. Test these two increments in the current crate:
+### Scoped task opening
 
-1. Open the physical vector through the same enrolled binding as the FDW, with
-   no pruning hints. Deny a mismatched table UUID or pin before delivering a
-   batch. Close before opening the second file and record zero reads of that
-   file's data. Manifest or delete-file reads are accounted separately.
-2. Compact physical candidates using the existing delete and selection logic.
-   Keep duplicate scores and nulls. The host evaluates the residual on the
-   transport schema and drops hidden columns before returning results. For an
-   empty projection, retain the visible row count in a zero-column batch. Hold
-   batch A, advance to B, drop the stream and read A again. Retained buffers
-   must stay charged to their budget until their final owner releases them.
+The binding produces a private `BoundSnapshotPlan`
+from one catalog observation. Preparing it consumes the selected pin, root,
+schema and pruning predicate and loads the snapshot's delete files. A data
+open takes an index in that plan and resolves the authorized object, scoped
+field binding and sequence-applicable deletes for the existing Parquet cursor.
+PostgreSQL and the internal Rust fixture call the same task opener. The C
+adapter continues to own its scan settings, interrupt probe and result views.
+Sibling Rust modules can match the typed task-open error, including the
+original storage interruption, before the C adapter renders a diagnostic.
 
-The first implementation can stay internal to Rust. A C Stream or downstream
-crate API can be reviewed against these tests once the owned stream passes.
+The signed Rust fixture opens one task at an exact retained pin and applies an
+equality delete on a renamed physical key. It checks requested projection
+order, repeated columns in row and batch cursors, duplicate scores, nulls and
+the empty projection. Each physical column is decoded once. Each requested
+occurrence and each internal equality key resolves to that column's position
+in the masked batch. The signed requests show one eager delete-file read and
+zero requests for the later data task.
+Provider denial and unavailable pin controls remain at admission.
+
+**Next integration seam.** Build the internal owned stream over that task
+inventory. Resolve ordered transport field IDs against the admitted schema,
+pull data tasks on demand and compact visible rows using the existing delete
+and selection logic. The host evaluates the residual on the transport schema.
+For an empty projection, retain the visible row count in a zero-column batch.
+Hold batch A, advance to B, drop the stream and read A again. Charge retained
+buffers until the final owner releases them. Qualify stream cancellation and
+close separately before exposing a Rust crate or Arrow C Stream adapter.
 
 ### Composing the reader with an external execution engine
 

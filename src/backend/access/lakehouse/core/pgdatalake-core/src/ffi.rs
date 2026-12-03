@@ -23,12 +23,10 @@ pub use publication_material::{
     PgDatalakeCredentialBytes, PgDatalakePublicationCredentialMaterial,
 };
 
-use crate::parquet::{IcebergFields, ReadWindowGrowth, ScopedFieldMode, ScopedFields};
+use crate::parquet::ReadWindowGrowth;
 pub use crate::read_binding::PgDatalakeReadStatus;
-use crate::read_binding::{ReadBinding, ReadError, S3ReadRoot};
-use crate::scan::ScanPlan;
+use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
 use crate::session::{CatalogClient, S3ClientOptions};
-use crate::storage::S3Options;
 
 /// Static, NUL-terminated version string of the core, in the form
 /// `pgdatalake-core <major>.<minor>.<patch> (<milestone>)`.
@@ -107,39 +105,19 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
 }
 
 pub struct ScanSession {
-    plan: ScanPlan,
+    read: PreparedReadPlan,
     read_coalescing: bool,
     read_window_growth: ReadWindowGrowth,
-    predicate: Option<crate::scan::ScanPredicate>,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
-    scoped: Option<ScopedScan>,
     column_stats: std::collections::BTreeMap<i64, ColumnStat>,
-    s3: S3Options,
-    deletes: crate::parquet::LoadedDeletes,
-}
-
-struct ScopedScan {
-    root: S3ReadRoot,
-    mode: ScopedFieldMode,
-    fields: IcebergFields,
 }
 
 impl ScanSession {
-    fn from_read_plan(
-        plan: ScanPlan,
-        predicate: Option<&crate::scan::ScanPredicate>,
-        s3: S3Options,
-        schema: &crate::catalog::metadata::Schema,
-        bounds: Option<(S3ReadRoot, ScopedFieldMode)>,
-    ) -> Result<Self, ReadError> {
-        let deletes = crate::scan::load_row_deletes_with_root(
-            &plan,
-            Some(&s3),
-            schema,
-            bounds.as_ref().map(|(root, mode)| (root, *mode)),
-        )?;
+    fn from_read_plan(read: PreparedReadPlan) -> Self {
+        let plan = read.plan();
+        let schema = read.schema();
         let mut column_stats: std::collections::BTreeMap<i64, ColumnStat> =
             std::collections::BTreeMap::new();
         for t in &plan.tasks {
@@ -166,8 +144,7 @@ impl ScanSession {
                 .all(|t| t.entry.data_file.value_counts.contains_key(&f.id));
             column_stat_slot(&mut column_stats, f.id).covered = covered;
         }
-        Ok(Self {
-            predicate: predicate.cloned(),
+        Self {
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
             read_window_growth: read_window_growth_mode(
                 READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
@@ -183,24 +160,9 @@ impl ScanSession {
                 .iter()
                 .map(|f| CString::new(f.name.as_str()).unwrap_or_default())
                 .collect(),
-            scoped: bounds.map(|(root, mode)| ScopedScan {
-                root,
-                mode,
-                fields: schema
-                    .fields
-                    .iter()
-                    .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
-                    .collect(),
-            }),
             column_stats,
-            plan,
-            s3,
-            deletes,
-        })
-    }
-
-    fn s3_options(&self) -> S3Options {
-        self.s3.clone()
+            read,
+        }
     }
 }
 
@@ -379,7 +341,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                     .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
             )
         };
-        let (plan, s3, schema, bounds) = if let Some(binding) = unsafe { binding.as_ref() } {
+        let read = if let Some(binding) = unsafe { binding.as_ref() } {
             if binding.catalog_prefix.is_null() || warehouse.is_empty() {
                 return Err(ReadError::unsupported(
                     "bound reads require warehouse and catalog prefix options",
@@ -393,27 +355,23 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 &endpoint,
                 token,
             )?;
-            let bound = binding.scan(
-                &ns_levels,
-                &table,
-                s3,
-                predicate.as_ref(),
-                selector.as_ref(),
-                read_interrupt,
-            )?;
-            (
-                bound.plan,
-                bound.s3,
-                bound.schema,
-                Some((bound.root, bound.field_mode)),
-            )
+            binding
+                .scan(
+                    &ns_levels,
+                    &table,
+                    s3,
+                    predicate.as_ref(),
+                    selector.as_ref(),
+                    read_interrupt,
+                )?
+                .prepare()?
         } else {
             let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
             let (plan, s3, schema) =
                 client.scan_table(&ns_levels, &table, predicate.as_ref(), selector.as_ref())?;
-            (plan, s3, schema, None)
+            PreparedReadPlan::legacy(plan, schema, s3, predicate)?
         };
-        ScanSession::from_read_plan(plan, predicate.as_ref(), s3, &schema, bounds)
+        Ok(ScanSession::from_read_plan(read))
     });
     let session = result.unwrap_or_else(|panic| {
         let msg = if let Some(s) = panic.downcast_ref::<&str>() {
@@ -474,7 +432,7 @@ pub unsafe extern "C" fn pg_datalake_scan_free(session: *mut ScanSession) {
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_task_count(session: *mut ScanSession) -> u64 {
     match unsafe { session.as_ref() } {
-        Some(s) => s.plan.tasks.len() as u64,
+        Some(s) => s.read.plan().tasks.len() as u64,
         None => 0,
     }
 }
@@ -491,7 +449,7 @@ pub unsafe extern "C" fn pg_datalake_scan_task_count(session: *mut ScanSession) 
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_has_deletes(session: *mut ScanSession) -> bool {
     match unsafe { session.as_ref() } {
-        Some(s) => !s.plan.delete_tasks.is_empty(),
+        Some(s) => !s.read.plan().delete_tasks.is_empty(),
         None => false,
     }
 }
@@ -503,12 +461,7 @@ pub unsafe extern "C" fn pg_datalake_scan_has_deletes(session: *mut ScanSession)
 /// `session` must be NULL or a live handle from `pg_datalake_scan_new`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_manifest_count_safe(session: *mut ScanSession) -> bool {
-    unsafe { session.as_ref() }.is_some_and(|s| {
-        s.plan.delete_tasks.is_empty()
-            && s.scoped
-                .as_ref()
-                .is_none_or(|scope| scope.mode == ScopedFieldMode::Stable)
-    })
+    unsafe { session.as_ref() }.is_some_and(|s| s.read.manifest_count_safe())
 }
 
 /// File path of task `idx` (stable for the session's lifetime); NULL when
@@ -625,7 +578,7 @@ pub unsafe extern "C" fn pg_datalake_scan_column_stats(
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_snapshot_id(session: *mut ScanSession) -> i64 {
     match unsafe { session.as_ref() } {
-        Some(s) => s.plan.snapshot_id,
+        Some(s) => s.read.plan().snapshot_id,
         None => 0,
     }
 }
@@ -638,7 +591,8 @@ pub unsafe extern "C" fn pg_datalake_scan_snapshot_id(session: *mut ScanSession)
 pub unsafe extern "C" fn pg_datalake_scan_task_rows(session: *mut ScanSession, idx: u64) -> i64 {
     match unsafe { session.as_ref() } {
         Some(s) => s
-            .plan
+            .read
+            .plan()
             .tasks
             .get(idx as usize)
             .map_or(0, |t| t.entry.data_file.record_count),
@@ -844,7 +798,7 @@ fn render_row(rows: &mut crate::parquet::ParquetRows) -> Result<(Vec<CString>, V
 }
 
 /// Open a projected row iterator over task `task_idx` of `session`.
-/// `projection` is a comma-separated column-name list (empty = all columns).
+/// `projection` is a JSON array of column names (empty selects zero output columns).
 /// Returns NULL + `err_buf` on failure.
 ///
 /// # Safety
@@ -898,66 +852,18 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
             .iter()
             .map(std::string::String::as_str)
             .collect();
-        let file_path = s
-            .plan
-            .tasks
-            .get(task_idx as usize)
-            .map(|t| t.entry.data_file.file_path.as_str())
-            .ok_or_else(|| format!("task {task_idx} out of range"))?
-            .to_string();
-        let (io, key) = crate::scan::open_read_object(
-            &file_path,
-            Some(&s.s3_options()),
-            s.scoped.as_ref().map(|scope| &scope.root),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut io = io.with_read_interrupt(read_interrupt);
-        io.read_coalescing = read_interrupt.is_some() && s.read_coalescing;
-        io = io.with_read_window_growth(if read_interrupt.is_some() {
-            s.read_window_growth
-        } else {
-            ReadWindowGrowth::Off
-        });
-        // slice 20: apply this task's delete set (position positions for the
-        // file + sequence-applicable equality deletes)
-        let task = s
-            .plan
-            .tasks
-            .get(task_idx as usize)
-            .ok_or_else(|| format!("task {task_idx} out of range"))?;
-        // partitioned means the partition struct carries REAL fields —
-        // an empty record is the unpartitioned marker (13-review blocker
-        // #5: is_some() treated every unpartitioned file as partitioned,
-        // wrongly rejecting equality deletes on our own writes)
-        let partitioned = task
-            .entry
-            .data_file
-            .partition
-            .as_ref()
-            .is_some_and(|p| match p {
-                serde_json::Value::Object(o) => !o.is_empty(),
-                serde_json::Value::Null => false,
-                _ => true,
-            });
-        let row_deletes = s
-            .deletes
-            .for_task(&file_path, task.sequence_number, partitioned)
+        let rows = s
+            .read
+            .open_task(
+                task_idx,
+                &projection,
+                ReadTaskOptions {
+                    interrupt: read_interrupt,
+                    coalescing: s.read_coalescing,
+                    window_growth: s.read_window_growth,
+                },
+            )
             .map_err(|e| e.to_string())?;
-        // ALWAYS through open_with_deletes: the old empty-projection
-        // open_all branch silently dropped position deletes from
-        // count(*)-style scans (13-review blocker #5)
-        let rows = crate::parquet::ParquetRows::open_with_field_ids(
-            &io,
-            &key,
-            &projection,
-            row_deletes,
-            s.predicate.as_ref(),
-            s.scoped.as_ref().map(|scope| ScopedFields {
-                fields: &scope.fields,
-                mode: scope.mode,
-            }),
-        )
-        .map_err(|e| e.to_string())?;
         let column_names = rows
             .column_names()
             .iter()
@@ -1192,7 +1098,7 @@ pub unsafe extern "C" fn pg_datalake_rows_col_text(
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_files_before_pruning(session: *mut ScanSession) -> u64 {
     match unsafe { session.as_ref() } {
-        Some(s) => s.plan.files_before_pruning as u64,
+        Some(s) => s.read.plan().files_before_pruning as u64,
         None => 0,
     }
 }
@@ -1204,7 +1110,7 @@ pub unsafe extern "C" fn pg_datalake_scan_files_before_pruning(session: *mut Sca
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_files_after_pruning(session: *mut ScanSession) -> u64 {
     match unsafe { session.as_ref() } {
-        Some(s) => s.plan.files_after_pruning as u64,
+        Some(s) => s.read.plan().files_after_pruning as u64,
         None => 0,
     }
 }
@@ -1284,10 +1190,11 @@ pub unsafe extern "C" fn pg_datalake_write_matches_scan(
     let (Some(ws), Some(scan)) = (unsafe { ws.as_ref() }, unsafe { scan.as_ref() }) else {
         return false;
     };
-    ws.state.table_uuid == scan.plan.table_uuid
-        && ws.state.base_snapshot_id == Some(scan.plan.snapshot_id)
-        && ws.state.schema_id == Some(scan.plan.schema_id)
-        && ws.state.partition_spec_id == scan.plan.default_spec_id
+    let plan = scan.read.plan();
+    ws.state.table_uuid == plan.table_uuid
+        && ws.state.base_snapshot_id == Some(plan.snapshot_id)
+        && ws.state.schema_id == Some(plan.schema_id)
+        && ws.state.partition_spec_id == plan.default_spec_id
 }
 
 /// # Safety
@@ -2281,7 +2188,8 @@ pub unsafe extern "C" fn pg_datalake_scan_task_size(session: *mut ScanSession, i
     let Some(s) = (unsafe { session.as_ref() }) else {
         return 0;
     };
-    s.plan
+    s.read
+        .plan()
         .tasks
         .get(idx as usize)
         .map_or(0, |t| t.entry.data_file.file_size_in_bytes)
