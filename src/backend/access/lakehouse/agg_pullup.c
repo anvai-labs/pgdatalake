@@ -211,18 +211,22 @@ is_corr_equality(OpExpr *op, int outer_rtindex, int inner_rtindex,
 	{
 		*outer_attno = ((Var *) a)->varattno;
 		*inner_var = (Var *) b;
-		return true;
 	}
-	if (IsA(b, Var) && ((Var *) b)->varlevelsup == 1 &&
-		((Var *) b)->varno == outer_rtindex &&
-		IsA(a, Var) && ((Var *) a)->varlevelsup == 0 &&
-		(inner_rtindex == 0 || ((Var *) a)->varno == inner_rtindex))
+	else if (IsA(b, Var) && ((Var *) b)->varlevelsup == 1 &&
+			 ((Var *) b)->varno == outer_rtindex &&
+			 IsA(a, Var) && ((Var *) a)->varlevelsup == 0 &&
+			 (inner_rtindex == 0 || ((Var *) a)->varno == inner_rtindex))
 	{
 		*outer_attno = ((Var *) b)->varattno;
 		*inner_var = (Var *) a;
-		return true;
 	}
-	return false;
+	else
+		return false;
+
+	/* The grouped key must use the original equality and collation. */
+	return (*inner_var)->varattno > 0 && *outer_attno > 0 &&
+		(*inner_var)->varcollid == op->inputcollid &&
+		lookup_type_cache((*inner_var)->vartype, TYPECACHE_EQ_OPR)->eq_opr == op->opno;
 }
 
 /*
@@ -402,6 +406,46 @@ match_joined_agg_quals(Query *sq, AggPullupContext *ctx, Node *expr)
 }
 
 static bool
+legacy_null_on_empty(Node *expr)
+{
+	if (IsA(expr, Aggref))
+	{
+		Aggref	   *agg = (Aggref *) expr;
+
+		switch (agg->aggfnoid)
+		{
+			case F_AVG_INT2:
+			case F_AVG_INT4:
+			case F_AVG_INT8:
+			case F_AVG_NUMERIC:
+			case F_AVG_FLOAT4:
+			case F_AVG_FLOAT8:
+			case F_AVG_INTERVAL:
+				return agg->agglevelsup == 0;
+			default:
+				return false;
+		}
+	}
+	if (IsA(expr, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) expr;
+		Oid			func = get_opcode(op->opno);
+
+		/* The q1 scalar target also permits AVG multiplied by a constant. */
+		if (list_length(op->args) == 2 &&
+			(func == F_NUMERIC_MUL || func == F_FLOAT4MUL || func == F_FLOAT8MUL))
+		{
+			Node	   *left = linitial(op->args);
+			Node	   *right = lsecond(op->args);
+
+			return (IsA(left, Const) && legacy_null_on_empty(right)) ||
+				(IsA(right, Const) && legacy_null_on_empty(left));
+		}
+	}
+	return false;
+}
+
+static bool
 match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 {
 	Query	   *sq;
@@ -409,7 +453,6 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 	RangeTblEntry *rte;
 	Node	   *where;
 	Node	   *te_expr;
-	List	   *agg_vars;
 	ListCell   *lc;
 	ListCell   *lc2;
 	int			n_corr = 0;
@@ -439,7 +482,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		return decl(__LINE__);
 	sq = (Query *) sl->subselect;
 	if (sq->commandType != CMD_SELECT ||
-		sq->groupClause != NIL || sq->havingQual != NULL ||
+		sq->groupClause != NIL || sq->groupingSets != NIL || sq->havingQual != NULL ||
 		sq->windowClause != NIL || sq->limitOffset != NULL ||
 		sq->limitCount != NULL || sq->setOperations != NULL ||
 		sq->distinctClause != NIL || sq->hasTargetSRFs ||
@@ -453,8 +496,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 	{
 		ListCell   *fc;
 
-		if (parse->commandType != CMD_SELECT ||
-			list_length(sq->jointree->fromlist) != 2 ||
+		if (list_length(sq->jointree->fromlist) != 2 ||
 			sq->cteList != NIL || sq->hasSubLinks)
 			return decl(__LINE__);
 
@@ -548,10 +590,6 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		return decl(__LINE__);
 	ctx->inner_rtindex = rtr->rtindex;
 
-	/* volatile anywhere declines the rewrite */
-	if (contain_volatile_functions((Node *) sq))
-		return decl(__LINE__);
-
 	/*
 	 * targetlist: exactly one non-resjunk entry holding an aggregate, with no
 	 * outer-level Vars anywhere (the correlation lives in the WHERE
@@ -565,11 +603,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		if (te->resjunk)
 			return decl(__LINE__);
 		te_expr = (Node *) te->expr;
-		/* decline before pull_var_clause can ERROR on upper-level Vars */
 		if (tle_has_outer_var_or_sublink_walker(te_expr, NULL))
 			return decl(__LINE__);
-		agg_vars = pull_var_clause(te_expr, PVC_INCLUDE_AGGREGATES);
-		if (agg_vars == NIL)
+		if (!ctx->joined_input && !legacy_null_on_empty(te_expr))
 			return decl(__LINE__);
 		ctx->agg_type = exprType(te_expr);
 		ctx->agg_typmod = exprTypmod(te_expr);
@@ -780,8 +816,11 @@ match_agg_pullup(Query *parse, AggPullupMatch *match)
 	List	   *quals;
 	ListCell   *qc;
 
-	if (!parse->hasSubLinks || parse->jointree == NULL ||
+	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
+		parse->hasModifyingCTE || !parse->hasSubLinks || parse->jointree == NULL ||
 		parse->jointree->quals == NULL || parse->jointree->fromlist == NIL)
+		return false;
+	if (contain_volatile_functions((Node *) parse))
 		return false;
 	quals = make_ands_implicit((Expr *) parse->jointree->quals);
 	foreach(qc, quals)

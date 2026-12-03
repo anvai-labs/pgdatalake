@@ -241,6 +241,14 @@ the original comparison and the rewritten predicate. The join attaches at
 the outer key's own fromlist member. Explicit outer-join ON cases require
 separate proof.
 
+The one-source entry 1 shapes require a built-in AVG that yields NULL
+on empty input. The matcher also accepts the qualified strict
+multiplication by a constant. Empty-input COUNT and NULL-absorbing
+expressions such as COALESCE keep their scalar SubPlan. The grouped key
+uses the original equality and collation. A volatile expression anywhere
+in the statement makes the matcher decline because the rewrite can change
+evaluation counts even when the returned rows agree.
+
 The PostgreSQL adapter in `agg_pullup.c` validates a candidate before
 applying it. The decision point receives the original query and a validated
 match in the planner's memory context. The candidate can supply the remedy

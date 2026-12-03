@@ -187,6 +187,20 @@ def main():
                           "j.i_category < i.i_category)")
             assert "SubPlan" in r, r
 
+            # The outer join key has no matching events. A missing group is
+            # equivalent to an empty scalar aggregate only when it yields NULL.
+            unmatched = """
+                SELECT count(*) FROM item i
+                WHERE i.i_item_sk > (SELECT %s FROM events e
+                                     WHERE e.grp = i.i_category)
+            """
+            for aggregate in ("count(*)", "coalesce(avg(e.id), 0)::bigint"):
+                query = unmatched % aggregate
+                baseline = sql(name, "SET lakehouse.agg_pullup = off; " + query)
+                actual = sql(name, query)
+                assert actual == baseline == "100", (aggregate, actual, baseline)
+                check_plan(query, expect_subplan=True)
+
             # q35: both date matches for A contribute to AVG. Duplicate sales
             # remain duplicates, NULL amounts and absent groups reject the row.
             q35 = """
@@ -215,11 +229,14 @@ def main():
             check_plan(q35.replace("AND d.id BETWEEN 1 AND 3",
                                    "AND d.id BETWEEN 1 AND 3 AND random() < 1"),
                        expect_subplan=True)
+            sql(name, "CREATE SEQUENCE audit_seq")
+            check_plan(q35.replace("WHERE s.item_id", "WHERE nextval('audit_seq') <> 0 AND s.item_id"),
+                       expect_subplan=True)
 
             print(json.dumps({"case": "agg-pullup",
                               "v2_pullup": True,
                               "q35_bag": [11, 11],
-                              "decline_controls": 8}), flush=True)
+                              "decline_controls": 11}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
