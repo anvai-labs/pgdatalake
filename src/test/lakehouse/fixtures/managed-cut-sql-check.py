@@ -68,7 +68,7 @@ def exercise(db, namespace, writer, reader, owner, worker):
                                            root.rstrip("/"), binding, incarnation)
         sql(db, f"""
             -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-                CREATE EXTENSION lakehouse VERSION '1.6';
+            CREATE EXTENSION lakehouse VERSION '1.6';
             ALTER EXTENSION lakehouse UPDATE TO '1.20';
             CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
                 (endpoint '{endpoint}', warehouse 'smoke',

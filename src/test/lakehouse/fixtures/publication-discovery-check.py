@@ -57,7 +57,7 @@ def check_discovery_cost(db):
 def exercise(db, role, baseline):
     sql(db, f"""
         -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-                CREATE EXTENSION lakehouse VERSION '1.6';
+            CREATE EXTENSION lakehouse VERSION '1.6';
         CREATE ROLE {role};
         GRANT USAGE ON SCHEMA lakehouse TO {role};
         CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw

@@ -48,7 +48,7 @@ def run(db, data):
     sql(db, f"SELECT lakehouse.advance_publication_generation('{old_op}', 0);"
         f"CALL lakehouse.authorize_publication_send('{old_op}', 1, decode('{old_digest}', 'hex'),"
         f"NULL, 95, decode('{old_hash}', 'hex'), NULL);")
-    # Pinned upgrade-surface drill: this fixture walks 1.4 -> 1.5 -> top
+    # Pinned upgrade-surface drill: this fixture walks 1.4 -> 1.5 -> 1.6 (the then-top when calibrated)
     # and its expectations are calibrated for the 1.6-era send semantics
     # (plain BEGIN gets 2D000 from the old authorize path). An unpinned
     # UPDATE now reaches 1.27 (default_version tracks the chain top) and
