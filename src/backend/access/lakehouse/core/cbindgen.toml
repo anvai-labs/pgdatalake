@@ -14,6 +14,7 @@ include = [
     "pg_datalake_core_cache_set_enabled",
     "pg_datalake_core_read_transport_pool_set_enabled",
     "pg_datalake_core_read_coalescing_set_enabled",
+    "pg_datalake_core_parallel_small_ranges_set_enabled",
     "pg_datalake_core_read_window_growth_set_enabled",
     "pg_datalake_core_read_window_growth_set_mode",
     "PG_DATALAKE_WINDOW_OFF",

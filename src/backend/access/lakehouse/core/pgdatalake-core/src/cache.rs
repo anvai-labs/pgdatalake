@@ -107,27 +107,30 @@ impl BlockCache {
             return io.get_range(key, offset, len);
         }
         let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.tick += 1;
-            let tick = inner.tick;
-            let hit = inner.map.get_mut(&sk).map(|e| {
-                e.tick = tick;
-                e.bytes.clone()
-            });
-            if let Some(bytes) = hit {
-                inner.hits += 1;
-                return Ok(bytes);
-            }
-            inner.misses += 1;
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok(bytes);
         }
         let bytes = io.get_range(key, offset, len)?;
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.fetched += bytes.len() as u64;
+        Ok(self.fill_read(sk, bytes))
+    }
+
+    pub(crate) async fn get_range_async(
+        &self,
+        io: &StorageIo,
+        scope: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        if !enabled() {
+            return io.get_range_async(key, offset, len).await;
         }
-        self.fill(sk, &bytes);
-        Ok(bytes)
+        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok(bytes);
+        }
+        let bytes = io.get_range_async(key, offset, len).await?;
+        Ok(self.fill_read(sk, bytes))
     }
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —
@@ -142,27 +145,33 @@ impl BlockCache {
             return io.get_bytes(key);
         }
         let sk = Self::scoped_key(io, scope, key, None);
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.tick += 1;
-            let tick = inner.tick;
-            let hit = inner.map.get_mut(&sk).map(|e| {
-                e.tick = tick;
-                e.bytes.clone()
-            });
-            if let Some(bytes) = hit {
-                inner.hits += 1;
-                return Ok(bytes);
-            }
-            inner.misses += 1;
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok(bytes);
         }
         let bytes = io.get_bytes(key)?;
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.fetched += bytes.len() as u64;
+        Ok(self.fill_read(sk, bytes))
+    }
+
+    fn lookup(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let hit = inner.map.get_mut(key).map(|entry| {
+            entry.tick = tick;
+            entry.bytes.clone()
+        });
+        if hit.is_some() {
+            inner.hits += 1;
+        } else {
+            inner.misses += 1;
         }
-        self.fill(sk, &bytes);
-        Ok(bytes)
+        hit
+    }
+
+    fn fill_read(&self, key: CacheKey, bytes: Vec<u8>) -> Vec<u8> {
+        self.inner.lock().unwrap().fetched += bytes.len() as u64;
+        self.fill(key, &bytes);
+        bytes
     }
 
     /// Fill an absent entry, evicting by capacity.

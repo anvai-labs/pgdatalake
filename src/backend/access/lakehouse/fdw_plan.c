@@ -177,6 +177,7 @@ static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
 static bool lakehouse_read_coalescing = false;
+static bool lakehouse_parallel_small_ranges = false;
 static int	lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
@@ -193,6 +194,12 @@ static void
 assign_transport_pool(bool enabled, void *extra)
 {
 	pg_datalake_core_read_transport_pool_set_enabled(enabled);
+}
+
+static void
+assign_parallel_small_ranges(bool enabled, void *extra)
+{
+	pg_datalake_core_parallel_small_ranges_set_enabled(enabled);
 }
 
 static void
@@ -276,6 +283,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_transport_pool, NULL);
+	DefineCustomBoolVariable("lakehouse.parallel_small_ranges",
+							 "Overlap bounded small Parquet ranges requested for one batch.",
+							 NULL,
+							 &lakehouse_parallel_small_ranges,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_parallel_small_ranges, NULL);
 	DefineCustomBoolVariable("lakehouse.read_coalescing",
 							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
 							 NULL,
@@ -312,6 +326,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 1e12, 1, 1e15,
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
+	lakehouse_agg_pullup_guc_init();
 }
 
 static bool

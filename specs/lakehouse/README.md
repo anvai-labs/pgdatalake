@@ -4,6 +4,13 @@ For work on reusable Iceberg execution start at the [embedded reader contract an
 
 The [foundation audit and delivery schedule](20-foundation-audit.md) records the current implementation, release evidence and dependencies.
 
+**Reader performance and planner policy.** The q35 aggregate rewrite runs in
+the PostgreSQL extension. The bounded range policy runs in the shared Rust
+reader used by the FDW and available to embedded hosts. The implementation
+dependency order covers baseline qualification, deterministic rewrites,
+telemetry-based plan selection, and downstream host gates.
+[Reader and planner dependencies](modules/README.md#reader-performance-and-planner-dependencies)
+
 This directory contains the design specifications for making this PostgreSQL fork
 (`anvai-labs/pgdatalake`, tracking `postgres/postgres` master) a **native lakehouse**:
 query and manage open table-format tables (external tables that already live in a
@@ -68,6 +75,8 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [16-release-reassessment-and-scale.md](16-release-reassessment-and-scale.md) | Release-gate decision and reassessment history |
 | [17-anvai-lake-product.md](17-anvai-lake-product.md) | Product packaging, adoption, and publication latency |
 | [18-anvai-lake-dml.md](18-anvai-lake-dml.md) | DML UX, delete formats, MVCC, and cross-engine visibility gates (authoritative MVCC semantics; 07 defers here) |
+| [19-query-shape-taxonomy-and-cost-model.md](19-query-shape-taxonomy-and-cost-model.md) | Query-shape evidence, deterministic rewrite registry, and prerequisites for a telemetry-backed selector |
+| [21-cache-performance-plan.md](21-cache-performance-plan.md) | Reader attribution, per-handle authorization, and performance measurement controls |
 | [PROGRESS.md](PROGRESS.md) | **Live** progress tracker: dependency order, evidence, milestone status |
 | [Core release contracts](modules/06a-release-contract.md) | Self-hosting, versioned artifacts and downstream compatibility |
 | [Cloud profiles](modules/09-cloud-profiles.md) | AWS, Azure and Google Cloud data-plane contracts and independent qualification |

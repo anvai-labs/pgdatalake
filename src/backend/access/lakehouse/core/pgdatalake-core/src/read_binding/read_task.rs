@@ -29,6 +29,7 @@ pub(crate) struct PreparedReadPlan {
 pub(crate) struct ReadTaskOptions {
     pub(crate) interrupt: Option<ReadInterruptProbe>,
     pub(crate) coalescing: bool,
+    pub(crate) parallel_small_ranges: bool,
     pub(crate) window_growth: ReadWindowGrowth,
 }
 
@@ -132,6 +133,7 @@ impl PreparedReadPlan {
                 ReadWindowGrowth::Off
             });
         io.read_coalescing = interruptible && options.coalescing;
+        io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
 
         let deletes =
             self.deletes

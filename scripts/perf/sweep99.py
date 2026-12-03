@@ -50,10 +50,11 @@ def main():
         sql = open(os.path.join(QDIR, qf)).read().strip().rstrip(";")
         rec = {"status": "ok", "runs": [], "digest": None}
         try:
-            cur.execute("EXPLAIN (COSTS ON) " + sql)
-            plan = cur.fetchall()
-            rec["plan_cost"] = plan[0][0].split("cost=")[1].split(" rows")[0] if plan else "?"
-            rec["plan_top"] = plan[0][0].split("->")[0].strip()[:60] if plan else "?"
+            cur.execute("EXPLAIN (COSTS ON, SETTINGS ON) " + sql)
+            plan = [line for (line,) in cur.fetchall()]
+            rec["plan"] = plan
+            rec["plan_cost"] = plan[0].split("cost=")[1].split(" rows")[0] if plan else "?"
+            rec["plan_top"] = plan[0].split("->")[0].strip()[:60] if plan else "?"
         except Exception as e:
             rec["status"] = f"EXPLAIN_FAIL: {str(e)[:120]}"
             out["queries"][n] = rec

@@ -1569,6 +1569,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "flate2",
+ "futures-util",
  "object_store",
  "parquet",
  "reqwest 0.12.28",

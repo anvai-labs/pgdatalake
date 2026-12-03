@@ -182,6 +182,30 @@ impl RangedReader {
         Ok(bytes)
     }
 
+    fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
+        if let Some(error) = self.ahead.storage_failure.get() {
+            return Err(error.clone());
+        }
+        self.io
+            .read(futures_util::future::try_join_all(ranges.iter().map(
+                |range| async {
+                    let len = range.end - range.start;
+                    let data = self
+                        .cache
+                        .get_range_async(&self.io, "", &self.key, range.start, len)
+                        .await?;
+                    if data.len() as u64 != len {
+                        return Err(StorageError::Decode("short Parquet object range".into()));
+                    }
+                    read_profile::add_parquet_range(ParquetRangePath::Coalesced, len);
+                    Ok(Bytes::from(data))
+                },
+            )))
+            .inspect_err(|error| {
+                let _ = self.ahead.storage_failure.set(error.clone());
+            })
+    }
+
     fn finish_read<T>(
         &self,
         result: Result<T, impl std::fmt::Display>,
@@ -1423,7 +1447,8 @@ impl ParquetRows {
         if growth == ReadWindowGrowth::On {
             let _ = ranged.ahead.growth.set(());
         }
-        let coalescing_projection = io.read_coalescing.then(|| proj_mask.clone());
+        let coalescing_projection =
+            (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
         let builder = builder.with_projection(proj_mask);
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
@@ -1489,6 +1514,7 @@ impl ParquetRows {
                     builder.metadata(),
                     mask,
                     binding.is_some(),
+                    io.parallel_small_ranges,
                 )
             });
         let batches: BatchReader = if let Some(read) = coalesced {
@@ -3669,6 +3695,7 @@ mod pos_delete_applicability_tests {
             let deny_head = deny_next_head.clone();
             let held = next_held_range.clone();
             let worker = std::thread::spawn(move || {
+                let mut held_responses = Vec::new();
                 let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
                 let last_modified =
                     tiny_http::Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT")
@@ -3707,17 +3734,21 @@ mod pos_delete_applicability_tests {
                             assert!(end - start > 1);
                             let mut connection = req.into_writer();
                             write!(
-                                connection,
-                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
-                                end - start,
-                                end - 1,
-                                payload.len()
-                            )
-                            .unwrap();
+                            connection,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
+                            end - start,
+                            end - 1,
+                            payload.len()
+                        )
+                        .unwrap();
                             connection.write_all(&[payload[start]]).unwrap();
                             connection.flush().unwrap();
                             hold.started.store(true, Ordering::Release);
-                            let _ = hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                            held_responses.push(std::thread::spawn(move || {
+                                let _ =
+                                    hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                                drop(connection);
+                            }));
                             continue;
                         }
                         if fail.swap(false, Ordering::Relaxed) {
@@ -3744,6 +3775,9 @@ mod pos_delete_applicability_tests {
                             .with_header(last_modified.clone()),
                     )
                     .unwrap();
+                }
+                for response in held_responses {
+                    response.join().unwrap();
                 }
             });
             let io = StorageIo::open_bound_s3(
@@ -4172,6 +4206,82 @@ mod pos_delete_applicability_tests {
             assert_eq!(independent.next_batch().unwrap().unwrap().rows, 1024);
             HELD.with(|held| *held.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn sparse_small_batch_overlaps_signed_ranges_without_fetching_the_gap() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let values = Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([
+            ("id", values.clone()),
+            ("gap", values.clone()),
+            ("score", Arc::new(Int64Array::from_iter_values(100..164))),
+        ])
+        .unwrap();
+        let properties = parquet::file::properties::WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&data)).unwrap();
+        let column_range = |index| {
+            let (start, len) = builder.metadata().row_group(0).column(index).byte_range();
+            start as usize..(start + len) as usize
+        };
+        let expected = [column_range(0), column_range(2)];
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture.io.clone();
+        io.parallel_small_ranges = true;
+        let cancellation = crate::storage::ReadCancellation::default();
+        let interrupted_io = io.clone().with_cancellation(cancellation.clone());
+        let mut rows = open_advance_fixture(&interrupted_io, &["score", "id"], cache).unwrap();
+        let prefix = fixture.ranges().len();
+
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range(held.clone());
+        std::thread::scope(|scope| {
+            let recorded = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut requested = fixture.ranges()[prefix..].to_vec();
+                requested.sort_by_key(|range| range.start);
+                // Cancel with the first response still outstanding.
+                cancellation.cancel();
+                requested
+            });
+            assert!(matches!(
+                rows.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            drop(release);
+            assert_eq!(recorded.join().unwrap(), expected);
+        });
+
+        let after_cancel = fixture.ranges();
+        assert!(matches!(rows.next(), Err(StorageError::ReadInterrupted)));
+        assert_eq!(fixture.ranges(), after_cancel);
+
+        let mut retry = open_advance_fixture(&io, &["score", "id"], cache).unwrap();
+        let mut count = 0;
+        while retry.next().unwrap() {
+            assert_eq!(retry.value(0), CellValue::Int64(count + 100));
+            assert_eq!(retry.value(1), CellValue::Int64(count));
+            count += 1;
+        }
+        assert_eq!(count, 64);
     }
 
     #[test]
@@ -4638,9 +4748,12 @@ mod pos_delete_applicability_tests {
             .set(projected_chunks(metadata, &mask, file_len))
             .unwrap();
         assert!(
-            coalescing::CoalescedRead::prepare(&ranged, metadata, mask.clone(), false).is_some()
+            coalescing::CoalescedRead::prepare(&ranged, metadata, mask.clone(), false, false)
+                .is_some()
         );
-        assert!(coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false).is_none());
+        assert!(
+            coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false, false).is_none()
+        );
         assert_eq!(fixture.ranges().len(), 0);
     }
 

@@ -298,6 +298,7 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
+    pub(crate) parallel_small_ranges: bool,
     pub(crate) read_window_growth: ReadWindowGrowth,
 }
 
@@ -448,6 +449,7 @@ impl StorageIo {
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             read_coalescing: false,
+            parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
         })
     }
@@ -482,7 +484,7 @@ impl StorageIo {
         }
     }
 
-    fn read<T>(
+    pub(crate) fn read<T>(
         &self,
         request: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
@@ -540,20 +542,32 @@ impl StorageIo {
     /// equal `&get_bytes(key)[offset..offset+len]` (tested). Out-of-range
     /// is an Http error from `object_store`, surfaced as-is.
     pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
+        self.read(self.get_range_async(key, offset, len))
+    }
+
+    pub(crate) async fn get_range_async(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
         let opts = GetOptions {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             ..Default::default()
         };
-        let response = measure(
-            |p| &mut p.range_headers_ns,
-            || self.read_object(self.store.get_opts(&path, opts)),
-        )?;
-        let bytes = measure(
-            |p| &mut p.range_body_ns,
-            || self.read(collect_range_body(response)),
-        )?;
+        let response = {
+            let _timer = Timer::new(|p| &mut p.range_headers_ns);
+            self.store
+                .get_opts(&path, opts)
+                .await
+                .map_err(StorageError::from_provider_read)?
+        };
+        let bytes = {
+            let _timer = Timer::new(|p| &mut p.range_body_ns);
+            collect_range_body(response).await?
+        };
         origin_record(|o| {
             o.range_gets += 1;
             o.range_bytes += bytes.len() as u64;
@@ -835,6 +849,7 @@ mod tests {
             store: store.into(),
             read_interrupt: None,
             read_coalescing: false,
+            parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();

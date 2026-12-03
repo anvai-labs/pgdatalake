@@ -7,6 +7,12 @@ Use [the shared identities](00-integration-contracts.md), [field binding and del
 and [range delivery](02c-parquet-range-delivery.md). The first implementation stays in the
 current crate. The pin, authorization and result must have the same meaning to every host.
 
+ProximaDB and Python consume the same owned-batch and range policy seam as
+other native hosts. Each host owns planning, residual evaluation, and
+scheduling. The PostgreSQL extension's rewrite registry and its future cost
+selector follow a separate qualification path. [Planner and host
+dependencies](README.md#reader-performance-and-planner-dependencies)
+
 ## Ownership and execution
 
 | Boundary | Producer → consumer | Contract |
@@ -241,6 +247,17 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   Growth defaults to `off`; a host can request the shared `auto` or `on`
   policy explicitly. Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
+
+The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy
+overlaps disjoint windows already demanded for one small batch. Set it
+before the first pull. The stock and fork FDWs select the same policy through
+`lakehouse.parallel_small_ranges` at scan open. It admits at most four
+windows and 64 KiB of projected compressed data for a file with one row
+group of at most 1,024 rows. Contiguous chunks share a window. A host limits
+its active streams as part of admission. Each request uses the active
+task's storage handle and cancellation. Owned output and task order follow
+the same stream contract.
+
 
 The signed regression holds a later data response while another thread
 cancels the stream. It also holds individual admission-stage requests and

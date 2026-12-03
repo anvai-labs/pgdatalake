@@ -1,5 +1,21 @@
 # Lakehouse progress and release gates
 
+## Reader and planner performance
+
+The q35 joined-input aggregate rewrite is implemented and locally verified
+on the fork and stock PG19. The SF1 query returned `16752.74` on both builds.
+The fork completed in 4.49 s with 248 range GETs. The date-first correlated
+control used 1,944. Stock PG19 completed in 4.60 s with the rewrite enabled.
+Both builds passed the q1/q6/q35 planner fixture. The verified planner result
+is a single-sample receipt. [Rewrite contract and measurement](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1)
+
+The shared reader's opt-in small-range overlap passed the signed Rust wire
+test with a held response, exact projected ranges, and cancellation.
+Production-scale latency and the ProximaDB and Python adapters still need
+their own receipts. The plan selector is a separate dependency chain.
+It starts with validated rewrites and existing telemetry, then adds L1,
+with L2 conditional on its residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
+
 ## Published reader and current dependency order
 
 The [source recovery release](retro/v0.1.0-reader.1.md) is tagged on `lakehouse-dev`

@@ -309,9 +309,12 @@ jobs:
             --rust-reader "$examples/published_reader_fixture" --dv-writer "$examples/managed_deletion_vector_fixture"
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw -c lakehouse.agg_pullup=on' \
+            python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/fdw-count-check.py
           set -o pipefail
-          src/test/lakehouse/fixtures/stock-scoped-tls.sh | tee "$RUNNER_TEMP/stock-scoped.log"
+          # Keep this TCP listener below the runner's ephemeral port range.
+          SCOPED_TLS_PORT=25294 src/test/lakehouse/fixtures/stock-scoped-tls.sh | tee "$RUNNER_TEMP/stock-scoped.log"
           jq -Rsc '[split("\n")[] | fromjson? | objects | del(.mapping_key,.catalog_token)]' \
             "$RUNNER_TEMP/stock-scoped.log" > "$RUNNER_TEMP/stock-scoped-tls.json"
 

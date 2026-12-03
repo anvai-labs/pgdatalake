@@ -1,6 +1,6 @@
 # Parquet range delivery
 
-This is the execution plan for the serial native Parquet reader. Start
+This is the execution plan for the native Parquet reader. Start
 with one work package below. Read [spec 21](../21-cache-performance-plan.md#parquet-range-attribution)
 for benchmark history and [module 02](02-iceberg-reader.md) for Iceberg
 scan semantics. The shared Rust reader owns byte scheduling. PostgreSQL
@@ -36,12 +36,32 @@ test and observed failure, the verification command and result, and
 the receipt location. Label each item as measured, proposed, or pending.
 Include the first unmet stop condition when handing off a blocked package.
 
+## Bounded range overlap
+
+The shared Rust task opener can opt into overlapping disjoint byte windows
+for an interruptible Parquet read. The decoder must request the projected
+ranges for the same batch before the reader schedules them. The policy
+admits one row group of up to 1,024 rows and at most four windows totaling
+64 KiB of compressed bytes. Adjacent ranges share a window. Reads stay
+within each projected window and use the authorized task's storage handle,
+cache identity and cancellation. The host bounds active readers.
+
+The fork and stock FDW sample `lakehouse.parallel_small_ranges` at scan
+open. Embedded callers select the same default-off policy before pulling
+from E3. The signed wire fixture held the first response while observing
+the second request, then canceled the batch and checked exact projected
+ranges and sticky cancellation. Qualify end-to-end latency and resource
+bounds on representative layouts before promoting the policy. For
+attribution, hold the planner variant, pin and window-growth settings fixed.
+[Embedded stream contract](02d-embedded-published-reader.md#owned-visible-batches-in-rust) ·
+[Signed overlap test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+
 ## Fixed contracts
 
 | Boundary | Required behavior |
 |---|---|
 | Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. Gate growth through the authorized, interruptible reader and keep it off by default. |
-| Physical range | Half-open offsets within one validated projected chunk. Include hidden equality-delete leaves in projection-width admission. Empty or ambiguous extents and wider projections follow the legacy reader. A body larger than the cap uses the exact read. |
+| Physical range | Half-open offsets within one validated projected chunk for growth. A coalesced window may span touching projected chunks with proven decoder demand. Include hidden equality-delete leaves in projection-width admission. Empty or ambiguous extents and wider projections follow the legacy reader. A body larger than the cap uses the exact read. |
 | Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
 | Memory | At most four retained window payloads, up to 1 MiB each, per admitted open file. Measure additional live response buffers, page bodies, block cache, and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
 | Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |

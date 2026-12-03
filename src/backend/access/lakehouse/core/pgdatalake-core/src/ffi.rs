@@ -70,6 +70,8 @@ fn column_stat_slot(
 }
 
 static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
 pub const PG_DATALAKE_WINDOW_ON: i32 = 1;
 pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
@@ -84,6 +86,11 @@ fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
         PG_DATALAKE_WINDOW_AUTO => ReadWindowGrowth::Auto,
         _ => ReadWindowGrowth::Off,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_parallel_small_ranges_set_enabled(enabled: bool) {
+    PARALLEL_SMALL_RANGES.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -109,6 +116,7 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
 pub struct ScanSession {
     read: PreparedReadPlan,
     read_coalescing: bool,
+    parallel_small_ranges: bool,
     read_window_growth: ReadWindowGrowth,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
@@ -148,6 +156,7 @@ impl ScanSession {
         }
         Self {
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
+            parallel_small_ranges: PARALLEL_SMALL_RANGES.load(std::sync::atomic::Ordering::Relaxed),
             read_window_growth: read_window_growth_mode(
                 READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
             ),
@@ -927,6 +936,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
                 ReadTaskOptions {
                     interrupt: read_interrupt,
                     coalescing: s.read_coalescing,
+                    parallel_small_ranges: s.parallel_small_ranges,
                     window_growth: s.read_window_growth,
                 },
             )

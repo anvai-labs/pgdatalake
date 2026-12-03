@@ -47,7 +47,6 @@ lakehouse_sources += files(
   'telemetry.c',
   'scan_stats.c',
   'cte_stats_hook.c',
-  'fdw_analyze.c',
 )
 
 if host_system == 'windows'

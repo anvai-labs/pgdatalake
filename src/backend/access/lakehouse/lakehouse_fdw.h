@@ -126,6 +126,12 @@ extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
 										double *totaldeadrows);
 
 /* fdw_exec.c */
+extern void lakehouse_agg_pullup_guc_init(void);
+extern void lakehouse_agg_pullup(Query *parse);
+#ifdef LAKEHOUSE_STOCK_FDW
+extern void lakehouse_fdw_install_planner_hook(void);
+#endif
+
 extern void lakehouse_BeginForeignScan(ForeignScanState *node, int eflags);
 extern TupleTableSlot *lakehouse_IterateForeignScan(ForeignScanState *node);
 extern void lakehouse_ReScanForeignScan(ForeignScanState *node);

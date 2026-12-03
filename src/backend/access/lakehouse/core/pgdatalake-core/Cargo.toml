@@ -21,6 +21,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
 object_store = { version = "0.14", default-features = false, features = ["aws", "http", "fs", "ring"] }
 bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 apache-avro = { version = "0.17", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
