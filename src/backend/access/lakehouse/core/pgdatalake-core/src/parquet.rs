@@ -1365,13 +1365,13 @@ impl ParquetRows {
             }
         }
 
-        // P0b: push the read set INTO the reader — unprojected columns'
-        // chunks are never fetched (the pre-P0b whole-file open decoded
-        // every column regardless). Masked batches hold exactly
-        // read_names in read order, so all column indices below are
-        // positions WITHIN the read set.
+        // The mask reads each physical field once in file order. Keep the
+        // requested output order and repeats in the column index maps below.
+        let mut physical_indices = read_field_indices.clone();
+        physical_indices.sort_unstable();
+        physical_indices.dedup();
         let proj_mask =
-            ProjectionMask::roots(builder.parquet_schema(), read_field_indices.iter().copied());
+            ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
         let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
         let mut growth = ReadWindowGrowth::Off;
         if io.read_window_growth != ReadWindowGrowth::Off && !chunks.is_empty() {
@@ -1476,16 +1476,9 @@ impl ParquetRows {
             }))
         };
 
-        // A ProjectionMask SELECTS columns, it does not reorder them:
-        // masked batches hold the selected set in FILE order. Position of
-        // a read-set column = rank of its arrow field index among the
-        // selected (sorted) field indices.
-        let mut selected_sorted = read_field_indices.clone();
-        selected_sorted.sort_unstable();
         let rank = |field_idx: usize| -> usize {
-            selected_sorted
-                .iter()
-                .position(|&f| f == field_idx)
+            physical_indices
+                .binary_search(&field_idx)
                 .expect("field index is in the selected set by construction")
         };
 

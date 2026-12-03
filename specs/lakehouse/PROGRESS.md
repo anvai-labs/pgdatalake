@@ -17,14 +17,15 @@ observed candidate counts 0 then 2 then EOF. This qualifies the tested
 serial read path. E2 routes both Rust cursor advances through a fallible source. Tests distinguish
 a delivered prefix from a later codec or provider failure and exercise repeated
 terminal pulls. See the [decoder results and remaining error-mapping gate](modules/02d-embedded-published-reader.md#fallible-decoder-and-host-error-mapping).
-The first E3 increment preserves typed origin failures across ordinary and
-coalesced Parquet reads. Q now materializes the
-[shared vector](modules/fixtures/embedded-reader-v1.json) as Iceberg v2
-metadata, Avro manifests and Parquet data/delete files. Stock PG19 and Trino read the same objects through Lakekeeper and
-returned the exact four expected bags/counts at pin
-`9007199254740993`. Next, wire scoped admission to a Rust stream returning
-owned, compact visible batches and test retention after stream close.
-Python and downstream Rust host smokes, new managed wiring and cross-host
+E3 shares [admitted task opening](modules/02d-embedded-published-reader.md#scoped-task-opening)
+between PostgreSQL and a sibling Rust caller. The signed fixture verifies
+repeated transport columns, hidden equality keys and typed cancellation.
+Q materializes the [shared vector](modules/fixtures/embedded-reader-v1.json)
+as Iceberg v2 metadata, Avro manifests and Parquet data/delete files. Stock
+PG19 and Trino returned the four expected bags/counts at pin `9007199254740993`.
+The next E3 increment is the owned visible stream with residual transport
+fields, retention budgets and batch ownership across stream close. Python
+and downstream Rust host qualification, new managed wiring and cross-host
 performance evidence remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)
 for the file owners and first reds. R4 owns slot cost. Reconcile PR #109's native
 batch/planning proposal on this baseline before it changes a shared interface.

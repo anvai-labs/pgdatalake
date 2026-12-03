@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     time::Duration,
 };
 
@@ -17,6 +18,9 @@ use crate::storage::{
 
 const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
+
+mod read_task;
+pub(crate) use read_task::{PreparedReadPlan, ReadTaskOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -58,6 +62,27 @@ impl From<RestError> for ReadError {
             _ => PgDatalakeReadStatus::ReadUnavailable,
         };
         Self(status, error.to_string())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum TaskOpenError {
+    IndexOutOfRange(u64),
+    Storage(StorageError),
+}
+
+impl fmt::Display for TaskOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IndexOutOfRange(index) => write!(f, "task {index} out of range"),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<StorageError> for TaskOpenError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
     }
 }
 
@@ -185,11 +210,18 @@ pub(crate) struct BoundReadObservation {
 }
 
 pub(crate) struct BoundSnapshotPlan {
-    pub(crate) plan: ScanPlan,
-    pub(crate) s3: S3Options,
-    pub(crate) schema: Schema,
-    pub(crate) root: S3ReadRoot,
-    pub(crate) field_mode: ScopedFieldMode,
+    plan: ScanPlan,
+    s3: S3Options,
+    schema: Schema,
+    root: S3ReadRoot,
+    field_mode: ScopedFieldMode,
+    predicate: Option<ScanPredicate>,
+}
+
+impl BoundSnapshotPlan {
+    pub(crate) fn prepare(self) -> Result<PreparedReadPlan, ReadError> {
+        Ok(PreparedReadPlan::scoped(self)?)
+    }
 }
 
 fn fields_by_id(schema: &Schema) -> Result<BTreeMap<i64, (&IcebergType, bool)>, ReadError> {
@@ -320,6 +352,7 @@ impl BoundReadObservation {
             schema,
             root: self.root,
             field_mode,
+            predicate: predicate.cloned(),
         })
     }
 }
@@ -609,6 +642,11 @@ mod tests {
         assert_eq!(planned.schema.fields[0].name, "old_id");
         assert_eq!(planned.schema.fields[1].name, "label");
         assert!(planned.plan.tasks.is_empty() && planned.plan.delete_tasks.is_empty());
+        let prepared = planned.prepare().unwrap();
+        let Err(error) = prepared.open_task(0, &["old_id"], ReadTaskOptions::default()) else {
+            panic!("an admitted empty snapshot cannot open a data task");
+        };
+        assert_eq!(error.to_string(), "task 0 out of range");
         worker.join().unwrap();
     }
 

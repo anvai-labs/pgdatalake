@@ -94,14 +94,8 @@ impl ManagedReadObservation {
             ));
         }
 
-        let bound = self.observed.plan_snapshot(pin, None)?;
-        ScanSession::from_read_plan(
-            bound.plan,
-            None,
-            bound.s3,
-            &bound.schema,
-            Some((bound.root, bound.field_mode)),
-        )
+        let read = self.observed.plan_snapshot(pin, None)?.prepare()?;
+        Ok(ScanSession::from_read_plan(read))
     }
 }
 

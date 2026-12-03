@@ -201,7 +201,7 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
                 Case::Good => {
                     assert_eq!(status, PgDatalakeReadStatus::ReadOk);
                     assert_eq!(
-                        unsafe { session.as_ref() }.unwrap().plan.snapshot_id,
+                        unsafe { session.as_ref() }.unwrap().read.plan().snapshot_id,
                         ANCHOR
                     );
                     unsafe { pg_datalake_scan_free(session) };
