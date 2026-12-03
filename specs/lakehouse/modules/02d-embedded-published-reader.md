@@ -57,6 +57,26 @@ per-file window limit separate from an end-to-end process memory target.
 | M · Managed parity (03), after E3 for new wiring | The managed adapter supplies the certified published arm. Keep staged rows, grant checking, rewind, WAL and table replacement in their existing owners. | Old, intermediate and fresh snapshots yield [10], [10,20], [10,20,20]. Rewind the same cut. Expired required parent fails before the first row. |
 | Q · Qualification (08), fixture work after contract, promotion after integrations | Build a physical fixture and an independent oracle. Record binary/source hashes, schema, pin, roles, settings and measured resources per host. | Exact row bags, lifecycle and failure smokes first. Compare gate-off/on request counts, bytes, first-row latency, CPU, copy volume and peak memory at the release workloads. Report sample size, median and range. Tails require sufficient samples. |
 
+The solid arrows are integration dependencies. A host team can start its fixture
+and cancellation tests with a fake stream as soon as the contract is available.
+
+```mermaid
+flowchart LR
+    Contract["Banked contract and portable vector"] --> E1["E1 · PostgreSQL batch advance"]
+    Contract --> Q["Q · physical fixture and oracle"]
+    E1 --> E2["E2 · fallible decoder"]
+    E2 --> E3["E3 · scoped owned stream"]
+    E3 --> P["P · Python"]
+    E3 --> R["R · native Rust host"]
+    E3 --> M["M · PostgreSQL managed parity"]
+    Q --> P
+    Q --> R
+    Q --> M
+    P --> Receipts["Per-host qualification"]
+    R --> Receipts
+    M --> Receipts
+```
+
 Only E1 owns the PostgreSQL consumption seam in its slice. E2 and E3 both touch the
 decoder and land in that order. Q can prepare the fixture, P and R can write host
 conformance tests against a fake stream, and M can exercise cut selection independently.
@@ -83,6 +103,37 @@ rows in one Parquet group and counts 0 then 2 then EOF. The pinned
 `fdw-count-check.py` exercises scoped and ordinary reads with row hints
 on and off. COUNT, both result multiplicities and PostgreSQL residual
 work are checked separately.
+
+## Fallible decoder and host error mapping
+
+E2 gives the row and typed-batch APIs one lazy physical source. Advancing returns
+data, sticky EOF or a terminal error. On error the source iterator is dropped.
+A subsequent row or batch advance repeats the diagnostic without decoding or
+contacting storage again. PostgreSQL keeps its existing status codes and catches
+unexpected panics at the C ABI. Its borrowed views expire on the next advance.
+Rust source callers of `ParquetRows::next` must now handle
+`Result<bool, StorageError>`; `Ok(false)` is EOF. The external owned-stream API
+and the C Stream export are still proposed.
+
+The ordinary two-group fixture returns the first 1,024 rows, then exercises a
+denied range and a corrupt second group separately. Early close after the prefix
+leaves the later group unread. The coalescer admits a bounded one-group input;
+its separate control fails the first union read, observes no retries, then opens
+a fresh cursor successfully. FFI controls return a readable prefix, then a row
+conversion error or caught panic. Weak references to the reader and current Arrow
+column establish that both are released while the handle is still available to
+repeat its diagnostic. The SQL smoke at pin `773705456665501532`
+cancelled each kind of held read with SQLSTATE `57014`, and a fresh execution
+on the same backend returned 10, 20, 20, 30.
+
+**Dependency for E3.** The ordinary Arrow/Parquet iterator can stringify a late
+storage failure before the Rust cursor receives it. E2 preserves the terminal
+diagnostic; a non-PostgreSQL host still needs a typed provider-denied versus
+interrupted versus corrupt-input outcome. Carry the original typed failure from
+the scoped read, tied to this open and this operation. Parsing message text
+cannot certify identity or classify an error. First test identical message
+text from a denied provider and a broken data page, plus a cancelled read;
+assert distinct outcomes, no additional pulls and independent concurrent cursors.
 
 ## Portable oracle and handoff
 

@@ -627,7 +627,7 @@ pub struct RowsHandle {
     column_names: Vec<CString>,
     current_row: Vec<CString>,
     current_null: Vec<bool>,
-    /// Diagnostic of the last ERROR status (13-review #8 ROW/EOF/ERROR).
+    /// Terminal diagnostic returned by all subsequent advance calls.
     last_err: Option<String>,
     /// M3-R1 batch view: the materialized batch (keeps arrow buffers
     /// alive for the spans) plus the flat C-facing column array.
@@ -637,11 +637,108 @@ pub struct RowsHandle {
     fallback_cell: CString,
 }
 
+impl RowsHandle {
+    fn invalidate_views(&mut self) {
+        self.current_row.clear();
+        self.current_null.clear();
+        self.current_batch = None;
+        self.batch_cols.clear();
+    }
+
+    fn advance<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, String>,
+        describe_panic: impl FnOnce(&Box<dyn std::any::Any + Send>) -> String,
+    ) -> Result<T, &str> {
+        if self.last_err.is_none() {
+            self.invalidate_views();
+            let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self)))
+            {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error)) => error,
+                Err(panic) => describe_panic(&panic),
+            };
+            self.invalidate_views();
+            self.rows.discard_batches();
+            self.last_err = Some(error);
+        }
+        Err(self.last_err.as_deref().expect("terminal advance error"))
+    }
+
+    fn advance_row(&mut self) -> Result<bool, &str> {
+        self.advance(
+            |h| {
+                if !h.rows.next().map_err(|error| error.to_string())? {
+                    return Ok(false);
+                }
+                let (values, nulls) = render_row(&mut h.rows)?;
+                h.current_row = values;
+                h.current_null = nulls;
+                Ok(true)
+            },
+            |panic| {
+                if let Some(message) = panic.downcast_ref::<&str>() {
+                    format!("pgdatalake-core panic: {message}")
+                } else if let Some(message) = panic.downcast_ref::<String>() {
+                    format!("pgdatalake-core panic: {message}")
+                } else {
+                    "pgdatalake-core panic".to_string()
+                }
+            },
+        )
+    }
+
+    fn advance_batch(&mut self) -> Result<Option<PgDatalakeRowBatch>, &str> {
+        self.advance(
+            |h| {
+                let Some(view) = h.rows.next_batch().map_err(|error| error.to_string())? else {
+                    return Ok(None);
+                };
+                h.batch_cols.reserve(view.cols.len());
+                for c in &view.cols {
+                    let (values, spans) = match c.kind {
+                        crate::parquet::BatchKind::Bool => (
+                            c.bools.as_ptr().cast::<std::ffi::c_void>(),
+                            std::ptr::null(),
+                        ),
+                        crate::parquet::BatchKind::Int64
+                        | crate::parquet::BatchKind::TimestampUs
+                        | crate::parquet::BatchKind::Date32 => {
+                            (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
+                        }
+                        crate::parquet::BatchKind::Float64 => {
+                            (c.f64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
+                        }
+                        _ => (std::ptr::null(), c.spans.as_ptr()),
+                    };
+                    h.batch_cols.push(PgDatalakeBatchColumn {
+                        kind: c.kind as i32,
+                        values,
+                        nulls: c.nulls.as_ptr(),
+                        spans,
+                    });
+                }
+                let batch = PgDatalakeRowBatch {
+                    rows: view.rows as u64,
+                    live_count: view.live_idx.len() as u64,
+                    live_idx: view.live_idx.as_ptr(),
+                    start_abs: view.start_abs,
+                    n_cols: view.cols.len() as u64,
+                    cols: h.batch_cols.as_ptr(),
+                };
+                h.current_batch = Some(view);
+                Ok(Some(batch))
+            },
+            panic_message,
+        )
+    }
+}
+
 /// C view of one materialized batch column (M3-R1). `kind` selects the
 /// buffer: Bool → `values` as *const u8 (0/1 per row); Int64/TimestampUs/
 /// Date32 → `values` as *const i64; Float64 → `values` as *const f64;
 /// Text/Bytes/Rendered → `spans`. `nulls` is a byte per batch row (1 =
-/// NULL). All pointers are valid until the next batch call or close.
+/// NULL). All pointers are valid until the next advance or close.
 #[repr(C)]
 pub struct PgDatalakeBatchColumn {
     pub kind: i32,
@@ -866,8 +963,8 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
     }
 }
 
-/// Advance to the next row; true while a row is available. Column accessors
-/// below refer to the row this selects.
+/// Advance to the next row. Status 0 selects a row for the column accessors,
+/// 1 indicates EOF, and 2 indicates a terminal error (message in `err_buf`).
 ///
 /// # Safety
 /// `rows` must be a live handle from `pg_datalake_rows_open`.
@@ -887,34 +984,11 @@ pub unsafe extern "C" fn pg_datalake_rows_next(
         unsafe { set_err(err_buf, err_len, "NULL rows handle") };
         return ERROR;
     };
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if h.rows.next() {
-            render_row(&mut h.rows).map(|(vals, nulls)| {
-                h.current_row = vals;
-                h.current_null = nulls;
-                ROW
-            })
-        } else {
-            Ok(EOF)
-        }
-    }));
-    match outcome {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            h.last_err = Some(e.clone());
-            unsafe { set_err(err_buf, err_len, &e) };
-            ERROR
-        }
-        Err(panic) => {
-            let m = if let Some(x) = panic.downcast_ref::<&str>() {
-                format!("pgdatalake-core panic: {x}")
-            } else if let Some(x) = panic.downcast_ref::<String>() {
-                format!("pgdatalake-core panic: {x}")
-            } else {
-                "pgdatalake-core panic".to_string()
-            };
-            h.last_err = Some(m.clone());
-            unsafe { set_err(err_buf, err_len, &m) };
+    match h.advance_row() {
+        Ok(true) => ROW,
+        Ok(false) => EOF,
+        Err(error) => {
+            unsafe { set_err(err_buf, err_len, error) };
             ERROR
         }
     }
@@ -923,9 +997,9 @@ pub unsafe extern "C" fn pg_datalake_rows_next(
 /// Advance the batch cursor (M3-R1, 13-review perf #3): materialize the
 /// next arrow batch with surviving rows and fill `out` with typed
 /// per-column views plus the live-row index list. Status: 0 = batch
-/// delivered (possibly zero candidates after filtering), 1 = EOF, 2 = ERROR
-/// (message in `err_buf`). Pointers inside
-/// `out` are valid until the next batch call or `rows_close` — the C
+/// delivered (possibly zero candidates after filtering), 1 = EOF, 2 = terminal
+/// ERROR (message in `err_buf`). Pointers inside
+/// `out` are valid until the next advance or `rows_close` — the C
 /// consumer must copy any varlena it keeps. Deletes (position/equality/
 /// DV) are already applied via `live_idx`; the C side never sees dead rows.
 ///
@@ -951,58 +1025,14 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
         unsafe { set_err(err_buf, err_len, "NULL batch out pointer") };
         return ERROR;
     }
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match h.rows.next_batch() {
-            Ok(Some(view)) => {
-                h.batch_cols.clear();
-                h.batch_cols.reserve(view.cols.len());
-                for c in &view.cols {
-                    let (values, spans) = match c.kind {
-                        crate::parquet::BatchKind::Bool => (
-                            c.bools.as_ptr().cast::<std::ffi::c_void>(),
-                            std::ptr::null(),
-                        ),
-                        crate::parquet::BatchKind::Int64
-                        | crate::parquet::BatchKind::TimestampUs
-                        | crate::parquet::BatchKind::Date32 => {
-                            (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-                        }
-                        crate::parquet::BatchKind::Float64 => {
-                            (c.f64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-                        }
-                        _ => (std::ptr::null(), c.spans.as_ptr()),
-                    };
-                    h.batch_cols.push(PgDatalakeBatchColumn {
-                        kind: c.kind as i32,
-                        values,
-                        nulls: c.nulls.as_ptr(),
-                        spans,
-                    });
-                }
-                *out = PgDatalakeRowBatch {
-                    rows: view.rows as u64,
-                    live_count: view.live_idx.len() as u64,
-                    live_idx: view.live_idx.as_ptr(),
-                    start_abs: view.start_abs,
-                    n_cols: view.cols.len() as u64,
-                    cols: h.batch_cols.as_ptr(),
-                };
-                h.current_batch = Some(view);
-                BATCH
-            }
-            Ok(None) => EOF,
-            Err(e) => {
-                h.last_err = Some(e.to_string());
-                unsafe { set_err(err_buf, err_len, &e.to_string()) };
-                ERROR
-            }
-        }));
-    match outcome {
-        Ok(status) => status,
-        Err(panic) => {
-            let m = panic_message(&panic);
-            h.last_err = Some(m.clone());
-            unsafe { set_err(err_buf, err_len, &m) };
+    match h.advance_batch() {
+        Ok(Some(batch)) => {
+            *out = batch;
+            BATCH
+        }
+        Ok(None) => EOF,
+        Err(error) => {
+            unsafe { set_err(err_buf, err_len, error) };
             ERROR
         }
     }
@@ -4945,5 +4975,111 @@ mod native_lookup_tests {
             };
             assert_eq!(status, PgDatalakeManagedLookupStatus::ManagedLookupInvalid);
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_advance_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum AdvanceFailure {
+        RowRender,
+        RowPanic,
+        BatchPanic,
+    }
+
+    fn check_terminal_advance_releases_payload(failure: AdvanceFailure) {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let values = if matches!(failure, AdvanceFailure::RowRender) {
+            vec!["readable prefix", "interior\0nul"]
+        } else {
+            vec!["readable prefix"]
+        };
+        let array = Arc::new(StringArray::from(values)) as ArrayRef;
+        let batch_ref = Arc::downgrade(&array);
+        let mut batch = Some(RecordBatch::try_from_iter([("s", array)]).unwrap());
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(pulls.clone());
+        let reader_ref = Arc::downgrade(&reader);
+        let batches = std::iter::from_fn(move || {
+            reader.fetch_add(1, Ordering::Relaxed);
+            Some(Ok(batch.take().expect("synthetic decoder panic")))
+        });
+        let mut h = RowsHandle {
+            rows: crate::parquet::ParquetRows::from_test_batches(batches),
+            column_names: vec![CString::new("s").unwrap()],
+            current_row: Vec::new(),
+            current_null: Vec::new(),
+            last_err: None,
+            current_batch: None,
+            batch_cols: Vec::new(),
+            fallback_cell: CString::default(),
+        };
+
+        if matches!(failure, AdvanceFailure::BatchPanic) {
+            assert_eq!(h.advance_batch().unwrap().unwrap().live_count, 1);
+            assert_eq!(
+                h.current_batch.as_ref().unwrap().cols[0].rendered[0],
+                "readable prefix"
+            );
+        } else {
+            assert!(h.advance_row().unwrap());
+            assert_eq!(h.current_row[0].to_str().unwrap(), "readable prefix");
+        }
+        assert_eq!(pulls.load(Ordering::Relaxed), 1);
+        assert!(reader_ref.upgrade().is_some());
+        assert!(batch_ref.upgrade().is_some());
+
+        let error = match failure {
+            AdvanceFailure::BatchPanic => h.advance_batch().err().unwrap(),
+            AdvanceFailure::RowRender | AdvanceFailure::RowPanic => h.advance_row().unwrap_err(),
+        }
+        .to_owned();
+        match failure {
+            AdvanceFailure::RowRender => assert!(error.contains("interior NUL"), "{error}"),
+            AdvanceFailure::RowPanic => {
+                assert_eq!(error, "pgdatalake-core panic: synthetic decoder panic");
+            }
+            AdvanceFailure::BatchPanic => assert_eq!(error, "synthetic decoder panic"),
+        }
+        assert_eq!(h.current_row, [] as [CString; 0]);
+        assert!(h.current_batch.is_none());
+        assert!(h.batch_cols.is_empty());
+        assert!(
+            reader_ref.upgrade().is_none(),
+            "retained reader after {failure:?}"
+        );
+        assert!(
+            batch_ref.upgrade().is_none(),
+            "retained decoded batch after {failure:?}"
+        );
+        assert_eq!(h.advance_row().unwrap_err(), error);
+        assert_eq!(h.advance_batch().err(), Some(error.as_str()));
+        let expected_pulls = if matches!(failure, AdvanceFailure::RowRender) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(pulls.load(Ordering::Relaxed), expected_pulls);
+    }
+
+    #[test]
+    fn row_render_failure_releases_reader_payload() {
+        check_terminal_advance_releases_payload(AdvanceFailure::RowRender);
+    }
+
+    #[test]
+    fn row_panic_releases_reader_payload() {
+        check_terminal_advance_releases_payload(AdvanceFailure::RowPanic);
+    }
+
+    #[test]
+    fn batch_panic_releases_reader_payload() {
+        check_terminal_advance_releases_payload(AdvanceFailure::BatchPanic);
     }
 }

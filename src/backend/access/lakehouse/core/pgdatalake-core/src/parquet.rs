@@ -4,6 +4,7 @@
 //! (struct/list/map) decode in the type-matrix slice (doc 05). Iceberg type
 //! -> Postgres type mapping happens on the C/FDW side.
 
+use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
@@ -1103,15 +1104,20 @@ fn validate_iceberg_type(
     }
 }
 
+type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + Send>;
+
+enum BatchSource {
+    Reading(BatchReader),
+    Exhausted,
+    Failed(StorageError),
+}
+
 /// Projected row iterator over one parquet object.
 pub struct ParquetRows {
-    /// P0b3: the batch source is LAZY for the scan path — row groups
-    /// decode on demand as the consumer walks rows, so early termination
-    /// (LIMIT, session abort) skips the remaining groups' decode work
-    /// entirely. `open_all` (delete-file processing, small files) stores an
-    /// eager iterator instead.
-    batches: Box<dyn Iterator<Item = arrow::record_batch::RecordBatch> + Send>,
-    current: Option<arrow::record_batch::RecordBatch>,
+    /// Scans decode row groups on demand. `open_all` validates the entire
+    /// delete file at open and supplies an eager iterator.
+    batches: BatchSource,
+    current: Option<RecordBatch>,
     row: usize,
     column_names: Vec<String>,
     column_indices: Vec<usize>,
@@ -1146,6 +1152,26 @@ impl std::fmt::Debug for ParquetRows {
 }
 
 impl ParquetRows {
+    #[cfg(test)]
+    pub(crate) fn from_test_batches(
+        batches: impl Iterator<Item = Result<RecordBatch, StorageError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            batches: BatchSource::Reading(Box::new(batches)),
+            current: None,
+            row: 0,
+            column_names: vec!["s".to_owned()],
+            column_indices: vec![0],
+            projection_len: 1,
+            row_groups_pruned: 0,
+            row_filter: None,
+            num_rows_in_current: 0,
+            batch_start_abs: 0,
+            deletes: RowDeletes::default(),
+            eq_col_indices: Vec::new(),
+        }
+    }
+
     /// Open a parquet object with a projection (column names, in the
     /// requested order). Unknown columns are a Config error (doc 03 §5:
     /// schema drift surfaces cleanly).
@@ -1348,20 +1374,16 @@ impl ParquetRows {
                     binding.is_some(),
                 )
             });
-        let batches: Box<dyn Iterator<Item = arrow::record_batch::RecordBatch> + Send> =
-            if let Some(read) = coalesced {
-                Box::new(std::iter::once_with(move || {
-                    read.read(&ranged)
-                        .unwrap_or_else(|e| panic!("lakehouse: coalesced parquet decode: {e}"))
-                }))
-            } else {
-                let reader = builder
-                    .build()
-                    .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
-                Box::new(reader.map(|batch| {
-                    batch.unwrap_or_else(|e| panic!("lakehouse: parquet decode mid-scan: {e}"))
-                }))
-            };
+        let batches: BatchReader = if let Some(read) = coalesced {
+            Box::new(std::iter::once_with(move || read.read(&ranged)))
+        } else {
+            let reader = builder
+                .build()
+                .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
+            Box::new(reader.map(|batch| {
+                batch.map_err(|e| StorageError::Decode(format!("parquet decode mid-scan: {e}")))
+            }))
+        };
 
         // A ProjectionMask SELECTS columns, it does not reorder them:
         // masked batches hold the selected set in FILE order. Position of
@@ -1416,7 +1438,7 @@ impl ParquetRows {
             .collect();
         Ok(Self {
             num_rows_in_current: 0,
-            batches,
+            batches: BatchSource::Reading(batches),
             current: None,
             row: 0,
             column_names,
@@ -1471,12 +1493,12 @@ impl ParquetRows {
         let reader = builder
             .build()
             .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
-        let batches: Vec<arrow::record_batch::RecordBatch> = reader
+        let batches: Vec<RecordBatch> = reader
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| StorageError::Decode(format!("parquet read: {e}")))?;
         Ok(Self {
             num_rows_in_current: 0,
-            batches: Box::new(batches.into_iter()),
+            batches: BatchSource::Reading(Box::new(batches.into_iter().map(Ok))),
             current: None,
             row: 0,
             column_names: names,
@@ -1495,40 +1517,53 @@ impl ParquetRows {
         &self.column_names
     }
 
-    /// Advance to the next row across batch boundaries; false when done.
-    /// After a `true` return, `row` points at the current row (first call
-    /// after `open()` selects row 0). Named `next` deliberately: the FFI and
-    /// FDW drive it imperatively; implementing `std::iter::Iterator` would
-    /// borrow-split `value()` against the mutable cursor.
+    /// Release input and decoded buffers when the host has terminated its cursor.
+    pub(crate) fn discard_batches(&mut self) {
+        self.current = None;
+        if matches!(self.batches, BatchSource::Reading(_)) {
+            self.batches = BatchSource::Exhausted;
+        }
+    }
+
+    fn stop_after_error(&mut self, error: StorageError) -> StorageError {
+        self.batches = BatchSource::Failed(error.clone());
+        self.current = None;
+        error
+    }
+
+    fn advance_batch(&mut self) -> Result<bool, StorageError> {
+        let batch = match &mut self.batches {
+            BatchSource::Reading(batches) => batches.next(),
+            BatchSource::Exhausted => return Ok(false),
+            BatchSource::Failed(error) => return Err(error.clone()),
+        };
+        let Some(batch) = batch else {
+            self.batches = BatchSource::Exhausted;
+            self.current = None;
+            return Ok(false);
+        };
+        let batch = batch.map_err(|error| self.stop_after_error(error))?;
+        self.batch_start_abs += self.num_rows_in_current as u64;
+        self.num_rows_in_current = batch.num_rows();
+        self.current = Some(batch);
+        self.row = 0;
+        Ok(true)
+    }
+
+    /// Advance to the next row across batch boundaries. `Ok(false)` means
+    /// EOF. An error terminates the cursor and is returned on every
+    /// subsequent advance. After `Ok(true)`, `value()` accesses the row.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> bool {
+    pub fn next(&mut self) -> Result<bool, StorageError> {
         loop {
             if self.current.is_some() && self.row + 1 < self.num_rows_in_current {
                 self.row += 1;
-                if self.current_row_deleted() {
-                    continue;
-                }
-                return true;
+            } else if !self.advance_batch()? {
+                return Ok(false);
             }
-            // P0b3: the LAZY decode happens HERE — the reader decodes the
-            // next row group only when the consumer has drained the
-            // previous one. A decode failure panics: the C FFI wraps this
-            // call in catch_unwind (13-review #8 tri-state), converting it
-            // to a loud ERROR instead of a silent EOF.
-            let Some(batch) = self.batches.next() else {
-                return false; // genuine EOF
-            };
-            self.batch_start_abs += self.num_rows_in_current as u64;
-            self.num_rows_in_current = batch.num_rows();
-            self.current = Some(batch);
-            self.row = 0;
-            if self.num_rows_in_current == 0 {
-                continue;
+            if self.num_rows_in_current != 0 && !self.current_row_deleted() {
+                return Ok(true);
             }
-            if self.current_row_deleted() {
-                continue;
-            }
-            return true;
         }
     }
 
@@ -1576,6 +1611,7 @@ impl ParquetRows {
     /// borrow `current`'s buffers — valid until the following
     /// `next_batch`/`next` call or drop. Deletes/DVs are already applied
     /// via `live_idx`; the C consumer never sees dead rows.
+    /// An error terminates the cursor and is returned on subsequent advances.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
         use arrow::array::Array as _;
         use arrow::array::{
@@ -1584,17 +1620,9 @@ impl ParquetRows {
         };
         use arrow::datatypes::DataType as DT;
         loop {
-            // P0b3: LAZY decode — the next row group is pulled only when
-            // the consumer has drained the previous batch.
-            let Some(batch) = self.batches.next() else {
-                // keep the shared `current` cursor semantics: after the
-                // last batch, both cursors are exhausted
+            if !self.advance_batch()? {
                 return Ok(None);
-            };
-            self.batch_start_abs += self.num_rows_in_current as u64;
-            self.num_rows_in_current = batch.num_rows();
-            self.row = 0;
-            self.current = Some(batch);
+            }
             if self.num_rows_in_current == 0 {
                 continue;
             }
@@ -1743,11 +1771,12 @@ impl ParquetRows {
                                 }
                             };
                             if s.contains('\0') {
-                                return Err(StorageError::Decode(format!(
+                                let error = StorageError::Decode(format!(
                                     "column {:?} value contains an interior NUL byte and \
                                      cannot be returned as text",
                                     self.column_names.get(c).cloned().unwrap_or_default()
-                                )));
+                                ));
+                                return Err(self.stop_after_error(error));
                             }
                             view.rendered.push(s.to_string());
                         }
@@ -1795,11 +1824,12 @@ impl ParquetRows {
                                 CellValue::Str(s) => s,
                                 CellValue::Null => String::new(),
                                 other => {
-                                    return Err(StorageError::Decode(format!(
+                                    let error = StorageError::Decode(format!(
                                         "batch render: unexpected cell {:?} for column {:?}",
                                         other,
                                         self.column_names.get(c).cloned().unwrap_or_default()
-                                    )))
+                                    ));
+                                    return Err(self.stop_after_error(error));
                                 }
                             };
                             view.rendered.push(s);
@@ -2187,7 +2217,7 @@ mod tests {
         });
         let mut rows =
             ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
         let Err(error) = ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding)
         else {
@@ -2217,7 +2247,7 @@ mod tests {
         let mut rows = ParquetRows::open(&io, "a.parquet", &["id", "name", "at"]).unwrap();
         assert_eq!(rows.column_names(), ["id", "name", "at"]);
 
-        assert!(rows.next(), "row 0");
+        assert!(rows.next().unwrap(), "row 0");
         assert_eq!(rows.value(0), CellValue::Int64(1));
         assert_eq!(rows.value(1), CellValue::Str("alpha".into()));
         assert_eq!(
@@ -2226,12 +2256,12 @@ mod tests {
             "timestamp micros decode (slice 12 regression)"
         );
 
-        assert!(rows.next(), "row 1");
+        assert!(rows.next().unwrap(), "row 1");
         assert_eq!(rows.value(0), CellValue::Int64(2));
         assert_eq!(rows.value(1), CellValue::Null);
         assert_eq!(rows.value(2), CellValue::Null);
 
-        assert!(rows.next(), "row 2");
+        assert!(rows.next().unwrap(), "row 2");
         assert_eq!(rows.value(0), CellValue::Int64(3));
         assert_eq!(rows.value(1), CellValue::Str("gamma".into()));
         assert_eq!(
@@ -2243,7 +2273,7 @@ mod tests {
             "2023-11-14 22:13:20.000000+00"
         );
 
-        assert!(!rows.next(), "exhausted");
+        assert!(!rows.next().unwrap(), "exhausted");
     }
 
     #[test]
@@ -2313,7 +2343,7 @@ mod tests {
 
         let mut rows = ParquetRows::open(&io, "a.parquet", &["name", "id"]).unwrap();
         assert_eq!(rows.column_names(), ["name", "id"]);
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("alpha".into()));
         assert_eq!(rows.value(1), CellValue::Int64(1));
     }
@@ -2374,7 +2404,7 @@ mod tests {
         let mut rows =
             ParquetRows::open_with_deletes(&io, "a.parquet", &["id"], deletes, None).unwrap();
         let mut seen = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             match rows.value(0) {
                 CellValue::Int64(v) => seen.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -2426,7 +2456,7 @@ mod tests {
         let mut rows =
             ParquetRows::open_with_deletes(&io, "data.parquet", &["name"], deletes, None).unwrap();
         let mut seen = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             match rows.value(0) {
                 CellValue::Str(v) => seen.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -2466,13 +2496,13 @@ mod tests {
         .unwrap();
 
         let mut rows = ParquetRows::open(&io, "d.parquet", &["amount"]).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("123.45".into()));
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("-5.00".into()));
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Null);
-        assert!(!rows.next());
+        assert!(!rows.next().unwrap());
     }
 
     /// TDD anchor (M1 slice 21, conformance gate): uuid columns (parquet
@@ -2509,15 +2539,15 @@ mod tests {
         .unwrap();
 
         let mut rows = ParquetRows::open(&io, "u.parquet", &["uid"]).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         // 16 zero bytes with 0x12 at offset 6 -> group3 = 1200
         assert_eq!(
             rows.value(0),
             CellValue::Str("00000000-0000-1200-0000-000000000000".into())
         );
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Null);
-        assert!(!rows.next());
+        assert!(!rows.next().unwrap());
     }
 
     /// TDD anchor (M1 slice 21, conformance gate): date, time, and binary
@@ -2592,7 +2622,7 @@ mod tests {
             "gate: no pruning with pos deletes"
         );
         let mut got = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             match rows.value(0) {
                 CellValue::Int64(v) => got.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -2610,7 +2640,7 @@ mod tests {
             ParquetRows::open_with_deletes(&io, "rgd.parquet", &["id"], rd, Some(&ge60)).unwrap();
         assert_eq!(rows.row_groups_pruned, 0);
         let mut got = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             match rows.value(0) {
                 CellValue::Int64(v) => got.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -2685,7 +2715,7 @@ mod tests {
         assert_eq!(rows.row_groups_pruned, 1, "group 1 (ids 1..=50) pruned");
 
         let mut got = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             match rows.value(0) {
                 CellValue::Int64(v) => got.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -2753,15 +2783,15 @@ mod tests {
         .unwrap();
 
         let mut rows = ParquetRows::open(&io, "dtb.parquet", &["d", "t", "b"]).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-01".into()));
         assert_eq!(rows.value(1), CellValue::Str("10:10:10.000000".into()));
         assert_eq!(rows.value(2), CellValue::Str("\\xdeadbeef".into()));
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("2024-01-01".into()));
         assert_eq!(rows.value(1), CellValue::Str("00:00:00.000000".into()));
         assert_eq!(rows.value(2), CellValue::Null);
-        assert!(!rows.next());
+        assert!(!rows.next().unwrap());
     }
 }
 
@@ -2848,7 +2878,7 @@ mod pos_delete_applicability_tests {
         let rows = ParquetRows::open_with_deletes(&io, &key, &[], rd, None).unwrap();
         let mut seen = 0;
         let mut r = rows;
-        while r.next() {
+        while r.next().unwrap() {
             seen += 1;
         }
         assert_eq!(seen, 2, "deleted row 11 skipped even with empty projection");
@@ -2915,7 +2945,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut count = 0;
-        while rows.next() {
+        while rows.next().unwrap() {
             count += 1;
         }
         assert_eq!(count, n);
@@ -2938,7 +2968,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut count2 = 0;
-        while rows.next() {
+        while rows.next().unwrap() {
             count2 += 1;
         }
         assert_eq!(count2, n);
@@ -3009,7 +3039,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             let id = match rows.value(0) {
                 CellValue::Int64(v) => v,
                 other => panic!("id cell wrong: {other:?}"),
@@ -3129,6 +3159,180 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    fn advance_failure_fixture(rows: usize) -> Vec<u8> {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::{Compression, ZstdLevel};
+        use parquet::file::properties::WriterProperties;
+
+        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", id.clone()), ("score", id)]).unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1024))
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn ordinary_advance_failure_is_terminal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payload = Bytes::from(advance_failure_fixture(2048));
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(payload.clone()).unwrap();
+        let (late_start, late_len) = metadata.metadata().row_group(1).column(0).byte_range();
+        let mut corrupt_payload = payload.to_vec();
+        // Damage the compressed frame in the second group's projected data
+        // column. The page header, footer and first group stay intact.
+        let chunk = &mut corrupt_payload[late_start as usize..(late_start + late_len) as usize];
+        let zstd_magic = [0x28, 0xb5, 0x2f, 0xfd];
+        let magic = chunk
+            .windows(zstd_magic.len())
+            .position(|w| w == zstd_magic)
+            .unwrap();
+        chunk[magic..magic + zstd_magic.len()].fill(0);
+
+        for (source, diagnostic) in [
+            (payload.to_vec(), "403 Forbidden"),
+            (corrupt_payload, "Unknown frame descriptor"),
+        ] {
+            let fixture = RangeFixture::new(source);
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let open = || {
+                ParquetRows::open_internal(
+                    &fixture.io,
+                    "data",
+                    &["id"],
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap()
+            };
+
+            let mut early = open();
+            let footer_reads = fixture.ranges().len();
+            let first = early.next_batch().unwrap().unwrap();
+            assert_eq!(first.cols[0].i64s, (0..1024).collect::<Vec<_>>());
+            drop(early);
+            let reads = fixture.ranges();
+            assert!(reads.len() > footer_reads);
+            assert!(reads[footer_reads..]
+                .iter()
+                .all(|range| range.end as u64 <= late_start));
+
+            for by_batch in [false, true] {
+                let mut rows = open();
+                let BatchSource::Reading(mut source) =
+                    std::mem::replace(&mut rows.batches, BatchSource::Exhausted)
+                else {
+                    panic!("expected an open batch source");
+                };
+                let pulls = Arc::new(AtomicUsize::new(0));
+                let counted = pulls.clone();
+                rows.batches = BatchSource::Reading(Box::new(std::iter::from_fn(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    source.next()
+                })));
+                if by_batch {
+                    let first = rows.next_batch().unwrap().unwrap();
+                    assert_eq!(first.start_abs, 0);
+                    assert_eq!(first.cols[0].i64s, (0..1024).collect::<Vec<_>>());
+                } else {
+                    for value in 0..1024 {
+                        assert!(rows.next().unwrap());
+                        assert_eq!(rows.value(0), CellValue::Int64(value));
+                    }
+                }
+                let prefix_reads = fixture.ranges().len();
+                if diagnostic == "403 Forbidden" {
+                    fixture.fail_next.store(true, Ordering::Relaxed);
+                }
+                let error = if by_batch {
+                    rows.next_batch().unwrap_err()
+                } else {
+                    rows.next().unwrap_err()
+                };
+                assert!(
+                    matches!(&error, StorageError::Decode(message) if message.contains(diagnostic)),
+                    "{error}"
+                );
+                let failed_reads = fixture.ranges();
+                assert!(failed_reads.len() > prefix_reads);
+                assert!(failed_reads[prefix_reads].start as u64 >= late_start);
+                assert_eq!(pulls.load(Ordering::Relaxed), 2);
+                assert_eq!(rows.next().unwrap_err().to_string(), error.to_string());
+                assert_eq!(
+                    rows.next_batch().unwrap_err().to_string(),
+                    error.to_string()
+                );
+                assert_eq!(pulls.load(Ordering::Relaxed), 2);
+                assert_eq!(fixture.ranges(), failed_reads);
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_batch_advance_failure_is_terminal() {
+        use std::sync::atomic::Ordering;
+
+        let payload = Bytes::from(advance_failure_fixture(1024));
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(payload.clone()).unwrap();
+        let group = metadata.metadata().row_group(0);
+        let first_byte = group.column(0).byte_range().0;
+        let (last_start, last_len) = group.column(1).byte_range();
+        let fixture = RangeFixture::new(payload.to_vec());
+        let mut io = fixture.io.clone();
+        io.read_coalescing = true;
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let open = || {
+            ParquetRows::open_internal(
+                &io,
+                "data",
+                &["id", "score"],
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap()
+        };
+
+        let mut rows = open();
+        let footer_reads = fixture.ranges().len();
+        fixture.fail_next.store(true, Ordering::Relaxed);
+        let error = rows.next_batch().unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Http(message) if message.contains("403 Forbidden")),
+            "{error}"
+        );
+        let failed_reads = fixture.ranges();
+        let expected_union = first_byte as usize..(last_start + last_len) as usize;
+        assert_eq!(
+            &failed_reads[footer_reads..],
+            std::slice::from_ref(&expected_union)
+        );
+        assert_eq!(
+            rows.next_batch().unwrap_err().to_string(),
+            error.to_string()
+        );
+        assert_eq!(fixture.ranges(), failed_reads);
+
+        let mut fresh = open();
+        assert_eq!(fresh.next_batch().unwrap().unwrap().rows, 1024);
+        assert!(fresh.next_batch().unwrap().is_none());
+        let eof_reads = fixture.ranges();
+        assert!(!fresh.next().unwrap());
+        assert!(fresh.next_batch().unwrap().is_none());
+        assert_eq!(fixture.ranges(), eof_reads);
+    }
+
     #[test]
     fn projected_pages_coalesce_without_fetching_the_adjacent_column() {
         use arrow::array::{Int64Array, StringArray};
@@ -3186,7 +3390,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut got = Vec::new();
-        while rows.next() {
+        while rows.next().unwrap() {
             got.push(rows.value(0));
         }
         assert_eq!(
@@ -3281,7 +3485,7 @@ mod pos_delete_applicability_tests {
                 let after_footer = fixture.ranges().len();
                 let offset = if columns[1] == 1 { 10 } else { 20 };
                 for row in 0..1024 {
-                    assert!(current.next());
+                    assert!(current.next().unwrap());
                     assert_eq!(current.value(0), CellValue::Int64(row));
                     assert_eq!(current.value(1), CellValue::Int64(row + offset));
                 }
@@ -3408,7 +3612,7 @@ mod pos_delete_applicability_tests {
                 let footer_requests = fixture.ranges().len();
                 let offset = if projection[1] == "score" { 10 } else { 20 };
                 for row in 0..1024 {
-                    assert!(reader.next());
+                    assert!(reader.next().unwrap());
                     assert_eq!(reader.value(0), CellValue::Int64(row));
                     assert_eq!(reader.value(1), CellValue::Int64(row + offset));
                 }
@@ -3528,10 +3732,10 @@ mod pos_delete_applicability_tests {
                     .unwrap();
             let footer_requests = fixture.ranges().len();
             for expected in ["a", "d", "e"] {
-                assert!(rows.next());
+                assert!(rows.next().unwrap());
                 assert_eq!(rows.value(0), CellValue::Str(expected.into()));
             }
-            assert!(!rows.next());
+            assert!(!rows.next().unwrap());
             let ranges = fixture.ranges();
             let data = &ranges[footer_requests..];
             reads.push((
@@ -3832,7 +4036,7 @@ mod pos_delete_applicability_tests {
                 ParquetRows::open_internal(&io, "data", &["payload"], deletes, None, cache, None)
                     .unwrap();
             let footer_count = fixture.ranges().len();
-            assert!(rows.next());
+            assert!(rows.next().unwrap());
             let first = fixture.ranges();
             assert!(first.len() > footer_count);
             assert!(first[footer_count..]
@@ -3843,10 +4047,10 @@ mod pos_delete_applicability_tests {
                 if [1, 3, group_rows].contains(&pos) {
                     continue;
                 }
-                assert!(rows.next());
+                assert!(rows.next().unwrap());
                 assert_eq!(rows.value(0), CellValue::Str(expected.clone()));
             }
-            assert!(!rows.next());
+            assert!(!rows.next().unwrap());
             let all_ranges = fixture.ranges();
             requests.push((
                 all_ranges.len(),
@@ -3895,7 +4099,7 @@ mod pos_delete_applicability_tests {
                 None,
             )
             .unwrap();
-            assert!(rows.next());
+            assert!(rows.next().unwrap());
             assert_eq!(rows.value(4), CellValue::Str("0".repeat(512)));
             ranges.push(fixture.ranges());
         }

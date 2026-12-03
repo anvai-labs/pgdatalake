@@ -16,7 +16,7 @@ pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{ReadTransport, ScopedS3Connector};
 
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum StorageError {
     NotFound(String),
     ReadDenied(String),
