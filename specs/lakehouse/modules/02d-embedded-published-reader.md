@@ -139,7 +139,10 @@ Repeated advances return the terminal error and issue zero further reads.
 This contract is for Rust read operations. PostgreSQL retains the existing
 row/batch ABI and its interrupt checkpoint. The bounded catalog/metadata path
 has its own admission status contract. Provider qualification and the public
-error surface for an external host remain separate gates.
+error surface for an external host remain separate gates. A rebuilt stock PG19
+extension canceled a held ordinary body and a held coalesced body at Lakekeeper
+pin `399828466134676865`. Each returned SQLSTATE `57014`. A fresh query on the
+same backend returned [10,20,20,30], with the same multiplicities as Trino.
 
 **Next integration seam.** Module 01 owns producing the admitted snapshot plan
 and table root. Module 02 consumes that capability by value, opens one data
@@ -189,9 +192,13 @@ With PyArrow 20.0.0 and avro-python3 1.10.2 installed, run
 `python3 src/test/lakehouse/fixtures/embedded-reader-physical-check.py` for
 the file-level check. Run `embedded-reader-fdw-check.py` in the same directory
 using an installed extension, a disposable PostgreSQL cluster and the test
-SeaweedFS S3 endpoint (`LH_S3`). It uses a loopback REST pointer and a fresh
-S3 prefix, verifies the SQL multisets and prints the actual pin, scores and
-catalog request count. These are synthetic pinned reads through the FDW.
+Lakekeeper and SeaweedFS endpoints (`LH_CATALOG` and `LH_S3`). The fixture
+registers generated metadata under its own namespace and uploads files to a
+fresh prefix. A loopback recorder forwards FDW table loads to Lakekeeper.
+The receipt prints the pin, scores and FDW catalog request count. With
+`--trino`, Trino reads the same canonical objects through that catalog. The
+stock CI lane compares both engines, the fork lane runs the PostgreSQL cases,
+and both run the generation control.
 Qualifying hosted catalog authorization, managed overlays or an external
 owned-batch interface requires their own runs.
 
@@ -204,7 +211,7 @@ java --class-path "$ICEBERG_CLASSPATH" src/test/lakehouse/fixtures/EmbeddedReade
   "$METADATA_PATH" specs/lakehouse/modules/fixtures/embedded-reader-v1.json
 ```
 
-The local run used JDK 23, Apache Iceberg data and parquet 1.10.0 with their
+The Java checker verifies the table UUID, ref, snapshot and schema. The local run used JDK 23, Apache Iceberg data and parquet 1.10.0 with their
 transitive dependencies, and Hadoop client API/runtime 3.4.1. Iceberg's
 generic reader applied the deletes at the pinned snapshot. It agreed with
 the expected bags and count. CI runs the Python physical check and the SQL

@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 from avro.datafile import DataFileReader
 from avro.io import DatumReader
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from embedded_reader_fixture import VECTOR_PATH, materialize
@@ -161,28 +162,72 @@ def scan(files, projection, residual):
 def check_delete_files(vector, files):
     # The deliberately inapplicable position delete must still be in the
     # physical table. Its absence alone would leave the query results unchanged.
+    data_uris = {}
+    for _, file in files:
+        if file["content"] == 0:
+            uri = file["file_path"]
+            file_id = local_path(uri).name
+            assert file_id not in data_uris, f"ambiguous manifest data file ID: {file_id}"
+            data_uris[file_id] = uri
+    vector_ids = [file["id"] for file in vector["data_files"]]
+    assert len(data_uris) == len(vector_ids) and data_uris.keys() == set(vector_ids)
+
     positions = Counter()
     equalities = Counter()
     for sequence, file in files:
         if file["content"] == 1:
             for row in parquet_rows(file, [POSITION_PATH_ID, POSITION_ORDINAL_ID]):
-                positions[
-                    sequence, local_path(row[POSITION_PATH_ID]).name, row[POSITION_ORDINAL_ID]
-                ] += 1
+                positions[sequence, row[POSITION_PATH_ID], row[POSITION_ORDINAL_ID]] += 1
         elif file["content"] == 2:
             ids = file["equality_ids"]
             for row in parquet_rows(file, ids):
                 equalities[sequence, tuple(ids), tuple(row[i] for i in ids)] += 1
-    assert positions == Counter(
-        (delete["data_sequence_number"], delete["data_file"], pos)
+    expected_positions = Counter(
+        (delete["data_sequence_number"], data_uris[delete["data_file"]], pos)
         for delete in vector["position_deletes"]
         for pos in delete["positions"]
     )
+    if positions != expected_positions:
+        raise AssertionError(
+            f"position delete target mismatch: expected {expected_positions}, got {positions}"
+        )
     assert equalities == Counter(
         (delete["data_sequence_number"], tuple(delete["equality_ids"]), tuple(key))
         for delete in vector["equality_deletes"]
         for key in delete["keys"]
     )
+
+
+def check_misdirected_position_delete(root, vector, files):
+    # Redirect the stale delete to a sibling table. Its sequence number already
+    # prevents it from changing scan results, so this requires a physical check.
+    target = (root / "data" / "new.parquet").as_uri()
+    sibling = (root.with_name(root.name + "-unrelated") / "data" / "new.parquet").as_uri()
+    for _, file in files:
+        if file["content"] != 1:
+            continue
+        path = local_path(file["file_path"])
+        parquet = pq.ParquetFile(path)
+        column_name = parquet_fields(parquet)[POSITION_PATH_ID]
+        table = parquet.read()
+        targets = table[column_name].to_pylist()
+        if target not in targets:
+            continue
+        index = table.schema.get_field_index(column_name)
+        wrong_targets = pa.array([sibling if uri == target else uri for uri in targets])
+        table = table.set_column(index, table.schema.field(index), wrong_targets)
+        pq.write_table(table, path, store_schema=False)
+        break
+    else:
+        raise AssertionError("fixture lacks the stale delete for new.parquet")
+
+    try:
+        check_delete_files(vector, files)
+    except AssertionError as error:
+        if not str(error).startswith("position delete target mismatch:"):
+            raise
+        return
+    raise AssertionError("position delete targeting a sibling path was accepted")
 
 
 def check_stream_file(root, spec):
@@ -200,7 +245,7 @@ def check_stream_file(root, spec):
 def main():
     vector = json.loads(VECTOR_PATH.read_text())
     with TemporaryDirectory(prefix="embedded-reader-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         metadata_path = materialize(vector, root)
         fields, files, schemas = read_snapshot(metadata_path, vector["table"])
         assert list(fields.values()) == vector["schema"]
@@ -238,6 +283,8 @@ def main():
             print(f"{case['id']}: {len(rows)} rows")
         check_stream_file(root, vector["stream_fixture"])
         print("same-file-two-groups: 2 physical row groups")
+        check_misdirected_position_delete(root, vector, files)
+        print("stale-position-delete: rejected sibling table URI")
 
 
 if __name__ == "__main__":

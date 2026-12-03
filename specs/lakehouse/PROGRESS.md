@@ -20,8 +20,8 @@ terminal pulls. See the [decoder results and remaining error-mapping gate](modul
 The first E3 increment preserves typed origin failures across ordinary and
 coalesced Parquet reads. Q now materializes the
 [shared vector](modules/fixtures/embedded-reader-v1.json) as Iceberg v2
-metadata, Avro manifests and Parquet data/delete files. A stock PG19 scoped
-FDW replay returned the exact four expected bags/counts at pin
+metadata, Avro manifests and Parquet data/delete files. Stock PG19 and Trino read the same objects through Lakekeeper and
+returned the exact four expected bags/counts at pin
 `9007199254740993`. Next, wire scoped admission to a Rust stream returning
 owned, compact visible batches and test retention after stream close.
 Python and downstream Rust host smokes, new managed wiring and cross-host

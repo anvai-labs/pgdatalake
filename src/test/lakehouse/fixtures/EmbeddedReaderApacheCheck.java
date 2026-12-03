@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.Files;
 import org.apache.iceberg.Schema;
@@ -120,6 +121,11 @@ public class EmbeddedReaderApacheCheck {
         long snapshot = Long.parseLong(pin.get("snapshot_id").asText());
         String metadata = new File(args[0]).toURI().toString();
         Table table = new BaseTable(new StaticTableOperations(metadata, new LocalFileIO()), "embedded-reader");
+        UUID expectedUuid = UUID.fromString(pin.get("table_uuid").asText());
+        UUID actualUuid = table.uuid();
+        if (!expectedUuid.equals(actualUuid)) {
+            throw new IllegalStateException("Expected Iceberg table UUID " + expectedUuid + ", got " + actualUuid);
+        }
         if (table.snapshot(pin.get("ref").asText()).snapshotId() != snapshot
                 || table.schema().schemaId() != pin.get("schema_id").asInt()) {
             throw new IllegalStateException("Unexpected Iceberg snapshot or schema");
