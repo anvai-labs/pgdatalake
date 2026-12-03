@@ -13,4 +13,13 @@ SELECT lakehouse.version()
 -- pg_datalake_core_version(); it is a single value for both faces.
 SELECT lakehouse.version() = lakehouse.version() AS stable;
 
+-- Fresh-install schema completeness (TDD for the stale-default bug): a plain
+-- CREATE EXTENSION must land on the CURRENT chain top, carrying the newest
+-- SQL objects. default_version in lakehouse.control tracks the highest
+-- lakehouse--<v>--<v+1>.sql; bump it in the same commit that adds a script.
+SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
+
+SELECT count(*) AS newest_sql_objects FROM information_schema.routines
+ WHERE routine_name IN ('origin_stats_reset', 'origin_stats', 'read_profile');
+
 DROP EXTENSION lakehouse;
