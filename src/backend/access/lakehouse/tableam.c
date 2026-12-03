@@ -2020,10 +2020,6 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support row-level security scans")));
-			if (lakehouse_find_write_entry(RelationGetRelid(rel)) != NULL)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("bound managed capture does not support scans with staged writes")));
 			scan->capture_bound = true;
 			lakehouse_admit_managed_cut(scan);
 		}
@@ -2050,7 +2046,9 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 	lakehouse_scan_common_setup(scan, rel, NULL);
 	scan->row_in_task = 0;
 	scan->cur_task_path = NULL;
-	scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
+	/* A bound cursor must never acquire rows staged after its admission. */
+	if (!scan->capture_bound)
+		scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
 	register_scan_for_dml(RelationGetRelid(rel), scan);
 	return (TableScanDesc) scan;
 }
@@ -2589,12 +2587,24 @@ static void
 lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 {
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
+	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
 	Oid			reader = GetUserId();
 	Oid			owner = capture_table_owner("managed_capture_state", true);
 	Oid			user;
 	int			sec_context;
 	MemoryContext scan_context = GetMemoryChunkContext(scan);
 	bool		admitted = false;
+
+	/*
+	 * A refused write or an INSERT rolled back to a savepoint may leave an
+	 * empty transaction entry. Only the current binding's bookkeeping can be
+	 * ignored. An unbound session might still perform COW at commit.
+	 */
+	if (entry != NULL && (!entry->bound_capture || entry->ws != NULL ||
+						  entry->staged_rows != 0 || entry->n_tomb_files != 0))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("bound managed capture does not support scans with staged writes")));
 
 	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
@@ -2650,6 +2660,11 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support table scans")));
+	if (entry != NULL &&
+		memcmp(&entry->binding_id, &scan->admission.binding, sizeof(pg_uuid_t)) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("managed capture binding changed within the transaction")));
 }
 
 /*
@@ -3601,10 +3616,6 @@ lakehouse_managed_cut_count(Oid relid)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support row-level security scans")));
-	if (lakehouse_find_write_entry(relid) != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("bound managed capture does not support scans with staged writes")));
 
 	rel = RelationIdGetRelation(relid);
 	scan = palloc0(sizeof(LakehouseTableScanDescData));
@@ -3759,7 +3770,7 @@ check_cow_scan(ScanSession *session)
 static void
 capture_tombstone(Relation rel, ItemPointer tid)
 {
-	LakehouseWriteEntry *entry = get_write_entry(rel);
+	LakehouseWriteEntry *entry;
 	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
 	uint64		task_idx;
 	uint64		rowidx;
@@ -3790,6 +3801,11 @@ capture_tombstone(Relation rel, ItemPointer tid)
 				 errdetail("Task %llu, file position %llu.",
 						   (unsigned long long) task_idx,
 						   (unsigned long long) rowidx)));
+	if (scan->capture_bound)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("bound managed capture only supports staged inserts")));
+	entry = get_write_entry(rel);
 	open_write_session(entry, entry->tupdesc);
 	if (!pg_datalake_write_matches_scan(entry->ws, scan->session))
 		ereport(ERROR,
