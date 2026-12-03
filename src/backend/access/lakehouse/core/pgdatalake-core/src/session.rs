@@ -525,6 +525,7 @@ impl CatalogClient {
                 required: false,
                 r#type: ty.clone(),
                 doc: None,
+                initial_default: None,
             })
             .collect();
         let schema = Schema {

@@ -41,6 +41,7 @@ impl PreparedReadPlan {
             predicate,
             root,
             field_mode,
+            format_version: _,
         } = bound;
         let fields = schema
             .fields
@@ -122,7 +123,7 @@ impl PreparedReadPlan {
         let scope = self.scope.as_ref();
         let (io, key) = open_read_object(&file.file_path, Some(&self.s3), scope.map(|s| &s.root))?;
         let interruptible = options.interrupt.is_some()
-            || scope.is_some_and(|scope| scope.root.cancellation.is_some());
+            || scope.is_some_and(|scope| scope.root.interrupt.is_some());
         let mut io = io
             .with_read_interrupt(options.interrupt)
             .with_read_window_growth(if interruptible {

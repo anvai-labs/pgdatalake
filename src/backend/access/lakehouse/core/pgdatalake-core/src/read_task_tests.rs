@@ -7,11 +7,13 @@ use crate::published_reader::{
     PublishedTable, PublishedTableConfig, ReadCancellation, StorageCredentials, VisibleReadError,
     VisibleScanRequest,
 };
-use crate::read_binding::{BoundSnapshotPlan, ReadBinding, ReadTaskOptions, TaskOpenError};
+use crate::read_binding::{
+    BoundSnapshotPlan, PgDatalakeReadStatus, ReadBinding, ReadTaskOptions, TaskOpenError,
+};
 use crate::scan::ScanPredicate;
 use crate::session::S3ClientOptions;
 use crate::snapshot_write::{build_manifest_bytes_entries, build_manifest_list_bytes};
-use crate::storage::StorageError;
+use crate::storage::{ReadInterruptProbe, StorageError};
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
@@ -122,6 +124,9 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
             split_offsets: None,
             equality_ids,
             sort_order_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
         },
     };
     let data_manifest = build_manifest_bytes_entries(&[
@@ -337,6 +342,14 @@ impl SignedFixture {
     }
 
     fn plan(&self, predicate: Option<&ScanPredicate>) -> BoundSnapshotPlan {
+        self.plan_with_interrupt(predicate, None)
+    }
+
+    fn plan_with_interrupt(
+        &self,
+        predicate: Option<&ScanPredicate>,
+        interrupt: Option<ReadInterruptProbe>,
+    ) -> BoundSnapshotPlan {
         ReadBinding::new(
             UUID,
             ROOT.into(),
@@ -352,7 +365,7 @@ impl SignedFixture {
             self.client(),
             predicate,
             Some(&SnapshotSelector::Id { value: PIN }),
-            None,
+            interrupt,
         )
         .unwrap()
     }
@@ -401,6 +414,34 @@ impl Drop for SignedFixture {
             result.unwrap();
         }
     }
+}
+
+#[test]
+fn scoped_prepare_preserves_postgresql_interrupt_probe() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn pg_interrupt() -> bool {
+        INTERRUPTED.with(Cell::get)
+    }
+
+    let fixture = SignedFixture::ordinary();
+    let plan = fixture.plan_with_interrupt(None, Some(pg_interrupt));
+    let planned = fixture.requests();
+    assert!(planned
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+
+    INTERRUPTED.with(|flag| flag.set(true));
+    let result = plan.prepare();
+    INTERRUPTED.with(|flag| flag.set(false));
+    assert_eq!(fixture.requests(), planned);
+    let error = result.err().expect("preparation must honor the probe");
+    assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable);
+    assert_eq!(error.1, StorageError::ReadInterrupted.to_string());
 }
 
 #[test]
@@ -927,6 +968,39 @@ fn owned_visible_stream_preserves_typed_public_admission_failures() {
     assert!(matches!(result, Err(VisibleReadError::PinUnavailable(_))));
     assert_eq!(
         missing
+            .requests()
+            .iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>(),
+        [CATALOG, "metadata.json"]
+    );
+}
+
+#[test]
+fn owned_visible_stream_refuses_format_v4_before_loading_a_root_manifest() {
+    let fixture = SignedFixture::new(
+        BTreeMap::from([(
+            "metadata.json",
+            serde_json::to_vec(&json!({
+                "format-version": 4, "table-uuid": UUID, "location": ROOT,
+                "current-snapshot-id": PIN,
+                "snapshots": [{"snapshot-id": PIN, "root-manifest": format!("{ROOT}/root.avro")}],
+            }))
+            .unwrap(),
+        )]),
+        ProviderResponse::Available,
+    );
+    let result = fixture.published_table().open(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+    );
+    assert!(
+        matches!(result, Err(VisibleReadError::Unsupported(detail)) if detail.contains("version 4"))
+    );
+    assert_eq!(
+        fixture
             .requests()
             .iter()
             .map(|request| request.name)

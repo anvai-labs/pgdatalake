@@ -6,7 +6,12 @@
 //! Wire format references: pyiceberg 0.12's `table/puffin.py` +
 //! `table/deletion_vector.py`; fixtures in
 //! `tests/fixtures/v3_dv_table/` are written by the Apache Iceberg Java
-//! reference implementation (the v3 writer of record).
+//! reference implementation (the v3 writer of record). The scoped reader
+//! uses the published Puffin specification and is covered by the Trino fixture.
+
+mod selected;
+
+pub(crate) use selected::PuffinDvReader;
 
 use crate::storage::StorageError;
 use roaring::RoaringTreemap;

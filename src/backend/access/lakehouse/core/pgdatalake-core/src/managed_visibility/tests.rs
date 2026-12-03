@@ -376,6 +376,10 @@ mod provider_ancestry {
         }
         for metadata in [
             TableMetadata {
+                format_version: crate::catalog::metadata::FormatVersion::V3,
+                ..metadata.clone()
+            },
+            TableMetadata {
                 current_snapshot_id: Some(SIBLING),
                 ..metadata.clone()
             },

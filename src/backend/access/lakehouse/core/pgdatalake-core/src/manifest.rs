@@ -67,19 +67,49 @@ pub struct ManifestListEntry {
 /// schema; we validate it against the spec shape rather than trusting the
 /// embedded schema blindly (metadata fuzz target, doc 10 §4).
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
+    parse_manifest_list_impl(bytes, false)
+}
+
+pub(crate) fn parse_manifest_list_without_encryption(
+    bytes: &[u8],
+) -> Result<Vec<ManifestListEntry>, StorageError> {
+    parse_manifest_list_impl(bytes, true)
+}
+
+fn parse_manifest_list_impl(
+    bytes: &[u8],
+    reject_key_metadata: bool,
+) -> Result<Vec<ManifestListEntry>, StorageError> {
     let reader = AvroReader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest-list avro: {e}")))?;
     validate_schema(reader.writer_schema())?;
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest-list entry: {e}")))?;
-        out.push(entry_from_value(&v)?);
+        out.push(entry_from_value(&v, reject_key_metadata)?);
     }
     Ok(out)
 }
 
-fn entry_from_value(v: &apache_avro::types::Value) -> Result<ManifestListEntry, StorageError> {
+fn entry_from_value(
+    v: &apache_avro::types::Value,
+    reject_key_metadata: bool,
+) -> Result<ManifestListEntry, StorageError> {
     if let apache_avro::types::Value::Record(fields) = v {
+        if reject_key_metadata {
+            use apache_avro::types::Value;
+            let key_metadata = fields.iter().find(|(name, _)| name == "key_metadata");
+            let key_metadata = match key_metadata {
+                Some((_, Value::Union(_, inner))) => inner.as_ref(),
+                Some((_, value)) => value,
+                None => &Value::Null,
+            };
+            if !matches!(key_metadata, Value::Null) {
+                return Err(StorageError::Decode(
+                    "scoped v3 does not support encrypted manifests".into(),
+                ));
+            }
+        }
         // counts/ids are `long` per spec; real writers (pyiceberg 0.12)
         // sometimes emit `int` — accept the Avro promotion (slice 12 interop)
         let get_i64 = |k: &str| -> Result<Option<i64>, StorageError> {
@@ -213,9 +243,8 @@ pub enum ManifestEntryStatus {
     Deleted = 2,
 }
 
-/// File content type: data, position deletes, or equality deletes (v2
-/// read-compat; v3 deletion vectors live in the snapshot summary and land
-/// with their own slice).
+/// File content type: data, position deletes (including v3 deletion vectors),
+/// or equality deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataContent {
     Data = 0,
@@ -244,6 +273,11 @@ pub struct DataFile {
     pub partition: Option<serde_json::Value>,
     pub record_count: i64,
     pub file_size_in_bytes: i64,
+    /// Exact data file URI for a file-scoped position delete or deletion vector.
+    pub referenced_data_file: Option<String>,
+    /// The deletion vector's byte range in the containing Puffin object.
+    pub content_offset: Option<i64>,
+    pub content_size_in_bytes: Option<i64>,
     pub column_sizes: std::collections::BTreeMap<i64, i64>,
     pub value_counts: std::collections::BTreeMap<i64, i64>,
     pub null_value_counts: std::collections::BTreeMap<i64, i64>,
@@ -398,6 +432,11 @@ fn manifest_entry_from_value(
         return Err(StorageError::Decode("data_file is not a record".into()));
     };
     let df_find = |k: &str| df_fields.iter().find(|(fk, _)| fk == k);
+    let df_optional = |k: &str| match df_find(k) {
+        Some((_, V::Union(_, inner))) => inner.as_ref(),
+        Some((_, value)) => value,
+        None => &V::Null,
+    };
     let df_str = |k: &str| -> Result<String, StorageError> {
         match df_find(k) {
             Some((_, V::String(x))) => Ok(x.clone()),
@@ -409,6 +448,11 @@ fn manifest_entry_from_value(
             Some((_, V::Long(x))) => Ok(*x),
             o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
         }
+    };
+    let df_optional_long = |k: &str| match df_optional(k) {
+        V::Null => Ok(None),
+        V::Long(n) => Ok(Some(*n)),
+        other => Err(StorageError::Decode(format!("{k}: {other:?}"))),
     };
     let content = match df_find("content") {
         Some((_, V::Int(0))) | None => DataContent::Data,
@@ -549,6 +593,17 @@ fn manifest_entry_from_value(
             partition,
             record_count: df_long("record_count")?,
             file_size_in_bytes: df_long("file_size_in_bytes")?,
+            referenced_data_file: match df_optional("referenced_data_file") {
+                V::Null => None,
+                V::String(path) => Some(path.clone()),
+                other => {
+                    return Err(StorageError::Decode(format!(
+                        "referenced_data_file: {other:?}"
+                    )))
+                }
+            },
+            content_offset: df_optional_long("content_offset")?,
+            content_size_in_bytes: df_optional_long("content_size_in_bytes")?,
             column_sizes: i64_map("column_sizes")?,
             value_counts: i64_map("value_counts")?,
             null_value_counts: i64_map("null_value_counts")?,
@@ -623,6 +678,51 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_exact_manifest_deletion_vector_descriptors() {
+        use apache_avro::types::Value as V;
+
+        // These values cannot be represented exactly by an f64.
+        let offset = (1_i64 << 53) + 1;
+        let length = (1_i64 << 53) + 3;
+        let entry = |offset_value| {
+            V::Record(vec![
+                ("status".into(), V::Int(1)),
+                ("snapshot_id".into(), V::Long(7)),
+                (
+                    "data_file".into(),
+                    V::Record(vec![
+                        ("content".into(), V::Int(1)),
+                        (
+                            "file_path".into(),
+                            V::String("s3://bucket/t/dv.puffin".into()),
+                        ),
+                        ("file_format".into(), V::String("PUFFIN".into())),
+                        ("record_count".into(), V::Long(2)),
+                        ("file_size_in_bytes".into(), V::Long(i64::MAX)),
+                        (
+                            "referenced_data_file".into(),
+                            V::Union(1, Box::new(V::String("s3://bucket/t/d.parquet".into()))),
+                        ),
+                        ("content_offset".into(), offset_value),
+                        ("content_size_in_bytes".into(), V::Long(length)),
+                    ]),
+                ),
+            ])
+        };
+        let parsed =
+            manifest_entry_from_value(&entry(V::Union(1, Box::new(V::Long(offset)))), None)
+                .unwrap()
+                .data_file;
+        assert_eq!(
+            parsed.referenced_data_file.as_deref(),
+            Some("s3://bucket/t/d.parquet")
+        );
+        assert_eq!(parsed.content_offset, Some(offset));
+        assert_eq!(parsed.content_size_in_bytes, Some(length));
+        assert!(manifest_entry_from_value(&entry(V::Double(4.0)), None).is_err());
+    }
 
     /// TDD anchor (M1 slice 5): an Avro file written with the Iceberg
     /// manifest-list schema parses into `ManifestListEntry` records. The

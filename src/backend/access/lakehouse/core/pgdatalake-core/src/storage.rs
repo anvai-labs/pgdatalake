@@ -244,6 +244,14 @@ pub(crate) enum ReadInterrupt {
 }
 
 impl ReadInterrupt {
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        if self.interrupted() {
+            Err(StorageError::ReadInterrupted)
+        } else {
+            Ok(())
+        }
+    }
+
     fn interrupted(&self) -> bool {
         match self {
             Self::Probe(f) => f(),
@@ -461,6 +469,10 @@ impl StorageIo {
     pub(crate) fn with_cancellation(mut self, token: ReadCancellation) -> Self {
         self.read_interrupt = Some(ReadInterrupt::Token(token));
         self
+    }
+
+    pub(crate) fn read_interrupt(&self) -> Option<&ReadInterrupt> {
+        self.read_interrupt.as_ref()
     }
 
     pub(crate) fn native_cancellation(&self) -> Option<&ReadCancellation> {
@@ -739,12 +751,12 @@ pub fn fetch_metadata(
 }
 
 /// Read one complete metadata object, including an expansion cap for gzip.
-pub(crate) fn fetch_metadata_bounded(
+pub(crate) fn fetch_metadata_bytes_bounded(
     io: &StorageIo,
     key: &str,
     max_bytes: usize,
     deadline: std::time::Duration,
-) -> Result<TableMetadata, StorageError> {
+) -> Result<Vec<u8>, StorageError> {
     use std::io::Read;
 
     let probe_limit = u64::try_from(max_bytes)
@@ -767,8 +779,7 @@ pub(crate) fn fetch_metadata_bounded(
     } else {
         bytes
     };
-    serde_json::from_slice(&bytes)
-        .map_err(|_| StorageError::Decode("invalid scoped metadata JSON".into()))
+    Ok(bytes)
 }
 
 /// Gzip magic 0x1f 0x8b; plain JSON passes through untouched.
@@ -1104,7 +1115,7 @@ mod tests {
             ("expanded.json", "expansion exceeds"),
             ("oversized.json", "byte limit"),
         ] {
-            let error = fetch_metadata_bounded(&io, key, 256, deadline).unwrap_err();
+            let error = fetch_metadata_bytes_bounded(&io, key, 256, deadline).unwrap_err();
             assert!(matches!(error, StorageError::Config(reason) if reason.contains(diagnostic)));
         }
     }

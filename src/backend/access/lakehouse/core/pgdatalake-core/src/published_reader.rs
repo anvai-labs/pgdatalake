@@ -1,4 +1,4 @@
-//! Blocking Rust reader for an enrolled Iceberg v2 snapshot. Each open establishes its
+//! Blocking Rust reader for enrolled Iceberg v2 and v3 snapshots. Each open establishes its
 //! own authority. Hosts supply their transport fields and evaluate residual predicates.
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
-use crate::catalog::metadata::{IcebergType, Schema as IcebergSchema};
+use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
 use crate::parquet::ParquetRows;
 pub use crate::parquet::ReadWindowGrowth;
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
@@ -259,6 +259,7 @@ struct Scan {
 /// Serial pull stream. Successful EOF and errors are terminal. Dropping the stream
 /// closes the current task. Returned batches keep their output buffers independently.
 pub struct VisibleBatchStream {
+    format_version: FormatVersion,
     schema: SchemaRef,
     scan: Option<Scan>,
     terminal_error: Option<VisibleReadError>,
@@ -269,12 +270,14 @@ pub struct VisibleBatchStream {
 impl VisibleBatchStream {
     pub(crate) fn new(
         plan: PreparedReadPlan,
+        format_version: FormatVersion,
         schema: SchemaRef,
         budget: RetainedBatchBudget,
         cancellation: ReadCancellation,
         growth: ReadWindowGrowth,
     ) -> Self {
         Self {
+            format_version,
             schema,
             scan: Some(Scan {
                 plan,
@@ -291,6 +294,13 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
+    }
+
+    /// Format version of the admitted table metadata, including when the
+    /// selected pin retains files written before a table upgrade.
+    #[must_use]
+    pub fn format_version(&self) -> u32 {
+        self.format_version.number().into()
     }
 
     #[must_use]
