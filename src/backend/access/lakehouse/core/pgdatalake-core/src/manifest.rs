@@ -358,6 +358,9 @@ fn parse_manifest_impl(
         }
         _ => None,
     };
+    let allow_opaque = scope
+        .as_ref()
+        .is_some_and(|scope| scope.table_format == FormatVersion::V2);
     let added_snapshot = match scope {
         // V1 manifests require explicit snapshot IDs.
         Some(_) if manifest_format == Some(b"1") => None,
@@ -366,15 +369,17 @@ fn parse_manifest_impl(
             .get("added-snapshot-id")
             .and_then(|b| container_meta_i64(b)),
     };
+    let partition_mapping = partition_fields
+        .as_deref()
+        .map(|fields| (fields, allow_opaque));
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
-        let mut entry = manifest_entry_from_value(&v, added_snapshot)?;
-        if let Some(fields) = &partition_fields {
-            entry.data_file.partition =
-                normalize_partition(entry.data_file.partition.take(), fields)?;
-        }
-        out.push(entry);
+        out.push(manifest_entry_from_value(
+            &v,
+            added_snapshot,
+            partition_mapping,
+        )?);
     }
     Ok((out, partition_fields.is_some()))
 }
@@ -493,28 +498,57 @@ fn partition_field_names<'a>(
 }
 
 fn normalize_partition(
-    partition: Option<serde_json::Value>,
+    partition: Option<&apache_avro::types::Value>,
     field_names: &[(String, &str)],
+    allow_opaque: bool,
 ) -> Result<Option<serde_json::Value>, StorageError> {
-    use serde_json::Value;
+    use apache_avro::types::Value as V;
     let invalid =
         || StorageError::Decode("manifest partition value does not match its schema".into());
-    let mut values = match partition {
-        None | Some(Value::Null) if field_names.is_empty() => return Ok(None),
-        Some(Value::Object(values)) if values.len() == field_names.len() => values,
+    let partition = match partition {
+        Some(V::Union(_, value)) => Some(value.as_ref()),
+        other => other,
+    };
+    let values = match partition {
+        None | Some(V::Null) if field_names.is_empty() => return Ok(None),
+        Some(V::Record(values)) if values.len() == field_names.len() => values,
         _ => return Err(invalid()),
     };
     let mut canonical = serde_json::Map::new();
-    for (physical, logical) in field_names {
-        let value = values.remove(physical).ok_or_else(invalid)?;
-        canonical.insert((*logical).into(), value);
+    // Avro decodes record members in writer schema order. Check each name
+    // against the binding before looking at the value.
+    for ((actual, value), (physical, logical)) in values.iter().zip(field_names) {
+        if actual != physical {
+            return Err(invalid());
+        }
+        let value = if allow_opaque {
+            v2_partition_pruning_value(value)
+        } else {
+            Some(avro_to_json(value).ok_or_else(invalid)?)
+        };
+        if let Some(value) = value {
+            canonical.insert((*logical).into(), value);
+        }
     }
-    Ok(Some(Value::Object(canonical)))
+    Ok(Some(serde_json::Value::Object(canonical)))
+}
+
+/// V2 can read other user fields when a partition member cannot be compared
+/// to the JSON predicate. Omit those members from pruning, including values
+/// such as decimals or NaN that would lose information if coerced to JSON.
+fn v2_partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
+    use apache_avro::types::Value as V;
+    match value {
+        V::Union(_, inner) => v2_partition_pruning_value(inner),
+        V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) => avro_to_json(value),
+        _ => None,
+    }
 }
 
 fn manifest_entry_from_value(
     v: &apache_avro::types::Value,
     added_snapshot_fallback: Option<i64>,
+    partition_mapping: Option<(&[(String, &str)], bool)>,
 ) -> Result<ManifestEntry, StorageError> {
     use apache_avro::types::Value as V;
     let V::Record(fields) = v else {
@@ -711,9 +745,10 @@ fn manifest_entry_from_value(
             o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
         }
     };
-    let partition = match df_find("partition") {
-        None => None,
-        Some((_, p)) => avro_to_json(p),
+    let raw_partition = df_find("partition").map(|(_, value)| value);
+    let partition = match partition_mapping {
+        Some((fields, allow_opaque)) => normalize_partition(raw_partition, fields, allow_opaque)?,
+        None => raw_partition.and_then(avro_to_json),
     };
     Ok(ManifestEntry {
         status,
@@ -846,7 +881,7 @@ mod tests {
             ])
         };
         let parsed =
-            manifest_entry_from_value(&entry(V::Union(1, Box::new(V::Long(offset)))), None)
+            manifest_entry_from_value(&entry(V::Union(1, Box::new(V::Long(offset)))), None, None)
                 .unwrap()
                 .data_file;
         assert_eq!(
@@ -855,7 +890,7 @@ mod tests {
         );
         assert_eq!(parsed.content_offset, Some(offset));
         assert_eq!(parsed.content_size_in_bytes, Some(length));
-        assert!(manifest_entry_from_value(&entry(V::Double(4.0)), None).is_err());
+        assert!(manifest_entry_from_value(&entry(V::Double(4.0)), None, None).is_err());
     }
 
     /// TDD anchor (M1 slice 5): an Avro file written with the Iceberg

@@ -176,8 +176,10 @@ Each `open` takes the caller's mapped static S3 credentials, namespace, table, e
 snapshot ID and a `VisibleScanRequest`. The API never accepts data-file URLs.
 It uses the FDW's scoped v2/v3 enrollment, schema-evolution checks and
 delete handling. Callers use the same open and can inspect the admitted table
-version through `format_version()`. V3 requires tagged user fields in the
-supported primitive profile. See [format admission and the managed promotion
+version through `format_version()`. On v2, an opaque partition value such as a decimal keeps that file eligible
+for local filtering. Comparable tagged values can still prune files. The manifest’s
+partition spec determines whether the data is partitioned for delete handling.
+V3 requires tagged user fields in the supported primitive profile. See [format admission and the managed promotion
 gates](../14-v3-conformance.md#current-published-read-profile). The grant in this profile covers the enrolled
 table and the requested retained snapshot. A branch-scoped or provider-filtered
 grant requires a host that proves those additional restrictions. A retained

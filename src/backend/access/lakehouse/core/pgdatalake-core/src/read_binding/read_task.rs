@@ -133,15 +133,9 @@ impl PreparedReadPlan {
             });
         io.read_coalescing = interruptible && options.coalescing;
 
-        // An empty record is the unpartitioned marker.
-        let partitioned = file.partition.as_ref().is_some_and(|value| match value {
-            serde_json::Value::Object(fields) => !fields.is_empty(),
-            serde_json::Value::Null => false,
-            _ => true,
-        });
-        let deletes = self
-            .deletes
-            .for_task(&file.file_path, task.sequence_number, partitioned)?;
+        let deletes =
+            self.deletes
+                .for_task(&file.file_path, task.sequence_number, task.partitioned)?;
 
         // Empty projection still needs the same visibility checks as any other scan.
         Ok(ParquetRows::open_with_field_ids(

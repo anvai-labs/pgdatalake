@@ -28,6 +28,7 @@ pub struct ScanTask {
     /// manifest-list's (v1 files); drives delete-file applicability (doc 07).
     pub sequence_number: i64,
     partition_spec_id: i32,
+    pub(crate) partitioned: bool,
 }
 
 /// A planned snapshot scan.
@@ -739,13 +740,17 @@ pub(crate) fn plan_snapshot(
         {
             continue;
         }
-        if bound_root.is_some() && e.data_file.content == DataContent::EqualityDeletes {
-            let has_partition = partition_tuple(&e.data_file).is_some();
-            if !spec.fields.is_empty() || has_partition {
-                return Err(StorageError::Decode(
-                    "scoped equality deletes require an unpartitioned delete spec".into(),
-                ));
-            }
+        // A scoped v2 tuple can omit values that cannot drive pruning. The
+        // manifest spec still determines if the file is partitioned.
+        let partitioned = (bound_root.is_some() && !spec.fields.is_empty())
+            || partition_tuple(&e.data_file).is_some();
+        if bound_root.is_some()
+            && e.data_file.content == DataContent::EqualityDeletes
+            && partitioned
+        {
+            return Err(StorageError::Decode(
+                "scoped equality deletes require an unpartitioned delete spec".into(),
+            ));
         }
         files_before_pruning += 1;
         // Identify deletes before pruning. Data-file bounds apply only to
@@ -825,6 +830,7 @@ pub(crate) fn plan_snapshot(
             sequence_number,
             entry: e,
             partition_spec_id: mle.partition_spec_id,
+            partitioned,
         };
         if is_delete {
             delete_tasks.push(task);
@@ -1263,13 +1269,16 @@ mod scoped_v3_delete_tests {
                     .unwrap();
             }
         });
+        let mut schema_fields =
+            vec![serde_json::json!({"name": "score", "id": 7, "type": "long", "required": false})];
+        if format_version == FormatVersion::V2 {
+            schema_fields.push(serde_json::json!({"name": "price", "id": 8, "type": "decimal(9,2)", "required": false}));
+        }
         let md: TableMetadata = serde_json::from_value(serde_json::json!({
             "format-version": format_version,
             "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
             "location": ROOT,
-            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
-                {"name": "score", "id": 7, "type": "long", "required": false}
-            ]}],
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": schema_fields}],
             "current-schema-id": 0,
             "partition-specs": [{"spec-id": 0, "fields": partition_fields}],
             "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1, "manifest-list": format!("{ROOT}/list.avro")}],
@@ -1422,10 +1431,79 @@ mod scoped_v3_delete_tests {
         }
     }
 
+    #[test]
+    fn scoped_v2_keeps_data_with_an_opaque_decimal_partition() {
+        use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
+        use serde_json::json;
+
+        let schema = AvroSchema::parse(&json!({
+            "type":"record", "name":"manifest_entry", "fields":[
+                {"name":"status","type":"int"},
+                {"name":"snapshot_id","type":"long"},
+                {"name":"sequence_number","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"},
+                    {"name":"partition","type":{"type":"record","name":"r102","fields":[
+                        {"name":"price_part","field-id":1000,"type":{"type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2}}
+                    ]}}
+                ]}}
+            ]
+        })).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer
+            .add_user_metadata("format-version".into(), b"2")
+            .unwrap();
+        writer
+            .append(Value::Record(vec![
+                ("status".into(), Value::Int(1)),
+                ("snapshot_id".into(), Value::Long(11)),
+                ("sequence_number".into(), Value::Long(2)),
+                (
+                    "data_file".into(),
+                    Value::Record(vec![
+                        (
+                            "file_path".into(),
+                            Value::String(format!("{ROOT}/decimal.parquet")),
+                        ),
+                        ("file_format".into(), Value::String("PARQUET".into())),
+                        ("record_count".into(), Value::Long(3)),
+                        ("file_size_in_bytes".into(), Value::Long(1)),
+                        (
+                            "partition".into(),
+                            Value::Record(vec![(
+                                "price_part".into(),
+                                Value::Decimal(Decimal::from(1234_i32.to_be_bytes())),
+                            )]),
+                        ),
+                    ]),
+                ),
+            ]))
+            .unwrap();
+        let manifest = writer.into_inner().unwrap();
+        let spec =
+            json!([{"source-id":8,"field-id":1000,"name":"price_part","transform":"identity"}]);
+        let predicate = ScanPredicate::Eq {
+            field: "price".into(),
+            value: json!("12.34"),
+        };
+        for filter in [None, Some(&predicate)] {
+            let plan =
+                plan_fixture_manifest(FormatVersion::V2, manifest.clone(), &spec, filter).unwrap();
+            assert_eq!(plan.total_rows, 3);
+            assert_eq!(plan.tasks.len(), 1);
+            assert!(plan.tasks[0].partitioned);
+            assert_eq!(plan.tasks[0].entry.data_file.partition, Some(json!({})));
+        }
+    }
+
     fn vector() -> ScanTask {
         ScanTask {
             sequence_number: 2,
             partition_spec_id: 1,
+            partitioned: true,
             entry: ManifestEntry {
                 status: ManifestEntryStatus::Added,
                 snapshot_id: 42,
@@ -1559,6 +1637,7 @@ mod scoped_v3_delete_tests {
             entry,
             sequence_number: 3,
             partition_spec_id: 0,
+            partitioned: false,
         };
         let descriptor = DeletionVectorDescriptor::read(&active.entry.data_file).unwrap();
         let target = descriptor.target.to_owned();
