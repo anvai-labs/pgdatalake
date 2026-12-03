@@ -39,6 +39,16 @@ class WindowReceiptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.report(self.samples[1:])
 
+    def test_rejects_whole_parquet_and_unattributed_response_bytes(self):
+        for body_only in (False, True):
+            samples = copy.deepcopy(self.samples)
+            wire = samples[0]["wire"]
+            if not body_only:
+                wire["counts"].update({"s3/parquet/get/attempts": 1, "s3/parquet/get/200": 1})
+            wire["response_body_bytes"]["s3/parquet/get"] = 100_000_000
+            with self.subTest(body_only=body_only), self.assertRaises(ValueError):
+                self.report(samples)
+
     def test_refuses_failures_and_unaccounted_requests(self):
         for extra in ({"s3/parquet/range/403": 1}, {"s3/parquet/range/attempts": 5},
                       {"s3/parquet/put/attempts": 1, "s3/parquet/put/200": 1}):

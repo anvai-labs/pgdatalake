@@ -185,6 +185,7 @@ scale/layout cells, run:
 python3 scripts/perf/auto_growth_receipt.py specs/lakehouse/modules/fixtures/auto-growth-guarded-q9.ndjson
 ```
 
+The range-only qualification rejects whole Parquet GETs and unattributed body bytes.
 The report retains individual timings, signed S3 read attempts and bytes.
 Its cost score uses the number of S3 GET/HEAD attempts per completion.
 A deployment cost comparison also needs a tariff, compute allocation,

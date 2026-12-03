@@ -773,6 +773,27 @@ use before promoting the default or fitting a general frontier estimator.
 [Portable three-mode timed receipt](modules/fixtures/auto-growth-guarded-q9.ndjson) ·
 [Offline replay](../../scripts/perf/README.md#replay-the-three-read-window-modes)
 
+**Execution-memory sensitivity.** Two independent controls kept `auto`, the
+stock PG19 module, 8-CPU affinity, signed loopback provider and pins fixed
+within the comparison. Each setting has three timed completions plus a
+separate `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. The heap q9 oracle and
+a separately computed Arrow decile oracle checked the respective outputs.
+
+| Query and setting | Median s (min–max) | Temp-file bytes per completion | Parquet GETs and bytes |
+|---|---:|---:|---:|
+| SF10 compact guarded q9, 4 MB | 19.746 (19.740–19.765) | 0 | 937 / 265,843,434 |
+| Same pin and query, 64 MB | 19.848 (19.592–20.230) | 0 | 937 / 265,843,434 |
+| SF1 compact profit deciles, 4 MB | 0.920 (0.900–0.948) | 30,139,082 | 100 / 15,268,108 |
+| Same pin and query, 64 MB | 0.976 (0.970–0.992) | 0 | 100 / 15,268,108 |
+
+The decile control ranks 537,419 sale lines by profit and returns ten grouped
+rows. The 4 MB inner sort used external merge. The 64 MB inner sort used
+in-memory quicksort and the WindowAgg stayed in memory. Temp-file length
+and root temp blocks are different counters. For a paid service, price any
+chargeable temp I/O according to its billing unit and include memory density
+in cost per completed query. These local serial trials provide no fleet
+throughput, billing or concurrency measurement.
+
 ### 5.3 Acceptance and performance sequence
 
 Use §4.1 as a historical projection-corrected reference and take a fresh

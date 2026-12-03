@@ -33,6 +33,7 @@ def wire_values(wire):
         is_s3 = route.startswith("s3/")
         check((is_s3 and method in ("get", "HEAD", "range")) or route == "catalog/get",
               "unexpected route in read-only qualification")
+        check(route != "s3/parquet/get", "whole Parquet response in range-only qualification")
         success = "206" if method == "range" else "200"
         check(suffix in ("attempts", success), "unsuccessful provider attempt")
         statuses.setdefault(route, {})[suffix] = count
@@ -41,6 +42,11 @@ def wire_values(wire):
     for route, lane in statuses.items():
         success = "206" if route.endswith("/range") else "200"
         check("attempts" in lane and lane.get(success) == lane["attempts"], "unmatched wire attempts")
+    for route, delivered in wire["response_body_bytes"].items():
+        check(route in statuses and type(delivered) is int and delivered >= 0,
+              "unattributed or invalid response bytes")
+        if route.endswith("/HEAD"):
+            check(delivered == 0, "body bytes on a HEAD response")
     ranges = counts.get("s3/parquet/range/attempts", 0)
     size = wire["response_body_bytes"].get("s3/parquet/range", 0)
     check(type(size) is int and size > 0 and ranges > 0, "expected positive timed Parquet reads")
