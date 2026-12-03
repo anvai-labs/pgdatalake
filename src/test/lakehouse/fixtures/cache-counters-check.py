@@ -54,7 +54,8 @@ def main():
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
             sql(name, f"""
-                CREATE EXTENSION lakehouse;
+                -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
+                CREATE EXTENSION lakehouse VERSION '1.6';
                 ALTER EXTENSION lakehouse UPDATE TO '1.25';
                 CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
                 CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS

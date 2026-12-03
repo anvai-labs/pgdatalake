@@ -154,7 +154,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
     role = f"{db}_writer"
     lookup_role = f"{db}_lookup"
     root = metadata["location"].rstrip("/")
-    sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
+    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
     assert Path(sql(db, "SHOW data_directory")).resolve() == data
     assert sql(db, "SHOW fsync") == "on"
     assert sql(db, "SHOW listen_addresses") == "", "fixture requires a socket-only cluster"

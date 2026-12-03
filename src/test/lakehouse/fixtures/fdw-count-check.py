@@ -755,7 +755,7 @@ def main():
     assert server_version // 10000 == (20 if fork else 19)
     sql("postgres", f"CREATE DATABASE {db}")
     try:
-        sql(db, "CREATE EXTENSION lakehouse")
+        sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'")
         check_window_growth_setting(db)
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
         assert extension_version == ("1.6" if fork else "1.0-fdw")
