@@ -30,6 +30,9 @@ residual inputs, and zero-column visible counts. The public Rust example
 matched the field schema and expected bags in ten cases across pins
 `9007199254740993` and `9007199254740995` on the local Lakekeeper fixture.
 PostgreSQL checked four cases on each pin and Trino checked the canonical pin.
+Signed controls cover scoped manifest re-addition, hidden floating-point
+equality keys, and migrated files with explicit name mappings. A multi-batch
+delete-file regression checks native cancellation during membership construction.
 The next independent work
 packages are Python Arrow C Stream release semantics and downstream native
 split scheduling. New managed wiring and cross-host performance evidence

@@ -463,6 +463,13 @@ impl StorageIo {
         self
     }
 
+    pub(crate) fn native_cancellation(&self) -> Option<&ReadCancellation> {
+        match &self.read_interrupt {
+            Some(ReadInterrupt::Token(token)) => Some(token),
+            _ => None,
+        }
+    }
+
     fn read<T>(
         &self,
         request: impl Future<Output = Result<T, StorageError>>,

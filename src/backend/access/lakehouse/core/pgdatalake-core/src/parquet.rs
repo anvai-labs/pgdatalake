@@ -1071,6 +1071,7 @@ pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScopedFieldMode {
     Stable,
+    StableWithNameMapping,
     Evolved,
 }
 
@@ -1081,7 +1082,8 @@ pub(crate) struct ScopedFields<'a> {
 }
 
 /// Return logical names in physical root order. Fully ID-less legacy files
-/// retain the name lookup. Once IDs are present, an unknown physical field
+/// retain the name lookup only without an explicit Iceberg name mapping.
+/// Once IDs are present, an unknown physical field
 /// cannot satisfy a projection or supply pruning evidence by name. Evolved
 /// reads require every expected ID and its exact type, even for COUNT.
 fn logical_parquet_names<'a>(
@@ -1090,13 +1092,20 @@ fn logical_parquet_names<'a>(
     binding: Option<ScopedFields<'a>>,
 ) -> Result<Vec<&'a str>, StorageError> {
     let physical = parquet.root_schema().get_fields();
-    let Some(binding) = binding.filter(|binding| {
-        binding.mode == ScopedFieldMode::Evolved
-            || physical.iter().any(|field| field.get_basic_info().has_id())
-    }) else {
-        return Ok(arrow.fields().iter().map(|f| f.name().as_str()).collect());
+    let physical_names = || arrow.fields().iter().map(|f| f.name().as_str()).collect();
+    let Some(binding) = binding else {
+        return Ok(physical_names());
     };
     let exact = binding.mode == ScopedFieldMode::Evolved;
+    if !exact && !physical.iter().any(|field| field.get_basic_info().has_id()) {
+        if binding.mode == ScopedFieldMode::StableWithNameMapping {
+            return Err(StorageError::Decode(
+                "scoped reads cannot apply the table's name mapping without Parquet field IDs"
+                    .into(),
+            ));
+        }
+        return Ok(physical_names());
+    }
     if physical.len() != arrow.fields().len()
         || physical
             .iter()
@@ -1549,6 +1558,10 @@ impl ParquetRows {
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
         let raw = io.get_bytes(key)?;
+        let cancellation = io.native_cancellation();
+        if let Some(token) = cancellation {
+            token.check()?;
+        }
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
         let builder =
             ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(raw), options)
@@ -1576,15 +1589,26 @@ impl ParquetRows {
         let projection = ProjectionMask::roots(builder.parquet_schema(), columns);
         let builder = builder.with_projection(projection);
         let indices: Vec<usize> = (0..names.len()).collect();
-        let reader = builder
+        let mut reader = builder
             .build()
-            .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
-        let batches: Vec<RecordBatch> = reader
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| StorageError::Decode(format!("parquet read: {e}")))?;
+            .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
+            .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
+        let batches: BatchReader = if let Some(token) = cancellation.cloned() {
+            // Decode only when the delete membership loop asks for another
+            // physical batch. This also checks after membership for the final batch.
+            Box::new(std::iter::from_fn(move || {
+                if let Err(error) = token.check() {
+                    return Some(Err(error));
+                }
+                reader.next()
+            }))
+        } else {
+            let batches = reader.collect::<Result<Vec<_>, _>>()?;
+            Box::new(batches.into_iter().map(Ok))
+        };
         Ok(Self {
             num_rows_in_current: 0,
-            batches: BatchSource::Reading(Box::new(batches.into_iter().map(Ok))),
+            batches: BatchSource::Reading(batches),
             current: None,
             row: 0,
             column_names: names,
@@ -3679,6 +3703,58 @@ mod pos_delete_applicability_tests {
             .position(|w| w == zstd_magic)
             .unwrap();
         chunk[magic..magic + zstd_magic.len()].fill(0);
+    }
+
+    #[test]
+    fn native_delete_load_checks_cancellation_before_next_batch() {
+        use crate::storage::ReadCancellation;
+
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deletes.parquet");
+        let (io, key) = crate::scan::open_for(&format!("file://{}", path.display()), None).unwrap();
+        for corrupt_later_batch in [false, true] {
+            let rows = if corrupt_later_batch { 2048 } else { 128 };
+            let mut payload = advance_failure_fixture(rows);
+            if corrupt_later_batch {
+                let metadata =
+                    ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload))
+                        .unwrap();
+                let (start, len) = metadata.metadata().row_group(1).column(0).byte_range();
+                corrupt_zstd_frame(&mut payload, start, len);
+            }
+            std::fs::write(&path, payload).unwrap();
+            let cancellation = ReadCancellation::default();
+            let native_io = io.clone().with_cancellation(cancellation.clone());
+            let fields = IcebergFields::from([("id".into(), (1, IcebergType::Long))]);
+            let mut deletes = ParquetRows::open_eager_with_field_ids(
+                &native_io,
+                &key,
+                Some(ScopedFields {
+                    fields: &fields,
+                    mode: ScopedFieldMode::Stable,
+                }),
+            )
+            .unwrap();
+            for row in 0..rows.min(1024) {
+                assert!(deletes.next().unwrap());
+                assert_eq!(deletes.value(0), CellValue::Int64(row as i64));
+                if row == 0 {
+                    // Model cancellation while the caller builds delete membership
+                    // from this batch. The next checkpoint is a physical pull.
+                    cancellation.cancel();
+                }
+            }
+            for _ in 0..2 {
+                assert!(matches!(deletes.next(), Err(StorageError::ReadInterrupted)));
+            }
+            if corrupt_later_batch {
+                assert!(matches!(
+                    ParquetRows::open_all(&io, &key),
+                    Err(StorageError::Decode(_))
+                ));
+            }
+        }
     }
 
     #[test]

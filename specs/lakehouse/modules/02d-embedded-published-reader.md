@@ -1,7 +1,8 @@
 # Embedded published Iceberg reader
 
-This is a proposed in-process interface for one authorized, serial scan of a
-published Iceberg snapshot. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).
+The public Rust interface opens one authorized, serial scan of a published
+Iceberg snapshot. The work packages below identify the supported Rust profile
+and the pending host integrations. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).
 Use [the shared identities](00-integration-contracts.md), [field binding and deletes](02-iceberg-reader.md)
 and [range delivery](02c-parquet-range-delivery.md). The first implementation stays in the
 current crate. The pin, authorization and result must have the same meaning to every host.
@@ -38,7 +39,7 @@ physical identities needs a mapping to original row groups or a plan that preser
 them. Keep unsupported identity-bearing plans closed. Use the existing per-handle
 storage cache, validated ranges, projection and default-off growth settings.
 
-The proposed first external adapter pulls one batch at a time. Allow one in-flight
+The Rust adapter pulls one batch at a time. Allow one in-flight
 pull per stream. A returned array may outlive the cursor, so charge its retained
 buffers until release. On budget exhaustion, return a documented resource error
 or apply cancellable backpressure before the next pull. Stream close must never
@@ -112,8 +113,9 @@ A subsequent row or batch advance repeats the diagnostic without decoding or
 contacting storage again. PostgreSQL keeps its existing status codes and catches
 unexpected panics at the C ABI. Its borrowed views expire on the next advance.
 Rust source callers of `ParquetRows::next` must now handle
-`Result<bool, StorageError>`; `Ok(false)` is EOF. The external owned-stream API
-and the C Stream export are still proposed.
+`Result<bool, StorageError>`; `Ok(false)` is EOF. The external Rust host uses
+the owned stream described below. The Python adapter still needs the Arrow
+C Stream export and an independent release-callback test.
 
 The ordinary two-group fixture returns the first 1,024 rows, then exercises a
 denied range and a corrupt second group separately. Early close after the prefix
@@ -138,8 +140,8 @@ Repeated advances return the terminal error and issue zero further reads.
 
 This contract is for Rust read operations. PostgreSQL retains the existing
 row/batch ABI and its interrupt checkpoint. The bounded catalog/metadata path
-has its own admission status contract. Provider qualification and the public
-error surface for an external host remain separate gates. A rebuilt stock PG19
+has its own admission status contract. The public Rust stream exposes typed
+admission and read errors. Each provider profile needs separate qualification. A rebuilt stock PG19
 extension canceled a held ordinary body and a held coalesced body at Lakekeeper
 pin `399828466134676865`. Each returned SQLSTATE `57014`. A fresh query on the
 same backend returned [10,20,20,30], with the same multiplicities as Trino.
@@ -188,8 +190,17 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   IDs share a compact array. A zero-column batch preserves its visible row
   count. The host requests its residual inputs, evaluates the full predicate
   and projects away any hidden host fields. The decoder privately reads
-  additional equality keys. An already pruned plan is ineligible for this
-  version of the stream.
+  additional equality keys. When a migrated table declares an Iceberg name
+  mapping, this profile requires physical field IDs on data and equality-delete
+  columns. An ID-less file is refused before it can contribute rows or delete
+  keys. Unmapped stable files retain the shared reader's documented name
+  fallback. For each scoped snapshot, the reader takes the union of live
+  manifest entries. A historical `DELETED` entry cannot suppress a later
+  live entry for the same file. The scoped v2 profile checks that every
+  retained data and delete task declares Parquet before it opens those
+  objects, including for an empty projection. Floating-point equality-delete keys are
+  refused even when the output projection omits them. An already pruned
+  plan is ineligible for this version of the stream.
 * **Ownership.** Each pull opens data tasks as needed and visits physical batches
   in order. Compute the existing delete selection once, then build compact
   arrays containing just the live values. Values underlying nulls and deleted
@@ -212,7 +223,10 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
 * **Cancellation and errors.** The request carries a cloneable, per-open
   `ReadCancellation`. Cancel from another thread or between pulls. The token
   is checked during provider waits, between physical batches and before output
-  publication. CPU decoding is cooperative at batch boundaries. A typed
+  publication. During admission a whole delete object is fetched first.
+  The native reader then alternates Arrow batch decoding and delete-membership
+  construction, checking cancellation before each batch and at EOF. Finishing
+  the current batch and releasing accumulated membership take time. A typed
   error ends the stream, drops the active reader and prepared plan, and all
   later pulls repeat the error without I/O. Previously delivered output keeps
   its owner. Clean EOF is sticky. To retry, establish a new authorized open.

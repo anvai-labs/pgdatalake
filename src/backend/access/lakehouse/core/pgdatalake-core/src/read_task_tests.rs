@@ -586,6 +586,91 @@ fn long_column(batch: &RecordBatch, index: usize) -> &Int64Array {
 }
 
 #[test]
+fn historical_deleted_entry_does_not_mask_readded_live_file() {
+    use crate::manifest::{parse_manifest, parse_manifest_list};
+
+    let mut objects = fixture_objects(Some(7));
+    let mut manifests = parse_manifest_list(&objects["list.avro"]).unwrap();
+    let data = parse_manifest(&objects["data.avro"]).unwrap();
+    let mut first = data[0].clone();
+    first.snapshot_id = PIN - 1;
+    let mut historical = data[1].clone();
+    historical.status = ManifestEntryStatus::Deleted;
+    historical.snapshot_id = PIN - 1;
+    historical.sequence_number = Some(0);
+    historical.file_sequence_number = Some(0);
+
+    let old_bytes = build_manifest_bytes_entries(&[first, historical]).unwrap();
+    let new_bytes = build_manifest_bytes_entries(&data[1..]).unwrap();
+    let mut old_manifest = manifests[0].clone();
+    old_manifest.manifest_path = format!("{ROOT}/history.avro");
+    old_manifest.manifest_length = old_bytes.len() as i64;
+    old_manifest.added_snapshot_id = PIN - 1;
+    old_manifest.sequence_number = Some(1);
+    old_manifest.added_files_count = Some(1);
+    old_manifest.added_rows_count = Some(3);
+    old_manifest.deleted_files_count = Some(1);
+    old_manifest.deleted_rows_count = Some(3);
+    manifests[0].manifest_length = new_bytes.len() as i64;
+    manifests[0].min_sequence_number = Some(2);
+    manifests[0].added_files_count = Some(1);
+    manifests[0].added_rows_count = Some(3);
+    manifests.push(old_manifest);
+    objects.insert("list.avro", build_manifest_list_bytes(&manifests).unwrap());
+    objects.insert("data.avro", new_bytes);
+    objects.insert("history.avro", old_bytes);
+
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let mut stream = fixture
+        .published_table()
+        .open(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 1, BYTE_BUDGET),
+        )
+        .unwrap();
+    let mut scores = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        scores.extend(long_column(batch.record_batch(), 0).iter());
+    }
+    scores.sort_unstable();
+    assert_eq!(scores, [None, Some(20), Some(20), Some(20), Some(99)]);
+}
+
+#[test]
+fn scoped_parquet_profile_rejects_unsupported_live_content_before_file_reads() {
+    for (manifest, format) in [("data.avro", "ORC"), ("deletes.avro", "PUFFIN")] {
+        let mut objects = fixture_objects(Some(7));
+        let mut entries = crate::manifest::parse_manifest(&objects[manifest]).unwrap();
+        entries[0].data_file.file_format = format.into();
+        let bytes = build_manifest_bytes_entries(&entries).unwrap();
+        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+        list.iter_mut()
+            .find(|m| m.manifest_path == format!("{ROOT}/{manifest}"))
+            .unwrap()
+            .manifest_length = bytes.len() as i64;
+        objects.insert(manifest, bytes);
+        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let result = fixture.published_table().open(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[], 1, 0),
+        );
+        assert!(
+            matches!(result, Err(VisibleReadError::Unsupported(ref message))
+            if message.contains(format))
+        );
+        assert!(fixture
+            .requests()
+            .iter()
+            .all(|r| !matches!(r.name, FIRST | LATER | DELETE)));
+    }
+}
+
+#[test]
 fn owned_visible_stream_retains_array_after_advancing_and_closing() {
     let fixture = SignedFixture::ordinary();
     let mut stream = fixture
@@ -889,6 +974,83 @@ fn owned_visible_stream_rejects_unknown_transport_ids_and_pruned_plans_before_da
 }
 
 #[test]
+fn scoped_name_mapping_requires_physical_ids_for_data_and_equality_keys() {
+    for untagged in [Some(FIRST), Some(DELETE), None] {
+        let mut objects = fixture_objects(Some(7));
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&objects["metadata.json"]).unwrap();
+        metadata["properties"] = json!({"schema.name-mapping.default": json!([
+            {"field-id": 7, "names": ["prefix"]},
+            {"field-id": 17, "names": ["score"]},
+            {"field-id": 11, "names": ["legacy_label"]}
+        ]).to_string()});
+        objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+        if untagged == Some(FIRST) {
+            objects.insert(
+                FIRST,
+                parquet(vec![
+                    ("score", None, Arc::new(Int64Array::from(vec![10, 11, 12]))),
+                    ("prefix", None, Arc::new(Int64Array::from(vec![99, 20, 20]))),
+                    (
+                        "label",
+                        None,
+                        Arc::new(StringArray::from(vec!["erase", "keep", "keep"])),
+                    ),
+                ]),
+            );
+        } else if untagged == Some(DELETE) {
+            objects.insert(
+                DELETE,
+                parquet(vec![(
+                    "label",
+                    None,
+                    Arc::new(StringArray::from(vec!["erase"])),
+                )]),
+            );
+        }
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare();
+        let stream = fixture.published_table().open(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+        );
+        if untagged == Some(DELETE) {
+            assert!(matches!(prepared, Err(error) if error.1.contains("name mapping")));
+            assert!(
+                matches!(stream, Err(VisibleReadError::Storage(StorageError::Decode(detail))) if detail.contains("name mapping"))
+            );
+            assert!(fixture
+                .requests()
+                .iter()
+                .all(|r| r.name != FIRST && r.name != LATER));
+            continue;
+        }
+        let task = prepared
+            .unwrap()
+            .open_task(0, &["score"], ReadTaskOptions::default());
+        let batch = stream.unwrap().next_batch();
+        if untagged == Some(FIRST) {
+            assert!(
+                matches!(task, Err(TaskOpenError::Storage(StorageError::Decode(detail))) if detail.contains("name mapping"))
+            );
+            assert!(
+                matches!(batch, Err(VisibleReadError::Storage(StorageError::Decode(detail))) if detail.contains("name mapping"))
+            );
+        } else {
+            let mut file = task.unwrap();
+            assert!(file.next().unwrap());
+            assert_eq!(file.value(0), CellValue::Int64(20));
+            assert_eq!(
+                long_column(batch.unwrap().unwrap().record_batch(), 0).values(),
+                &[20, 20]
+            );
+        }
+    }
+}
+
+#[test]
 fn owned_visible_stream_rejects_absent_physical_ids_before_column_reads() {
     for id in [None, Some(999)] {
         let mut objects = fixture_objects(id);
@@ -940,5 +1102,73 @@ fn owned_visible_stream_rejects_absent_physical_ids_before_column_reads() {
             matches!(stream.next_batch(), Err(VisibleReadError::Storage(StorageError::Decode(message))) if message == error)
         );
         assert_eq!(fixture.requests(), rejected_requests);
+    }
+}
+
+#[test]
+fn scoped_read_rejects_hidden_floating_point_equality_ids_before_object_reads() {
+    use arrow::array::{Float32Array, Float64Array};
+
+    for (iceberg_type, keys) in [
+        (
+            "float",
+            Arc::new(Float32Array::from(vec![Some(f32::NAN), None, Some(1.0)])) as ArrayRef,
+        ),
+        (
+            "double",
+            Arc::new(Float64Array::from(vec![Some(f64::NAN), None, Some(1.0)])) as ArrayRef,
+        ),
+    ] {
+        let mut objects = fixture_objects(Some(7));
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&objects["metadata.json"]).unwrap();
+        metadata["schemas"][0]["fields"][1]["type"] = json!(iceberg_type);
+        objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+        objects.insert(
+            DELETE,
+            parquet(vec![("older_label", Some(11), keys.slice(0, 1))]),
+        );
+        let data = parquet(vec![
+            (
+                "score",
+                Some(7),
+                Arc::new(Int64Array::from(vec![99, 20, 20])),
+            ),
+            ("label", Some(11), keys),
+            (
+                "prefix",
+                Some(17),
+                Arc::new(Int64Array::from(vec![10, 11, 12])),
+            ),
+        ]);
+        objects.insert(FIRST, data.clone());
+        objects.insert(LATER, data);
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+
+        let result = fixture.plan(None).prepare();
+        assert!(
+            matches!(result, Err(error) if error.1.contains("equality_id 11") && error.1.contains("floating-point")),
+            "scoped FDW preparation accepted a {iceberg_type} equality key"
+        );
+        let result = fixture.published_table().open(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+        );
+        assert!(
+            matches!(result, Err(VisibleReadError::Storage(StorageError::Decode(detail))) if detail.contains("equality_id 11") && detail.contains("floating-point")),
+            "native open accepted an unprojected {iceberg_type} equality key"
+        );
+        let requests = fixture.requests();
+        assert!(requests
+            .iter()
+            .any(|request| request.name == "deletes.avro"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| !matches!(request.name, FIRST | LATER | DELETE)),
+            "{requests:?}"
+        );
     }
 }

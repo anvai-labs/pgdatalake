@@ -373,6 +373,8 @@ impl BoundReadObservation {
         let schema = snapshot_schema(md, snapshot)?;
         let field_mode = if md.schemas.len() > 1 {
             ScopedFieldMode::Evolved
+        } else if md.properties.contains_key("schema.name-mapping.default") {
+            ScopedFieldMode::StableWithNameMapping
         } else {
             ScopedFieldMode::Stable
         };
@@ -384,6 +386,16 @@ impl BoundReadObservation {
             predicate,
             Some(&self.root),
         )?;
+        // Validate the whole retained task set before manifest-only COUNT or
+        // eager delete admission can bypass the Parquet data-file decoder.
+        for task in plan.tasks.iter().chain(&plan.delete_tasks) {
+            let format = &task.entry.data_file.file_format;
+            if !format.eq_ignore_ascii_case("parquet") {
+                return Err(ReadError::unsupported(format!(
+                    "scoped Iceberg v2 reader requires Parquet, found {format}"
+                )));
+            }
+        }
         let schema = schema.clone();
         Ok(BoundSnapshotPlan {
             plan,
