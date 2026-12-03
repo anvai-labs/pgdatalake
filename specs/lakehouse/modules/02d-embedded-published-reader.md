@@ -179,6 +179,9 @@ delete handling. Callers use the same open and can inspect the admitted table
 version through `format_version()`. On v2, an opaque partition value such as a decimal keeps that file eligible
 for local filtering. Comparable tagged values can still prune files. The manifest’s
 partition spec determines whether the data is partitioned for delete handling.
+Scoped v2 and v3 apply supported equality deletes from unpartitioned delete
+specs globally to data files with an older data sequence number, including
+partitioned data files. Admission refuses partition-scoped equality deletes.
 V3 requires tagged user fields in the supported primitive profile. See [format admission and the managed promotion
 gates](../14-v3-conformance.md#current-published-read-profile). The grant in this profile covers the enrolled
 table and the requested retained snapshot. A branch-scoped or provider-filtered

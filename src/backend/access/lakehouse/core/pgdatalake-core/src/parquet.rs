@@ -555,8 +555,7 @@ pub struct RowDeletes {
     pub positions: std::collections::BTreeSet<u64>,
     deletion_vector: Option<std::sync::Arc<roaring::RoaringTreemap>>,
     check_position_bounds: bool,
-    /// Equality delete tuples (applied to unpartitioned data files only in
-    /// M1; partition-scoped application is a later slice).
+    /// Equality delete tuples applicable to this data file.
     pub equality: Vec<EqDeleteMatch>,
 }
 
@@ -576,6 +575,8 @@ pub struct LoadedDeletes {
     pub(crate) deletion_vectors:
         std::collections::BTreeMap<String, (i64, std::sync::Arc<roaring::RoaringTreemap>)>,
     pub(crate) scoped_v3: bool,
+    /// Every equality delete in this scan uses an unpartitioned delete spec.
+    pub(crate) global_equality: bool,
     /// equality delete tuples (from every eq delete file of the snapshot)
     pub equality: Vec<EqDeleteMatch>,
 }
@@ -584,14 +585,14 @@ impl LoadedDeletes {
     /// The delete set for one data file. Applicability rules (doc 07,
     /// slice 20): position deletes are file-scoped (exact path match);
     /// equality deletes apply to data files with a strictly lower sequence
-    /// number. Scoped v3 admission verifies that equality deletes are global.
+    /// number. Scoped admission verifies that equality deletes are global.
     pub fn for_task(
         &self,
         file_path: &str,
         task_sequence_number: i64,
         partitioned: bool,
     ) -> Result<RowDeletes, StorageError> {
-        if partitioned && !self.scoped_v3 && !self.equality.is_empty() {
+        if partitioned && !self.global_equality && !self.equality.is_empty() {
             return Err(StorageError::Config(format!(
                 "equality deletes on partitioned data file {file_path} are not supported yet \
                  (partition-scoped application is a later M1 slice)"
@@ -3304,7 +3305,6 @@ mod pos_delete_applicability_tests {
         let file = "file:///t/data/f.parquet";
         let sibling = "file:///t/data/sibling.parquet";
         let mut loaded = loaded_with_seq(9, &[0, 4]);
-        loaded.scoped_v3 = true;
         let bitmap: roaring::RoaringTreemap = [2, 4].into();
         let bitmap = std::sync::Arc::new(bitmap);
         loaded
@@ -3315,6 +3315,12 @@ mod pos_delete_applicability_tests {
             values: vec![CellValue::Int64(7)],
             sequence_number: 6,
         });
+        assert!(matches!(
+            loaded.for_task(file, 5, true),
+            Err(StorageError::Config(_))
+        ));
+        loaded.scoped_v3 = true;
+        loaded.global_equality = true;
 
         let matching = loaded.for_task(file, 5, true).unwrap();
         assert!(matching.positions.is_empty());

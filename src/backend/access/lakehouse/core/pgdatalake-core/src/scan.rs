@@ -876,9 +876,13 @@ pub(crate) fn load_row_deletes_with_root(
     schema: &crate::catalog::metadata::Schema,
     read_scope: Option<(&crate::read_binding::S3ReadRoot, ScopedFieldMode)>,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
-    load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
-        open_read_object(path, s3, read_scope.map(|(root, _)| root))
-    })
+    let mut loaded =
+        load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
+            open_read_object(path, s3, read_scope.map(|(root, _)| root))
+        })?;
+    // Scoped manifest planning admits equality deletes only from empty specs.
+    loaded.global_equality = read_scope.is_some();
+    Ok(loaded)
 }
 
 fn load_row_deletes_from_files(
