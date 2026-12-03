@@ -2366,6 +2366,10 @@ typedef struct LakehouseTableScanDescData
 	bool		has_tombstone;
 	uint64		tombstone_task;
 	uint64		tombstone_position;
+	/* Same-command revisit of a target, e.g. DELETE USING a duplicate join. */
+	TransactionId captured_delete_xid;
+	CommandId	captured_delete_cid;
+	ItemPointerData captured_delete_tid;
 } LakehouseTableScanDescData;
 typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
 
@@ -5771,7 +5775,25 @@ lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 		{
 			if (crosscheck != InvalidSnapshot)
 				LAKEHOUSE_UNSUPPORTED("crosschecked managed v3 DELETE", "v3");
+
+			/*
+			 * A repeated target is self-modified only in the same command and
+			 * live transaction. A savepoint rollback invalidates the
+			 * inserting subtransaction even if the scan context survives.
+			 */
+			if (TransactionIdIsValid(scan->captured_delete_xid) &&
+				TransactionIdIsCurrentTransactionId(scan->captured_delete_xid) &&
+				cid == scan->captured_delete_cid &&
+				ItemPointerIsValid(tid) &&
+				ItemPointerEquals(tid, &scan->captured_delete_tid))
+			{
+				tmfd->cmax = cid;
+				return TM_SelfModified;
+			}
 			capture_managed_v3_delete(rel, scan, tid);
+			scan->captured_delete_xid = GetCurrentTransactionId();
+			scan->captured_delete_cid = cid;
+			scan->captured_delete_tid = *tid;
 			return TM_Ok;
 		}
 	}

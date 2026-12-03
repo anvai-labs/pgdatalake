@@ -80,16 +80,21 @@ def origins(objects, route=None, pointer=None, headers=None):
 
 
 def exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main):
-    sql(db, "ALTER EXTENSION lakehouse UPDATE")
+    assert sql(db, """
+        ALTER EXTENSION lakehouse UPDATE TO '1.33';
+        SET default_table_access_method = lakehouse;
+        ALTER EXTENSION lakehouse UPDATE;
+        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
+    """) == "heap"
     login = import_module("scoped-read-check").login
     base = ["10", "20", "20"]
     deleted = ["10", "20"]
     row_query = "SELECT score FROM managed ORDER BY score"
     count_query = "SELECT count(*) FROM managed"
     with login(db, "postgres") as writer, login(db, "postgres") as old:
-        if writer("SELECT current_setting('lakehouse.experimental_v3_delete', true) IS NOT NULL") == ["t"]:
-            writer("SET lakehouse.experimental_v3_delete = on")
-            old("SET lakehouse.experimental_v3_delete = on")
+        writer("SET lakehouse.experimental_v3_delete = on")
+        old("SET lakehouse.experimental_v3_delete = on")
         writer(f"SET ROLE {reader}")
         old(f"SET ROLE {reader}")
         old("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -105,6 +110,12 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         writer("ROLLBACK TO before_delete")
         assert writer(row_query) == base
         writer(delete + " RETURNING score", "0A000")
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        duplicate_join = ("DELETE FROM managed USING (VALUES (10::bigint), (10::bigint)) src(k)"
+                          " WHERE managed.score=src.k")
+        assert writer("\\set QUIET 0\n" + duplicate_join) == ["DELETE 1"]
+        assert writer("\\set QUIET 1\n" + row_query) == ["20", "20"]
         writer("ROLLBACK TO before_delete")
         assert writer(row_query) == base
         writer("DELETE FROM managed WHERE score=20", "40001")

@@ -12,7 +12,7 @@ CREATE TABLE lakehouse.managed_v3_tombstones (
     row_position bigint NOT NULL CHECK (row_position >= 0),
     FOREIGN KEY (binding_id, relid, authority_id, table_uuid)
         REFERENCES lakehouse.managed_capture_bindings (binding_id, relid, authority_id, table_uuid)
-);
+) USING heap;
 
 REVOKE ALL ON lakehouse.managed_v3_tombstones FROM PUBLIC;
 
