@@ -242,20 +242,16 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			}
 
 			/*
-			 * Executor-shaped advance (fdw_exec.c IterateForeignScan):
-			 * batch_next on the LIVE handle serves the next arrow batch; EOF
-			 * closes the task and moves on. A caught failure is never
-			 * mistaken for EOF.
+			 * Sample batches with row candidates. EOF advances the task and
+			 * ERROR aborts sampling.
 			 */
 			if (!batch_valid || batch_cursor >= batch.live_count)
 			{
 				int			nst;
 
-				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
-				nst = pg_datalake_rows_batch_next(rh, &batch,
-												  errbuf, sizeof(errbuf));
-				CHECK_FOR_INTERRUPTS();
+				nst = lakehouse_next_nonempty_batch(rh, &batch,
+													errbuf, sizeof(errbuf));
 				if (nst == 2)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATA_EXCEPTION),
@@ -300,7 +296,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 						continue;
 					}
 					{
-						const		PgDatalakeBatchColumn *col =
+						const PgDatalakeBatchColumn *col =
 							&batch.cols[pcol];
 
 						if (col->nulls[r])

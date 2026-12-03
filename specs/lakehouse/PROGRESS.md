@@ -7,8 +7,14 @@ at `163090b98b1b`. #119 banked the bounded reader and growth-mode page-header
 lifetime fix. Its linked release record distinguishes the Rust suite, stock/fork
 SQL smoke, Trino comparison and the shaped SF10 measurements.
 
-**First open implementation:** E1, physical batch progress at the PostgreSQL
-consumer. Then E2 fallible decode and E3 authorized, owned batches. Q can build
+E1 now routes FDW, COUNT, ANALYZE and TableAM through one PostgreSQL batch
+advance. An empty candidate selection advances at a C interrupt checkpoint.
+On a rebuilt stock PG19, scoped and unscoped FDW retained one four-row task
+at Lakekeeper pin `5755893204298342355`. Enabling row filtering reduced the
+executor's rejected rows from four to zero; the second query returned two
+copies of score 20 (sequence 2 and 3) in both modes. The raw Rust control
+observed candidate counts 0 then 2 then EOF. This qualifies the tested
+serial read path. Next are E2 fallible decode and E3 authorized, owned batches. Q can build
 the [shared vector](modules/fixtures/embedded-reader-v1.json) in parallel.
 Python and downstream Rust host smokes, new managed wiring and cross-host
 performance evidence remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)

@@ -68,6 +68,22 @@ affected adapters together. Publish a standalone crate only after two hosts pass
 contract. Writes, a standalone SQL planner, managed visibility outside PostgreSQL, and
 distributed scheduling have separate owners and gates.
 
+## PostgreSQL batch progress
+
+E1 uses `lakehouse_next_nonempty_batch` in the shared stock/fork C source.
+It checks interrupts before and after each call to the Rust batch ABI, returns
+errors with the original diagnostic, and reads the selection count only on
+BATCH. A row hint can return an empty selection to C. Rust may skip zero-row
+or fully deleted decoder batches inside a single ABI call; those internal skips
+do not yield a C interrupt checkpoint. The
+file, cursor and pin survive an empty selection. The legacy Rust ABI and
+its buffer lifetime stay intact. The FFI test
+`filtered_physical_batch_is_progress_before_two_candidates` uses 1,026
+rows in one Parquet group and counts 0 then 2 then EOF. The pinned
+`fdw-count-check.py` exercises scoped and ordinary reads with row hints
+on and off. COUNT, both result multiplicities and PostgreSQL residual
+work are checked separately.
+
 ## Portable oracle and handoff
 
 Use [embedded-reader-v1.json](fixtures/embedded-reader-v1.json). The pin is encoded as

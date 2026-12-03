@@ -11,6 +11,7 @@
 
 #include "catalog/pg_type_d.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
 #include "utils/builtins.h"
 #include "datatype/timestamp.h"
 #include "varatt.h"
@@ -26,6 +27,22 @@ enum
 	LAKE_PG_EPOCH_DAYS = 10957,
 	LAKE_PG_DATE_MIN_DAYS = -2451545
 };
+
+int
+lakehouse_next_nonempty_batch(RowsHandle *rows, PgDatalakeRowBatch *batch,
+							  char *err, size_t err_len)
+{
+	for (;;)
+	{
+		int			status;
+
+		CHECK_FOR_INTERRUPTS();
+		status = pg_datalake_rows_batch_next(rows, batch, err, err_len);
+		CHECK_FOR_INTERRUPTS();
+		if (status != 0 || batch->live_count != 0)
+			return status;
+	}
+}
 
 void
 lakehouse_batch_map_column(Form_pg_attribute attr,

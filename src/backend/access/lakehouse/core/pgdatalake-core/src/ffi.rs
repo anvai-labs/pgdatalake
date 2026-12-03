@@ -923,7 +923,8 @@ pub unsafe extern "C" fn pg_datalake_rows_next(
 /// Advance the batch cursor (M3-R1, 13-review perf #3): materialize the
 /// next arrow batch with surviving rows and fill `out` with typed
 /// per-column views plus the live-row index list. Status: 0 = batch
-/// delivered, 1 = EOF, 2 = ERROR (message in `err_buf`). Pointers inside
+/// delivered (possibly zero candidates after filtering), 1 = EOF, 2 = ERROR
+/// (message in `err_buf`). Pointers inside
 /// `out` are valid until the next batch call or `rows_close` — the C
 /// consumer must copy any varlena it keeps. Deletes (position/equality/
 /// DV) are already applied via `live_idx`; the C side never sees dead rows.
@@ -3525,6 +3526,7 @@ mod tests {
         fields_json: &str,
         batches: &[arrow::record_batch::RecordBatch],
         delete_positions: &[i64],
+        predicate: Option<&CStr>,
     ) -> (*mut ScanSession, CString) {
         use apache_avro::types::{Record, Value};
         use apache_avro::{Schema as AvroSchema, Writer};
@@ -3836,7 +3838,7 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                std::ptr::null(),
+                predicate.map_or(std::ptr::null(), CStr::as_ptr),
                 std::ptr::null(),
                 err.as_mut_ptr(),
                 err.len(),
@@ -3846,6 +3848,69 @@ mod tests {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
         (session, endpoint)
+    }
+
+    #[test]
+    fn filtered_physical_batch_is_progress_before_two_candidates() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        // One group spans two decoder batches. Its bounds include 20, but
+        // the predicate matches only the two values in the second batch.
+        let mut ids = vec![10_i64; 1024];
+        ids.extend([20, 20]);
+        let input = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(ids))],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fields = r#"{"id":1,"name":"id","required":false,"type":"long"}"#;
+        let (session, _endpoint) = batch_fixture(
+            &dir,
+            fields,
+            &[input],
+            &[],
+            Some(c"{\"op\":\"eq\",\"field\":\"id\",\"value\":20}"),
+        );
+        let mut err = [0 as c_char; 1024];
+        unsafe {
+            let rows = pg_datalake_rows_open(
+                session,
+                0,
+                c"[\"id\"]".as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(!rows.is_null());
+            let mut batch: PgDatalakeRowBatch = std::mem::zeroed();
+            assert_eq!(
+                pg_datalake_rows_batch_next(rows, &raw mut batch, err.as_mut_ptr(), err.len()),
+                0
+            );
+            assert_eq!((batch.rows, batch.live_count), (1024, 0));
+            assert_eq!(
+                pg_datalake_rows_batch_next(rows, &raw mut batch, err.as_mut_ptr(), err.len()),
+                0
+            );
+            assert_eq!(
+                (batch.start_abs, batch.rows, batch.live_count),
+                (1024, 2, 2)
+            );
+            assert_eq!(std::slice::from_raw_parts(batch.live_idx, 2), &[0, 1]);
+            assert_eq!(
+                std::slice::from_raw_parts((*batch.cols).values.cast::<i64>(), 2),
+                &[20, 20]
+            );
+            assert_eq!(
+                pg_datalake_rows_batch_next(rows, &raw mut batch, err.as_mut_ptr(), err.len()),
+                1
+            );
+            pg_datalake_rows_close(rows);
+            pg_datalake_scan_free(session);
+        }
     }
 
     /// The batch ABI acceptance anchor: one arrow batch, nine column types,
@@ -3911,7 +3976,7 @@ mod tests {
         .unwrap();
 
         let dir = tempfile::tempdir().unwrap();
-        let (session, _endpoint) = batch_fixture(&dir, fields, &[batch], &[1]);
+        let (session, _endpoint) = batch_fixture(&dir, fields, &[batch], &[1], None);
 
         let proj = CString::new(r#"["b","i4","i8","f8","s","ts","bin","d32","t64"]"#).unwrap();
         let mut err = [0 as c_char; 1024];
@@ -4036,7 +4101,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // absolute position 1024 (id=1025) dies: it sits in the SECOND
         // reader batch (batch_size 1024), local index 0
-        let (session, _endpoint) = batch_fixture(&dir, fields, &[b1, b2], &[1024]);
+        let (session, _endpoint) = batch_fixture(&dir, fields, &[b1, b2], &[1024], None);
 
         let proj = CString::new(r#"["id"]"#).unwrap();
         let mut err = [0 as c_char; 1024];
@@ -4118,7 +4183,7 @@ mod tests {
         .unwrap();
 
         let dir = tempfile::tempdir().unwrap();
-        let (session, _endpoint) = batch_fixture(&dir, fields, &[batch], &[]);
+        let (session, _endpoint) = batch_fixture(&dir, fields, &[batch], &[], None);
 
         let proj = CString::new(r#"["s"]"#).unwrap();
         let mut err = [0 as c_char; 1024];

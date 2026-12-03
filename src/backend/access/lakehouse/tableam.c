@@ -2199,11 +2199,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 		}
 
 		/*
-		 * M3-R1: batch cursor — one pg_datalake_rows_batch_next call per
-		 * arrow batch; Datums are built directly (batch_fill.c). The explicit
-		 * ROW/EOF/ERROR tri-state carries over: EOF advances the task, ERROR
-		 * aborts the scan (13-review #8 — a caught panic is never mistaken
-		 * for EOF).
+		 * Build Datums from batches with row candidates. EOF advances the
+		 * task and ERROR aborts the scan.
 		 */
 		{
 			char		next_err[1024];
@@ -2212,8 +2209,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			if (!scan->batch_valid || scan->batch_cursor >= scan->batch.live_count)
 			{
 				next_err[0] = '\0';
-				nst = pg_datalake_rows_batch_next(scan->rows, &scan->batch,
-												  next_err, sizeof(next_err));
+				nst = lakehouse_next_nonempty_batch(scan->rows, &scan->batch,
+													next_err, sizeof(next_err));
 				if (nst == 2)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATA_EXCEPTION),
