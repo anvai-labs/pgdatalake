@@ -23,34 +23,34 @@ def check(ok, message):
 
 
 def wire_values(wire):
-    counts = wire["counts"]
+    # The read-only fixture emits a sparse attempt/status and body-byte lane
+    # for each route it observed. Every GET in this workload returns data.
+    routes = {"catalog/get": "200", "s3/json/range": "206", "s3/avro/get": "200",
+              "s3/parquet/HEAD": "200", "s3/parquet/range": "206"}
+    by_route = defaultdict(dict)
+    for key, value in wire["counts"].items():
+        route, counter = key.rsplit("/", 1)
+        check(route in routes, "unexpected route in range-only qualification")
+        check(counter in ("attempts", routes[route]), "unsuccessful provider attempt")
+        check(type(value) is int and value > 0, "expected positive wire count")
+        by_route[route][counter] = value
+
+    bodies = wire["response_body_bytes"]
+    check(set(by_route) == set(bodies), "unattributed or missing body counter")
     attempts = 0
-    statuses = {}
-    for key, count in counts.items():
-        check(type(count) is int and count >= 0, "invalid wire count")
-        route, suffix = key.rsplit("/", 1)
-        method = route.rsplit("/", 1)[-1]
-        is_s3 = route.startswith("s3/")
-        check((is_s3 and method in ("get", "HEAD", "range")) or route == "catalog/get",
-              "unexpected route in read-only qualification")
-        check(route != "s3/parquet/get", "whole Parquet response in range-only qualification")
-        success = "206" if method == "range" else "200"
-        check(suffix in ("attempts", success), "unsuccessful provider attempt")
-        statuses.setdefault(route, {})[suffix] = count
-        if suffix == "attempts" and is_s3:
-            attempts += count
-    for route, lane in statuses.items():
-        success = "206" if route.endswith("/range") else "200"
-        check("attempts" in lane and lane.get(success) == lane["attempts"], "unmatched wire attempts")
-    for route, delivered in wire["response_body_bytes"].items():
-        check(route in statuses and type(delivered) is int and delivered >= 0,
-              "unattributed or invalid response bytes")
+    for route, lane in by_route.items():
+        count = lane.get("attempts")
+        check(count is not None and lane.get(routes[route]) == count, "unmatched wire attempts")
+        delivered = bodies[route]
+        check(type(delivered) is int, "invalid body bytes")
         if route.endswith("/HEAD"):
             check(delivered == 0, "body bytes on a HEAD response")
-    ranges = counts.get("s3/parquet/range/attempts", 0)
-    size = wire["response_body_bytes"].get("s3/parquet/range", 0)
-    check(type(size) is int and size > 0 and ranges > 0, "expected positive timed Parquet reads")
-    return attempts, ranges, size
+        else:
+            check(delivered >= count, "missing data for a successful GET")
+        if route.startswith("s3/"):
+            attempts += count
+    check("s3/parquet/range" in by_route, "expected positive timed Parquet reads")
+    return attempts, by_route["s3/parquet/range"]["attempts"], bodies["s3/parquet/range"]
 
 
 def compare_arms(samples, *, pairs, row_count, digest):

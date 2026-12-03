@@ -12,7 +12,7 @@ def sample(pair, mode, seconds, attempts):
             "wire": {"counts": {"s3/parquet/range/attempts": attempts,
                                 "s3/parquet/range/206": attempts,
                                 "catalog/get/attempts": 2, "catalog/get/200": 2},
-                     "response_body_bytes": {"s3/parquet/range": 400}}}
+                     "response_body_bytes": {"s3/parquet/range": 400, "catalog/get": 20}}}
 
 
 class WindowReceiptTest(unittest.TestCase):
@@ -47,6 +47,22 @@ class WindowReceiptTest(unittest.TestCase):
                 wire["counts"].update({"s3/parquet/get/attempts": 1, "s3/parquet/get/200": 1})
             wire["response_body_bytes"]["s3/parquet/get"] = 100_000_000
             with self.subTest(body_only=body_only), self.assertRaises(ValueError):
+                self.report(samples)
+
+    def test_sparse_wire_receipt_requires_a_live_attempt_for_each_body(self):
+        for kind in ("zero requests", "missing byte counter", "unknown route", "too few bytes"):
+            samples = copy.deepcopy(self.samples)
+            wire = samples[0]["wire"]
+            if kind == "zero requests":
+                wire["counts"].update({"catalog/get/attempts": 0, "catalog/get/200": 0})
+            elif kind == "missing byte counter":
+                del wire["response_body_bytes"]["catalog/get"]
+            elif kind == "unknown route":
+                wire["counts"].update({"s3/unknown/get/attempts": 1, "s3/unknown/get/200": 1})
+                wire["response_body_bytes"]["s3/unknown/get"] = 1
+            else:
+                wire["response_body_bytes"]["s3/parquet/range"] = 1
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
                 self.report(samples)
 
     def test_refuses_failures_and_unaccounted_requests(self):

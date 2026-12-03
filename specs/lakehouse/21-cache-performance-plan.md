@@ -792,7 +792,16 @@ in-memory quicksort and the WindowAgg stayed in memory. Temp-file length
 and root temp blocks are different counters. For a paid service, price any
 chargeable temp I/O according to its billing unit and include memory density
 in cost per completed query. These local serial trials provide no fleet
-throughput, billing or concurrency measurement.
+billing measurement. A subsequent SF1 decile control admitted three concurrent
+sessions, with one warmup wave and three timed waves per setting. At 4 MB
+and 64 MB respectively, useful throughput was 2.890 and 2.690 completions/s.
+Median sampled peak aggregate backend-private memory was 47.05 and 219.01
+MiB. Each three-query wave had 300 signed range GETs and 45,804,324 Parquet
+bytes. At 4 MB the server reported six temp files totaling 90,417,246 bytes
+per wave. At 64 MB it reported zero. All 24 results including warmups matched
+the oracle. Samples of the three backends were sequential, nominally 25 ms
+apart, and exclude the fixture, other server processes and OS cache. These
+waves share one local provider and evaluate one concurrency level.
 
 ### 5.3 Acceptance and performance sequence
 
