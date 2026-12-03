@@ -49,6 +49,9 @@ struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
     growth: OnceLock<()>,
     windows: Mutex<ReadWindows>,
+    // Arrow and the Parquet header reader can stringify an I/O error.
+    // Keep the first storage failure shared only by this open's readers.
+    storage_failure: OnceLock<StorageError>,
 }
 
 #[derive(Default)]
@@ -117,18 +120,24 @@ impl RangedReader {
         }
     }
 
-    fn fetch(&self, range: Range<u64>, path: ParquetRangePath) -> io::Result<Vec<u8>> {
+    fn fetch(&self, range: Range<u64>, path: ParquetRangePath) -> Result<Vec<u8>, StorageError> {
+        if let Some(error) = self.ahead.storage_failure.get() {
+            return Err(error.clone());
+        }
         let len = range.end - range.start;
         let bytes = self
             .cache
             .get_range(&self.io, "", &self.key, range.start, len)
-            .map_err(io::Error::other)?;
-        if bytes.len() as u64 != len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short Parquet object range",
-            ));
-        }
+            .and_then(|bytes| {
+                if bytes.len() as u64 == len {
+                    Ok(bytes)
+                } else {
+                    Err(StorageError::Decode("short Parquet object range".into()))
+                }
+            })
+            .inspect_err(|error| {
+                let _ = self.ahead.storage_failure.set(error.clone());
+            })?;
         let path = if self.ahead.projected_chunks.get().is_none() {
             ParquetRangePath::Footer
         } else {
@@ -138,7 +147,20 @@ impl RangedReader {
         Ok(bytes)
     }
 
-    fn fill_window(&self, range: Range<u64>, chunk_end: u64) -> io::Result<Bytes> {
+    fn finish_read<T>(
+        &self,
+        result: Result<T, impl std::fmt::Display>,
+        context: &str,
+    ) -> Result<T, StorageError> {
+        // A failed storage request is terminal even if the downstream
+        // parser recovers from it or returns end of input.
+        if let Some(error) = self.ahead.storage_failure.get() {
+            return Err(error.clone());
+        }
+        result.map_err(|error| StorageError::Decode(format!("{context}: {error}")))
+    }
+
+    fn fill_window(&self, range: Range<u64>, chunk_end: u64) -> Result<Bytes, StorageError> {
         let mut windows = self.ahead.windows.lock().unwrap();
         let last = windows.slot(self.ahead.growth.get().map(|()| chunk_end));
         if let Some((start, overlap)) = last
@@ -169,7 +191,7 @@ impl RangedReader {
         window: &mut ReadWindow,
         body: Range<u64>,
         chunk_end: u64,
-    ) -> io::Result<Option<Bytes>> {
+    ) -> Result<Option<Bytes>, StorageError> {
         let window_end = window.end();
         if body.start < window.start || body.start >= window_end || body.end <= window_end {
             return Ok(None);
@@ -362,7 +384,10 @@ impl StdRead for RangedSeqRead {
         if self.buffer.is_empty() {
             self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
                 let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
-                let bytes = self.reader.fill_window(self.pos..window_end, end)?;
+                let bytes = self
+                    .reader
+                    .fill_window(self.pos..window_end, end)
+                    .map_err(io::Error::other)?;
                 // A page header stream can outlive a slot replacement by
                 // get_bytes. Retain at most its own small header buffer.
                 if self.reader.ahead.growth.get().is_some() {
@@ -376,7 +401,8 @@ impl StdRead for RangedSeqRead {
                 let end = self.pos + (buf.len() as u64).min(self.reader.len - self.pos);
                 Bytes::from(
                     self.reader
-                        .fetch(self.pos..end, ParquetRangePath::SequentialExact)?,
+                        .fetch(self.pos..end, ParquetRangePath::SequentialExact)
+                        .map_err(io::Error::other)?,
                 )
             };
         }
@@ -1238,9 +1264,10 @@ impl ParquetRows {
         // An embedded Arrow schema is a hint, so read scoped types from the
         // physical Parquet schema instead of accepting reinterpretations.
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let builder =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options)
-                .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let builder = ranged.finish_read(
+            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
+            "parquet open",
+        )?;
         let arrow_schema = builder.schema().clone();
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), &arrow_schema, binding)?;
@@ -1377,11 +1404,11 @@ impl ParquetRows {
         let batches: BatchReader = if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
-            let reader = builder
-                .build()
-                .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?;
-            Box::new(reader.map(|batch| {
-                batch.map_err(|e| StorageError::Decode(format!("parquet decode mid-scan: {e}")))
+            let mut reader = ranged.finish_read(builder.build(), "parquet reader")?;
+            Box::new(std::iter::from_fn(move || {
+                ranged
+                    .finish_read(reader.next().transpose(), "parquet decode mid-scan")
+                    .transpose()
             }))
         };
 
@@ -3059,22 +3086,36 @@ mod pos_delete_applicability_tests {
 
     // Use an HTTP provider so wire requests are counted, including failed
     // reads and requests whose cache behavior has no effect on network I/O.
+    struct HeldRange {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
     struct RangeFixture {
         server: std::sync::Arc<tiny_http::Server>,
         worker: Option<std::thread::JoinHandle<()>>,
         ranges: std::sync::Arc<std::sync::Mutex<Vec<std::ops::Range<usize>>>>,
         fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deny_next_head: Arc<std::sync::atomic::AtomicBool>,
+        next_held_range: Arc<Mutex<Option<HeldRange>>>,
         io: StorageIo,
     }
 
     impl RangeFixture {
         fn new(payload: Vec<u8>) -> Self {
+            use std::io::Write;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
             let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let fail_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail_next = Arc::new(AtomicBool::new(false));
+            let deny_next_head = Arc::new(AtomicBool::new(false));
+            let next_held_range = Arc::new(Mutex::new(None::<HeldRange>));
             let listener = server.clone();
             let requests = ranges.clone();
             let fail = fail_next.clone();
+            let deny_head = deny_next_head.clone();
+            let held = next_held_range.clone();
             let worker = std::thread::spawn(move || {
                 let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
                 let last_modified =
@@ -3083,7 +3124,11 @@ mod pos_delete_applicability_tests {
                 for req in listener.incoming_requests() {
                     assert_eq!(req.url(), "/fixture/data");
                     let reply = if req.method() == &tiny_http::Method::Head {
-                        tiny_http::Response::from_data(payload.clone())
+                        if deny_head.swap(false, Ordering::Relaxed) {
+                            tiny_http::Response::from_data(Vec::new()).with_status_code(401)
+                        } else {
+                            tiny_http::Response::from_data(payload.clone())
+                        }
                     } else {
                         assert_eq!(req.method(), &tiny_http::Method::Get);
                         let (start, end) = req
@@ -3101,8 +3146,29 @@ mod pos_delete_applicability_tests {
                         let end = end.parse::<usize>().unwrap() + 1;
                         requests.lock().unwrap().push(start..end);
                         assert!(start < end && end <= payload.len());
-                        if fail.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                            tiny_http::Response::from_data(Vec::new()).with_status_code(403)
+                        let hold = held.lock().unwrap().take();
+                        if let Some(hold) = hold {
+                            assert!(end - start > 1);
+                            let mut connection = req.into_writer();
+                            write!(
+                                connection,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
+                                end - start,
+                                end - 1,
+                                payload.len()
+                            )
+                            .unwrap();
+                            connection.write_all(&[payload[start]]).unwrap();
+                            connection.flush().unwrap();
+                            hold.started.store(true, Ordering::Release);
+                            let _ = hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                            continue;
+                        }
+                        if fail.swap(false, Ordering::Relaxed) {
+                            tiny_http::Response::from_data(
+                                b"fixture private provider body".to_vec(),
+                            )
+                            .with_status_code(403)
                         } else {
                             tiny_http::Response::from_data(payload[start..end].to_vec())
                                 .with_status_code(206)
@@ -3143,12 +3209,26 @@ mod pos_delete_applicability_tests {
                 worker: Some(worker),
                 ranges,
                 fail_next,
+                deny_next_head,
+                next_held_range,
                 io,
             }
         }
 
         fn ranges(&self) -> Vec<std::ops::Range<usize>> {
             self.ranges.lock().unwrap().clone()
+        }
+
+        fn hold_next_range(
+            &self,
+            started: Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel();
+            *self.next_held_range.lock().unwrap() = Some(HeldRange {
+                started,
+                release: held,
+            });
+            release
         }
     }
 
@@ -3179,6 +3259,39 @@ mod pos_delete_applicability_tests {
         writer.into_inner().unwrap()
     }
 
+    fn open_advance_fixture(
+        io: &StorageIo,
+        projection: &[&str],
+        cache: &'static BlockCache,
+    ) -> Result<ParquetRows, StorageError> {
+        let fields = IcebergFields::from([
+            ("id".into(), (1, IcebergType::Long)),
+            ("score".into(), (2, IcebergType::Long)),
+        ]);
+        ParquetRows::open_internal(
+            io,
+            "data",
+            projection,
+            RowDeletes::default(),
+            None,
+            cache,
+            Some(ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Stable,
+            }),
+        )
+    }
+
+    fn corrupt_zstd_frame(data: &mut [u8], start: u64, len: u64) {
+        let chunk = &mut data[start as usize..(start + len) as usize];
+        let zstd_magic = [0x28, 0xb5, 0x2f, 0xfd];
+        let magic = chunk
+            .windows(zstd_magic.len())
+            .position(|w| w == zstd_magic)
+            .unwrap();
+        chunk[magic..magic + zstd_magic.len()].fill(0);
+    }
+
     #[test]
     fn ordinary_advance_failure_is_terminal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3189,32 +3302,15 @@ mod pos_delete_applicability_tests {
         let mut corrupt_payload = payload.to_vec();
         // Damage the compressed frame in the second group's projected data
         // column. The page header, footer and first group stay intact.
-        let chunk = &mut corrupt_payload[late_start as usize..(late_start + late_len) as usize];
-        let zstd_magic = [0x28, 0xb5, 0x2f, 0xfd];
-        let magic = chunk
-            .windows(zstd_magic.len())
-            .position(|w| w == zstd_magic)
-            .unwrap();
-        chunk[magic..magic + zstd_magic.len()].fill(0);
+        corrupt_zstd_frame(&mut corrupt_payload, late_start, late_len);
 
-        for (source, diagnostic) in [
-            (payload.to_vec(), "403 Forbidden"),
-            (corrupt_payload, "Unknown frame descriptor"),
+        for (source, denied, diagnostic) in [
+            (payload.to_vec(), true, "object provider denied access"),
+            (corrupt_payload, false, "Unknown frame descriptor"),
         ] {
             let fixture = RangeFixture::new(source);
             let cache = Box::leak(Box::new(BlockCache::new(0)));
-            let open = || {
-                ParquetRows::open_internal(
-                    &fixture.io,
-                    "data",
-                    &["id"],
-                    RowDeletes::default(),
-                    None,
-                    cache,
-                    None,
-                )
-                .unwrap()
-            };
+            let open = || open_advance_fixture(&fixture.io, &["id"], cache).unwrap();
 
             let mut early = open();
             let footer_reads = fixture.ranges().len();
@@ -3251,7 +3347,7 @@ mod pos_delete_applicability_tests {
                     }
                 }
                 let prefix_reads = fixture.ranges().len();
-                if diagnostic == "403 Forbidden" {
+                if denied {
                     fixture.fail_next.store(true, Ordering::Relaxed);
                 }
                 let error = if by_batch {
@@ -3259,10 +3355,12 @@ mod pos_delete_applicability_tests {
                 } else {
                     rows.next().unwrap_err()
                 };
-                assert!(
-                    matches!(&error, StorageError::Decode(message) if message.contains(diagnostic)),
-                    "{error}"
-                );
+                let message = match &error {
+                    StorageError::ReadDenied(message) if denied => message,
+                    StorageError::Decode(message) if !denied => message,
+                    _ => panic!("unexpected read outcome: {error:?}"),
+                };
+                assert!(message.contains(diagnostic), "{error}");
                 let failed_reads = fixture.ranges();
                 assert!(failed_reads.len() > prefix_reads);
                 assert!(failed_reads[prefix_reads].start as u64 >= late_start);
@@ -3291,25 +3389,15 @@ mod pos_delete_applicability_tests {
         let mut io = fixture.io.clone();
         io.read_coalescing = true;
         let cache = Box::leak(Box::new(BlockCache::new(0)));
-        let open = || {
-            ParquetRows::open_internal(
-                &io,
-                "data",
-                &["id", "score"],
-                RowDeletes::default(),
-                None,
-                cache,
-                None,
-            )
-            .unwrap()
-        };
+        let open = || open_advance_fixture(&io, &["id", "score"], cache).unwrap();
 
         let mut rows = open();
+        let mut independent = open();
         let footer_reads = fixture.ranges().len();
         fixture.fail_next.store(true, Ordering::Relaxed);
         let error = rows.next_batch().unwrap_err();
         assert!(
-            matches!(&error, StorageError::Http(message) if message.contains("403 Forbidden")),
+            matches!(&error, StorageError::ReadDenied(message) if message == "object provider denied access"),
             "{error}"
         );
         let failed_reads = fixture.ranges();
@@ -3324,6 +3412,11 @@ mod pos_delete_applicability_tests {
         );
         assert_eq!(fixture.ranges(), failed_reads);
 
+        assert_eq!(independent.next_batch().unwrap().unwrap().rows, 1024);
+        let independent_reads = fixture.ranges();
+        assert!(matches!(rows.next(), Err(StorageError::ReadDenied(_))));
+        assert_eq!(fixture.ranges(), independent_reads);
+
         let mut fresh = open();
         assert_eq!(fresh.next_batch().unwrap().unwrap().rows, 1024);
         assert!(fresh.next_batch().unwrap().is_none());
@@ -3331,6 +3424,138 @@ mod pos_delete_applicability_tests {
         assert!(!fresh.next().unwrap());
         assert!(fresh.next_batch().unwrap().is_none());
         assert_eq!(fixture.ranges(), eof_reads);
+    }
+
+    #[test]
+    fn parquet_open_retains_typed_head_and_footer_denials() {
+        use std::sync::atomic::Ordering;
+
+        let fixture = RangeFixture::new(advance_failure_fixture(1024));
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let open = || open_advance_fixture(&fixture.io, &["id"], cache);
+
+        fixture.deny_next_head.store(true, Ordering::Relaxed);
+        let Err(StorageError::ReadDenied(diagnostic)) = open() else {
+            panic!("expected typed HEAD denial");
+        };
+        assert_eq!(diagnostic, "object provider rejected authentication");
+        assert_eq!(fixture.ranges(), Vec::<Range<usize>>::new());
+
+        fixture.fail_next.store(true, Ordering::Relaxed);
+        let Err(StorageError::ReadDenied(diagnostic)) = open() else {
+            panic!("expected typed footer denial");
+        };
+        assert_eq!(diagnostic, "object provider denied access");
+        assert_eq!(fixture.ranges().len(), 1);
+        assert_eq!(open().unwrap().next_batch().unwrap().unwrap().rows, 1024);
+    }
+
+    #[test]
+    fn identical_decoder_diagnostics_keep_the_operation_outcome() {
+        use std::sync::atomic::Ordering;
+
+        let payload = advance_failure_fixture(1024);
+        let metadata =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(payload.clone())).unwrap();
+        let (start, len) = metadata.metadata().row_group(0).column(0).byte_range();
+        let mut corrupt_payload = payload.clone();
+        corrupt_zstd_frame(&mut corrupt_payload, start, len);
+
+        let denied_fixture = RangeFixture::new(payload);
+        let corrupt_fixture = RangeFixture::new(corrupt_payload);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let make_reader = |provider: &RangeFixture| {
+            RangedReader::new(
+                &provider.io,
+                cache,
+                "data",
+                provider.io.stat_len("data").unwrap(),
+            )
+        };
+        let denied = make_reader(&denied_fixture);
+        let corrupt = make_reader(&corrupt_fixture);
+        let decoder = |reader: &RangedReader| {
+            ParquetRecordBatchReaderBuilder::try_new(reader.clone())
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let mut denied_decoder = decoder(&denied);
+        let mut corrupt_decoder = decoder(&corrupt);
+        denied_fixture.fail_next.store(true, Ordering::Relaxed);
+        assert!(denied_decoder.next().unwrap().is_err());
+        let codec_error = corrupt_decoder.next().unwrap().unwrap_err();
+        assert!(codec_error.to_string().contains("Unknown frame descriptor"));
+
+        // Feed the same downstream diagnostic to both operations. The
+        // storage outcome belongs to the reader that received it.
+        let finish = |reader: &RangedReader| {
+            reader.finish_read::<()>(Err(&codec_error), "parquet decode mid-scan")
+        };
+        assert!(matches!(finish(&denied), Err(StorageError::ReadDenied(_))));
+        assert!(
+            matches!(finish(&corrupt), Err(StorageError::Decode(message)) if message.contains("Unknown frame descriptor"))
+        );
+    }
+
+    #[test]
+    fn cancelled_parquet_reads_remain_terminal() {
+        use std::cell::RefCell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        thread_local! {
+            static HELD: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+        }
+        extern "C" fn interrupted() -> bool {
+            HELD.with(|held| {
+                held.borrow()
+                    .as_ref()
+                    .is_some_and(|started| started.load(Ordering::Acquire))
+            })
+        }
+
+        for coalesced in [false, true] {
+            let fixture =
+                RangeFixture::new(advance_failure_fixture(if coalesced { 1024 } else { 2048 }));
+            let mut io = fixture.io.clone().with_read_interrupt(Some(interrupted));
+            io.read_coalescing = coalesced;
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let open = || open_advance_fixture(&io, &["id", "score"], cache);
+            let started = Arc::new(AtomicBool::new(false));
+            HELD.with(|held| *held.borrow_mut() = Some(started.clone()));
+
+            if !coalesced {
+                let release = fixture.hold_next_range(started.clone());
+                let result = open();
+                release.send(()).unwrap();
+                assert!(matches!(result, Err(StorageError::ReadInterrupted)));
+                assert!(started.swap(false, Ordering::AcqRel));
+                assert_eq!(fixture.ranges().len(), 1);
+            }
+
+            let mut rows = open().unwrap();
+            let mut independent = open().unwrap();
+            if !coalesced {
+                assert_eq!(rows.next_batch().unwrap().unwrap().rows, 1024);
+            }
+            let prefix = fixture.ranges().len();
+            let release = fixture.hold_next_range(started.clone());
+            let result = rows.next_batch();
+            release.send(()).unwrap();
+            assert!(matches!(result, Err(StorageError::ReadInterrupted)));
+            assert!(started.swap(false, Ordering::AcqRel));
+            let failed_ranges = fixture.ranges();
+            assert_eq!(failed_ranges.len(), prefix + 1);
+            assert!(matches!(rows.next(), Err(StorageError::ReadInterrupted)));
+            assert!(matches!(
+                rows.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            assert_eq!(fixture.ranges(), failed_ranges);
+
+            assert_eq!(independent.next_batch().unwrap().unwrap().rows, 1024);
+            HELD.with(|held| *held.borrow_mut() = None);
+        }
     }
 
     #[test]
@@ -3955,18 +4180,22 @@ mod pos_delete_applicability_tests {
         let file_end = body_end + 16 * 1024;
         let fixture = RangeFixture::new(vec![42; file_end]);
         let cache = Box::leak(Box::new(BlockCache::new(0)));
-        let reader = RangedReader::new(&fixture.io, cache, "data", file_end as u64);
-        reader.ahead.growth.set(()).unwrap();
-        reader
-            .ahead
-            .projected_chunks
-            .set(std::iter::once(start as u64..file_end as u64).collect())
-            .unwrap();
-        reader
-            .get_read(start as u64)
-            .unwrap()
-            .read_exact(&mut [0; 1])
-            .unwrap();
+        let read_prefix = || {
+            let reader = RangedReader::new(&fixture.io, cache, "data", file_end as u64);
+            reader.ahead.growth.set(()).unwrap();
+            reader
+                .ahead
+                .projected_chunks
+                .set(std::iter::once(start as u64..file_end as u64).collect())
+                .unwrap();
+            reader
+                .get_read(start as u64)
+                .unwrap()
+                .read_exact(&mut [0; 1])
+                .unwrap();
+            reader
+        };
+        let reader = read_prefix();
         let initial_end = start + PARQUET_READ_AHEAD as usize;
         fixture
             .fail_next
@@ -3977,14 +4206,15 @@ mod pos_delete_applicability_tests {
             .unwrap()
             .read_exact(&mut [0; 1])
             .unwrap();
-        let large = reader.get_bytes((start + 4) as u64, length).unwrap();
+        let large = read_prefix().get_bytes((start + 4) as u64, length).unwrap();
         assert_eq!(large.len(), length);
         assert!(large.iter().all(|value| *value == 42));
         let ranges = fixture.ranges();
         assert_eq!(ranges[0], start..initial_end);
         assert_eq!(ranges[1], initial_end..start + 4 + (32 + 64) * 1024);
-        assert_eq!(ranges[2], initial_end..body_end);
-        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges[2], start..initial_end);
+        assert_eq!(ranges[3], initial_end..body_end);
+        assert_eq!(ranges.len(), 4);
     }
 
     #[test]
@@ -4135,7 +4365,9 @@ mod pos_delete_applicability_tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(reader.get_bytes(44, 5).is_err());
         set_enabled(false);
-        reader.get_bytes(44, 5).unwrap();
+        RangedReader::new(&fixture.io, cache, "data", 64)
+            .get_bytes(44, 5)
+            .unwrap();
 
         let profile = parquet_ranges(true);
         assert_eq!(profile.footer, PgDatalakeRangeTotals { reads: 1, bytes: 4 });
@@ -4178,12 +4410,16 @@ mod pos_delete_applicability_tests {
             .collect();
         let fixture = RangeFixture::new(data.clone());
         let cache = Box::leak(Box::new(BlockCache::new(0)));
-        let reader = RangedReader::new(&fixture.io, cache, "data", file_end as u64);
-        reader
-            .ahead
-            .projected_chunks
-            .set(std::iter::once(start as u64..chunk_end as u64).collect())
-            .unwrap();
+        let new_reader = || {
+            let reader = RangedReader::new(&fixture.io, cache, "data", file_end as u64);
+            reader
+                .ahead
+                .projected_chunks
+                .set(std::iter::once(start as u64..chunk_end as u64).collect())
+                .unwrap();
+            reader
+        };
+        let reader = new_reader();
 
         let unused = reader.get_read(start as u64).unwrap();
         drop(unused);
@@ -4195,6 +4431,11 @@ mod pos_delete_applicability_tests {
             .fail_next
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(header.read(&mut byte).is_err());
+        assert!(header.read(&mut byte).is_err());
+        assert_eq!(fixture.ranges(), vec![start..window_end]);
+
+        let reader = new_reader();
+        let mut header = reader.get_read(start as u64).unwrap();
         header.read_exact(&mut byte).unwrap();
         assert_eq!(byte[0], data[start]);
         drop(header);
@@ -4215,7 +4456,7 @@ mod pos_delete_applicability_tests {
         assert_eq!(
             fixture.ranges(),
             vec![start..window_end, start..window_end, window_end..body_end],
-            "failed requests may retry, a successful buffered prefix must not be fetched again"
+            "a fresh reader loads its prefix once and reuses it across header and body reads"
         );
 
         let mut tail = reader.get_read((chunk_end - 3) as u64).unwrap();

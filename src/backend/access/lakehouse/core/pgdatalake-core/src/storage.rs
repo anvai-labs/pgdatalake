@@ -59,6 +59,21 @@ impl From<object_store::Error> for StorageError {
     }
 }
 
+impl StorageError {
+    fn from_provider_read(error: object_store::Error) -> Self {
+        // Provider error bodies and request URLs can contain credentials.
+        match error {
+            object_store::Error::PermissionDenied { .. } => {
+                Self::ReadDenied("object provider denied access".into())
+            }
+            object_store::Error::Unauthenticated { .. } => {
+                Self::ReadDenied("object provider rejected authentication".into())
+            }
+            other => other.into(),
+        }
+    }
+}
+
 /// A parsed table/file location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
@@ -395,13 +410,18 @@ impl StorageIo {
         self
     }
 
-    fn read<T, E: Into<StorageError>>(
+    fn read<T>(
         &self,
-        request: impl Future<Output = Result<T, E>>,
+        request: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
-        runtime()
-            .block_on(wait_for_read(self.read_interrupt, request))?
-            .map_err(Into::into)
+        runtime().block_on(wait_for_read(self.read_interrupt, request))?
+    }
+
+    fn read_object<T>(
+        &self,
+        request: impl Future<Output = Result<T, object_store::Error>>,
+    ) -> Result<T, StorageError> {
+        self.read(async { request.await.map_err(StorageError::from_provider_read) })
     }
 
     fn full_path(key: &str) -> object_store::path::Path {
@@ -414,9 +434,12 @@ impl StorageIo {
         let path = Self::full_path(key);
         let response = measure(
             |p| &mut p.whole_headers_ns,
-            || self.read(self.store.get(&path)),
+            || self.read_object(self.store.get(&path)),
         )?;
-        let bytes = measure(|p| &mut p.whole_body_ns, || self.read(response.bytes()))?;
+        let bytes = measure(
+            |p| &mut p.whole_body_ns,
+            || self.read_object(response.bytes()),
+        )?;
         origin_record(|o| {
             o.whole_gets += 1;
             o.whole_bytes += bytes.len() as u64;
@@ -431,7 +454,10 @@ impl StorageIo {
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        let meta = measure(|p| &mut p.head_ns, || self.read(self.store.head(&path)))?;
+        let meta = measure(
+            |p| &mut p.head_ns,
+            || self.read_object(self.store.head(&path)),
+        )?;
         origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
@@ -450,7 +476,7 @@ impl StorageIo {
         };
         let response = measure(
             |p| &mut p.range_headers_ns,
-            || self.read(self.store.get_opts(&path, opts)),
+            || self.read_object(self.store.get_opts(&path, opts)),
         )?;
         let bytes = measure(
             |p| &mut p.range_body_ns,
@@ -609,7 +635,11 @@ async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, 
     if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
         // The SDK's direct file read detects truncation. Its stream can
         // repeatedly yield empty chunks if the file shrinks after opening.
-        return Ok(result.bytes().await?.to_vec());
+        return Ok(result
+            .bytes()
+            .await
+            .map_err(StorageError::from_provider_read)?
+            .to_vec());
     }
 
     // The SDK validates Content-Range and handles EOF clipping. Its bytes()
@@ -618,7 +648,7 @@ async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, 
     let mut stream = result.into_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        let chunk = chunk?;
+        let chunk = chunk.map_err(StorageError::from_provider_read)?;
         remaining = remaining
             .checked_sub(chunk.len() as u64)
             .ok_or_else(|| StorageError::Decode("object body exceeds its declared range".into()))?;
@@ -886,7 +916,7 @@ mod tests {
             if allowed {
                 assert_eq!(result.unwrap(), b"data");
             } else {
-                assert!(matches!(result, Err(StorageError::Http(_))));
+                assert!(matches!(result, Err(StorageError::ReadDenied(_))));
             }
         }
         let peers = responder.join().unwrap();
