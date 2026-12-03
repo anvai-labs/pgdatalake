@@ -9,6 +9,7 @@ use std::{future::Future, sync::OnceLock, time::Duration};
 use object_store::{ObjectStore, PutPayload};
 
 use crate::catalog::metadata::TableMetadata;
+use crate::parquet::ReadWindowGrowth;
 use crate::read_profile::{measure, Timer};
 
 mod transport;
@@ -251,7 +252,7 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterruptProbe>,
     pub(crate) read_coalescing: bool,
-    pub(crate) read_window_growth: bool,
+    pub(crate) read_window_growth: ReadWindowGrowth,
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
@@ -401,8 +402,15 @@ impl StorageIo {
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             read_coalescing: false,
-            read_window_growth: false,
+            read_window_growth: ReadWindowGrowth::Off,
         })
+    }
+
+    /// Set the Parquet read-window policy for scans opened with this handle.
+    #[must_use]
+    pub(crate) fn with_read_window_growth(mut self, growth: ReadWindowGrowth) -> Self {
+        self.read_window_growth = growth;
+        self
     }
 
     pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
@@ -764,7 +772,7 @@ mod tests {
             store: store.into(),
             read_interrupt: None,
             read_coalescing: false,
-            read_window_growth: false,
+            read_window_growth: ReadWindowGrowth::Off,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
 

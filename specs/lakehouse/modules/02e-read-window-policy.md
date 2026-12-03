@@ -2,6 +2,26 @@
 
 **Proposed decision contract.** A consumer chooses how to trade storage cost against latency. Module 02 owns the physical choice for a single authorized, pinned published scan. The existing opt-in switches and receipts are the experimental baselines. The first implementation can use a deterministic table of estimates.
 
+## Deterministic auto mode
+
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, and `auto`. The release default is `off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+
+A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
+
+| Contract boundary | State and operation | Independent qualification |
+|---|---|---|
+| Host adapter → read session | Capture a requested mode at open. A prepared plan carries identifiers and hints. The provider grant and exact Iceberg pin are re-established under the current caller. | Vary the setting across `SET LOCAL` and rollback. Exercise physical row and batch consumers, cancellation during a grown response and safe retry at the same pin. |
+| Session → physical decoder | Module 02 owns eligibility, active per-file state and the bounded windows. The storage handle owns signing, cache scope, byte validation, and terminal IO errors. | Compare ordered first-pull bytes for `auto` and `off`; then consume to EOF in all modes. Include an empty first candidate mask, deletes, oversized pages and wide projections. |
+| Measurement → offline selection | Retain context, exact query/package identities, both table pins, output multiplicity and digest, arm and pair, elapsed time, successful signed requests and bytes. Group candidates only within one fixed layout and environment. | Replay all three arms against the independent result oracle. Score cost-only, balanced and latency-only preferences. Keep training/holdout partitions separate from this qualification. |
+
+The current SQL choices are execution policies. Cost preference is an offline experiment parameter. A fitted estimator would predict an outcome for each eligible action. Host cancellation, storage admission, snapshot identity, visibility, and memory limits remain deterministic prerequisites at every preference. An embedded API can pass the same enum into an admitted Rust stream once its capability, ownership and cancellation contracts pass E3. No PostgreSQL configuration state is required inside that policy.
+
+### PostgreSQL execution memory and cost attribution
+
+The guarded-q9 read experiment holds `work_mem=4MB` with zero parallel workers across its arms. PostgreSQL uses this setting as a base budget for each memory-sensitive operator. Hash tables multiply it by `hash_mem_multiplier`. Module 02 has a separate bounded read window. Increasing PostgreSQL execution memory can change the plan, number of remote scans, spill, runtime or safe reader concurrency. Log it as a host context feature. A Rust or ProximaDB host supplies its own operator and admission budgets.
+
+For a memory qualification, vary only the session setting at fixed growth mode, SQL, pins, layout and hardware. Record the actual plan shape, root temporary blocks read/written (per-node totals include children), disk sort method and hash batches when present, signed calls and bytes, result digest, and client latency. At service concurrency, also measure completions per node-hour and peak resident memory against the admission limit. A request-count improvement and a total cost improvement have different evidence requirements. Use paid node-hours per successful completion, chargeable temporary I/O where applicable and applicable object charges, without double-counting temporary I/O already included in the instance price. The service uses measured concurrency before raising tenant defaults. [PostgreSQL resource consumption](https://www.postgresql.org/docs/19/runtime-config-resource.html#GUC-WORK-MEM)
+
 ## Shared decision and ownership
 
 | Time | Owner and inputs | Decision |
@@ -21,6 +41,14 @@ Remove actions that violate hard byte, retained-memory, concurrency or service l
 - Compaction changes future file geometry. An offline layout experiment should compare one-time read/write, compute, retained-version and maintenance charges with expected eligible reads over the layout's useful life. For positive savings per read, break-even reads equal incremental rewrite cost divided by savings per read. Qualify latency and pin retention independently. The scan selector has no publication or rewrite authority. [Publication cost](08b-io-cost.md#publication-by-size-or-age)
 
 The [offline selector](../../../scripts/perf/read_policy_preference.py) implements the signed preference over completed measurements, unit checks, hard cost and latency caps, explicit tariffs and rewrite amortization. It applies hard budgets before normalization and ranks the two endpoints by their raw objective. Interior scores use exact ratios of the supplied inputs for comparison. The returned scores and ratios are rounded for reporting. It requires a positive reference for each reported ratio. The proposed runtime Rust API above also owns admission and telemetry. The [measured frontiers](fixtures/tpcds-read-frontier.svg) show growth on at all three preference settings for the measured cells. Treat these as three workload-specific observations.
+
+### Observations for a future estimator
+
+Run `python3 scripts/perf/auto_growth_receipt.py RUN.ndjson` on one matched stock PG19 guarded-q9 run. The exporter labels each observed mode at the same physical layout, pins, result and installation with elapsed seconds, actual GET/HEAD attempts, Parquet ranges, and delivered Parquet bytes. An arm sampled in one layout has no counterfactual label for a different layout. File and row counts describe the enrollment; snapshot IDs, source hashes and query family belong to provenance and fold grouping. Data observed after a pull cannot train a predictor that runs before that pull.
+
+For request-only budgeting, if the comparable GET/HEAD rate is *r* dollars per thousand, saving *n* requests per execution saves *n × r* dollars on that line across one thousand executions. Apply the actual region, provider, byte, compute and rewrite charges before claiming customer dollar savings. A tariff or explicit zero is required for each used charge category. Report sample counts before quoting any tail metric. Use both budget-constrained and weighted selection if a weighted sum skips a feasible nondominated candidate.
+
+Fit separate outcome estimates for request counts, bytes and latency offline; estimate first-visible-batch and completion separately. The caller can apply cost-only, latency-only, or blended preferences to the same predictions. Preserve an abstention path when a feature is missing, a candidate violates a bound, or a workload/provider falls outside the qualified profiles. The concrete checkpoint exports supervised outcomes and a deterministic baseline. Learned execution and the E3 owned-stream adapter each require a separate qualification.
 
 ## Evidence required for promotion
 

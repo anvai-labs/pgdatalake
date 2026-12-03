@@ -32,6 +32,39 @@ const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
 const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
 const PARQUET_WINDOW_SLOTS: usize = 4;
 
+/// Controls growth of bounded Parquet read windows for a projected file scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadWindowGrowth {
+    #[default]
+    Off,
+    On,
+    /// Start with ordinary windows and allow growth on a later physical batch pull.
+    Auto,
+}
+
+#[derive(PartialEq, Eq)]
+enum AutoWindowGrowth {
+    Inactive,
+    AwaitFirstBatch,
+    AwaitNextPull,
+}
+
+impl AutoWindowGrowth {
+    fn observe_batch(&mut self, rows: usize) {
+        if rows > 0 && *self == Self::AwaitFirstBatch {
+            *self = Self::AwaitNextPull;
+        }
+    }
+
+    fn promote_on_pull(&mut self) -> bool {
+        if *self != Self::AwaitNextPull {
+            return false;
+        }
+        *self = Self::Inactive;
+        true
+    }
+}
+
 /// Parquet footer probes and page ranges use the same authorized storage
 /// handle and immutable-object cache. The additional read window is local
 /// to this reader and its page-header streams.
@@ -158,6 +191,19 @@ impl RangedReader {
             return Err(error.clone());
         }
         result.map_err(|error| StorageError::Decode(format!("{context}: {error}")))
+    }
+
+    fn promote_window_growth(&self) {
+        let mut windows = self.ahead.windows.lock().unwrap();
+        // The first batch can leave part of a small window unread. Give it
+        // to the matching chunk slot so the next batch can reuse those bytes.
+        if let Some(window) = windows.legacy.take() {
+            match self.chunk_end(window.start) {
+                Some(end) if window.end() <= end => *windows.slot(Some(end)) = Some(window),
+                _ => windows.legacy = Some(window),
+            }
+        }
+        let _ = self.ahead.growth.set(());
     }
 
     fn fill_window(&self, range: Range<u64>, chunk_end: u64) -> Result<Bytes, StorageError> {
@@ -315,8 +361,8 @@ impl ChunkReader for RangedReader {
             .checked_add(length as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| ParquetError::EOF("Parquet object range is outside the file".into()))?;
-        let key = self.ahead.growth.get().and_then(|()| self.chunk_end(start));
         let mut windows = self.ahead.windows.lock().unwrap();
+        let key = self.ahead.growth.get().and_then(|()| self.chunk_end(start));
         let last = windows.slot(key);
         let external = |e| ParquetError::External(Box::new(e));
         if let (Some(chunk_end), Some(window)) = (key, last.as_mut()) {
@@ -1327,16 +1373,20 @@ impl ParquetRows {
         let proj_mask =
             ProjectionMask::roots(builder.parquet_schema(), read_field_indices.iter().copied());
         let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
-        if io.read_window_growth && !chunks.is_empty() {
+        let mut growth = ReadWindowGrowth::Off;
+        if io.read_window_growth != ReadWindowGrowth::Off && !chunks.is_empty() {
             let leaf_count = (0..builder.parquet_schema().num_columns())
                 .filter(|&index| proj_mask.leaf_included(index))
                 .take(PARQUET_WINDOW_SLOTS + 1)
                 .count();
             if leaf_count <= PARQUET_WINDOW_SLOTS {
-                let _ = ranged.ahead.growth.set(());
+                growth = io.read_window_growth;
             }
         }
         let _ = ranged.ahead.projected_chunks.set(chunks);
+        if growth == ReadWindowGrowth::On {
+            let _ = ranged.ahead.growth.set(());
+        }
         let coalescing_projection = io.read_coalescing.then(|| proj_mask.clone());
         let builder = builder.with_projection(proj_mask);
 
@@ -1405,10 +1455,24 @@ impl ParquetRows {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
             let mut reader = ranged.finish_read(builder.build(), "parquet reader")?;
+            let mut auto = if growth == ReadWindowGrowth::Auto {
+                AutoWindowGrowth::AwaitFirstBatch
+            } else {
+                AutoWindowGrowth::Inactive
+            };
             Box::new(std::iter::from_fn(move || {
-                ranged
+                // Both public cursors request physical batches here, before
+                // position/equality deletes or row filters run on that batch.
+                if auto.promote_on_pull() {
+                    ranged.promote_window_growth();
+                }
+                let batch = ranged
                     .finish_read(reader.next().transpose(), "parquet decode mid-scan")
-                    .transpose()
+                    .transpose();
+                if let Some(Ok(batch)) = &batch {
+                    auto.observe_batch(batch.num_rows());
+                }
+                batch
             }))
         };
 
@@ -3518,10 +3582,18 @@ mod pos_delete_applicability_tests {
             })
         }
 
-        for coalesced in [false, true] {
+        for (coalesced, growth) in [
+            (false, ReadWindowGrowth::Off),
+            (true, ReadWindowGrowth::Off),
+            (false, ReadWindowGrowth::Auto),
+        ] {
             let fixture =
                 RangeFixture::new(advance_failure_fixture(if coalesced { 1024 } else { 2048 }));
-            let mut io = fixture.io.clone().with_read_interrupt(Some(interrupted));
+            let mut io = fixture
+                .io
+                .clone()
+                .with_read_window_growth(growth)
+                .with_read_interrupt(Some(interrupted));
             io.read_coalescing = coalesced;
             let cache = Box::leak(Box::new(BlockCache::new(0)));
             let open = || open_advance_fixture(&io, &["id", "score"], cache);
@@ -4330,6 +4402,86 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn auto_window_growth_requires_a_second_physical_batch_pull() {
+        let mut growth = AutoWindowGrowth::AwaitFirstBatch;
+        assert!(!growth.promote_on_pull());
+        growth.observe_batch(0);
+        assert!(!growth.promote_on_pull());
+        growth.observe_batch(1024);
+        assert!(growth.promote_on_pull());
+        growth.observe_batch(1024);
+        assert!(!growth.promote_on_pull());
+    }
+
+    #[test]
+    fn auto_window_growth_keeps_the_first_batch_window_bytes() {
+        let start = 8;
+        let end = start + 96 * 1024;
+        let fixture = RangeFixture::new(vec![42; end]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let reader = RangedReader::new(&fixture.io, cache, "data", end as u64);
+        reader
+            .ahead
+            .projected_chunks
+            .set(std::iter::once(start as u64..end as u64).collect())
+            .unwrap();
+        let mut header = [0; 4];
+        reader
+            .get_read(start as u64)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        assert_eq!(header, [42; 4]);
+        let first_end = start + PARQUET_READ_AHEAD as usize;
+        let first = fixture.ranges();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], start..first_end);
+        reader.promote_window_growth();
+        assert_eq!(fixture.ranges(), first);
+        let page = reader.get_bytes((start + 4) as u64, 16 * 1024).unwrap();
+        assert!(page.iter().all(|&byte| byte == 42));
+        assert_eq!(fixture.ranges(), [start..first_end, first_end..end]);
+    }
+
+    #[test]
+    fn auto_window_growth_can_promote_before_the_first_live_batch() {
+        use arrow::array::StringArray;
+        use parquet::file::properties::WriterProperties;
+
+        let values = Arc::new(StringArray::from_iter_values(
+            (0..3072).map(|row| format!("{row:0>64}")),
+        ));
+        let batch = RecordBatch::try_from_iter([("payload", values as _)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(256)
+            .set_write_batch_size(256)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let payload = writer.into_inner().unwrap();
+        let fixture = RangeFixture::new(payload);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut attempts = Vec::new();
+        for growth in [ReadWindowGrowth::Off, ReadWindowGrowth::Auto] {
+            let io = fixture.io.clone().with_read_window_growth(growth);
+            let mut deletes = RowDeletes::default();
+            deletes.positions.extend(0..1024);
+            let prior = fixture.ranges().len();
+            let mut rows =
+                ParquetRows::open_internal(&io, "data", &["payload"], deletes, None, cache, None)
+                    .unwrap();
+            let live = rows.next_batch().unwrap().unwrap();
+            assert_eq!(live.rows, 1024);
+            assert_eq!(live.live_idx.len(), 1024);
+            assert_eq!(rows.value(0), CellValue::Str(format!("{:0>64}", 1024)));
+            attempts.push(fixture.ranges().len() - prior);
+        }
+        assert!(attempts[1] < attempts[0], "{attempts:?}");
+    }
+
+    #[test]
     fn window_growth_keeps_delete_positions_and_later_groups_lazy() {
         use arrow::array::{Int64Array, StringArray};
         use arrow::record_batch::RecordBatch;
@@ -4362,28 +4514,38 @@ mod pos_delete_applicability_tests {
         let metadata = ParquetRecordBatchReaderBuilder::try_new(payload.clone()).unwrap();
         let later_group = metadata.metadata().row_group(1).column(0).byte_range().0;
         let mut requests = Vec::new();
-        for growth in [false, true] {
+        let mut open_requests = Vec::new();
+        let mut first_requests = Vec::new();
+        for growth in [
+            ReadWindowGrowth::Off,
+            ReadWindowGrowth::On,
+            ReadWindowGrowth::Auto,
+        ] {
             let fixture = RangeFixture::new(payload.to_vec());
             let cache = Box::leak(Box::new(BlockCache::new(0)));
-            let mut io = fixture.io.clone();
-            io.read_window_growth = growth;
-            let mut deletes = RowDeletes::default();
-            deletes.positions.extend([1, group_rows as u64]);
-            deletes.equality.push(EqDeleteMatch {
-                columns: vec!["id".into()],
-                values: vec![CellValue::Int64(3)],
-                sequence_number: 1,
-            });
-            let mut rows =
+            let io = fixture.io.clone().with_read_window_growth(growth);
+            let open = || {
+                let mut deletes = RowDeletes::default();
+                deletes.positions.extend([1, group_rows as u64]);
+                deletes.equality.push(EqDeleteMatch {
+                    columns: vec!["id".into()],
+                    values: vec![CellValue::Int64(3)],
+                    sequence_number: 1,
+                });
                 ParquetRows::open_internal(&io, "data", &["payload"], deletes, None, cache, None)
-                    .unwrap();
-            let footer_count = fixture.ranges().len();
+                    .unwrap()
+            };
+            let mut rows = open();
+            let footer = fixture.ranges();
+            let footer_count = footer.len();
+            open_requests.push(footer);
             assert!(rows.next().unwrap());
             let first = fixture.ranges();
             assert!(first.len() > footer_count);
             assert!(first[footer_count..]
                 .iter()
                 .all(|r| r.end as u64 <= later_group));
+            first_requests.push(first);
             assert_eq!(rows.value(0), CellValue::Str(values[0].clone()));
             for (pos, expected) in values.iter().enumerate().skip(1) {
                 if [1, 3, group_rows].contains(&pos) {
@@ -4398,9 +4560,23 @@ mod pos_delete_applicability_tests {
                 all_ranges.len(),
                 all_ranges.iter().map(Range::len).sum::<usize>(),
             ));
+            if growth == ReadWindowGrowth::Auto {
+                // A fresh open on the same handle pays the same first-batch
+                // demand as Off, even after this scan activated growth.
+                let mut reopened = open();
+                let view = reopened.next_batch().unwrap().unwrap();
+                assert_eq!(view.rows, 1024);
+                assert_eq!(view.live_idx.len(), 1022);
+                assert_eq!(&fixture.ranges()[all_ranges.len()..], first_requests[0]);
+            }
         }
+        assert_eq!(open_requests[2], open_requests[0]);
+        assert_eq!(first_requests[2], first_requests[0]);
         assert!(requests[1].0 < requests[0].0, "{requests:?}");
         assert_eq!(requests[1].1, requests[0].1, "{requests:?}");
+        assert!(requests[2].0 < requests[0].0, "{requests:?}");
+        assert_eq!(requests[2].1, requests[0].1, "{requests:?}");
+        eprintln!("window-growth fixture (requests, bytes), Off/On/Auto: {requests:?}");
     }
 
     #[test]
@@ -4411,14 +4587,14 @@ mod pos_delete_applicability_tests {
 
         let columns = ["a", "b", "c", "d", "e"];
         let values: ArrayRef = Arc::new(StringArray::from_iter_values(
-            (0..1024).map(|row| format!("{row:0>512}")),
+            (0..2048).map(|row| format!("{row:0>64}")),
         ));
         let batch =
             RecordBatch::try_from_iter(columns.iter().map(|&column| (column, values.clone())))
                 .unwrap();
         let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(64)
-            .set_write_batch_size(64)
+            .set_data_page_row_count_limit(256)
+            .set_write_batch_size(256)
             .set_dictionary_enabled(false)
             .build();
         let mut writer =
@@ -4426,11 +4602,14 @@ mod pos_delete_applicability_tests {
         writer.write(&batch).unwrap();
         let payload = writer.into_inner().unwrap();
         let mut ranges = Vec::new();
-        for growth in [false, true] {
+        for growth in [
+            ReadWindowGrowth::Off,
+            ReadWindowGrowth::On,
+            ReadWindowGrowth::Auto,
+        ] {
             let fixture = RangeFixture::new(payload.clone());
             let cache = Box::leak(Box::new(BlockCache::new(0)));
-            let mut io = fixture.io.clone();
-            io.read_window_growth = growth;
+            let io = fixture.io.clone().with_read_window_growth(growth);
             let mut rows = ParquetRows::open_internal(
                 &io,
                 "data",
@@ -4442,10 +4621,13 @@ mod pos_delete_applicability_tests {
             )
             .unwrap();
             assert!(rows.next().unwrap());
-            assert_eq!(rows.value(4), CellValue::Str("0".repeat(512)));
+            assert_eq!(rows.value(4), CellValue::Str("0".repeat(64)));
+            assert_eq!(rows.next_batch().unwrap().unwrap().rows, 1024);
+            assert!(rows.next_batch().unwrap().is_none());
             ranges.push(fixture.ranges());
         }
         assert_eq!(ranges[1], ranges[0]);
+        assert_eq!(ranges[2], ranges[0]);
     }
 
     #[test]
