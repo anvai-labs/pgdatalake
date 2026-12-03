@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from numbers import Real
 
 
@@ -37,6 +38,13 @@ def _number(value, label, *, minimum=0):
     return value
 
 
+def _fraction(value):
+    """Retain the exact ratio of the supplied integer or floating-point measurement."""
+    if hasattr(value, "as_integer_ratio"):
+        return Fraction(*value.as_integer_ratio())
+    return Fraction(float(value))
+
+
 def select_policy(candidates, *, baseline, preference, max_latency_seconds=None,
                   max_cost_per_execution=None):
     """Minimize baseline-normalized cost and latency after filtering on budgets.
@@ -51,8 +59,6 @@ def select_policy(candidates, *, baseline, preference, max_latency_seconds=None,
     preference = _number(preference, "preference", minimum=-1)
     if preference > 1:
         raise ValueError("preference must be in [-1, 1]")
-    cost_weight = (1 - preference) / 2
-    latency_weight = (1 + preference) / 2
     if max_latency_seconds is not None:
         _number(max_latency_seconds, "max_latency_seconds")
     if max_cost_per_execution is not None:
@@ -84,36 +90,43 @@ def select_policy(candidates, *, baseline, preference, max_latency_seconds=None,
             continue
         if max_cost_per_execution is not None and candidate.cost_per_execution > max_cost_per_execution:
             continue
-        cost_ratio = _number(candidate.cost_per_execution / reference.cost_per_execution,
-                             f"{candidate.name} cost ratio")
-        latency_ratio = _number(candidate.latency_seconds / reference.latency_seconds,
-                                f"{candidate.name} latency ratio")
-        score = _number(cost_weight * cost_ratio + latency_weight * latency_ratio, f"{candidate.name} score")
-        feasible.append(Decision(candidate, cost_ratio, latency_ratio, score))
+        feasible.append(candidate)
 
-    # Compare the raw objectives so rounding normalized ratios cannot change dominance.
     frontier = []
-    for decision in feasible:
-        candidate = decision.candidate
+    for candidate in feasible:
         cost, seconds = candidate.cost_per_execution, candidate.latency_seconds
-        if not any(other.candidate.cost_per_execution <= cost and other.candidate.latency_seconds <= seconds
-                   and (other.candidate.cost_per_execution, other.candidate.latency_seconds) != (cost, seconds)
+        if not any(other.cost_per_execution <= cost and other.latency_seconds <= seconds
+                   and (other.cost_per_execution, other.latency_seconds) != (cost, seconds)
                    for other in feasible):
-            frontier.append(decision)
+            frontier.append(candidate)
 
     if not frontier:
         return None
-    def rank(decision):
-        candidate = decision.candidate
+
+    # Compare interior scores before rounding. The reported ratios are floats.
+    p = _fraction(preference)
+    cost_factor = (1 - p) / (2 * _fraction(reference.cost_per_execution))
+    latency_factor = (1 + p) / (2 * _fraction(reference.latency_seconds))
+
+    def weighted_score(candidate):
+        return (cost_factor * _fraction(candidate.cost_per_execution)
+                + latency_factor * _fraction(candidate.latency_seconds))
+
+    def rank(candidate):
         if preference == -1:
             objective = candidate.cost_per_execution
         elif preference == 1:
             objective = candidate.latency_seconds
         else:
-            objective = decision.score
+            objective = weighted_score(candidate)
         return objective, candidate.name != baseline, candidate.name
 
-    return min(frontier, key=rank)
+    chosen = min(frontier, key=rank)
+    cost_ratio = _number(chosen.cost_per_execution / reference.cost_per_execution,
+                         f"{chosen.name} cost ratio")
+    latency_ratio = _number(chosen.latency_seconds / reference.latency_seconds,
+                            f"{chosen.name} latency ratio")
+    return Decision(chosen, cost_ratio, latency_ratio, float(weighted_score(chosen)))
 
 
 

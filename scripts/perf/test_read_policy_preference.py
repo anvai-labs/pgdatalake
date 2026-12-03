@@ -50,6 +50,14 @@ class ReadPolicyPreferenceTest(unittest.TestCase):
         improved = Candidate("improved", 10, 70, S3_ATTEMPTS)
         self.assertEqual(self.choose(1, [improved, self.baseline]).candidate, improved)
 
+    def test_interior_mathematical_tie_keeps_the_baseline(self):
+        baseline = Candidate("baseline", 5, 5, S3_ATTEMPTS)
+        alternative = Candidate("alternative", 2, 6, S3_ATTEMPTS)
+        for candidates in ([baseline, alternative], [alternative, baseline]):
+            pick = self.choose(-0.5, candidates)
+            self.assertEqual(pick.candidate, baseline)
+            self.assertEqual(pick.score, 1.0)
+
     def test_endpoint_honors_one_unit_improvement(self):
         magnitude = 10**15
         baseline = Candidate("baseline", magnitude, magnitude + 1, S3_ATTEMPTS)
