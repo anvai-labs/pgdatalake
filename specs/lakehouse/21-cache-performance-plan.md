@@ -1304,3 +1304,50 @@ The earlier §15 forecast used a tenfold reduction from adjacent-chunk
 coalescing for the request-heavy suite. The pinned SF1 q9 census and
 large-group first-pull controls in §5.2.4 disqualify that forecast for
 the shipped q9 canary. Other sweep queries have no qualifying receipt.
+
+
+## 16. Growth-mode paired suite receipts (read_window_growth=auto vs off, 2026-12-03)
+
+Same binary (true #127 rebuild on ds3), same pinned SF1 dataset, 3
+parallel workers, digests identical on every query; 69 queries matched
+across both arms.
+
+### 16.1 Suite-wide result
+
+| metric | OFF | AUTO (window growth) | delta |
+|---|---|---|---|
+| total range GETs (69 matched queries) | 185,369 | 119,313 | **−35.6%** |
+| median wall delta (per query, paired) | — | — | **−36.9%** |
+| largest wins | q23 −68.3%, q43 −71.2%, q31 −61.8%, q48 −58.0%, q67 −55.8% | | |
+| regressions | q4 +7.4% (compute-bound), q71 +3.5% (noise-band) | | |
+
+Zero-gap adjacency merging serves each row group's projected span (plus
+abutting neighbors) in ONE ranged GET instead of per-chunk GETs. The
+bytes fetched are identical (zero-gap = no over-read); the win is purely
+per-GET round-trip elimination — the dominant cost per §14.4.
+
+### 16.2 Per-query paired receipts
+
+| q | OFF p50 | AUTO p50 | wall Δ% | OFF GETs | AUTO GETs | bytes = |
+|---|---|---|---|---|---|---|
+| q1 | 3.73 | 1.79 | −52.0% | 171 | 52 | = |
+| q2 | 12.91 | 8.15 | −36.9% | 435 | 134 | = |
+| q3 | 15.68 | 7.17 | −54.3% | 822 | 183 | = |
+| q4 | 444.61 | 477.37 | +7.4% | 3180 | 3159 | = |
+| q5 | 48.61 | 24.85 | −48.9% | 2313 | 596 | = |
+| q6 | 12.43 | 5.80 | −53.3% | 730 | 192 | = |
+| q7 | 51.42 | 42.57 | −17.2% | 2680 | 2212 | = |
+| q8 | 15.57 | 8.45 | −45.7% | 701 | 176 | = |
+| q9 | 73.76 | 31.58 | −57.2% | 4,628 | 833 | = |
+| q10–q74 | (see logs) | | −2% to −73% per query | | | all = |
+
+### 16.3 Interpretation
+
+- The growth lever lands suite-wide: median −36.9% wall, −35.6% GETs.
+- Compute-bound q4 +7.4% is the exception (join-bound, I/O plays no
+  role) — the join-shape lane covers it.
+- Bytes identical everywhere: zero-gap = no over-read; the correctness
+  invariant holds.
+- Combined with the projection fix (12.3× on q9) and the #110 bounded
+  bodies (−32% bytes), the cumulative read-path improvement vs the
+  pre-fix era is now ~20× on q9.
