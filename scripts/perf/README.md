@@ -137,8 +137,10 @@ record actual loops. The sample count excludes these executions and any
 warmup runs. Where the server exposes `lakehouse.origin_stats()`, the
 receipt includes the logical operations and consumed bytes for each
 successful attempt. Stock PG19 reports the counters as unavailable.
-Wire-attempt counts require an independent recorder. These observations
-qualify the paired canary ahead of the full-sweep cost-model fit.
+Wire-attempt counts require an independent recorder. For profile
+qualification, attach a server hardware and deployment record linked by
+the pair receipt SHA-256. The q35 pair verifies the plans and results
+before the full-sweep cost-model fit. [Profile requirements](../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#64-measurement-matrix-multi-hardware-multi-scale)
 
 ## Scan microbench (fast, no full TPC-DS fixture needed)
 

@@ -522,7 +522,7 @@ The receipt captures effective planner and reader settings, local table
 estimates and visible join/filter column statistics, source and package
 identifiers, and logical storage operation counts when the package exposes
 them. A timeout, result mismatch or unexpected plan disqualifies the pair.
-A passing canary provides evidence for q35 at the recorded settings. The
+A passing canary verifies this q35 pair at the recorded settings. The
 full-sweep and cross-profile gates govern the first fitted L1 selector.
 [Reproduce the paired canary](../../scripts/perf/README.md#compare-the-two-q35-plans)
 
@@ -548,7 +548,13 @@ The decision runs in the shared PostgreSQL adapter after it validates an aggrega
 
 Ladder receipts and QPS baselines are only correct when accumulated ACROSS
 hardware profiles and scale factors on pinned engine versions and identical
-dataset snapshots. A single-box number is an anecdote, not a receipt.
+dataset snapshots. A q35 pair JSON is query-level input to that evidence.
+For profile qualification, pair it by SHA-256 with a host record containing
+the observed server hardware, resource limits, deployment, package and data
+identities required below. A remote pgwire client supplies a profile label
+and cannot independently observe server hardware. A passing pair alone
+qualifies its result and plans. The fitting dataset requires the profile
+record and the full workload gates.
 
 **Host profiles** (extend as hardware joins; profile ids are stable):
 
@@ -563,10 +569,11 @@ compare, SF100+ to trust).
 
 **Comparability rules**:
 
-1. Every receipt JSON records the profile id, CPU model, core count, RAM,
-   storage class (ROTA flag), kernel, engine commit, build type and the exact
-   dataset snapshot ids — the perf driver gains `--profile-id` and refuses to
-   write receipts without it.
+1. Every profile qualification receipt records the profile ID, CPU model,
+   core count, RAM, storage class (ROTA flag), kernel, engine commit, build
+   type and exact dataset snapshot IDs. The paired q35 driver requires
+   `--profile-id` and records the package, source and data pins. The host
+   record supplies the server-side observations and the pair receipt digest.
 2. Cross-profile comparison is only valid for the SAME snapshot ids and engine
    commit; the pinned-receipt machinery (RULES §10 + [10-testing](10-testing.md)
    "Milestone TDD and smoke receipts") enforces the dataset/engine pins.
