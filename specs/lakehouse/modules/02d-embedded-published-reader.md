@@ -126,14 +126,39 @@ repeat its diagnostic. The SQL smoke at pin `773705456665501532`
 cancelled each kind of held read with SQLSTATE `57014`, and a fresh execution
 on the same backend returned 10, 20, 20, 30.
 
-**Dependency for E3.** The ordinary Arrow/Parquet iterator can stringify a late
-storage failure before the Rust cursor receives it. E2 preserves the terminal
-diagnostic; a non-PostgreSQL host still needs a typed provider-denied versus
-interrupted versus corrupt-input outcome. Carry the original typed failure from
-the scoped read, tied to this open and this operation. Parsing message text
-cannot certify identity or classify an error. First test identical message
-text from a denied provider and a broken data page, plus a cancelled read;
-assert distinct outcomes, no additional pulls and independent concurrent cursors.
+**Typed errors at the Rust read boundary.** A failed storage operation belongs to
+the open Parquet reader that issued it. Ordinary Arrow traversal can turn an
+I/O failure into display text. Preserve the first storage cause on that open,
+including its footer read, and consult it when returning from the decoder.
+The coalesced request carries its cause directly. An explicitly denied object
+read returns `ReadDenied`, cooperative cancellation returns `ReadInterrupted`,
+and malformed Parquet returns `Decode`. An unchanged provider message cannot
+establish which operation failed. Previously delivered batches remain a prefix.
+Repeated advances return the terminal error and issue zero further reads.
+
+This contract is for Rust read operations. PostgreSQL retains the existing
+row/batch ABI and its interrupt checkpoint. The bounded catalog/metadata path
+has its own admission status contract. Provider qualification and the public
+error surface for an external host remain separate gates.
+
+**Next integration seam.** Module 01 owns producing the admitted snapshot plan
+and table root. Module 02 consumes that capability by value, opens one data
+task at a time, and returns owned Arrow batches for the requested transport
+field IDs in order. Test these two increments in the current crate:
+
+1. Open the physical vector through the same enrolled binding as the FDW, with
+   no pruning hints. Deny a mismatched table UUID or pin before delivering a
+   batch. Close before opening the second file and record zero reads of that
+   file's data. Manifest or delete-file reads are accounted separately.
+2. Compact physical candidates using the existing delete and selection logic.
+   Keep duplicate scores and nulls. The host evaluates the residual on the
+   transport schema and drops hidden columns before returning results. For an
+   empty projection, retain the visible row count in a zero-column batch. Hold
+   batch A, advance to B, drop the stream and read A again. Retained buffers
+   must stay charged to their budget until their final owner releases them.
+
+The first implementation can stay internal to Rust. A C Stream or downstream
+crate API can be reviewed against these tests once the owned stream passes.
 
 ## Portable oracle and handoff
 
@@ -150,6 +175,40 @@ work and the operation retains its failed or cancelled outcome. The vector count
 underlying source pulls separately from a caller asking for the terminal result again.
 Exercise position and equality deletes in this v2 fixture; v3 deletion-vector support
 requires its own physical vector in every host claiming it.
+
+The physical fixture builds v2 metadata JSON, a manifest list, separate data
+and delete manifests, two data files and three delete files. In particular,
+the position delete for position zero in the newer file is too old to apply.
+The equality delete removes the older `erase` row and preserves the newer one.
+Both scores are 12, so swapping which generation survives can produce the same
+visible bag. A second SQL control changes the older score to 120 under a
+distinct table UUID and pin `9007199254740995`. Only 12 may survive. The local file checker also verifies physical field IDs, file targets,
+data sequences and the two 1,024-row groups used for stream tests.
+
+With PyArrow 20.0.0 and avro-python3 1.10.2 installed, run
+`python3 src/test/lakehouse/fixtures/embedded-reader-physical-check.py` for
+the file-level check. Run `embedded-reader-fdw-check.py` in the same directory
+using an installed extension, a disposable PostgreSQL cluster and the test
+SeaweedFS S3 endpoint (`LH_S3`). It uses a loopback REST pointer and a fresh
+S3 prefix, verifies the SQL multisets and prints the actual pin, scores and
+catalog request count. These are synthetic pinned reads through the FDW.
+Qualifying hosted catalog authorization, managed overlays or an external
+owned-batch interface requires their own runs.
+
+For a separate implementation, materialize the vector once with
+`python3 src/test/lakehouse/fixtures/embedded_reader_fixture.py FRESH_DIRECTORY`.
+Pass its printed metadata path to the optional Java replay:
+
+```sh
+java --class-path "$ICEBERG_CLASSPATH" src/test/lakehouse/fixtures/EmbeddedReaderApacheCheck.java \
+  "$METADATA_PATH" specs/lakehouse/modules/fixtures/embedded-reader-v1.json
+```
+
+The local run used JDK 23, Apache Iceberg data and parquet 1.10.0 with their
+transitive dependencies, and Hadoop client API/runtime 3.4.1. Iceberg's
+generic reader applied the deletes at the pinned snapshot. It agreed with
+the expected bags and count. CI runs the Python physical check and the SQL
+replays. This Java run is separate interoperability evidence.
 
 A handoff names the slice, base commit, owner, changed interface, failing observation,
 green test/fixture and outstanding gate. Reviewers can replay the synthetic vector

@@ -414,11 +414,11 @@ mod tests {
         let reopened = StorageIo::open(&location, Some(&options)).unwrap();
         assert!(matches!(
             cache.get_bytes(&reopened, "", key),
-            Err(StorageError::Http(_))
+            Err(StorageError::ReadDenied(_))
         ));
         assert!(matches!(
             cache.get_range(&reopened, "", key, 0, 3),
-            Err(StorageError::Http(_))
+            Err(StorageError::ReadDenied(_))
         ));
         responder.join().unwrap();
         assert_eq!(cache.counters(), (2, 4));
