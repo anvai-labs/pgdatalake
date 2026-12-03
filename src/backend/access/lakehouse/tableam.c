@@ -1654,6 +1654,8 @@ typedef struct ManagedReadAdmission
 	char	   *mapping_fingerprint;
 } ManagedReadAdmission;
 
+static bool experimental_v3_delete = false;
+
 typedef struct LakehouseTableScanDescData
 {
 	TableScanDescData rs_base;
@@ -1720,6 +1722,14 @@ typedef struct LakehouseTableScanDescData
 	int			n_overlay_row_counts;
 	struct ManagedReadObservation *read_observation;
 	ManagedReadAdmission admission;
+	bool		v3_anchor;
+	bool		has_tombstone;
+	uint64		tombstone_task;
+	uint64		tombstone_position;
+	/* Same-command revisit of a target, e.g. DELETE USING a duplicate join. */
+	TransactionId captured_delete_xid;
+	CommandId	captured_delete_cid;
+	ItemPointerData captured_delete_tid;
 } LakehouseTableScanDescData;
 typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
 
@@ -2271,6 +2281,13 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				uint32		lr = scan->batch.live_idx[scan->batch_cursor];
 				uint64		r = scan->batch.start_abs + lr;
 
+				if (scan->has_tombstone && scan->current_task == scan->tombstone_task &&
+					r == scan->tombstone_position)
+				{
+					scan->batch_cursor++;
+					continue;
+				}
+
 				/*
 				 * COW read-your-deletes: rows tombstoned earlier in THIS
 				 * transaction are filtered here, exactly like the rewrite
@@ -2684,6 +2701,107 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
  * Runs before the first getnextslot row: every failure below aborts the
  * statement with zero rows served.
  */
+/*
+ * Read the one local tombstone under the executor's original snapshot,
+ * including for a cursor that only starts fetching after a concurrent commit.
+ * Resolve its durable file identity to a task in this scan before output.
+ */
+static void
+load_managed_v3_tombstone(LakehouseTableScanDesc scan)
+{
+	Oid			owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			user;
+	int			sec_context;
+	Oid			argtype = OIDOID;
+	Datum		arg = ObjectIdGetDatum(RelationGetRelid(scan->rs_base.rs_rd));
+
+	if (!OidIsValid(owner))
+		return;
+	GetUserIdAndSecContext(&user, &sec_context);
+	SPI_connect();
+	PushActiveSnapshot(scan->rs_base.rs_snapshot);
+	PG_TRY();
+	{
+		SPIPlanPtr	plan;
+		int			ret;
+
+		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
+							   SECURITY_RESTRICTED_OPERATION);
+		plan = SPI_prepare("SELECT binding_id, authority_id, table_uuid, parent_snapshot_id,"
+						   " data_file, data_sequence_number, row_position"
+						   " FROM lakehouse.managed_v3_tombstones WHERE relid OPERATOR(pg_catalog.=) $1",
+						   1, &argtype);
+		if (plan == NULL)
+			elog(ERROR, "could not prepare the managed v3 tombstone read");
+		ret = SPI_execute_snapshot(plan, &arg, NULL, scan->rs_base.rs_snapshot,
+								   InvalidSnapshot, true, false, 1);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "could not read the managed v3 tombstone");
+		if (SPI_processed == 1)
+		{
+			Datum		values[7];
+			bool		isnull;
+			bytea	   *file;
+			int64		sequence;
+			int64		position;
+
+			for (int i = 0; i < lengthof(values); i++)
+			{
+				values[i] = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc,
+										  i + 1, &isnull);
+				if (isnull)
+					elog(ERROR, "managed v3 tombstone has an incomplete locator");
+			}
+			if (!scan->v3_anchor || scan->cut_pin != DatumGetInt64(values[3]) ||
+				memcmp(&scan->admission.binding, DatumGetUUIDP(values[0]), sizeof(pg_uuid_t)) != 0 ||
+				memcmp(&scan->admission.authority, DatumGetUUIDP(values[1]), sizeof(pg_uuid_t)) != 0 ||
+				memcmp(&scan->admission.table_uuid, DatumGetUUIDP(values[2]), sizeof(pg_uuid_t)) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed v3 tombstone does not match the enrolled pin")));
+
+			file = DatumGetByteaPP(values[4]);
+			sequence = DatumGetInt64(values[5]);
+			position = DatumGetInt64(values[6]);
+			for (uint64 task = 0; task < scan->task_count; task++)
+			{
+				PgDatalakePhysicalRow row;
+				const char *path = pg_datalake_scan_task_file(scan->session, task);
+				Size		length = VARSIZE_ANY_EXHDR(file);
+
+				CHECK_FOR_INTERRUPTS();
+				if (path == NULL || strlen(path) != length ||
+					memcmp(path, VARDATA_ANY(file), length) != 0)
+					continue;
+				if (scan->has_tombstone ||
+					!pg_datalake_scan_resolve_row(scan->session, task, position, &row) ||
+					row.data_sequence_number != sequence)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("managed v3 tombstone target has ambiguous or changed file identity")));
+				if (!pg_datalake_scan_v3_position_is_live(scan->session, task, position))
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("managed v3 tombstone target is not live at the pinned snapshot")));
+				scan->has_tombstone = true;
+				scan->tombstone_task = task;
+				scan->tombstone_position = position;
+			}
+			if (!scan->has_tombstone)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed v3 tombstone target is missing from the enrolled pin")));
+		}
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(user, sec_context);
+	}
+	PG_END_TRY();
+	PopActiveSnapshot();
+	SPI_finish();
+}
+
 static void
 install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
@@ -2854,7 +2972,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		managed_read_status_error(status, errbuf,
 								  "managed read could not observe the enrolled catalog");
 	scan->read_observation = observation;
-	v3_anchor = pg_datalake_managed_read_is_v3_anchor(observation);
+	scan->v3_anchor = v3_anchor = pg_datalake_managed_read_is_v3_anchor(observation);
 	scan->cut_proved = false;
 
 	pin_count = (int) pg_datalake_managed_read_pin_count(observation);
@@ -3529,6 +3647,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->task_count = pg_datalake_scan_task_count(scan->session);
 	scan->rows = NULL;
 	scan->current_task = 0;
+	load_managed_v3_tombstone(scan);
 
 	/*
 	 * A bound COUNT uses the same selected pin and statement ledger as the
@@ -3543,7 +3662,11 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("managed COUNT is unsupported on a snapshot with Iceberg deletes")));
-		total = lakehouse_count_pinned_scan(scan->session, NULL);
+		if (scan->has_tombstone)
+			total = lakehouse_count_pinned_scan_excluding(scan->session, scan->tombstone_task,
+														  scan->tombstone_position);
+		else
+			total = lakehouse_count_pinned_scan(scan->session, NULL);
 
 		/*
 		 * Only the cut's overlay members count: a segment outside the
@@ -3817,6 +3940,110 @@ capture_tombstone(Relation rel, ItemPointer tid)
 }
 
 /*
+ * Capture directly into a WAL-logged heap table so command visibility and
+ * subtransactions use PostgreSQL's own MVCC. The capture owns no publisher
+ * credentials. One pending locator per relation is the current contract.
+ */
+static void
+capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer tid)
+{
+	Oid			relid = RelationGetRelid(rel);
+	Oid			owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			user;
+	int			sec_context;
+	uint64		task;
+	uint64		position;
+	PgDatalakePhysicalRow row;
+	pg_uuid_t	binding;
+	Oid			types[] = {OIDOID, UUIDOID, UUIDOID, UUIDOID, INT8OID, BYTEAOID, INT8OID, INT8OID};
+	Datum		args[lengthof(types)];
+	int			path_len;
+
+	if (!OidIsValid(owner) || !scan->v3_anchor || !scan->cut_installed ||
+		rel->trigdesc != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("managed v3 DELETE requires an enrolled v3 anchor with no triggers")));
+	decode_lakehouse_tid_for_dml(tid, &task, &position);
+	if (!pg_datalake_scan_resolve_row(scan->session, task, position, &row) ||
+		row.parent_snapshot_id != scan->cut_pin ||
+		memcmp(row.table_uuid, &scan->admission.table_uuid, sizeof(pg_uuid_t)) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("managed v3 DELETE could not prove the scanned row identity")));
+	path_len = strlen(row.file_path);
+	if (path_len > 4096)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("managed v3 DELETE data file path exceeds 4096 bytes")));
+
+	/*
+	 * Conflict with ordinary appends and other deletes. Do not wait while
+	 * promoting the executor's RowExclusiveLock: another mutator can be
+	 * holding the same lock while attempting promotion.
+	 */
+	if (!ConditionalLockRelationOid(relid, ShareRowExclusiveLock))
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("managed v3 DELETE conflicts with another writer")));
+	if (!lookup_capture_binding(relid, &binding) ||
+		memcmp(&binding, &scan->admission.binding, sizeof(binding)) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("managed v3 DELETE capture binding changed")));
+
+	args[0] = ObjectIdGetDatum(relid);
+	args[1] = UUIDPGetDatum(&binding);
+	args[2] = UUIDPGetDatum(&scan->admission.authority);
+	args[3] = UUIDPGetDatum(&scan->admission.table_uuid);
+	args[4] = Int64GetDatum(row.parent_snapshot_id);
+	args[5] = PointerGetDatum(cstring_to_text_with_len(row.file_path, path_len));
+	args[6] = Int64GetDatum(row.data_sequence_number);
+	args[7] = Int64GetDatum(row.row_position);
+
+	GetUserIdAndSecContext(&user, &sec_context);
+	SPI_connect();
+	PushActiveSnapshot(GetLatestSnapshot());
+	PG_TRY();
+	{
+		int			ret;
+
+		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
+							   SECURITY_RESTRICTED_OPERATION);
+		/* An old statement snapshot can predate the latest append. */
+		ret = SPI_execute_with_args("SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+									" WHERE relid OPERATOR(pg_catalog.=) $1",
+									1, types, args, NULL, true, 1);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "could not check the managed append ledger");
+		if (SPI_processed != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("managed v3 DELETE requires an empty append ledger")));
+
+		ret = SPI_execute_with_args("INSERT INTO lakehouse.managed_v3_tombstones"
+									" (relid, binding_id, authority_id, table_uuid, parent_snapshot_id,"
+									" data_file, data_sequence_number, row_position)"
+									" VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+									" ON CONFLICT ON CONSTRAINT managed_v3_tombstones_pkey DO NOTHING",
+									lengthof(types), types, args, NULL, false, 0);
+		if (ret != SPI_OK_INSERT)
+			elog(ERROR, "could not write the managed v3 tombstone");
+		if (SPI_processed != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("managed v3 DELETE already has a pending tombstone")));
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(user, sec_context);
+	}
+	PG_END_TRY();
+	PopActiveSnapshot();
+	SPI_finish();
+}
+
+/*
  * Run one parameterized insert as the validated ledger owner, after all
  * datum conversion has completed under the writer's ordinary permissions.
  * Admission and the final binding check share the INSERT's relation lock.
@@ -3834,6 +4061,7 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 		UUIDPGetDatum(&entry->binding_id),
 	};
 	Oid			owner = capture_table_owner("lakehouse_delta_segments", false);
+	Oid			tombstone_owner = capture_table_owner("managed_v3_tombstones", true);
 	Oid			user;
 	int			sec_context;
 
@@ -3841,10 +4069,25 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 		pfree(utf8);
 	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
+	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
 	{
 		int			ret;
+
+		if (OidIsValid(tombstone_owner))
+		{
+			SetUserIdAndSecContext(tombstone_owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
+								   SECURITY_RESTRICTED_OPERATION);
+			ret = SPI_execute_with_args("SELECT 1 FROM lakehouse.managed_v3_tombstones"
+										" WHERE relid OPERATOR(pg_catalog.=) $1",
+										1, argtypes, values, NULL, true, 1);
+			if (ret != SPI_OK_SELECT)
+				elog(ERROR, "could not check the managed v3 tombstone ledger");
+			if (SPI_processed != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed append requires reconciliation of the pending v3 tombstone")));
+		}
 
 		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
@@ -4042,6 +4285,36 @@ lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 					   uint32 options, Snapshot snapshot, Snapshot crosscheck,
 					   bool wait, TM_FailureData *tmfd)
 {
+	if (experimental_v3_delete)
+	{
+		LakehouseTableScanDesc scan = lookup_scan_for_dml(RelationGetRelid(rel));
+
+		if (scan != NULL && scan->capture_bound)
+		{
+			if (crosscheck != InvalidSnapshot)
+				LAKEHOUSE_UNSUPPORTED("crosschecked managed v3 DELETE", "v3");
+
+			/*
+			 * A repeated target is self-modified only in the same command and
+			 * live transaction. A savepoint rollback invalidates the
+			 * inserting subtransaction even if the scan context survives.
+			 */
+			if (TransactionIdIsValid(scan->captured_delete_xid) &&
+				TransactionIdIsCurrentTransactionId(scan->captured_delete_xid) &&
+				cid == scan->captured_delete_cid &&
+				ItemPointerIsValid(tid) &&
+				ItemPointerEquals(tid, &scan->captured_delete_tid))
+			{
+				tmfd->cmax = cid;
+				return TM_SelfModified;
+			}
+			capture_managed_v3_delete(rel, scan, tid);
+			scan->captured_delete_xid = GetCurrentTransactionId();
+			scan->captured_delete_cid = cid;
+			scan->captured_delete_tid = *tid;
+			return TM_Ok;
+		}
+	}
 	capture_tombstone(rel, tid);
 	return TM_Ok;
 }
@@ -4210,6 +4483,10 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 						   "in this transaction; rows inserted in the same transaction, or "
 						   "committed but not yet published under staged append, are not "
 						   "addressable for mutation.")));
+	if (scan->capture_bound)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("bound managed writes do not support fetching an old row version")));
 	check_cow_scan(scan->session);
 	if (!ItemPointerIsValid(tid))
 		ereport(ERROR,
@@ -4606,6 +4883,11 @@ _PG_init(void)
 							 lakehouse_write_mode_options,
 							 PGC_USERSET,
 							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("lakehouse.experimental_v3_delete",
+							 "Permit one local tombstone at a certified managed v3 anchor.",
+							 NULL, &experimental_v3_delete, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
 	DefineCustomIntVariable("lakehouse.target_file_size",

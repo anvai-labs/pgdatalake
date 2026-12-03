@@ -4,15 +4,18 @@ Run with the fork's psql and PG* pointing to a disposable cluster. The
 catalog and object fixtures are private loopback endpoints. No Docker or
 catalog service is required.
 """
+import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from embedded_reader_fixture import materialize_v3, V3_CHILD, V3_PARENT, V3_UUID
 from publication_fixture import HDR, SEG, sql
@@ -71,7 +74,129 @@ def origins(objects, route=None, pointer=None):
             worker.join()
 
 
-def exercise(db, reader, directory, anchor):
+def exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main):
+    assert sql(db, """
+        ALTER EXTENSION lakehouse UPDATE TO '1.27';
+        SET default_table_access_method = lakehouse;
+        ALTER EXTENSION lakehouse UPDATE;
+        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
+    """) == "heap"
+    login = import_module("scoped-read-check").login
+    base = ["10", "20", "20"]
+    deleted = ["10", "20"]
+    row_query = "SELECT score FROM managed ORDER BY score"
+    count_query = "SELECT count(*) FROM managed"
+    with login(db, "postgres") as writer, login(db, "postgres") as old:
+        writer("SET lakehouse.experimental_v3_delete = on")
+        old("SET lakehouse.experimental_v3_delete = on")
+        writer(f"SET ROLE {reader}")
+        old(f"SET ROLE {reader}")
+        old("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert old(row_query) == base
+        target = f"({int(writer('SHOW block_size')[0]) // 4},1)"
+        delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
+        writer("BEGIN")
+        writer("SAVEPOINT before_delete")
+        writer(delete)
+        assert writer(row_query) == deleted
+        assert writer(count_query) == ["2"]
+        assert old(row_query) == base
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        writer(delete + " RETURNING score", "0A000")
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        duplicate_join = ("DELETE FROM managed USING (VALUES (10::bigint), (10::bigint)) src(k)"
+                          " WHERE managed.score=src.k")
+        assert writer("\\set QUIET 0\n" + duplicate_join) == ["DELETE 1"]
+        assert writer("\\set QUIET 1\n" + row_query) == ["20", "20"]
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        writer("DELETE FROM managed WHERE score=20", "40001")
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        writer(delete)
+        writer("ROLLBACK")
+        assert writer(row_query) == base
+        sql(db, f"SET ROLE {reader}; SELECT * FROM lakehouse.managed_v3_tombstones", error="42501")
+
+        writer("BEGIN")
+        writer("SET LOCAL synchronous_commit = on")
+        assert writer(f"SELECT ctid::text FROM managed WHERE score=20 AND ctid::text='{target}'") == [target]
+        writer(delete)
+        with login(db, "postgres") as competitor:
+            competitor("SET lakehouse.experimental_v3_delete = on")
+            competitor(f"SET ROLE {reader}")
+            competitor("SET lock_timeout = '250ms'")
+            competitor(delete, "55P03")
+        writer("COMMIT")
+        assert old(row_query) == base
+        assert old(count_query) == ["3"]
+        old("SAVEPOINT stale_delete")
+        old(delete, "40001")
+        old("ROLLBACK TO stale_delete")
+        assert old(row_query) == base
+        old("COMMIT")
+        assert old(row_query) == deleted
+        assert old(count_query) == ["2"]
+
+    def ledger():
+        return json.loads(sql(db, """
+            SELECT json_build_object('operation', operation_id, 'binding', binding_id, 'uuid', table_uuid,
+                'parent', parent_snapshot_id, 'file', convert_from(data_file, 'UTF8'),
+                'sequence', data_sequence_number, 'position', row_position)
+            FROM lakehouse.managed_v3_tombstones
+        """))
+
+    captured = ledger()
+    assert captured["operation"] and captured["operation"] == str(UUID(captured["operation"]))
+    expected = {"operation": captured["operation"], "binding": str(binding), "uuid": str(V3_UUID), "parent": V3_CHILD,
+                "file": location + "/data/b.parquet", "sequence": 1, "position": 0}
+    assert ledger() == expected, ledger()
+    # Fault-inject a position already masked by the anchor's Puffin vector.
+    # Even a LIMIT returning an earlier file must verify the locator first.
+    with login(db, "postgres") as corrupt:
+        corrupt("BEGIN")
+        corrupt("UPDATE lakehouse.managed_v3_tombstones SET row_position=1")
+        corrupt(f"SET ROLE {reader}")
+        for statement in ("SELECT score FROM managed LIMIT 1", count_query):
+            corrupt("SAVEPOINT invalid_locator")
+            mark = len(calls)
+            corrupt(statement, "55000")
+            assert not any(item.endswith(".parquet") for _, item in calls[mark:])
+            corrupt("ROLLBACK TO invalid_locator")
+        corrupt("ROLLBACK")
+    assert ledger() == expected
+    horizon = sql(db, "SELECT pg_current_wal_flush_lsn()")
+    if restart:
+        subprocess.run([os.getenv("PG_CTL", "pg_ctl"), "restart", "-D", restart,
+                        "-m", "immediate", "-w", "-l", str(Path(restart).parent / "server.log")],
+                       check=True, timeout=45, capture_output=True)
+        assert ledger() == expected
+        assert sql(db, "SELECT pg_current_wal_lsn() >= '" + horizon + "'::pg_lsn") == "t"
+    assert sql(db, "SHOW lakehouse.experimental_v3_delete") == "off"
+    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
+    assert sql(db, "SELECT score FROM published ORDER BY score") == "\n".join(base)
+    assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
+    with move_main():
+        for statement in (row_query, count_query):
+            sql(db, f"SET ROLE {reader}; {statement}", error="0A000")
+    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
+    sql(db, f"SET ROLE {reader}; INSERT INTO managed VALUES (99)", error="55000")
+    sql(db, f"SELECT lakehouse.revoke_managed_capture('managed', '{binding}', 1)", error="55000")
+    assert ledger() == expected
+    assert sql(db, f"SELECT count(*) FROM {SEG}") == "0"
+    assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts") == "0"
+    assert all(method in {"GET", "HEAD"} for method, _ in calls), calls
+    print(json.dumps({"case": "managed-v3-local-delete", "tombstone": expected,
+                      "before": base, "after": deleted, "published": base,
+                      "wal_flush_lsn": horizon, "restarted": restart is not None,
+                      "catalog_gets": calls.count(("GET", route)),
+                      "origin_writes": 0}))
+
+
+def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
     location = f"s3://warehouse/{db}"
     route = f"/v1/enrolled/namespaces/{db}/tables/events"
     materialize_v3(directory, location)
@@ -119,6 +244,18 @@ def exercise(db, reader, directory, anchor):
             SELECT lakehouse.grant_managed_read('{binding}', '{reader}', umid, 'enrolled')
               FROM pg_user_mappings WHERE srvname = 'reader' AND usename = '{reader}';
         """)
+        if local_delete:
+            @contextmanager
+            def move_main():
+                original = objects[path]
+                objects[path] = parent_metadata
+                try:
+                    yield
+                finally:
+                    objects[path] = original
+
+            exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main)
+            return
         rows = json.loads(sql(db, "SELECT json_agg(score ORDER BY score) FROM published"))
         expected = [10, 20, 20, 30] if anchor == V3_PARENT else [10, 20, 20]
         assert rows == expected, rows
@@ -265,14 +402,19 @@ def exercise(db, reader, directory, anchor):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("the managed v3 guard requires Python assertions")
-    for anchor in (V3_PARENT, V3_CHILD):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--local-delete", action="store_true")
+    parser.add_argument("--restart-fixture", metavar="PGDATA")
+    args = parser.parse_args()
+    for anchor in (V3_CHILD,) if args.local_delete else (V3_PARENT, V3_CHILD):
         db = "managed_v3_" + uuid4().hex
         reader = db + "_reader"
         sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
         try:
             sql(db, f"CREATE ROLE {reader}")
             with TemporaryDirectory() as directory:
-                exercise(db, reader, Path(directory), anchor)
+                exercise(db, reader, Path(directory), anchor, args.local_delete,
+                         args.restart_fixture)
         finally:
             sql("postgres", f"DROP DATABASE {db}")
             sql("postgres", f"DROP ROLE IF EXISTS {reader}")

@@ -17,7 +17,7 @@ Opt-in enrollment binds ordinary staged INSERT to its authority and table. For t
 |---|---|---|
 | External FDW | Read-only scan of a published Iceberg snapshot. | Qualify snapshot, schema, and delete profiles. A second FDW registration gives a published-view check, with no local overlay. |
 | Managed staged INSERT | Captures into a WAL-backed PostgreSQL heap ledger. Admitted, enrolled v2 reads combine a compatible remote pin with visible append segments. Unbound staged scans read locally unpublished segments. | Qualify the supported enrollment, schema and reader shapes. The managed overlay currently carries insert rows. |
-| Managed v3 anchor read | Ordinary TableAM SELECT and COUNT read an explicitly enrolled unpartitioned `main` snapshot with empty local membership. An applicable Puffin DV filters the base. | A moved head or visible local append requires a new visibility proof. Bound DELETE and UPDATE still require durable capture and publication. |
+| Managed v3 anchor read | Ordinary TableAM SELECT and COUNT read an explicitly enrolled unpartitioned `main` snapshot with empty local membership. An applicable Puffin DV filters the base. | A moved head or visible local append requires a new visibility proof. Experimental DELETE can capture one local tombstone. v3 publication and UPDATE remain open. |
 | Managed direct COW | In-memory tombstones identify physical file/row positions. UPDATE adds a replacement row. PRE-COMMIT builds an overwrite snapshot. Rows inserted in the same transaction lack an addressable mutation identity. | Restrict to a qualified single-table, delete-safe profile. File path liveness alone cannot prove correctness when another writer adds deletes to a still-live file. |
 | Publisher | Scoped v2 append dispatch retains operation identity and send intent in WAL. Lookup can verify an accepted append after reply loss and restart. The legacy worker handles unbound work. | Qualify promoted-primary recovery and introduce mutation-specific target and membership proof before enabling deferred deletes. |
 | Merge-on-read (MoR) | Iceberg read-side support includes position/equality delete cases and v3 DV fixtures. | A supported reader/format matrix is required. Writing DVs or reconstructing PostgreSQL MVCC from them remains separate work. |
@@ -26,7 +26,7 @@ The COW rewrite opens a physical file via `pg_datalake_rows_open_path`, which us
 
 ### Promotion test for one managed v3 delete
 
-The previous v2-only ancestry gate rejected the first managed SELECT at the v3 parent with `0A000`. The fork's loopback test now enrolls the parent and DV-bearing child independently. Ordinary SELECT and COUNT return the pinned FDW's four and three rows. At either anchor a matched DELETE returns `0A000` with zero new segments, claims, attempts or provider writes. Moving `main` returns `0A000` before manifest access. After a concurrent staged INSERT, READ COMMITTED row and COUNT cursors declared earlier still return their original results. Fresh SELECT and COUNT return `55000` because this v3 reader requires zero visible segments. [Bound TableAM fixture](../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
+The previous v2-only ancestry gate rejected the first managed SELECT at the v3 parent with `0A000`. The fork's loopback test now enrolls the parent and DV-bearing child independently. Ordinary SELECT and COUNT return the pinned FDW's four and three rows. With experimental capture disabled, at either anchor a matched DELETE returns `0A000` with zero new segments, claims, attempts or provider writes. Moving `main` returns `0A000` before manifest access. After a concurrent staged INSERT, READ COMMITTED row and COUNT cursors declared earlier still return their original results. Fresh SELECT and COUNT return `55000` because this v3 reader requires zero visible segments. [Bound TableAM fixture](../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
 For COW, the TableAM checks that physical row coordinates fit the executor CTID and that one scan can account for the row. A cursor at an earlier pin, a sorted self-join or a nested scan can produce the same CTID for another file. The executor refuses ambiguous mutations with `55000`. A durable managed delete still needs a copied locator and a retained row version for callbacks which outlive the originating portal, including deferred row triggers. [Row-addressing contract](modules/05-iceberg-mutations.md#resolving-a-physical-row-during-a-postgresql-mutation)
 
@@ -72,6 +72,45 @@ Three distinct boundaries matter.
 A file path and row ordinal identify an immutable physical row only for a specific plan and file generation. A task index or synthetic PostgreSQL TID cannot survive compaction as a logical key. DVs may be cheap to append, but the mutation cannot blindly rebase onto a new file or rely on the original still being live. Iceberg v3 lineage can help locate row versions when all writers maintain it and affected rows have lineage. That feature supplies neither key uniqueness nor distributed row locking. Older files can lack lineage. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning) · [Iceberg row lineage](https://iceberg.apache.org/spec/#row-lineage)
 
 **Delete here means absent from the selected current snapshot.** Historical snapshots, tags, exported copies, PostgreSQL WAL and backups can still retain the row. A purge workflow requires its own retention policy, snapshot-expiry and object cleanup checks, and a completion receipt. A consumer pinned to an old version remains a valid historical reader until that version is retired according to policy.
+
+### Experimental local DELETE at a v3 anchor
+
+Extension 1.28 adds a WAL-logged ledger for one pending DELETE per managed
+relation. A superuser can enable capture with
+`lakehouse.experimental_v3_delete` in a disposable session. It defaults to
+off. The writer needs an admitted read mapping and ordinary PostgreSQL
+DELETE privileges. The supported target is one already-published row at the
+enrolled, unpartitioned v3 main anchor. Supported existing Iceberg deletes
+are Puffin deletion vectors. Operations requiring an old row version,
+including DELETE RETURNING and row triggers, stay gated.
+
+The engine stores an operation UUID and the durable locator: immutable
+binding, authority, table UUID, exact parent, data-file URI bytes, data
+sequence and file-absolute position. The binding references its retained
+generation. The capture conflicts with concurrent writes or a second
+pending delete. A join that revisits the same target in one command counts
+it once. A statement that reaches a second physical target aborts as a unit. A concurrent or staged append and a binding transition cannot
+commit over the pending tombstone. The experimental ledger is outside the
+append publisher's input.
+
+Rows and COUNT honor the original statement snapshot. Later commands in
+the deleting transaction and fresh sessions after commit hide one live row
+at the captured coordinate. Older snapshots and pinned external readers
+see the original bag. Rollback restores the original bag. A scan verifies
+the locator against the certified pin and its already-loaded deletion vector
+before output, including under LIMIT. COUNT also checks the absolute
+coordinate in the live Parquet batches. A moved anchor or
+mismatched locator fails closed. Turning capture off still honors committed
+tombstones. Qualify physical WAL recovery with the same extension version.
+Use a disposable relation for this slice until native publication and
+reclamation are implemented.
+
+The next join is to claim this exact operation in the native send ledger,
+prepare a replacement vector for the same parent and prove the accepted
+child's delete membership under old and new PostgreSQL snapshots. Add the
+lost-reply drill before enabling any automatic tombstone publication.
+[Mutation module](modules/05-iceberg-mutations.md#preparing-one-v3-file-deletion)
+· [Local SQL and restart fixture](../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
 ### 3a. Direct COW routing contract (qualified profile — implemented, boundary-tested)
 

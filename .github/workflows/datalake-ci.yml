@@ -257,6 +257,8 @@ jobs:
             --rust-reader "$rust_target/release/examples/published_reader_fixture" \
             --dv-writer "$rust_target/release/examples/managed_deletion_vector_fixture"
           python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
+          python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py \
+            --local-delete --restart-fixture "$PGHOST/data"
           python3 src/test/lakehouse/fixtures/managed-locator-check.py
           python3 src/test/lakehouse/fixtures/managed-scan-origin-check.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
