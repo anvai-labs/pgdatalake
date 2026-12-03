@@ -32,7 +32,7 @@ managed writes · **D** = deferred, gated loudly until landed ·
 | 2 | Scoped published reads | R | The enrolled FDW and native Rust stream admit v2 and the v3 Parquet profile below. The managed ancestry and publication protocols retain their own version gates. |
 | 3 | Manifest `content` routing: DATA / POSITION_DELETES / EQUALITY_DELETES applied | R | **Done** — slice 20 + 13-review #5 (v2 delete application, live-verified); **unknown numeric content values fail the manifest decode loudly; a v3 DV uses position-delete content and Puffin format** (`manifest.rs` — no silent fallback) |
 | 4 | Manifest-selected Puffin deletion vectors | R | The scoped v3 reader selects the exact blob by target data URI, offset and length and verifies cardinality and CRC. The legacy reader decodes entire containers. Its historical hand-built fixture and the Trino-produced fixture are separate evidence. |
-| 5 | Managed DV emission | W | Target default for newly created managed tables is v3. DV writing, lineage, conflict detection and the local-to-published handoff must pass the managed promotion gate below. |
+| 5 | Managed DV emission | W | Target default for newly created managed tables is v3. The Rust core prepares one replacement vector against the exact main parent. Managed publication, lineage, conflict detection and the local-to-published handoff must pass the promotion gate below. |
 | 6 | Equality deletes | R | Apply supported equality deletes using data-sequence and partition applicability, including supported delete files retained during an upgrade. The proposed managed mutation writer emits position-based DVs. |
 | 7 | Row lineage | W | V3 writers must assign lineage to new rows and preserve it across rewrites according to the format rules. The scoped published profile projects user columns. Lineage projection and managed writer maintenance have separate tests. |
 | 8 | Column defaults | R/W | The scoped v3 profile refuses a schema with a non-null initial default at admission. Synthesizing defaults for missing historical columns and applying write defaults remain separate work. |
@@ -61,7 +61,9 @@ The writer qualification also covers a row inserted into staging and then delete
 
 **Earlier V0–V2 reader evidence.** The initial version gate was lifted for the legacy path after two fixture reads. The historical hand-built fixture exercises positions 2 and 4 in a six-row file. Its custom blob framing and absent selectors make it a legacy compatibility control. The Trino 484 fixture exercises a standard Puffin object and leaves IDs 1, 2 and 4. The scoped profile above uses the standard framing and verifies its manifest selectors. It does not treat the hand-built fixture as proof of external writer compatibility.
 
-**V3 — DV write mode + v3 emission (planned).** `lakehouse.write_mode =
+**V3 writer preparation.** The Rust core can encode a single-file Puffin object and prepare it from a scoped read of the current main snapshot. The returned material identifies the parent and any old blob the publisher would have to supersede. See the [physical row contract and qualification fixture](modules/05-iceberg-mutations.md#preparing-one-v3-file-deletion). Catalog mutation from this material, managed row capture and receipt reconciliation are still pending.
+
+**V3 — managed DV publication and v3 manifest emission (planned).** `lakehouse.write_mode =
 merge_on_read` emits DVs (Puffin blobs + manifest entries); the writer
 learns the v3 manifest/list schema additions (`first-row-id` carriers,
 DV fields) and honors the `format_version` server/table option (doc 02

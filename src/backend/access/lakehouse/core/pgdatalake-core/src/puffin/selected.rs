@@ -1,14 +1,13 @@
 use crate::storage::{ReadInterrupt, StorageError, StorageIo};
 use roaring::{RoaringBitmap, RoaringTreemap};
 
-use super::{BlobJson, FooterJson, MAGIC};
+use super::{
+    crc32, BlobJson, FooterJson, DV_MAGIC, MAGIC, MAX_DV_BLOB_BYTES, MAX_FOOTER_PAYLOAD_BYTES,
+    MIN_DV_BLOB_BYTES,
+};
 
 const FOOTER_TRAILER_BYTES: u64 = 12;
 const MAGIC_BYTES: u64 = MAGIC.len() as u64;
-const MAX_FOOTER_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
-const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
 
 /// Directory of one enrolled Puffin object, retained for the current scan
 /// admission so several selected deletion vectors can share its footer.
@@ -141,12 +140,6 @@ fn read_exact_range(
 
 fn decode_error(message: impl Into<String>) -> StorageError {
     StorageError::Decode(message.into())
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = flate2::Crc::new();
-    crc.update(bytes);
-    crc.sum()
 }
 
 fn decode_checked_dv(
@@ -424,6 +417,94 @@ mod tests {
         };
         let io = StorageIo::open(&location, None).unwrap();
         (dir, io)
+    }
+
+    #[test]
+    fn encoded_dv_matches_trino_payload_and_required_footer_fields() {
+        let encoded =
+            crate::puffin::encode_deletion_vector(TRINO_TARGET, 5, &[2, 4].into()).unwrap();
+        assert_eq!(
+            (
+                encoded.content_offset,
+                encoded.content_size_in_bytes,
+                encoded.cardinality
+            ),
+            (4, 44, 2)
+        );
+        assert_eq!(&encoded.bytes[..48], &TRINO[..48]);
+        assert_eq!(&encoded.bytes[48..52], MAGIC);
+        let trailer = encoded.bytes.len() - 12;
+        assert_eq!(
+            u32::from_le_bytes(encoded.bytes[trailer..trailer + 4].try_into().unwrap()) as usize,
+            trailer - 52
+        );
+        assert_eq!(&encoded.bytes[trailer + 4..], b"\0\0\0\0PFA1");
+        let footer: serde_json::Value =
+            serde_json::from_slice(&encoded.bytes[52..trailer]).unwrap();
+        assert_eq!(
+            footer["blobs"],
+            serde_json::json!([blob(TRINO_TARGET, 4, 44, "2")])
+        );
+    }
+
+    #[test]
+    fn encoded_dv_reads_dense_runs_and_sparse_high_keys() {
+        let target = "s3://bucket/table/a\"b.parquet";
+        let mut dense = RoaringBitmap::new();
+        dense.insert_range(0..1_000_000);
+        dense.optimize();
+        let positions = RoaringTreemap::from_bitmaps([
+            (0, dense),
+            (i32::MAX as u32, [u32::MAX - 1].into()),
+            (u32::MAX, RoaringBitmap::new()),
+        ]);
+        let encoded =
+            crate::puffin::encode_deletion_vector(target, i64::MAX as u64, &positions).unwrap();
+        assert!(encoded.content_size_in_bytes < 1024);
+        assert_eq!(encoded.cardinality, 1_000_001);
+        let (_dir, io) = local_fixture();
+        let file_size = encoded.bytes.len() as u64;
+        io.put_bytes(KEY, encoded.bytes).unwrap();
+        let reader = PuffinDvReader::open(io, KEY.into(), file_size).unwrap();
+        let decoded = reader
+            .read_dv(
+                target,
+                encoded.content_offset,
+                encoded.content_size_in_bytes,
+                encoded.cardinality,
+            )
+            .unwrap();
+        assert_eq!(decoded.len(), positions.len());
+        assert_eq!(decoded.max(), positions.max());
+        assert_eq!(decoded.bitmaps().count(), 2);
+        for (key, bitmap) in decoded.bitmaps() {
+            assert_eq!(
+                Some((key, bitmap)),
+                positions.bitmaps().find(|(k, _)| *k == key)
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_dv_rejects_invalid_inputs_and_resource_overruns() {
+        use crate::puffin::encode_deletion_vector;
+        for (target, row_count, positions) in [
+            ("", 1, [0].into()),
+            (TRINO_TARGET, 1, RoaringTreemap::new()),
+            (TRINO_TARGET, 0, [0].into()),
+            (TRINO_TARGET, 5, [0, 5].into()),
+            (TRINO_TARGET, 1u64 << 63, [0].into()),
+            (TRINO_TARGET, u64::MAX, [1u64 << 63].into()),
+        ] {
+            assert!(encode_deletion_vector(target, row_count, &positions).is_err());
+        }
+        // JSON escaping alone puts this location over the footer limit.
+        let escaped = "\"".repeat(MAX_FOOTER_PAYLOAD_BYTES as usize / 2);
+        assert!(encode_deletion_vector(&escaped, 1, &[0].into()).is_err());
+        let bitmap: RoaringBitmap = (0..8194).step_by(2).collect();
+        let positions = RoaringTreemap::from_bitmaps((0..2048).map(|key| (key, bitmap.clone())));
+        assert!(positions.serialized_size() > MAX_DV_BLOB_BYTES as usize);
+        assert!(encode_deletion_vector(TRINO_TARGET, i64::MAX as u64, &positions).is_err());
     }
 
     #[test]

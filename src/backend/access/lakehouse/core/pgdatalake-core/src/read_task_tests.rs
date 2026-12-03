@@ -1436,3 +1436,160 @@ fn scoped_read_rejects_hidden_floating_point_equality_ids_before_object_reads() 
         );
     }
 }
+
+fn file_delete_request<'a>(
+    data_file: &'a str,
+    positions: &'a [u64],
+) -> crate::managed_delete::CapturedFilePositions<'a> {
+    crate::managed_delete::CapturedFilePositions {
+        table_uuid: UUID.parse().unwrap(),
+        parent_snapshot_id: PIN,
+        data_file,
+        data_sequence_number: 1,
+        positions,
+    }
+}
+
+fn file_delete_input(format: u32, include_equality: bool) -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(Some(7));
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["format-version"] = json!(format);
+    metadata["partition-specs"] = json!([{"spec-id": 0, "fields": []}]);
+    metadata["default-spec-id"] = json!(0);
+    metadata["snapshots"][0]["sequence-number"] = json!(2);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    if !include_equality {
+        let mut entries = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+        entries.retain(|entry| entry.content == Some(0));
+        objects.insert("list.avro", build_manifest_list_bytes(&entries).unwrap());
+    }
+    objects
+}
+
+#[test]
+fn managed_file_delete_material_validates_current_parent_and_physical_target() {
+    use crate::managed_delete::prepare_file_deletion;
+    let data = format!("{ROOT}/{FIRST}");
+    for (pin, seq, file, pos, ok) in [
+        (PIN, 1, data.as_str(), &[1][..], true),
+        (PIN - 1, 1, data.as_str(), &[1], false),
+        (PIN, 2, data.as_str(), &[1], false),
+        (PIN, 1, "s3://warehouse/sibling/f.parquet", &[1], false),
+        (PIN, 1, data.as_str(), &[3], false),
+        (PIN, 1, data.as_str(), &[1, 1], false),
+        (PIN, 1, data.as_str(), &[], false),
+    ] {
+        let fixture = SignedFixture::new(file_delete_input(3, false), ProviderResponse::Available);
+        let mut req = file_delete_request(file, pos);
+        req.parent_snapshot_id = pin;
+        req.data_sequence_number = seq;
+        let result = prepare_file_deletion(
+            &fixture.published_table(),
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            &req,
+            &ReadCancellation::default(),
+        );
+        if ok {
+            let packet = result.unwrap();
+            assert_eq!(packet.vector.cardinality, 1);
+            assert_eq!(packet.data_file, data);
+            assert!(packet.superseded.is_none());
+        } else {
+            assert!(result.is_err(), "{file} {pos:?} {pin} {seq}");
+        }
+        assert!(fixture
+            .requests()
+            .iter()
+            .all(|r| !matches!(r.name, FIRST | LATER | DELETE)));
+        if pin != PIN {
+            assert!(fixture.requests().iter().all(|r| r.name != "list.avro"));
+        }
+    }
+}
+
+#[test]
+fn managed_file_delete_material_declines_other_delete_formats_before_payload_io() {
+    for format in [2, 3] {
+        let fixture =
+            SignedFixture::new(file_delete_input(format, true), ProviderResponse::Available);
+        let data = format!("{ROOT}/{FIRST}");
+        let result = crate::managed_delete::prepare_file_deletion(
+            &fixture.published_table(),
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            &file_delete_request(&data, &[1]),
+            &ReadCancellation::default(),
+        );
+        assert!(matches!(result, Err(VisibleReadError::Unsupported(_))));
+        assert!(fixture
+            .requests()
+            .iter()
+            .all(|r| !matches!(r.name, FIRST | LATER | DELETE)));
+        if format == 2 {
+            assert!(fixture.requests().iter().all(|r| r.name != "list.avro"));
+        }
+    }
+}
+
+#[test]
+fn managed_file_delete_material_refuses_replaced_enrollment_or_ambiguous_main() {
+    let data = format!("{ROOT}/{FIRST}");
+    for case in [
+        "uuid",
+        "wrong-main",
+        "tag-main",
+        "changed-schema",
+        "cancelled",
+    ] {
+        let mut objects = file_delete_input(3, false);
+        let mut md: serde_json::Value = serde_json::from_slice(&objects["metadata.json"]).unwrap();
+        let mut request = file_delete_request(&data, &[2]);
+        let cancellation = ReadCancellation::default();
+        match case {
+            "uuid" => request.table_uuid = uuid::Uuid::from_u128(1),
+            "wrong-main" => md["refs"] = json!({"main": {"type":"branch","snapshot-id":PIN-1}}),
+            "tag-main" => md["refs"] = json!({"main": {"type":"tag","snapshot-id":PIN}}),
+            "changed-schema" => {
+                let mut changed = md["schemas"][0].clone();
+                changed["schema-id"] = json!(1);
+                md["schemas"].as_array_mut().unwrap().push(changed);
+                md["current-schema-id"] = json!(1);
+            }
+            "cancelled" => cancellation.cancel(),
+            _ => unreachable!(),
+        }
+        objects.insert("metadata.json", serde_json::to_vec(&md).unwrap());
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let result = crate::managed_delete::prepare_file_deletion(
+            &fixture.published_table(),
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            &request,
+            &cancellation,
+        );
+        if case == "cancelled" {
+            assert!(matches!(
+                result,
+                Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+            ));
+            assert_eq!(fixture.requests().len(), 0);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(VisibleReadError::Storage(StorageError::Conflict(_)))
+                ),
+                "{case}"
+            );
+            assert!(fixture
+                .requests()
+                .iter()
+                .all(|r| r.name == CATALOG || r.name == "metadata.json"));
+        }
+    }
+}

@@ -232,6 +232,20 @@ pub(crate) struct BoundSnapshotPlan {
 }
 
 impl BoundSnapshotPlan {
+    /// The caller obtains this inventory only through scoped exact-pin planning.
+    pub(crate) fn prepare_file_deletion(
+        &self,
+        captured: &crate::managed_delete::CapturedFilePositions<'_>,
+        cancellation: &crate::storage::ReadCancellation,
+    ) -> Result<
+        crate::managed_delete::PreparedFileDeletion,
+        crate::published_reader::VisibleReadError,
+    > {
+        crate::managed_delete::prepare_from_plan(&self.plan, captured, cancellation, |uri| {
+            self.root.open(uri, &self.s3)
+        })
+    }
+
     pub(crate) fn into_visible_stream(
         mut self,
         field_ids: &[i64],

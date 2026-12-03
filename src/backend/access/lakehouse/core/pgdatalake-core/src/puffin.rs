@@ -4,11 +4,13 @@
 //! of the v3 conformance plan (specs/lakehouse/14-v3-conformance.md).
 //!
 //! The legacy decoder supports the hand-built `tests/fixtures/v3_dv_table/`.
-//! The scoped reader in `selected` uses standard Iceberg and Puffin framing.
+//! The encoder and scoped reader use standard Iceberg and Puffin framing.
 //! A live fixture compares the same pinned rows with Trino.
 
+mod encode;
 mod selected;
 
+pub use encode::{encode_deletion_vector, EncodedDeletionVector};
 pub(crate) use selected::PuffinDvReader;
 
 use crate::storage::StorageError;
@@ -17,6 +19,16 @@ use serde::Deserialize;
 
 /// Puffin magic: "Puffin Fratercula arctica", version 1.
 const MAGIC: &[u8; 4] = b"PFA1";
+const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
+const MAX_FOOTER_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]

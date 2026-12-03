@@ -233,7 +233,8 @@ jobs:
           (
             cd src/backend/access/lakehouse/core
             cargo build --locked --release --target-dir "$rust_target" \
-              --example bound_publication_fixture --example published_reader_fixture
+              --example bound_publication_fixture --example published_reader_fixture \
+              --example managed_deletion_vector_fixture
           )
           python3 src/test/lakehouse/fixtures/bound-publication-restart.py \
             --restart-fixture "$PGHOST/data" --worker "$rust_target/release/examples/bound_publication_fixture" \
@@ -248,6 +249,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/relsize-check.py
           python3 src/test/lakehouse/fixtures/analyze-check.py
           python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py
+          python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
@@ -293,8 +295,9 @@ jobs:
           pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses=''" -w start
           trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
           python3 src/test/lakehouse/fixtures/embedded-reader-physical-check.py
+          examples="$PWD/build/src/backend/access/lakehouse/rust-target/release/examples"
           python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino \
-            --rust-reader "$PWD/build/src/backend/access/lakehouse/rust-target/release/examples/published_reader_fixture"
+            --rust-reader "$examples/published_reader_fixture" --dv-writer "$examples/managed_deletion_vector_fixture"
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
           python3 src/test/lakehouse/fixtures/fdw-count-check.py

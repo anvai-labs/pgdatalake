@@ -166,6 +166,31 @@ impl PublishedTable {
         })
     }
 
+    pub(crate) fn observe(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        token: &ReadCancellation,
+    ) -> Result<crate::read_binding::BoundReadObservation, VisibleReadError> {
+        require_blocking_thread()?;
+        token.check()?;
+        let storage = S3ClientOptions {
+            endpoint: Some(self.storage_endpoint.clone()),
+            access_key_id: Some(credentials.access_key_id),
+            secret_access_key: Some(credentials.secret_access_key),
+            ..Default::default()
+        };
+        let observed = self.binding.observe_with_interrupt(
+            namespace,
+            table,
+            storage,
+            Some(ReadInterrupt::Token(token.clone())),
+        );
+        token.check()?;
+        Ok(observed?)
+    }
+
     /// Resolve the exact pin and prepare delete membership. Data objects open on demand.
     pub fn open(
         &self,
@@ -182,20 +207,8 @@ impl PublishedTable {
                 "a stream needs at least one batch slot".into(),
             ));
         }
-        let storage = S3ClientOptions {
-            endpoint: Some(self.storage_endpoint.clone()),
-            access_key_id: Some(credentials.access_key_id),
-            secret_access_key: Some(credentials.secret_access_key),
-            ..Default::default()
-        };
-        let observed = self.binding.observe_with_interrupt(
-            namespace,
-            table,
-            storage,
-            Some(ReadInterrupt::Token(token.clone())),
-        );
-        token.check()?;
-        let plan = observed?.plan_snapshot(request.snapshot_id, None);
+        let observed = self.observe(namespace, table, credentials, &token)?;
+        let plan = observed.plan_snapshot(request.snapshot_id, None);
         token.check()?;
         plan?.into_visible_stream(
             request.field_ids,

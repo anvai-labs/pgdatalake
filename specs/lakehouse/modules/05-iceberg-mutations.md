@@ -37,10 +37,21 @@ oracle: [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundar
 Concurrent-conflict (`40001`) and neighboring-delete-resurrection controls
 remain in [cow-delete-guard.sh](../../../src/test/lakehouse/fixtures/cow-delete-guard.sh).
 
-### Future bands (gated, unchanged)
+### Preparing one v3 file deletion
+
+A trusted executor captures a table UUID, the exact main snapshot, an immutable data-file URI, its data sequence number, and absolute physical row positions. SQL values and temporary PostgreSQL TIDs cannot identify an Iceberg row across snapshots. The caller must already have established that each position belongs to a row visible and authorized for the mutation. The in-process Rust entry point is `managed_delete::prepare_file_deletion`. A read enrollment provides its only provider access.
+
+1. Resolve the enrolled table once. Require v3, the captured UUID, the current main pin and its recorded schema ID matching the current schema. Plan that exact snapshot through the shared reader. The file must occur in its live inventory at the captured sequence. A retained older pin or moved target requires new conflict handling by the caller.
+2. Accept an unpartitioned target and 1–65,536 distinct new positions within the manifest record count. This bound applies to new positions in one call. The initial profile refuses a parent with Parquet position or equality delete files. Those files need additional visibility and retirement proofs. The shared published reader continues to handle its existing read profiles.
+3. Read only the target’s prior vector, when present, using its validated manifest range. Check the referenced file, partition, sequence, position bounds, cardinality and checksum. A position already deleted at the parent is a conflict. Union old and new file positions, preserving other blobs in the old container. The returned superseded selector identifies one old manifest entry by URI, offset and size.
+4. Return local Puffin bytes, exact blob range and cardinality, table UUID, parent snapshot, schema ID and file/spec identities. The existing scoped limits are 4 MiB for the encoded footer and 16 MiB for a DV blob. Bound the manifest inventory and retained masks separately when sizing a future publisher. A successful preparation performs zero provider writes.
+
+The qualification fixture prepares a replacement at the child. In file B, position 1 already hides `30`; position 0 hides one `20`. The other `20` in file A survives. Read the parent, child and resulting snapshot through stock PostgreSQL, native Rust and Trino. The fixture owns the test catalog commit. A managed publisher still needs a WAL-retained exact proposal, an atomic manifest change retiring only the superseded entry, the appropriate catalog requirements, and receipt verification after a lost reply. Compare current schema/spec as well as ref and table identity at commit. A metadata-only change can leave the parent snapshot ID unchanged. Object locations must obey Iceberg immutability.
+
+### Future bands
 
 - **DV write (slice V3)** — [spec 14 §3](../14-v3-conformance.md): Rust
-  puffin/roaring encoder, first-row-id handling, `write_mode=merge_on_read`
+  managed mutation capture, v3 manifests and row lineage, `write_mode=merge_on_read`
   plumbing, cross-engine decode gates. The reader side (V1) is landed, so a
   DV-writing table is readable before it is writable by us.
 - **FDW external writes** — per-statement direct Iceberg COW/DV commits

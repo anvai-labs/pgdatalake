@@ -27,7 +27,7 @@ pub struct ScanTask {
     /// Effective sequence number: the entry's own when present, else the
     /// manifest-list's (v1 files); drives delete-file applicability (doc 07).
     pub sequence_number: i64,
-    partition_spec_id: i32,
+    pub(crate) partition_spec_id: i32,
     pub(crate) partitioned: bool,
 }
 
@@ -79,16 +79,16 @@ fn partition_tuple(file: &DataFile) -> Option<&serde_json::Value> {
         .filter(|value| !value.is_null() && value.as_object().is_none_or(|obj| !obj.is_empty()))
 }
 
-struct DeletionVectorDescriptor<'a> {
-    target: &'a str,
-    file_size: u64,
-    offset: u64,
-    length: u64,
-    cardinality: u64,
+pub(crate) struct DeletionVectorDescriptor<'a> {
+    pub(crate) target: &'a str,
+    pub(crate) file_size: u64,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+    pub(crate) cardinality: u64,
 }
 
 impl<'a> DeletionVectorDescriptor<'a> {
-    fn read(file: &'a DataFile) -> Result<Self, StorageError> {
+    pub(crate) fn read(file: &'a DataFile) -> Result<Self, StorageError> {
         let invalid = || StorageError::Decode("invalid manifest deletion vector descriptor".into());
         let target = file.referenced_data_file.as_deref().ok_or_else(invalid)?;
         let file_size = u64::try_from(file.file_size_in_bytes).map_err(|_| invalid())?;
