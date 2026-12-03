@@ -223,6 +223,14 @@ replays. To repeat the Java historical-schema controls, run
 The later rename must retain the same four results. A different UUID or a
 different schema on the selected snapshot must fail before scanning.
 
+A separate local interoperability control kept the selected snapshot on schema
+2 and gave both fields new names in current schema 3. At pin
+`9007199254740997`, stock PG19 returned all four expected results. Trino 484
+returned the six projected scores. Its `WHERE score >= 12` query returned
+`ICEBERG_INVALID_METADATA`. The coordinator reported that it could not bind
+`score` against `later_score` in the current schema. Cross-engine predicate
+parity after a later rename remains open for that profile.
+
 A handoff names the slice, base commit, owner, changed interface, failing observation,
 green test/fixture and outstanding gate. Reviewers can replay the synthetic vector
 without provider credentials. Replaying it in a model alone cannot qualify a host.
