@@ -306,6 +306,20 @@ impl PreparedReadPlan {
                 .is_none_or(|scope| scope.field_mode == ScopedFieldMode::Stable)
     }
 
+    pub(crate) fn v3_position_is_live(&self, task_index: u64, position: u64) -> bool {
+        let Some(task) = usize::try_from(task_index)
+            .ok()
+            .and_then(|index| self.plan.tasks.get(index))
+        else {
+            return false;
+        };
+        let file = &task.entry.data_file;
+        u64::try_from(file.record_count).is_ok_and(|rows| position < rows)
+            && self
+                .deletes
+                .v3_position_is_live(&file.file_path, task.sequence_number, position)
+    }
+
     pub(crate) fn open_task(
         &self,
         task_index: u64,

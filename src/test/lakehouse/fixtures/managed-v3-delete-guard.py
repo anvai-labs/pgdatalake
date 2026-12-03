@@ -159,6 +159,20 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     expected = {"operation": captured["operation"], "binding": str(binding), "uuid": str(V3_UUID), "parent": V3_CHILD,
                 "file": location + "/data/b.parquet", "sequence": 1, "position": 0}
     assert ledger() == expected, ledger()
+    # Fault-inject a position already masked by the anchor's Puffin vector.
+    # Even a LIMIT returning an earlier file must verify the locator first.
+    with login(db, "postgres") as corrupt:
+        corrupt("BEGIN")
+        corrupt("UPDATE lakehouse.managed_v3_tombstones SET row_position=1")
+        corrupt(f"SET ROLE {reader}")
+        for statement in ("SELECT score FROM managed LIMIT 1", count_query):
+            corrupt("SAVEPOINT invalid_locator")
+            mark = len(calls)
+            corrupt(statement, "55000")
+            assert not any(item.endswith(".parquet") for _, item in calls[mark:])
+            corrupt("ROLLBACK TO invalid_locator")
+        corrupt("ROLLBACK")
+    assert ledger() == expected
     horizon = sql(db, "SELECT pg_current_wal_flush_lsn()")
     if restart:
         subprocess.run([os.getenv("PG_CTL", "pg_ctl"), "restart", "-D", restart,

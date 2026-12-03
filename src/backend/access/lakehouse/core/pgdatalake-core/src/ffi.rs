@@ -921,6 +921,20 @@ pub unsafe extern "C" fn pg_datalake_scan_resolve_row(
     found
 }
 
+/// Prove that an absolute position is in bounds and not masked in a scoped
+/// Iceberg v3 plan with deletion vectors alone. This reads the loaded delete
+/// membership and never opens the data file. Other delete profiles return false.
+/// # Safety
+/// A non-null session must be a live scan handle while this call runs.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_v3_position_is_live(
+    session: *const ScanSession,
+    task_idx: u64,
+    position: u64,
+) -> bool {
+    unsafe { session.as_ref() }.is_some_and(|s| s.read.v3_position_is_live(task_idx, position))
+}
+
 /// Number of schema fields in the scanned table (spec 19 §4b).
 ///
 /// # Safety
