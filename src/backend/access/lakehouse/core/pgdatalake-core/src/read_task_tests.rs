@@ -2,16 +2,27 @@ use crate::catalog::metadata::SnapshotSelector;
 use crate::manifest::{
     DataContent, DataFile, ManifestEntry, ManifestEntryStatus, ManifestListEntry,
 };
-use crate::parquet::{BatchKind, CellValue};
-use crate::read_binding::{ReadBinding, ReadTaskOptions, TaskOpenError};
+use crate::parquet::{BatchKind, CellValue, ReadWindowGrowth};
+use crate::published_reader::{
+    PublishedTable, PublishedTableConfig, ReadCancellation, StorageCredentials, VisibleReadError,
+    VisibleScanRequest,
+};
+use crate::read_binding::{BoundSnapshotPlan, ReadBinding, ReadTaskOptions, TaskOpenError};
+use crate::scan::ScanPredicate;
+use crate::session::S3ClientOptions;
 use crate::snapshot_write::{build_manifest_bytes_entries, build_manifest_list_bytes};
 use crate::storage::StorageError;
 use arrow::array::{ArrayRef, Int64Array, StringArray};
-use arrow::datatypes::{Field, Schema as ArrowSchema};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{mpsc, Arc, Mutex},
+    thread::JoinHandle,
+    time::Duration,
+};
 use tiny_http::{Header, Method, Response, Server};
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
@@ -20,18 +31,22 @@ const PIN: i64 = 9_007_199_254_740_993;
 const FIRST: &str = "first.parquet";
 const LATER: &str = "later.parquet";
 const DELETE: &str = "equality.parquet";
+const CATALOG: &str = "/v1/site/namespaces/ns/tables/events";
+const BYTE_BUDGET: usize = 1 << 20;
 
-fn parquet(columns: Vec<(&str, i32, ArrayRef)>) -> Vec<u8> {
+fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>) -> Vec<u8> {
     let schema = ArrowSchema::new(
         columns
             .iter()
             .map(|(name, id, array)| {
-                Field::new(*name, array.data_type().clone(), true).with_metadata(
-                    std::collections::HashMap::from([(
+                let field = Field::new(*name, array.data_type().clone(), true);
+                match id {
+                    Some(id) => field.with_metadata(std::collections::HashMap::from([(
                         PARQUET_FIELD_ID_META_KEY.to_owned(),
                         id.to_string(),
-                    )]),
-                )
+                    )])),
+                    None => field,
+                }
             })
             .collect::<Vec<_>>(),
     );
@@ -45,23 +60,44 @@ fn parquet(columns: Vec<(&str, i32, ArrayRef)>) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn fixture_objects() -> BTreeMap<&'static str, Vec<u8>> {
+fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8>> {
     let first = parquet(vec![
         (
             "old_prefix",
-            17,
+            Some(17),
             Arc::new(Int64Array::from(vec![10, 11, 12])),
         ),
         (
             "old_label",
-            11,
+            Some(11),
             Arc::new(StringArray::from(vec![Some("erase"), None, Some("keep")])),
         ),
-        ("old_score", 7, Arc::new(Int64Array::from(vec![99, 20, 20]))),
+        (
+            "old_score",
+            first_score_id,
+            Arc::new(Int64Array::from(vec![99, 20, 20])),
+        ),
+    ]);
+    let later = parquet(vec![
+        (
+            "score",
+            Some(7),
+            Arc::new(Int64Array::from(vec![Some(99), Some(20), None])),
+        ),
+        (
+            "label",
+            Some(11),
+            Arc::new(StringArray::from(vec![Some("erase"), None, Some("keep")])),
+        ),
+        (
+            "prefix",
+            Some(17),
+            Arc::new(Int64Array::from(vec![20, 21, 22])),
+        ),
     ]);
     let delete = parquet(vec![(
         "older_label",
-        11,
+        Some(11),
         Arc::new(StringArray::from(vec!["erase"])),
     )]);
     let entry = |file, bytes: &[u8], content, sequence, rows, equality_ids| ManifestEntry {
@@ -90,7 +126,7 @@ fn fixture_objects() -> BTreeMap<&'static str, Vec<u8>> {
     };
     let data_manifest = build_manifest_bytes_entries(&[
         entry(FIRST, &first, DataContent::Data, 1, 3, None),
-        entry(LATER, &first, DataContent::Data, 2, 3, None),
+        entry(LATER, &later, DataContent::Data, 2, 3, None),
     ])
     .unwrap();
     let delete_manifest = build_manifest_bytes_entries(&[entry(
@@ -139,56 +175,136 @@ fn fixture_objects() -> BTreeMap<&'static str, Vec<u8>> {
         ("data.avro", data_manifest),
         ("deletes.avro", delete_manifest),
         (DELETE, delete),
-        (LATER, first.clone()),
+        (LATER, later),
         (FIRST, first),
     ])
 }
 
-#[test]
-fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files() {
-    extern "C" fn interrupted() -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SignedRequest {
+    name: &'static str,
+    method: Method,
+    range: Option<(usize, usize)>,
+}
+
+enum ProviderResponse {
+    Available,
+    DenyCatalog,
+    DenyLaterRange,
+    Held {
+        object: &'static str,
+        cancellation: ReadCancellation,
+        release: Option<mpsc::Receiver<()>>,
+    },
+}
+
+impl ProviderResponse {
+    fn hold(&mut self, name: &str) -> bool {
+        let Self::Held {
+            object,
+            cancellation,
+            release,
+        } = self
+        else {
+            return false;
+        };
+        if name != *object {
+            return false;
+        }
+        let Some(release) = release.take() else {
+            return false;
+        };
+        cancellation.cancel();
+        let _ = release.recv_timeout(Duration::from_secs(3));
         true
     }
+}
 
-    let objects = fixture_objects();
-    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-    let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
-    let provider = server.clone();
-    let worker = std::thread::spawn(move || {
-        let mut catalog_observations = 0;
-        let mut objects_opened = Vec::new();
-        while let Some(request) = provider.recv_timeout(Duration::from_secs(3)).unwrap() {
-            if request.url() == "/v1/site/namespaces/ns/tables/events" {
-                assert_eq!(request.method(), &Method::Get);
-                catalog_observations += 1;
-                request
-                    .respond(Response::from_string(
-                        json!({
-                            "metadata-location": format!("{ROOT}/metadata.json")
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap();
-                continue;
-            }
-            assert!(request.headers().iter().any(|header| {
-                header.field.equiv("Authorization")
-                    && header.value.as_str().contains("Credential=test-key/")
-            }));
-            let name = request.url().strip_prefix("/warehouse/ns/events/").unwrap();
-            objects_opened.push(name.to_owned());
-            let bytes = &objects[name];
-            let mut response =
-                if let Some(header) = request.headers().iter().find(|h| h.field.equiv("Range")) {
-                    let (first, last) = header
-                        .value
-                        .as_str()
-                        .strip_prefix("bytes=")
-                        .unwrap()
-                        .split_once('-')
+struct SignedFixture {
+    endpoint: String,
+    server: Arc<Server>,
+    requests: Arc<Mutex<Vec<SignedRequest>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SignedFixture {
+    fn new(
+        objects: BTreeMap<&'static str, Vec<u8>>,
+        mut provider_response: ProviderResponse,
+    ) -> Self {
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let provider = server.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let worker = std::thread::spawn(move || {
+            for request in provider.incoming_requests() {
+                if request.url() == CATALOG {
+                    assert_eq!(request.method(), &Method::Get);
+                    assert!(request.headers().iter().any(|header| {
+                        header.field.equiv("Authorization")
+                            && header.value.as_str() == "Bearer fixture"
+                    }));
+                    log.lock().unwrap().push(SignedRequest {
+                        name: CATALOG,
+                        method: Method::Get,
+                        range: None,
+                    });
+                    if provider_response.hold(CATALOG) {
+                        continue;
+                    }
+                    if matches!(provider_response, ProviderResponse::DenyCatalog) {
+                        request.respond(Response::empty(403)).unwrap();
+                        continue;
+                    }
+                    request
+                        .respond(Response::from_string(
+                            json!({
+                                "metadata-location": format!("{ROOT}/metadata.json")
+                            })
+                            .to_string(),
+                        ))
                         .unwrap();
-                    let first = first.parse::<usize>().unwrap();
-                    let last = last.parse::<usize>().unwrap().min(bytes.len() - 1);
+                    continue;
+                }
+                assert!(request.headers().iter().any(|header| {
+                    header.field.equiv("Authorization")
+                        && header.value.as_str().contains("Credential=test-key/")
+                }));
+                let object = request.url().strip_prefix("/warehouse/ns/events/").unwrap();
+                let (&name, bytes) = objects.get_key_value(object).unwrap();
+                let range = request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Range"))
+                    .map(|header| {
+                        let (first, last) = header
+                            .value
+                            .as_str()
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap();
+                        let first = first.parse::<usize>().unwrap();
+                        let last = last.parse::<usize>().unwrap().min(bytes.len() - 1);
+                        (first, last)
+                    });
+                log.lock().unwrap().push(SignedRequest {
+                    name,
+                    method: request.method().clone(),
+                    range,
+                });
+                if request.method() == &Method::Get && provider_response.hold(name) {
+                    continue;
+                }
+                if name == LATER
+                    && range.is_some()
+                    && matches!(provider_response, ProviderResponse::DenyLaterRange)
+                {
+                    request.respond(Response::empty(403)).unwrap();
+                    continue;
+                }
+                let mut response = if let Some((first, last)) = range {
                     Response::from_data(bytes[first..=last].to_vec())
                         .with_status_code(206)
                         .with_header(
@@ -201,41 +317,100 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
                 } else {
                     Response::from_data(bytes.clone())
                 };
-            response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
-            response.add_header(
-                Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap(),
-            );
-            request.respond(response).unwrap();
+                response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
+                response.add_header(
+                    Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap(),
+                );
+                request.respond(response).unwrap();
+            }
+        });
+        Self {
+            endpoint,
+            server,
+            requests,
+            worker: Some(worker),
         }
-        (catalog_observations, objects_opened)
-    });
+    }
 
-    let binding = ReadBinding::new(
-        UUID,
-        ROOT.into(),
-        "site".into(),
-        "us-east-1".into(),
-        &endpoint,
-        "fixture".into(),
-    )
-    .unwrap();
-    let read = binding
+    fn ordinary() -> Self {
+        Self::new(fixture_objects(Some(7)), ProviderResponse::Available)
+    }
+
+    fn plan(&self, predicate: Option<&ScanPredicate>) -> BoundSnapshotPlan {
+        ReadBinding::new(
+            UUID,
+            ROOT.into(),
+            "site".into(),
+            "us-east-1".into(),
+            &self.endpoint,
+            "fixture".into(),
+        )
+        .unwrap()
         .scan(
             &["ns"],
             "events",
-            crate::session::S3ClientOptions {
-                endpoint: Some(endpoint),
-                access_key_id: Some("test-key".into()),
-                secret_access_key: Some("test-secret".into()),
-                ..Default::default()
-            },
-            None,
+            self.client(),
+            predicate,
             Some(&SnapshotSelector::Id { value: PIN }),
             None,
         )
         .unwrap()
-        .prepare()
-        .unwrap();
+    }
+
+    fn client(&self) -> S3ClientOptions {
+        S3ClientOptions {
+            endpoint: Some(self.endpoint.clone()),
+            access_key_id: Some("test-key".into()),
+            secret_access_key: Some("test-secret".into()),
+            ..Default::default()
+        }
+    }
+
+    fn published_config(&self) -> PublishedTableConfig {
+        PublishedTableConfig {
+            table_uuid: UUID.into(),
+            storage_root: ROOT.into(),
+            catalog_prefix: "site".into(),
+            signing_region: "us-east-1".into(),
+            catalog_endpoint: self.endpoint.clone(),
+            storage_endpoint: self.endpoint.clone(),
+        }
+    }
+
+    fn published_table(&self) -> PublishedTable {
+        PublishedTable::new(self.published_config(), "fixture".into()).unwrap()
+    }
+
+    fn requests(&self) -> Vec<SignedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn fixture_credentials() -> StorageCredentials {
+    StorageCredentials {
+        access_key_id: "test-key".into(),
+        secret_access_key: "test-secret".into(),
+    }
+}
+
+impl Drop for SignedFixture {
+    fn drop(&mut self) {
+        self.server.unblock();
+        let result = self.worker.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files() {
+    extern "C" fn interrupted() -> bool {
+        true
+    }
+
+    let fixture = SignedFixture::ordinary();
+    let read = fixture.plan(None).prepare().unwrap();
     assert_eq!(read.plan().snapshot_id, PIN);
     assert_eq!(read.plan().tasks.len(), 2);
     assert!(!read.manifest_count_safe());
@@ -299,10 +474,471 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
         assert!(batches.next_batch().unwrap().is_none());
     }
     drop(read);
-    server.unblock();
-    let (observations, opened) = worker.join().unwrap();
-    assert_eq!(observations, 1);
-    assert!(opened.iter().any(|name| name == FIRST));
-    assert_eq!(opened.iter().filter(|name| *name == DELETE).count(), 1);
-    assert!(opened.iter().all(|name| name != LATER));
+    let opened = fixture.requests();
+    assert_eq!(
+        opened
+            .iter()
+            .filter(|request| request.name == CATALOG)
+            .count(),
+        1
+    );
+    assert!(opened.iter().any(|request| request.name == FIRST));
+    assert_eq!(
+        opened
+            .iter()
+            .filter(|request| request.name == DELETE)
+            .count(),
+        1
+    );
+    assert!(opened.iter().all(|request| request.name != LATER));
+}
+
+#[test]
+fn owned_visible_stream_transports_the_exact_bag_and_the_host_rechecks_residuals() {
+    let fixture = SignedFixture::ordinary();
+    let table = fixture.published_table();
+    let mut stream = table
+        .open(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest {
+                snapshot_id: PIN,
+                field_ids: &[7, 17, 7],
+                max_outstanding_batches: 2,
+                max_retained_bytes: BYTE_BUDGET,
+                cancellation: ReadCancellation::default(),
+                read_window_growth: ReadWindowGrowth::Auto,
+            },
+        )
+        .unwrap();
+    let schema = stream.schema().clone();
+    assert_eq!(schema.fields().len(), 3);
+    for (field, (name, id)) in
+        schema
+            .fields()
+            .iter()
+            .zip([("score", "7"), ("prefix", "17"), ("score", "7")])
+    {
+        assert_eq!(field.name(), name);
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert!(field.is_nullable());
+        assert_eq!(field.metadata()[PARQUET_FIELD_ID_META_KEY], id);
+    }
+    assert!(fixture
+        .requests()
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER)));
+
+    let mut all = Vec::new();
+    let mut selected = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        let batch = batch.record_batch();
+        assert_eq!(batch.schema(), schema);
+        let scores = long_column(batch, 0);
+        let residual_inputs = long_column(batch, 1);
+        assert_eq!(scores, long_column(batch, 2));
+        for (score, prefix) in scores.iter().zip(residual_inputs.iter()) {
+            all.push((score, prefix));
+            if prefix.is_some_and(|prefix| prefix >= 12) {
+                selected.push(score);
+            }
+        }
+    }
+    all.sort_unstable();
+    selected.sort_unstable();
+    assert_eq!(
+        all,
+        [
+            (None, Some(22)),
+            (Some(20), Some(11)),
+            (Some(20), Some(12)),
+            (Some(20), Some(21)),
+            (Some(99), Some(20)),
+        ]
+    );
+    assert_eq!(selected, [None, Some(20), Some(20), Some(99)]);
+    let at_eof = fixture.requests();
+    assert!(stream.next_batch().unwrap().is_none());
+    assert_eq!(fixture.requests(), at_eof);
+    assert_eq!(
+        at_eof
+            .iter()
+            .filter(|request| request.name == CATALOG)
+            .count(),
+        1
+    );
+    assert_eq!(
+        at_eof
+            .iter()
+            .filter(|request| request.name == DELETE)
+            .count(),
+        1
+    );
+}
+
+fn long_column(batch: &RecordBatch, index: usize) -> &Int64Array {
+    batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+}
+
+#[test]
+fn owned_visible_stream_retains_array_after_advancing_and_closing() {
+    let fixture = SignedFixture::ordinary();
+    let mut stream = fixture
+        .plan(None)
+        .into_visible_stream(
+            &[11, 7],
+            2,
+            BYTE_BUDGET,
+            ReadCancellation::default(),
+            ReadWindowGrowth::Off,
+        )
+        .unwrap();
+    let first = stream.next_batch().unwrap().unwrap();
+    let label = first.record_batch().column(0).clone();
+    let labels = label.as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(labels.iter().collect::<Vec<_>>(), [None, Some("keep")]);
+    assert_eq!(long_column(first.record_batch(), 1).values(), &[20, 20]);
+
+    let later = stream.next_batch().unwrap().unwrap();
+    assert_eq!(
+        long_column(later.record_batch(), 1)
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(99), Some(20), None]
+    );
+    drop(later);
+    drop(stream);
+    assert_eq!(first.record_batch().num_rows(), 2);
+    drop(first);
+    assert_eq!(labels.iter().collect::<Vec<_>>(), [None, Some("keep")]);
+}
+
+#[test]
+fn owned_visible_stream_close_after_first_batch_leaves_later_file_unopened() {
+    let fixture = SignedFixture::ordinary();
+    let mut stream = fixture
+        .plan(None)
+        .into_visible_stream(
+            &[7],
+            2,
+            BYTE_BUDGET,
+            ReadCancellation::default(),
+            ReadWindowGrowth::Off,
+        )
+        .unwrap();
+    let first = stream.next_batch().unwrap().unwrap();
+    assert_eq!(long_column(first.record_batch(), 0).values(), &[20, 20]);
+    drop(stream);
+    let opened = fixture.requests();
+    assert!(opened.iter().any(|request| request.name == FIRST));
+    assert!(opened.iter().all(|request| request.name != LATER));
+}
+
+#[test]
+fn owned_visible_stream_counts_zero_columns_and_exports_schema_for_empty_pin() {
+    let fixture = SignedFixture::ordinary();
+    let mut stream = fixture
+        .plan(None)
+        .into_visible_stream(
+            &[],
+            2,
+            BYTE_BUDGET,
+            ReadCancellation::default(),
+            ReadWindowGrowth::Off,
+        )
+        .unwrap();
+    let schema = stream.schema().clone();
+    assert!(schema.fields().is_empty());
+    let mut batch_counts = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        let batch = batch.record_batch();
+        assert_eq!(batch.schema(), schema);
+        assert_eq!(batch.num_columns(), 0);
+        batch_counts.push(batch.num_rows());
+    }
+    assert_eq!(batch_counts, [2, 3]);
+
+    let mut empty_objects = fixture_objects(Some(7));
+    empty_objects.insert("list.avro", build_manifest_list_bytes(&[]).unwrap());
+    let empty = SignedFixture::new(empty_objects, ProviderResponse::Available);
+    let mut stream = empty
+        .plan(None)
+        .into_visible_stream(
+            &[11, 7],
+            2,
+            BYTE_BUDGET,
+            ReadCancellation::default(),
+            ReadWindowGrowth::Off,
+        )
+        .unwrap();
+    let schema = stream.schema().clone();
+    assert_eq!(schema.fields().len(), 2);
+    assert_eq!(schema.field(0).name(), "label");
+    assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+    assert_eq!(schema.field(1).name(), "score");
+    assert_eq!(schema.field(1).data_type(), &DataType::Int64);
+    assert!(stream.next_batch().unwrap().is_none());
+    assert!(stream.next_batch().unwrap().is_none());
+    assert_eq!(stream.schema().as_ref(), schema.as_ref());
+    assert!(empty
+        .requests()
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+}
+
+#[test]
+fn owned_visible_stream_repeats_denial_and_cancellation_without_new_requests() {
+    for cancel in [false, true] {
+        let cancellation = ReadCancellation::default();
+        let (release, held) = mpsc::channel();
+        let later = if cancel {
+            ProviderResponse::Held {
+                object: LATER,
+                cancellation: cancellation.clone(),
+                release: Some(held),
+            }
+        } else {
+            ProviderResponse::DenyLaterRange
+        };
+        let fixture = SignedFixture::new(fixture_objects(Some(7)), later);
+        let mut stream = fixture
+            .plan(None)
+            .into_visible_stream(&[7], 2, BYTE_BUDGET, cancellation, ReadWindowGrowth::Auto)
+            .unwrap();
+        let prefix = stream.next_batch().unwrap().unwrap();
+        assert_eq!(long_column(prefix.record_batch(), 0).values(), &[20, 20]);
+        assert!(fixture
+            .requests()
+            .iter()
+            .all(|request| request.name != LATER));
+
+        let result = stream.next_batch();
+        let assert_failure = |result| {
+            let Some(error) = Result::err(result) else {
+                panic!("expected terminal error after the prefix");
+            };
+            if cancel {
+                assert!(
+                    matches!(
+                        error,
+                        VisibleReadError::Storage(StorageError::ReadInterrupted)
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        error,
+                        VisibleReadError::Storage(StorageError::ReadDenied(_))
+                    ),
+                    "{error:?}"
+                );
+            }
+        };
+        assert_failure(result);
+        let failed_requests = fixture.requests();
+        assert_eq!(
+            failed_requests
+                .iter()
+                .filter(|request| request.name == LATER && request.range.is_some())
+                .count(),
+            1
+        );
+        if cancel {
+            release.send(()).unwrap();
+        }
+        assert_failure(stream.next_batch());
+        assert_failure(stream.next_batch());
+        assert_eq!(fixture.requests(), failed_requests);
+        assert_eq!(long_column(prefix.record_batch(), 0).values(), &[20, 20]);
+    }
+}
+
+#[test]
+fn owned_visible_stream_cancels_a_held_admission_request() {
+    for object in [CATALOG, "metadata.json", "list.avro", DELETE] {
+        let cancellation = ReadCancellation::default();
+        let (release, held) = mpsc::channel();
+        let fixture = SignedFixture::new(
+            fixture_objects(Some(7)),
+            ProviderResponse::Held {
+                object,
+                cancellation: cancellation.clone(),
+                release: Some(held),
+            },
+        );
+        let result = fixture.published_table().open(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest {
+                snapshot_id: PIN,
+                field_ids: &[7],
+                max_outstanding_batches: 2,
+                max_retained_bytes: BYTE_BUDGET,
+                cancellation,
+                read_window_growth: ReadWindowGrowth::Auto,
+            },
+        );
+        release
+            .send(())
+            .expect("open must return before releasing the provider request");
+        assert!(
+            matches!(
+                result,
+                Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+            ),
+            "cancellation at {object}"
+        );
+        let opened = fixture.requests();
+        assert_eq!(opened.last().unwrap().name, object);
+        assert!(opened
+            .iter()
+            .all(|request| !matches!(request.name, FIRST | LATER)));
+    }
+}
+
+#[test]
+fn owned_visible_stream_rejects_invalid_enrolled_storage_endpoint_before_network() {
+    let fixture = SignedFixture::ordinary();
+    let mut config = fixture.published_config();
+    config.storage_endpoint.push_str("/not-an-origin");
+    let result = PublishedTable::new(config, "fixture".into());
+    assert!(matches!(result, Err(VisibleReadError::Unsupported(_))));
+    assert_eq!(fixture.requests(), Vec::<SignedRequest>::new());
+}
+
+#[test]
+fn owned_visible_stream_preserves_typed_public_admission_failures() {
+    let denied = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::DenyCatalog);
+    let result = denied.published_table().open(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+    );
+    assert!(matches!(result, Err(VisibleReadError::PermissionDenied(_))));
+    assert_eq!(
+        denied
+            .requests()
+            .iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>(),
+        [CATALOG]
+    );
+
+    let missing = SignedFixture::ordinary();
+    let result = missing.published_table().open(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest::new(PIN + 1, &[7], 2, BYTE_BUDGET),
+    );
+    assert!(matches!(result, Err(VisibleReadError::PinUnavailable(_))));
+    assert_eq!(
+        missing
+            .requests()
+            .iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>(),
+        [CATALOG, "metadata.json"]
+    );
+}
+
+#[test]
+fn owned_visible_stream_rejects_unknown_transport_ids_and_pruned_plans_before_data() {
+    let fixture = SignedFixture::ordinary();
+    for fields in [[7, 0], [7, 999]] {
+        let plan = fixture.plan(None);
+        let planned_requests = fixture.requests();
+        let result = plan.into_visible_stream(
+            &fields,
+            2,
+            BYTE_BUDGET,
+            ReadCancellation::default(),
+            ReadWindowGrowth::Off,
+        );
+        assert!(
+            matches!(result, Err(VisibleReadError::Unsupported(_))),
+            "accepted transport IDs {fields:?}"
+        );
+        assert_eq!(fixture.requests(), planned_requests);
+    }
+    let plan = fixture.plan(Some(&ScanPredicate::Eq {
+        field: "prefix".into(),
+        value: json!(11),
+    }));
+    let planned_requests = fixture.requests();
+    let result = plan.into_visible_stream(
+        &[7, 17],
+        2,
+        BYTE_BUDGET,
+        ReadCancellation::default(),
+        ReadWindowGrowth::Off,
+    );
+    assert!(matches!(result, Err(VisibleReadError::Unsupported(_))));
+    assert_eq!(fixture.requests(), planned_requests);
+    assert!(planned_requests
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+}
+
+#[test]
+fn owned_visible_stream_rejects_absent_physical_ids_before_column_reads() {
+    for id in [None, Some(999)] {
+        let mut objects = fixture_objects(id);
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&objects["metadata.json"]).unwrap();
+        metadata["schemas"].as_array_mut().unwrap().push(json!({
+            "type": "struct", "schema-id": 1, "fields": [
+                {"id": 17, "name": "old_prefix", "type": "long", "required": false},
+                {"id": 11, "name": "old_label", "type": "string", "required": false},
+                {"id": 7, "name": "old_score", "type": "long", "required": false}
+            ]
+        }));
+        objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+        let bytes = &objects[FIRST];
+        let footer_length =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap())
+                as usize;
+        let footer_start = bytes.len() - footer_length - 8;
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let mut stream = fixture
+            .plan(None)
+            .into_visible_stream(
+                &[7],
+                2,
+                BYTE_BUDGET,
+                ReadCancellation::default(),
+                ReadWindowGrowth::Off,
+            )
+            .unwrap();
+        let Err(VisibleReadError::Storage(StorageError::Decode(error))) = stream.next_batch()
+        else {
+            panic!("expected field ID validation before returning rows for {id:?}");
+        };
+        assert!(error.contains("field ID"), "{error}");
+        let rejected_requests = fixture.requests();
+        assert!(rejected_requests
+            .iter()
+            .any(|request| request.name == FIRST && request.range.is_some()));
+        assert!(rejected_requests
+            .iter()
+            .all(|request| request.name != LATER));
+        assert!(rejected_requests
+            .iter()
+            .filter(|request| request.name == FIRST && request.method == Method::Get)
+            .all(|request| request
+                .range
+                .is_some_and(|(start, _)| start >= footer_start)));
+        assert!(
+            matches!(stream.next_batch(), Err(VisibleReadError::Storage(StorageError::Decode(message))) if message == error)
+        );
+        assert_eq!(fixture.requests(), rejected_requests);
+    }
 }

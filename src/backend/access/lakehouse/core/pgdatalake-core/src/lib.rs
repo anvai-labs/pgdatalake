@@ -21,11 +21,13 @@ pub mod parquet;
 pub mod publication_credentials;
 pub mod publication_transport;
 pub mod publication_worker;
+pub mod published_reader;
 pub mod puffin;
 mod read_binding;
 mod read_profile;
 #[cfg(test)]
 mod read_task_tests;
+mod retained_batch;
 pub mod scan;
 pub mod session;
 pub mod snapshot_write;

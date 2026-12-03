@@ -4,7 +4,9 @@
 //! (struct/list/map) decode in the type-matrix slice (doc 05). Iceberg type
 //! -> Postgres type mapping happens on the C/FDW side.
 
-use arrow::record_batch::RecordBatch;
+use arrow::array::ArrayRef;
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
@@ -1689,6 +1691,67 @@ impl ParquetRows {
         false
     }
 
+    fn undeleted_indices(&self) -> Vec<u32> {
+        let mut indices = Vec::with_capacity(self.num_rows_in_current);
+        indices.extend(
+            (0..self.num_rows_in_current)
+                .filter(|&row| !self.row_deleted_at(row))
+                .map(|row| row as u32),
+        );
+        indices
+    }
+
+    /// Pull one physical batch and compact the projected rows that survived
+    /// deletes into independent Arrow buffers. A zero-row batch gives the
+    /// host an opportunity to poll before requesting the next physical batch.
+    pub(crate) fn next_visible_batch(
+        &mut self,
+        schema: &SchemaRef,
+    ) -> Result<Option<RecordBatch>, StorageError> {
+        if self.row_filter.is_some() || self.row_groups_pruned != 0 {
+            return Err(self.stop_after_error(StorageError::Config(
+                "owned Parquet batches require an unfiltered scan".into(),
+            )));
+        }
+        if !self.advance_batch()? {
+            return Ok(None);
+        }
+        let live = self.undeleted_indices();
+        let batch = self.current.take().expect("just set");
+        if schema.fields().len() != self.projection_len
+            || schema
+                .fields()
+                .iter()
+                .zip(&self.column_names)
+                .any(|(field, name)| field.name() != name)
+        {
+            return Err(self.stop_after_error(StorageError::Decode(
+                "owned Parquet batch schema disagrees with the logical projection".into(),
+            )));
+        }
+        let mut compacted: Vec<Option<ArrayRef>> = vec![None; batch.num_columns()];
+        let mut columns = Vec::with_capacity(self.projection_len);
+        for (field, &index) in schema.fields().iter().zip(&self.column_indices) {
+            if let Some(column) = compacted[index]
+                .as_ref()
+                .filter(|column| column.data_type() == field.data_type())
+            {
+                columns.push(column.clone());
+            } else {
+                let column = match compact_visible_column(field, batch.column(index), &live) {
+                    Ok(column) => column,
+                    Err(error) => return Err(self.stop_after_error(error)),
+                };
+                compacted[index] = Some(column.clone());
+                columns.push(column);
+            }
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(live.len()));
+        RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+            .map(Some)
+            .map_err(|error| self.stop_after_error(StorageError::Decode(error.to_string())))
+    }
+
     /// Materialize the next arrow batch with live rows as a typed view
     /// (M3-R1, 13-review perf #3): one pass per column instead of one
     /// `CString` per cell. Skips batches whose every row is dead. The views
@@ -1711,12 +1774,7 @@ impl ParquetRows {
                 continue;
             }
             // live list: deletes + DVs applied here, once per batch
-            let mut live_idx = Vec::with_capacity(self.num_rows_in_current);
-            for r in 0..self.num_rows_in_current {
-                if !self.row_deleted_at(r) {
-                    live_idx.push(r as u32);
-                }
-            }
+            let live_idx = self.undeleted_indices();
             if live_idx.is_empty() {
                 continue;
             }
@@ -1970,6 +2028,74 @@ impl ParquetRows {
         let row = self.row;
         cell_from_arrow(col, row)
     }
+}
+
+fn compact_visible_column(
+    field: &arrow::datatypes::Field,
+    column: &ArrayRef,
+    live: &[u32],
+) -> Result<ArrayRef, StorageError> {
+    use arrow::array::{Array, AsArray, BooleanArray, Int32Array, Int64Array};
+    use arrow::datatypes::{DataType as DT, Int32Type, Int64Type};
+
+    // Rebuild each array including its validity bits. Slices can still expose
+    // ancestor buffers, and values at null positions can contain data too.
+    let indices = || live.iter().map(|&row| row as usize);
+    let visible: ArrayRef = match (field.data_type(), column.data_type()) {
+        (DT::Boolean, DT::Boolean) => {
+            let input = column.as_boolean();
+            Arc::new(BooleanArray::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            ))
+        }
+        (DT::Int32, DT::Int32) => {
+            let input = column.as_primitive::<Int32Type>();
+            Arc::new(Int32Array::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            ))
+        }
+        (DT::Int64, DT::Int64) => {
+            let input = column.as_primitive::<Int64Type>();
+            Arc::new(Int64Array::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            ))
+        }
+        (DT::Utf8, DT::Utf8) => {
+            let input = column.as_string::<i32>();
+            compact_visible_strings(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            )?
+        }
+        (DT::Utf8, DT::LargeUtf8) => {
+            let input = column.as_string::<i64>();
+            compact_visible_strings(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            )?
+        }
+        (logical, physical) => {
+            return Err(StorageError::Decode(format!(
+                "field {:?} with physical type {physical} cannot be returned as owned {logical}",
+                field.name()
+            )));
+        }
+    };
+    Ok(visible)
+}
+
+fn compact_visible_strings<'a>(
+    values: impl ExactSizeIterator<Item = Option<&'a str>> + Clone,
+) -> Result<ArrayRef, StorageError> {
+    let bytes = values.clone().flatten().try_fold(0_i32, |total, value| {
+        total.checked_add(i32::try_from(value.len()).ok()?)
+    });
+    let bytes = bytes.ok_or_else(|| {
+        StorageError::Decode("visible string values exceed the Arrow UTF-8 offset range".into())
+    })?;
+    let mut builder = arrow::array::StringBuilder::with_capacity(values.len(), bytes as usize);
+    for value in values {
+        builder.append_option(value);
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// The Arrow types this reader converts WITHOUT loss or fabrication
@@ -2235,6 +2361,208 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
+
+    #[test]
+    fn visible_batches_compact_shared_delete_mask() {
+        use arrow::array::{Array, BooleanArray, Int32Array, LargeStringArray};
+        use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+
+        let mut values = Vec::new();
+        let mut offsets = vec![0];
+        for value in [
+            "prefix",
+            "keep",
+            "position",
+            "equality",
+            "filtered",
+            "null-data",
+            "also",
+            "suffix",
+        ] {
+            values.extend_from_slice(value.as_bytes());
+            offsets.push(values.len() as i64);
+        }
+        let batch = RecordBatch::try_from_iter([
+            (
+                "physical_s",
+                Arc::new(LargeStringArray::new(
+                    OffsetBuffer::new(offsets.into()),
+                    values.into(),
+                    Some(NullBuffer::from(vec![
+                        true, true, true, true, true, false, true, true,
+                    ])),
+                )) as ArrayRef,
+            ),
+            (
+                "physical_n",
+                Arc::new(Int32Array::new(
+                    vec![71, 2, 3, 4, 1, 81, 5, 91].into(),
+                    Some(NullBuffer::from(vec![
+                        false, true, true, true, true, false, true, false,
+                    ])),
+                )) as ArrayRef,
+            ),
+            (
+                "hidden",
+                Arc::new(Int64Array::from_iter_values(0..8)) as ArrayRef,
+            ),
+            (
+                "physical_b",
+                Arc::new(BooleanArray::new(
+                    BooleanBuffer::from(vec![true, true, false, true, true, true, false, true]),
+                    Some(NullBuffer::from(vec![
+                        false, true, true, true, true, false, true, false,
+                    ])),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let names = ["n", "s", "s", "b"];
+        let rows = || {
+            let mut rows = ParquetRows::from_test_batches(
+                [Ok(batch.slice(0, 1)), Ok(batch.slice(1, 6))].into_iter(),
+            );
+            rows.column_names = names.map(str::to_owned).to_vec();
+            rows.column_indices = vec![1, 0, 0, 3];
+            rows.projection_len = names.len();
+            rows.deletes.positions.extend([0, 2]);
+            rows.deletes.equality.push(EqDeleteMatch {
+                columns: vec!["hidden".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            rows.eq_col_indices.push(vec![2]);
+            rows
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("n", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let mut borrowed = rows();
+        let view = borrowed.next_batch().unwrap().unwrap();
+        assert_eq!(view.start_abs, 1);
+        assert_eq!(view.live_idx, vec![0, 3, 4, 5]);
+        assert!(borrowed.next_batch().unwrap().is_none());
+
+        let mut owned = rows();
+        assert_eq!(
+            owned
+                .next_visible_batch(&schema)
+                .unwrap()
+                .unwrap()
+                .num_rows(),
+            0
+        );
+        let visible = owned.next_visible_batch(&schema).unwrap().unwrap();
+        assert!(owned.next_visible_batch(&schema).unwrap().is_none());
+        drop(owned);
+        assert_eq!(visible.schema(), schema);
+        assert_eq!(visible.num_rows(), view.live_idx.len());
+        assert!(Arc::ptr_eq(visible.column(1), visible.column(2)));
+        for column in [1, 2] {
+            let strings = visible
+                .column(column)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(
+                strings.iter().collect::<Vec<_>>(),
+                [Some("keep"), Some("filtered"), None, Some("also")]
+            );
+            assert_eq!(strings.value_data(), b"keepfilteredalso");
+            assert_eq!(strings.value_offsets(), [0, 4, 12, 12, 16]);
+            assert_eq!(strings.offset(), 0);
+        }
+        let ints = visible
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(
+            ints.iter().collect::<Vec<_>>(),
+            [Some(2), Some(1), None, Some(5)]
+        );
+        assert_eq!(&ints.values()[..], [2, 1, 0, 5]);
+        let bools = visible
+            .column(3)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        assert_eq!(
+            bools.iter().collect::<Vec<_>>(),
+            [Some(true), Some(true), None, Some(false)]
+        );
+        assert_eq!(bools.values().values(), [3]);
+    }
+
+    #[test]
+    fn visible_batches_refuse_a_pushed_predicate_before_decoding() {
+        let mut rows =
+            ParquetRows::from_test_batches(std::iter::from_fn(|| panic!("unexpected pull")));
+        rows.row_filter = Some(RowFilterSet::compile(
+            &crate::scan::ScanPredicate::Eq {
+                field: "s".into(),
+                value: "a".into(),
+            },
+            &["s"],
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "s",
+            DataType::Utf8,
+            true,
+        )]));
+        assert!(matches!(
+            rows.next_visible_batch(&schema),
+            Err(StorageError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn visible_batches_preserve_arrow_text_and_terminal_schema_errors() {
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec![Some("a\0b"), None])) as _,
+        )])
+        .unwrap();
+        let mut rows =
+            ParquetRows::from_test_batches([Ok(batch.clone()), Ok(batch.clone())].into_iter());
+        let schema = batch.schema();
+        let visible = rows.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(visible, batch);
+        let wrong = Arc::new(ArrowSchema::new(vec![Field::new(
+            "s",
+            DataType::Int64,
+            true,
+        )]));
+        for schema in [&wrong, &schema] {
+            assert!(matches!(
+                rows.next_visible_batch(schema),
+                Err(StorageError::Decode(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn visible_batch_empty_projection_keeps_positive_row_count() {
+        let schema = Arc::new(ArrowSchema::empty());
+        let batch = RecordBatch::try_new_with_options(
+            schema.clone(),
+            Vec::new(),
+            &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(4)),
+        )
+        .unwrap();
+        let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+        rows.column_names.clear();
+        rows.column_indices.clear();
+        rows.projection_len = 0;
+        rows.deletes.positions.extend([0, 3]);
+        let visible = rows.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(visible.num_columns(), 0);
+        assert_eq!(visible.num_rows(), 2);
+        assert!(rows.next_visible_batch(&schema).unwrap().is_none());
+    }
 
     /// Write a 3-row parquet fixture (id long, name string with a NULL).
     fn write_fixture(dir: &std::path::Path, name: &str) {
