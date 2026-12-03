@@ -33,6 +33,27 @@ discoverability): [BI reuse](02a-bi-reuse.md) (02),
 
 ## Delivery order and dependencies
 
+### Reader performance and planner dependencies
+
+The PostgreSQL extension owns SQL equivalence and plan selection. The shared
+Rust reader owns authorized physical tasks, range scheduling, cancellation,
+and batch ownership. The planner and reader each have their own enablement
+and qualification gates.
+
+| Work | Depends on | Evidence that unlocks the next step |
+|---|---|---|
+| Establish a comparable baseline | Module 08 and a fixed dataset. Record pins, foreign-table statistics, effective settings, full plans, actual loops, and origin counters. | Use equivalent query results and comparable plans to attribute differences. Record planner changes and reader settings in their own benchmark arms. [q35 attribution](../21-cache-performance-plan.md#q35-plan-attribution) |
+| Qualify a PostgreSQL rewrite | The extension's deterministic matcher, an equivalence proof, and a matched control. | The q35 joined-input aggregate runs once. The fork and stock PG19 fixtures agree on rows and duplicate counts, including NULLs, empty groups, and unsupported shapes. [Spec 19 registry entry](../19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) |
+| Fit and qualify plan selection | Existing CTE statistics, foreign cardinality and execution telemetry, the proven remedy registry, and the labeled sweep. | Fit and validate L1 against eligible variants and the ordinary plan. L2 requires the documented L1 residual threshold and its own latency and fallback evidence. The selector receives only candidates validated by the matcher. [Spec 19 interdependencies](../19-query-shape-taxonomy-and-cost-model.md#4c-slice-interdependencies-binding-order) |
+| Qualify bounded range overlap | An authorized task, decoder demand, existing cache identity, and an interruptible read. | Validate wire overlap, projected-byte coverage, cancellation and retained results. Promote the opt-in policy only after independent latency, byte and memory measurements. [Range delivery contract](02c-parquet-range-delivery.md#bounded-range-overlap) |
+| Integrate ProximaDB and Python | E3 owned published batches, an exact pin, and the shared reader policy. Each host supplies its planner, projections, residuals, and admission budgets. | ProximaDB qualifies split assignment, Arrow compatibility and blocking-worker bounds. Python qualifies Arrow C Stream/PyCapsule release, cancellation and retained buffers. Each host verifies visible row multiplicities at the same pin. [Host integration order](02d-embedded-published-reader.md#work-packages-and-integration-order) |
+
+Reader measurements can inform plan selection through labeled telemetry.
+Record the effective range policy with each outcome so the model can
+distinguish changes in scan work from changes in delivery time. ProximaDB
+and Python can qualify the reader ahead of L1 or L2. Managed TableAM reads
+also require the PostgreSQL visibility cut and overlay proof.
+
 ### Contracts for independent work
 
 The [core-to-operator handoff](10-downstream-handoff.md) assigns a producer, consumer, failure owner and joint test to each cross-repository seam. Start parallel development with its stock-reader receipt and exact consumer decision cases.

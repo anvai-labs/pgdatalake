@@ -266,6 +266,7 @@ struct Scan {
     plan: PreparedReadPlan,
     next_task: usize,
     growth: ReadWindowGrowth,
+    parallel_small_ranges: bool,
     file: Option<ParquetRows>,
 }
 
@@ -297,11 +298,22 @@ impl VisibleBatchStream {
                 next_task: 0,
                 file: None,
                 growth,
+                parallel_small_ranges: false,
             }),
             terminal_error: None,
             budget,
             cancellation,
         }
+    }
+
+    /// Enable bounded overlap of already-demanded small ranges on subsequent task
+    /// opens. Set this before the first pull to apply it to every task.
+    #[must_use]
+    pub fn with_parallel_small_ranges(mut self, enabled: bool) -> Self {
+        if let Some(scan) = &mut self.scan {
+            scan.parallel_small_ranges = enabled;
+        }
+        self
     }
 
     #[must_use]
@@ -372,6 +384,7 @@ impl VisibleBatchStream {
                     &names,
                     ReadTaskOptions {
                         window_growth: scan.growth,
+                        parallel_small_ranges: scan.parallel_small_ranges,
                         ..Default::default()
                     },
                 )

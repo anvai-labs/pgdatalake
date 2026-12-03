@@ -1,4 +1,4 @@
-//! Bounded first-batch reads for an explicitly demanded Parquet byte union.
+//! Bounded first-batch reads for explicitly demanded Parquet ranges.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,11 +16,12 @@ use crate::storage::StorageError;
 
 const BATCH_ROWS: i64 = 1024;
 const MAX_COMPRESSED_BYTES: u64 = 64 * 1024;
+const MAX_PARALLEL_RANGES: usize = 4;
 
 pub(super) struct CoalescedRead {
     decoder: ParquetPushDecoder,
     ranges: Vec<Range<u64>>,
-    union: Range<u64>,
+    windows: Vec<Range<u64>>,
     rows: usize,
 }
 
@@ -30,6 +31,7 @@ impl CoalescedRead {
         metadata: &Arc<ParquetMetaData>,
         projection: ProjectionMask,
         skip_arrow_metadata: bool,
+        parallel_small_ranges: bool,
     ) -> Option<Self> {
         // The existing reader decodes this entire group in its first batch.
         // Other layouts may read only some pages before LIMIT or cancellation.
@@ -54,17 +56,26 @@ impl CoalescedRead {
         // Task handles are fresh. A footer stream can still have populated
         // its read-ahead window, in which case keep its existing ownership.
         let ranges = reader.ahead.projected_chunks.get()?;
-        let [first, _, ..] = ranges.as_slice() else {
-            return None;
-        };
-        if !reader.ahead.windows.lock().unwrap().is_empty()
-            || !ranges.windows(2).all(|pair| pair[0].end == pair[1].start)
-        {
+        if ranges.len() < 2 || !reader.ahead.windows.lock().unwrap().is_empty() {
             return None;
         }
-        let union = first.start..ranges.last()?.end;
-        if union.end - union.start > MAX_COMPRESSED_BYTES {
-            return None;
+
+        let mut windows: Vec<Range<u64>> = Vec::new();
+        let mut bytes = 0;
+        for range in ranges {
+            bytes += range.end - range.start;
+            if bytes > MAX_COMPRESSED_BYTES {
+                return None;
+            }
+            if let Some(last) = windows.last_mut().filter(|last| last.end == range.start) {
+                last.end = range.end;
+            } else if windows.is_empty()
+                || (parallel_small_ranges && windows.len() < MAX_PARALLEL_RANGES)
+            {
+                windows.push(range.clone());
+            } else {
+                return None;
+            }
         }
 
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(skip_arrow_metadata);
@@ -85,7 +96,7 @@ impl CoalescedRead {
         Some(Self {
             decoder,
             ranges: due,
-            union,
+            windows,
             rows: usize::try_from(rows).ok()?,
         })
     }
@@ -93,19 +104,21 @@ impl CoalescedRead {
     pub(super) fn read(mut self, reader: &RangedReader) -> Result<RecordBatch, StorageError> {
         // The chosen union costs at most 64 KiB per active reader. Every
         // column slice borrows the same allocation until the decoder drops it.
-        let start = self.union.start;
-        let data = Bytes::from(reader.fetch(self.union, super::ParquetRangePath::Coalesced)?);
-        let parts = self
-            .ranges
-            .iter()
-            .map(|range| {
-                let first = usize::try_from(range.start - start)
-                    .expect("admitted ranges fit the bounded union");
-                let last = usize::try_from(range.end - start)
-                    .expect("admitted ranges fit the bounded union");
-                data.slice(first..last)
-            })
-            .collect();
+        let data = match self.windows.as_slice() {
+            [window] => vec![Bytes::from(
+                reader.fetch(window.clone(), super::ParquetRangePath::Coalesced)?,
+            )],
+            windows => reader.fetch_small_ranges(windows)?,
+        };
+        let mut parts = Vec::with_capacity(self.ranges.len());
+        let mut ranges = self.ranges.iter().peekable();
+        for (window, bytes) in self.windows.iter().zip(data) {
+            while let Some(range) = ranges.next_if(|range| range.end <= window.end) {
+                let start = (range.start - window.start) as usize;
+                let end = (range.end - window.start) as usize;
+                parts.push(bytes.slice(start..end));
+            }
+        }
         self.decoder
             .push_ranges(self.ranges, parts)
             .map_err(|e| StorageError::Decode(e.to_string()))?;

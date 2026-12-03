@@ -31,6 +31,7 @@ def main():
     name = "aggp_" + uuid4().hex[:8]
     table = f"iceberg.{ns}.events"
     item_table = f"iceberg.{ns}.item"
+    sales_table = f"iceberg.{ns}.sales"
     trino(f"CREATE SCHEMA iceberg.{ns}")
     trino(f"CREATE TABLE {table} (id bigint, grp varchar, amt double) "
           "WITH (format_version = 2)")
@@ -41,6 +42,11 @@ def main():
     trino(f"INSERT INTO {item_table} "
           "SELECT x, CAST(10.0 AS double), 'cat' || CAST(x % 2 AS varchar) "
           "FROM UNNEST(sequence(1, 100)) u(x)")
+    trino(f"CREATE TABLE {sales_table} (id bigint, item_id bigint, grp varchar, "
+          "amt decimal(9, 2)) WITH (format_version = 2)")
+    trino(f"INSERT INTO {sales_table} VALUES "
+          "(10, 1, 'A', 10.00), (11, 1, 'B', 30.00), (11, 1, 'B', 30.00), "
+          "(12, 1, 'X', 900.00), (13, 2, 'A', NULL), (14, NULL, 'B', 99.00), (15, 4, 'B', 500.00)")
     try:
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
@@ -56,6 +62,8 @@ def main():
                     OPTIONS (table '{ns}.events');
                 CREATE FOREIGN TABLE item (i_item_sk bigint, i_current_price double precision, i_category varchar) SERVER s
                     OPTIONS (table '{ns}.item');
+                CREATE FOREIGN TABLE sales (id bigint, item_id bigint, grp varchar, amt numeric(9, 2))
+                    SERVER s OPTIONS (table '{ns}.sales');
             """)
 
             def check_rows(query, want):
@@ -179,13 +187,44 @@ def main():
                           "j.i_category < i.i_category)")
             assert "SubPlan" in r, r
 
+            # q35: both date matches for A contribute to AVG. Duplicate sales
+            # remain duplicates, NULL amounts and absent groups reject the row.
+            q35 = """
+                SELECT s.id
+                FROM sales s, item i, events od
+                WHERE s.item_id = i.i_item_sk
+                  AND s.grp = od.grp
+                  AND od.id BETWEEN 1 AND 3
+                  AND s.amt > (SELECT 1.3 * avg(j.amt)
+                               FROM sales j, events d
+                               WHERE j.item_id = i.i_item_sk
+                                 AND j.grp = d.grp
+                                 AND j.id <> 15
+                                 AND d.id BETWEEN 1 AND 3)
+                ORDER BY s.id
+            """
+            check_plan(q35, expect_subplan=False)
+            baseline = sql(name, "SET lakehouse.agg_pullup = off; " + q35)
+            assert sql(name, q35) == baseline == "11\n11"
+
+            check_plan(q35.replace("1.3 * avg(j.amt)", "count(j.amt)"),
+                       expect_subplan=True)
+            check_plan(q35.replace("AND d.id BETWEEN 1 AND 3",
+                                   "AND d.id BETWEEN i.i_item_sk AND 3"),
+                       expect_subplan=True)
+            check_plan(q35.replace("AND d.id BETWEEN 1 AND 3",
+                                   "AND d.id BETWEEN 1 AND 3 AND random() < 1"),
+                       expect_subplan=True)
+
             print(json.dumps({"case": "agg-pullup",
                               "v2_pullup": True,
-                              "decline_controls": 5}), flush=True)
+                              "q35_bag": [11, 11],
+                              "decline_controls": 8}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
-        trino(f"DROP TABLE IF EXISTS {item_table}; DROP TABLE IF EXISTS {table}; "
+        trino(f"DROP TABLE IF EXISTS {sales_table}; DROP TABLE IF EXISTS {item_table}; "
+              f"DROP TABLE IF EXISTS {table}; "
               f"DROP SCHEMA iceberg.{ns}")
 
 

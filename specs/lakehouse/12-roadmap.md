@@ -2,6 +2,14 @@
 
 The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
 
+Reader performance work follows two paths. The PostgreSQL extension validates
+query rewrites before any cost-based selection, and the Rust reader qualifies
+physical I/O policies before exposing them to embedded hosts. A future ML
+selector depends on labeled execution telemetry and the L1 cost model.
+ProximaDB and Python adapter qualification depends on the owned-stream
+contract and can proceed independently of planner policy. [Dependency order
+and acceptance evidence](modules/README.md#reader-performance-and-planner-dependencies)
+
 The [current milestone status and estimates](20-foundation-audit.md) reconcile this roadmap with the merged runtime and qualification receipts.
 
 Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold. The current schedule states its staffing and access assumptions.

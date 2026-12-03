@@ -6,14 +6,19 @@
 
 ## 1. Where this stands
 
-At the pullup slice ([PROGRESS](PROGRESS.md) "Cost and expansion" track + the spec-19 row, landed in #104): q1 closed by the planner-hook rewrite (category A below); the matcher declines fail-safe everywhere else. q4/q6 timeouts are not category A and remain undiagnosed. Scans are M1 (projection pushdown only); row transport is tuple-per-row; receipts come from `scripts/perf/lakehouse_perf.py` (medians only, no per-phase resource attribution).
+The deterministic aggregate pullup covers the qualified q1, q6, and q35
+shapes. The q35 path uses the same extension planner code on the fork and
+stock PG19. The matcher validates an eligible rewrite before the application
+step. L1 and L2 selection are future work with separate evidence gates.
+[q35 planner receipt](#joined-input-extension-to-entry-1) ·
+[Current progress](PROGRESS.md#reader-and-planner-performance)
 
 ## 2. The taxonomy
 
 | # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |
 |---|---|---|---|---|
-| A | Correlated-agg SubPlan over a foreign-table CTE | q1 (fixed) | subplan evaluations ≈ outer rows × ctr rows; per-eval time ≈ CTE scan slice | planner pullup (landed): grouped subquery + INNER join, O(N+M) |
-| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, havingQual) | q4, q6 (suspected, unconfirmed) | same rescan signature on declined shapes | executor-side hashed/memoized EXPR SubPlans keyed on the correlation params — **volatile-bearing shapes stay declined with no remedy (memoization is semantics-changing there)**; non-volatile correlated EXPR subplans re-execute per row (uncorrelated ones already run once via InitPlan) |
+| A | Correlated aggregate SubPlan over a foreign input or CTE | q1, q6, and the joined-input q35 | SubPlan loops multiply scan work; join placement determines how many rows reach it | Deterministic pullup to a grouped input and INNER join for the qualified strict comparison |
+| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, HAVING) | Population under qualification | Repeated scans on declined shapes | Proposed keyed memoization for eligible nonvolatile shapes. Volatile shapes keep their evaluation semantics. |
 | C | Row-transport-bound | q2, q7; TPC-H q2/q7 canaries | remote scan fast, executor + client slow; high row count ÷ scan time | typed batch/chunk transport or deeper pushdown |
 | D | Overfetch | q9 (128 s), q5 | files examined = total files regardless of quals; no range-GET reduction | snapshot-stats pruning (per-file min/max), predicate pushdown past M1 |
 | E | Cardinality misestimate on foreign tables | latent everywhere | planner estimated rows vs actual rows divergence; bad join order in EXPLAIN | stats ingestion (composed per-file value_counts + sampling — Iceberg has no global NDV; see §4b), ANALYZE-grade |
@@ -195,10 +200,19 @@ Storage-op telemetry per scan (extends the #66 canary counters, recorded into qu
 1. `feat/spec-19-cbo-taxonomy` (this spec) — the contract.
 2. **Query-stats capture** (L0, branch `feat/telemetry-stats`): internal table + hooks + retention + flush/share/consent. Depends on: this spec. Blocks: everything below.
 3. **Physical stats collector** (L0): `table_stats`/`column_stats` tables + snapshot-scoped collection at first scan per snapshot. Depends on: 2 (persistence + consent machinery). Blocks: D-remedy (pruning), E-remedy (stats).
-4. **Full-sweep qualification with telemetry** — populates the taxonomy empirically (q4/q6 confirm/refute family B). Labeled sweep scope: ALL TPC-DS 99 + TPC-H 21 queries. Depends on: 2 (+3 for D/E labels). Blocks: 5.
-5. **Registry entry 2 — hashed EXPR SubPlans** (the family-B remedy): equivalence table (NULL-parity per operator), matcher, fixtures, q4/q6 receipts. Depends on: 4 confirming family B's scope. Blocks: 6 (the L1 variant choice needs both variants to exist).
+4. **Full-sweep qualification with telemetry** identifies the queries that retain a correlated SubPlan and records their dominant signatures. Label every TPC-DS 99 and TPC-H 21 query. Depends on 2, with 3 required for D/E labels. Supplies the evidence for 5.
+5. **Registry entry 2 — hashed EXPR SubPlans** requires confirmed family-B shapes from 4, an equivalence table with NULL parity per operator, a matcher, and fixtures. Entry 2 supplies a variant for L1 selection on verified family-B shapes.
 6. **L1 parametric model** — depends on: 4's dataset + 5's second variant. Blocks: 7.
 7. **L2 ONNX selector** — depends on: 6's residuals justifying it (§3 rule 3).
+
+Entry 1 already offers a validated rewrite and an ordinary-plan control for
+q1, q6 and q35. Use the match's shape and remedy identity alongside CTE
+statistics, foreign cardinality and labeled execution telemetry when
+qualifying selection. Record physical reader policies with the training
+outcomes. Range overlap changes the cost of delivering an admitted scan.
+It supplies measurement context for the selector while the registry supplies
+the proof of SQL equivalence. [Cross-module dependency
+order](modules/README.md#reader-performance-and-planner-dependencies)
 
 ## 5. Remedy registry (L1)
 
@@ -212,6 +226,48 @@ Each entry: matcher (deterministic, fail-safe declines), rewrite (equivalence pr
 - **Branch types may differ** (real schemas mix double precision and numeric money columns): each branch contributes its own native Aggref clone; column metadata comes from the UNION's resolved type in `ctecoltypes`, and branches not implicitly coercible to it decline. Clones are never shared across branches — a foreign branch's Aggref carries Vars over the wrong base relation.
 - **Pre-mutation contract (binding)**: every decline is decided in a validation pass BEFORE the first mutation; mid-mutation declines are internal errors, never reachable. The sweep covers HAVING, fromlist JoinExpr ON quals, SubLink subselect interiors (expression walkers do not descend into a SubLink's Query), and whole-row references to the CTE — any ref column (aggregate, discriminator, or whole-row) in those positions declines the whole rewrite.
 - Declines keep the ordinary plan (fail-safe); DEBUG1 receipts name every decline reason so a silent decline cannot pass review or the fixture. Fixture: `src/test/lakehouse/fixtures/q4-pivot-check.py` (oracle A/B with the gate, DEBUG receipt assert, decline-preservation cases, mixed branch types, and round-8 regression cases: non-trailing groupexpr, HAVING/ON/SubLink/whole-row uses).
+
+### Joined-input extension to entry 1
+
+TPC-DS q35 has a scalar aggregate in a top-level WHERE conjunct. The
+planned Join Filter can evaluate it before the outer date restriction.
+The extension's matcher accepts the q35 form of a strict numeric comparison,
+a scaled numeric AVG over two foreign inputs, local comparison conjuncts,
+and one integer equality connecting the inner group key to an outer
+fromlist member. The grouped input keeps the original FROM relations,
+permissions and local predicates. Duplicate join matches still contribute
+to AVG. Empty groups, NULL correlation keys and all-NULL amounts reject
+the original comparison and the rewritten predicate. The join attaches at
+the outer key's own fromlist member. Explicit outer-join ON cases require
+separate proof.
+
+The PostgreSQL adapter in `agg_pullup.c` validates a candidate before
+applying it. The decision point receives the original query and a validated
+match in the planner's memory context. The candidate can supply the remedy
+identity and supported shape to a future selector. Cost and telemetry may
+choose to apply it or keep the ordinary plan. They cannot bypass its match.
+Keep CTE statistics, cardinality inputs and execution receipts in their
+existing collectors. Python and ProximaDB consume the shared physical reader
+through the owned-batch seam and use their host's planner. [Embedded reader
+contract](modules/02d-embedded-published-reader.md)
+
+The fork uses its existing `lakehouse.agg_pullup` default. The stock PG19
+extension uses the same entry point with opt-in `lakehouse.agg_pullup=on`.
+Load the extension library before planning queries in a benchmark backend.
+
+On the SF1 LAN fixture, q35 returned `16752.74` with the matcher enabled and
+with it disabled under the date-first control. The grouped aggregate
+executed once. The enabled fork run took 4.49 s, 15 HEADs and 248 range GETs
+(17,770,273 bytes). The date-first correlated fork control used 111 HEADs
+and 1,944 range GETs (150,516,417 bytes). These are single-sample results
+with AUTO growth on the same local server and dataset. The disabled arm
+used explicit join order and session planner settings to reach the
+17-loop reference shape. The stock PG19 extension returned the same value
+in 4.60 s. The planner regression fixture compares duplicate bags and
+covers NULL amounts, missing groups and unsupported correlation.
+[Attribution control](21-cache-performance-plan.md#q35-plan-attribution) ·
+[Planner fixture](../../src/test/lakehouse/fixtures/agg-pullup-check.py)
+
 
 ## 6. The cost-model ladder
 
@@ -362,7 +418,7 @@ remains SeaweedFS until the compose-swap slice lands.
 |---|---|
 | Telemetry | `--telemetry` run over the full labeled sweep produces a complete dataset; per-SubPlan counters reproduce the q1 signature (mechanics note: this needs one throwaway scratch build of the instrumentation against a pre-#104 tree — a RULES-compliant local measurement, never a cherry-pick onto a living branch) |
 | Taxonomy | every timed query carries a family label; composite queries recorded; unknown-signature queries explicitly listed |
-| Registry | entry 2 (hashed subplan) merged with its equivalence table + fixture, red→green, q4/q6 receipts |
+| Registry | entry 2 (hashed subplan) merged with its equivalence table, red→green fixture and receipts for verified family-B shapes |
 | L1 | fitted coefficients published in the spec; leave-one-query-out validation on the sweep; wrong-variant rate < 10% |
 | L2 | ladder receipts published (every level: measured p99 within its budget per §6.4 rules 1 and 3 + wrong-variant rate vs incumbent); model-vs-L1 agreement report; fault-injection fixture covers load failure AND runtime garbage (NaN/Inf, out-of-range class, argmax tie) each falling back to L1; **an equivalence-under-either-choice fixture runs the same statement under the selected and the non-selected proven-equivalent variant and asserts identical rows** (the north-star claim, tested) |
 

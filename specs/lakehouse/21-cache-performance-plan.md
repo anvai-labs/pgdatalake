@@ -16,6 +16,29 @@ Evidence: dataserver3 SF1 A/B receipts below (branch `feat/origin-stats`
 
 ## 1. Context and evidence
 
+### q35 plan attribution
+
+The SF1 cross-rig comparison measured 53,727 completed range GETs at a
+2,400 s timeout on `0c1c4157cfd` and 1,944 GETs on the
+`2773933c05a` reference. Both revisions contain #128. The original
+plans placed the correlated aggregate at the sales/item join. The ds3
+plan applied the date restriction first. The local plan applied it later,
+allowing more candidates to reach the SubPlan. The local foreign tables
+lacked column statistics. On the pg_duckdb arm the two placements had
+689 and 17 candidate rows respectively. The timed-out arm supplied a
+partial I/O count.
+
+Forcing date-first order on the newer binary reproduced the reference's
+1,944 GETs, 150,516,417 bytes and 111 HEADs. The inner scan ran 17 times
+with zero block-cache hits. This control attributes the observed
+amplification to plan placement. The grouped rewrite addresses the
+correlated work in the PostgreSQL extension and the per-handle cache
+authorization contract still governs every remote open. Record full
+EXPLAIN, actual loops, effective settings, pins and I/O before comparing
+reader versions. [Planner result](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) ·
+[ds3 sweep receipt](modules/fixtures/ds3-growth-arms-receipts.json) ·
+[Independent physical range policy](modules/02c-parquet-range-delivery.md#bounded-range-overlap)
+
 ### 1.1 What the q1–q10 executions showed
 
 All receipts from dataserver3 (32c Xeon E5-2630L v3, 30Gi, rotational

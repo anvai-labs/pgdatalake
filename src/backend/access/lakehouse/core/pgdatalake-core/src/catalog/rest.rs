@@ -503,16 +503,29 @@ impl RestCatalog {
             use std::fmt::Write as _;
             let _ = write!(url, "?warehouse={}", urlencoding::encode(w));
         }
-        let resp = self
-            .inner
-            .get(&url)
-            .bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            )
-            .send()
-            .map_err(|e| RestError::Http(e.to_string()))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let token = self
+            .tokens
+            .token()
+            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        let send = || {
+            self.inner
+                .get(&url)
+                .bearer_auth(&token)
+                .timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .send()
+        };
+        let resp = match send() {
+            Err(error)
+                if error.is_connect()
+                    && !error.is_timeout()
+                    && std::time::Instant::now() < deadline =>
+            {
+                send()
+            }
+            result => result,
+        }
+        .map_err(|error| RestError::Http(error.without_url().to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(RestError::Http(format!(
