@@ -5,12 +5,13 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pinned_receipt import (
     TPCDS_IO_TABLES,
     TPCDS_TABLES,
     collect_pullup_samples,
+    collect_pullup_statistics,
     compare_result,
     load_oracle,
     result_digest,
@@ -129,10 +130,28 @@ class PinnedReceiptTest(unittest.TestCase):
                     run_pinned(fail_connect, args, ["query1"], RuntimeError)
                 self.assertEqual(output.read_text(), written)
 
+    def test_q35_records_local_statistics_coverage_including_missing_estimates(self):
+        cur = Mock()
+        observations = [("catalog_sales", -1.0, 0, name, False, None, None, None)
+                        for name in ("cs_ext_discount_amt", "cs_item_sk", "cs_sold_date_sk")]
+        observations += [("date_dim", 2.0, 1, name, True, -1.0, 0.0, width)
+                         for name, width in (("d_date", 4), ("d_date_sk", 8))]
+        observations += [("item", 1.0, 1, name, True, -1.0, 0.0, 8)
+                         for name in ("i_item_sk", "i_manufact_id")]
+        cur.fetchall.return_value = observations
+        result = collect_pullup_statistics(cur, "bench")
+        self.assertEqual(result["catalog_sales"]["reltuples"], -1)
+        self.assertFalse(result["catalog_sales"]["columns"]["cs_item_sk"]["visible"])
+        self.assertEqual(result["date_dim"]["columns"]["d_date"]["n_distinct"], -1)
+        cur.fetchall.return_value = observations[:-1]
+        with self.assertRaisesRegex(ValueError, "item: missing columns"):
+            collect_pullup_statistics(cur, "bench")
+
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
-            def __init__(self, same_plan=False):
+            def __init__(self, same_plan=False, late_mismatch=False):
                 self.same_plan = same_plan
+                self.late_mismatch = late_mismatch
                 self.mode = None
                 self.modes = []
                 self.origin_resets = 0
@@ -148,8 +167,11 @@ class PinnedReceiptTest(unittest.TestCase):
             def fetchone(self):
                 if self.query.startswith("EXPLAIN"):
                     plan = (self.mode if not self.same_plan else "off")
-                    node = {"Alias": "agg_pullup"} if plan == "on" else {
-                        "Parent Relationship": "SubPlan"}
+                    if self.late_mismatch and "ANALYZE" in self.query and self.mode == "on":
+                        plan = "off"
+                    node = {"Node Type": "Aggregate", "Group Key": ["catalog_sales_1.cs_item_sk"]}
+                    if plan == "off":
+                        node = {"Node Type": "Aggregate", "Parent Relationship": "SubPlan"}
                     return ([{"Plan": {"Plans": [node]}}],)
                 if "pg_backend_pid()" in self.query:
                     return (42, self.mode)
@@ -183,6 +205,17 @@ class PinnedReceiptTest(unittest.TestCase):
             self.assertEqual(record["origin_counters"], "unavailable")
             self.assertEqual(cur.origin_resets, 0)
             self.assertNotIn("origin", record["arms"]["off"]["samples"][0])
+
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
+            record = {}
+            with self.assertRaisesRegex(ValueError, "expected the grouped aggregate"):
+                collect_pullup_samples(Cursor(late_mismatch=True), "SELECT 1", {}, 5, False,
+                                       record, capture_origin=False)
+            self.assertEqual(record["status"], "FAIL")
+            self.assertEqual(len(record["arms"]["off"]["samples"]), 5)
+            self.assertNotIn("summary", record["arms"]["off"])
+            self.assertNotIn("summary", record["arms"]["on"])
+            self.assertIn("analyzed_plan", record["arms"]["on"])
 
         with patch("pinned_receipt.attempt", side_effect=[sample, {"status": "RESULT_MISMATCH"}]):
             record = {}
