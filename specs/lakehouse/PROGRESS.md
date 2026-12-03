@@ -14,7 +14,11 @@ at Lakekeeper pin `5755893204298342355`. Enabling row filtering reduced the
 executor's rejected rows from four to zero; the second query returned two
 copies of score 20 (sequence 2 and 3) in both modes. The raw Rust control
 observed candidate counts 0 then 2 then EOF. This qualifies the tested
-serial read path. Next are E2 fallible decode and E3 authorized, owned batches. Q can build
+serial read path. E2 routes both Rust cursor advances through a fallible source. Tests distinguish
+a delivered prefix from a later codec or provider failure and exercise repeated
+terminal pulls. See the [decoder results and remaining error-mapping gate](modules/02d-embedded-published-reader.md#fallible-decoder-and-host-error-mapping).
+Next is E3 admission and owned batches, beginning with typed read errors at the
+storage boundary. Q can build
 the [shared vector](modules/fixtures/embedded-reader-v1.json) in parallel.
 Python and downstream Rust host smokes, new managed wiring and cross-host
 performance evidence remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)
