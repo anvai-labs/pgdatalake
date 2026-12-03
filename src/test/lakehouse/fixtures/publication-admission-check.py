@@ -121,7 +121,9 @@ def check_old_attempt(db, op, authority, remote, digest, snapshot, proposal):
 
 def setup(db):
     sql(db, f"""
-        CREATE EXTENSION lakehouse;
+        -- Pinned: drill asserts the 1.6 baseline before walking pinned steps
+        -- (default_version now tracks the chain top).
+        CREATE EXTENSION lakehouse VERSION '1.6';
         CREATE TABLE legacy_src (id bigint);
         CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw
             OPTIONS (endpoint '{CATALOG}', warehouse 'fixture', s3_endpoint '{OBJECTS}');

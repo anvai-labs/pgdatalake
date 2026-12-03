@@ -31,7 +31,7 @@ def wait_for_worker(db, active):
 
 
 def check(db, role, baseline, restart_fixture):
-    sql(db, "CREATE EXTENSION lakehouse;")
+    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6';")
     assert sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "1.6"
     assert sql(db, f"SELECT count(*) FROM pg_stat_activity WHERE backend_type = '{WORKER_TYPE}'") == "0"
     sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.10';")
