@@ -589,5 +589,20 @@
         }
       }
     ]
+  },
+  "provider_provenance": {
+    "observed": "Post-run inspection on the benchmark host, 2026-12-03 UTC. Both containers had started before the samples and had restart count zero. The timed trials did not capture provider image digests or a service-route attestation.",
+    "garage": {
+      "image": "dxflrs/garage:v1.1.0",
+      "local_image_id": "sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26",
+      "started_at": "2026-11-26T17:04:35.542257535Z",
+      "repo_digest": "dxflrs/garage@sha256:fdb8272fcbe643eef830ee17874d5d4ed623a86501f1acbac8012583113b1c26"
+    },
+    "catalog": {
+      "image": "quay.io/lakekeeper/catalog:latest-main",
+      "local_image_id": "sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed",
+      "started_at": "2026-11-25T23:48:18.807542373Z",
+      "repo_digest": "quay.io/lakekeeper/catalog@sha256:2512eb398e30289b42259d9d24971a109619bd762ecb21b22c1d667d9e4bf0ed"
+    }
   }
 }

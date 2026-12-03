@@ -38,6 +38,21 @@ def footer(*columns, group_rows=1024, group_count=1):
                   schema=schema, serialized_size=100)
 
 
+def footer_with_empty_group(dictionary):
+    metadata = footer(column("a", 4, 10), column("b", 14, 8), group_rows=3, group_count=2)
+    metadata.num_rows = 3
+    empty = metadata.row_group(0)
+    empty.num_rows = 0
+    for index in range(empty.num_columns):
+        chunk = empty.column(index)
+        chunk.num_values = 0
+        chunk.data_page_offset = 0
+        if not dictionary:
+            chunk.dictionary_page_offset = None
+            chunk.total_compressed_size = 0
+    return metadata
+
+
 class FakeTable:
     def __init__(self, *footers):
         self.metadata = Record(table_uuid=UUID)
@@ -102,6 +117,64 @@ class CoalescingGeometryTest(unittest.TestCase):
                          ["file_has_multiple_row_groups", "group_outside_row_cap",
                           "projection_exceeds_compressed_byte_cap"])
         self.assertEqual(geometry["projection_totals"][0]["static_candidate_groups"], 0)
+
+    def test_empty_row_group_preserves_layout_without_projected_io(self):
+        for dictionary in (False, True):
+            with self.subTest(dictionary=dictionary):
+                table = FakeTable(footer_with_empty_group(dictionary))
+                geometry = collect(table, [("a", "b"), ("b",)])
+                empty, nonempty = geometry["files"][0]["groups"]
+                self.assertEqual((empty["rows"], nonempty["rows"]), (0, 3))
+                for c in empty["columns"]:
+                    self.assertIsNone(c["range_start"])
+                    self.assertIsNone(c["range_end_exclusive"])
+                for projection in empty["projections"]:
+                    self.assertEqual(projection["projected_bytes"], 0)
+                    self.assertEqual(projection["minimum_zero_gap_intervals"], 0)
+                    self.assertEqual(projection["zero_gap_edges"], 0)
+                    self.assertEqual(projection["gaps_bytes"], [])
+                    self.assertIn("group_outside_row_cap", projection["current_coalescer_static_disqualifiers"])
+                totals = geometry["projection_totals"][0]
+                self.assertEqual(totals, {"columns": ["a", "b"], "projected_bytes": 18,
+                                          "minimum_zero_gap_intervals": 1, "zero_gap_edges": 1,
+                                          "static_candidate_groups": 0})
+                self.assertIn("file_has_multiple_row_groups",
+                              nonempty["projections"][0]["current_coalescer_static_disqualifiers"])
+                empty["projections"][0]["minimum_zero_gap_intervals"] = 99
+                replayed_empty = analyze_geometry(geometry)["files"][0]["groups"][0]
+                self.assertEqual(replayed_empty["projections"][0]["minimum_zero_gap_intervals"], 0)
+
+    def test_empty_group_does_not_bypass_live_page_location_checks(self):
+        metadata = footer_with_empty_group(True)
+        metadata.row_group(1).column(0).data_page_offset = 0
+        with self.assertRaisesRegex(GeometryError, "invalid Parquet page offset"):
+            collect(FakeTable(metadata))
+        metadata = footer_with_empty_group(True)
+        metadata.row_group(0).column(0).dictionary_page_offset = 80_004
+        with self.assertRaisesRegex(GeometryError, "overlapping Parquet column chunk ranges"):
+            collect(FakeTable(metadata))
+        metadata = footer_with_empty_group(False)
+        metadata.row_group(0).column(0).num_values = 1
+        with self.assertRaisesRegex(GeometryError, "empty Parquet row group contains values"):
+            collect(FakeTable(metadata))
+
+    def test_empty_group_replay_rejects_fraudulent_ranges_and_missing_columns(self):
+        expected = collect(FakeTable(footer_with_empty_group(True)))
+        receipt = json.loads(json.dumps(expected))
+        empty, _ = receipt["files"][0]["groups"]
+        empty["columns"][0].update(range_start=4, range_end_exclusive=14)
+        with self.assertRaisesRegex(GeometryError, "empty Parquet row group"):
+            analyze_geometry(receipt)
+        receipt = json.loads(json.dumps(expected))
+        empty, _ = receipt["files"][0]["groups"]
+        empty["columns"].pop()
+        with self.assertRaisesRegex(GeometryError, "projected physical column not found"):
+            analyze_geometry(receipt)
+        receipt = json.loads(json.dumps(expected))
+        _, nonempty = receipt["files"][0]["groups"]
+        nonempty["columns"][0].update(range_start=None, range_end_exclusive=None)
+        with self.assertRaisesRegex(GeometryError, "invalid Parquet column chunk range"):
+            analyze_geometry(receipt)
 
     def test_refuses_missing_nested_and_ambiguous_physical_names(self):
         for metadata, message in (

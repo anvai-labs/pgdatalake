@@ -75,6 +75,27 @@ def _checked_ranges(columns, file_end):
     return ordered
 
 
+def _column_extent(chunk, rows, data_end):
+    data_offset = chunk.data_page_offset
+    dictionary_offset = chunk.dictionary_page_offset
+    size = chunk.total_compressed_size
+    if (type(data_offset) is not int or type(size) is not int or size < 0
+            or (dictionary_offset is not None and type(dictionary_offset) is not int)):
+        raise GeometryError("invalid Parquet page offset or compressed size")
+    if rows == 0:
+        if type(chunk.num_values) is not int or chunk.num_values != 0:
+            raise GeometryError("empty Parquet row group contains values")
+        if dictionary_offset is None and size == 0 and (data_offset == 0 or 4 <= data_offset <= data_end):
+            return None
+    start = data_offset if dictionary_offset is None else dictionary_offset
+    end = start + size
+    # An empty group can have a dictionary page and no data page.
+    dictionary_only = rows == 0 and data_offset == 0 and dictionary_offset is not None
+    if not dictionary_only and not start <= data_offset < end:
+        raise GeometryError("invalid Parquet page offset")
+    return {"range_start": start, "range_end_exclusive": end}
+
+
 def _capture_footer(footer, data_file, data_end, selected):
     schema = [footer.schema.column(i) for i in range(footer.num_columns)]
     names = [leaf.name for leaf in schema]
@@ -89,6 +110,9 @@ def _capture_footer(footer, data_file, data_end, selected):
     extents = []
     for group_index in range(footer.num_row_groups):
         group = footer.row_group(group_index)
+        rows = group.num_rows
+        if type(rows) is not int or rows < 0:
+            raise GeometryError("invalid Parquet row group count")
         if group.num_columns != len(names):
             raise GeometryError("inconsistent Parquet column counts")
         columns = []
@@ -96,25 +120,23 @@ def _capture_footer(footer, data_file, data_end, selected):
             chunk = group.column(index)
             if chunk.path_in_schema != name or chunk.file_path:
                 raise GeometryError("unexpected column location in Parquet row group")
-            data_offset = chunk.data_page_offset
-            dictionary_offset = chunk.dictionary_page_offset
-            start = data_offset if dictionary_offset is None else dictionary_offset
-            end = start + chunk.total_compressed_size
-            if not start <= data_offset < end:
-                raise GeometryError("invalid Parquet page offset")
+            extent = _column_extent(chunk, rows, data_end)
+            if extent is not None:
+                extents.append(extent)
+            # Keep schema and index information even when no data bytes are due.
+            demand = extent if rows else {"range_start": None, "range_end_exclusive": None}
             try:
                 legacy_index = chunk.has_index_page
             except (AttributeError, NotImplementedError):
                 legacy_index = None
-            columns.append({"name": name, "range_start": start, "range_end_exclusive": end,
+            columns.append({"name": name, **demand,
                             "offset_index": chunk.has_offset_index,
                             "column_index": chunk.has_column_index,
                             "legacy_index_page": legacy_index})
-        extents.extend(columns)
         legacy_indexes = {column["legacy_index_page"] for column in columns}
         legacy_status = ("present" if True in legacy_indexes else
                          "unknown" if None in legacy_indexes else "absent")
-        groups.append({"rows": group.num_rows, "legacy_index_pages": legacy_status,
+        groups.append({"rows": rows, "legacy_index_pages": legacy_status,
                        "columns": [column for column in columns if column["name"] in selected]})
     _checked_ranges(extents, data_end)
     if footer.num_rows != data_file.record_count:
@@ -198,11 +220,12 @@ def _projection_geometry(columns, projection, reasons):
     selected = [column for column in columns if column["name"] in projection]
     if len(selected) != len(projection):
         raise GeometryError("projected physical column not found in Parquet geometry")
+    ranges = [column for column in selected if column["range_start"] is not None]
     gaps = [right["range_start"] - left["range_end_exclusive"]
-            for left, right in zip(selected, selected[1:])]
-    projected_bytes = sum(c["range_end_exclusive"] - c["range_start"] for c in selected)
+            for left, right in zip(ranges, ranges[1:])]
+    projected_bytes = sum(c["range_end_exclusive"] - c["range_start"] for c in ranges)
     disqualifiers = list(reasons)
-    if len(selected) < 2:
+    if len(ranges) < 2:
         disqualifiers.append("fewer_than_two_projected_chunks")
     if any(gaps):
         disqualifiers.append("projection_has_gap")
@@ -210,7 +233,7 @@ def _projection_geometry(columns, projection, reasons):
         disqualifiers.append("projection_exceeds_compressed_byte_cap")
     return {"columns": [c["name"] for c in selected], "gaps_bytes": gaps,
             "projected_bytes": projected_bytes, "zero_gap_edges": gaps.count(0),
-            "minimum_zero_gap_intervals": 1 + sum(gap > 0 for gap in gaps),
+            "minimum_zero_gap_intervals": 1 + sum(gap > 0 for gap in gaps) if ranges else 0,
             "current_coalescer_static_disqualifiers": disqualifiers}
 
 
@@ -250,8 +273,13 @@ def analyze_geometry(receipt):
                 for column in group["columns"]
             ]
             _projections([[column["name"] for column in columns]])
-            columns = _checked_ranges(columns, data_end)
-            extents.extend(columns)
+            if rows == 0:
+                if any(c["range_start"] is not None or c["range_end_exclusive"] is not None
+                       for c in columns):
+                    raise GeometryError("empty Parquet row group cannot have projected chunk ranges")
+            else:
+                columns = _checked_ranges(columns, data_end)
+                extents.extend(columns)
             reasons = []
             if len(groups) != 1:
                 reasons.append("file_has_multiple_row_groups")

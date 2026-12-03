@@ -38,9 +38,27 @@ class ReadPolicyPreferenceTest(unittest.TestCase):
         self.assertEqual(self.choose(-1, max_latency_seconds=10).candidate, self.baseline)
         self.assertIsNone(self.choose(1, max_cost_per_execution=70, max_latency_seconds=10))
 
+    def test_hard_cap_excludes_overflowing_ratios_before_scoring(self):
+        baseline = Candidate("baseline", 1, 1e-307, USD)
+        over_budget = Candidate("expensive", 2, 100, USD)
+        for preference in (-1, 0, 1):
+            with self.subTest(preference=preference):
+                pick = self.choose(preference, [baseline, over_budget], max_cost_per_execution=1)
+                self.assertEqual(pick.candidate, baseline)
+
     def test_pareto_filter_removes_dominated_baseline_even_on_weighted_tie(self):
         improved = Candidate("improved", 10, 70, S3_ATTEMPTS)
         self.assertEqual(self.choose(1, [improved, self.baseline]).candidate, improved)
+
+    def test_endpoint_honors_one_unit_improvement(self):
+        magnitude = 10**15
+        baseline = Candidate("baseline", magnitude, magnitude + 1, S3_ATTEMPTS)
+        cheap = Candidate("cheap", magnitude + 1, magnitude, S3_ATTEMPTS)
+        slower = Candidate("baseline", magnitude + 1, magnitude, S3_ATTEMPTS)
+        fast = Candidate("fast", magnitude, magnitude + 1, S3_ATTEMPTS)
+        for preference, reference, rival in ((-1, baseline, cheap), (1, slower, fast)):
+            with self.subTest(preference=preference):
+                self.assertEqual(self.choose(preference, [reference, rival]).candidate, rival)
 
     def test_window_growth_wins_each_measured_comparison(self):
         for name, _, points in load_workloads(FIXTURES):

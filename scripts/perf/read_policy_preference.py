@@ -80,14 +80,14 @@ def select_policy(candidates, *, baseline, preference, max_latency_seconds=None,
     for candidate in by_name.values():
         if candidate.cost_unit != reference.cost_unit:
             raise ValueError("all candidates must use the baseline cost unit")
-        cost_ratio = _number(candidate.cost_per_execution / reference.cost_per_execution,
-                             f"{candidate.name} cost ratio")
-        latency_ratio = _number(candidate.latency_seconds / reference.latency_seconds,
-                                f"{candidate.name} latency ratio")
         if max_latency_seconds is not None and candidate.latency_seconds > max_latency_seconds:
             continue
         if max_cost_per_execution is not None and candidate.cost_per_execution > max_cost_per_execution:
             continue
+        cost_ratio = _number(candidate.cost_per_execution / reference.cost_per_execution,
+                             f"{candidate.name} cost ratio")
+        latency_ratio = _number(candidate.latency_seconds / reference.latency_seconds,
+                                f"{candidate.name} latency ratio")
         score = _number(cost_weight * cost_ratio + latency_weight * latency_ratio, f"{candidate.name} score")
         feasible.append(Decision(candidate, cost_ratio, latency_ratio, score))
 
@@ -103,11 +103,18 @@ def select_policy(candidates, *, baseline, preference, max_latency_seconds=None,
 
     if not frontier:
         return None
-    best = min(frontier, key=lambda decision: (decision.score, decision.candidate.name))
-    # Give the known baseline precedence when score rounding creates a near tie.
-    return next((decision for decision in frontier
-                 if decision.candidate.name == baseline
-                 and math.isclose(decision.score, best.score, rel_tol=1e-12)), best)
+    def rank(decision):
+        candidate = decision.candidate
+        if preference == -1:
+            objective = candidate.cost_per_execution
+        elif preference == 1:
+            objective = candidate.latency_seconds
+        else:
+            objective = decision.score
+        return objective, candidate.name != baseline, candidate.name
+
+    return min(frontier, key=rank)
+
 
 
 @dataclass(frozen=True)

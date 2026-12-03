@@ -689,7 +689,10 @@ same pins used the original five-CASE SQL, canonical numeric types and the
 independent heap digest `54dacef2c4f1…`. Values below are successful logical
 range reads and client seconds. Each cell has one sample. All six read
 85,781,225 range bytes. The installed package digest is recorded, its
-source SHA was unavailable. No feature default changes from these timings.
+source SHA was unavailable. Post-run inspection identified Garage v1.1.0 and
+a Lakekeeper image by local SHA-256; both containers predated the trials.
+The timed recorder did not attest the upstream image. These results qualify
+the observed workload and installation.
 [Per-sample settings, counters and phase timings](modules/fixtures/sf1-q9-range-receipt.json)
 
 | Cache | Both off | Coalescing only | Window growth only |
