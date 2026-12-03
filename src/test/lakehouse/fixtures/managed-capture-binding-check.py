@@ -189,7 +189,10 @@ def check_cow_cutover(db, requests, catalog_replies):
 
 def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, restart_dir):
     sql(db, f"""
-        CREATE EXTENSION lakehouse;
+        -- Pinned: this drill asserts the pre-adapter baseline is 1.6 and
+        -- that the capture adapter moves it to 1.7 (default_version now
+        -- tracks the chain top, so a plain CREATE lands on 1.27).
+        CREATE EXTENSION lakehouse VERSION '1.6';
         CREATE SCHEMA capture_fixture;
         CREATE SERVER capture_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'fixture', s3_endpoint '{endpoint}');
