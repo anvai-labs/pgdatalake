@@ -33,7 +33,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.27
+ 1.28
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects

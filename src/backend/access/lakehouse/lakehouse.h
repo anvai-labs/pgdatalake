@@ -61,5 +61,8 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 												   bool (*read_interrupt) (void));
 
 extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest);
+extern int64 lakehouse_count_pinned_scan_excluding(ScanSession *session,
+												   uint64 excluded_task,
+												   uint64 excluded_position);
 
 #endif							/* LAKEHOUSE_H */
