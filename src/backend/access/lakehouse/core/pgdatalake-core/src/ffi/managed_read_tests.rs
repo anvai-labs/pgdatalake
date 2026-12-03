@@ -17,6 +17,8 @@ enum Case {
     ChangedCurrentSchema,
     EvolvedSchema,
     MissingSchemaDefinition,
+    MissingSchemaId,
+    MissingSpecFields,
     DuplicateSchema,
     SiblingPin,
     Partitioned,
@@ -118,6 +120,23 @@ fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
                 metadata["default-spec-id"] = json!(spec);
                 metadata["partition-specs"] = json!([{"spec-id": spec, "fields": fields}]);
             }
+        }
+        match case {
+            Case::MissingSchemaId => {
+                metadata["schemas"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("schema-id");
+                metadata["current-schema-id"] = json!(0);
+                metadata["snapshots"][0]["schema-id"] = json!(0);
+            }
+            Case::MissingSpecFields => {
+                metadata["partition-specs"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("fields");
+            }
+            _ => {}
         }
         let metadata = metadata.to_string();
         let range = format!("bytes 0-{}/{}", metadata.len() - 1, metadata.len());
@@ -292,6 +311,34 @@ fn v3_anchor_requires_an_exact_main_stable_schema_and_enrolled_unpartitioned_spe
         assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn missing_schema_id_or_partition_fields_cannot_certify_a_v3_anchor() {
+    let mut observations = Vec::new();
+    for case in [Case::MissingSchemaId, Case::MissingSpecFields] {
+        let (endpoint, worker) = provider(case, true);
+        let mut req = request(&endpoint);
+        if matches!(case, Case::MissingSchemaId) {
+            req.enrolled_schema_id = 0;
+        }
+        let mut status = PgDatalakeReadStatus::ReadOk;
+        let mut owner = unsafe {
+            pg_datalake_managed_read_observe(
+                &raw const req,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        observations.push((owner.is_null(), status));
+        unsafe { pg_datalake_managed_read_observation_drop(&raw mut owner) };
+        worker.join().unwrap();
+    }
+    assert_eq!(
+        observations,
+        [(true, PgDatalakeReadStatus::ReadUnavailable); 2]
+    );
 }
 
 #[test]

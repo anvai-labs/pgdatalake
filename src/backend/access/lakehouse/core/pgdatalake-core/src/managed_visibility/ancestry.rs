@@ -62,10 +62,14 @@ impl<'a> ManagedAncestry<'a> {
             .refs
             .get(&scope.ref_name)
             .ok_or(ManagedReadError::AncestryUnavailable)?;
+        let head_in_profile = match metadata.format_version {
+            FormatVersion::V2 => true,
+            FormatVersion::V3 => main.snapshot_id == anchor,
+        };
         if main.kind != "branch"
             || main.snapshot_id <= 0
             || metadata.current_snapshot_id != Some(main.snapshot_id)
-            || (metadata.format_version == FormatVersion::V3 && main.snapshot_id != anchor)
+            || !head_in_profile
         {
             return Err(ManagedReadError::InvalidProof);
         }

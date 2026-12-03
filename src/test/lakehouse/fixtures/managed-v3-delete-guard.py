@@ -150,6 +150,19 @@ def exercise(db, reader, directory, anchor):
         objects[missing] = saved
         managed("DELETE FROM managed WHERE score = 20", error="0A000")
 
+        # Enrollment zero and a genuinely unpartitioned table are both
+        # common. The wire declaration must distinguish them from absence.
+        good_metadata = objects[path]
+        for container, member in (("schemas", "schema-id"), ("partition-specs", "fields")):
+            malformed = json.loads(good_metadata)
+            del malformed[container][0][member]
+            objects[path] = json.dumps(malformed).encode()
+            for statement in ("SELECT score FROM managed LIMIT 1", count_query):
+                mark = len(calls)
+                managed(statement, error="0A000")
+                assert calls[mark:] == [("GET", route), ("GET", path)], calls[mark:]
+        objects[path] = good_metadata
+
         # The enrollment admits exactly the observed main anchor in this profile.
         objects[path] = child_metadata if anchor == V3_PARENT else parent_metadata
         mark = len(calls)
@@ -181,6 +194,8 @@ def exercise(db, reader, directory, anchor):
         assert not writes, writes
         print(json.dumps({"case": "bound-v3-read-anchor", "anchor": anchor,
                           "managed_and_fdw_rows": rows, "count": len(rows), "count_catalog_gets": 1,
+                          "missing_schema_id_or_spec_fields_sqlstate": "0A000",
+                          "missing_required_parquet_count_sqlstate": "58030",
                           "delete_sqlstate": "0A000", "moved_anchor_sqlstate": "0A000",
                           "cursor_count_before_concurrent_append": len(rows),
                           "visible_append_sqlstate": "55000", "origin_writes": len(writes),
