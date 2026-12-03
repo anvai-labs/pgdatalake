@@ -11,6 +11,7 @@ from unittest.mock import patch
 from pinned_receipt import (
     TPCDS_IO_TABLES,
     TPCDS_TABLES,
+    collect_pullup_samples,
     compare_result,
     load_oracle,
     result_digest,
@@ -175,6 +176,68 @@ class PinnedReceiptTest(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     run_pinned(fail_connect, args, ["query1"], RuntimeError)
                 self.assertEqual(output.read_text(), written)
+
+    def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
+        class Cursor:
+            def __init__(self, same_plan=False):
+                self.same_plan = same_plan
+                self.mode = None
+                self.modes = []
+                self.origin_resets = 0
+
+            def execute(self, query, params=None):
+                self.query = query
+                if query.startswith("SET LOCAL lakehouse.agg_pullup"):
+                    (self.mode,) = params
+                    self.modes.append(self.mode)
+                if "origin_stats_reset()" in query:
+                    self.origin_resets += 1
+
+            def fetchone(self):
+                if self.query.startswith("EXPLAIN"):
+                    plan = (self.mode if not self.same_plan else "off")
+                    node = {"Alias": "agg_pullup"} if plan == "on" else {
+                        "Parent Relationship": "SubPlan"}
+                    return ([{"Plan": {"Plans": [node]}}],)
+                if "pg_backend_pid()" in self.query:
+                    return (42, self.mode)
+                if "origin_stats()" in self.query:
+                    return ({"range_gets": 1},)
+                raise AssertionError(self.query)
+
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()) as run:
+            cur = Cursor()
+            record = {}
+            collect_pullup_samples(cur, "SELECT 1", {}, 2, False, record, capture_origin=True)
+            self.assertEqual(cur.modes, ["off", "on", "off", "on", "on", "off", "off", "on"])
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(cur.origin_resets, 4)
+            self.assertEqual(record["status"], "PASS")
+            self.assertEqual(record["backend_pid"], 42)
+            self.assertEqual(record["arms"]["off"]["samples"][0]["origin"], {"range_gets": 1})
+            self.assertIn("analyzed_plan", record["arms"]["on"])
+
+            run.reset_mock()
+            cur = Cursor(same_plan=True)
+            with self.assertRaisesRegex(ValueError, "expected the grouped aggregate"):
+                collect_pullup_samples(cur, "SELECT 1", {}, 1, False, {}, capture_origin=True)
+            self.assertEqual(run.call_count, 0)
+
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
+            cur = Cursor()
+            record = {}
+            collect_pullup_samples(cur, "SELECT 1", {}, 1, False, record, capture_origin=False)
+            self.assertEqual(record["origin_counters"], "unavailable")
+            self.assertEqual(cur.origin_resets, 0)
+            self.assertNotIn("origin", record["arms"]["off"]["samples"][0])
+
+        with patch("pinned_receipt.attempt", side_effect=[sample, {"status": "RESULT_MISMATCH"}]):
+            record = {}
+            collect_pullup_samples(Cursor(), "SELECT 1", {}, 2, False, record, capture_origin=True)
+            self.assertEqual(record["status"], "FAIL")
+            self.assertEqual(record["arms"]["on"]["samples"][0]["status"], "RESULT_MISMATCH")
+            self.assertNotIn("analyzed_plan", record["arms"]["on"])
 
     def test_percentiles_need_samples_and_no_failed_attempts(self):
         def samples(n):

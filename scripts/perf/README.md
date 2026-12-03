@@ -110,6 +110,34 @@ the cache state is uncontrolled. Measure a genuine cold run with a separate
 reset of the relevant caches. Provider request counts, CPU/RSS and proof of
 the cited artifact identity come from the surrounding test deployment.
 
+### Compare the two q35 plans
+
+Use a v1 oracle for the shipped `tpcds/queries99/query35.sql` and exactly
+three bound tables (`catalog_sales`, `date_dim`, `item`). Capture the
+numeric result on independently pinned inputs. Use the fork or stock PG19
+build that includes #141. Use the same session settings in both arms. The
+runner changes only `lakehouse.agg_pullup` and records the plans, verified
+results, and effective settings.
+
+```sh
+python3 scripts/perf/lakehouse_perf.py --suite tpcds \
+    --qualification-set q35-pullup --fixture-schema pinned_bench \
+    --oracle q35-oracle.json --receipt q35-pair.json \
+    --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
+    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+```
+
+The runner checks that the off arm retains its correlated SubPlan and the
+on arm uses the grouped aggregate. It alternates order between pairs. Each
+arm executes one extra `EXPLAIN ANALYZE` after all timed attempts pass to
+record actual loops. The sample count excludes these executions and any
+warmup runs. Where the server exposes `lakehouse.origin_stats()`, the
+receipt includes the logical operations and consumed bytes for each
+successful attempt. Stock PG19 reports the counters as unavailable.
+Wire-attempt counts require an independent recorder. These observations
+qualify the paired canary ahead of the full-sweep cost-model fit.
+
 ## Scan microbench (fast, no full TPC-DS fixture needed)
 
 ```bash
