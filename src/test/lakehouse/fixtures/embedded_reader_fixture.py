@@ -93,6 +93,7 @@ MANIFEST_LIST_SCHEMA = avro_record(
 V3_SCHEMA = [{"id": 7, "name": "score", "type": "long", "required": False}]
 V3_PARENT = 9_007_199_254_740_993
 V3_CHILD = 9_007_199_254_740_994
+V3_GRANDCHILD = 9_007_199_254_740_995
 V3_UUID = "ed26c8ba-5767-494e-aac6-d06a615d65b6"
 V3_PARTITIONED_UUID = "77480d63-e199-4d77-a2cb-2d83d5bb3119"
 V3_PARTITION_SPEC = [
@@ -317,7 +318,7 @@ def materialize(vector, root, location=None):
 
 
 def materialize_v3(root, location, *, partitioned=False):
-    """Write a v3 parent and a child with one live slice in a two-blob Puffin."""
+    """Write the first two pins and return a builder for the fixture's replacement manifest."""
     data_dir, metadata_dir = root / "data", root / "metadata"
     data_dir.mkdir()
     metadata_dir.mkdir()
@@ -361,7 +362,7 @@ def materialize_v3(root, location, *, partitioned=False):
                 "partition": {}, "record_count": count,
                 "file_size_in_bytes": path.stat().st_size, **fields}
 
-    def manifest(name, pin, sequence, content, files, first_row_id):
+    def manifest(name, pin, sequence, content, files, first_row_id, *, removed=None):
         path = metadata_dir / f"{name}.avro"
         avro_schema = manifest_schema
         if partitioned:
@@ -383,28 +384,31 @@ def materialize_v3(root, location, *, partitioned=False):
             }} for file in files]
         # ADDED entries inherit the manifest's added_snapshot_id from each
         # snapshot's manifest list, including when the child carries data forward.
+        entries = [{"status": 1, "snapshot_id": None, "data_file": file} for file in files]
+        if removed:
+            removed_file, original_sequence = removed
+            entries.append({"status": 2, "snapshot_id": pin, "sequence_number": original_sequence,
+                            "file_sequence_number": original_sequence, "data_file": removed_file})
         write_avro(path, avro_schema, {
             "schema": json.dumps(schema), "schema-id": "0", "partition-spec": json.dumps(partition_spec),
-            "partition-spec-id": "0", "format-version": "3", "content": name,
-        }, [{"status": 1, "snapshot_id": None, "data_file": file} for file in files])
+            "partition-spec-id": "0", "format-version": "3", "content": "deletes" if content else "data",
+        }, entries)
         return {"manifest_path": uri(path), "manifest_length": path.stat().st_size,
                 "partition_spec_id": 0, "content": content, "sequence_number": sequence,
                 "min_sequence_number": sequence, "added_snapshot_id": pin,
-                "added_files_count": len(files), "existing_files_count": 0, "deleted_files_count": 0,
+                "added_files_count": len(files), "existing_files_count": 0, "deleted_files_count": int(bool(removed)),
                 "added_rows_count": sum(file["record_count"] for file in files),
-                "existing_rows_count": 0, "deleted_rows_count": 0, "first_row_id": first_row_id}
+                "existing_rows_count": 0, "deleted_rows_count": removed[0]["record_count"] if removed else 0,
+                "first_row_id": first_row_id}
 
     data = manifest("data", V3_PARENT, 1, 0, [file_entry(a, 2), file_entry(b, 2)], 0)
     # Applying the unreferenced first blob would remove one of the equal scores.
     delete = file_entry(puffin, 1, content=1, file_format="PUFFIN", referenced_data_file=uri(b),
                         content_offset=4 + len(blob), content_size_in_bytes=len(blob))
     deletes = manifest("deletes", V3_CHILD, 2, 1, [delete], None)
-    snapshots = []
     timestamp = 1735689600000
-    for sequence, pin, parent, manifests in (
-        (1, V3_PARENT, None, [data]),
-        (2, V3_CHILD, V3_PARENT, [data, deletes]),
-    ):
+
+    def write_snapshot(sequence, pin, parent, manifests):
         path = metadata_dir / f"snap-{pin}.avro"
         first_row_id = 4 if parent else 0
         write_avro(path, list_schema, {
@@ -417,8 +421,10 @@ def materialize_v3(root, location, *, partitioned=False):
                     "summary": {"operation": "delete" if parent else "append"}}
         if parent:
             snapshot["parent-snapshot-id"] = parent
-        snapshots.append(snapshot)
+        return snapshot
 
+    snapshots = [write_snapshot(1, V3_PARENT, None, [data]),
+                 write_snapshot(2, V3_CHILD, V3_PARENT, [data, deletes])]
     pointer = metadata_dir / "v3.metadata.json"
     pointer.write_text(json.dumps({
         "format-version": 3, "table-uuid": V3_PARTITIONED_UUID if partitioned else V3_UUID,
@@ -435,7 +441,25 @@ def materialize_v3(root, location, *, partitioned=False):
             for snap in snapshots
         ],
     }))
-    return pointer
+    def replacement_snapshot(prepared, puffin_path):
+        assert not partitioned
+        assert prepared["table_uuid"] == V3_UUID and prepared["parent_snapshot_id"] == V3_CHILD, prepared
+        assert prepared["partition_spec_id"] == 0 and prepared["data_sequence_number"] == 1, prepared
+        assert prepared["data_file"] == uri(b) and prepared["cardinality"] == 2, prepared
+        assert prepared["superseded"] == {
+            "puffin_file": delete["file_path"], "content_offset": delete["content_offset"],
+            "content_size_in_bytes": delete["content_size_in_bytes"],
+        }, prepared
+        replacement = file_entry(
+            puffin_path, prepared["cardinality"], content=1, file_format="PUFFIN",
+            referenced_data_file=prepared["data_file"], content_offset=prepared["content_offset"],
+            content_size_in_bytes=prepared["content_size_in_bytes"],
+        )
+        new_deletes = manifest("replacement-deletes", V3_GRANDCHILD, 3, 1, [replacement], None,
+                               removed=(delete, deletes["sequence_number"]))
+        return write_snapshot(3, V3_GRANDCHILD, V3_CHILD, [data, new_deletes])
+
+    return pointer, replacement_snapshot
 
 
 def main():

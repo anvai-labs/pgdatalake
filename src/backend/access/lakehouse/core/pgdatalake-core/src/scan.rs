@@ -27,7 +27,7 @@ pub struct ScanTask {
     /// Effective sequence number: the entry's own when present, else the
     /// manifest-list's (v1 files); drives delete-file applicability (doc 07).
     pub sequence_number: i64,
-    partition_spec_id: i32,
+    pub(crate) partition_spec_id: i32,
     pub(crate) partitioned: bool,
 }
 
@@ -79,16 +79,16 @@ fn partition_tuple(file: &DataFile) -> Option<&serde_json::Value> {
         .filter(|value| !value.is_null() && value.as_object().is_none_or(|obj| !obj.is_empty()))
 }
 
-struct DeletionVectorDescriptor<'a> {
-    target: &'a str,
-    file_size: u64,
-    offset: u64,
-    length: u64,
-    cardinality: u64,
+pub(crate) struct DeletionVectorDescriptor<'a> {
+    pub(crate) target: &'a str,
+    pub(crate) file_size: u64,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+    pub(crate) cardinality: u64,
 }
 
 impl<'a> DeletionVectorDescriptor<'a> {
-    fn read(file: &'a DataFile) -> Result<Self, StorageError> {
+    pub(crate) fn read(file: &'a DataFile) -> Result<Self, StorageError> {
         let invalid = || StorageError::Decode("invalid manifest deletion vector descriptor".into());
         let target = file.referenced_data_file.as_deref().ok_or_else(invalid)?;
         let file_size = u64::try_from(file.file_size_in_bytes).map_err(|_| invalid())?;
@@ -1559,6 +1559,47 @@ mod scoped_v3_delete_tests {
             files_before_pruning: 2,
             files_after_pruning: 1,
             scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
+        }
+    }
+
+    #[test]
+    fn mutation_refuses_ambiguous_superseded_blob_before_open() {
+        use crate::managed_delete::{prepare_from_plan, CapturedFilePositions};
+        use crate::published_reader::{ReadCancellation, VisibleReadError};
+        let mut plan = plan(vector());
+        let mut data = vector();
+        data.partitioned = false;
+        data.entry.data_file.file_path = DATA.into();
+        data.entry.data_file.file_format = "PARQUET".into();
+        data.entry.data_file.content = DataContent::Data;
+        data.entry.data_file.record_count = 4;
+        plan.tasks.push(data);
+        let captured = CapturedFilePositions {
+            table_uuid: plan.table_uuid,
+            parent_snapshot_id: plan.snapshot_id,
+            data_file: DATA,
+            data_sequence_number: 2,
+            positions: &[0],
+        };
+        let mut sibling = vector();
+        sibling.entry.data_file.referenced_data_file = Some(format!("{ROOT}/other.parquet"));
+        plan.delete_tasks.push(sibling);
+        // B owns [4,36). Its live sibling cannot claim identical or overlapping bytes.
+        // Adjacent bytes are a separate blob; in that case the test reaches its open.
+        for offset in [4, 28, 36] {
+            plan.delete_tasks[1].entry.data_file.content_offset = Some(offset);
+            let called = std::cell::Cell::new(false);
+            let result = prepare_from_plan(&plan, &captured, &ReadCancellation::default(), |_| {
+                called.set(true);
+                Err(StorageError::ReadInterrupted)
+            });
+            assert_eq!(called.get(), offset == 36, "sibling offset {offset}");
+            if offset != 36 {
+                assert!(matches!(
+                    result,
+                    Err(VisibleReadError::Storage(StorageError::Decode(_)))
+                ));
+            }
         }
     }
 

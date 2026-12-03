@@ -16,7 +16,8 @@ import uuid
 from pyarrow import fs
 
 from embedded_reader_fixture import (
-    V3_CHILD, V3_PARENT, V3_PARTITIONED_UUID, V3_SCHEMA, V3_UUID, VECTOR_PATH, materialize, materialize_v3,
+    V3_CHILD, V3_GRANDCHILD, V3_PARENT, V3_PARTITIONED_UUID, V3_SCHEMA, V3_UUID, VECTOR_PATH,
+    materialize, materialize_v3,
 )
 from publication_fixture import sql
 
@@ -47,7 +48,7 @@ def registered_table(namespace, pointer):
     try:
         rest(f"{namespaces}/{namespace}/register", "POST", {"name": "events", "metadata-location": pointer})
         try:
-            yield urlsplit(catalog), prefix, route
+            yield urlsplit(catalog), prefix, route, rest
         finally:
             rest(route + "?purgeRequested=false", "DELETE")
     finally:
@@ -135,7 +136,7 @@ def check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader, 
 
 
 def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust_reader, rust_binding,
-                     *, partitioned=False):
+                     metadata_uri, *, partitioned=False, replacement=False):
     version = sql(db, "SHOW server_version")
     prefix = "/" + rust_binding["storage_root"].removeprefix("s3://")
     case_prefix = "v3-partitioned" if partitioned else "v3"
@@ -148,20 +149,30 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
         }, paths
         assert ("/data/shared.puffin" in paths) == (pin == V3_CHILD), paths
         assert ("/metadata/deletes.avro" in paths) == (pin == V3_CHILD), paths
+        assert ("/data/replacement.puffin" in paths) == (pin == V3_GRANDCHILD), paths
+        assert ("/metadata/replacement-deletes.avro" in paths) == (pin == V3_GRANDCHILD), paths
         if pruned:
             assert "/data/a.parquet" not in paths and "/data/b.parquet" in paths, paths
         catalog_calls.clear()
         object_calls.clear()
 
-    for name, pin, expected in [
+    pins = [
         ("parent", V3_PARENT, [10, 10, 20, 20] if partitioned else [10, 20, 20, 30]),
         ("child", V3_CHILD, [10, 10, 20] if partitioned else [10, 20, 20]),
-    ]:
+    ]
+    if replacement:
+        pins.append(("grandchild", V3_GRANDCHILD, [10, 20]))
+    for name, pin, expected in pins:
         external = f"iceberg.{db}.events FOR VERSION AS OF {pin}"
         if compare_trino:
             scores = list(map(int, scoped.trino(f"SELECT score FROM {external} ORDER BY score").splitlines()))
             assert scores == expected, (name, scores)
             assert int(scoped.trino(f"SELECT count(*) FROM {external}")) == len(expected), name
+            if pin == V3_GRANDCHILD:
+                trino_version, survivor = scoped.trino(
+                    f'SELECT version(), "$path" FROM {external} WHERE score = 20'
+                ).split("\t")
+                assert survivor == rust_binding["storage_root"] + "/data/a.parquet", survivor
 
         scores = json.loads(sql(db, f"SELECT json_agg(score ORDER BY score) FROM {name}"))
         assert scores == expected, (name, scores)
@@ -188,6 +199,12 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
                    "fixture_writer": "embedded_reader_fixture.py",
                    "manifest_entry_snapshot_ids": "inherited",
                    "trino_compared": compare_trino, "rust_compared": rust_reader is not None}
+        if pin == V3_GRANDCHILD:
+            receipt |= {"puffin_writer": "Rust prepare_file_deletion", "catalog_commit": "Python fixture",
+                        "captured_position": ["b.parquet", 0], "prior_deleted_position": ["b.parquet", 1]}
+            if compare_trino:
+                receipt["surviving_equal_score_file"] = survivor
+                receipt["trino_version"] = trino_version
         if partitioned:
             filtered = [score for score in expected if score == 20]
             rows = json.loads(sql(db, f"""
@@ -214,16 +231,42 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
     assert not catalog_calls and not object_calls, (catalog_calls, object_calls)
     sql(db, "SELECT score FROM unknown_pin", error="22023")
     assert catalog_calls == [("GET", route)], catalog_calls
-    assert object_calls == [("GET", f"{prefix}/metadata/v3.metadata.json")], object_calls
+    assert object_calls == [("GET", "/" + metadata_uri.removeprefix("s3://"))], object_calls
     print(json.dumps({"case": f"{case_prefix}-pin-refusals", "unpinned_sqlstate": "0A000",
-                      "unknown_sqlstate": "22023", "unknown_pin": V3_CHILD + 1}))
+                      "unknown_sqlstate": "22023", "unknown_pin": V3_GRANDCHILD + 1}))
 
 
-def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False):
+def prepare_position(writer, binding, filename, ordinal, output, *, expect_conflict=False):
+    request = binding | {"parent_snapshot_id": V3_CHILD, "data_file": f'{binding["storage_root"]}/data/{filename}',
+                         "data_sequence_number": 1, "positions": [ordinal], "output": str(output)}
+    result = subprocess.run([writer], input=json.dumps(request), text=True,
+                            capture_output=True, timeout=60, check=not expect_conflict)
+    if expect_conflict:
+        assert result.returncode != 0 and "Conflict" in result.stderr, result
+        assert not output.exists(), output
+        return None
+    return json.loads(result.stdout)
+
+
+def commit_fixture_replacement(prepared, snapshot, route, rest):
+    # Only this test fixture assembles and commits the snapshot.
+    commit = json.loads(rest(route, "POST", {
+        "requirements": [{"type": "assert-table-uuid", "uuid": prepared["table_uuid"]},
+                         {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": prepared["parent_snapshot_id"]},
+                         {"type": "assert-current-schema-id", "current-schema-id": prepared["schema_id"]},
+                         {"type": "assert-default-spec-id", "default-spec-id": prepared["default_spec_id"]}],
+        "updates": [{"action": "add-snapshot", "snapshot": snapshot},
+                    {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch",
+                     "snapshot-id": V3_GRANDCHILD}],
+    }))
+    return commit["metadata-location"]
+
+
+def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_writer=None):
     root = f"warehouse/{db}"
     location = "s3://" + root
     if vector is None:
-        metadata = materialize_v3(local, location, partitioned=partitioned)
+        metadata, replacement_snapshot = materialize_v3(local, location, partitioned=partitioned)
         table_uuid = V3_PARTITIONED_UUID if partitioned else V3_UUID
     else:
         metadata = materialize(vector, local, location)
@@ -235,16 +278,21 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False):
         endpoint_override=address.netloc, scheme=address.scheme, region="us-east-1",
         access_key="lakehouse-test", secret_key="lakehouse-test-password",
     )
-    uploaded = []
-    try:
+    uploaded = set()
+
+    def upload_new_files():
         for directory in (local / "data", metadata.parent):
             for file in sorted(directory.iterdir()):
                 key = f"{root}/{file.relative_to(local).as_posix()}"
+                if key in uploaded:
+                    continue
                 with s3.open_output_stream(key) as dest:
                     dest.write(file.read_bytes())
-                uploaded.append(key)
+                uploaded.add(key)
 
-        with registered_table(db, pointer) as (upstream, prefix, route):
+    try:
+        upload_new_files()
+        with registered_table(db, pointer) as (upstream, prefix, route, rest):
             catalog_calls = []
             object_calls = []
 
@@ -262,7 +310,7 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False):
                 return scoped.upstream(address.netloc, method, path, dict(headers))
 
             object_origin = scoped.recorder(load_object) if vector is None else nullcontext(endpoint)
-            with scoped.recorder(load_table) as catalog, object_origin as storage:
+            with scoped.recorder(load_table, record_post=bool(dv_writer)) as catalog, object_origin as storage:
                 sql(db, f"""
                     CREATE EXTENSION lakehouse;
                     CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -286,29 +334,60 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False):
                     check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader,
                                   rust_binding | {"snapshot_id": int(pin)})
                 else:
+                    if dv_writer:
+                        prepare_position(dv_writer, rust_binding, "b.parquet", 1, local / "already-deleted.puffin",
+                                         expect_conflict=True)
+                        assert catalog_calls == [("GET", route)], catalog_calls
+                        assert ("GET", f"/{root}/data/shared.puffin") in object_calls, object_calls
+                        catalog_calls.clear()
+                        object_calls.clear()
+
+                        output = local / "data" / "replacement.puffin"
+                        prepared = prepare_position(dv_writer, rust_binding, "b.parquet", 0, output)
+                        snapshot = replacement_snapshot(prepared, output)
+                        upload_new_files()
+                        pointer = commit_fixture_replacement(prepared, snapshot, route, rest)
+                        assert pointer.startswith(location + "/metadata/"), pointer
+                        uploaded.add(pointer.removeprefix("s3://"))
+                        assert catalog_calls == [("GET", route)], catalog_calls
+                        assert ("GET", f"/{root}/data/shared.puffin") in object_calls, object_calls
+                        catalog_calls.clear()
+                        object_calls.clear()
+                        # a:0 is live at both pins. The old parent alone invalidates the request.
+                        prepare_position(dv_writer, rust_binding, "a.parquet", 0, local / "stale.puffin",
+                                         expect_conflict=True)
+                        assert catalog_calls == [("GET", route)], catalog_calls
+                        assert object_calls == [("GET", "/" + pointer.removeprefix("s3://"))], object_calls
+                        catalog_calls.clear()
+                        object_calls.clear()
+                        print(json.dumps({"case": "v3-preparation-refusals", "already_deleted": ["b.parquet", 1],
+                                          "stale_parent": V3_CHILD, "current_pin": V3_GRANDCHILD,
+                                          "stale_parent_read_manifests": False, "preparer_catalog_post_requests": 0}))
+                        sql(db, f"""CREATE FOREIGN TABLE grandchild(score bigint) SERVER enrolled
+                                   OPTIONS (table '{db}.events', snapshot_id '{V3_GRANDCHILD}')""")
                     sql(db, f"""
                         CREATE FOREIGN TABLE parent(score bigint) SERVER enrolled
                             OPTIONS (table '{db}.events', snapshot_id '{V3_PARENT}');
                         CREATE FOREIGN TABLE child(score bigint) SERVER enrolled
                             OPTIONS (table '{db}.events', snapshot_id '{V3_CHILD}');
                         CREATE FOREIGN TABLE unknown_pin(score bigint) SERVER enrolled
-                            OPTIONS (table '{db}.events', snapshot_id '{V3_CHILD + 1}');
+                            OPTIONS (table '{db}.events', snapshot_id '{V3_GRANDCHILD + 1}');
                         CREATE FOREIGN TABLE unpinned(score bigint) SERVER enrolled
                             OPTIONS (table '{db}.events');
                     """)
                     check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust_reader,
-                                     rust_binding, partitioned=partitioned)
+                                     rust_binding, pointer, partitioned=partitioned, replacement=bool(dv_writer))
     finally:
         for key in uploaded:
             s3.delete_file(key)
 
 
-def check_vector(vector, compare_trino=False, rust_reader=None, *, partitioned=False):
+def check_vector(vector, compare_trino=False, rust_reader=None, *, partitioned=False, dv_writer=None):
     db = "embedded_" + uuid.uuid4().hex
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         with TemporaryDirectory() as directory:
-            run(db, vector, Path(directory), compare_trino, rust_reader, partitioned=partitioned)
+            run(db, vector, Path(directory), compare_trino, rust_reader, partitioned=partitioned, dv_writer=dv_writer)
     finally:
         sql("postgres", f"DROP DATABASE {db}")
 
@@ -318,6 +397,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--trino", action="store_true", help="also compare the canonical v2 and v3 pins in Trino")
     parser.add_argument("--rust-reader", type=Path, help="also compare the pins using the published_reader_fixture example")
+    parser.add_argument("--dv-writer", type=Path, help="prepare a replacement DV using the Rust managed API")
     args = parser.parse_args()
     rust_reader = args.rust_reader.resolve() if args.rust_reader else None
     check_vector(canonical, args.trino, rust_reader)
@@ -331,5 +411,5 @@ if __name__ == "__main__":
     erase, = (row for row in old["rows"] if row == ["erase", 12])
     erase[1] = 120
     check_vector(control, rust_reader=rust_reader)
-    check_vector(None, args.trino, rust_reader)
+    check_vector(None, args.trino, rust_reader, dv_writer=args.dv_writer.resolve() if args.dv_writer else None)
     check_vector(None, args.trino, rust_reader, partitioned=True)

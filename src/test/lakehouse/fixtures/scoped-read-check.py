@@ -24,7 +24,7 @@ trino = import_module("stock-fdw-check").trino
 
 
 @contextlib.contextmanager
-def recorder(callback, response_hold=None):
+def recorder(callback, response_hold=None, *, record_post=False):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.respond()
@@ -55,6 +55,8 @@ def recorder(callback, response_hold=None):
         def log_message(self, *_args):
             pass
 
+    if record_post:
+        Handler.do_POST = Handler.respond
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
