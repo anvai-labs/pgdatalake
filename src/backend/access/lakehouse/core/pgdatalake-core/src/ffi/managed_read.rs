@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::{
     borrow_string, return_read_handle, PgDatalakeReadBinding, PgDatalakeReadStatus, ScanSession,
 };
+use crate::catalog::metadata::FormatVersion;
 use crate::managed_visibility::{
     ManagedAncestry, ManagedCatalogObservation, ManagedPinCandidate, ManagedReadError,
     ManagedReadScope, PinMembership,
@@ -31,6 +32,7 @@ pub struct PgDatalakeManagedReadRequest {
     pub incarnation_id: [u8; 16],
     pub anchor_snapshot_id: i64,
     pub enrolled_schema_id: i64,
+    pub enrolled_spec_id: i32,
 }
 
 /// Owns one bounded observation and its enrollment for the current statement.
@@ -39,6 +41,7 @@ pub struct ManagedReadObservation {
     scope: ManagedReadScope,
     anchor_snapshot_id: i64,
     enrolled_schema_id: i64,
+    v3_anchor_selected: bool,
     pins: Vec<i64>,
 }
 
@@ -64,6 +67,27 @@ impl ManagedReadObservation {
         })
     }
 
+    fn is_v3_anchor(&self) -> bool {
+        self.observed.metadata().format_version == FormatVersion::V3
+    }
+
+    fn check_schema(&self, pin: i64) -> Result<(), ReadError> {
+        let metadata = self.observed.metadata();
+        let expected = self.enrolled_schema_id;
+        if !matches!(metadata.schemas.as_slice(), [schema] if schema.schema_id == expected)
+            || metadata.current_schema_id != expected
+            || metadata
+                .snapshot(pin)
+                .and_then(|snapshot| snapshot.schema_id)
+                != Some(expected)
+        {
+            return Err(ReadError::unsupported(
+                "managed read cannot prove the selected pin schema",
+            ));
+        }
+        Ok(())
+    }
+
     fn plan_exact(self, pin: i64) -> Result<ScanSession, ReadError> {
         if !self.pins.contains(&pin) {
             return Err(ReadError(
@@ -72,29 +96,13 @@ impl ManagedReadObservation {
             ));
         }
 
-        // A certified managed cut is limited to one stable schema. The
-        // selected snapshot and the enrollment must identify it explicitly.
-        let metadata = self.observed.metadata();
-        let expected = self.enrolled_schema_id;
-        if metadata.schemas.len() != 1
-            || metadata.current_schema_id != expected
-            || metadata
-                .snapshot(pin)
-                .and_then(|snapshot| snapshot.schema_id)
-                != Some(expected)
-            || metadata
-                .schemas
-                .iter()
-                .filter(|schema| schema.schema_id == expected)
-                .count()
-                != 1
-        {
+        if self.is_v3_anchor() && !self.v3_anchor_selected {
             return Err(ReadError::unsupported(
-                "managed read cannot prove the selected pin schema",
+                "managed v3 requires a selected empty anchor membership",
             ));
         }
-
-        let read = self.observed.plan_snapshot(pin, None)?.prepare()?;
+        self.check_schema(pin)?;
+        let read = self.observed.plan_snapshot(pin, None)?.prepare_managed()?;
         Ok(ScanSession::from_read_plan(read))
     }
 }
@@ -153,9 +161,22 @@ unsafe fn observe(
         scope,
         anchor_snapshot_id: request.anchor_snapshot_id,
         enrolled_schema_id: request.enrolled_schema_id,
+        v3_anchor_selected: false,
         pins: Vec::new(),
     };
     owner.pins = owner.certify_ancestry()?.pins().to_vec();
+    if owner.is_v3_anchor() {
+        owner.check_schema(owner.anchor_snapshot_id)?;
+        let metadata = owner.observed.metadata();
+        if request.enrolled_spec_id < 0
+            || metadata.default_partition_spec_id != Some(request.enrolled_spec_id)
+            || !matches!(metadata.partition_specs.as_slice(), [spec] if spec.spec_id == request.enrolled_spec_id && spec.fields.is_empty())
+        {
+            return Err(ReadError::unsupported(
+                "managed v3 requires the enrolled unpartitioned spec",
+            ));
+        }
+    }
     Ok(owner)
 }
 
@@ -182,6 +203,19 @@ pub unsafe extern "C" fn pg_datalake_managed_read_observe(
     let result =
         std::panic::catch_unwind(|| observe(request)).unwrap_or_else(|_| Err(runtime_error()));
     return_read_handle(result, status_out, err_buf, err_len)
+}
+
+/// Whether the certified read is limited to a v3 base anchor.
+///
+/// # Safety
+/// A non-null observation must be live in this process for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_managed_read_is_v3_anchor(
+    observation: *const ManagedReadObservation,
+) -> bool {
+    observation
+        .as_ref()
+        .is_some_and(ManagedReadObservation::is_v3_anchor)
 }
 
 /// Count certified pins from newest to the enrolled anchor.
@@ -304,13 +338,18 @@ impl ManagedReadObservation {
     /// Prove one pending head using THIS observation's own certified
     /// ancestry and metadata (the later same-handle proof the ABI allows).
     /// Returns the cumulative proven member list, empty when the lookup is
-    /// unresolved — never an error for an unproved head.
+    /// unresolved on an eligible v2 ancestry.
     fn prove_pending(&self, proof: &PgDatalakeManagedPendingProof) -> Result<Vec<i64>, ReadError> {
         use crate::catalog::publication::AuthorizedPublication;
         use crate::catalog::publication::PublicationIdentity;
         use crate::managed_visibility::pending::{PendingHeadAttempt, SealedPendingMember};
         use crate::managed_visibility::{ManagedPinCandidate, PinMembership};
 
+        if self.is_v3_anchor() {
+            return Err(ReadError::unsupported(
+                "managed v3 does not certify pending publication edges",
+            ));
+        }
         let ancestry = self.certify_ancestry()?;
         let parent_members =
             unsafe { std::slice::from_raw_parts(proof.parent_members, proof.parent_member_count) };
@@ -436,6 +475,16 @@ fn runtime_error_with_payload(payload: &Box<dyn std::any::Any + Send>) -> ReadEr
     )
 }
 
+// PostgreSQL represents an empty array by a null pointer and zero length.
+// Nonempty arrays must satisfy the enclosing FFI function's safety contract.
+unsafe fn input_slice<'a, T>(data: *const T, count: usize) -> &'a [T] {
+    if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, count) }
+    }
+}
+
 /// Select the managed cut from the certified candidates and the statement's
 /// visible segments. Pure computation: no catalog or object contact.
 /// Writes the selected pin into `pin_out` and the overlay segment IDs into
@@ -444,13 +493,14 @@ fn runtime_error_with_payload(payload: &Box<dyn std::any::Any + Send>) -> ReadEr
 /// consistency error before emitting any row.
 ///
 /// # Safety
-/// Observation and candidate/visible pointers must remain readable for the
-/// call; `pin_out` requires one writable slot and `overlay_out` requires
+/// The live observation must be exclusively accessible during selection.
+/// Nonempty candidate and visible arrays must be readable. Arrays of length
+/// zero may be null. `pin_out` requires one writable slot and `overlay_out` requires
 /// `overlay_cap` writable slots; nullable `status_out`/`err_buf` follow the
 /// module convention.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
-    observation: *const ManagedReadObservation,
+    observation: *mut ManagedReadObservation,
     candidates: *const PgDatalakeManagedCutCandidate,
     candidate_count: usize,
     visible_segment_ids: *const i64,
@@ -465,25 +515,26 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
 ) -> usize {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let observed = observation
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ReadError::unsupported("managed read requires an observation handle"))?;
-        let candidates = unsafe { std::slice::from_raw_parts(candidates, candidate_count) }
+        observed.v3_anchor_selected = false;
+        let candidates = unsafe { input_slice(candidates, candidate_count) }
             .iter()
             .map(|candidate| ManagedPinCandidate {
                 scope: &observed.scope,
                 pin: candidate.pin,
                 membership: match candidate.membership {
                     1 => PinMembership::Complete(unsafe {
-                        std::slice::from_raw_parts(candidate.members, candidate.member_count)
+                        input_slice(candidate.members, candidate.member_count)
                     }),
                     2 => PinMembership::Expired,
                     _ => PinMembership::Unknown,
                 },
             })
             .collect::<Vec<_>>();
-        let visible = unsafe { std::slice::from_raw_parts(visible_segment_ids, visible_count) }
+        let visible = unsafe { input_slice(visible_segment_ids, visible_count) }
             .iter()
-            .zip(unsafe { std::slice::from_raw_parts(visible_payload_retained, visible_count) })
+            .zip(unsafe { input_slice(visible_payload_retained, visible_count) })
             .map(
                 |(segment_id, retained)| crate::managed_visibility::VisibleSegment {
                     segment_id: *segment_id,
@@ -491,13 +542,17 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
                 },
             )
             .collect::<Vec<_>>();
-        crate::managed_visibility::select_compatible_pin(&observed.scope, &candidates, &visible)
+        let cut = observed
+            .certify_ancestry()?
+            .select(&candidates, &visible)
             .map_err(|error| {
                 ReadError(
                     PgDatalakeReadStatus::ReadUnsupported,
                     format!("managed read cut selection refused: {error:?}"),
                 )
-            })
+            })?;
+        observed.v3_anchor_selected = observed.is_v3_anchor();
+        Ok(cut)
     }));
     match result {
         Ok(Ok(cut)) => {

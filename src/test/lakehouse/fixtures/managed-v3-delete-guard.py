@@ -1,4 +1,4 @@
-"""Exercise ordinary bound TableAM DELETE at the v3 admission boundary.
+"""Check exact v3 anchor reads, visible COUNT, and the bound mutation gate.
 
 Run with the fork's psql and PG* pointing to a disposable cluster. The
 catalog and object fixtures are private loopback endpoints. No Docker or
@@ -6,6 +6,7 @@ catalog service is required.
 """
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 import json
 from pathlib import Path
 import re
@@ -13,12 +14,12 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from uuid import uuid4
 
-from embedded_reader_fixture import materialize_v3, V3_PARENT, V3_UUID
+from embedded_reader_fixture import materialize_v3, V3_CHILD, V3_PARENT, V3_UUID
 from publication_fixture import HDR, SEG, sql
 
 
 @contextmanager
-def origins(objects, route, pointer):
+def origins(objects, route=None, pointer=None):
     calls = []
 
     class Origin(BaseHTTPRequestHandler):
@@ -70,13 +71,12 @@ def origins(objects, route, pointer):
             worker.join()
 
 
-def exercise(db, reader, directory):
+def exercise(db, reader, directory, anchor):
     location = f"s3://warehouse/{db}"
     route = f"/v1/enrolled/namespaces/{db}/tables/events"
     materialize_v3(directory, location)
-    # Expose only the parent as main, so there are no intervening commits or
-    # pre-existing deletes that could independently disqualify managed ancestry.
     metadata = json.loads((directory / "metadata/v3.metadata.json").read_bytes())
+    child_metadata = json.dumps(metadata).encode()
     parent, = (s for s in metadata["snapshots"] if s["snapshot-id"] == V3_PARENT)
     metadata.update({
         "current-snapshot-id": V3_PARENT, "last-sequence-number": parent["sequence-number"],
@@ -84,11 +84,12 @@ def exercise(db, reader, directory):
         "snapshot-log": [{"snapshot-id": V3_PARENT, "timestamp-ms": parent["timestamp-ms"]}],
         "refs": {"main": {"type": "branch", "snapshot-id": V3_PARENT}},
     })
-    pointer = f"{location}/metadata/parent.metadata.json"
+    pointer = f"{location}/metadata/anchor.metadata.json"
     path = "/" + pointer.removeprefix("s3://")
     objects = {f"/warehouse/{db}/{f.relative_to(directory).as_posix()}": f.read_bytes()
                for f in directory.rglob("*") if f.is_file()}
-    objects[path] = json.dumps(metadata).encode()
+    parent_metadata = json.dumps(metadata).encode()
+    objects[path] = parent_metadata if anchor == V3_PARENT else child_metadata
     binding = uuid4()
 
     with origins(objects, route, pointer) as (endpoint, calls):
@@ -102,14 +103,14 @@ def exercise(db, reader, directory):
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS (
                 s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             CREATE FOREIGN TABLE published(score bigint) SERVER catalog
-                OPTIONS (table '{db}.events', snapshot_id '{V3_PARENT}');
+                OPTIONS (table '{db}.events', snapshot_id '{anchor}');
             CREATE SERVER managed_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
                 endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE TABLE managed(score bigint) USING lakehouse WITH (write_mode='staged');
             SELECT lakehouse.attach_table('managed', '{db}.events', 'managed_catalog');
             SELECT lakehouse.enroll_managed_capture_with_anchor('managed', '{db}.events',
                 'managed_catalog', '{uuid4()}', '{binding}', '{uuid4()}', '{V3_UUID}',
-                '{location}', 0, 0, {V3_PARENT});
+                '{location}', 0, 0, {anchor});
             GRANT SELECT, DELETE ON managed TO {reader};
             GRANT USAGE ON SCHEMA lakehouse TO {reader};
             CREATE SERVER reader FOREIGN DATA WRAPPER lakehouse_publication_credentials;
@@ -119,41 +120,84 @@ def exercise(db, reader, directory):
               FROM pg_user_mappings WHERE srvname = 'reader' AND usename = '{reader}';
         """)
         rows = json.loads(sql(db, "SELECT json_agg(score ORDER BY score) FROM published"))
-        assert rows == [10, 20, 20, 30], rows
-        observations = {}
-        statements = (
-            ("select", "SELECT score FROM managed"),
-            ("delete", """DELETE FROM managed WHERE score = 20 AND ctid::text = (
-                          SELECT min(ctid::text) FROM managed WHERE score = 20)"""),
-        )
-        for name, statement in statements:
-            mark = len(calls)
-            sql(db, f"SET ROLE {reader}; {statement}", error="0A000")
-            assert calls[mark:] == [("GET", route), ("GET", path)], (statement, calls[mark:])
-            observations[name] = {"sqlstate": "0A000", "catalog_gets": calls[mark:].count(("GET", route)),
-                                  "metadata_gets": calls[mark:].count(("GET", path))}
-        assert all(method in {"GET", "HEAD"} for method, _ in calls), calls
+        expected = [10, 20, 20, 30] if anchor == V3_PARENT else [10, 20, 20]
+        assert rows == expected, rows
+
+        def managed(statement, error=None):
+            return sql(db, f"SET ROLE {reader}; {statement}", error=error)
+
+        mark = len(calls)
+        assert json.loads(managed("SELECT json_agg(score ORDER BY score) FROM managed")) == rows
+        assert calls[mark:].count(("GET", route)) == 1
+        count_query = "SELECT count(*) FROM managed"
+        mark = len(calls)
+        explain = managed("EXPLAIN (VERBOSE, COSTS OFF) " + count_query)
+        assert "managed_count_cut" in explain, explain
+        assert calls[mark:] == [], calls[mark:]
+        assert int(managed(count_query)) == len(rows)
+        count_calls = calls[mark:]
+        assert count_calls.count(("GET", route)) == 1, count_calls
+        for name in ("a.parquet", "b.parquet"):
+            assert any(method == "GET" and item.endswith("/" + name) for method, item in count_calls), count_calls
+        assert any(item.endswith("/shared.puffin") for _, item in count_calls) == (anchor == V3_CHILD)
+        # Manifest row counts still exist when a required Parquet file is
+        # unavailable. The rewritten COUNT must surface the failed read.
+        missing = f"/warehouse/{db}/data/b.parquet"
+        saved = objects.pop(missing)
+        mark = len(calls)
+        managed(count_query, error="58030")
+        assert any(item == missing for _, item in calls[mark:])
+        objects[missing] = saved
+        managed("DELETE FROM managed WHERE score = 20", error="0A000")
+
+        # The enrollment admits exactly the observed main anchor in this profile.
+        objects[path] = child_metadata if anchor == V3_PARENT else parent_metadata
+        mark = len(calls)
+        managed("SELECT score FROM managed LIMIT 1", error="0A000")
+        assert calls[mark:] == [("GET", route), ("GET", path)], calls[mark:]
+        objects[path] = parent_metadata if anchor == V3_PARENT else child_metadata
         ledger = json.loads(sql(db, f"""
             SELECT json_build_object('segments', (SELECT count(*) FROM {SEG}),
                 'claims', (SELECT count(*) FROM {HDR}),
                 'attempts', (SELECT count(*) FROM lakehouse.publication_attempts))
         """))
         assert ledger == {"segments": 0, "claims": 0, "attempts": 0}, ledger
-        print(json.dumps({"case": "bound-v3-delete-guard", "parent": str(V3_PARENT),
-                          "published_rows": rows, "managed": observations,
-                          "catalog_posts": calls.count(("POST", route)), **ledger}))
+        # Bound INSERT already captures locally. A visible segment must make
+        # this base-only reader decline, including the COUNT plan.
+        # Both cursors take the same statement snapshot at DECLARE. Fetch
+        # after a concurrent commit to distinguish it from a fresh snapshot.
+        with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
+            run(f"SET ROLE {reader}")
+            run("BEGIN ISOLATION LEVEL READ COMMITTED")
+            run("DECLARE base_rows NO SCROLL CURSOR FOR SELECT score FROM managed ORDER BY score")
+            run("DECLARE base_count NO SCROLL CURSOR FOR " + count_query)
+            sql(db, "INSERT INTO managed VALUES (99)")
+            assert run("FETCH ALL FROM base_rows") == list(map(str, rows))
+            assert run("FETCH ALL FROM base_count") == [str(len(rows))]
+            run("COMMIT")
+        for statement in ("SELECT score FROM managed LIMIT 1", count_query):
+            managed(statement, error="55000")
+        writes = [c for c in calls if c[0] not in {"GET", "HEAD"}]
+        assert not writes, writes
+        print(json.dumps({"case": "bound-v3-read-anchor", "anchor": anchor,
+                          "managed_and_fdw_rows": rows, "count": len(rows), "count_catalog_gets": 1,
+                          "delete_sqlstate": "0A000", "moved_anchor_sqlstate": "0A000",
+                          "cursor_count_before_concurrent_append": len(rows),
+                          "visible_append_sqlstate": "55000", "origin_writes": len(writes),
+                          "ledger_after_refused_delete": ledger}))
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("the managed v3 guard requires Python assertions")
-    db = "managed_v3_" + uuid4().hex
-    reader = db + "_reader"
-    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-    try:
-        sql(db, f"CREATE ROLE {reader}")
-        with TemporaryDirectory() as directory:
-            exercise(db, reader, Path(directory))
-    finally:
-        sql("postgres", f"DROP DATABASE {db}")
-        sql("postgres", f"DROP ROLE IF EXISTS {reader}")
+    for anchor in (V3_PARENT, V3_CHILD):
+        db = "managed_v3_" + uuid4().hex
+        reader = db + "_reader"
+        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            sql(db, f"CREATE ROLE {reader}")
+            with TemporaryDirectory() as directory:
+                exercise(db, reader, Path(directory), anchor)
+        finally:
+            sql("postgres", f"DROP DATABASE {db}")
+            sql("postgres", f"DROP ROLE IF EXISTS {reader}")

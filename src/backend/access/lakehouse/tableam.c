@@ -47,6 +47,7 @@
 #include "commands/vacuum.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
+#include "lib/ilist.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/acl.h"
@@ -408,29 +409,23 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
  */
 
 /*
- * Scan↔DML registry: the scan that produced a tid, per relid. DELETE/
- * UPDATE call tuple_delete/UPDATE with only (rel, tid) — the executor's
- * target scan is alive at that moment and its pinned snapshot's task
- * list maps tid → (file, rowidx). One entry per relid; concurrent scans
- * of the same rel (self-join) plan the SAME snapshot and task list, so
- * resolution is identical whichever scan is registered.
+ * A CTID contains no scan identity. Keep a record for each relation scanned
+ * in a portal, including scans that have ended: their CTIDs can still be in
+ * an executor tuplestore. Nested SPI executors can share the same portal.
  */
-typedef struct LakehouseTableScanDescData LakehouseTableScanDescData;
-
-typedef struct LakehouseScanRegistryEntry
+typedef struct LakehouseScanOrigin
 {
-	/*
-	 * HASH KEY — first member, per the dynahash key-aliasing idiom (see the
-	 * full warning above LakehouseWriteEntry, where a non-key member at
-	 * offset 0 once corrupted lookups). dynahash copies the key in; never
-	 * write this field from init code.
-	 */
+	dlist_node	node;
+	MemoryContext owner;
+	MemoryContextCallback cleanup;
 	Oid			relid;
-	LakehouseTableScanDescData *scan;
-	SubTransactionId subid;
-} LakehouseScanRegistryEntry;
+	bool		ambiguous;
+	dlist_head	scans;			/* live scan descriptors in this portal */
+} LakehouseScanOrigin;
 
-static HTAB *scan_registry = NULL;
+static dlist_head scan_origins = DLIST_STATIC_INIT(scan_origins);
+
+static void finish_scan_origins(void);
 
 /* lakehouse GUCs (defined + registered in _PG_init, spec 15 P2) */
 extern int	lakehouse_write_mode;	/* enum: 1 = cow, 2 = staged */
@@ -468,6 +463,11 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 {
 	HASH_SEQ_STATUS seq;
 	LakehouseWriteEntry *entry;
+
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT ||
+		event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT ||
+		event == XACT_EVENT_PREPARE)
+		finish_scan_origins();
 
 	if (write_entries == NULL)
 		return;
@@ -1624,89 +1624,6 @@ decode_lakehouse_tid_for_dml(ItemPointer tid, uint64 *task_idx, uint64 *rowidx)
 				 errdetail("The CTID must identify a scan task and physical row position within the managed table's CTID range.")));
 }
 
-/* The live managed scan for `relid`, or NULL (error reported by caller). */
-static LakehouseTableScanDescData *
-lookup_scan_for_dml(Oid relid)
-{
-	if (scan_registry == NULL)
-		return NULL;
-	{
-		bool		found;
-		LakehouseScanRegistryEntry *re = (LakehouseScanRegistryEntry *)
-			hash_search(scan_registry, &relid, HASH_FIND, &found);
-
-		return found ? re->scan : NULL;
-	}
-}
-
-/* Register/unregister the target scan (scan_begin/scan_end). */
-static void
-register_scan_for_dml(Oid relid, LakehouseTableScanDescData *scan)
-{
-	if (scan == NULL)
-		return;
-	if (scan_registry == NULL)
-	{
-		HASHCTL		ctl;
-
-		ctl.keysize = sizeof(Oid);
-		ctl.entrysize = sizeof(LakehouseScanRegistryEntry);
-		scan_registry = hash_create("lakehouse managed scan registry", 8,
-									&ctl, HASH_ELEM | HASH_BLOBS);
-	}
-	{
-		bool		found;
-		LakehouseScanRegistryEntry *re = (LakehouseScanRegistryEntry *)
-			hash_search(scan_registry, &relid, HASH_ENTER, &found);
-
-		re->scan = scan;
-		re->subid = GetCurrentSubTransactionId();
-	}
-}
-
-static void
-unregister_scan_for_dml(Oid relid, LakehouseTableScanDescData *scan)
-{
-	if (scan_registry == NULL)
-		return;
-	{
-		bool		found;
-		LakehouseScanRegistryEntry *re = (LakehouseScanRegistryEntry *)
-			hash_search(scan_registry, &relid, HASH_FIND, &found);
-
-		if (found && re->scan == scan)
-			hash_search(scan_registry, &relid, HASH_REMOVE, NULL);
-	}
-}
-
-/*
- * Drop registry entries created above the aborted subtransaction —
- * their scan descs die with the aborted executor context.
- */
-static void
-prune_scan_registry_above(SubTransactionId subid)
-{
-	if (scan_registry == NULL)
-		return;
-	{
-		HASH_SEQ_STATUS seq;
-		LakehouseScanRegistryEntry *re;
-
-		hash_seq_init(&seq, scan_registry);
-		while ((re = hash_seq_search(&seq)) != NULL)
-		{
-			if (re->subid >= subid)
-			{
-				Oid			relid = re->relid;
-
-				hash_seq_term(&seq);
-				hash_search(scan_registry, &relid, HASH_REMOVE, NULL);
-				hash_seq_init(&seq, scan_registry);
-			}
-		}
-	}
-}
-
 /* ---------------- scan state ---------------- */
 
 /*
@@ -1744,6 +1661,7 @@ typedef struct LakehouseTableScanDescData
 	ScanSession *session;
 	RowsHandle *rows;
 	MemoryContextCallback cleanup;
+	dlist_node	origin_node;
 	uint64		current_task;
 	uint64		task_count;
 	char	   *projection_csv;
@@ -1804,6 +1722,110 @@ typedef struct LakehouseTableScanDescData
 	ManagedReadAdmission admission;
 } LakehouseTableScanDescData;
 typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
+
+/* Also used by callers outside a portal, for the duration of their xact. */
+static MemoryContext
+scan_origin_context(void)
+{
+	return PortalContext != NULL ? PortalContext : TopTransactionContext;
+}
+
+/* Safe in either cleanup order if a descriptor lives in another context. */
+static void
+release_scan_origin(void *arg)
+{
+	LakehouseScanOrigin *origin = arg;
+
+	while (!dlist_is_empty(&origin->scans))
+		dlist_delete_thoroughly(dlist_head_node(&origin->scans));
+	dlist_delete(&origin->node);
+}
+
+static void
+finish_scan_origins(void)
+{
+	dlist_mutable_iter iter;
+
+	/* A holdable cursor or a procedure's portal can outlive a transaction. */
+	dlist_foreach_modify(iter, &scan_origins)
+	{
+		LakehouseScanOrigin *origin = dlist_container(LakehouseScanOrigin,
+													  node, iter.cur);
+
+		if (!dlist_is_empty(&origin->scans))
+		{
+			origin->ambiguous = true;
+			continue;
+		}
+		MemoryContextUnregisterResetCallback(origin->owner, &origin->cleanup);
+		release_scan_origin(origin);
+		pfree(origin);
+	}
+}
+
+static void
+register_scan_for_dml(Oid relid, LakehouseTableScanDesc scan)
+{
+	MemoryContext owner = scan_origin_context();
+	LakehouseScanOrigin *origin = NULL;
+	bool		ambiguous = false;
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &scan_origins)
+	{
+		LakehouseScanOrigin *other = dlist_container(LakehouseScanOrigin,
+													 node, iter.cur);
+
+		if (other->relid != relid)
+			continue;
+		if (other->owner == owner)
+			origin = other;
+		else if (dlist_is_empty(&other->scans))
+			continue;
+
+		/* Ending either scan cannot disambiguate an already-buffered CTID. */
+		other->ambiguous = true;
+		ambiguous = true;
+	}
+	if (origin == NULL)
+	{
+		origin = MemoryContextAllocZero(owner, sizeof(*origin));
+		origin->owner = owner;
+		origin->relid = relid;
+		origin->cleanup.func = release_scan_origin;
+		origin->cleanup.arg = origin;
+		MemoryContextRegisterResetCallback(owner, &origin->cleanup);
+		dlist_push_head(&scan_origins, &origin->node);
+	}
+	origin->ambiguous = ambiguous;
+	dlist_push_head(&origin->scans, &scan->origin_node);
+}
+
+static LakehouseTableScanDesc
+lookup_scan_for_dml(Oid relid)
+{
+	MemoryContext owner = scan_origin_context();
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &scan_origins)
+	{
+		LakehouseScanOrigin *origin = dlist_container(LakehouseScanOrigin,
+													  node, iter.cur);
+
+		if (origin->relid != relid || origin->owner != owner)
+			continue;
+		if (origin->ambiguous)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("lakehouse: cannot determine which managed scan produced the row"),
+					 errdetail("Multiple scans of the target relation can produce the same CTID.")));
+		if (!dlist_is_empty(&origin->scans))
+			return dlist_head_element(LakehouseTableScanDescData,
+									  origin_node, &origin->scans);
+		break;
+	}
+	return NULL;
+}
 
 static void load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
@@ -1924,6 +1946,8 @@ lakehouse_scan_release(void *arg)
 {
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) arg;
 
+	if (!dlist_node_is_detached(&scan->origin_node))
+		dlist_delete_thoroughly(&scan->origin_node);
 	if (scan->read_observation != NULL)
 		pg_datalake_managed_read_observation_drop(&scan->read_observation);
 	pg_datalake_rows_close(scan->rows);
@@ -2034,7 +2058,6 @@ lakehouse_scan_end(TableScanDesc bscan)
 
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(scan), &scan->cleanup);
 	lakehouse_scan_release(scan);
-	unregister_scan_for_dml(RelationGetRelid(scan->rs_base.rs_rd), scan);
 	if (scan->rs_base.rs_flags & SO_TEMP_SNAPSHOT)
 		UnregisterSnapshot(scan->rs_base.rs_snapshot);
 	RelationDecrementReferenceCount(scan->rs_base.rs_rd);
@@ -2671,6 +2694,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	int			n_overlay = 0;
 	int64		cut_pin = 0;
 	bool		has_pending = false;
+	bool		v3_anchor;
 	Snapshot	fresh_snapshot = NULL;
 	pg_uuid_t	pending_operation;
 	uint8		pending_input_digest[32];
@@ -2802,6 +2826,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	memcpy(request.incarnation_id, &scan->admission.incarnation, 16);
 	request.anchor_snapshot_id = scan->admission.anchor;
 	request.enrolled_schema_id = scan->admission.schema_id;
+	request.enrolled_spec_id = scan->admission.spec_id;
 
 	errbuf[0] = '\0';
 	observation = pg_datalake_managed_read_observe(&request, &status,
@@ -2810,6 +2835,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		managed_read_status_error(status, errbuf,
 								  "managed read could not observe the enrolled catalog");
 	scan->read_observation = observation;
+	v3_anchor = pg_datalake_managed_read_is_v3_anchor(observation);
 	scan->cut_proved = false;
 
 	pin_count = (int) pg_datalake_managed_read_pin_count(observation);
@@ -3486,35 +3512,19 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->current_task = 0;
 
 	/*
-	 * Metadata-only COUNT (for_count): the cut's two parts are disjoint by
-	 * construction — published base rows come from the plan's Parquet
-	 * metadata (no data-file reads) and overlay members from the ledger
-	 * row_count captured in the statement frame — so the sum is the
-	 * resolved scan's exact multiplicity.
+	 * A bound COUNT uses the same selected pin and statement ledger as the
+	 * scan.
 	 */
 	if (scan->for_count)
 	{
-		int64		total = 0;
+		int64		total;
 
-		/*
-		 * The elision contract (ffi.rs): record_count is pre-delete, so a
-		 * delete-bearing plan MUST decline. Unreachable today — capture
-		 * publications are INSERT-only — but fail closed for any future
-		 * writer that publishes deletes into certified pins.
-		 */
-		if (pg_datalake_scan_has_deletes(scan->session))
+		/* Preserve the v2 managed append profile's delete-bearing refusal. */
+		if (!v3_anchor && pg_datalake_scan_has_deletes(scan->session))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("managed COUNT is unsupported on a snapshot with Iceberg deletes")));
-
-		for (int t = 0; t < scan->task_count; t++)
-		{
-			int64		rows = pg_datalake_scan_task_rows(scan->session, t);
-
-			elog(DEBUG1, "managed-cut-debug: count task %d rows %lld",
-				 t, (long long) rows);
-			total += rows;
-		}
+		total = lakehouse_count_pinned_scan(scan->session, NULL);
 
 		/*
 		 * Only the cut's overlay members count: a segment outside the
@@ -3525,7 +3535,13 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			for (int v = 0; v < scan->n_overlay_row_counts; v++)
 				if (scan->cut_overlay_ids[o] == visible_ids[v])
 				{
-					total += scan->overlay_row_counts[v];
+					int64		rows = scan->overlay_row_counts[v];
+
+					if (rows < 0 || rows > PG_INT64_MAX - total)
+						ereport(ERROR,
+								(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								 errmsg("lakehouse: invalid managed COUNT or bigint overflow")));
+					total += rows;
 					break;
 				}
 		scan->cut_count = total;
@@ -3558,13 +3574,9 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 }
 
 /*
- * Metadata-only COUNT fast path for one capture-bound relation (spec 03,
- * "managed COUNT"): run the demand-time cut install with for_count set —
- * the statement frame captures the overlay ledger row_count and the plan
- * contributes the published base's Parquet-metadata task rows, both
- * disjoint by construction — then release the cut. Returns the exact
- * multiplicity; non-bound relations, unsupported shapes and unadmitted
- * roles ereport exactly as the scan path does.
+ * Resolve one capture-bound COUNT at demand time. Manifest-safe bases use
+ * record counts. A validated v3 anchor scans visible batches through the
+ * same session. The cut restricts overlay counts to visible members.
  */
 int64
 lakehouse_managed_cut_count(Oid relid)
@@ -3593,7 +3605,8 @@ lakehouse_managed_cut_count(Oid relid)
 	rel = RelationIdGetRelation(relid);
 	scan = palloc0(sizeof(LakehouseTableScanDescData));
 	scan->rs_base.rs_rd = rel;
-	scan->rs_base.rs_snapshot = GetTransactionSnapshot();
+	/* A cursor can fetch after another transaction commits at READ COMMITTED. */
+	scan->rs_base.rs_snapshot = GetActiveSnapshot();
 	scan->capture_bound = true;
 	scan->for_count = true;
 
@@ -4533,7 +4546,6 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			entry->n_tomb_files = w;
 		}
 	}
-	prune_scan_registry_above(mySubid);
 	(void) parentSubid;
 }
 

@@ -19,10 +19,14 @@ enum Case {
     MissingSchemaDefinition,
     DuplicateSchema,
     SiblingPin,
+    Partitioned,
+    WrongSpec,
+    MissingSpec,
+    Advanced,
     Drop,
 }
 
-fn provider(case: Case) -> (CString, std::thread::JoinHandle<()>) {
+fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let endpoint =
         CString::new(format!("http://{}", server.server_addr().to_ip().unwrap())).unwrap();
@@ -76,7 +80,7 @@ fn provider(case: Case) -> (CString, std::thread::JoinHandle<()>) {
         } else {
             3
         };
-        let metadata = json!({
+        let mut metadata = json!({
             "format-version": 2,
             "table-uuid": UUID.to_str().unwrap(),
             "location": root,
@@ -93,8 +97,29 @@ fn provider(case: Case) -> (CString, std::thread::JoinHandle<()>) {
                 {"snapshot-id": SIBLING, "schema-id": 3, "timestamp-ms": 3,
                  "sequence-number": 2, "manifest-list": format!("{root}/metadata/sibling.avro")}
             ]
-        })
-        .to_string();
+        });
+        if v3 {
+            metadata["format-version"] = json!(3);
+            if !matches!(case, Case::Advanced) {
+                metadata["current-snapshot-id"] = json!(ANCHOR);
+                metadata["refs"]["main"]["snapshot-id"] = json!(ANCHOR);
+            }
+            let fields = if matches!(case, Case::Partitioned) {
+                json!([{"field-id": 1000, "source-id": 1, "name": "id", "transform": "identity"}])
+            } else {
+                json!([])
+            };
+            if !matches!(case, Case::MissingSpec) {
+                let spec = if matches!(case, Case::WrongSpec) {
+                    8
+                } else {
+                    7
+                };
+                metadata["default-spec-id"] = json!(spec);
+                metadata["partition-specs"] = json!([{"spec-id": spec, "fields": fields}]);
+            }
+        }
+        let metadata = metadata.to_string();
         let range = format!("bytes 0-{}/{}", metadata.len() - 1, metadata.len());
         let etag = header("ETag", r#""managed-fixture""#);
         let modified = header("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT");
@@ -132,6 +157,29 @@ fn provider(case: Case) -> (CString, std::thread::JoinHandle<()>) {
     (endpoint, worker)
 }
 
+fn request(endpoint: &CStr) -> PgDatalakeManagedReadRequest {
+    PgDatalakeManagedReadRequest {
+        binding: PgDatalakeReadBinding {
+            expected_table_uuid: UUID.as_ptr(),
+            storage_root: ROOT.as_ptr(),
+            catalog_prefix: c"enrolled".as_ptr(),
+            s3_region: c"us-east-1".as_ptr(),
+        },
+        catalog_endpoint: endpoint.as_ptr(),
+        catalog_token: c"fixture".as_ptr(),
+        namespace: c"ns".as_ptr(),
+        table: c"events".as_ptr(),
+        s3_endpoint: endpoint.as_ptr(),
+        s3_access_key: c"test-access".as_ptr(),
+        s3_secret_key: c"test-secret".as_ptr(),
+        authority_id: [1; 16],
+        incarnation_id: [2; 16],
+        anchor_snapshot_id: ANCHOR,
+        enrolled_schema_id: 3,
+        enrolled_spec_id: 7,
+    }
+}
+
 #[test]
 fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifests() {
     for case in [
@@ -145,26 +193,8 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
         Case::SiblingPin,
         Case::Drop,
     ] {
-        let (endpoint, worker) = provider(case);
-        let request = PgDatalakeManagedReadRequest {
-            binding: PgDatalakeReadBinding {
-                expected_table_uuid: UUID.as_ptr(),
-                storage_root: ROOT.as_ptr(),
-                catalog_prefix: c"enrolled".as_ptr(),
-                s3_region: c"us-east-1".as_ptr(),
-            },
-            catalog_endpoint: endpoint.as_ptr(),
-            catalog_token: c"fixture".as_ptr(),
-            namespace: c"ns".as_ptr(),
-            table: c"events".as_ptr(),
-            s3_endpoint: endpoint.as_ptr(),
-            s3_access_key: c"test-access".as_ptr(),
-            s3_secret_key: c"test-secret".as_ptr(),
-            authority_id: [1; 16],
-            incarnation_id: [2; 16],
-            anchor_snapshot_id: ANCHOR,
-            enrolled_schema_id: 3,
-        };
+        let (endpoint, worker) = provider(case, false);
+        let request = request(&endpoint);
         let mut status = PgDatalakeReadStatus::ReadUnavailable;
         let mut owner = unsafe {
             pg_datalake_managed_read_observe(
@@ -176,6 +206,7 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
         };
         assert!(!owner.is_null());
         assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+        assert!(!unsafe { pg_datalake_managed_read_is_v3_anchor(owner) });
         assert_eq!(unsafe { pg_datalake_managed_read_pin_count(owner) }, 2);
         assert_eq!(unsafe { pg_datalake_managed_read_pin_at(owner, 0) }, HEAD);
         assert_eq!(unsafe { pg_datalake_managed_read_pin_at(owner, 1) }, ANCHOR);
@@ -231,6 +262,149 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
             pg_datalake_managed_read_observation_drop(&raw mut owner);
         }
         assert!(owner.is_null());
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn v3_anchor_requires_an_exact_main_stable_schema_and_enrolled_unpartitioned_spec() {
+    for case in [
+        Case::Advanced,
+        Case::Partitioned,
+        Case::WrongSpec,
+        Case::MissingSpec,
+        Case::MissingSchema,
+        Case::ChangedCurrentSchema,
+        Case::DuplicateSchema,
+    ] {
+        let (endpoint, worker) = provider(case, true);
+        let req = request(&endpoint);
+        let mut status = PgDatalakeReadStatus::ReadOk;
+        let owner = unsafe {
+            pg_datalake_managed_read_observe(
+                &raw const req,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(owner.is_null());
+        assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
+    for plan_selected in [true, false] {
+        let case = if plan_selected {
+            Case::Good
+        } else {
+            Case::Drop
+        };
+        let (endpoint, worker) = provider(case, true);
+        let req = request(&endpoint);
+        let mut status = PgDatalakeReadStatus::ReadUnavailable;
+        let mut owner = unsafe {
+            pg_datalake_managed_read_observe(
+                &raw const req,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+        assert!(unsafe { pg_datalake_managed_read_is_v3_anchor(owner) });
+        assert_eq!(unsafe { pg_datalake_managed_read_pin_count(owner) }, 1);
+        assert_eq!(unsafe { pg_datalake_managed_read_pin_at(owner, 0) }, ANCHOR);
+        // No pending append proof is applicable to a single enrolled v3 head.
+        let proof: PgDatalakeManagedPendingProof = unsafe { std::mem::zeroed() };
+        let included = unsafe {
+            pg_datalake_managed_read_prove_pending(
+                owner,
+                &raw const proof,
+                std::ptr::null_mut(),
+                0,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(included, 0);
+        assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
+        if plan_selected {
+            let member = 42_i64;
+            let retained = 1_u8;
+            for (pin, membership, members, visible, ok) in [
+                (SIBLING, 1, 0, 0, false),
+                (ANCHOR, 0, 0, 0, false),
+                (ANCHOR, 1, 1, 0, false),
+                (ANCHOR, 1, 1, 1, false),
+                (ANCHOR, 1, 0, 1, false),
+                (ANCHOR, 1, 0, 0, true),
+            ] {
+                let candidate = PgDatalakeManagedCutCandidate {
+                    pin,
+                    membership,
+                    members: if members == 0 {
+                        std::ptr::null()
+                    } else {
+                        &raw const member
+                    },
+                    member_count: members,
+                };
+                let mut selected = 0;
+                let mut overlay = 0;
+                let count = unsafe {
+                    pg_datalake_managed_read_select_cut(
+                        owner,
+                        &raw const candidate,
+                        1,
+                        if visible == 0 {
+                            std::ptr::null()
+                        } else {
+                            &raw const member
+                        },
+                        if visible == 0 {
+                            std::ptr::null()
+                        } else {
+                            &raw const retained
+                        },
+                        visible,
+                        &raw mut selected,
+                        &raw mut overlay,
+                        1,
+                        &raw mut status,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                assert_eq!(status == PgDatalakeReadStatus::ReadOk, ok);
+                assert_eq!(selected, if ok { ANCHOR } else { 0 });
+                assert_eq!(count, 0);
+            }
+        }
+        let session = unsafe {
+            pg_datalake_managed_read_plan_exact(
+                &raw mut owner,
+                ANCHOR,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(owner.is_null());
+        if plan_selected {
+            assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+            assert_eq!(
+                unsafe { session.as_ref() }.unwrap().read.plan().snapshot_id,
+                ANCHOR
+            );
+            unsafe { pg_datalake_scan_free(session) };
+        } else {
+            assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
+            assert!(session.is_null());
+        }
         worker.join().unwrap();
     }
 }
