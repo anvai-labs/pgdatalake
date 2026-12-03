@@ -582,6 +582,32 @@ pub struct LoadedDeletes {
 }
 
 impl LoadedDeletes {
+    fn applicable_deletion_vector(
+        &self,
+        file_path: &str,
+        sequence: i64,
+    ) -> Option<&std::sync::Arc<roaring::RoaringTreemap>> {
+        self.deletion_vectors
+            .get(file_path)
+            .filter(|(delete_sequence, _)| *delete_sequence >= sequence)
+            .map(|(_, bitmap)| bitmap)
+    }
+
+    /// This proof is available only for a scoped v3 plan containing DVs alone.
+    pub(crate) fn v3_position_is_live(
+        &self,
+        file_path: &str,
+        sequence: i64,
+        position: u64,
+    ) -> bool {
+        self.scoped_v3
+            && self.positions_by_file.is_empty()
+            && self.equality.is_empty()
+            && self
+                .applicable_deletion_vector(file_path, sequence)
+                .is_none_or(|bitmap| !bitmap.contains(position))
+    }
+
     /// The delete set for one data file. Applicability rules (doc 07,
     /// slice 20): position deletes are file-scoped (exact path match);
     /// equality deletes apply to data files with a strictly lower sequence
@@ -599,10 +625,8 @@ impl LoadedDeletes {
             )));
         }
         let deletion_vector = self
-            .deletion_vectors
-            .get(file_path)
-            .filter(|(seq, _)| *seq >= task_sequence_number)
-            .map(|(_, bitmap)| bitmap.clone());
+            .applicable_deletion_vector(file_path, task_sequence_number)
+            .cloned();
         // An applicable DV already represents the inherited position deletes.
         let mut positions = std::collections::BTreeSet::new();
         if deletion_vector.is_none() {

@@ -97,8 +97,9 @@ Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live row
 at the captured coordinate. Older snapshots and pinned external readers
 see the original bag. Rollback restores the original bag. A scan verifies
-the locator against the certified pin before output. COUNT checks the
-absolute coordinate in the live Parquet batches. A moved anchor or
+the locator against the certified pin and its already-loaded deletion vector
+before output, including under LIMIT. COUNT also checks the absolute
+coordinate in the live Parquet batches. A moved anchor or
 mismatched locator fails closed. Turning capture off still honors committed
 tombstones. Qualify physical WAL recovery with the same extension version.
 Use a disposable relation for this slice until native publication and

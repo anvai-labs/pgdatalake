@@ -81,6 +81,7 @@ include = [
     "pg_datalake_scan_task_rows",
     "PgDatalakePhysicalRow",
     "pg_datalake_scan_resolve_row",
+    "pg_datalake_scan_v3_position_is_live",
     "RowsHandle",
     "pg_datalake_rows_open",
     "pg_datalake_rows_open_interruptible",

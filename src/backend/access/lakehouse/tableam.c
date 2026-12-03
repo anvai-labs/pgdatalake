@@ -2779,6 +2779,10 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 					ereport(ERROR,
 							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							 errmsg("managed v3 tombstone target has ambiguous or changed file identity")));
+				if (!pg_datalake_scan_v3_position_is_live(scan->session, task, position))
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("managed v3 tombstone target is not live at the pinned snapshot")));
 				scan->has_tombstone = true;
 				scan->tombstone_task = task;
 				scan->tombstone_position = position;
