@@ -8,8 +8,9 @@
 
 The deterministic aggregate pullup covers the qualified q1, q6, and q35
 shapes. The q35 path uses the same extension planner code on the fork and
-stock PG19. The matcher validates an eligible rewrite before the application
-step. L1 and L2 selection are future work with separate evidence gates.
+stock PG19 as of #141. The matcher validates an eligible rewrite before the
+application step. The pinned q35 comparison collects paired evidence for
+entry 1. L1 and L2 selection have separate evidence gates.
 [q35 planner receipt](#joined-input-extension-to-entry-1) ·
 [Current progress](PROGRESS.md#reader-and-planner-performance)
 
@@ -202,7 +203,7 @@ Storage-op telemetry per scan (extends the #66 canary counters, recorded into qu
 3. **Physical stats collector** (L0): `table_stats`/`column_stats` tables + snapshot-scoped collection at first scan per snapshot. Depends on: 2 (persistence + consent machinery). Blocks: D-remedy (pruning), E-remedy (stats).
 4. **Full-sweep qualification with telemetry** identifies the queries that retain a correlated SubPlan and records their dominant signatures. Label every TPC-DS 99 and TPC-H 21 query. Depends on 2, with 3 required for D/E labels. Supplies the evidence for 5.
 5. **Registry entry 2 — hashed EXPR SubPlans** requires confirmed family-B shapes from 4, an equivalence table with NULL parity per operator, a matcher, and fixtures. Entry 2 supplies a variant for L1 selection on verified family-B shapes.
-6. **L1 parametric model** — depends on: 4's dataset + 5's second variant. Blocks: 7.
+6. **L1 parametric model** requires the labeled dataset from 4. Entry 1 can be measured against the ordinary plan before entry 2 qualifies. Family B enters selection only after 5 passes. Blocks: 7.
 7. **L2 ONNX selector** — depends on: 6's residuals justifying it (§3 rule 3).
 
 Entry 1 already offers a validated rewrite and an ordinary-plan control for
@@ -350,8 +351,20 @@ work started and work reused so contention is distinguishable from a poor choice
 The managed selector must finish its cut proof before scheduling its files. See
 [setting scope and capacity across connections](modules/02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections).
 
+The q35 canary compares the two available plans in one read-only backend at
+identical table pins. It verifies eligible plan shapes before timing and
+compares every result against an independently supplied row count and
+multiset digest. The order alternates. A separate analyzed plan records
+actual loops without adding its execution to the timed samples. The
+receipt captures effective planner and reader settings, source and package
+identifiers, and logical storage operation counts when the package exposes
+them. A timeout, result mismatch or unexpected plan disqualifies the pair.
+A passing canary provides evidence for q35 at the recorded settings. The
+full-sweep and cross-profile gates govern the first fitted L1 selector.
+[Reproduce the paired canary](../../scripts/perf/README.md#compare-the-two-q35-plans)
+
 ### 6.3 L2 — ONNX-compiled variant selector in the hot path
-The decision runs in `lakehouse_count_exec_planner` between matcher pass and standard_planner — ONCE per statement at plan time, never per row. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
+The decision runs in the shared PostgreSQL adapter after it validates an aggregate candidate and before it mutates the query for `standard_planner`. The fork and stock paths call the same decision once per planning invocation, including replanning. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
 
 **Capacity ladder** — model capacity is a measured dial, not a guess. Each level ships only with (a) a measured p99 decision latency via the embedded evaluator on EVERY active profile per §6.4 rule 3 and (b) an accuracy receipt (wrong-variant rate on the labeled sweep vs L1). Bigger weights must BUY accuracy: a level with no wrong-variant improvement over the incumbent is rejected regardless of latency.
 

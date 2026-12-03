@@ -17,9 +17,12 @@ TPCDS_TABLES = {
 TPCDS_IO_TABLES = (TPCDS_TABLES - {"item"}) | {
     "customer_address", "customer_demographics", "reason",
 }
+TPCDS_PULLUP_SET = ("query35",)
+TPCDS_PULLUP_TABLES = {"catalog_sales", "date_dim", "item"}
 TPCDS_PINNED_SETS = {
     "q1-q3": ("query1", "query2", "query3"),
     "q1-q9-q10": ("query1", "query9", "query10"),
+    "q35-pullup": TPCDS_PULLUP_SET,
 }
 SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uuid",
                   "storage_root", "s3_endpoint", "s3_region"}
@@ -75,8 +78,12 @@ def load_oracle(path, query_names, query_dir):
                        for key in ("reference_engine", "dataset"))):
         raise ValueError("Expected v1 with a reference engine and dataset")
     selected_queries = set(query_names)
-    expected_tables = (TPCDS_IO_TABLES if selected_queries == set(TPCDS_PINNED_SETS["q1-q9-q10"])
-                       else TPCDS_TABLES)
+    if selected_queries == set(TPCDS_PULLUP_SET):
+        expected_tables = TPCDS_PULLUP_TABLES
+    elif selected_queries == set(TPCDS_PINNED_SETS["q1-q9-q10"]):
+        expected_tables = TPCDS_IO_TABLES
+    else:
+        expected_tables = TPCDS_TABLES
     actual_tables = set(data["tables"])
     if actual_tables != expected_tables:
         missing = sorted(expected_tables - actual_tables)
@@ -180,6 +187,65 @@ def attempt(cur, query, expected):
     return result
 
 
+
+def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin):
+    """Collect paired q35 observations. The caller holds the preflight transaction."""
+    def set_mode(mode):
+        cur.execute("SET LOCAL lakehouse.agg_pullup = %s", (mode,))
+        cur.execute("SELECT pg_backend_pid(), current_setting('lakehouse.agg_pullup')")
+        pid, observed_mode = cur.fetchone()
+        if observed_mode != mode or pid != record.setdefault("backend_pid", pid):
+            raise ValueError("backend or effective pullup mode changed during q35 qualification")
+
+    def read_plan(mode, analyze=False):
+        options = "ANALYZE, TIMING OFF, " if analyze else ""
+        cur.execute(f"EXPLAIN ({options}COSTS, SETTINGS, VERBOSE, FORMAT JSON) " + query)
+        (plan,) = cur.fetchone()
+        pending = [plan[0]["Plan"]]
+        grouped = False
+        subplan = False
+        while pending:
+            node = pending.pop()
+            grouped |= node.get("Alias") == "agg_pullup"
+            subplan |= node.get("Parent Relationship") == "SubPlan"
+            pending.extend(node.get("Plans", ()))
+        if mode == "on" and (not grouped or subplan):
+            raise ValueError("q35 pullup on: expected the grouped aggregate without a SubPlan")
+        if mode == "off" and (grouped or not subplan):
+            raise ValueError("q35 pullup off: expected the correlated SubPlan")
+        return plan
+
+    record.update(status="FAIL", arms={mode: {"samples": []} for mode in ("off", "on")},
+                  origin_counters="storage_operations" if capture_origin else "unavailable")
+    arms = record["arms"]
+    for mode, arm in arms.items():
+        set_mode(mode)
+        arm["plan"] = read_plan(mode)
+
+    for index in range(-int(warmup), samples):
+        for mode in (("on", "off") if index % 2 else ("off", "on")):
+            arm = arms[mode]
+            set_mode(mode)
+            if capture_origin:
+                cur.execute("SELECT lakehouse.origin_stats_reset()")
+            sample = attempt(cur, query, expected)
+            if index < 0:
+                arm["warmup"] = sample
+            else:
+                arm["samples"].append(sample)
+            if sample["status"] != "PASS":
+                return
+            if capture_origin:
+                cur.execute("SELECT to_jsonb(s) FROM lakehouse.origin_stats() AS s")
+                (sample["origin"],) = cur.fetchone()
+
+    for mode, arm in arms.items():
+        arm["summary"] = summarize_samples(arm["samples"])
+        set_mode(mode)
+        arm["analyzed_plan"] = read_plan(mode, analyze=True)
+    record["status"] = "PASS"
+
+
 def run_pinned(connect, args, query_names, database_error):
     # Reserve a fresh destination even if loading the oracle or connecting fails.
     with Path(args.receipt).open("x") as output:
@@ -207,8 +273,25 @@ def write_receipt(connect, args, query_names, database_error, output):
                         "current_setting('max_parallel_workers_per_gather'), current_setting('jit')")
             keys = ["postgres", "lakehouse", "work_mem", "max_parallel_workers_per_gather", "jit"]
             receipt["observed_settings"] = dict(zip(keys, cur.fetchone()))
+            paired_pullup = tuple(query_names) == TPCDS_PULLUP_SET
+            if paired_pullup:
+                settings = ["lakehouse.cache_enabled", "lakehouse.read_window_growth",
+                            "lakehouse.read_coalescing", "lakehouse.parallel_small_ranges",
+                            "lakehouse.transport_pool", "lakehouse.plan_rows_mode",
+                            "from_collapse_limit", "join_collapse_limit", "geqo"]
+                cur.execute("SELECT name, current_setting(name) FROM unnest(%s::text[]) AS opts(name)",
+                            (settings,))
+                receipt["observed_settings"].update(cur.fetchall())
+                cur.execute("SELECT to_regprocedure('lakehouse.origin_stats()') IS NOT NULL "
+                            "AND to_regprocedure('lakehouse.origin_stats_reset()') IS NOT NULL")
+                (capture_origin,) = cur.fetchone()
             for name in query_names:
                 record = receipt["queries"][name]
+                if paired_pullup:
+                    collect_pullup_samples(cur, queries[name], oracle["queries"][name],
+                                           args.samples, args.warmup, record,
+                                           capture_origin=capture_origin)
+                    continue
                 record["status"] = "FAIL"
                 if args.warmup:
                     record["warmup"] = attempt(cur, queries[name], oracle["queries"][name])

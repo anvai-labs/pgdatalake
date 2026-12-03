@@ -2,8 +2,9 @@
 
 ## Reader and planner performance
 
-The q35 joined-input aggregate rewrite is implemented and locally verified
-on the fork and stock PG19. The SF1 query returned `16752.74` on both builds.
+The q35 joined-input aggregate rewrite and opt-in small-range overlap
+merged in #141 (`96335e9e7b0`). The planner rewrite was verified on the
+fork and stock PG19. The SF1 query returned `16752.74` on both builds.
 The fork completed in 4.49 s with 248 range GETs. The date-first correlated
 control used 1,944. Stock PG19 completed in 4.60 s with the rewrite enabled.
 Both builds passed the q1/q6/q35 planner fixture. The verified planner result
@@ -13,8 +14,10 @@ The shared reader's opt-in small-range overlap passed the signed Rust wire
 test with a held response, exact projected ranges, and cancellation.
 Production-scale latency and the ProximaDB and Python adapters still need
 their own receipts. The plan selector is a separate dependency chain.
-It starts with validated rewrites and existing telemetry, then adds L1,
-with L2 conditional on its residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
+The paired q35 canary captures exact pins, result parity, actual plan
+loops and effective settings. Next run the five-sample comparison on the
+named SF1 and SF10 profiles and collect the remaining labeled variants
+before fitting L1. L2 depends on L1 residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
 
 ## Published reader and current dependency order
 
