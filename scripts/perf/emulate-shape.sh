@@ -52,7 +52,7 @@ CREATEDB=0
 psql -h /tmp -p $PORT -U vsingh -d postgres -qAt -c "SELECT 1 FROM pg_database WHERE datname='emul'" | grep -q 1 || CREATEDB=1
 if [ "$CREATEDB" = 1 ]; then
   psql -h /tmp -p 5596 -U vsingh -d postgres -qAt -c "CREATE DATABASE emul TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'"
-  psql -h /tmp -p 5596 -U vsingh -d emul -qAt -c "CREATE EXTENSION lakehouse; ALTER EXTENSION lakehouse UPDATE TO '1.27'"
+  psql -h /tmp -p 5596 -U vsingh -d emul -qAt -c "CREATE EXTENSION lakehouse"
 fi
 echo "emulate-shape: $NAME ready (profile=$PROFILE cpus=$CPUS mem=$MEM port=$PORT)"
 INSIDE

@@ -338,10 +338,13 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
  * snapshot. The reader applies the same delete semantics as a normal scan.
  */
 static int64
-lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks, LakehouseFileOpen *file_open)
+lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
+							LakehouseFileOpen *file_open,
+							uint64 excluded_task, uint64 excluded_position)
 {
 	RowsHandle *volatile rows = NULL;
 	int64		count = 0;
+	bool		excluded = false;
 
 	pg_datalake_scan_file_open_configure(session, file_open->requested);
 
@@ -365,6 +368,7 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks, LakehouseFileOpe
 			{
 				PgDatalakeRowBatch batch;
 				int			status;
+				uint64		rows_in_batch;
 
 				errbuf[0] = '\0';
 				status = lakehouse_next_nonempty_batch(rows, &batch, errbuf,
@@ -376,11 +380,24 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks, LakehouseFileOpe
 							(errcode(ERRCODE_DATA_EXCEPTION),
 							 errmsg("lakehouse: could not count rows in task %llu: %s",
 									(unsigned long long) task, errbuf)));
-				if ((uint64) batch.live_count > (uint64) (PG_INT64_MAX - count))
+				rows_in_batch = batch.live_count;
+				if (task == excluded_task && !excluded && excluded_position >= batch.start_abs)
+				{
+					uint64		position = excluded_position - batch.start_abs;
+
+					for (uint64 i = 0; i < batch.live_count; i++)
+						if (batch.live_idx[i] == position)
+						{
+							excluded = true;
+							rows_in_batch--;
+							break;
+						}
+				}
+				if (rows_in_batch > (uint64) (PG_INT64_MAX - count))
 					ereport(ERROR,
 							(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 							 errmsg("lakehouse: COUNT exceeds bigint range")));
-				count += batch.live_count;
+				count += rows_in_batch;
 			}
 			pg_datalake_rows_close(rows);
 			rows = NULL;
@@ -392,6 +409,10 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks, LakehouseFileOpe
 			pg_datalake_rows_close(rows);
 	}
 	PG_END_TRY();
+	if (excluded_task < tasks && !excluded)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("managed v3 tombstone target is not live at the pinned snapshot")));
 	return count;
 }
 
@@ -416,7 +437,19 @@ lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, Lakehouse
 	}
 	if (from_manifest != NULL)
 		*from_manifest = proved;
-	return proved ? total : lakehouse_count_pinned_rows(session, tasks, file_open);
+	return proved ? total : lakehouse_count_pinned_rows(session, tasks, file_open,
+														tasks, 0);
+}
+
+/* Local deletes require checking the absolute position in the live batch. */
+int64
+lakehouse_count_pinned_scan_excluding(ScanSession *session, LakehouseFileOpen *file_open,
+									  uint64 task, uint64 position)
+{
+	uint64		tasks = pg_datalake_scan_task_count(session);
+
+	Assert(task < tasks);
+	return lakehouse_count_pinned_rows(session, tasks, file_open, task, position);
 }
 
 static void
