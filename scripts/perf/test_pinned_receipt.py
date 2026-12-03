@@ -198,13 +198,14 @@ class PinnedReceiptTest(unittest.TestCase):
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
             def __init__(self, same_plan=False, late_mismatch=False, missing_join=None,
-                         initplan=None, cartesian=None, quoted=False):
+                         initplan=None, cartesian=None, quoted=False, scalar_threshold=False):
                 self.same_plan = same_plan
                 self.late_mismatch = late_mismatch
                 self.missing_join = missing_join
                 self.initplan = initplan
                 self.cartesian = cartesian
                 self.quoted = quoted
+                self.scalar_threshold = scalar_threshold
                 self.mode = None
                 self.modes = []
                 self.origin_resets = 0
@@ -246,6 +247,8 @@ class PinnedReceiptTest(unittest.TestCase):
                         node["Group Key"] = ['"sales_inner"."cs_item_sk"' if self.quoted else "sales_inner.cs_item_sk"]
                     else:
                         node["Parent Relationship"] = "SubPlan"
+                    if plan == "on" and self.scalar_threshold:
+                        node = {"Node Type": "Limit", "Parent Relationship": "InitPlan", "Plans": [node]}
                     return ([{"Plan": {"Plans": [date, node]}}],)
                 if "pg_backend_pid()" in self.query:
                     return (42, self.mode)
@@ -279,6 +282,9 @@ class PinnedReceiptTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, f"pullup {mode}"):
                             collect_pullup_samples(cursor, "SELECT 1", {}, 1, False,
                                                    {}, capture_origin=False)
+            with self.assertRaisesRegex(ValueError, "pullup on"):
+                collect_pullup_samples(Cursor(scalar_threshold=True), "SELECT 1", {}, 1, False,
+                                       {}, capture_origin=False)
             run.assert_not_called()
 
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):

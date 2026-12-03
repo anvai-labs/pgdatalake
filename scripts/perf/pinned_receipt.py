@@ -284,9 +284,9 @@ def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, cap
         cur.execute(f"EXPLAIN ({options}COSTS, SETTINGS, VERBOSE, FORMAT JSON) " + query)
         (plan,) = cur.fetchone()
         arm["analyzed_plan" if analyze else "plan"] = plan
-        nodes = list(plan_nodes(plan[0]["Plan"]))
-        subplans = [node for node in nodes if node.get("Parent Relationship") == "SubPlan"]
-        grouped = [node for node in nodes if node.get("Group Key")
+        root = plan[0]["Plan"]
+        subplans = [node for node in plan_nodes(root) if node.get("Parent Relationship") == "SubPlan"]
+        grouped = [node for node in plan_nodes(root, row_inputs_only=True) if node.get("Group Key")
                    and node.get("Partial Mode") != "Partial" and q35_inner_average(node)]
         if mode == "on" and (len(grouped) != 1 or subplans):
             raise ValueError("q35 pullup on: expected the grouped aggregate over both inputs without a SubPlan")
