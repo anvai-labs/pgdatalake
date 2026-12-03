@@ -406,6 +406,21 @@ match_joined_agg_quals(Query *sq, AggPullupContext *ctx, Node *expr)
 }
 
 static bool
+constant_scale(Node *expr)
+{
+	if (IsA(expr, FuncExpr))
+	{
+		FuncExpr   *coercion = (FuncExpr *) expr;
+
+		if ((coercion->funcid == F_FLOAT4_NUMERIC ||
+			 coercion->funcid == F_FLOAT8_NUMERIC) &&
+			list_length(coercion->args) == 1)
+			expr = linitial(coercion->args);
+	}
+	return IsA(expr, Const);
+}
+
+static bool
 legacy_null_on_empty(Node *expr)
 {
 	if (IsA(expr, Aggref))
@@ -438,8 +453,8 @@ legacy_null_on_empty(Node *expr)
 			Node	   *left = linitial(op->args);
 			Node	   *right = lsecond(op->args);
 
-			return (IsA(left, Const) && legacy_null_on_empty(right)) ||
-				(IsA(right, Const) && legacy_null_on_empty(left));
+			return (constant_scale(left) && legacy_null_on_empty(right)) ||
+				(constant_scale(right) && legacy_null_on_empty(left));
 		}
 	}
 	return false;

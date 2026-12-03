@@ -309,6 +309,8 @@ jobs:
             --rust-reader "$examples/published_reader_fixture" --dv-writer "$examples/managed_deletion_vector_fixture"
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw -c lakehouse.agg_pullup=on' \
+            python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/fdw-count-check.py
           set -o pipefail
           src/test/lakehouse/fixtures/stock-scoped-tls.sh | tee "$RUNNER_TEMP/stock-scoped.log"
