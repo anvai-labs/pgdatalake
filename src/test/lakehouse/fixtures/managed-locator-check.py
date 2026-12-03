@@ -100,6 +100,8 @@ def exercise(db, directory):
                 OPTIONS (table '{db}.events', snapshot_id '{HEAD}');
         """)
 
+        # Virtual offset 2048 was usable even on small PostgreSQL blocks.
+        assert sql(db, "SELECT ctid::text FROM events WHERE score = 0 AND ctid::text = '(0,2048)'") == "(0,2048)"
         a_tail, b_first = "(4294967295,1)", f"({fanout},1)"
         select_dups = "SELECT ctid::text FROM events WHERE score = 20 ORDER BY 1"
         duplicate_tids = sql(db, select_dups).splitlines()

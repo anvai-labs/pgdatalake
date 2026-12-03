@@ -4,6 +4,12 @@
 
 #include <assert.h>
 
+/* Exercise the compile-time task stride used by PostgreSQL's block sizes. */
+#ifdef TEST_BLCKSZ
+#undef BLCKSZ
+#define BLCKSZ TEST_BLCKSZ
+#endif
+
 #include "lakehouse_tid.h"
 
 static void
@@ -51,7 +57,7 @@ main(void)
 	const uint64 rows_per_task = (uint64) MaxOffsetNumber * 2048;
 	const uint64 last_task = MaxBlockNumber / MaxOffsetNumber;
 	const uint64 last_block_in_task = MaxBlockNumber % MaxOffsetNumber;
-	const OffsetNumber max_offset = Min(MaxOffsetNumber, 2048);
+	const OffsetNumber max_offset = 2048;
 
 	check_roundtrip(0, 0, 0, 1);
 	check_roundtrip(0, 2048, 1, 1);
@@ -74,6 +80,6 @@ main(void)
 	check_invalid(1, max_offset + 1);
 	check_invalid(0, SpecTokenOffsetNumber);
 	if (MaxOffsetNumber < 2048)
-		check_unaddressable(0, MaxOffsetNumber);
+		check_roundtrip(0, MaxOffsetNumber, 0, MaxOffsetNumber + 1);
 	return 0;
 }

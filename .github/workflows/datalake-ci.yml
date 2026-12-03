@@ -191,10 +191,11 @@ jobs:
             src/test/lakehouse/fixtures/batch-pull-check.c "$lake/batch_fill.c" \
             -Wl,--gc-sections -o "$RUNNER_TEMP/batch-pull-check"
           "$RUNNER_TEMP/batch-pull-check"
-          cc -std=gnu17 -O2 -DFRONTEND -Werror=implicit-function-declaration \
-            -I"$lake" -I"$("$pg_config" --includedir-server)" \
-            src/test/lakehouse/fixtures/managed-tid-check.c -o "$RUNNER_TEMP/managed-tid-check"
-          "$RUNNER_TEMP/managed-tid-check"
+          for block_size in 1024 2048 4096 8192 16384 32768; do
+            cc -std=gnu17 -O2 -DTEST_BLCKSZ="$block_size" -I"$lake" -I"$("$pg_config" --includedir-server)" \
+              src/test/lakehouse/fixtures/managed-tid-check.c -o "$RUNNER_TEMP/managed-tid-check"
+            "$RUNNER_TEMP/managed-tid-check"
+          done
 
       - name: Publication claims, COW and lost catalog replies with Trino
         run: |
