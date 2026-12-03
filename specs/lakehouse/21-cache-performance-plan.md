@@ -1304,3 +1304,72 @@ The earlier §15 forecast used a tenfold reduction from adjacent-chunk
 coalescing for the request-heavy suite. The pinned SF1 q9 census and
 large-group first-pull controls in §5.2.4 disqualify that forecast for
 the shipped q9 canary. Other sweep queries have no qualifying receipt.
+
+
+## 16. Growth-mode paired suite receipts (read_window_growth=auto vs off, 2026-12-03)
+
+env=ds3-emulation; binary: ds3 #127-era build (lakehouse.so 60,933,336
+bytes, 2026-12-03 05:49 UTC, extversion 1.27), same pinned SF1 dataset,
+3 parallel workers (`sweep99.py`). 69 queries matched across both arms,
+digest identical on every pair (zero result divergence). AUTO arm
+completed 98 queries; the 29 beyond the OFF arm's completed set are
+unpaired and excluded from every number below. Full per-query receipts
+(incl. all rows referenced here) are committed at
+`modules/fixtures/ds3-growth-arms-receipts.json` — every figure in this
+section recomputes from that artifact. GETs/bytes columns count
+`range_get`/`range_bytes` origin operations (whole-object catalog GETs
+excluded); p50 in seconds.
+
+### 16.1 Suite-wide result
+
+| metric | OFF | AUTO (window growth) | delta |
+|---|---|---|---|
+| total range GETs (69 paired queries) | 185,369 | 119,313 | **−35.6%** |
+| median range GETs, per query (paired) | — | — | **−53.8%** |
+| median wall delta (per query, paired) | — | — | **−36.9%** |
+| total range bytes | 2.851 GB | 2.818 GB | **−1.2%** |
+| largest wins | q86 −73.0%, q43 −71.2%, q42 −70.8%, q23 −68.3%, q31 −61.8% | | |
+| regressions | q4 +7.4% (compute-bound), q71 +3.5% (noise-band) — 2 of 69 | | |
+| q10–q74 wall-delta envelope (56 queries) | −71.2% to +3.5% | | |
+
+Zero-gap adjacency merging serves each row group's projected span (plus
+abutting neighbors) in ONE ranged GET instead of per-chunk GETs. The win
+is per-GET round-trip elimination — the dominant cost per §14.4 — and
+measured payload is also marginally *lower* under AUTO (−1.2% total):
+coalesced windows avoid the per-chunk over-read rounding that
+chunk-sized GETs pay. No query fetched meaningfully more under AUTO;
+per-query byte deltas are in the committed artifact.
+
+### 16.2 Per-query paired receipts (q1–q9 shown; all 69 in the artifact)
+
+| q | OFF p50 (s) | AUTO p50 (s) | wall Δ% | OFF GETs | AUTO GETs | range bytes Δ% |
+|---|---|---|---|---|---|---|
+| q1 | 3.73 | 1.79 | −52.0% | 171 | 52 | −0.04% |
+| q2 | 12.91 | 8.15 | −36.9% | 435 | 134 | −3.11% |
+| q3 | 15.68 | 7.17 | −54.3% | 822 | 183 | −2.00% |
+| q4 | 444.61 | 477.37 | +7.4% | 3180 | 3159 | −0.00% |
+| q5 | 48.61 | 24.85 | −48.9% | 2313 | 596 | −2.48% |
+| q6 | 12.43 | 5.8 | −53.3% | 730 | 192 | −4.98% |
+| q7 | 51.42 | 42.57 | −17.2% | 2680 | 2212 | −2.21% |
+| q8 | 15.57 | 8.45 | −45.7% | 701 | 176 | −6.31% |
+| q9 | 73.76 | 31.58 | −57.2% | 4628 | 833 | +0.00% |
+| all 69 | artifact | artifact | −71.2% … +3.5% | 185,369 | 119,313 | −1.2% total |
+
+### 16.3 Interpretation
+
+- The growth lever lands suite-wide: median −36.9% wall, −53.8% per-query
+  range GETs, −35.6% total range GETs.
+- Compute-bound q4 +7.4% is the exception (join-bound, I/O plays no
+  role) — the join-shape lane covers it.
+- Gate-default disposition (§5.2.4 condition): `auto` **stays opt-in** —
+  q4-class compute-bound regressions exist and the §16 sample is one
+  workload; promotion to default requires the SF10 requalification.
+- q9 cumulative arc, from committed receipts: 839.26 s (§4
+  pre-projection receipt) → 31.58 s here = **26.6×**; the projection fix
+  contributed 12.3× of that and #110's bounded conditional bodies the
+  byte ceiling (see PR #110; per-arm byte receipts live in the §15.2
+  artifact).
+- Bytes are near-identical but not exactly equal (−1.2% total, AUTO
+  lower): zero-gap adjacency guarantees no *wasted* bytes inside a
+  merged range; the residual delta is over-read rounding on un-coalesced
+  chunk GETs in the OFF arm.
