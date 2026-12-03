@@ -170,3 +170,23 @@ Rebuild the three-panel latency and request-count figure with
 `python3 scripts/perf/plot_read_frontier.py` (Matplotlib). The plotted
 ranges are observed extrema for the measured samples. Compare settings
 within a panel at the same SQL, dataset and deployment.
+
+### Replay the three read-window modes
+
+Stock and fork sessions can opt into the adaptive reader with
+`SET LOCAL lakehouse.read_window_growth = 'auto'` inside a transaction.
+For the matched guarded-q9 experiment, keep the package, both table pins,
+layout, backend, memory and remaining reader switches fixed across the
+`off`, `auto` and `on` arms. Report the first-pull experiment separately
+from full traversal. To reproduce the offline comparison of the four measured
+scale/layout cells, run:
+
+```sh
+python3 scripts/perf/auto_growth_receipt.py specs/lakehouse/modules/fixtures/auto-growth-guarded-q9.ndjson
+```
+
+The range-only qualification rejects whole Parquet GETs and unattributed body bytes.
+The report retains individual timings, signed S3 read attempts and bytes.
+Its cost score uses the number of S3 GET/HEAD attempts per completion.
+A deployment cost comparison also needs a tariff, compute allocation,
+storage and throughput at representative concurrency.

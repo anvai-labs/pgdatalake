@@ -723,6 +723,86 @@ within columns or repeated fact scans. q95 needs its own pins, bindings and
 trace. Its 110,471 historical logical reads alone do not identify a mergeable
 pair. Planner, cache permission and managed visibility contracts stay separate.
 
+#### 5.2.5 Automatic growth on real subsequent batch demand
+
+The Rust decoder starts each eligible file conservatively in `auto` mode.
+Only a pull after a nonempty physical batch can promote it. A retained prefix
+moves to the matching chunk window without reading the object. Filtered and
+deleted rows can postpone the first visible row across physical batches.
+PostgreSQL snapshots the setting per opened scan and supplies cancellation.
+The common decoder owns the decision for both row and batch iterators. The
+existing on mode, four-leaf admission, per-window cap, independent page-header
+buffers and storage range validation also apply to the automatic policy.
+[Reader decision and caps](modules/02e-read-window-policy.md)
+
+The three-mode receipt uses the guarded single-scan SQL in §5.3, stock PG19
+and a signed local REST/S3 fixture. It differs from the original five-CASE
+Garage benchmark in SQL, deployment and pins. Each timed cell has three
+pairs with a common backend. One heap-derived numeric result and multiplicity
+is required on every arm at each scale. Below are Parquet range attempts
+per completion. Full traversal transferred the same bytes in all three modes.
+
+| Scale and file packing | Off | Auto | On | Parquet bytes |
+|---|---:|---:|---:|---:|
+| SF1, seven fact files | 147 | 133 | 117 | 26,877,744 |
+| SF1, two fact files | 137 | 113 | 107 | 26,863,930 |
+| SF10, 56 fact files | 1,235 | 1,121 | 1,009 | 265,970,880 |
+| SF10, ten fact files | 1,143 | 937 | 917 | 265,843,434 |
+
+Median seconds for off/auto/on were 2.006/2.003/2.003 on SF1 unpacked,
+1.975/1.964/1.979 on SF1 compact, 19.917/19.728/19.602 on SF10 unpacked and
+19.467/19.373/19.370 on SF10 compact. Full extrema and individual times are
+in the replay. A separate SF1 run held an AUTO-specific signed response
+body and returned `57014` in 26.6 ms in one sample, before releasing the
+body. The client received zero rows. A fresh execution in the same backend
+returned the expected row and signed request multiset at the same pins.
+The native qualification module was built before final test-only additions
+and one whitespace change. Its module and build-input digests are in the
+receipt. Full raw qualification SHA-256:
+`6b0fda8c828b71cc360a49892f0531dedfa65808249bba40a6da9d9a975650f2`.
+
+CPU affinity covered eight logical CPUs, PostgreSQL parallel workers were
+disabled and `work_mem` was fixed at 4 MB. The recorded plans contain two
+foreign scans, a plain aggregate and a CTE scan. On the cold one-row controls
+auto and off requested the same signed ranges. Both used six Parquet GETs,
+including 1,158,298 bytes on compact SF10. The receipt reports a proxy for
+the storage-request component of cost. To compare cost per completed query,
+also measure host occupancy and spill at the intended concurrency, then apply
+the deployment tariff. Qualify new query templates and multi-tenant resource
+use before promoting the default or fitting a general frontier estimator.
+[Portable three-mode timed receipt](modules/fixtures/auto-growth-guarded-q9.ndjson) ·
+[Offline replay](../../scripts/perf/README.md#replay-the-three-read-window-modes)
+
+**Execution-memory sensitivity.** Two independent controls kept `auto`, the
+stock PG19 module, 8-CPU affinity, signed loopback provider and pins fixed
+within the comparison. Each setting has three timed completions plus a
+separate `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. The heap q9 oracle and
+a separately computed Arrow decile oracle checked the respective outputs.
+
+| Query and setting | Median s (min–max) | Temp-file bytes per completion | Parquet GETs and bytes |
+|---|---:|---:|---:|
+| SF10 compact guarded q9, 4 MB | 19.746 (19.740–19.765) | 0 | 937 / 265,843,434 |
+| Same pin and query, 64 MB | 19.848 (19.592–20.230) | 0 | 937 / 265,843,434 |
+| SF1 compact profit deciles, 4 MB | 0.920 (0.900–0.948) | 30,139,082 | 100 / 15,268,108 |
+| Same pin and query, 64 MB | 0.976 (0.970–0.992) | 0 | 100 / 15,268,108 |
+
+The decile control ranks 537,419 sale lines by profit and returns ten grouped
+rows. The 4 MB inner sort used external merge. The 64 MB inner sort used
+in-memory quicksort and the WindowAgg stayed in memory. Temp-file length
+and root temp blocks are different counters. For a paid service, price any
+chargeable temp I/O according to its billing unit and include memory density
+in cost per completed query. These local serial trials provide no fleet
+billing measurement. A subsequent SF1 decile control admitted three concurrent
+sessions, with one warmup wave and three timed waves per setting. At 4 MB
+and 64 MB respectively, useful throughput was 2.890 and 2.690 completions/s.
+Median sampled peak aggregate backend-private memory was 47.05 and 219.01
+MiB. Each three-query wave had 300 signed range GETs and 45,804,324 Parquet
+bytes. At 4 MB the server reported six temp files totaling 90,417,246 bytes
+per wave. At 64 MB it reported zero. All 24 results including warmups matched
+the oracle. Samples of the three backends were sequential, nominally 25 ms
+apart, and exclude the fixture, other server processes and OS cache. These
+waves share one local provider and evaluate one concurrency level.
+
 ### 5.3 Acceptance and performance sequence
 
 Use §4.1 as a historical projection-corrected reference and take a fresh

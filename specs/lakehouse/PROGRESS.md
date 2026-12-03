@@ -30,6 +30,8 @@ for the file owners and first reds. R4 owns slot cost. Reconcile PR #109's nativ
 batch/planning proposal on this baseline before it changes a shared interface.
 The upstream sync has its separate integration queue.
 
+The read-window policy has a shared Rust `auto` mode for published Parquet reads. It starts conservatively per file and uses the second physical batch pull to admit bounded growth. Explicit `off` and `on` remain controls. The [policy and evidence contract](modules/02e-read-window-policy.md) owns the measured covariates, action labels and promotion gates. [Host adapter work packages](modules/02d-embedded-published-reader.md#composing-the-reader-with-an-external-execution-engine) describe where ProximaDB and the embedded client can consume an admitted owned stream and which visibility guarantees each host must supply.
+
 ## Earlier integration evidence
 
 Public #100 at `d929bdfa9af` integrated the reader audit after

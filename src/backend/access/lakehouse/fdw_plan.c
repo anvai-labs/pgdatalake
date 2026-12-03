@@ -177,7 +177,7 @@ static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 static bool lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
 static bool lakehouse_read_coalescing = false;
-static bool lakehouse_read_window_growth = false;
+static int	lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
@@ -202,9 +202,9 @@ assign_read_coalescing(bool enabled, void *extra)
 }
 
 static void
-assign_read_window_growth(bool enabled, void *extra)
+assign_read_window_growth(int mode, void *extra)
 {
-	pg_datalake_core_read_window_growth_set_enabled(enabled);
+	pg_datalake_core_read_window_growth_set_mode(mode);
 }
 
 static void
@@ -219,6 +219,31 @@ lakehouse_fdw_plan_guc_init(void)
 	static const struct config_enum_entry plan_rows_modes[] = {
 		{"default", PLAN_ROWS_DEFAULT, false},
 		{"metadata", PLAN_ROWS_METADATA, false},
+		{NULL, 0, false}
+	};
+
+	/* Canonical SHOW spellings, followed by the old Boolean GUC's aliases. */
+	static const struct config_enum_entry read_window_modes[] = {
+		{"off", PG_DATALAKE_WINDOW_OFF, false},
+		{"on", PG_DATALAKE_WINDOW_ON, false},
+		{"auto", PG_DATALAKE_WINDOW_AUTO, false},
+		{"0", PG_DATALAKE_WINDOW_OFF, true},
+		{"of", PG_DATALAKE_WINDOW_OFF, true},
+		{"f", PG_DATALAKE_WINDOW_OFF, true},
+		{"fa", PG_DATALAKE_WINDOW_OFF, true},
+		{"fal", PG_DATALAKE_WINDOW_OFF, true},
+		{"fals", PG_DATALAKE_WINDOW_OFF, true},
+		{"false", PG_DATALAKE_WINDOW_OFF, true},
+		{"n", PG_DATALAKE_WINDOW_OFF, true},
+		{"no", PG_DATALAKE_WINDOW_OFF, true},
+		{"1", PG_DATALAKE_WINDOW_ON, true},
+		{"t", PG_DATALAKE_WINDOW_ON, true},
+		{"tr", PG_DATALAKE_WINDOW_ON, true},
+		{"tru", PG_DATALAKE_WINDOW_ON, true},
+		{"true", PG_DATALAKE_WINDOW_ON, true},
+		{"y", PG_DATALAKE_WINDOW_ON, true},
+		{"ye", PG_DATALAKE_WINDOW_ON, true},
+		{"yes", PG_DATALAKE_WINDOW_ON, true},
 		{NULL, 0, false}
 	};
 
@@ -258,11 +283,12 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
-	DefineCustomBoolVariable("lakehouse.read_window_growth",
-							 "Grow a bounded Parquet read window on continued demand within a projected chunk.",
+	DefineCustomEnumVariable("lakehouse.read_window_growth",
+							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",
 							 NULL,
 							 &lakehouse_read_window_growth,
-							 false,
+							 PG_DATALAKE_WINDOW_OFF,
+							 read_window_modes,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_window_growth, NULL);
 	DefineCustomBoolVariable("lakehouse.read_profile",

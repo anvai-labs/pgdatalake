@@ -324,6 +324,26 @@ def checked_parquet_ranges(requests):
     return coverage, count, byte_count, sorted(whole)
 
 
+def check_window_growth_setting(db):
+    setting = "lakehouse.read_window_growth"
+    aliases = {"on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
+               "off": ["0", "f", "fa", "fal", "fals", "false", "n", "no", "of"]}
+    statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$",
+                  f"SHOW {setting}", "BEGIN", f"SET LOCAL {setting} = auto", f"SHOW {setting}"]
+    expected = ["off", "auto"]
+    for canonical, values in aliases.items():
+        for value in values:
+            statements.extend([f"SET LOCAL {setting} = '{value}'", f"SHOW {setting}"])
+            expected.append(canonical)
+    statements.extend([f"SET LOCAL {setting} = auto", "ROLLBACK", f"SHOW {setting}",
+                       f"""DO $$ BEGIN
+                           PERFORM set_config('{setting}', 'o', true);
+                           RAISE EXCEPTION 'ambiguous read-window setting accepted';
+                       EXCEPTION WHEN invalid_parameter_value THEN NULL; END $$"""])
+    actual = sql(db, ";\n".join(statements) + ";").splitlines()
+    assert actual == expected + ["off"], actual
+
+
 def check_demand_window(db):
     # Fix page row counts so both packages exercise a continued body read.
     table = f"iceberg.{db}.window_input"
@@ -340,28 +360,49 @@ def check_demand_window(db):
         expected = hashlib.md5(payloads.encode()).hexdigest()
         with observe_object_store() as (port, requests):
             setup = scoped_transport_sql(db, pin, port, "window_rows", "window_input")
-            arms = []
-            for mode in ("off", "on"):
+            def run(mode, query):
                 offset = len(requests)
                 result = sql(db, f"""
                     BEGIN;
                     {setup}
                     ALTER FOREIGN TABLE window_rows ADD COLUMN payload text;
-                    SHOW lakehouse.read_window_growth;
                     SET LOCAL lakehouse.read_window_growth = {mode};
                     SET LOCAL lakehouse.cache_enabled = off;
                     SET LOCAL lakehouse.read_coalescing = off;
-                    SELECT count(*), md5(string_agg(payload, '' ORDER BY id)) FROM window_rows;
+                    {query};
                     ROLLBACK;
                 """)
-                assert result.splitlines() == ["off", f"4096|{expected}"], result
-                arms.append(checked_parquet_ranges(requests[offset:]))
-        (before, off, off_bytes, whole_off), (after, on, on_bytes, whole_on) = arms
-        assert before == after and on_bytes <= off_bytes and not (whole_off or whole_on), arms
+                return result, checked_parquet_ranges(requests[offset:])
+
+            offset = len(requests)
+            plan, _ = run("auto", "EXPLAIN (FORMAT JSON) SELECT id, payload FROM window_rows")
+            assert json.loads(plan)[0]["Plan"]["Node Type"] == "Foreign Scan" and len(requests) == offset
+            arms = []
+            first_batches = {}
+            for mode in ("off", "on", "auto"):
+                result, empty = run(mode, "SELECT id, payload FROM window_rows LIMIT 0")
+                assert result == "" and empty == ({}, 0, 0, []), (mode, result, empty)
+                result, first = run(mode, "SELECT id, payload FROM window_rows LIMIT 1")
+                row_id, payload = result.split("|")
+                assert 1 <= int(row_id) <= 4096 and payload == hashlib.sha256(row_id.encode()).hexdigest()
+                assert first[1] > 0 and not first[3], (mode, first)
+                first_batches[mode] = first
+                result, full = run(mode, "SELECT count(*), md5(string_agg(payload, '' ORDER BY id)) FROM window_rows")
+                assert result == f"4096|{expected}", result
+                arms.append(full)
+        (before, off, off_bytes, whole_off), (after, on, on_bytes, whole_on), automatic = arms
+        auto_coverage, auto, auto_bytes, whole_auto = automatic
+        assert before == after == auto_coverage and not (whole_off or whole_on or whole_auto), arms
+        assert on_bytes <= off_bytes and auto_bytes <= off_bytes, arms
+        assert first_batches["auto"] == first_batches["off"], first_batches
+        assert 0 < auto < off, arms
         assert 0 < on < off, (on, off)
         print(json.dumps({"case": "projected-window", "pin": str(pin), "rows": 4096,
                           "md5": expected, "range_gets_off_on": [off, on],
-                          "parquet_bytes_off_on": [off_bytes, on_bytes]}), flush=True)
+                          "parquet_bytes_off_on": [off_bytes, on_bytes],
+                          "range_gets_auto": auto, "parquet_bytes_auto": auto_bytes,
+                          "limit_one_parquet_bytes": {mode: first[2] for mode, first in first_batches.items()}}),
+              flush=True)
     finally:
         trino(f"DROP TABLE {table}")
 
@@ -715,6 +756,7 @@ def main():
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
+        check_window_growth_setting(db)
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
         assert extension_version == ("1.6" if fork else "1.0-fdw")
         if not fork:

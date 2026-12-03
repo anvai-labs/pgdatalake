@@ -23,7 +23,7 @@ pub use publication_material::{
     PgDatalakeCredentialBytes, PgDatalakePublicationCredentialMaterial,
 };
 
-use crate::parquet::{IcebergFields, ScopedFieldMode, ScopedFields};
+use crate::parquet::{IcebergFields, ReadWindowGrowth, ScopedFieldMode, ScopedFields};
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{ReadBinding, ReadError, S3ReadRoot};
 use crate::scan::ScanPlan;
@@ -70,8 +70,21 @@ fn column_stat_slot(
 }
 
 static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static READ_WINDOW_GROWTH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
+pub const PG_DATALAKE_WINDOW_ON: i32 = 1;
+pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
+
+// Backend-local GUC, snapshotted once for each PostgreSQL scan.
+static READ_WINDOW_GROWTH: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(PG_DATALAKE_WINDOW_OFF);
+
+fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
+    match code {
+        PG_DATALAKE_WINDOW_ON => ReadWindowGrowth::On,
+        PG_DATALAKE_WINDOW_AUTO => ReadWindowGrowth::Auto,
+        _ => ReadWindowGrowth::Off,
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_coalescing_set_enabled(enabled: bool) {
@@ -80,13 +93,23 @@ pub extern "C" fn pg_datalake_core_read_coalescing_set_enabled(enabled: bool) {
 
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_window_growth_set_enabled(enabled: bool) {
-    READ_WINDOW_GROWTH.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    pg_datalake_core_read_window_growth_set_mode(if enabled {
+        PG_DATALAKE_WINDOW_ON
+    } else {
+        PG_DATALAKE_WINDOW_OFF
+    });
+}
+
+/// Accept a raw integer at the ABI. Unknown codes select Off when sampled.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
+    READ_WINDOW_GROWTH.store(code, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub struct ScanSession {
     plan: ScanPlan,
     read_coalescing: bool,
-    read_window_growth: bool,
+    read_window_growth: ReadWindowGrowth,
     predicate: Option<crate::scan::ScanPredicate>,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
@@ -146,7 +169,9 @@ impl ScanSession {
         Ok(Self {
             predicate: predicate.cloned(),
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
-            read_window_growth: READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
+            read_window_growth: read_window_growth_mode(
+                READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             file_paths: plan
                 .tasks
                 .iter()
@@ -888,7 +913,11 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
         .map_err(|e| e.to_string())?;
         let mut io = io.with_read_interrupt(read_interrupt);
         io.read_coalescing = read_interrupt.is_some() && s.read_coalescing;
-        io.read_window_growth = read_interrupt.is_some() && s.read_window_growth;
+        io = io.with_read_window_growth(if read_interrupt.is_some() {
+            s.read_window_growth
+        } else {
+            ReadWindowGrowth::Off
+        });
         // slice 20: apply this task's delete set (position positions for the
         // file + sequence-applicable equality deletes)
         let task = s
@@ -2413,6 +2442,16 @@ pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_window_growth_abi_codes() {
+        assert_eq!(read_window_growth_mode(0), ReadWindowGrowth::Off);
+        assert_eq!(read_window_growth_mode(1), ReadWindowGrowth::On);
+        assert_eq!(read_window_growth_mode(2), ReadWindowGrowth::Auto);
+        for unknown in [-1, 3, i32::MAX] {
+            assert_eq!(read_window_growth_mode(unknown), ReadWindowGrowth::Off);
+        }
+    }
 
     /// The exported version ABI keeps its documented format (M0 anchor).
     #[test]

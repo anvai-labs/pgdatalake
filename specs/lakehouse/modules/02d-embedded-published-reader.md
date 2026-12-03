@@ -163,6 +163,18 @@ field IDs in order. Test these two increments in the current crate:
 The first implementation can stay internal to Rust. A C Stream or downstream
 crate API can be reviewed against these tests once the owned stream passes.
 
+### Composing the reader with an external execution engine
+
+At downstream revision `8c6790165d02269f8b27ece9096f57fdffaefbc3`, ProximaDB already has a pinned Iceberg reader and a DataFusion adapter exposing schema, split count, and a stream over an assigned range of file indices. Its downstream lock resolves Arrow and Parquet 60.2.0 and DataFusion 56.0.0. This reader locks Arrow and Parquet 60.1.0. A direct Rust batch handoff requires the host build to resolve one compatible Arrow type identity and pass a retained-batch integration test. A separately qualified Arrow C Stream bridge can also carry batches. [Downstream lockfile](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/Cargo.lock) · [Pinned provider](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/src/datafusion/engine_adapters/pinned_iceberg.rs) · [Physical reader](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/crates/storage/proximadb-iceberg-engine/src/pinned_reader.rs)
+
+| Customer operation | Contract between owners | First cross-host test |
+|---|---|---|
+| OLAP over a published table | The host resolves/authorizes the pinned table, plans projection, split ownership and residual expressions, then drives a demand-limited stream. E3 binds field IDs, reconciles deletes, tracks absolute positions and returns owned visible batches. The host controls worker scheduling and output demand. A blocking object read must be cancellable under host backpressure. | Split the two-file vector into two disjoint ranges. Compare the union, duplicates, nulls and zero-column count against the independent reader; retain batch A across stream close. A stalled consumer must keep a later split unopened. |
+| OLTP point read at an explicit lake snapshot | A host with an exact pinned capability can read the published base through E3. It can request conservative first-batch behavior through [the window policy](02e-read-window-policy.md). A probe may still scan multiple physical batches to find its first visible row. | Cancel after one visible row under the caller’s pin, then repeat with a deleted or filtered prefix; verify bytes, multiplicity and pin. |
+| Transactional read following a local write | The engine owning the transaction supplies isolation, commit/rollback, and any overlay reconciliation. Module 03 owns PostgreSQL's certified managed cut. A downstream OLTP engine needs its own commit horizon and visibility proof before combining its writes with the published base. | Two sessions at different horizons, a pending append and a rollback must produce the specified old/new bags without leaking a row to a published-only reader. Until an adapter passes its own test, expose only the explicit published snapshot through this seam. |
+
+Order the integration by the shared dependencies. First qualify the requested window policy at the physical reader. Next bind an admitted immutable file plan to an independently cancellable owned stream (E3). Then the Python and downstream native adapters can implement their own backpressure and ownership tests against the same vector in parallel. The managed adapter depends on the certified visibility cut as well as E3. Publish a standalone library or a downstream performance claim after an independent host exercises that exact contract.
+
 ## Portable oracle and handoff
 
 Use [embedded-reader-v1.json](fixtures/embedded-reader-v1.json). The pin is encoded as
