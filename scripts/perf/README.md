@@ -120,6 +120,8 @@ runner changes only `lakehouse.agg_pullup` and records the plans, verified
 results, effective settings, and local statistics coverage for the join
 and filter columns. A column records whether statistics are visible to the
 benchmark role. The receipt omits histogram and most-common-value data.
+On builds with file-open admission, it records both the session request
+and the instance limit. Keep those settings fixed within a pair.
 
 ```sh
 python3 scripts/perf/lakehouse_perf.py --suite tpcds \
