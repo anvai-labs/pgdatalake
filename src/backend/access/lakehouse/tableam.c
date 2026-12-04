@@ -3829,6 +3829,19 @@ capture_tombstone(Relation rel, ItemPointer tid)
 	tomb_file_note_meta(tf, row.record_count, row.file_size_in_bytes);
 }
 
+/* The ledger stores UTF-8 JSON bytes. Binding bytea directly preserves JSON escapes. */
+static Datum
+staged_payload_bytes(StringInfo payload)
+{
+	char	   *utf8 = pg_server_to_any(payload->data, payload->len, PG_UTF8);
+	int			length = utf8 == payload->data ? payload->len : strlen(utf8);
+	Datum		result = PointerGetDatum(cstring_to_text_with_len(utf8, length));
+
+	if (utf8 != payload->data)
+		pfree(utf8);
+	return result;
+}
+
 /*
  * Run one parameterized insert as the validated ledger owner, after all
  * datum conversion has completed under the writer's ordinary permissions.
@@ -3837,12 +3850,10 @@ capture_tombstone(Relation rel, ItemPointer tid)
 static void
 insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 {
-	char	   *utf8 = pg_server_to_any(payload->data, payload->len, PG_UTF8);
-	int			length = utf8 == payload->data ? payload->len : strlen(utf8);
 	Oid			argtypes[] = {OIDOID, BYTEAOID, INT4OID, UUIDOID};
 	Datum		values[] = {
 		ObjectIdGetDatum(entry->relid),
-		PointerGetDatum(cstring_to_text_with_len(utf8, length)),
+		staged_payload_bytes(payload),
 		Int32GetDatum((int32) entry->staged_rows),
 		UUIDPGetDatum(&entry->binding_id),
 	};
@@ -3850,8 +3861,6 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 	Oid			user;
 	int			sec_context;
 
-	if (utf8 != payload->data)
-		pfree(utf8);
 	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
@@ -3972,16 +3981,16 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 		 * Pre-upgrade rows have NULL row_count and are tolerated (the elision
 		 * declines on NULL).
 		 */
-		Oid			argtypes[2] = {TEXTOID, INT4OID};
+		Oid			argtypes[2] = {BYTEAOID, INT4OID};
 		Datum		values[2];
 		char		nulls[3] = {' ', ' ', '\0'};
 
-		values[0] = CStringGetTextDatum(payload.data);
+		values[0] = staged_payload_bytes(&payload);
 		values[1] = Int32GetDatum((int32) entry->staged_rows);
 		ret = SPI_execute_with_args(psprintf("INSERT INTO"
 											 " lakehouse.lakehouse_delta_segments"
 											 " (relid, payload, row_count)"
-											 " VALUES (%u, $1::bytea, $2)",
+											 " VALUES (%u, $1, $2)",
 											 (unsigned) entry->relid),
 									2, argtypes, values, nulls, false, 0);
 	}

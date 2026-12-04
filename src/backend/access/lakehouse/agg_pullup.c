@@ -45,7 +45,7 @@ void
 lakehouse_agg_pullup_guc_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.agg_pullup",
-							 "Enable the correlated-aggregate pullup rewrite (q1/q6/q35 shapes).",
+							 "Enable eligible correlated aggregate and count-existence rewrites.",
 							 NULL,
 							 &lakehouse_agg_pullup_enabled,
 							 lakehouse_agg_pullup_enabled,
@@ -885,12 +885,6 @@ match_agg_pullup(Query *parse, AggPullupMatch *match)
 	List	   *quals;
 	ListCell   *qc;
 
-	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
-		parse->hasModifyingCTE || !parse->hasSubLinks || parse->jointree == NULL ||
-		parse->jointree->quals == NULL || parse->jointree->fromlist == NIL)
-		return false;
-	if (contain_volatile_functions((Node *) parse))
-		return false;
 	quals = make_ands_implicit((Expr *) parse->jointree->quals);
 	foreach(qc, quals)
 	{
@@ -1125,14 +1119,21 @@ lakehouse_agg_pullup(Query *parse)
 
 	if (!lakehouse_agg_pullup_enabled || IsInParallelMode())
 		return;
-	if (!match_agg_pullup(parse, &match))
+	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
+		parse->hasModifyingCTE || !parse->hasSubLinks || parse->jointree == NULL ||
+		parse->jointree->quals == NULL || parse->jointree->fromlist == NIL)
+		return;
+	if (contain_volatile_functions((Node *) parse))
 		return;
 
 	/*
 	 * The registry currently applies its first eligible candidate. A future
 	 * selector can weigh the validated match against the ordinary plan here.
 	 */
-	apply_agg_pullup(parse, &match);
+	if (match_agg_pullup(parse, &match))
+		apply_agg_pullup(parse, &match);
+	else
+		lakehouse_rewrite_count_exists(parse);
 }
 
 #ifdef LAKEHOUSE_STOCK_FDW

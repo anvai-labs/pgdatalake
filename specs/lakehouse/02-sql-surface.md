@@ -167,6 +167,17 @@ tables. `FOR …` clause was sketched as ~15 lines of grammar plus a
 `ParseNamespaceItem` field. The TableAM (managed tables) path will consume
 the same RTE field once M2 lands; external-table semantics above are final.
 
+## Reader execution telemetry
+
+Extension 1.28 captures foreign and managed reader executions into the
+admin-only `lakehouse.query_stats` under `lakehouse.telemetry` (default on).
+Training queries can project six stored scalar features directly. Use the
+versioned `reader_event jsonb` for per-scan geometry and policy details.
+A tenant Iceberg archive can persist the same typed features and a UTF-8
+JSON event. The server administrator can separately enable
+`lakehouse.join_key_pruning` on eligible published scans (default off).
+[Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
 ## 5. GUCs
 
 ```ini

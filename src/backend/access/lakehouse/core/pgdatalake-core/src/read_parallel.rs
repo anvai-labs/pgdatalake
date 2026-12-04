@@ -52,7 +52,7 @@ pub(crate) struct PreparedFooter {
 /// Counts describe admitted work and consumed results. Provider request and
 /// byte accounting remains in the storage counters.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct FileOpenStats {
     pub waves: u64,
     pub peak_wave_files: u64,

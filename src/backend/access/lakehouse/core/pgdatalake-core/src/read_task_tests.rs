@@ -1448,6 +1448,101 @@ fn owned_visible_stream_preserves_typed_public_admission_failures() {
 }
 
 #[test]
+fn completed_integer_build_prunes_the_pinned_inventory_and_keeps_exact_rechecks() {
+    // Field 17 was renamed and reordered in the first physical file.
+    for with_file_metrics in [false, true] {
+        let mut objects = fixture_objects(Some(7));
+        if with_file_metrics {
+            let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+            for (entry, (lo, hi)) in entries.iter_mut().zip([(10_i64, 12_i64), (20, 22)]) {
+                entry
+                    .data_file
+                    .lower_bounds
+                    .insert(17, lo.to_le_bytes().to_vec());
+                entry
+                    .data_file
+                    .upper_bounds
+                    .insert(17, hi.to_le_bytes().to_vec());
+            }
+            objects.insert("data.avro", build_manifest_bytes_entries(&entries).unwrap());
+        }
+        for (keys, expected) in [
+            (vec![Some(21), None, Some(21)], vec![21]),
+            (vec![Some(11), Some(21)], vec![11, 21]),
+            (vec![None], vec![]),
+        ] {
+            let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
+            let table = fixture.published_table();
+            let batches = keys.iter().map(|k| Ok(Int64Array::from(vec![*k])));
+            let plan = table
+                .prepare_integer_join(
+                    &["ns"],
+                    "events",
+                    fixture_credentials(),
+                    VisibleScanRequest::new(PIN, &[17], 1, BYTE_BUDGET),
+                    17,
+                    batches,
+                )
+                .unwrap();
+            let stats = plan.join_pruning_stats().unwrap();
+            let selective = expected == [21];
+            let file_pruned = selective && with_file_metrics;
+            assert_eq!(stats.files_considered, 2);
+            assert_eq!(stats.files_selected, if file_pruned { 1 } else { 2 });
+            assert_eq!(
+                stats.build_non_null_keys,
+                keys.iter().flatten().count() as u64
+            );
+            assert!(fixture
+                .requests()
+                .iter()
+                .all(|r| r.name != FIRST && r.name != LATER));
+            let mut stream = plan.open_all(ReadCancellation::default()).unwrap();
+            let mut values = Vec::new();
+            while let Some(batch) = stream.next_batch().unwrap() {
+                values.extend(
+                    long_column(batch.record_batch(), 0)
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| keys.contains(&Some(*v))),
+                );
+            }
+            assert_eq!(values, expected);
+            let groups = stream.row_group_stats();
+            assert_eq!(groups.considered, if file_pruned { 1 } else { 2 });
+            assert_eq!(groups.pruned, u64::from(selective && !with_file_metrics));
+            if file_pruned {
+                assert!(fixture.requests().iter().all(|r| r.name != FIRST));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_integer_build_cannot_schedule_a_probe() {
+    let fixture = SignedFixture::ordinary();
+    let table = fixture.published_table();
+    let result = table.prepare_integer_join(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest::new(PIN, &[17], 1, BYTE_BUDGET),
+        17,
+        [
+            Ok(Int64Array::from(vec![11])),
+            Err(VisibleReadError::Unavailable(
+                "late partition failed".into(),
+            )),
+        ],
+    );
+    assert!(matches!(result, Err(VisibleReadError::Unavailable(_))));
+    assert!(fixture
+        .requests()
+        .iter()
+        .all(|r| r.name != FIRST && r.name != LATER));
+}
+
+#[test]
 fn owned_visible_stream_refuses_format_v4_before_loading_a_root_manifest() {
     let fixture = SignedFixture::new(
         BTreeMap::from([(

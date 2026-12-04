@@ -32,14 +32,15 @@ impl CoalescedRead {
         projection: ProjectionMask,
         skip_arrow_metadata: bool,
         parallel_small_ranges: bool,
+        group_index: usize,
     ) -> Option<Self> {
         // The existing reader decodes this entire group in its first batch.
         // Other layouts may read only some pages before LIMIT or cancellation.
-        let [group] = metadata.row_groups() else {
-            return None;
-        };
+        let group = metadata.row_groups().get(group_index)?;
         let rows = group.num_rows();
-        if !(1..=BATCH_ROWS).contains(&rows) || metadata.file_metadata().num_rows() != rows {
+        if !(1..=BATCH_ROWS).contains(&rows)
+            || (metadata.num_row_groups() == 1 && metadata.file_metadata().num_rows() != rows)
+        {
             return None;
         }
 
@@ -55,14 +56,35 @@ impl CoalescedRead {
 
         // Task handles are fresh. A footer stream can still have populated
         // its read-ahead window, in which case keep its existing ownership.
-        let ranges = reader.ahead.projected_chunks.get()?;
+        // The footer-wide index validates signed offsets, overlap and object
+        // boundaries. The selected group retains its original file index.
+        let validated = reader.ahead.projected_chunks.get()?;
+        let mut ranges = Vec::new();
+        for (leaf, column) in group.columns().iter().enumerate() {
+            if projection.leaf_included(leaf) {
+                // Invalid extents invalidate the file-wide index.
+                if validated.is_empty() {
+                    return None;
+                }
+                let (start, size) = column.byte_range();
+                let range = start..start.checked_add(size)?;
+                let index = validated
+                    .binary_search_by_key(&start, |entry| entry.start)
+                    .ok()?;
+                if validated[index] != range {
+                    return None;
+                }
+                ranges.push(range);
+            }
+        }
+        ranges.sort_unstable_by_key(|range| range.start);
         if ranges.len() < 2 || !reader.ahead.windows.lock().unwrap().is_empty() {
             return None;
         }
 
         let mut windows: Vec<Range<u64>> = Vec::new();
         let mut bytes = 0;
-        for range in ranges {
+        for range in &ranges {
             bytes += range.end - range.start;
             if bytes > MAX_COMPRESSED_BYTES {
                 return None;
@@ -82,6 +104,7 @@ impl CoalescedRead {
         let mut decoder =
             ParquetPushDecoderBuilder::try_new_decoder_with_options(metadata.clone(), options)
                 .ok()?
+                .with_row_groups(vec![group_index])
                 .with_projection(projection)
                 .build()
                 .ok()?;
@@ -90,7 +113,7 @@ impl CoalescedRead {
         };
         // The decoder must request the whole proved union now. Its metadata
         // extent alone is insufficient to authorize a larger physical read.
-        if due != *ranges {
+        if due != ranges {
             return None;
         }
         Some(Self {

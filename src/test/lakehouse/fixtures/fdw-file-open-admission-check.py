@@ -70,6 +70,13 @@ def check(args, directory):
     template = vector["data_files"][-1]
     for index in range(12):
         vector["data_files"].append(template | {"id": f"part-{index}.parquet", "rows": [[100 + index, "keep"]]})
+    # A disjoint key forces the bound to exclude every physical probe group.
+    vector["schema"].append(dict(id=13, name="disjoint_key", type="long", required=False))
+    for file in vector["data_files"]:
+        file["physical_fields"] = [*file["physical_fields"], dict(id=13, name="disjoint_key")]
+        file["rows"] = [[*row, 1000] for row in file["rows"]]
+        endpoint_value = [dict(key=13, value=(1000).to_bytes(8, "little", signed=True))]
+        file["bounds"] = dict(lower_bounds=endpoint_value, upper_bounds=endpoint_value)
     data_paths = {f"/warehouse/ns/events/data/{file['id']}" for file in vector["data_files"]}
     expected = [10, 12, 20, 20, 30, *range(100, 112), None]
     pointer = materialize(vector, directory, root)
@@ -133,7 +140,7 @@ def check(args, directory):
                 s3_region 'us-east-1', storage_root '{root}', expected_table_uuid '{vector["table"]["table_uuid"]}');
             CREATE USER MAPPING FOR batch SERVER enrolled OPTIONS
                 (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
-            CREATE FOREIGN TABLE events(score bigint, customer_key text) SERVER enrolled
+            CREATE FOREIGN TABLE events(score bigint, customer_key text, disjoint_key bigint) SERVER enrolled
                 OPTIONS (table 'ns.events', snapshot_id '{vector["table"]["snapshot_id"]}');
             ALTER FOREIGN TABLE events OWNER TO batch;
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
@@ -149,7 +156,7 @@ def check(args, directory):
             sql(f"""
                 CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
                     endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
-                CREATE TABLE cut_events(score bigint, customer_key text) USING lakehouse WITH (write_mode='staged');
+                CREATE TABLE cut_events(score bigint, customer_key text, disjoint_key bigint) USING lakehouse WITH (write_mode='staged');
                 SELECT lakehouse.attach_table('cut_events', 'ns.events', 'cut_catalog');
                 SELECT lakehouse.enroll_managed_capture_with_anchor('cut_events', 'ns.events', 'cut_catalog',
                     '{uuid4()}', '{binding}', '{uuid4()}', '{vector["table"]["table_uuid"]}', '{root}',
@@ -175,6 +182,77 @@ def check(args, directory):
             cut = json.loads(evidence)
             assert json.loads(rows) == managed_rows and cut["pin"] == int(pin) and len(cut["overlay"]) == 1, (rows, cut)
             assert head_overlap.is_set(), "managed data files opened serially"
+            event = json.loads(sql("""
+                SELECT reader_event FROM lakehouse.query_stats
+                WHERE (reader_event #>> '{coverage,managed_relations}')::integer > 0
+                  AND executor_active_ms > 0 AND origin_gets > 0
+                  AND row_groups_examined IS NULL
+                ORDER BY captured_at DESC LIMIT 1
+            """))
+            assert event["coverage"]["fdw_scans"] == 0 and not event["scans"], event
+            # Exercise the same relational rule through a managed cut with
+            # both published duplicates and a transaction-visible overlay.
+            membership = ("SELECT a.score FROM cut_events a WHERE (SELECT count(*) "
+                          "FROM cut_events b WHERE a.score=b.score) > 0 ORDER BY 1")
+            for gate in ("off", "on"):
+                prefix = f"SET lakehouse.agg_pullup={gate}; SET ROLE batch; "
+                assert list(map(int, sql(prefix + membership).splitlines())) == [
+                    n for n in managed_rows if n is not None]
+                plan = json.loads(sql(prefix + "EXPLAIN (FORMAT JSON) " + membership))
+                assert ('"Parent Relationship": "SubPlan"' in json.dumps(plan)) == (gate == "off")
+
+            # Query capture is admin-controlled, independent of both planning
+            # and query correctness. Suspended portals each own their sample.
+            count_events = "SELECT count(*) FROM lakehouse.query_stats"
+            probe = "SELECT score FROM events LIMIT 1"
+            before = int(sql(count_events))
+            assert sql("SHOW lakehouse.telemetry") == "on"
+            sql("SET lakehouse.telemetry=off", user="batch", error="42501")
+            value = sql("SET lakehouse.telemetry=off; SET ROLE batch; " + probe)
+            assert int(sql(count_events)) == before
+            assert sql("SET lakehouse.telemetry=on; SET ROLE batch; " + probe) == value
+            assert int(sql(count_events)) == before + 1
+            sql("BEGIN; SET LOCAL ROLE batch; DECLARE a CURSOR FOR " + probe +
+                "; DECLARE b CURSOR FOR " + probe + "; FETCH a; " + probe +
+                "; FETCH b; CLOSE b; CLOSE a; COMMIT")
+            assert int(sql(count_events)) == before + 4
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            scan = latest["scans"][0]
+            assert scan["rescan_calls"] == 0 and scan["estimated_rows_per_scan"] >= 0
+            assert scan["file_open_queue"]["lookahead_started"] >= 0
+            assert latest["shape"]["subplans"] == latest["shape"]["semi_joins"] == 0
+            direct = ("SELECT a.score FROM events a WHERE "
+                      "(SELECT count(*) FROM events b WHERE b.score=a.score)>0 LIMIT 1")
+            sql("REVOKE USAGE ON SCHEMA lakehouse FROM batch")
+            before = int(sql(count_events))
+            plan = json.loads(sql("SET lakehouse.agg_pullup=on; SET ROLE batch; "
+                                  "EXPLAIN (FORMAT JSON) " + direct))
+            assert '"Parent Relationship": "SubPlan"' not in json.dumps(plan)
+            sql(direct, user="batch")
+            assert int(sql(count_events)) == before + 1
+            for proc in ("pg_catalog.count()", "pg_catalog.int84gt(bigint,integer)"):
+                # The connection aborts this transaction on the expected error.
+                sql("BEGIN; SET plan_cache_mode=force_generic_plan; SET lakehouse.agg_pullup=on; "
+                    "SET ROLE batch; PREPARE probe AS " + direct + "; EXECUTE probe; RESET ROLE; "
+                    "REVOKE EXECUTE ON FUNCTION " + proc + " FROM PUBLIC; SET ROLE batch; "
+                    "EXECUTE probe", error="42501")
+            sql("GRANT USAGE ON SCHEMA lakehouse TO batch")
+            # Relabeling a domain to its base type can hide input constraints.
+            sql("CREATE DOMAIN score_domain AS bigint CHECK (VALUE >= 0); "
+                "CREATE FOREIGN TABLE domain_events(score score_domain, customer_key text) "
+                f"SERVER enrolled OPTIONS (table 'ns.events', snapshot_id '{pin}'); "
+                "ALTER FOREIGN TABLE domain_events OWNER TO batch")
+            domain_count = direct.replace("FROM events b", "FROM domain_events b")
+            domain_plan = sql("SET lakehouse.agg_pullup=on; SET ROLE batch; "
+                              "EXPLAIN (FORMAT JSON) " + domain_count)
+            assert '"Parent Relationship": "SubPlan"' in domain_plan
+            # A rejected telemetry insert must leave the user's commit intact.
+            sql("ALTER TABLE lakehouse.query_stats ADD CONSTRAINT reject_observation CHECK (false) NOT VALID")
+            sql("CREATE TABLE commit_receipt(id int); BEGIN; INSERT INTO commit_receipt VALUES (1); "
+                "SET LOCAL ROLE batch; " + probe + "; COMMIT")
+            assert sql("SELECT id FROM commit_receipt") == "1"
+            sql("ALTER TABLE lakehouse.query_stats DROP CONSTRAINT reject_observation")
         result_query = "SELECT json_agg(score ORDER BY score) FROM events"
         assert json.loads(sql(result_query, user="batch")) == expected
         explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
@@ -182,6 +260,40 @@ def check(args, directory):
         assert plan["Iceberg file open requested width"] == 32 and plan["Iceberg file open server limit"] == limit, plan
         assert plan["Iceberg file open peak grant"] == plan["Iceberg file open peak wave size"] == limit, plan
 
+        # Compare SQL bags through the normal executor with nullable duplicate keys.
+        # The admin enables the optimization, then the scan runs as its mapped role.
+        setup = ("SET enable_nestloop=off; SET enable_mergejoin=off; "
+                 "SET max_parallel_workers_per_gather=0; ")
+        def join_run(mode, statement):
+            return sql(setup + f"SET lakehouse.join_key_pruning={mode}; SET ROLE batch; " + statement)
+
+        inner = ("SELECT p.score FROM events p JOIN events b ON p.score=b.score "
+                 "WHERE b.customer_key='keep' ORDER BY p.score")
+        ordinary = join_run("off", inner)
+        assert ordinary and ordinary == join_run("on", inner)
+        assert '"Iceberg completed join bound": true' in join_run("on", explain + inner)
+        outer = ("SELECT p.score,b.score FROM events p LEFT JOIN events b ON "
+                 "p.score=b.score AND b.customer_key='keep' ORDER BY p.score,b.score")
+        assert join_run("off", outer) == join_run("on", outer)
+        assert '"Iceberg completed join bound"' not in join_run("on", explain + outer)
+
+        # A grouped sibling must still execute when a bound hides every probe
+        # row. Grouping and a second key keep the two edges independent.
+        guarded = ("SELECT p.score, g.m FROM (events p JOIN "
+                   "(SELECT score, max(score) AS m FROM events GROUP BY score) g "
+                   "ON p.score=g.score) JOIN events d ON p.disjoint_key=d.score "
+                   "WHERE d.customer_key='keep'")
+        def guarded_run(mode, statement):
+            return join_run(mode, "SET join_collapse_limit=1; SET enable_hashagg=off; " + statement)
+        assert guarded_run("off", guarded) == guarded_run("on", guarded) == ""
+        guarded_plan = json.loads(guarded_run("on", explain + guarded))[0]["Plan"]
+        def plan_nodes(node):
+            yield node
+            for child in node.get("Plans", []):
+                yield from plan_nodes(child)
+        nodes = list(plan_nodes(guarded_plan))
+        assert any(n.get("Iceberg retried empty bound probe") for n in nodes), guarded_plan
+        assert any(n["Node Type"] == "Aggregate" and n["Actual Loops"] == 1 for n in nodes)
         with ThreadPoolExecutor(max_workers=limit + 3) as pool:
             release.clear()
             try:

@@ -858,6 +858,7 @@ impl RowFilterSet {
         use crate::scan::ScanPredicate as P;
 
         match pred {
+            P::PruningOnly(_) => {}
             P::And(v) => {
                 for sub in v {
                     self.compile_into(sub, projection);
@@ -1079,6 +1080,7 @@ fn rg_pred_truth(
 ) -> RgTruth {
     use crate::scan::ScanPredicate as P;
     match pred {
+        P::PruningOnly(inner) => rg_pred_truth(inner, rg, names),
         P::And(v) => {
             let mut t = RgTruth::Match;
             for p in v {
@@ -1243,6 +1245,7 @@ pub struct ParquetRows {
     /// predicate kept everything, stats were absent, or the schema is not
     /// flat 1:1)
     pub(crate) row_groups_pruned: usize,
+    pub(crate) row_groups_total: usize,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilterSet>,
     num_rows_in_current: usize,
@@ -1279,6 +1282,7 @@ impl ParquetRows {
             column_indices: vec![0],
             projection_len: 1,
             row_groups_pruned: 0,
+            row_groups_total: 0,
             row_filter: None,
             num_rows_in_current: 0,
             batch_start_abs: 0,
@@ -1500,6 +1504,8 @@ impl ParquetRows {
         // re-checks every surviving row locally anyway (never-trust law).
         // Flat 1:1 schemas only: stats are keyed by leaf column ordinal,
         // which for our flat tables equals the arrow field index.
+        let row_groups_total = builder.metadata().num_row_groups();
+        let mut single_selected_group = (row_groups_total == 1).then_some(0);
         let mut row_groups_pruned = 0usize;
         let builder = if let Some(pred) = predicate {
             // Position deletes are FILE-ABSOLUTE row positions (slice 20):
@@ -1534,6 +1540,10 @@ impl ParquetRows {
                         _ => keep.push(rg_idx),
                     }
                 }
+                single_selected_group = match keep.as_slice() {
+                    [index] => Some(*index),
+                    _ => None,
+                };
                 row_groups_pruned = md.num_row_groups() - keep.len();
                 if row_groups_pruned > 0 {
                     builder.with_row_groups(keep)
@@ -1549,17 +1559,19 @@ impl ParquetRows {
 
         // P0b3: the reader is stored LAZILY — row groups decode on demand
         // as the consumer walks rows (early termination skips the rest).
-        let coalesced = coalescing_projection
-            .filter(|_| row_groups_pruned == 0)
-            .and_then(|mask| {
-                coalescing::CoalescedRead::prepare(
-                    &ranged,
-                    builder.metadata(),
-                    mask,
-                    binding.is_some(),
-                    io.parallel_small_ranges,
-                )
-            });
+        let coalesced =
+            coalescing_projection
+                .zip(single_selected_group)
+                .and_then(|(mask, group_index)| {
+                    coalescing::CoalescedRead::prepare(
+                        &ranged,
+                        builder.metadata(),
+                        mask,
+                        binding.is_some(),
+                        io.parallel_small_ranges,
+                        group_index,
+                    )
+                });
         let batches: BatchReader = if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
@@ -1641,6 +1653,7 @@ impl ParquetRows {
             deletes,
             eq_col_indices,
             row_groups_pruned,
+            row_groups_total,
             row_filter,
         })
     }
@@ -1713,6 +1726,7 @@ impl ParquetRows {
             projection_len: indices.len(),
             column_indices: indices,
             row_groups_pruned: 0,
+            row_groups_total: 0,
             row_filter: None,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
@@ -1836,7 +1850,7 @@ impl ParquetRows {
         &mut self,
         schema: &SchemaRef,
     ) -> Result<Option<RecordBatch>, StorageError> {
-        if self.row_filter.is_some() || self.row_groups_pruned != 0 {
+        if self.row_filter.is_some() {
             return Err(self.stop_after_error(StorageError::Config(
                 "owned Parquet batches require an unfiltered scan".into(),
             )));
@@ -4661,6 +4675,45 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn coalescing_fetches_only_the_selected_middle_group() {
+        use crate::scan::ScanPredicate;
+
+        let bytes = advance_failure_fixture(3072);
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&bytes))
+            .unwrap();
+        let group = meta.metadata().row_group(1);
+        let (start, _) = group.column(0).byte_range();
+        let (end_start, end_size) = group.column(1).byte_range();
+        let fixture = RangeFixture::new(bytes);
+        let mut io = fixture.io.clone();
+        io.read_coalescing = true;
+        let hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Eq {
+            field: "id".into(),
+            value: 1050.into(),
+        }));
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["id", "score"],
+            RowDeletes::default(),
+            Some(&hint),
+            Box::leak(Box::new(BlockCache::new(0))),
+            None,
+        )
+        .unwrap();
+        assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (3, 2));
+        let before = fixture.ranges().len();
+        for key in 1024..2048 {
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(key));
+            assert_eq!(rows.value(1), CellValue::Int64(key));
+        }
+        assert!(!rows.next().unwrap());
+        let expected = start as usize..(end_start + end_size) as usize;
+        assert_eq!(&fixture.ranges()[before..], std::slice::from_ref(&expected));
+    }
+
+    #[test]
     fn coalescing_admits_one_small_adjacent_group_without_extra_bytes() {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
@@ -4790,12 +4843,17 @@ mod pos_delete_applicability_tests {
             .projected_chunks
             .set(projected_chunks(metadata, &mask, file_len))
             .unwrap();
+        assert!(coalescing::CoalescedRead::prepare(
+            &ranged,
+            metadata,
+            mask.clone(),
+            false,
+            false,
+            0
+        )
+        .is_some());
         assert!(
-            coalescing::CoalescedRead::prepare(&ranged, metadata, mask.clone(), false, false)
-                .is_some()
-        );
-        assert!(
-            coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false, false).is_none()
+            coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false, false, 0).is_none()
         );
         assert_eq!(fixture.ranges().len(), 0);
     }

@@ -28,7 +28,7 @@ behaves, how to run the tests, and how to debug when it misbehaves.
 | `managed_credentials.c` | Loads credential material from a role's user mapping on the `lakehouse_publication_credentials` wrapper; purposes are exact-matched (`send` / `lookup` / `read`) — one purpose never serves another |
 | `managed_send.c` | Publication admission on the send side: claim intent, single-attempt submission helpers |
 | `managed_lookup.c` | Publication lookup/reconciliation after a lost catalog reply |
-| `agg_pullup.c` | Correlated aggregate matching and application for both PostgreSQL builds. |
+| `agg_pullup.c`, `count_exists.c`, `reader_quals.c` | Correlated aggregate matching and application for both PostgreSQL builds. |
 | `managed_count.c` | Managed COUNT and fork-specific planner hooks. Eligible bound counts use the managed cut and otherwise fall back to the ordinary scan. |
 | `publisher.c` | The staged publication worker entry points (claims → provider append → ledger transition) |
 | `lakehouse_sql.c` | SQL-callable C functions that are not tied to scans |

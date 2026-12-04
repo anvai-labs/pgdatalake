@@ -15,6 +15,13 @@ SQL query
       evaluate residual quals in PostgreSQL
 ```
 
+For the proposed runtime join-bound path, the extension admits a legal join
+and exposes the complete build on execution demand. The Anvai Lake kernel
+derives the bound, prunes the probe, and schedules reads for surviving groups.
+The same contract applies to an FDW pin, the published arm of a certified
+managed cut, or an embedded scan. PostgreSQL retains the exact join, visibility
+checks and residuals. [Kernel and host responsibilities](modules/02d-embedded-published-reader.md#physical-tile-selection)
+
 **Never trust, always re-check**: any predicate handed to the core (metrics/
 row-group pruning) is re-evaluated on returned rows.
 
