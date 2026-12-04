@@ -43,12 +43,14 @@ const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
 struct WindowBudget {
     slots: usize,
     bytes_per_slot: u64,
+    fill_on_continued_miss: bool,
 }
 
 impl WindowBudget {
     const ORDINARY: Self = Self {
         slots: PARQUET_WINDOW_SLOTS,
         bytes_per_slot: PARQUET_WINDOW_CAP,
+        fill_on_continued_miss: false,
     };
 
     fn for_projection(mode: ReadWindowGrowth, leaves: usize) -> Option<Self> {
@@ -58,6 +60,7 @@ impl WindowBudget {
             (ReadWindowGrowth::Budgeted, ..=PARQUET_WIDE_WINDOW_SLOTS) => Some(Self {
                 slots: leaves,
                 bytes_per_slot: PARQUET_WINDOW_CAP / 2,
+                fill_on_continued_miss: false,
             }),
             _ => None,
         }
@@ -295,12 +298,21 @@ impl RangedReader {
             };
         }
         let start = range.start;
-        let bytes = Bytes::from(self.fetch(range, ParquetRangePath::Window)?);
-        *last = Some(ReadWindow {
-            start,
-            bytes: bytes.clone(),
-        });
-        Ok(bytes)
+        let visible_len = (range.end - start) as usize;
+        let fetch_end = budget
+            .filter(|budget| budget.fill_on_continued_miss)
+            .map_or(range.end, |budget| {
+                start.saturating_add(budget.bytes_per_slot).min(chunk_end)
+            });
+        // This slot does not overlap the demand. Release it before
+        // charging another window to the same slot.
+        *last = None;
+        let bytes = Bytes::from(self.fetch(start..fetch_end, ParquetRangePath::Window)?);
+        // A header stream can outlive replacement of this slot. Return
+        // only the small requested prefix for the stream to copy.
+        let visible = bytes.slice(..visible_len);
+        *last = Some(ReadWindow { start, bytes });
+        Ok(visible)
     }
 
     // Only grow when an exact body consumes a buffered prefix and needs
@@ -1502,7 +1514,19 @@ impl ParquetRows {
                 .filter(|&index| proj_mask.leaf_included(index))
                 .take(PARQUET_WIDE_WINDOW_SLOTS + 1)
                 .count();
-            WindowBudget::for_projection(io.read_window_growth, leaf_count)
+            WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
+                // In a wide unfiltered single group, each selected
+                // chunk is consumed in order. Once a second physical
+                // batch is requested, fill an existing slot in one
+                // request instead of repeating header and body probes.
+                budget.fill_on_continued_miss = budget.slots > PARQUET_WINDOW_SLOTS
+                    && builder.metadata().num_row_groups() == 1
+                    && predicate.is_none()
+                    && deletes.positions.is_empty()
+                    && deletes.equality.is_empty()
+                    && deletes.deletion_vector.is_none();
+                budget
+            })
         };
         let _ = ranged.ahead.projected_chunks.set(chunks);
         if let Some(budget) = budget.filter(|_| io.read_window_growth == ReadWindowGrowth::On) {
@@ -5637,6 +5661,157 @@ mod pos_delete_applicability_tests {
             assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
         }
         assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9).is_none());
+    }
+
+    #[test]
+    fn continued_wide_scan_refills_bounded_chunk_windows() {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let columns = ["a", "b", "c", "d", "e", "f"];
+        let count = 8192;
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..count).map(|row| format!("{row:0>192}")),
+        ));
+        let batch =
+            RecordBatch::try_from_iter(columns.iter().map(|&column| (column, values.clone())))
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(count))
+            .set_data_page_row_count_limit(128)
+            .set_write_batch_size(128)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let payload = writer.into_inner().unwrap();
+        let metadata =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload)).unwrap();
+        assert_eq!(metadata.metadata().num_row_groups(), 1);
+        let chunks: Vec<_> = metadata
+            .metadata()
+            .row_group(0)
+            .columns()
+            .iter()
+            .map(|column| {
+                let (start, len) = column.byte_range();
+                start as usize..(start + len) as usize
+            })
+            .collect();
+
+        let fixture = RangeFixture::new(payload);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let open = |io: &StorageIo| {
+            ParquetRows::open_internal(
+                io,
+                "data",
+                &columns,
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap()
+        };
+        {
+            let mut stopped = open(&fixture.io);
+            assert!(stopped.next().unwrap());
+            assert_eq!(stopped.value(0), CellValue::Str("0".repeat(192)));
+        }
+        let prefix = fixture.ranges();
+        let io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        let mut rows = open(&io);
+        let mut offset = 0;
+        while let Some(view) = rows.next_batch().unwrap() {
+            let nrows = view.rows;
+            assert_eq!(
+                rows.current.as_ref().unwrap().columns(),
+                batch.slice(offset, nrows).columns()
+            );
+            offset += nrows;
+        }
+        assert_eq!(offset, count);
+        let ranges = fixture.ranges();
+        let scan = &ranges[prefix.len()..];
+        assert_eq!(&scan[..prefix.len()], prefix);
+        let continued = &scan[prefix.len()..];
+        assert!(
+            continued.iter().any(|range| range.len() == 512 * 1024),
+            "a continued miss should fetch a full bounded window ({} GETs)",
+            continued.len()
+        );
+        assert!(continued.len() <= 28, "{} continued GETs", continued.len());
+        for range in continued {
+            assert!(range.len() <= 512 * 1024);
+            assert!(chunks
+                .iter()
+                .any(|c| c.start <= range.start && range.end <= c.end));
+        }
+        for chunk in chunks {
+            let mut covered = chunk.start;
+            let mut data: Vec<_> = scan
+                .iter()
+                .filter(|r| r.start < chunk.end && chunk.start < r.end)
+                .collect();
+            data.sort_by_key(|r| r.start);
+            for range in data {
+                assert!(
+                    chunk.start <= range.start && range.start <= covered && range.end <= chunk.end
+                );
+                covered = covered.max(range.end);
+            }
+            assert_eq!(covered, chunk.end);
+        }
+
+        let cancellation = crate::storage::ReadCancellation::default();
+        let mut interrupted = open(&io.clone().with_cancellation(cancellation.clone()));
+        assert_eq!(interrupted.next_batch().unwrap().unwrap().rows, 1024);
+        let started = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range(started.clone());
+        std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancellation.cancel();
+                assert!(started.load(Ordering::Acquire));
+            });
+            assert!(matches!(
+                interrupted.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            drop(release);
+            canceller.join().unwrap();
+        });
+        let after_cancel = fixture.ranges();
+        assert!(matches!(
+            interrupted.next_batch(),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(fixture.ranges(), after_cancel);
+        drop(interrupted);
+
+        let mut retry = open(&io);
+        assert_eq!(retry.next_batch().unwrap().unwrap().rows, 1024);
+        assert_eq!(&fixture.ranges()[after_cancel.len()..], prefix);
+        let mut offset = 1024;
+        while let Some(view) = retry.next_batch().unwrap() {
+            let nrows = view.rows;
+            assert_eq!(
+                retry.current.as_ref().unwrap().columns(),
+                batch.slice(offset, nrows).columns()
+            );
+            offset += nrows;
+        }
+        assert_eq!(offset, count);
     }
 
     #[test]
