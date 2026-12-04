@@ -272,6 +272,131 @@ compatible Arrow type identity and a bounded blocking-worker design. Each
 adapter must test backpressure, retained batches, cancellation and exact
 visible bags. The managed overlay still requires its independent MVCC proof.
 
+### File tiles for host scheduling
+
+`PublishedTable::prepare` admits one exact snapshot and projection and loads
+its delete state once. `PublishedReadPlan::tiles` enumerates one disjoint
+covering of its data tasks in inventory order. Each `PublishedReadTile`
+carries its admitted plan and can move to a blocking worker. The stream
+opens its first data file on demand and stops at the tile's exclusive end.
+The serial `open` entry point uses the same plan and covers the entire inventory.
+
+The default grouping allows up to 32 consecutive files with a target of
+64 MiB of whole-object manifest sizes. An oversized file or a file without
+a positive known size forms a singleton. The byte target is a scheduling
+hint. Projection, pruning and window policy determine actual network bytes.
+Keep file-global row positions, delete application and scoped object handles
+within each file. The tile describes file coverage and does not bound decoder
+memory, number of active workers or network requests. Each host caps its
+worker count and schedules only the tiles it needs.
+
+`VisibleScanRequest::cancellation` cancels admission. A tile receives its
+own token when opened, so a host can cancel one tile or use a shared token
+for several. `PublishedTable::open` uses the request token for admission and
+the serial stream. All tiles opened from one prepared plan share its retained
+batch and byte budget, including batches kept after a tile closes. The host
+must pace pulls and release output promptly. It assigns each tile once per
+scan and owns ordering, residual SQL evaluation and handling a failure after
+partial delivery. Prepare a new plan for each query and when its grant changes
+so that authorization and the pin are checked again.
+
+The fork and stock FDW and the published base of a PostgreSQL managed cut
+use the same tile-boundary logic through the scan session ABI. Each cursor
+rewinds its existing inventory and releases lookahead on rescan. A future PostgreSQL worker scheduler
+depends on transferring the leader's authorized file inventory, including
+the empty-pin outcome. The [query-shape cost ladder](../19-query-shape-taxonomy-and-cost-model.md#62-l1--parametric-cost-model)
+owns choosing physical alternatives. ProximaDB and Python still need to
+qualify their Arrow handoff and host scheduling against this contract.
+
+### Bounded Parquet file opens
+
+The shared file-open coordinator can overlap HEAD and footer-range requests
+for adjacent files in an authorized tile. PostgreSQL opts in with
+`lakehouse.file_open_concurrency` from 1 through 32. Embedded readers use
+`PublishedReadPlan::with_file_open_concurrency`. A width of 1 is the default.
+The first file of a cursor opens on demand. Continued demand for a second
+file can start a wave within the current tile. The unopened files in the
+wave contribute footer metadata only. Their rows are decoded when demanded.
+Both PostgreSQL access methods invoke the coordinator on the
+backend thread, after the FDW pin or the managed cut selects its authorized
+files. Outstanding futures end before control returns to PostgreSQL.
+
+The Rust process admits up to eight encoded footer slots under widths through
+eight. A wider admitted wave can reserve up to its width, to a maximum of 32
+slots across the process. Existing reservations count against every claim. Each
+slot permits up to 256 KiB of encoded metadata plus its eight-byte tail.
+Demanded files fall back to the ordinary opener if a reservation is unavailable
+or a footer cannot use the bounded path. An optional fetch can run for up to
+150 ms, with at most 25 ms of grace after the demanded footer completes.
+Drop remaining I/O on cancellation, return or rewind. A denied or slow
+lookahead is retried through the ordinary opener only when that file is
+demanded. The cursor keeps successful lookahead with its authorized object
+handle and discards it on close or rewind. Projection, delete validation and
+row-group eligibility still use the same Parquet opener. The output-retention
+budget remains independent of footer admission.
+
+FDW `EXPLAIN ANALYZE` reports file-open waves, peak wave size and how much
+lookahead was started, reused, deferred, discarded or remains buffered.
+`VisibleBatchStream::file_open_stats` exposes the same observations to embedded
+hosts. Match them to provider request counts and timings when qualifying a
+profile. An explicit concurrency override makes this policy testable before
+the cost model can select it automatically. Require result-bag parity, a
+single-file first result where feasible, bounded cancellation, rewinds,
+and measurements on both latency-heavy and warm cache cases before changing
+the default.
+
+In a local 40-data-file fixture with position and equality deletes, both
+PostgreSQL builds returned 44 visible rows. With an 8 ms delay per data-object
+request and three paired samples per width, stock PG19 improved from
+1,441 ms to 703 ms median at width four. The fork improved from 1,439 ms to
+706 ms. Both widths issued 168 object requests on each run. `LIMIT 1` opened
+one data file and a two-loop rescan used one catalog load. A denied or delayed
+optional footer let an earlier `LIMIT 4` finish. This fixture measures
+file-open overlap under controlled latency. Qualify real provider profiles
+and cold and warm workloads separately before changing the default.
+
+#### Setting scope and capacity across connections
+
+| Setting | Scope | Default and range |
+|---|---|---|
+| `lakehouse.file_open_concurrency` | Requested width for a scoped scan. PostgreSQL instance, database and role defaults apply. `SET` overrides the session and `SET LOCAL` overrides the current transaction. | 1, allowed 1–32 |
+| `lakehouse.file_open_server_limit` | Hard aggregate for simultaneous PostgreSQL data-file opens across all databases, logins, FDW servers and managed tables in one postmaster. Preload `lakehouse` on the fork or `anvai_lake_fdw` on stock PG19 and restart to set a custom limit. With dynamic loading PostgreSQL enforces the built-in limit. | 4, configurable at startup from 1–1024 |
+
+A service role can request a wider scan and use idle capacity. For a connection pool,
+put `SET LOCAL lakehouse.file_open_concurrency = 8` and the query in the same
+transaction. The sampled width, eligible files in the current tile and available
+server permits bound each wave. Under contention, a grant leaves room for the
+demanded opens of other registered waiters where capacity permits. Cancellation
+and backend exit release permits. A paused cursor holds no server permits. A separate
+process bound applies to compressed footer buffers retained between pulls.
+
+Ordinary FDW scans and managed TableAM scans take from the same pool. Both can
+overlap footers on an authorized base. Visible-row COUNT fallbacks reuse the same
+session and opener. Foreign ANALYZE sampling, row-version point fetches and COW
+base-file rewrite reads take one permit each. Manifest-only COUNT and local
+staged rows require no data-file open. Catalog, manifest, delete-file and row-group
+requests, object writes, bytes per second and decoder CPU are separate resources.
+The managed selector owns the exact pin, overlay membership, grant and supported
+delete cases. See [managed visibility](03-managed-visibility.md#sql-executor-acceptance).
+
+FDW `EXPLAIN ANALYZE` can report requested width, server ceiling, largest grant
+and number of opens that queued. A file-open wave records how many files the
+reader actually started. `pg_stat_activity.wait_event = 'LakehouseFileOpen'`
+identifies a queued backend for either access method. The mixed-session regression
+holds demand opens at the provider, queues COUNT and ANALYZE, cancels an active
+query and a waiter, and terminates an active backend and another waiter. On the fork it also verifies
+overlapping managed base HEADs, the selected pin and one committed overlay
+member whose value duplicates a published row. [Admission regression](../../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py)
+
+For a deployment with several PostgreSQL servers, embedded Python processes or
+ProximaDB workers, partition an operator budget across those instances or integrate
+a shared admission service. The current PostgreSQL limit covers one postmaster.
+Size network concurrency from provider latency, transfer rates and memory.
+Four is the qualified starting profile for the measured workload. A future CPU
+decoder scheduler should evaluate 25% of the service's available cores, rounded
+down with a minimum of one, against single-job throughput and competing-query
+latency. Calibrate bandwidth separately in bytes per second.
+
 ### Composing the reader with an external execution engine
 
 At downstream revision `8c6790165d02269f8b27ece9096f57fdffaefbc3`, ProximaDB already has a pinned Iceberg reader and a DataFusion adapter exposing schema, split count, and a stream over an assigned range of file indices. Its downstream lock resolves Arrow and Parquet 60.2.0 and DataFusion 56.0.0. This reader locks Arrow and Parquet 60.1.0. A direct Rust batch handoff requires the host build to resolve one compatible Arrow type identity and pass a retained-batch integration test. A separately qualified Arrow C Stream bridge can also carry batches. [Downstream lockfile](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/Cargo.lock) · [Pinned provider](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/src/datafusion/engine_adapters/pinned_iceberg.rs) · [Physical reader](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/crates/storage/proximadb-iceberg-engine/src/pinned_reader.rs)

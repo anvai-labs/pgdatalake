@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
+    ops::Range,
     sync::Arc,
 };
 
@@ -16,6 +17,9 @@ use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
 };
+use crate::read_parallel::FileOpenQueue;
+pub use crate::read_parallel::FileOpenStats;
+pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
 use crate::retained_batch::RetainedBatchBudget;
 pub use crate::retained_batch::{RetainedBatch, RetainedBatchError, VisibleBatchStats};
 use crate::session::S3ClientOptions;
@@ -52,6 +56,7 @@ pub struct VisibleScanRequest<'a> {
     pub field_ids: &'a [i64],
     pub max_outstanding_batches: usize,
     pub max_retained_bytes: usize,
+    /// Cancels admission. `PublishedTable::open` also uses it for serial pulls.
     pub cancellation: ReadCancellation,
     pub read_window_growth: ReadWindowGrowth,
 }
@@ -199,6 +204,20 @@ impl PublishedTable {
         credentials: StorageCredentials,
         request: VisibleScanRequest<'_>,
     ) -> Result<VisibleBatchStream, VisibleReadError> {
+        let token = request.cancellation.clone();
+        self.prepare(namespace, table, credentials, request)?
+            .open_all(token)
+    }
+
+    /// Resolve the pin, validate the transport schema and load delete state once.
+    /// The plan can issue independent tiles over its data-file inventory.
+    pub fn prepare(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        request: VisibleScanRequest<'_>,
+    ) -> Result<PublishedReadPlan, VisibleReadError> {
         require_blocking_thread()?;
         let token = request.cancellation;
         token.check()?;
@@ -210,13 +229,117 @@ impl PublishedTable {
         let observed = self.observe(namespace, table, credentials, &token)?;
         observed
             .plan_for_host(request.snapshot_id, &token)?
-            .into_visible_stream(
+            .prepare_visible(
                 request.field_ids,
                 request.max_outstanding_batches,
                 request.max_retained_bytes,
-                token,
+                &token,
                 request.read_window_growth,
             )
+    }
+}
+
+/// An admitted snapshot, projection and retained-output budget for one host query.
+/// Re-admit the table when starting a new query or when the grant changes.
+#[derive(Clone)]
+pub struct PublishedReadPlan {
+    plan: Arc<PreparedReadPlan>,
+    format_version: FormatVersion,
+    schema: SchemaRef,
+    budget: Arc<RetainedBatchBudget>,
+    growth: ReadWindowGrowth,
+    file_open_concurrency: usize,
+}
+
+impl PublishedReadPlan {
+    pub(crate) fn new(
+        plan: PreparedReadPlan,
+        format_version: FormatVersion,
+        schema: SchemaRef,
+        budget: RetainedBatchBudget,
+        growth: ReadWindowGrowth,
+    ) -> Self {
+        Self {
+            plan: Arc::new(plan),
+            format_version,
+            schema,
+            budget: Arc::new(budget),
+            growth,
+            file_open_concurrency: 1,
+        }
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    #[must_use]
+    pub fn snapshot_id(&self) -> i64 {
+        self.plan.plan().snapshot_id
+    }
+
+    /// Request concurrent file opens on continued demand within a tile.
+    /// One selects the serial path. The reader caps each wave at 32 files.
+    #[must_use]
+    pub fn with_file_open_concurrency(mut self, width: usize) -> Self {
+        self.file_open_concurrency = width;
+        self
+    }
+
+    /// Derive one disjoint covering of the plan without reading objects. Hosts
+    /// distribute the yielded tiles once each and assemble any required ordering.
+    pub fn tiles(&self, limits: ReadTileLimits) -> impl Iterator<Item = PublishedReadTile> + '_ {
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let coverage = crate::read_tile::tile_from(&self.plan.plan().tasks, next, limits)?;
+            next = coverage.tasks.end;
+            Some(PublishedReadTile {
+                coverage,
+                read: self.clone(),
+            })
+        })
+    }
+
+    pub(crate) fn open_all(
+        self,
+        cancellation: ReadCancellation,
+    ) -> Result<VisibleBatchStream, VisibleReadError> {
+        let end = self.plan.plan().tasks.len();
+        self.open_range(0..end, cancellation)
+    }
+
+    fn open_range(
+        self,
+        tasks: Range<usize>,
+        cancellation: ReadCancellation,
+    ) -> Result<VisibleBatchStream, VisibleReadError> {
+        require_blocking_thread()?;
+        cancellation.check()?;
+        Ok(VisibleBatchStream::new(self, tasks, cancellation))
+    }
+}
+
+/// An owned assignment tied to the plan that admitted its files. It can be
+/// moved to a blocking worker. Its contents are opened only on pull.
+pub struct PublishedReadTile {
+    coverage: ReadTileCoverage,
+    read: PublishedReadPlan,
+}
+
+impl PublishedReadTile {
+    #[must_use]
+    pub fn coverage(&self) -> &ReadTileCoverage {
+        &self.coverage
+    }
+
+    /// Consume this assignment and use the supplied token for its data reads.
+    /// Other tiles use their own tokens or a shared token chosen by the host.
+    pub fn open(
+        self,
+        cancellation: ReadCancellation,
+    ) -> Result<VisibleBatchStream, VisibleReadError> {
+        self.read.open_range(self.coverage.tasks, cancellation)
     }
 }
 
@@ -263,10 +386,11 @@ pub(crate) fn transport_schema(
 }
 
 struct Scan {
-    plan: PreparedReadPlan,
-    next_task: usize,
+    plan: Arc<PreparedReadPlan>,
+    tasks: Range<usize>,
     growth: ReadWindowGrowth,
     parallel_small_ranges: bool,
+    opened_task: bool,
     file: Option<ParquetRows>,
 }
 
@@ -277,32 +401,28 @@ pub struct VisibleBatchStream {
     schema: SchemaRef,
     scan: Option<Scan>,
     terminal_error: Option<VisibleReadError>,
-    budget: RetainedBatchBudget,
+    budget: Arc<RetainedBatchBudget>,
     cancellation: ReadCancellation,
+    file_open: FileOpenQueue,
 }
 
 impl VisibleBatchStream {
-    pub(crate) fn new(
-        plan: PreparedReadPlan,
-        format_version: FormatVersion,
-        schema: SchemaRef,
-        budget: RetainedBatchBudget,
-        cancellation: ReadCancellation,
-        growth: ReadWindowGrowth,
-    ) -> Self {
+    fn new(read: PublishedReadPlan, tasks: Range<usize>, cancellation: ReadCancellation) -> Self {
         Self {
-            format_version,
-            schema,
+            format_version: read.format_version,
+            schema: read.schema,
             scan: Some(Scan {
-                plan,
-                next_task: 0,
+                plan: read.plan,
+                tasks,
                 file: None,
-                growth,
+                growth: read.growth,
                 parallel_small_ranges: false,
+                opened_task: false,
             }),
             terminal_error: None,
-            budget,
+            budget: read.budget,
             cancellation,
+            file_open: FileOpenQueue::new(read.file_open_concurrency),
         }
     }
 
@@ -329,8 +449,14 @@ impl VisibleBatchStream {
     }
 
     #[must_use]
+    /// Shared by all streams opened from the same tiled plan.
     pub fn stats(&self) -> VisibleBatchStats {
         self.budget.stats()
+    }
+
+    #[must_use]
+    pub fn file_open_stats(&self) -> FileOpenStats {
+        self.file_open.stats()
     }
 
     /// Return the next nonempty visible batch. A retention failure ends this stream.
@@ -341,8 +467,15 @@ impl VisibleBatchStream {
                 None => Ok(None),
             };
         };
-        let result = Self::pull(scan, &self.schema, &self.budget, &self.cancellation);
+        let result = Self::pull(
+            scan,
+            &self.schema,
+            &self.budget,
+            &self.cancellation,
+            &mut self.file_open,
+        );
         if !matches!(result, Ok(Some(_))) {
+            self.file_open.reset();
             self.scan = None;
             self.terminal_error = result.as_ref().err().cloned();
         }
@@ -354,10 +487,11 @@ impl VisibleBatchStream {
         schema: &SchemaRef,
         budget: &RetainedBatchBudget,
         token: &ReadCancellation,
+        file_open: &mut FileOpenQueue,
     ) -> Result<Option<RetainedBatch>, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
-        if scan.file.is_none() && scan.next_task == scan.plan.plan().tasks.len() {
+        if scan.file.is_none() && scan.tasks.is_empty() {
             return Ok(None);
         }
         budget.check_batch_slot()?;
@@ -373,20 +507,23 @@ impl VisibleBatchStream {
                     None => scan.file = None,
                 }
             }
-            if scan.next_task == scan.plan.plan().tasks.len() {
+            let Some(task) = scan.tasks.next() else {
                 return Ok(None);
-            }
+            };
             let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             let file = scan
                 .plan
-                .open_task(
-                    scan.next_task as u64,
+                .open_task_with_lookahead(
+                    task as u64,
                     &names,
                     ReadTaskOptions {
+                        cancellation: Some(token),
                         window_growth: scan.growth,
                         parallel_small_ranges: scan.parallel_small_ranges,
                         ..Default::default()
                     },
+                    scan.opened_task
+                        .then_some((&mut *file_open, scan.tasks.end)),
                 )
                 .map_err(|err| match err {
                     TaskOpenError::Storage(error) => VisibleReadError::Storage(error),
@@ -394,7 +531,7 @@ impl VisibleBatchStream {
                         VisibleReadError::Storage(StorageError::Decode(err.to_string()))
                     }
                 })?;
-            scan.next_task += 1;
+            scan.opened_task = true;
             scan.file = Some(file);
         }
     }

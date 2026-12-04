@@ -340,6 +340,18 @@ The loopback TableAM fixture uses two enrollments, one with each pin as head. Fo
 
 **Savepoint rollback.** A refused bound DELETE or a staged INSERT rolled back to a savepoint must leave the previous SELECT and COUNT readable in the same transaction. Both paths check the current enrollment and the live row and mutation state. An empty bookkeeping entry for the same binding can remain until transaction end. A surviving staged row still causes a new bound scan to refuse before origin access. A row cursor opened before a later local INSERT keeps its installed cut through its last fetch. The fixture checks both enrolled pins and targets only the second file's first row where two rows share the score 20. [Savepoint controls](../../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
+#### Published file scheduling after cut selection
+
+Once exact planning selects the compatible pin, the TableAM can overlap the
+authorized base files' Parquet footers using the same Rust cursor and PostgreSQL
+instance budget as the FDW. It emits rows in the existing task order and applies
+Iceberg deletes and the statement's verified overlay. A rescan drops cached
+lookahead and reuses the installed cut. An eligible managed COUNT takes the
+same data-file permits when it must read visible rows. PG-local overlay
+payloads and manifest counts use their existing visibility and integrity checks.
+The mixed-session fixture checks duplicate base and overlay values and admission
+under a shared login. [Reader admission contract](02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections)
+
 #### SQL executor acceptance
 
 Status (2026-11-23): the first executor slice is wired in `tableam.c` —

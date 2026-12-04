@@ -8,10 +8,12 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as StdRead};
@@ -1332,6 +1334,34 @@ impl ParquetRows {
         )
     }
 
+    pub(crate) fn open_with_footer(
+        footer: crate::read_parallel::PreparedFooter,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<Self, StorageError> {
+        let mut reader = ParquetMetaDataReader::new();
+        reader
+            .try_parse_sized(&footer.bytes, footer.file_len)
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        let metadata = reader
+            .finish()
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+        let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), options)
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        let ranged = RangedReader::new(
+            &footer.io,
+            crate::cache::global(),
+            &footer.key,
+            footer.file_len,
+        );
+        drop(footer);
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
+        Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
+    }
+
     fn open_internal(
         io: &StorageIo,
         key: &str,
@@ -1355,6 +1385,19 @@ impl ParquetRows {
             ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
             "parquet open",
         )?;
+        Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
+    }
+
+    fn open_projected(
+        ranged: RangedReader,
+        builder: ParquetRecordBatchReaderBuilder<RangedReader>,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<Self, StorageError> {
+        let file_len = ranged.len;
+        let io = &ranged.io;
         let last_position = deletes
             .deletion_vector
             .as_ref()

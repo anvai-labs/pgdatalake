@@ -51,6 +51,7 @@ typedef struct LakehouseExecState
 	uint64		profile_slot_ns;
 	uint64		profile_slot_rows;
 	uint64		current_task;
+	LakehouseFileOpen file_open;
 	uint64		task_count;
 	char	   *projection_csv; /* visible attribute names, comma-joined */
 

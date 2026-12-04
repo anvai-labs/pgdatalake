@@ -526,12 +526,18 @@ impl StorageIo {
     /// cached (a stat is metadata, not the immutable-bytes the §6.2 law
     /// is about).
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
+        self.read(self.stat_len_async(key))
+    }
+
+    pub(crate) async fn stat_len_async(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        let meta = measure(
-            |p| &mut p.head_ns,
-            || self.read_object(self.store.head(&path)),
-        )?;
+        let _timer = Timer::new(|p| &mut p.head_ns);
+        let meta = self
+            .store
+            .head(&path)
+            .await
+            .map_err(StorageError::from_provider_read)?;
         origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }

@@ -4,8 +4,8 @@ use crate::manifest::{
 };
 use crate::parquet::{BatchKind, CellValue, ReadWindowGrowth};
 use crate::published_reader::{
-    PublishedTable, PublishedTableConfig, ReadCancellation, StorageCredentials, VisibleBatchStream,
-    VisibleReadError, VisibleScanRequest,
+    PublishedTable, PublishedTableConfig, ReadCancellation, ReadTileLimits, StorageCredentials,
+    VisibleBatchStream, VisibleReadError, VisibleScanRequest,
 };
 use crate::read_binding::{
     BoundSnapshotPlan, PgDatalakeReadStatus, ReadBinding, ReadTaskOptions, TaskOpenError,
@@ -21,6 +21,7 @@ use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     sync::{mpsc, Arc, Mutex},
     thread::JoinHandle,
     time::Duration,
@@ -32,6 +33,8 @@ const ROOT: &str = "s3://warehouse/ns/events";
 const PIN: i64 = 9_007_199_254_740_993;
 const FIRST: &str = "first.parquet";
 const LATER: &str = "later.parquet";
+const LOOKAHEAD: &str = "lookahead.parquet";
+const LAST: &str = "last.parquet";
 const DELETE: &str = "equality.parquet";
 const CATALOG: &str = "/v1/site/namespaces/ns/tables/events";
 const BYTE_BUDGET: usize = 1 << 20;
@@ -325,7 +328,7 @@ struct SignedRequest {
 enum ProviderResponse {
     Available,
     DenyCatalog,
-    DenyLaterRange,
+    DenyRange(&'static str),
     Held {
         object: &'static str,
         cancellation: ReadCancellation,
@@ -432,9 +435,8 @@ impl SignedFixture {
                 if request.method() == &Method::Get && provider_response.hold(name) {
                     continue;
                 }
-                if name == LATER
-                    && range.is_some()
-                    && matches!(provider_response, ProviderResponse::DenyLaterRange)
+                if range.is_some()
+                    && matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
                 {
                     request.respond(Response::empty(403)).unwrap();
                     continue;
@@ -527,6 +529,122 @@ impl SignedFixture {
     fn requests(&self) -> Vec<SignedRequest> {
         self.requests.lock().unwrap().clone()
     }
+}
+
+fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(Some(7));
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    let later = entries[1].clone();
+    for name in [LOOKAHEAD, LAST] {
+        let mut entry = later.clone();
+        entry.data_file.file_path = format!("{ROOT}/{name}");
+        entries.push(entry);
+        objects.insert(name, objects[LATER].clone());
+    }
+    let bytes = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].manifest_length = bytes.len() as i64;
+    list[0].added_files_count = Some(4);
+    list[0].added_rows_count = Some(12);
+    objects.insert("data.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    objects
+}
+
+fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> VisibleBatchStream {
+    let plan = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 1, BYTE_BUDGET),
+        )
+        .unwrap()
+        .with_file_open_concurrency(3);
+    let mut tiles = plan.tiles(ReadTileLimits::default());
+    let tile = tiles.next().unwrap();
+    assert_eq!(tile.coverage().tasks, 0..4);
+    assert!(tiles.next().is_none());
+    tile.open(token).unwrap()
+}
+
+#[test]
+fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
+    let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
+    let first = stream.next_batch().unwrap().unwrap();
+    assert_eq!(long_column(first.record_batch(), 0).values(), &[20, 20]);
+    drop(first);
+    assert!(fixture
+        .requests()
+        .iter()
+        .all(|request| !matches!(request.name, LATER | LOOKAHEAD | LAST)));
+
+    for _ in 0..3 {
+        let batch = stream.next_batch().unwrap().unwrap();
+        assert_eq!(
+            long_column(batch.record_batch(), 0)
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(99), Some(20), None]
+        );
+        if stream.file_open_stats().lookahead_reused == 0 {
+            let staged = fixture.requests();
+            for name in [LOOKAHEAD, LAST] {
+                let requests: Vec<_> = staged.iter().filter(|r| r.name == name).collect();
+                assert_eq!(
+                    requests.iter().filter(|r| r.method == Method::Head).count(),
+                    1
+                );
+                assert_eq!(requests.iter().filter(|r| r.range.is_some()).count(), 2);
+            }
+        }
+    }
+    assert!(stream.next_batch().unwrap().is_none());
+    let stats = stream.file_open_stats();
+    assert_eq!(stats.waves, 1);
+    assert_eq!(stats.peak_wave_files, 3);
+    assert_eq!(stats.lookahead_started, 2);
+    assert_eq!(stats.lookahead_reused, 2);
+    assert_eq!(stats.lookahead_buffered, 0);
+}
+
+#[test]
+fn file_open_wave_defers_denial_and_releases_cancelled_lookahead() {
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::DenyRange(LOOKAHEAD));
+    let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
+    assert!(stream.next_batch().unwrap().is_some());
+    assert!(stream.next_batch().unwrap().is_some());
+    assert_eq!(stream.file_open_stats().lookahead_deferred, 1);
+    assert!(matches!(
+        stream.next_batch(),
+        Err(VisibleReadError::Storage(StorageError::ReadDenied(_)))
+    ));
+    assert_eq!(stream.file_open_stats().lookahead_buffered, 0);
+
+    let cancellation = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        lookahead_objects(),
+        ProviderResponse::Held {
+            object: LOOKAHEAD,
+            cancellation: cancellation.clone(),
+            release: Some(held),
+        },
+    );
+    let mut stream = lookahead_reader(&fixture, cancellation);
+    assert!(stream.next_batch().unwrap().is_some());
+    let result = stream.next_batch();
+    release.send(()).unwrap();
+    assert!(matches!(
+        result,
+        Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+    ));
+    assert_eq!(stream.file_open_stats().lookahead_buffered, 0);
+    let after = stream.file_open_stats();
+    assert!(stream.next_batch().is_err());
+    assert_eq!(after, stream.file_open_stats());
 }
 
 fn fixture_credentials() -> StorageCredentials {
@@ -996,6 +1114,129 @@ fn owned_visible_stream_close_after_first_batch_leaves_later_file_unopened() {
 }
 
 #[test]
+fn tiled_published_scan_shares_admission_deletes_and_visible_batch_budget() {
+    let fixture = SignedFixture::ordinary();
+    let admission = ReadCancellation::default();
+    let plan = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest {
+                cancellation: admission.clone(),
+                ..VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET)
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.snapshot_id(), PIN);
+    assert_eq!(plan.schema().field(0).name(), "score");
+    let limits = ReadTileLimits {
+        max_files: NonZeroUsize::MIN,
+        ..ReadTileLimits::default()
+    };
+    let mut tiles = plan.tiles(limits);
+    let first = tiles.next().unwrap();
+    let later = tiles.next().unwrap();
+    assert_eq!(first.coverage().tasks, 0..1);
+    assert_eq!(later.coverage().tasks, 1..2);
+    assert!(tiles.next().is_none());
+    drop(tiles);
+    drop(plan);
+    assert!(fixture
+        .requests()
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER)));
+    admission.cancel();
+
+    let first_batch = std::thread::spawn(move || {
+        let mut stream = first.open(ReadCancellation::default()).unwrap();
+        let batch = stream.next_batch().unwrap().unwrap();
+        assert!(stream.next_batch().unwrap().is_none());
+        batch
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        long_column(first_batch.record_batch(), 0).values(),
+        &[20, 20]
+    );
+    let before_later = fixture.requests();
+    assert!(before_later.iter().all(|request| request.name != LATER));
+
+    let mut stream = later.open(ReadCancellation::default()).unwrap();
+    assert_eq!(stream.stats().retained_batches, 1);
+    let batch = stream.next_batch().unwrap().unwrap();
+    assert_eq!(stream.stats().retained_batches, 2);
+    assert_eq!(
+        long_column(batch.record_batch(), 0)
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(99), Some(20), None]
+    );
+    drop(first_batch);
+    drop(batch);
+    assert!(stream.next_batch().unwrap().is_none());
+    assert_eq!(stream.stats().retained_batches, 0);
+    assert_eq!(
+        fixture
+            .requests()
+            .iter()
+            .filter(|request| matches!(request.name, CATALOG | DELETE))
+            .count(),
+        before_later
+            .iter()
+            .filter(|request| matches!(request.name, CATALOG | DELETE))
+            .count()
+    );
+}
+
+#[test]
+fn tiled_read_cancels_held_data_without_cancelling_sibling() {
+    let cancellation = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        fixture_objects(Some(7)),
+        ProviderResponse::Held {
+            object: LATER,
+            cancellation: cancellation.clone(),
+            release: Some(held),
+        },
+    );
+    let plan = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[], 1, 0),
+        )
+        .unwrap();
+    let mut tiles = plan.tiles(ReadTileLimits {
+        max_files: NonZeroUsize::MIN,
+        ..ReadTileLimits::default()
+    });
+    let mut first = tiles
+        .next()
+        .unwrap()
+        .open(ReadCancellation::default())
+        .unwrap();
+    let mut later = tiles.next().unwrap().open(cancellation).unwrap();
+    assert!(matches!(
+        later.next_batch(),
+        Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+    ));
+    release.send(()).unwrap();
+    assert!(matches!(
+        later.next_batch(),
+        Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+    ));
+    let first = first.next_batch().unwrap().unwrap();
+    assert_eq!(first.record_batch().num_rows(), 2);
+    assert_eq!(first.record_batch().num_columns(), 0);
+}
+
+#[test]
 fn owned_visible_stream_counts_zero_columns_and_exports_schema_for_empty_pin() {
     let fixture = SignedFixture::ordinary();
     let mut stream = fixture
@@ -1059,7 +1300,7 @@ fn owned_visible_stream_repeats_denial_and_cancellation_without_new_requests() {
                 release: Some(held),
             }
         } else {
-            ProviderResponse::DenyLaterRange
+            ProviderResponse::DenyRange(LATER)
         };
         let fixture = SignedFixture::new(fixture_objects(Some(7)), later);
         let mut stream = fixture

@@ -74,7 +74,8 @@ impl RetainedBatch {
     }
 }
 
-/// Output-side observations for one opened stream. These exclude decoder and host working memory.
+/// Output-side observations for a prepared read. Tile streams share these
+/// counters. They exclude decoder and host working memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VisibleBatchStats {
     pub retained_batches: usize,
