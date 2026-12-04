@@ -2,15 +2,24 @@
 
 For the SF1/SF10 planner trials, geometry-to-path mapping and the PostgreSQL, managed and embedded implementation sequence, see [Planning tiled Iceberg joins](08e-iceberg-join-tiles.md).
 
-## The shipping target
+## Historical LAN rankings and qualification
 
-Use the r4 same-shape LAN cohort at `38188a1718e` to rank the first
-optimization wave. The cohort has q1 through q35 excluding q14 and q15.
+The r4 same-shape LAN cohort at `38188a1718e` identifies candidates for
+the first optimization wave. The cohort has q1 through q35 excluding q14 and q15.
 Each completed query ran once. The latency top 20 account for 1,011.23 of
 1,149.51 seconds, 28,089 of 31,368 HEAD and GET requests, and 795.28 of
 924.12 MB of object body data. The separate request top 20 account for
 29,175 requests and share 18 queries with the latency top 20.
 [LAN ranks and run identities](fixtures/tpcds-join-cardinality/lan-sweep.json)
+
+These ranks describe the historical executions. For example, q22 ranked
+eighth in latency and eighteenth in requests. Its short digest is consistent
+with an empty result. Native PostgreSQL independently returned zero on a
+later Lakekeeper SF1 snapshot set and 100 on the separate signed SF1
+fixture. Qualify each historical comparison against native PostgreSQL on
+its own pins and original SQL before using it for a release decision or a
+training label. Keep q22 in the historical counts and omit its savings from
+the qualified set until that check succeeds. [Result qualification](08c-tpcds-hotspots.md#returned-values-and-performance-qualification)
 
 Freeze the cohort and rankings before A/B. Report first-row and completion
 latency, HEAD and GET by kind, object bytes, and provider charges under an
@@ -106,7 +115,9 @@ The separate hash control discourages nested loops with ordinary estimates.
 q28's date-only runs also timed out. Its composite-count arm still chose
 four nested loops and reached the same request count as the completing hash
 control. Which input repeats matters more than the number of nested loops.
-q68 is the counterexample to promoting the estimates on latency alone. The
+The q68 ordinary and diagnostic arms agreed with each other. The independent
+native SF1 reference reached its 25-second cap, leaving result qualification
+open. The measured q68 I/O also illustrates the cost of selecting on latency alone. The
 q68 arm corrects the catalog-sales/returns join inside the CTE and increases
 requests by 92% with the same result. Its separate hash control used 7,415
 requests. Treat the two-pair timings as diagnostic and the one-pair q68
