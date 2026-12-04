@@ -197,7 +197,7 @@ storage and throughput at representative concurrency.
 `SWEEP_RECEIPT_DIR` to a dedicated directory for each benchmark arm.
 `NWORKERS` and `SHARD` select the disjoint shard. `SAMPLES` controls
 repeated execution and `CAP` sets the statement timeout in seconds.
-Each invocation runs its assigned queries.
+Each invocation runs its assigned `query<N>.sql` files in numeric order.
 
 The receipt's `sha256-sorted-row-json-v1` digest uses the same
 `pinned_receipt.result_digest` function as the pinned canaries. Use that

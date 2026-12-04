@@ -19,7 +19,7 @@ from pinned_receipt import (
     verify_attachments,
 )
 
-from sweep99 import summarize
+from sweep99 import query_files, summarize
 
 
 class PinnedReceiptTest(unittest.TestCase):
@@ -52,6 +52,18 @@ class PinnedReceiptTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "Expected a row sequence"):
             result_digest([{"score": 10}])
         self.assertEqual(result_digest([[10, None]]), result_digest([(10, None)]))
+
+    def test_sweep_uses_only_canonical_query_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("query10.sql", "query2.sql", "query2.bak"):
+                (directory / name).touch()
+            (directory / "query3.sql").mkdir()
+            self.assertEqual([(n, path.name) for n, path in query_files(directory)],
+                             [(2, "query2.sql"), (10, "query10.sql")])
+            (directory / "query02.sql").touch()
+            with self.assertRaisesRegex(ValueError, "Invalid query filename query02.sql"):
+                query_files(directory)
 
     def test_sweep_withholds_timing_when_multiplicities_change(self):
         record = {"status": "ok", "digest": None, "runs": [

@@ -9,6 +9,7 @@ so workers don't share backends.
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import time
 
@@ -22,6 +23,21 @@ SAMPLES = int(os.environ.get("SAMPLES", "1"))
 CAP = int(os.environ.get("CAP", "900"))
 RECEIPT_DIR = Path(os.environ.get("SWEEP_RECEIPT_DIR", "/tmp"))
 DIGEST_FORMAT = "sha256-sorted-row-json-v1"
+
+
+def query_files(directory):
+    queries = []
+    for path in Path(directory).iterdir():
+        match = re.fullmatch(r"query([0-9]+)\.sql", path.name)
+        if match is None or not path.is_file():
+            continue
+        number = match[1]
+        if number.startswith("0"):
+            raise ValueError(f"Invalid query filename {path.name}; use query<N>.sql with a positive ID")
+        queries.append((int(number), path))
+    if not queries:
+        raise ValueError(f"No query<N>.sql files in {directory}")
+    return sorted(queries)
 
 
 def summarize(record):
@@ -41,8 +57,7 @@ def main():
     if not 0 <= SHARD < NWORKERS or SAMPLES < 1 or CAP < 1:
         raise ValueError("Set 0 <= SHARD < NWORKERS and positive SAMPLES and CAP")
     RECEIPT_DIR.mkdir(parents=True, exist_ok=True)
-    queries = sorted((f for f in os.listdir(QDIR) if f.startswith("query")),
-                     key=lambda f: int(''.join(c for c in f if c.isdigit())))
+    queries = query_files(QDIR)
     shard = [q for i, q in enumerate(queries) if i % NWORKERS == SHARD]
     conn = psycopg2.connect(DSN)
     conn.autocommit = True
@@ -56,9 +71,9 @@ def main():
     cur.execute("SET statement_timeout = %s", (timeout_ms,))
     out = {"worker": SHARD, "backend_pid": pid, "digest_format": DIGEST_FORMAT, "queries": {}}
     print(f"worker {SHARD}: pid {pid}, {len(shard)} queries", flush=True)
-    for qf in shard:
-        n = ''.join(c for c in qf if c.isdigit())
-        sql = open(os.path.join(QDIR, qf)).read().strip().rstrip(";")
+    for number, path in shard:
+        n = str(number)
+        sql = path.read_text().strip().rstrip(";")
         rec = {"status": "ok", "runs": [], "digest": None}
         try:
             cur.execute("EXPLAIN (COSTS ON, SETTINGS ON) " + sql)
