@@ -174,11 +174,11 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 #define PLAN_ROWS_METADATA 1
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
-static bool lakehouse_cache_enabled = true;
+bool		lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
-static bool lakehouse_read_coalescing = false;
-static bool lakehouse_parallel_small_ranges = false;
-static int	lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
+bool		lakehouse_read_coalescing = false;
+bool		lakehouse_parallel_small_ranges = false;
+int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
@@ -254,6 +254,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{NULL, 0, false}
 	};
 
+	lakehouse_join_bound_init();
 	DefineCustomEnumVariable("lakehouse.plan_rows_mode",
 							 "Foreign-table row estimates: \"default\" uses local statistics, \"metadata\" enables operator remote estimates.",
 							 NULL,

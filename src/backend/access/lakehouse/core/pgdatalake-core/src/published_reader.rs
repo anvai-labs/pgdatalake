@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
@@ -209,6 +210,52 @@ impl PublishedTable {
             .open_all(token)
     }
 
+    /// Prepare a probe for a strict i64 inner equijoin. The trusted host supplies
+    /// every authorized, post-filter build batch for this join edge and still
+    /// executes the exact join. An iterator error aborts the scan. Supply ordinary
+    /// `prepare` when the build is incomplete or its domain cannot be shared.
+    pub fn prepare_integer_join(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        request: VisibleScanRequest<'_>,
+        probe_field_id: i64,
+        build: impl IntoIterator<Item = Result<Int64Array, VisibleReadError>>,
+    ) -> Result<PublishedReadPlan, VisibleReadError> {
+        require_blocking_thread()?;
+        if !request.field_ids.contains(&probe_field_id) {
+            return Err(VisibleReadError::Unsupported(
+                "join key missing from transport projection".into(),
+            ));
+        }
+        let token = request.cancellation;
+        token.check()?;
+        if request.max_outstanding_batches == 0 {
+            return Err(VisibleReadError::Unsupported(
+                "a stream needs at least one batch slot".into(),
+            ));
+        }
+        let observed = self.observe(namespace, table, credentials, &token)?;
+        let plan = observed.plan_for_host(request.snapshot_id, &token)?;
+        let mut domain = IntegerBuildRange::default();
+        for batch in build {
+            token.check()?;
+            for key in batch?.iter().flatten() {
+                domain.include(key);
+            }
+        }
+        token.check()?;
+        plan.prepare_visible(
+            request.field_ids,
+            request.max_outstanding_batches,
+            request.max_retained_bytes,
+            &token,
+            request.read_window_growth,
+            Some((probe_field_id, domain)),
+        )
+    }
+
     /// Resolve the pin, validate the transport schema and load delete state once.
     /// The plan can issue independent tiles over its data-file inventory.
     pub fn prepare(
@@ -235,8 +282,51 @@ impl PublishedTable {
                 request.max_retained_bytes,
                 &token,
                 request.read_window_growth,
+                None,
             )
     }
+}
+
+/// Constant-space summary. Only a host that reached successful build EOF may
+/// install it. NULLs do not match a strict equality.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IntegerBuildRange {
+    pub(crate) bounds: Option<(i64, i64)>,
+    pub(crate) keys: u64,
+}
+
+impl IntegerBuildRange {
+    pub(crate) fn pruning_predicate(self, name: &str) -> Option<crate::scan::ScanPredicate> {
+        use crate::scan::ScanPredicate::{And, Ge, Le, PruningOnly};
+        let (lo, hi) = self.bounds?;
+        Some(PruningOnly(Box::new(And(vec![
+            Ge {
+                field: name.to_owned(),
+                value: lo.into(),
+            },
+            Le {
+                field: name.to_owned(),
+                value: hi.into(),
+            },
+        ]))))
+    }
+
+    pub(crate) fn include(&mut self, key: i64) {
+        self.bounds = Some(
+            self.bounds
+                .map_or((key, key), |(lo, hi)| (lo.min(key), hi.max(key))),
+        );
+        self.keys = self.keys.saturating_add(1);
+    }
+}
+
+/// Scan-local coverage. File counts belong to the prepared plan. Group counts
+/// below belong to the files opened by a particular stream, including early close.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JoinPruningStats {
+    pub build_non_null_keys: u64,
+    pub files_considered: usize,
+    pub files_selected: usize,
 }
 
 /// An admitted snapshot, projection and retained-output budget for one host query.
@@ -249,6 +339,7 @@ pub struct PublishedReadPlan {
     budget: Arc<RetainedBatchBudget>,
     growth: ReadWindowGrowth,
     file_open_concurrency: usize,
+    join_stats: Option<JoinPruningStats>,
 }
 
 impl PublishedReadPlan {
@@ -258,6 +349,7 @@ impl PublishedReadPlan {
         schema: SchemaRef,
         budget: RetainedBatchBudget,
         growth: ReadWindowGrowth,
+        join_stats: Option<JoinPruningStats>,
     ) -> Self {
         Self {
             plan: Arc::new(plan),
@@ -266,6 +358,7 @@ impl PublishedReadPlan {
             budget: Arc::new(budget),
             growth,
             file_open_concurrency: 1,
+            join_stats,
         }
     }
 
@@ -277,6 +370,12 @@ impl PublishedReadPlan {
     #[must_use]
     pub fn snapshot_id(&self) -> i64 {
         self.plan.plan().snapshot_id
+    }
+
+    /// Counts from a completed join build and its admitted probe inventory.
+    #[must_use]
+    pub fn join_pruning_stats(&self) -> Option<JoinPruningStats> {
+        self.join_stats
     }
 
     /// Request concurrent file opens on continued demand within a tile.
@@ -394,6 +493,13 @@ struct Scan {
     file: Option<ParquetRows>,
 }
 
+/// Footer coverage across files actually opened by this stream.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RowGroupStats {
+    pub considered: u64,
+    pub pruned: u64,
+}
+
 /// Serial pull stream. Successful EOF and errors are terminal. Dropping the stream
 /// closes the current task. Returned batches keep their output buffers independently.
 pub struct VisibleBatchStream {
@@ -404,6 +510,7 @@ pub struct VisibleBatchStream {
     budget: Arc<RetainedBatchBudget>,
     cancellation: ReadCancellation,
     file_open: FileOpenQueue,
+    group_counts: RowGroupStats,
 }
 
 impl VisibleBatchStream {
@@ -423,6 +530,7 @@ impl VisibleBatchStream {
             budget: read.budget,
             cancellation,
             file_open: FileOpenQueue::new(read.file_open_concurrency),
+            group_counts: RowGroupStats::default(),
         }
     }
 
@@ -459,6 +567,12 @@ impl VisibleBatchStream {
         self.file_open.stats()
     }
 
+    /// Footer coverage, available after EOF or early close of the last file.
+    #[must_use]
+    pub fn row_group_stats(&self) -> RowGroupStats {
+        self.group_counts
+    }
+
     /// Return the next nonempty visible batch. A retention failure ends this stream.
     pub fn next_batch(&mut self) -> Result<Option<RetainedBatch>, VisibleReadError> {
         let Some(scan) = &mut self.scan else {
@@ -473,6 +587,7 @@ impl VisibleBatchStream {
             &self.budget,
             &self.cancellation,
             &mut self.file_open,
+            &mut self.group_counts,
         );
         if !matches!(result, Ok(Some(_))) {
             self.file_open.reset();
@@ -488,6 +603,7 @@ impl VisibleBatchStream {
         budget: &RetainedBatchBudget,
         token: &ReadCancellation,
         file_open: &mut FileOpenQueue,
+        group_counts: &mut RowGroupStats,
     ) -> Result<Option<RetainedBatch>, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
@@ -531,6 +647,8 @@ impl VisibleBatchStream {
                         VisibleReadError::Storage(StorageError::Decode(err.to_string()))
                     }
                 })?;
+            group_counts.considered += file.row_groups_total as u64;
+            group_counts.pruned += file.row_groups_pruned as u64;
             scan.opened_task = true;
             scan.file = Some(file);
         }

@@ -214,6 +214,8 @@ impl ScanPlan {
 /// transforms, unknown fields and missing bounds always KEEP the file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanPredicate {
+    /// Restrict physical coverage only. The host retains the exact join.
+    PruningOnly(Box<ScanPredicate>),
     And(Vec<ScanPredicate>),
     Eq {
         field: String,
@@ -269,6 +271,7 @@ fn partition_matches(
                 None => true, // null partition value: keep
             }
         }
+        ScanPredicate::PruningOnly(inner) => partition_matches(spec, schema, partition, inner),
         ScanPredicate::And(preds) => preds
             .iter()
             .all(|p| partition_matches(spec, schema, partition, p)),
@@ -368,7 +371,7 @@ fn cmp_bound<'a>(bound: Option<&'a BoundVal>, other: &'a BoundVal) -> Option<std
 
 /// Can this predicate still match, given the file's column bounds?
 /// Conservative by construction: missing bounds/ids/type mismatches keep.
-fn bounds_keep(
+pub(crate) fn bounds_keep(
     data_file: &crate::manifest::DataFile,
     schema: &crate::catalog::metadata::Schema,
     pred: &ScanPredicate,
@@ -376,6 +379,7 @@ fn bounds_keep(
     use crate::catalog::metadata::IcebergType as IT;
     use std::cmp::Ordering as CmpOrd;
     let field = match pred {
+        ScanPredicate::PruningOnly(inner) => return bounds_keep(data_file, schema, inner),
         ScanPredicate::And(preds) => {
             return preds.iter().all(|p| bounds_keep(data_file, schema, p))
         }
@@ -439,7 +443,7 @@ fn bounds_keep(
             None => true,
             Some(ref b) => cmp_bound(Some(b), &value) != Some(std::cmp::Ordering::Less),
         },
-        ScanPredicate::And(_) => unreachable!("handled above"),
+        ScanPredicate::And(_) | ScanPredicate::PruningOnly(_) => unreachable!("handled above"),
     }
 }
 

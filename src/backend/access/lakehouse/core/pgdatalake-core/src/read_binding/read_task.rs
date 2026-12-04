@@ -33,6 +33,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) coalescing: bool,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) window_growth: ReadWindowGrowth,
+    pub(crate) join_predicate: Option<&'a ScanPredicate>,
 }
 
 impl PreparedReadPlan {
@@ -106,6 +107,46 @@ impl PreparedReadPlan {
         })
     }
 
+    /// Called before tiles are issued and after the complete snapshot and its
+    /// deletes passed admission. Only the data inventory is narrowed.
+    pub(crate) fn restrict_integer_join(
+        &mut self,
+        field_id: i64,
+        domain: crate::published_reader::IntegerBuildRange,
+    ) -> Result<crate::published_reader::JoinPruningStats, StorageError> {
+        let field = self
+            .schema
+            .fields
+            .iter()
+            .find(|f| f.id == field_id && f.r#type == crate::catalog::metadata::IcebergType::Long)
+            .ok_or_else(|| {
+                StorageError::Config("join bound requires a matching Iceberg long field".into())
+            })?;
+        let before = self.plan.tasks.len();
+        if let Some(hint) = domain.pruning_predicate(&field.name) {
+            self.plan.tasks.retain(|task| {
+                crate::scan::bounds_keep(&task.entry.data_file, &self.schema, &hint)
+            });
+            self.plan.data_files = self.plan.tasks.len();
+            self.plan.total_rows = self
+                .plan
+                .tasks
+                .iter()
+                .map(|task| task.entry.data_file.record_count)
+                .sum();
+            self.plan.files_after_pruning -= before - self.plan.data_files;
+            self.predicate = Some(match self.predicate.take() {
+                Some(existing) => ScanPredicate::And(vec![existing, hint]),
+                None => hint,
+            });
+        }
+        Ok(crate::published_reader::JoinPruningStats {
+            build_non_null_keys: domain.keys,
+            files_considered: before,
+            files_selected: self.plan.tasks.len(),
+        })
+    }
+
     pub(crate) fn plan(&self) -> &ScanPlan {
         &self.plan
     }
@@ -158,7 +199,14 @@ impl PreparedReadPlan {
             fields: &scope.fields,
             mode: scope.field_mode,
         });
-        let predicate = self.predicate.as_ref();
+        let combined;
+        let predicate = match (&self.predicate, options.join_predicate) {
+            (Some(base), Some(hint)) => {
+                combined = ScanPredicate::And(vec![base.clone(), hint.clone()]);
+                Some(&combined)
+            }
+            (base, hint) => base.as_ref().or(hint),
+        };
         let open = |index: usize| {
             let path = &self.plan.tasks[index].entry.data_file.file_path;
             let (io, key) = open_read_object(path, Some(&self.s3), scope.map(|scope| &scope.root))?;

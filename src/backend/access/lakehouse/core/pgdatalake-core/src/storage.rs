@@ -318,25 +318,42 @@ pub struct OriginCounters {
     pub stream_bytes: u64,
 }
 
-static ORIGIN: std::sync::Mutex<Option<OriginCounters>> = std::sync::Mutex::new(None);
+// Resetting the SQL diagnostic moves its baseline. Concurrent instrumentation
+// can still difference the monotonic counters over an executor call.
+#[derive(Default)]
+struct OriginMeter {
+    total: OriginCounters,
+    reset_at: OriginCounters,
+}
+static ORIGIN: std::sync::LazyLock<std::sync::Mutex<OriginMeter>> =
+    std::sync::LazyLock::new(Default::default);
 
 fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
-    let mut guard = ORIGIN.lock().unwrap();
-    let counters = guard.get_or_insert_with(OriginCounters::default);
-    f(counters);
+    f(&mut ORIGIN.lock().unwrap().total);
 }
 
-/// Snapshot the process-global origin counters.
+pub(crate) fn origin_lifetime() -> OriginCounters {
+    ORIGIN.lock().unwrap().total
+}
+
+/// Snapshot logical origin operations since the diagnostic reset.
 pub fn origin_snapshot() -> OriginCounters {
-    let guard = ORIGIN.lock().unwrap();
-    guard.unwrap_or_default()
+    let meter = ORIGIN.lock().unwrap();
+    let (total, base) = (&meter.total, &meter.reset_at);
+    OriginCounters {
+        head_gets: total.head_gets - base.head_gets,
+        whole_gets: total.whole_gets - base.whole_gets,
+        range_gets: total.range_gets - base.range_gets,
+        stream_gets: total.stream_gets - base.stream_gets,
+        whole_bytes: total.whole_bytes - base.whole_bytes,
+        range_bytes: total.range_bytes - base.range_bytes,
+        stream_bytes: total.stream_bytes - base.stream_bytes,
+    }
 }
 
-/// Zero the origin counters (measurement harness: attribute a statement
-/// or sweep cleanly by resetting around it).
 pub fn origin_reset() {
-    let mut guard = ORIGIN.lock().unwrap();
-    *guard = Some(OriginCounters::default());
+    let mut meter = ORIGIN.lock().unwrap();
+    meter.reset_at = meter.total;
 }
 
 impl StorageIo {

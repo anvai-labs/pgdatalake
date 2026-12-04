@@ -253,6 +253,7 @@ impl BoundSnapshotPlan {
         max_bytes: usize,
         cancellation: &ReadCancellation,
         growth: crate::parquet::ReadWindowGrowth,
+        join: Option<(i64, crate::published_reader::IntegerBuildRange)>,
     ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
     {
         use crate::published_reader::{transport_schema, PublishedReadPlan, VisibleReadError};
@@ -265,7 +266,10 @@ impl BoundSnapshotPlan {
         let schema = transport_schema(&self.schema, field_ids)?;
         self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
         let format_version = self.format_version;
-        let plan = PreparedReadPlan::scoped_for_owned(self)?;
+        let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
+        let join_stats = join
+            .map(|(field, domain)| plan.restrict_integer_join(field, domain))
+            .transpose()?;
         cancellation.check()?;
         Ok(PublishedReadPlan::new(
             plan,
@@ -273,6 +277,7 @@ impl BoundSnapshotPlan {
             schema,
             crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
             growth,
+            join_stats,
         ))
     }
 
@@ -288,8 +293,15 @@ impl BoundSnapshotPlan {
         crate::published_reader::VisibleBatchStream,
         crate::published_reader::VisibleReadError,
     > {
-        self.prepare_visible(field_ids, max_batches, max_bytes, &cancellation, growth)?
-            .open_all(cancellation)
+        self.prepare_visible(
+            field_ids,
+            max_batches,
+            max_bytes,
+            &cancellation,
+            growth,
+            None,
+        )?
+        .open_all(cancellation)
     }
 
     pub(crate) fn prepare_managed(self) -> Result<PreparedReadPlan, ReadError> {

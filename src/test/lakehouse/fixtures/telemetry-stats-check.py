@@ -212,13 +212,59 @@ def main():
             sql(name, "SELECT lakehouse.share_query_stats_with_operator()",
                 error="55000")
 
+            # Upgrade in place with old rows, then capture an actual read.
+            sql(name, "SELECT id FROM events ORDER BY id")
+            sql(name, "ALTER EXTENSION lakehouse UPDATE TO '1.28'")
+            assert int(sql(name, """SELECT count(*) FROM lakehouse.query_stats
+                WHERE reader_event IS NULL AND executor_active_ms IS NULL AND origin_gets IS NULL""")) >= 1
+            sql(name, f"SET ROLE {reader}; SELECT amt FROM events ORDER BY id")
+            assert sql(name, """SELECT reader_event->>'v' = '1'
+                AND hash_joins = 0 AND row_groups_pruned <= row_groups_examined
+                AND (reader_event #>> '{executor,active_ns}')::bigint > 0
+                AND executor_active_ms > 0 AND jsonb_array_length(reader_event->'scans') = 1
+                AND origin_gets = (reader_event #>> '{origin,whole_get}')::bigint
+                                + (reader_event #>> '{origin,range_get}')::bigint
+                                + (reader_event #>> '{origin,stream_get}')::bigint
+                FROM lakehouse.query_stats WHERE reader_event IS NOT NULL
+                ORDER BY captured_at DESC LIMIT 1""").strip() == 't'
+            sql(name, f"SET ROLE {reader}; SELECT reader_event FROM lakehouse.query_stats",
+                error="42501")
+            # Drain and publish pre-upgrade rows into the existing archive.
+            for _ in range(2):
+                sql(name, "SELECT * FROM lakehouse.flush_query_stats()")
+            assert sql(name, "SELECT state FROM lakehouse.flush_query_stats()").strip() == "archive needs v1 reader columns"
+            rich_count = int(sql(name, "SELECT count(*) FROM lakehouse.query_stats WHERE reader_event IS NOT NULL"))
+            assert rich_count > 0
+            trino(f'CREATE TABLE iceberg.{ns}.reader_archive (captured_at timestamp(6), '
+                  'dbid bigint, userid bigint, queryid bigint, "rows" bigint, '
+                  'total_ms double, foreign_scans integer, reader_event varchar, hash_joins integer, '
+                  'executor_active_ms double, origin_gets bigint, origin_bytes bigint, '
+                  'row_groups_examined bigint, row_groups_pruned bigint) WITH (format_version = 2)')
+            sql(name, f"""
+                ALTER TABLE lakehouse.query_stats_archive RENAME TO old_stats_archive;
+                CREATE TABLE lakehouse.query_stats_archive (
+                    captured_at timestamp, dbid bigint, userid bigint, queryid bigint, rows bigint,
+                    total_ms double precision, foreign_scans integer, reader_event text, hash_joins integer,
+                    executor_active_ms double precision, origin_gets bigint, origin_bytes bigint,
+                    row_groups_examined bigint, row_groups_pruned bigint
+                ) USING lakehouse WITH (write_mode='staged');
+                SELECT lakehouse.attach_table('lakehouse.query_stats_archive', '{ns}.reader_archive', 's');
+            """)
+            sql(name, "SELECT lakehouse.grant_operator_telemetry('operator-endpoint')")
+            sql(name, "SELECT lakehouse.share_query_stats_with_operator()", error="55000")
+            assert int(sql(name, "SELECT archived FROM lakehouse.flush_query_stats()")) == rich_count
+            assert sql(name, "SELECT state FROM lakehouse.flush_query_stats()").strip() == 'published'
+            assert int(trino(f"""SELECT count(*) FROM iceberg.{ns}.reader_archive
+                WHERE json_extract_scalar(reader_event, '$.v') = '1' AND executor_active_ms > 0
+                AND origin_gets IS NOT NULL AND hash_joins IS NOT NULL""").strip().strip('"')) == rich_count
+
             print(json.dumps({"case": "telemetry-stats",
                               "archived": int(archived),
                               "snapshot_id": snap}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
-        trino(f"DROP TABLE IF EXISTS {archive}; DROP TABLE IF EXISTS {table}; "
+        trino(f"DROP TABLE IF EXISTS iceberg.{ns}.reader_archive; DROP TABLE IF EXISTS {archive}; DROP TABLE IF EXISTS {table}; "
               f"DROP SCHEMA iceberg.{ns}")
 
 

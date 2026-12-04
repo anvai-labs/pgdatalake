@@ -175,12 +175,37 @@ def check(args, directory):
             cut = json.loads(evidence)
             assert json.loads(rows) == managed_rows and cut["pin"] == int(pin) and len(cut["overlay"]) == 1, (rows, cut)
             assert head_overlap.is_set(), "managed data files opened serially"
+            event = json.loads(sql("""
+                SELECT reader_event FROM lakehouse.query_stats
+                WHERE (reader_event #>> '{coverage,managed_relations}')::integer > 0
+                  AND executor_active_ms > 0 AND origin_gets > 0
+                  AND row_groups_examined IS NULL
+                ORDER BY captured_at DESC LIMIT 1
+            """))
+            assert event["coverage"]["fdw_scans"] == 0 and not event["scans"], event
         result_query = "SELECT json_agg(score ORDER BY score) FROM events"
         assert json.loads(sql(result_query, user="batch")) == expected
         explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
         plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
         assert plan["Iceberg file open requested width"] == 32 and plan["Iceberg file open server limit"] == limit, plan
         assert plan["Iceberg file open peak grant"] == plan["Iceberg file open peak wave size"] == limit, plan
+
+        # Compare SQL bags through the normal executor with nullable duplicate keys.
+        # The admin enables the optimization, then the scan runs as its mapped role.
+        setup = ("SET enable_nestloop=off; SET enable_mergejoin=off; "
+                 "SET max_parallel_workers_per_gather=0; ")
+        def join_run(mode, statement):
+            return sql(setup + f"SET lakehouse.join_key_pruning={mode}; SET ROLE batch; " + statement)
+
+        inner = ("SELECT p.score FROM events p JOIN events b ON p.score=b.score "
+                 "WHERE b.customer_key='keep' ORDER BY p.score")
+        ordinary = join_run("off", inner)
+        assert ordinary and ordinary == join_run("on", inner)
+        assert '"Iceberg completed join bound": true' in join_run("on", explain + inner)
+        outer = ("SELECT p.score,b.score FROM events p LEFT JOIN events b ON "
+                 "p.score=b.score AND b.customer_key='keep' ORDER BY p.score,b.score")
+        assert join_run("off", outer) == join_run("on", outer)
+        assert '"Iceberg completed join bound"' not in join_run("on", explain + outer)
 
         with ThreadPoolExecutor(max_workers=limit + 3) as pool:
             release.clear()
