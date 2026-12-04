@@ -133,8 +133,7 @@ lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
 	}
 	pg_datalake_scan_free(session);
 
-	*totalpages = (BlockNumber) Max(1, (int) Min(rows / 100.0,
-												 (double) INT_MAX));
+	*totalpages = Max((BlockNumber) 1, lakehouse_relpages_from_rows(rows));
 	/* Keep the existing estimate as a floor for highly compressed inputs. */
 	if (use_file_pages)
 		*totalpages = Max(*totalpages, (BlockNumber) file_pages);

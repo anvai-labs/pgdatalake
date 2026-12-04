@@ -430,6 +430,80 @@ impl RestCatalog {
         Ok(resp)
     }
 
+    /// `GET /v1/{prefix}/namespaces/{ns}/tables` — listTables in a namespace.
+    /// Returns the table names (the `name` component of each identifier).
+    /// Follows `next-page-token` to completion so paginated catalogs do not
+    /// yield a silently partial listing.
+    pub fn list_tables(&self, namespace: &[&str]) -> Result<Vec<String>, RestError> {
+        const MAX_PAGES: usize = 1000;
+        #[derive(serde::Deserialize)]
+        struct TableIdent {
+            /// Present in REST responses; unread here because the caller
+            /// already scoped the request to one namespace.
+            #[serde(default)]
+            #[allow(dead_code)]
+            namespace: Vec<String>,
+            name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct ListTablesResponse {
+            #[serde(default)]
+            identifiers: Vec<TableIdent>,
+            #[serde(default, rename = "next-page-token")]
+            next_page_token: Option<String>,
+        }
+
+        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let ns = namespace
+            .iter()
+            .map(|c| urlencoding::encode(c))
+            .collect::<Vec<_>>()
+            .join("%1F");
+        let base = format!(
+            "{}/v1{}/namespaces/{ns}/tables",
+            self.endpoint,
+            prefix.as_ref().map_or_default(|p| format!("/{p}"))
+        );
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        for page in 0..MAX_PAGES {
+            let mut req = self.inner.get(&base).bearer_auth(
+                self.tokens
+                    .token()
+                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
+            );
+            if let Some(tok) = &page_token {
+                req = req.query(&[("page-token", tok)]);
+            }
+            let resp = req.send().map_err(|e| RestError::Http(e.to_string()))?;
+            check_table_status(resp.status(), &base, self.scoped)?;
+
+            let body: ListTablesResponse =
+                resp.json().map_err(|e| RestError::Decode(e.to_string()))?;
+            out.extend(body.identifiers.into_iter().map(|i| i.name));
+            match body.next_page_token {
+                Some(next) if !next.is_empty() => {
+                    // A token seen before means the catalog is cycling.
+                    if !seen_tokens.insert(next.clone()) {
+                        return Err(RestError::Decode(format!(
+                            "listTables page token repeated after {page} pages"
+                        )));
+                    }
+                    // Never return a silently partial listing.
+                    if page + 1 == MAX_PAGES {
+                        return Err(RestError::Decode(format!(
+                            "listTables exceeded {MAX_PAGES} pages; refusing a partial listing"
+                        )));
+                    }
+                    page_token = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// `POST /v1/{prefix}/namespaces` — createNamespace; 409 (already
     /// exists) surfaces as Conflict so callers can upsert.
     pub fn create_namespace(&self, namespace: &[&str]) -> Result<(), RestError> {
@@ -559,6 +633,17 @@ impl RestCatalog {
         })
         .map_err(|e| RestError::Http(format!("GET {}: {}", redact_url(&url), e.without_url())))?;
         let status = resp.status();
+        if self.scoped
+            && (status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN)
+        {
+            // Bad or expired credentials on a scoped/import client are a
+            // refusal, not a transport failure, so callers can map SQLSTATE 28000.
+            return Err(RestError::Denied(format!(
+                "GET {} -> {status}",
+                redact_url(&url)
+            )));
+        }
         if !status.is_success() {
             return Err(RestError::Http(format!(
                 "GET {} -> {status}",

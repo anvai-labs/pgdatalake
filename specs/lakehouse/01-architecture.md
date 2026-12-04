@@ -45,9 +45,13 @@ describes the Iceberg format layer — other formats add sibling drivers.)*
   `pg_class`. The FDW shares 100% of the core (same catalog client, same scan
   planner, same writer) with the TableAM. `Import Foreign Schema` maps namespaces.
 
-Both faces call the same C-ABI functions; the difference is only lifecycle and
-ownership. This prevents the classic two-implementation drift (see pg_lake/pxf in
-[11-related-work.md](11-related-work.md)).
+Both faces call the same C-ABI functions; the difference is lifecycle,
+ownership, and write architecture (direct-to-Iceberg for FDW vs. heap-staged
+delta coalescing + MVCC managed cut for TableAM). This prevents the classic
+two-implementation drift (see pg_lake/pxf in [11-related-work.md](11-related-work.md)).
+For the current implemented shape comparison, ecosystem best-practice alignment,
+and parity roadmap (`ANALYZE`/sizing, pushdown, `COPY`/`TRUNCATE`, `IMPORT FOREIGN SCHEMA`),
+see [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md).
 
 **Decision D2 — Rust core as a static library, not a loadable "engine".**
 `pgdatalake-core` compiles with `cargo build --release` into `libpgdatalake_core.a`

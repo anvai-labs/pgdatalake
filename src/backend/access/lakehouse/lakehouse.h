@@ -82,4 +82,9 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 
 extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
 
+extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
+											List *scan_clauses);
+extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);
+extern BlockNumber lakehouse_relpages_from_rows(double rows);
+
 #endif							/* LAKEHOUSE_H */

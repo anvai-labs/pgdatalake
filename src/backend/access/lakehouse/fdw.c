@@ -46,6 +46,7 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "utils/syscache.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_foreign_data_wrapper.h"
 #include "catalog/pg_foreign_server.h"
@@ -239,6 +240,9 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+static List *lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt,
+										   Oid serverOid);
+
 Datum
 lakehouse_fdw_handler(PG_FUNCTION_ARGS)
 {
@@ -272,10 +276,283 @@ lakehouse_fdw_handler(PG_FUNCTION_ARGS)
 	 */
 	routine->AnalyzeForeignTable = lakehouse_AnalyzeForeignTable;
 
+	/* External Iceberg namespace discovery (spec 22 Slice 2). */
+	routine->ImportForeignSchema = lakehouse_ImportForeignSchema;
+
 	/* The FDW owns admission to parallel foreign scan paths. */
 	routine->IsForeignScanParallelSafe = lakehouse_IsForeignScanParallelSafe;
 
 	PG_RETURN_POINTER(routine);
+}
+
+/*
+ * True when `name` was already reserved by an earlier table of this import
+ * (emitted CREATEs run after ImportForeignSchema returns, so pg_class does
+ * not know them yet).
+ */
+static bool
+lakehouse_import_reserved(List *reserved, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, reserved)
+	{
+		char	   *r = (char *) lfirst(lc);
+
+		if (strcmp(r, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * lakehouse_ImportForeignSchema:
+ *		Discover tables in an external Iceberg REST namespace and emit
+ *		CREATE FOREIGN TABLE statements (spec 22 Slice 2; spec 03 §3).
+ *
+ * Transport identity (endpoint/warehouse) comes from the SERVER and the
+ * bearer token from the invoking user's USER MAPPING, exactly like the scan
+ * path.  `catalog_prefix` is deliberately NOT consumed here: on the scan
+ * path it is a bound-read option (paired with expected_table_uuid), so an
+ * import that honored it alone would create tables every later read
+ * rejects.  The catalog prefix is resolved from GET /v1/config, as the
+ * reader does.
+ */
+static List *
+lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
+{
+	ForeignServer *server = GetForeignServer(serverOid);
+	UserMapping *mapping;
+	const char *endpoint = "";
+	const char *warehouse = "";
+	const char *token = "";
+	ListCell   *lc;
+	char		errbuf[512] = {0};
+	int			err_kind = 0;
+	char	   *volatile raw;
+	List	   *commands = NIL;
+	List	   *reserved = NIL;
+	char	   *rec_saveptr = NULL;
+	char	   *rec;
+	StringInfoData filter;
+	bool		first_filter = true;
+	Oid			nspOid;
+
+	foreach(lc, server->options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, "endpoint") == 0)
+			endpoint = defGetString(def);
+		else if (strcmp(def->defname, "warehouse") == 0)
+			warehouse = defGetString(def);
+	}
+
+	if (endpoint[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+				 errmsg("lakehouse_fdw: server \"%s\" has no \"endpoint\" option",
+						server->servername)));
+
+	mapping = GetUserMapping(GetUserId(), serverOid);
+	foreach(lc, mapping->options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, "token") == 0)
+			token = defGetString(def);
+	}
+
+	/*
+	 * LIMIT TO / EXCEPT are pushed down as a JSON filter (safe for table
+	 * names containing commas) so the core never pays one load_table per
+	 * namespace table.
+	 */
+	initStringInfo(&filter);
+	if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO ||
+		stmt->list_type == FDW_IMPORT_SCHEMA_EXCEPT)
+	{
+		const char *key = (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO)
+			? "include" : "exclude";
+
+		appendStringInfo(&filter, "{\"%s\": [", key);
+		foreach(lc, stmt->table_list)
+		{
+			RangeVar   *rv = lfirst_node(RangeVar, lc);
+
+			if (!first_filter)
+				appendStringInfoChar(&filter, ',');
+			escape_json(&filter, rv->relname);
+			first_filter = false;
+		}
+		appendStringInfoString(&filter, "]}");
+	}
+
+	/*
+	 * Resolve the local schema before the FFI allocation: an ERROR here must
+	 * not leak the Rust-owned listing.
+	 */
+	nspOid = get_namespace_oid(stmt->local_schema, false);
+
+	raw = pg_datalake_list_namespace_tables(endpoint, warehouse, token,
+											stmt->remote_schema,
+											filter.data, errbuf,
+											sizeof(errbuf), &err_kind);
+	pfree(filter.data);
+	if (raw == NULL)
+	{
+		switch (err_kind)
+		{
+			case PG_DATALAKE_IMPORT_ERR_NOT_FOUND:
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_SCHEMA_NOT_FOUND),
+						 errmsg("lakehouse_fdw: could not import schema \"%s\": %s",
+								stmt->remote_schema,
+								errbuf[0] ? errbuf : "unknown error")));
+				break;
+			case PG_DATALAKE_IMPORT_ERR_DENIED:
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						 errmsg("lakehouse_fdw: could not import schema \"%s\": %s",
+								stmt->remote_schema,
+								errbuf[0] ? errbuf : "unknown error")));
+				break;
+			default:
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+						 errmsg("lakehouse_fdw: could not import schema \"%s\": %s",
+								stmt->remote_schema,
+								errbuf[0] ? errbuf : "unknown error")));
+				break;
+		}
+	}
+
+	PG_TRY();
+	{
+		char	   *buf = pstrdup(raw);
+
+		pg_datalake_import_result_free(raw);
+		raw = NULL;
+
+		for (rec = strtok_r(buf, "\x1e", &rec_saveptr);
+			 rec != NULL;
+			 rec = strtok_r(NULL, "\x1e", &rec_saveptr))
+		{
+			char	   *fld_saveptr = NULL;
+			char	   *tbl_name = strtok_r(rec, "\x1f", &fld_saveptr);
+			StringInfoData cmd;
+			bool		first_col = true;
+			char	   *col_name;
+			StringInfoData fq_table;
+			char	   *local_name;
+
+			if (tbl_name == NULL || tbl_name[0] == '\0')
+				continue;
+
+			/*
+			 * The scan path splits OPTIONS (table) at the LAST '.', so a
+			 * remote name containing '.' could never be resolved back to this
+			 * table.  Refuse rather than import a dangling definition.
+			 */
+			if (strchr(tbl_name, '.') != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_TABLE_NOT_FOUND),
+						 errmsg("lakehouse_fdw: cannot import table \"%s\"",
+								tbl_name),
+						 errdetail("Remote table names containing \".\" cannot be represented in the foreign table's \"table\" option.")));
+
+			/*
+			 * spec 03 §3: name collisions resolved with _N + NOTICE.  The
+			 * emitted CREATEs run later, so also reserve names against the
+			 * rest of this import (remote t and t_1 both landing on t_1).
+			 *
+			 * Under LIMIT TO, core re-filters the emitted CREATE against the
+			 * requested (unrenamed) name, so a renamed table would be
+			 * silently dropped by IsImportableForeignTable.  Fail clearly
+			 * instead; the user can drop or rename the local relation.
+			 */
+			local_name = tbl_name;
+			if ((OidIsValid(get_relname_relid(tbl_name, nspOid)) ||
+				 lakehouse_import_reserved(reserved, tbl_name)))
+			{
+				if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO)
+					ereport(ERROR,
+							(errcode(ERRCODE_DUPLICATE_TABLE),
+							 errmsg("lakehouse_fdw: cannot import \"%s\" into schema \"%s\"",
+									tbl_name, stmt->local_schema),
+							 errdetail("A relation named \"%s\" already exists, and LIMIT TO cannot rename it.",
+									   tbl_name)));
+				int			suffix = 1;
+
+				/*
+				 * Under EXCEPT, core re-filters the emitted CREATE against
+				 * the excluded names, so a rename must never land on one.
+				 */
+				for (;;)
+				{
+					char		sfx[32];
+					int			max_base;
+
+					snprintf(sfx, sizeof(sfx), "_%d", suffix);
+					max_base = (NAMEDATALEN - 1) - (int) strlen(sfx);
+					local_name = psprintf("%.*s%s", max_base, tbl_name, sfx);
+					if (!OidIsValid(get_relname_relid(local_name, nspOid)) &&
+						!lakehouse_import_reserved(reserved, local_name) &&
+						!(stmt->list_type == FDW_IMPORT_SCHEMA_EXCEPT &&
+						  !IsImportableForeignTable(local_name, stmt)))
+						break;
+					pfree(local_name);
+					suffix++;
+				}
+				ereport(NOTICE,
+						(errmsg("lakehouse_fdw: relation \"%s\" already exists in schema \"%s\", importing \"%s\" as \"%s\"",
+								tbl_name, stmt->local_schema, tbl_name,
+								local_name)));
+			}
+			reserved = lappend(reserved, local_name);
+
+			initStringInfo(&cmd);
+			appendStringInfo(&cmd, "CREATE FOREIGN TABLE %s.%s (",
+							 quote_identifier(stmt->local_schema),
+							 quote_identifier(local_name));
+
+			while ((col_name = strtok_r(NULL, "\x1f", &fld_saveptr)) != NULL)
+			{
+				char	   *col_type = strtok_r(NULL, "\x1f", &fld_saveptr);
+				char	   *col_req = strtok_r(NULL, "\x1f", &fld_saveptr);
+
+				if (col_type == NULL)
+					break;
+				if (!first_col)
+					appendStringInfoString(&cmd, ", ");
+				first_col = false;
+				appendStringInfo(&cmd, "%s %s%s",
+								 quote_identifier(col_name),
+								 col_type,
+								 (col_req && col_req[0] == '1') ? " NOT NULL" : "");
+			}
+
+			initStringInfo(&fq_table);
+			appendStringInfo(&fq_table, "%s.%s", stmt->remote_schema, tbl_name);
+
+			appendStringInfo(&cmd, ") SERVER %s OPTIONS (table %s);",
+							 quote_identifier(server->servername),
+							 quote_literal_cstr(fq_table.data));
+			pfree(fq_table.data);
+
+			commands = lappend(commands, cmd.data);
+		}
+		pfree(buf);
+	}
+	PG_CATCH();
+	{
+		if (raw != NULL)
+			pg_datalake_import_result_free(raw);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return commands;
 }
 
 /*

@@ -27,9 +27,12 @@
 #include "access/sdir.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "storage/bufmgr.h"
 #include "access/xact.h"
+#include "access/heapam.h"
 #include "access/heaptoast.h"
 #include "utils/memutils.h"
+#include "utils/inval.h"
 #include "utils/array.h"
 #include "utils/datum.h"
 #include "nodes/miscnodes.h"
@@ -1709,6 +1712,18 @@ typedef struct LakehouseTableScanDescData
 	int			n_delta;
 	int			delta_pos;
 	bool		delta_loaded;
+	bool		analyze_block_done;
+	/* ANALYZE row-window cursor (spec 22 Slice 1) */
+	uint64		analyze_overlay_rows;	/* synthetic tid counter for overlay
+										 * rows */
+	uint64		analyze_rows_per_block; /* window size (UINT64_MAX = whole
+										 * stream) */
+	uint64		analyze_rows_to_skip;	/* rows to drain before the window */
+	uint64		analyze_rows_remaining; /* rows still to serve in this window */
+	BlockNumber analyze_last_block; /* previous sampled block number */
+	bool		analyze_prepared;
+	bool		analyze_first_block_seen;
+	Bitmapset  *projection_bms;
 
 	/*
 	 * managed cut (03-managed-visibility, "SQL executor acceptance"): the
@@ -1872,7 +1887,9 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
-		if (attr->attisdropped)
+		if (attr->attisdropped ||
+			(scan->projection_bms != NULL &&
+			 !bms_is_member(i + 1, scan->projection_bms)))
 		{
 			scan->slot_index[i] = -1;
 			continue;
@@ -1907,14 +1924,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	 * zero the struct here first.
 	 */
 	{
-		LakehouseOptions wm_opts;
-		int			wm;
-
-		memset(&wm_opts, 0, sizeof(wm_opts));
-		decode_lakehouse_reloptions(rel, &wm_opts);
-		wm = (wm_opts.write_mode != 0)
-			? wm_opts.write_mode
-			: lakehouse_write_mode;
+		int			wm = lakehouse_rel_write_mode(rel);
 
 		if (scan->capture_bound)
 		{
@@ -1949,10 +1959,50 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	scan->current_task = 0;
 }
 
+/*
+ * Publish a filled slot (tts_values/tts_isnull, tts_tid already set).
+ *
+ * Scan slots are heap-tuple slots (lakehouse_slot_callbacks): ANALYZE copies
+ * sampled rows with ExecCopySlotHeapTuple and then sorts them by t_self
+ * (compare_rows), which asserts on a virtual slot whose heap copy never
+ * carries a tid.  Storing a formed HeapTuple keeps the managed synthetic
+ * ctid intact through every copy.
+ */
+static inline TupleTableSlot *
+lakehouse_store_slot(TupleTableSlot *slot, Relation rel)
+{
+	/*
+	 * Heap-tuple slots (table_slot_callbacks): ANALYZE copies sampled rows
+	 * with ExecCopySlotHeapTuple and then sorts them by t_self
+	 * (compare_rows), which asserts on a virtual slot whose heap copy never
+	 * carries a tid.  Storing a formed HeapTuple keeps the managed synthetic
+	 * ctid intact through every copy, and setting t_tableOid makes tableoid
+	 * resolve like a heap row (heap_form_tuple leaves it 0).  Slots allocated
+	 * by other paths (the executor's TTSOpsVirtual slots for positioned DML)
+	 * keep the virtual store.
+	 */
+	if (TTS_IS_HEAPTUPLE(slot))
+	{
+		HeapTuple	tuple = heap_form_tuple(slot->tts_tupleDescriptor,
+											slot->tts_values, slot->tts_isnull);
+
+		tuple->t_self = slot->tts_tid;
+		tuple->t_tableOid = RelationGetRelid(rel);
+		return ExecStoreHeapTuple(tuple, slot, true);
+	}
+	return ExecStoreVirtualTuple(slot);
+}
+
 static const TupleTableSlotOps *
 lakehouse_slot_callbacks(Relation rel)
 {
-	return &TTSOpsVirtual;
+	/*
+	 * Heap-tuple slots: ANALYZE's ExecCopySlotHeapTuple must carry the
+	 * managed synthetic ctid (see lakehouse_store_slot).  Plain scans pay one
+	 * heap_form_tuple per row, the same shape lakehouse_fdw's
+	 * IterateForeignScan already produces.
+	 */
+	return &TTSOpsHeapTuple;
 }
 
 /* Also runs when an ERROR discards the executor context before EndScan. */
@@ -1972,11 +2022,13 @@ lakehouse_scan_release(void *arg)
 }
 
 static TableScanDesc
-lakehouse_scan_begin(Relation rel, Snapshot snapshot,
-					 int nkeys, ScanKey key,
-					 ParallelTableScanDesc pscan, uint32 flags)
+lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
+							ScanKey key, ParallelTableScanDesc pscan,
+							uint32 flags, const char *pred_json,
+							List *projection_attrs)
 {
 	LakehouseTableScanDesc scan;
+	ListCell   *lc;
 
 	if (pscan != NULL)
 		ereport(ERROR,
@@ -1996,7 +2048,14 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 
 	RelationIncrementReferenceCount(rel);
 	scan->rs_base.rs_rd = rel;
-	if (flags & SO_TEMP_SNAPSHOT)
+	if ((flags & SO_TYPE_ANALYZE) && snapshot == NULL)
+	{
+		Snapshot	anl_snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+
+		scan->rs_base.rs_snapshot = RegisterSnapshot(anl_snap);
+		flags |= SO_TEMP_SNAPSHOT;
+	}
+	else if (flags & SO_TEMP_SNAPSHOT)
 		scan->rs_base.rs_snapshot = RegisterSnapshot(snapshot);
 	else
 		scan->rs_base.rs_snapshot = snapshot;
@@ -2008,6 +2067,14 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 		scan->rs_base.rs_instrument = palloc0(sizeof(TableScanInstrumentation));
 	else
 		scan->rs_base.rs_instrument = NULL;
+
+	/* Column projection pushdown (spec 22 Slice 4): NULL = all columns. */
+	if (projection_attrs != NIL)
+	{
+		foreach(lc, projection_attrs)
+			scan->projection_bms = bms_add_member(scan->projection_bms,
+												  lfirst_int(lc));
+	}
 
 	{
 		pg_uuid_t	binding;
@@ -2043,6 +2110,16 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 			ExtractManagedIdentity(RelationGetRelid(rel), &scan->opts);
 
 		if (!with_identity && !attach_identity)
+		{
+			if (flags & SO_TYPE_ANALYZE)
+			{
+				/*
+				 * Unattached hollow managed table during ANALYZE (including
+				 * autovacuum): sample 0 rows cleanly rather than failing.
+				 */
+				scan->analyze_block_done = true;
+				return (TableScanDesc) scan;
+			}
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("managed table %s has no lakehouse identity",
@@ -2052,7 +2129,12 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 					 errhint("SELECT lakehouse.attach_table('%s'::regclass, "
 							 "'namespace.table_name', endpoint => '...');",
 							 RelationGetRelationName(rel))));
+		}
 	}
+
+	/* Predicate pruning pushdown (spec 22 Slice 4). */
+	if (pred_json != NULL && pred_json[0] != '\0')
+		scan->opts.predicate_json = pstrdup(pred_json);
 
 	lakehouse_scan_common_setup(scan, rel, NULL);
 	scan->row_in_task = 0;
@@ -2062,6 +2144,54 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 		scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
 	register_scan_for_dml(RelationGetRelid(rel), scan);
 	return (TableScanDesc) scan;
+}
+
+static TableScanDesc
+lakehouse_scan_begin(Relation rel, Snapshot snapshot,
+					 int nkeys, ScanKey key,
+					 ParallelTableScanDesc pscan, uint32 flags)
+{
+	return lakehouse_scan_begin_common(rel, snapshot, nkeys, key, pscan, flags,
+									   NULL, NIL);
+}
+
+/*
+ * Managed CustomScan entry point (spec 22 Slice 4): the same managed-cut,
+ * COW tombstone and staged-delta overlay scan as lakehouse_scan_begin, with
+ * an Iceberg pruning predicate and column projection.
+ */
+TableScanDesc
+lakehouse_begin_managed_custom_scan(Relation rel, Snapshot snapshot,
+									const char *pred_json,
+									List *projection_attrs)
+{
+	return lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
+									   SO_TYPE_SEQSCAN, pred_json,
+									   projection_attrs);
+}
+
+void
+lakehouse_managed_scan_explain_stats(TableScanDesc scan,
+									 uint64 *tasks_out,
+									 uint64 *files_examined_out,
+									 uint64 *files_pruned_out)
+{
+	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
+
+	*tasks_out = 0;
+	*files_examined_out = 0;
+	*files_pruned_out = 0;
+	if (lscan == NULL)
+		return;
+	*tasks_out = lscan->task_count;
+	if (lscan->session != NULL)
+	{
+		uint64		before = pg_datalake_scan_files_before_pruning(lscan->session);
+		uint64		after = pg_datalake_scan_files_after_pruning(lscan->session);
+
+		*files_examined_out = before;
+		*files_pruned_out = (after < before) ? (before - after) : 0;
+	}
 }
 
 static void
@@ -2099,6 +2229,39 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	scan->delta_pos = 0;
 	for (int i = 0; i < scan->n_delta; i++)
 		pg_datalake_delta_rows_rewind(scan->delta_rows[i]);
+}
+
+/*
+ * ANALYZE copies sampled rows to heap tuples (ExecCopySlotHeapTuple ->
+ * heap_form_tuple), which asserts on an ItemPointer that is not "valid".
+ * Overlay rows (own staged writes, unpublished deltas) are deliberately
+ * unaddressable, so in an ANALYZE scan only, give them a synthetic tid in
+ * block 0 with a monotonically rotating offset: lakehouse_decode_tid maps
+ * block 0 offsets to task-0 row positions, but ANALYZE never feeds tids to
+ * DML and the plain read path keeps ItemPointerSetInvalid.
+ */
+static inline void
+lakehouse_overlay_tid(LakehouseTableScanDesc scan, TupleTableSlot *slot)
+{
+	if (scan->rs_base.rs_flags & SO_TYPE_ANALYZE)
+	{
+		/*
+		 * Block range above every task's encoded range (task_idx *
+		 * MaxOffsetNumber + block_in_task), so overlay samples never share a
+		 * t_self with a file row and the physical-order sort stays sane.
+		 */
+		{
+			BlockNumber base = (BlockNumber) Min((uint64) (scan->task_count + 1) * MaxOffsetNumber,
+												 (uint64) MaxBlockNumber - MaxOffsetNumber);
+			uint64		n = scan->analyze_overlay_rows++;
+
+			ItemPointerSet(&slot->tts_tid,
+						   (BlockNumber) (base + n / MaxOffsetNumber),
+						   (OffsetNumber) ((n % MaxOffsetNumber) + 1));
+		}
+	}
+	else
+		ItemPointerSetInvalid(&slot->tts_tid);
 }
 
 static bool
@@ -2150,13 +2313,13 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 
 					scan->staged_pos++;
 					ExecClearTuple(slot);
-					ItemPointerSetInvalid(&slot->tts_tid);
+					lakehouse_overlay_tid(scan, slot);
 					for (k = 0; k < tupdesc->natts; k++)
 					{
 						slot->tts_values[k] = row[k];
 						slot->tts_isnull[k] = nulls[k];
 					}
-					ExecStoreVirtualTuple(slot);
+					lakehouse_store_slot(slot, rel);
 					return true;
 				}
 
@@ -2179,15 +2342,25 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 														sizeof(delta_err)) == 0)
 						{
 							int			k2;
+							int			dcol = 0;
 
 							ExecClearTuple(slot);
-							ItemPointerSetInvalid(&slot->tts_tid);
+							lakehouse_overlay_tid(scan, slot);
 							for (k2 = 0; k2 < tupdesc->natts; k2++)
 							{
 								int			pcol = scan->slot_index[k2];
+								int			cur_dcol;
+
+								if (TupleDescAttr(tupdesc, k2)->attisdropped)
+								{
+									slot->tts_values[k2] = PointerGetDatum(NULL);
+									slot->tts_isnull[k2] = true;
+									continue;
+								}
+								cur_dcol = dcol++;
 
 								if (pcol < 0 ||
-									pg_datalake_delta_rows_col_null(h, pcol))
+									pg_datalake_delta_rows_col_null(h, cur_dcol))
 								{
 									slot->tts_values[k2] = PointerGetDatum(NULL);
 									slot->tts_isnull[k2] = true;
@@ -2195,12 +2368,12 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 								}
 								slot->tts_values[k2] =
 									InputFunctionCall(&scan->in_funcs[k2],
-													  pg_datalake_delta_rows_col_text(h, pcol),
+													  pg_datalake_delta_rows_col_text(h, cur_dcol),
 													  scan->typioparams[k2],
 													  TupleDescAttr(tupdesc, k2)->atttypmod);
 								slot->tts_isnull[k2] = false;
 							}
-							ExecStoreVirtualTuple(slot);
+							lakehouse_store_slot(slot, rel);
 							return true;
 						}
 						scan->delta_pos++;
@@ -2349,7 +2522,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					}
 					slot->tts_isnull[i] = false;
 				}
-				ExecStoreVirtualTuple(slot);
+				lakehouse_store_slot(slot, rel);
 				scan->batch_cursor++;
 				scan->row_in_task = r;
 				return true;
@@ -4048,7 +4221,21 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 					   CommandId cid, uint32 options,
 					   BulkInsertStateData *bistate)
 {
-	LAKEHOUSE_UNSUPPORTED("INSERT", "27");
+	LakehouseWriteEntry *entry;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+
+	if (nslots <= 0)
+		return;
+
+	entry = get_write_entry(rel);
+	if (entry->write_mode != LAKEHOUSE_WRITE_MODE_STAGED)
+		open_write_session(entry, tupdesc);
+
+	for (int i = 0; i < nslots; i++)
+	{
+		slot_getallattrs(slots[i]);
+		stage_slot(entry, slots[i], tupdesc);
+	}
 }
 
 /*
@@ -4136,6 +4323,14 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 static void
 lakehouse_relation_nontransactional_truncate(Relation rel)
 {
+	/*
+	 * TRUNCATE is deliberately unsupported (spec 22 §2.2, P1 gap): the
+	 * published Iceberg base pin, committed lakehouse_delta_segments and
+	 * PRE_COMMIT-captured rows all outlive a local relfilelocator reset, so
+	 * accepting TRUNCATE would report success while every row survives
+	 * (including ON COMMIT DELETE ROWS, whose staged capture runs at
+	 * XACT_EVENT_PRE_COMMIT before this callback).  Fail loudly instead.
+	 */
 	LAKEHOUSE_UNSUPPORTED("TRUNCATE", "28");
 }
 
@@ -4287,7 +4482,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 														TupleDescAttr(tupdesc, k)->atttypmod);
 				slot->tts_isnull[k] = false;
 			}
-			ExecStoreVirtualTuple(slot);
+			lakehouse_store_slot(slot, rel);
 		}
 	}
 	PG_FINALLY();
@@ -4346,16 +4541,90 @@ lakehouse_index_validate_scan(Relation table_rel, Relation index_rel,
 	LAKEHOUSE_UNSUPPORTED("indexes", "29");
 }
 
+/*
+ * True when the relation resolves to the staged write mode (a table-level
+ * WITH (write_mode='staged') overrides the session GUC).  Shared by the
+ * scan setup and the managed CustomScan planner hook.
+ */
+int
+lakehouse_rel_write_mode(Relation rel)
+{
+	LakehouseOptions opts;
+
+	memset(&opts, 0, sizeof(opts));
+	decode_lakehouse_reloptions(rel, &opts);
+	return (opts.write_mode != 0) ? opts.write_mode : lakehouse_write_mode;
+}
+
+bool
+lakehouse_rel_is_staged_write_mode(Relation rel)
+{
+	return lakehouse_rel_write_mode(rel) == LAKEHOUSE_WRITE_MODE_STAGED;
+}
+
 /* ---------------- sizing / analysis ---------------- */
+
+/*
+ * ANALYZE on blockless storage (spec 22 Slice 1).
+ *
+ * Core's acquire_sample_rows picks bs.m random blocks out of totalblocks
+ * (= RelationGetNumberOfBlocks -> table_relation_size / BLCKSZ) and
+ * extrapolates totalrows = liverows / bs.m * totalblocks.  That identity is
+ * exact only if every block represents the same number of rows, so one
+ * synthetic block is a window of `analyze_rows_per_block` consecutive rows
+ * of the single managed row stream (task files in order, then the PG-visible
+ * staged/delta overlay).  The stream is read once; rows between the previous
+ * window and the next sampled block are drained WITHOUT being counted, and
+ * without consuming the window budget.
+ *
+ * The block universe is zero-I/O and comes from pg_class only:
+ *   - relpages > 0 (analyzed): that many blocks, window = manifest_rows /
+ *     relpages, so every ANALYZE re-derives the true size from the Iceberg
+ *     manifest and reltuples can grow (a managed table's local relfile never
+ *     does);
+ *   - reltuples < 0 (never analyzed): exactly one block whose window is the
+ *     whole stream, so the first ANALYZE stores the exact manifest count.
+ * The manifest count is fetched once per ANALYZE (never at plan time), cached
+ * for the statement, and the hollow relfile is extended only to the block
+ * universe, which is clamped to LAKEHOUSE_ANALYZE_MAX_BLOCKS.
+ */
+#define LAKEHOUSE_ANALYZE_MAX_BLOCKS 1000
+
+/*
+ * Rows per synthetic block after the first ANALYZE is manifest_rows /
+ * relpages, i.e. exactly the 100 rows/page that lakehouse_relpages_from_rows
+ * stored; the two cannot drift because the window is derived from it.
+ */
 
 static uint64
 lakehouse_relation_size(Relation rel, ForkNumber forkNumber)
 {
+	BlockNumber pages;
+
 	/*
-	 * hollow local storage: report 0 — real sizing is Iceberg's table
-	 * metrics (EXPLAIN + reportMetrics), not relpages
+	 * Non-main forks (FSM/VM/INIT) have no storage on managed tables.
 	 */
-	return 0;
+	if (forkNumber != MAIN_FORKNUM)
+		return 0;
+
+	/*
+	 * Core derives ANALYZE's block universe (RelationGetNumberOfBlocks ->
+	 * table_relation_size) from this value.  Zero-I/O, pg_class only.
+	 *
+	 * Analyzed: derive the universe from reltuples, NOT from
+	 * pg_class.relpages (do_analyze_rel writes this very value back into
+	 * relpages, so trusting it would pin the universe at its first size and
+	 * freeze reltuples), clamped so the relfile stays small.  The window is
+	 * manifest_rows / pages: a table past the cap is read in full (as
+	 * lakehouse_fdw's AcquireSampleRows does), a small one is sampled.  Never
+	 * analyzed: one block whose window is the whole stream, so the first
+	 * ANALYZE stores the exact manifest count.
+	 */
+	pages = (rel->rd_rel->reltuples > 0)
+		? (BlockNumber) Min(lakehouse_relpages_from_rows(rel->rd_rel->reltuples),
+							(uint32) LAKEHOUSE_ANALYZE_MAX_BLOCKS)
+		: 1;
+	return (uint64) pages * (uint64) BLCKSZ;
 }
 
 static void
@@ -4363,9 +4632,32 @@ lakehouse_relation_estimate_size(Relation rel, int32 *attr_widths,
 								 BlockNumber *pages, double *tuples,
 								 double *allvisfrac)
 {
-	*pages = 0;
-	*tuples = 0;
-	*allvisfrac = 0;
+	/*
+	 * Zero-I/O planner sizing from pg_class (populated by ANALYZE), matching
+	 * lakehouse_fdw's default catalog-stats policy.  When the table has never
+	 * been analyzed (reltuples < 0), report a conservative non-zero estimate
+	 * so the planner does not assume an empty table.
+	 */
+	if (rel->rd_rel->reltuples >= 0)
+	{
+		*tuples = rel->rd_rel->reltuples;
+		*pages = lakehouse_relpages_from_rows(*tuples);
+
+		if (*pages > 0 && rel->rd_rel->relallvisible > 0)
+		{
+			double		frac = (double) rel->rd_rel->relallvisible / (double) *pages;
+
+			*allvisfrac = frac > 1.0 ? 1.0 : frac;
+		}
+		else
+			*allvisfrac = 0.0;
+	}
+	else
+	{
+		*pages = 1;
+		*tuples = 1000.0;
+		*allvisfrac = 0.0;
+	}
 }
 
 static bool
@@ -4378,20 +4670,224 @@ lakehouse_relation_needs_toast_table(Relation rel)
 	return false;
 }
 
+/*
+ * Row count of a managed table for the ANALYZE window, from the SAME source
+ * the ANALYZE scan itself will read, so the two can never disagree:
+ *   - session-backed scans (cow tables, and capture-bound tables once the
+ *     cut is installed): sum the session's task rows.  No second catalog
+ *     session is opened; bound tables therefore stay on the admitted route;
+ *   - staged-mode tables (no session): the local unpublished delta segments,
+ *     counted by walking them (local, no rendering, no catalog).
+ * Returns -1 when unknown.
+ */
+static int64
+lakehouse_scan_row_count(LakehouseTableScanDesc lscan, TupleDesc tupdesc)
+{
+	int64		rows = 0;
+
+	if (lscan->capture_bound && !lscan->cut_installed)
+		install_managed_cut(lscan, tupdesc);
+
+	if (lscan->session != NULL)
+	{
+		uint64		tasks = pg_datalake_scan_task_count(lscan->session);
+
+		for (uint64 i = 0; i < tasks; i++)
+		{
+			int64		task_rows = pg_datalake_scan_task_rows(lscan->session, i);
+
+			if (task_rows < 0 || task_rows > PG_INT64_MAX - rows)
+				return -1;
+			rows += task_rows;
+		}
+	}
+
+	if (lakehouse_write_mode == LAKEHOUSE_WRITE_MODE_STAGED ||
+		lscan->opts.write_mode == LAKEHOUSE_WRITE_MODE_STAGED)
+	{
+		int			i;
+
+		if (!lscan->delta_loaded)
+			load_delta_segments(lscan, tupdesc);
+		for (i = 0; i < lscan->n_delta; i++)
+		{
+			DeltaRowsHandle *h = lscan->delta_rows[i];
+			char		errbuf[256];
+			uint64		n = 0;
+
+			pg_datalake_delta_rows_rewind(h);
+			while (pg_datalake_delta_rows_next(h, errbuf, sizeof(errbuf)) == 0)
+			{
+				CHECK_FOR_INTERRUPTS();
+				n++;
+			}
+			pg_datalake_delta_rows_rewind(h);
+			if (n > (uint64) (PG_INT64_MAX - rows))
+				return -1;
+			rows += (int64) n;
+		}
+	}
+
+	if (lscan->entry != NULL)
+	{
+		if ((uint64) lscan->entry->staged_rows > (uint64) (PG_INT64_MAX - rows))
+			return -1;
+		rows += (int64) lscan->entry->staged_rows;
+	}
+
+	return rows;
+}
+
+/*
+ * Prepare the ANALYZE window on the first block.  The window is
+ * rows / blocks so core's liverows / bs.m * totalblocks lands on the true
+ * count; it is re-derived on every ANALYZE (from the scan's own row source)
+ * so reltuples tracks growth.  When the row count is unknown but the
+ * universe has more than one block, the window falls back to the previous
+ * estimate (pg_class.reltuples / blocks) so the extrapolation stays finite
+ * instead of inflating by totalblocks / bs.m; only a single-block universe
+ * may use the whole stream as its window (that case is exact).
+ */
+static void
+lakehouse_analyze_prepare(LakehouseTableScanDesc lscan)
+{
+	Relation	rel = lscan->rs_base.rs_rd;
+	BlockNumber pages = lakehouse_relation_size(rel, MAIN_FORKNUM) / BLCKSZ;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	int64		rows = lakehouse_scan_row_count(lscan, tupdesc);
+
+	if (pages <= 1)
+		lscan->analyze_rows_per_block = UINT64_MAX;
+	else if (rows > 0)
+		lscan->analyze_rows_per_block = (uint64) Max(1, rows / (int64) pages);
+	else
+	{
+		double		estimated = (rel->rd_rel->reltuples > 0)
+			? rel->rd_rel->reltuples : 100.0;
+
+		lscan->analyze_rows_per_block = (uint64) Max(1, estimated / (double) pages);
+	}
+	lscan->analyze_prepared = true;
+}
+
 static bool
 lakehouse_scan_analyze_next_block(TableScanDesc scan, ReadStream *stream)
 {
+	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
+	Relation	rel = lscan->rs_base.rs_rd;
+	Buffer		buf;
+	BlockNumber blk;
+
 	/*
-	 * ANALYZE samples nothing yet (stats arrive with managed DDL); a false
-	 * here makes acquire_sample_rows return zero rows cleanly
+	 * Unattached hollow tables mark analyze_block_done = true in scan_begin;
+	 * return immediately without touching SMGR or the read stream.
 	 */
-	return false;
+	if (lscan->analyze_block_done || stream == NULL)
+		return false;
+
+	if (!lscan->analyze_prepared)
+	{
+		BlockNumber nblocks = smgrnblocks(RelationGetSmgr(rel), MAIN_FORKNUM);
+		BlockNumber want = lakehouse_relation_size(rel, MAIN_FORKNUM) / BLCKSZ;
+
+		lakehouse_analyze_prepare(lscan);
+		if (want > nblocks)
+			smgrzeroextend(RelationGetSmgr(rel), MAIN_FORKNUM, nblocks,
+						   (int) (want - nblocks), false);
+	}
+
+	buf = read_stream_next_buffer(stream, NULL);
+	if (!BufferIsValid(buf))
+	{
+		lscan->analyze_block_done = true;
+		return false;
+	}
+	blk = BufferGetBlockNumber(buf);
+	ReleaseBuffer(buf);
+
+	/*
+	 * Each block is a window of analyze_rows_per_block consecutive rows. The
+	 * sampler visits blocks in increasing order, so drain the rows of the
+	 * windows between the previous sampled block and this one, then serve
+	 * exactly one window: liverows / bs.m * totalblocks is then an unbiased
+	 * estimate of the stream length for any file layout.
+	 */
+	if (lscan->analyze_rows_per_block == UINT64_MAX)
+	{
+		/* Single-block universe: the window is the whole stream. */
+		lscan->analyze_rows_to_skip = 0;
+		lscan->analyze_rows_remaining = UINT64_MAX;
+	}
+	else
+	{
+		uint64		gap;
+
+		if (!lscan->analyze_first_block_seen)
+			gap = (uint64) blk;
+		else
+			gap = (blk > lscan->analyze_last_block)
+				? (uint64) (blk - lscan->analyze_last_block - 1) : 0;
+
+		lscan->analyze_rows_to_skip = gap * lscan->analyze_rows_per_block;
+		lscan->analyze_rows_remaining = lscan->analyze_rows_per_block;
+	}
+	lscan->analyze_last_block = blk;
+	lscan->analyze_first_block_seen = true;
+	return true;
 }
 
 static bool
 lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 								  double *deadrows, TupleTableSlot *slot)
 {
+	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
+
+	/*
+	 * Drain inter-window rows.  Inside a batch this advances the cursor
+	 * without rendering a tuple; tombstoned rows must still be honoured, so
+	 * fall back to the full path whenever this transaction has tombstones.
+	 */
+	while (lscan->analyze_rows_to_skip > 0)
+	{
+		if (lscan->batch_valid &&
+			(lscan->entry == NULL || lscan->entry->n_tomb_files == 0))
+		{
+			uint64		avail = lscan->batch.live_count - lscan->batch_cursor;
+
+			if (avail == 0)
+			{
+				/* batch exhausted: let getnextslot open the next one */
+				lscan->batch_valid = false;
+			}
+			else
+			{
+				uint64		take = Min(avail, lscan->analyze_rows_to_skip);
+
+				lscan->batch_cursor += take;
+				lscan->analyze_rows_to_skip -= take;
+				if (lscan->batch_cursor >= lscan->batch.live_count)
+					lscan->batch_valid = false;
+				continue;
+			}
+		}
+		if (!lakehouse_scan_getnextslot(scan, ForwardScanDirection, slot))
+			goto exhausted;
+		lscan->analyze_rows_to_skip--;
+	}
+
+	if (lscan->analyze_rows_remaining == 0)
+		return false;
+
+	if (!lakehouse_scan_getnextslot(scan, ForwardScanDirection, slot))
+		goto exhausted;
+
+	if (lscan->analyze_rows_remaining != UINT64_MAX)
+		lscan->analyze_rows_remaining--;
+	*liverows += 1.0;
+	return true;
+
+exhausted:
+	lscan->analyze_block_done = true;
 	return false;
 }
 
@@ -4739,6 +5235,7 @@ _PG_init(void)
 		 * an ordinary-aggregate fallback.
 		 */
 		install_lakehouse_count_exec();
+		install_lakehouse_managed_scan();
 		install_lakehouse_telemetry();
 		install_lakehouse_scan_stats();
 		RegisterXactCallback(lakehouse_xact_callback, NULL);
@@ -4751,20 +5248,57 @@ _PG_init(void)
 Oid
 lakehouse_am_oid(void)
 {
-	static Oid	amoid = InvalidOid;
+	Oid			amoid = lakehouse_am_oid_if_exists();
 
-	if (OidIsValid(amoid))
-		return amoid;
+	if (!OidIsValid(amoid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("access method \"lakehouse\" does not exist")));
+	return amoid;
+}
+
+/*
+ * Non-throwing, backend-cached AM lookup for planner hooks, which run for
+ * every baserel in every database.  Where the extension is not installed no
+ * relation can use the AM, so callers decline quietly instead of failing
+ * unrelated queries; the negative result is cached too (catcache does not
+ * cache negative lookups) and cleared on pg_am invalidation so CREATE EXTENSION
+ * in the same backend is observed.
+ */
+static Oid	lakehouse_am_oid_cached = InvalidOid;
+static bool lakehouse_am_oid_resolved = false;
+static bool lakehouse_am_oid_callback_registered = false;
+
+static void
+lakehouse_am_oid_inval(Datum arg, int cacheid, uint32 hashvalue)
+{
+	/* Any pg_am change (CREATE/DROP ACCESS METHOD) re-resolves lazily. */
+	lakehouse_am_oid_resolved = false;
+}
+
+Oid
+lakehouse_am_oid_if_exists(void)
+{
+	HeapTuple	tup;
+	Oid			amoid = InvalidOid;
+
+	if (lakehouse_am_oid_resolved)
+		return lakehouse_am_oid_cached;
+
+	if (!lakehouse_am_oid_callback_registered && !IsBootstrapProcessingMode())
 	{
-		HeapTuple	tup = SearchSysCache1(AMNAME, CStringGetDatum("lakehouse"));
+		CacheRegisterSyscacheCallback(AMNAME, lakehouse_am_oid_inval, (Datum) 0);
+		lakehouse_am_oid_callback_registered = true;
+	}
 
-		if (!HeapTupleIsValid(tup))
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_OBJECT),
-					 errmsg("access method \"lakehouse\" does not exist")));
+	tup = SearchSysCache1(AMNAME, CStringGetDatum("lakehouse"));
+	if (HeapTupleIsValid(tup))
+	{
 		amoid = ((Form_pg_am) GETSTRUCT(tup))->oid;
 		ReleaseSysCache(tup);
 	}
+	lakehouse_am_oid_cached = amoid;
+	lakehouse_am_oid_resolved = true;
 	return amoid;
 }
 

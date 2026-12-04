@@ -817,19 +817,95 @@ TranslateQual(Expr *expr, TupleDesc tupdesc)
 	}
 }
 
+/*
+ * Single shared rows -> relpages heuristic (100 rows/page, clamped to
+ * INT_MAX because pg_class.relpages is int32).  Used by fdw_plan.c,
+ * fdw_analyze.c, and tableam.c.
+ */
+BlockNumber
+lakehouse_relpages_from_rows(double rows)
+{
+	if (rows <= 0)
+		return 0;
+	return (BlockNumber) Max(1, (int) Min(rows / 100.0, (double) INT_MAX));
+}
+
+/*
+ * lakehouse_projection_attrs:
+ *		Attribute numbers referenced by a scan, from the already-pulled
+ *		attribute bitmap (pull_varattnos over the path target and the scan
+ *		clauses).  A whole-row or system-column reference retains the full
+ *		tuple: an empty list uses the existing row-producing path for scans
+ *		with no data columns (for example a COUNT without upper-path elision).
+ *		Shared by lakehouse_fdw (GetForeignPlan) and the managed TableAM
+ *		CustomScan (spec 22 Slice 4).
+ */
+List *
+lakehouse_projection_attrs(Bitmapset *used_attrs)
+{
+	List	   *projection_attrs = NIL;
+	int			member = bms_next_member(used_attrs, -1);
+
+	if (member > -FirstLowInvalidHeapAttributeNumber)
+	{
+		for (; member >= 0; member = bms_next_member(used_attrs, member))
+			projection_attrs = lappend_int(projection_attrs,
+										   member + FirstLowInvalidHeapAttributeNumber);
+	}
+	return projection_attrs;
+}
+
+/*
+ * Translate a list of actual scan_clauses (plain Exprs) into an Iceberg
+ * pruning predicate JSON object `{"and":[...]}`, or NULL if no clause is
+ * pushable.  Shared by lakehouse_fdw (GetForeignPlan) and managed TableAM
+ * CustomScan pushdown (spec 22 Slice 4).
+ */
+char *
+lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses)
+{
+	StringInfoData pred;
+	bool		first_pred = true;
+	ListCell   *lc;
+
+	initStringInfo(&pred);
+	foreach(lc, scan_clauses)
+	{
+		Expr	   *expr = (Expr *) lfirst(lc);
+		char	   *clause = TranslateQual(expr, tupdesc);
+
+		if (clause != NULL)
+		{
+			if (!first_pred)
+				appendStringInfoChar(&pred, ',');
+			appendStringInfoString(&pred, clause);
+			first_pred = false;
+		}
+	}
+
+	if (first_pred)
+	{
+		pfree(pred.data);
+		return NULL;
+	}
+
+	{
+		char	   *res = psprintf("{\"and\":[%s]}", pred.data);
+
+		pfree(pred.data);
+		return res;
+	}
+}
+
 ForeignScan *
 lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 						 Oid foreigntableid, ForeignPath *best_path,
 						 List *tlist, List *scan_clauses, Plan *outer_plan)
 {
 	TupleDesc	tupdesc;
-	ListCell   *lc;
-	StringInfoData pred;
 	Bitmapset  *used_attrs = NULL;
 	List	   *projection_attrs = NIL;
-	int			member;
 	char	   *pred_json = NULL;
-	bool		first_pred = true;
 	Relation	tmpl_rel;
 
 	/*
@@ -864,39 +940,11 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	pull_varattnos((Node *) best_path->path.pathtarget->exprs, baserel->relid,
 				   &used_attrs);
 	pull_varattnos((Node *) scan_clauses, baserel->relid, &used_attrs);
-
-	/*
-	 * A whole-row or system-column reference retains the full tuple. An empty
-	 * list also uses the existing row-producing path for scans with no data
-	 * columns (for example a COUNT without upper-path elision).
-	 */
-	member = bms_next_member(used_attrs, -1);
-	if (member > -FirstLowInvalidHeapAttributeNumber)
-	{
-		for (; member >= 0; member = bms_next_member(used_attrs, member))
-			projection_attrs = lappend_int(projection_attrs,
-										   member + FirstLowInvalidHeapAttributeNumber);
-	}
+	projection_attrs = lakehouse_projection_attrs(used_attrs);
 	bms_free(used_attrs);
 
-	initStringInfo(&pred);
-	foreach(lc, scan_clauses)
-	{
-		Expr	   *expr = (Expr *) lfirst(lc);
-		char	   *clause = TranslateQual(expr, tupdesc);
-
-		if (clause != NULL)
-		{
-			if (!first_pred)
-				appendStringInfoChar(&pred, ',');
-			appendStringInfoString(&pred, clause);
-			first_pred = false;
-		}
-	}
+	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses);
 	pfree(tupdesc);
-
-	if (!first_pred)
-		pred_json = psprintf("{\"and\":[%s]}", pred.data);
 
 	/*
 	 * ALL actual clauses stay in qpqual for exact per-row evaluation:

@@ -260,6 +260,7 @@ jobs:
             --dv-writer "$rust_target/release/examples/managed_deletion_vector_fixture"
           python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
           python3 src/test/lakehouse/fixtures/managed-locator-check.py
+          python3 src/test/lakehouse/fixtures/managed-analyze-check.py
           python3 src/test/lakehouse/fixtures/managed-scan-origin-check.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
