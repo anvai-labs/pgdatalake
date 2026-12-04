@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "revision": "public-storage-usd-2026-12-04",
+  "profiles": [
+    {
+      "scope": {
+        "provider": "aws_s3",
+        "region": "us-east-1",
+        "storage_class": "standard",
+        "route": "same-region-gateway",
+        "variant": "general-purpose"
+      },
+      "effective_date": "2026-12-04",
+      "source": "https://aws.amazon.com/s3/pricing/",
+      "currency": "USD",
+      "rates": {
+        "read": {"units": 1000, "usd": 0.0004},
+        "list": {"units": 1000, "usd": 0.005},
+        "write": {"units": 1000, "usd": 0.005},
+        "transfer_bytes": {"units": 1, "usd": 0},
+        "retrieval_bytes": {"units": 1, "usd": 0}
+      }
+    },
+    {
+      "scope": {
+        "provider": "azure_blob",
+        "region": "eastus",
+        "storage_class": "hot",
+        "route": "same-region-direct",
+        "variant": "adls-gen2-hns-lrs"
+      },
+      "effective_date": "2026-12-04",
+      "source": "https://prices.azure.com/api/retail/prices",
+      "currency": "USD",
+      "rates": {
+        "read": {"units": 10000, "usd": 0.0052},
+        "write": {"units": 10000, "usd": 0.065},
+        "other": {"units": 10000, "usd": 0.0052},
+        "iterative_read": {"units": 10000, "usd": 0.065},
+        "iterative_write": {"units": 100, "usd": 0.065},
+        "transfer_bytes": {"units": 1, "usd": 0},
+        "retrieval_bytes": {"units": 1, "usd": 0}
+      }
+    },
+    {
+      "scope": {
+        "provider": "gcs",
+        "region": "us-central1",
+        "storage_class": "standard",
+        "route": "same-location",
+        "variant": "flat-namespace"
+      },
+      "effective_date": "2026-12-04",
+      "source": "https://cloud.google.com/storage/pricing",
+      "currency": "USD",
+      "rates": {
+        "class_a": {"units": 1000, "usd": 0.005},
+        "class_b": {"units": 1000, "usd": 0.0004},
+        "transfer_bytes": {"units": 1, "usd": 0},
+        "retrieval_bytes": {"units": 1, "usd": 0}
+      }
+    },
+    {
+      "scope": {
+        "provider": "gcs",
+        "region": "us-central1",
+        "storage_class": "standard",
+        "route": "same-location",
+        "variant": "hierarchical-namespace"
+      },
+      "effective_date": "2026-12-04",
+      "source": "https://cloud.google.com/storage/pricing",
+      "currency": "USD",
+      "rates": {
+        "class_a": {"units": 1000, "usd": 0.0065},
+        "class_b": {"units": 1000, "usd": 0.0005},
+        "transfer_bytes": {"units": 1, "usd": 0},
+        "retrieval_bytes": {"units": 1, "usd": 0}
+      }
+    }
+  ]
+}

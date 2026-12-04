@@ -28,6 +28,7 @@ pub mod puffin;
 mod read_binding;
 pub mod read_estimate;
 mod read_parallel;
+pub mod read_pricing;
 mod read_profile;
 #[cfg(test)]
 mod read_task_tests;
