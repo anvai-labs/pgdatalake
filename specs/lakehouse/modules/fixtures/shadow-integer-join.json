@@ -1,0 +1,397 @@
+{
+  "version": 1,
+  "engine": "PostgreSQL 20devel fork 1.29 on explicit SF1/SF10 FDW pins. Same C/SQL diagnostics also exercised on stock PostgreSQL 19.0 with 1.1-fdw.",
+  "mode": "Shadow only. Local pg_class and non-inherited pg_stats from a fresh six-table ANALYZE. The build argument contains all authorized keys from the exact date predicate. SQL and actual execution labels come from the separately recorded signed scale replay.",
+  "original_receipt_sha256": "327036739c5162b432a0b6663c5fa1730257db19de2784128d8794ffc7172bc5",
+  "origin_scope": "Backend logical storage operations. Each estimate plus plain EXPLAIN had zero backend origin counts. Below, build domain reads are separate. Prior ANALYZE also did remote work.",
+  "scales": {
+    "sf1": {
+      "pins": {
+        "store_sales": {
+          "uuid": "01a20b45-63f8-7509-b601-909afa2b48b1",
+          "snapshot_id": "7550140865775105066",
+          "file_count": 8,
+          "physical_rows": 2880404
+        },
+        "store_returns": {
+          "uuid": "01a20b45-62ba-70b2-9697-5a53a8abbd69",
+          "snapshot_id": "235351724663645658",
+          "file_count": 1,
+          "physical_rows": 287867
+        },
+        "catalog_sales": {
+          "uuid": "01a20b45-567b-72a1-b3c2-40cac1b22dc5",
+          "snapshot_id": "6059338192992041751",
+          "file_count": 6,
+          "physical_rows": 1441548
+        },
+        "date_dim": {
+          "uuid": "01a20b45-60c0-7247-9613-d66f4cfc22fd",
+          "snapshot_id": "242371473853207646",
+          "file_count": 1,
+          "physical_rows": 73049
+        },
+        "item": {
+          "uuid": "01a20b45-61a5-74df-a8cd-b28c9e9841e2",
+          "snapshot_id": "3190359019823815426",
+          "file_count": 1,
+          "physical_rows": 18000
+        },
+        "store": {
+          "uuid": "01a20b45-627a-73ae-a9fa-addff2c310c5",
+          "snapshot_id": "5444327322360448210",
+          "file_count": 1,
+          "physical_rows": 12
+        }
+      },
+      "estimates": [
+        {
+          "query": 18,
+          "fact": "store_sales",
+          "field": "ss_sold_date_sk",
+          "predicate": "d_quarter_name = '2001Q1'",
+          "domain_rows": 91,
+          "native_pair_rows": 3431,
+          "shadow_rows": 89606.24789219217,
+          "held_out_pairs": 80075,
+          "shadow_q_error": 1.1190290089565054,
+          "native_q_error": 23.33867677062081
+        },
+        {
+          "query": 18,
+          "fact": "store_returns",
+          "field": "sr_returned_date_sk",
+          "predicate": "d_quarter_name in ('2001Q1','2001Q2','2001Q3')",
+          "domain_rows": 274,
+          "native_pair_rows": 1034,
+          "shadow_rows": 39693.66049549017,
+          "held_out_pairs": 40624,
+          "shadow_q_error": 1.0234379871469785,
+          "native_q_error": 39.28820116054158
+        },
+        {
+          "query": 18,
+          "fact": "catalog_sales",
+          "field": "cs_sold_date_sk",
+          "predicate": "d_quarter_name in ('2001Q1','2001Q2','2001Q3')",
+          "domain_rows": 274,
+          "native_pair_rows": 5343,
+          "shadow_rows": null,
+          "held_out_pairs": 159915,
+          "shadow_q_error": null,
+          "native_q_error": 29.92981471083661
+        },
+        {
+          "query": 28,
+          "fact": "store_sales",
+          "field": "ss_sold_date_sk",
+          "predicate": "d_moy = 4 and d_year = 1999",
+          "domain_rows": 30,
+          "native_pair_rows": 1131,
+          "shadow_rows": 27655.11774209684,
+          "held_out_pairs": 25646,
+          "shadow_q_error": 1.078340393905359,
+          "native_q_error": 22.67550839964633
+        },
+        {
+          "query": 28,
+          "fact": "store_returns",
+          "field": "sr_returned_date_sk",
+          "predicate": "d_moy between 4 and 10 and d_year = 1999",
+          "domain_rows": 214,
+          "native_pair_rows": 806,
+          "shadow_rows": 26433.69124662099,
+          "held_out_pairs": 25829,
+          "shadow_q_error": 1.0234113301568388,
+          "native_q_error": 32.04590570719603
+        },
+        {
+          "query": 28,
+          "fact": "catalog_sales",
+          "field": "cs_sold_date_sk",
+          "predicate": "d_moy between 4 and 10 and d_year = 1999",
+          "domain_rows": 214,
+          "native_pair_rows": 4165,
+          "shadow_rows": null,
+          "held_out_pairs": 149466,
+          "shadow_q_error": null,
+          "native_q_error": 35.886194477791115
+        }
+      ],
+      "build_acquisitions": [
+        {
+          "query": 18,
+          "predicate": "d_quarter_name = '2001Q1'",
+          "seconds": 0.15637424890883267,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 9,
+            "whole_gets": 3,
+            "range_bytes": 225239,
+            "stream_gets": 0,
+            "whole_bytes": 8928,
+            "stream_bytes": 0
+          }
+        },
+        {
+          "query": 18,
+          "predicate": "d_quarter_name in ('2001Q1','2001Q2','2001Q3')",
+          "seconds": 0.15725014498457313,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 9,
+            "whole_gets": 3,
+            "range_bytes": 225239,
+            "stream_gets": 0,
+            "whole_bytes": 8928,
+            "stream_bytes": 0
+          }
+        },
+        {
+          "query": 28,
+          "predicate": "d_moy = 4 and d_year = 1999",
+          "seconds": 0.25707163102924824,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 11,
+            "whole_gets": 3,
+            "range_bytes": 225159,
+            "stream_gets": 0,
+            "whole_bytes": 8928,
+            "stream_bytes": 0
+          }
+        },
+        {
+          "query": 28,
+          "predicate": "d_moy between 4 and 10 and d_year = 1999",
+          "seconds": 0.2570446718018502,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 11,
+            "whole_gets": 3,
+            "range_bytes": 225159,
+            "stream_gets": 0,
+            "whole_bytes": 8928,
+            "stream_bytes": 0
+          }
+        }
+      ]
+    },
+    "sf10": {
+      "pins": {
+        "store_sales": {
+          "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7",
+          "snapshot_id": "4463670873295696396",
+          "file_count": 73,
+          "physical_rows": 28800991
+        },
+        "store_returns": {
+          "uuid": "01a1f6c8-b15f-7799-9d52-73f57c309323",
+          "snapshot_id": "6174734757306391082",
+          "file_count": 6,
+          "physical_rows": 2875432
+        },
+        "catalog_sales": {
+          "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+          "snapshot_id": "1016580327535227548",
+          "file_count": 55,
+          "physical_rows": 14401261
+        },
+        "date_dim": {
+          "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+          "snapshot_id": "4331476042592330844",
+          "file_count": 1,
+          "physical_rows": 73049
+        },
+        "item": {
+          "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+          "snapshot_id": "3689458578731196815",
+          "file_count": 1,
+          "physical_rows": 102000
+        },
+        "store": {
+          "uuid": "01a1f6c8-b123-764a-82cb-0e2b9b5541a2",
+          "snapshot_id": "2947563152956253264",
+          "file_count": 1,
+          "physical_rows": 102
+        }
+      },
+      "estimates": [
+        {
+          "query": 18,
+          "fact": "store_sales",
+          "field": "ss_sold_date_sk",
+          "predicate": "d_quarter_name = '2001Q1'",
+          "domain_rows": 91,
+          "native_pair_rows": 34253,
+          "shadow_rows": 826211.08809355,
+          "held_out_pairs": 803599,
+          "shadow_q_error": 1.0281385219413537,
+          "native_q_error": 23.460689574635797
+        },
+        {
+          "query": 18,
+          "fact": "store_returns",
+          "field": "sr_returned_date_sk",
+          "predicate": "d_quarter_name in ('2001Q1','2001Q2','2001Q3')",
+          "domain_rows": 274,
+          "native_pair_rows": 10357,
+          "shadow_rows": 400770.6753622536,
+          "held_out_pairs": 404102,
+          "shadow_q_error": 1.0083122963892885,
+          "native_q_error": 39.01728299700685
+        },
+        {
+          "query": 18,
+          "fact": "catalog_sales",
+          "field": "cs_sold_date_sk",
+          "predicate": "d_quarter_name in ('2001Q1','2001Q2','2001Q3')",
+          "domain_rows": 274,
+          "native_pair_rows": 53555,
+          "shadow_rows": null,
+          "held_out_pairs": 1594247,
+          "shadow_q_error": null,
+          "native_q_error": 29.768406311268787
+        },
+        {
+          "query": 28,
+          "fact": "store_sales",
+          "field": "ss_sold_date_sk",
+          "predicate": "d_moy = 4 and d_year = 1999",
+          "domain_rows": 30,
+          "native_pair_rows": 11292,
+          "shadow_rows": 269216.9554123752,
+          "held_out_pairs": 259750,
+          "shadow_q_error": 1.0364464115972096,
+          "native_q_error": 23.003010981225646
+        },
+        {
+          "query": 28,
+          "fact": "store_returns",
+          "field": "sr_returned_date_sk",
+          "predicate": "d_moy between 4 and 10 and d_year = 1999",
+          "domain_rows": 214,
+          "native_pair_rows": 8043,
+          "shadow_rows": 264646.0706369949,
+          "held_out_pairs": 261255,
+          "shadow_q_error": 1.0129799262674204,
+          "native_q_error": 32.482282730324506
+        },
+        {
+          "query": 28,
+          "fact": "catalog_sales",
+          "field": "cs_sold_date_sk",
+          "predicate": "d_moy between 4 and 10 and d_year = 1999",
+          "domain_rows": 214,
+          "native_pair_rows": 41589,
+          "shadow_rows": null,
+          "held_out_pairs": 1498004,
+          "shadow_q_error": null,
+          "native_q_error": 36.0192358556349
+        }
+      ],
+      "build_acquisitions": [
+        {
+          "query": 18,
+          "predicate": "d_quarter_name = '2001Q1'",
+          "seconds": 0.16105336090549827,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 9,
+            "whole_gets": 3,
+            "range_bytes": 224983,
+            "stream_gets": 0,
+            "whole_bytes": 8902,
+            "stream_bytes": 0
+          }
+        },
+        {
+          "query": 18,
+          "predicate": "d_quarter_name in ('2001Q1','2001Q2','2001Q3')",
+          "seconds": 0.16003447608090937,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 9,
+            "whole_gets": 3,
+            "range_bytes": 224983,
+            "stream_gets": 0,
+            "whole_bytes": 8902,
+            "stream_bytes": 0
+          }
+        },
+        {
+          "query": 28,
+          "predicate": "d_moy = 4 and d_year = 1999",
+          "seconds": 0.2711463561281562,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 11,
+            "whole_gets": 3,
+            "range_bytes": 224803,
+            "stream_gets": 0,
+            "whole_bytes": 8902,
+            "stream_bytes": 0
+          }
+        },
+        {
+          "query": 28,
+          "predicate": "d_moy between 4 and 10 and d_year = 1999",
+          "seconds": 0.27622521203011274,
+          "origin": {
+            "head_gets": 1,
+            "range_gets": 11,
+            "whole_gets": 3,
+            "range_bytes": 224803,
+            "stream_gets": 0,
+            "whole_bytes": 8902,
+            "stream_bytes": 0
+          }
+        }
+      ]
+    }
+  },
+  "full_pass_history": {
+    "method": "Chronological replay. One earlier completed observation certified under the same role, pins, full-pass coverage of eight scan occurrences, unchanged SQL, and identical cold reader settings. The SF10 target is conditional on one full pass through each input. Query-local plan node numbers and queryid are not cross-execution identities. Canceled samples, missing counters and scope mismatches provide no estimate.",
+    "holdouts": [
+      {
+        "scale": "sf1",
+        "query": 18,
+        "prior": "hash_control pair 1",
+        "holdout": "hash_control",
+        "matching_samples": 1,
+        "predicted_requests": 1619,
+        "predicted_bytes": 23694781,
+        "actual": {
+          "logical_requests": 1619,
+          "body_bytes": 23694781
+        }
+      },
+      {
+        "scale": "sf1",
+        "query": 28,
+        "prior": "hash_control pair 1",
+        "holdout": "hash_control",
+        "matching_samples": 1,
+        "predicted_requests": 1663,
+        "predicted_bytes": 37408525,
+        "actual": {
+          "logical_requests": 1663,
+          "body_bytes": 37408525
+        }
+      },
+      {
+        "scale": "sf10",
+        "query": 28,
+        "prior": "hash_control pair 1",
+        "holdout": "native_mixed",
+        "matching_samples": 1,
+        "predicted_requests": 15602,
+        "predicted_bytes": 405975384,
+        "actual": {
+          "logical_requests": 15602,
+          "body_bytes": 405975384
+        }
+      }
+    ]
+  }
+}

@@ -9,6 +9,8 @@ include_guard = "PGDATALAKE_CORE_H"
 [export]
 include = [
     "pg_datalake_core_version",
+    "pg_datalake_shadow_integer_join",
+    "pg_datalake_shadow_full_pass",
     "pg_datalake_core_cache_init",
     "pg_datalake_core_cache_stats",
     "pg_datalake_core_origin_lifetime",

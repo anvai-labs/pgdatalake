@@ -328,7 +328,7 @@ jobs:
           dest="$RUNNER_TEMP/stock-reader-test-package"
           mkdir "$dest"
           cp "$("$pg_config" --pkglibdir)/anvai_lake_fdw.so" "$dest/"
-          cp "$("$pg_config" --sharedir)/extension/"{lakehouse.control,lakehouse--1.0-fdw.sql} "$dest/"
+          cp "$("$pg_config" --sharedir)/extension/"{lakehouse.control,lakehouse--1.0-fdw.sql,lakehouse--1.0-fdw--1.1-fdw.sql} "$dest/"
 
       - name: Retain stock package for downstream tests
         uses: actions/upload-artifact@v4

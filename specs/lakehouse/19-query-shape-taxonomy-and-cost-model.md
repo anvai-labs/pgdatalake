@@ -212,6 +212,8 @@ New GUC-gated capture — `lakehouse.telemetry` (bool, default on) gates capture
 
 `lakehouse_perf.py` gains `--telemetry`: one JSON line per query run (fingerprint, timings, counters, resources) appended to a dataset file. No new infrastructure; receipts discipline unchanged.
 
+The [shadow estimator and SQL history interface](modules/08f-shadow-estimates.md) connects current PostgreSQL ANALYZE statistics with separately captured plan-node and object-read observations. It defines scope matching, missing observations and the gate before historical evidence may influence native path selection.
+
 ### 4a. Persistence and consent (L0.5)
 
 Telemetry persists in **extension-internal, tenant-owned** tables — same posture as the staged-delta store (created by the extension script, `REVOKE ALL FROM PUBLIC`, no catalog visibility without explicit grant):
