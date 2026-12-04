@@ -35,12 +35,16 @@ types, and collations whose semantics the byte-order pruner can model:
 - **Operator identity, not spelling**: only pg_catalog operators push
   (`OPEROID` → `oprnamespace`); a user operator that shares the name
   `=`/`<` has different semantics and stays local.
-- **Type allowlist**: int2/int4/int8 (exact binary), date (+10957 days),
-  timestamp/timestamptz (+946684800000000 µs epoch), float4/float8
-  (shortest round-trip out; NaN/Inf stay local), text/varchar/name.
-  Everything else stays local — pushdown eligibility must not call
-  arbitrary user-defined output functions. bpchar is excluded (its
-  trailing-blank-insensitive equality is not byte equality).
+- **Literal types.** The SQL translator currently admits `int2`, `int4`,
+  `int8`, `text`, `varchar` and `name` where the operator and collation
+  qualify. Date and timestamp comparisons remain local until the contract
+  conveys units and rounding. Floating predicates remain with the host.
+  Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
+  different rounding and ordering rules. The shared Rust predicate path
+  therefore retains floating partitions, files, row groups and rows even
+  if a caller passes comparison JSON directly. This includes an integer
+  JSON literal applied to a floating column. Floating data can still be
+  projected normally.
 - **Collation rules**: ordering (`< <= > >=`) pushes only under
   byte-ordered collations (C); equality (`=`) pushes only under
   deterministic collations. Otherwise the qual stays local — locale
@@ -57,22 +61,21 @@ types, and collations whose semantics the byte-order pruner can model:
   the scan; all now equal ground truth, while deterministic-eq and
   C-ordered pushdowns still prune correctly.
 
-## 2. What pushes down (v1)
+## 2. Admitted reader operations
 
-| Pushdown | Mechanism | Applies to |
-|---|---|---|
-| Projection (column selection) | Parquet column readers only materialize needed columns | both kinds |
-| Equality/range on partition columns | manifest partition-value filtering | both |
-| Min/max/null-count on any column with metrics | manifest entry statistics | both |
-| `IS NULL`/`IS NOT NULL` | null-count statistics | both |
-| Row-group stats | footer min/max per chunk | both |
-| LIMIT without ORDER BY | task-count short-circuit | both |
-| LIMIT with matching sort order | Iceberg SortOrder-aware short-circuit (v2) | both |
-| Aggregates min/max/count on metrics (`lakehouse.metadata_only`) | GUC-gated metadata-only plans answering from statistics (v2) | both |
-| Joins → co-partitioned hash join (partition column equality) | distribution hint (v3) | both |
+| Operation | Current boundary |
+|---|---|
+| Projection | Parquet decodes admitted physical columns. Include any columns needed for residual checks and applicable deletes. |
+| Identity-partition equality | Prove the schema source ID and partition member through the active spec. Decline floating fields. |
+| File and row-group pruning | Use supported exact comparisons and conservative bounds. Keep candidates when type, statistics or delete ordinals are uncertain. |
+| Join-key bounds | Use complete integer build keys for qualified execution paths and preserve the original join and its residuals. [Join-bound contract](modules/02c-parquet-range-delivery.md#r5-prune-with-a-complete-join-key-bound) |
+| Metadata `COUNT(*)` | Qualified paths prove the visible count from the selected pin and applicable overlay, or fall back to ordinary visible rows. [Managed visibility](modules/03-managed-visibility.md) |
+| Correlated existence | PostgreSQL can rewrite qualified `COUNT(*) > 0` shapes to SQL `EXISTS` and choose the execution plan. [Count-existence contract](19-query-shape-taxonomy-and-cost-model.md#count-existence-planning-and-telemetry) |
 
-Not pushed down: text search, JSONB ops (unless variant — fast-follow), function
-calls, volatile quals. Residual evaluation remains in Postgres in all cases.
+Generic metadata `MIN`/`MAX`, null-count filters, sort-order-based `LIMIT`,
+and co-partitioned execution remain proposed capabilities. Ordinary
+executor `LIMIT` can stop future pulls. The host still evaluates the
+original predicates on retained rows.
 
 ## 3. Deletes strategy (UPDATE/DELETE/MERGE)
 
@@ -265,3 +268,12 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 
 `CREATE INDEX` on a USING lakehouse FORMAT iceberg table → ERROR with hint listing the above.
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
+
+## Superseded
+
+On 2026-12-04, the admitted reader operations replaced the original v1
+pushdown table. The old table listed temporal and floating literals as
+eligible and included generic null-count filters, metadata aggregates,
+sort-aware LIMIT and co-partitioned joins. The current contract keeps
+temporal conversion and floating comparisons with the SQL host and lists
+the metadata optimizations with implemented eligibility checks.

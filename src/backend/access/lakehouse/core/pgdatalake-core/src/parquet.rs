@@ -788,10 +788,8 @@ impl RowFilter {
         }
     }
 
-    /// Row check against a typed column view. Returns false (drop) only
-    /// when decidable on NUMERIC kinds; NULL, kind-mismatched views, and
-    /// Text/Bytes spans (the crate denies unsafe) keep the row — PG's
-    /// local re-check decides those.
+    /// Drop a row only for a supported, decidable comparison. The host
+    /// rechecks NULL, floating, mismatched and unhandled column views.
     fn row_keeps(&self, view: &BatchColumnView, row: usize) -> bool {
         use std::cmp::Ordering::{Equal, Greater, Less};
         if self.kind() != view.kind {
@@ -805,16 +803,10 @@ impl RowFilter {
             (BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32, RgVal::I(v)) => {
                 view.i64s.get(row).map(|x| x.cmp(v))
             }
-            (BatchKind::Float64, RgVal::F(v)) => view.f64s.get(row).and_then(|x| x.partial_cmp(v)),
             (BatchKind::Bool, RgVal::B(b)) => view
                 .bools
                 .get(row)
                 .map(|x| i8::from(*x != 0).cmp(&i8::from(*b))),
-            // Undecidable (Text/Bytes spans under the crate's
-            // deny(unsafe_code); NaN partial_cmp None): KEEP — PG's local
-            // re-check decides. Round-7 B1: None fell through to the
-            // Eq/Lt/Gt arms as false, dropping every non-null row on text
-            // quals.
             _ => return true,
         };
         let Some(ord) = ord else {
@@ -883,7 +875,7 @@ impl RowFilterSet {
         let Some(val) = rg_json_val(value) else {
             return;
         };
-        // JSON integers and fractions select distinct numeric batch kinds.
+        // Only signed integer JSON numbers reach this step.
         let mk = |kind: BatchKind| match op {
             "eq" => RowFilter::Eq {
                 kind,
@@ -912,15 +904,7 @@ impl RowFilterSet {
             },
         };
         match value {
-            serde_json::Value::Number(n) => {
-                if n.is_i64() {
-                    self.conjuncts.push(mk(BatchKind::Int64));
-                } else if let Some(f) = n.as_f64() {
-                    let fv: f64 = f;
-                    self.conjuncts.push(mk(BatchKind::Float64));
-                    let _ = fv;
-                }
-            }
+            serde_json::Value::Number(_) => self.conjuncts.push(mk(BatchKind::Int64)),
             serde_json::Value::String(_) => {
                 self.conjuncts.push(mk(BatchKind::Text));
             }
@@ -947,7 +931,6 @@ enum RgTruth {
 #[derive(Debug, Clone)]
 enum RgVal {
     I(i64),
-    F(f64),
     S(Vec<u8>),
     B(bool),
 }
@@ -955,11 +938,9 @@ enum RgVal {
 /// Could ANY value in [min, max] satisfy `op: value`?
 fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Option<bool> {
     use std::cmp::Ordering;
-    // A mixed integer/float comparison can lose precision above 2^53.
     let ord = |a: &RgVal, b: &RgVal| -> Option<std::cmp::Ordering> {
         match (a, b) {
             (RgVal::I(x), RgVal::I(y)) => Some(x.cmp(y)),
-            (RgVal::F(x), RgVal::F(y)) => x.partial_cmp(y),
             (RgVal::S(x), RgVal::S(y)) => Some(x.cmp(y)),
             (RgVal::B(x), RgVal::B(y)) => Some(x.cmp(y)),
             _ => None,
@@ -981,13 +962,7 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
 fn rg_json_val(v: &serde_json::Value) -> Option<RgVal> {
     Some(match v {
         serde_json::Value::Bool(b) => RgVal::B(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                RgVal::I(i)
-            } else {
-                RgVal::F(n.as_f64()?)
-            }
-        }
+        serde_json::Value::Number(n) => RgVal::I(n.as_i64()?),
         serde_json::Value::String(st) => RgVal::S(st.as_bytes().to_vec()),
         _ => return None,
     })
@@ -1042,14 +1017,6 @@ fn rg_leaf_truth(
             let (a, b) = exact_bounds!(t);
             (RgVal::I(*a), RgVal::I(*b))
         }
-        Statistics::Float(t) => {
-            let (a, b) = exact_bounds!(t);
-            (RgVal::F(f64::from(*a)), RgVal::F(f64::from(*b)))
-        }
-        Statistics::Double(t) => {
-            let (a, b) = exact_bounds!(t);
-            (RgVal::F(*a), RgVal::F(*b))
-        }
         Statistics::ByteArray(t) => {
             let (a, b) = exact_bounds!(t);
             (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
@@ -1058,7 +1025,10 @@ fn rg_leaf_truth(
             let (a, b) = exact_bounds!(t);
             (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
         }
-        Statistics::Int96(_) => return RgTruth::Unknown,
+        // Finite float statistics cannot exclude NaN matches under host ordering.
+        Statistics::Float(_) | Statistics::Double(_) | Statistics::Int96(_) => {
+            return RgTruth::Unknown;
+        }
     };
     match rg_interval_satisfies(op, &v, &min, &max) {
         Some(true) => RgTruth::Match,
@@ -3202,26 +3172,90 @@ mod tests {
     }
 
     #[test]
-    fn undecidable_numeric_comparisons_keep_candidates() {
-        let bound = RgVal::I(9_007_199_254_740_993);
-        let literal = RgVal::F(9_007_199_254_740_992.0);
-        assert_eq!(rg_interval_satisfies("gt", &literal, &bound, &bound), None);
+    fn floating_predicates_leave_rows_for_postgres() {
+        use arrow::array::{Float32Array, Float64Array};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
 
-        let view = BatchColumnView {
-            kind: BatchKind::Float64,
-            f64s: vec![f64::NAN],
-            nulls: vec![0],
-            bools: vec![],
-            i64s: vec![],
-            spans: vec![],
-            rendered: vec![],
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as _),
+            (
+                "single",
+                Arc::new(Float32Array::from(vec![
+                    Some(f32::NAN),
+                    Some(0.0),
+                    Some(2.0),
+                    None,
+                ])) as _,
+            ),
+            (
+                "double",
+                Arc::new(Float64Array::from(vec![
+                    Some(f64::NAN),
+                    Some(0.0),
+                    Some(2.0),
+                    None,
+                ])) as _,
+            ),
+        ])
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("floats.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(
+            file,
+            batch.schema(),
+            Some(
+                WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(2))
+                    .build(),
+            ),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
+        .unwrap();
+
+        for field in ["single", "double"] {
+            for value in [serde_json::json!(1), serde_json::json!(1.5)] {
+                let predicate = crate::scan::ScanPredicate::Gt {
+                    field: field.into(),
+                    value,
+                };
+                let mut rows = ParquetRows::open_with_deletes(
+                    &io,
+                    "floats.parquet",
+                    &["id", field],
+                    RowDeletes::default(),
+                    Some(&predicate),
+                )
+                .unwrap();
+                assert_eq!(rows.row_groups_pruned, 0, "{predicate:?}");
+                let mut got = Vec::new();
+                while let Some(batch) = rows.next_batch().unwrap() {
+                    got.extend(
+                        batch
+                            .live_idx
+                            .iter()
+                            .map(|&index| batch.cols[0].i64s[index as usize]),
+                    );
+                }
+                assert_eq!(got, [1, 2, 3, 4], "{predicate:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn floating_literals_do_not_compile_lossy_integer_filters() {
+        let predicate = crate::scan::ScanPredicate::Gt {
+            field: "id".into(),
+            value: serde_json::json!(9_007_199_254_740_992.0),
         };
-        let filter = RowFilter::Gt {
-            kind: BatchKind::Float64,
-            col: 0,
-            val: RgVal::F(100.0),
-        };
-        assert!(filter.row_keeps(&view, 0));
+        assert!(RowFilterSet::compile(&predicate, &["id"]).is_empty());
     }
 
     /// 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.

@@ -407,6 +407,11 @@ covers NULL amounts, missing groups and unsupported correlation.
 [Planner fixture](../../src/test/lakehouse/fixtures/agg-pullup-check.py)
 
 
+The q4 CTE statistics smoke records CTE row estimates and observed join
+nodes from JSON EXPLAIN with the hook enabled and disabled. It checks the
+exact result in both modes. Join selection remains cost-based at this
+fixture size. [Fixture](../../src/test/lakehouse/fixtures/q4-cte-stats-check.py)
+
 ## 6. The cost-model ladder
 
 ### 6.1 L0 — deterministic rules (now)

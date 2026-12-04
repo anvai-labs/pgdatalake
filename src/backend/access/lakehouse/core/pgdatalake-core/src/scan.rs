@@ -263,8 +263,16 @@ fn partition_matches(
             let Some(pf) = spec.fields.iter().find(|f| f.source_id == sf.id) else {
                 return true; // this column does not feed this spec: keep
             };
-            if pf.transform != "identity" {
-                return true; // transform-aware pruning is a later slice
+            // Float literals have no admitted rounding or comparison contract.
+            if pf.transform != "identity"
+                || matches!(
+                    sf.r#type,
+                    crate::catalog::metadata::IcebergType::Float
+                        | crate::catalog::metadata::IcebergType::Double
+                )
+                || value.as_number().is_some_and(|number| !number.is_i64())
+            {
+                return true;
             }
             match obj.get(&pf.name) {
                 Some(v) => v == value,
@@ -287,7 +295,6 @@ enum BoundVal {
     /// adjacent integers above 2^53 into equal values, which pruned
     /// matching files (13-review blocker #4, reproduced wrong result).
     Int(i64),
-    Num(f64),
     Str(String),
 }
 
@@ -305,14 +312,6 @@ fn decode_bound(bytes: &[u8], ty: &crate::catalog::metadata::IcebergType) -> Opt
     Some(match ty {
         IT::Int => BoundVal::Int(le_i32(bytes)?),
         IT::Long | IT::Timestamp | IT::Timestamptz => BoundVal::Int(le_i64(bytes)?),
-        IT::Float => {
-            let b: [u8; 4] = bytes.try_into().ok()?;
-            BoundVal::Num(f64::from(f32::from_le_bytes(b)))
-        }
-        IT::Double => {
-            let b: [u8; 8] = bytes.try_into().ok()?;
-            BoundVal::Num(f64::from_le_bytes(b))
-        }
         IT::String => BoundVal::Str(String::from_utf8_lossy(bytes).into_owned()),
         _ => return None,
     })
@@ -327,44 +326,18 @@ fn coerce_value(
 ) -> Option<BoundVal> {
     use crate::catalog::metadata::IcebergType as IT;
     Some(match (ty, v) {
-        (_, serde_json::Value::String(s)) => BoundVal::Str(s.clone()),
+        (IT::String, serde_json::Value::String(s)) => BoundVal::Str(s.clone()),
         (IT::Int | IT::Long | IT::Timestamp | IT::Timestamptz, serde_json::Value::Number(n)) => {
-            // exact only when integral and in i64 range; anything else is
-            // incomparable against an i64 bound (conservative keep)
-            let i = n.as_i64()?;
-            // Exact equality is the point: reject non-integral bounds.
-            #[expect(
-                clippy::float_cmp,
-                clippy::cast_precision_loss,
-                reason = "intentional exactness test: keep the bound only if the f64 round-trips to i64"
-            )]
-            if n.as_f64()? != i as f64 {
-                return None;
-            }
-            BoundVal::Int(i)
+            BoundVal::Int(n.as_i64()?)
         }
-        (_, serde_json::Value::Number(n)) => BoundVal::Num(n.as_f64()?),
         _ => return None,
     })
 }
 
-fn cmp_bound<'a>(bound: Option<&'a BoundVal>, other: &'a BoundVal) -> Option<std::cmp::Ordering> {
+fn cmp_bound(bound: Option<&BoundVal>, other: &BoundVal) -> Option<std::cmp::Ordering> {
     match (bound?, other) {
-        (BoundVal::Num(a), BoundVal::Num(b)) => a.partial_cmp(b),
         (BoundVal::Str(a), BoundVal::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
-        // integer-vs-float compares exactly only inside f64's integer
-        // continuum (|v| <= 2^53); beyond that -> incomparable, keep
-        (BoundVal::Int(a), BoundVal::Num(b)) | (BoundVal::Num(b), BoundVal::Int(a)) => {
-            // Guarded above: inside f64's integer continuum the cast is lossless.
-            #[expect(clippy::cast_precision_loss, reason = "|a| <= 2^53 checked")]
-            if a.abs() <= 9_007_199_254_740_992 {
-                (*a as f64).partial_cmp(b)
-            } else {
-                None
-            }
-        }
         (BoundVal::Int(a), BoundVal::Int(b)) => Some(a.cmp(b)),
-        // numeric/string mismatch: incomparable -> never prune
         _ => None,
     }
 }
@@ -392,9 +365,10 @@ pub(crate) fn bounds_keep(
     let Some(f) = schema.fields.iter().find(|f| &f.name == field) else {
         return true;
     };
+    // Finite float bounds omit NaNs and cannot prove that a host's predicate fails.
     if !matches!(
         f.r#type,
-        IT::Int | IT::Long | IT::Float | IT::Double | IT::String | IT::Timestamp | IT::Timestamptz
+        IT::Int | IT::Long | IT::String | IT::Timestamp | IT::Timestamptz
     ) {
         return true;
     }
@@ -3466,6 +3440,61 @@ mod prune_i64_tests {
             value: serde_json::json!(10),
         };
         assert!(!bounds_keep(&df, md.current_schema().unwrap(), &pred));
+    }
+
+    #[test]
+    fn floating_manifest_bounds_preserve_postgres_candidates() {
+        use crate::catalog::metadata::IcebergType;
+
+        for (field_type, zero) in [
+            (IcebergType::Float, 0.0f32.to_le_bytes().to_vec()),
+            (IcebergType::Double, 0.0f64.to_le_bytes().to_vec()),
+        ] {
+            let mut metadata = md();
+            metadata.schemas[0].fields[0].r#type = field_type;
+            let schema = metadata.current_schema().unwrap();
+            let spec = serde_json::from_value(serde_json::json!({
+                "spec-id": 0,
+                "fields": [
+                    {"name": "p", "field-id": 1000, "source-id": 1, "transform": "identity"}
+                ]
+            }))
+            .unwrap();
+            let mut file = data_file(0, 0);
+            file.lower_bounds.insert(1, zero.clone());
+            file.upper_bounds.insert(1, zero);
+            for nan_count in [None, Some(1)] {
+                file.nan_value_counts = nan_count.map(|count| (1, count)).into_iter().collect();
+                for predicate in [
+                    ScanPredicate::Gt {
+                        field: "id".into(),
+                        value: serde_json::json!(1.5),
+                    },
+                    ScanPredicate::Ge {
+                        field: "id".into(),
+                        value: serde_json::json!(1.5),
+                    },
+                ] {
+                    assert!(
+                        bounds_keep(&file, schema, &predicate),
+                        "{predicate:?}, NaN count {nan_count:?}"
+                    );
+                }
+            }
+            let eq = ScanPredicate::Eq {
+                field: "id".into(),
+                value: serde_json::json!(0.1),
+            };
+            assert!(
+                super::partition_matches(
+                    &spec,
+                    schema,
+                    &serde_json::json!({"p": 0.100_000_001_490_116_12}),
+                    &eq
+                ),
+                "identity float rounding must stay with the host"
+            );
+        }
     }
 
     /// Float literal vs integer bound beyond 2^53: incomparable -> keep.
