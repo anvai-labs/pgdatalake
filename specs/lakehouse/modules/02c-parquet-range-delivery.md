@@ -64,9 +64,10 @@ attribution, hold the planner variant, pin and window-growth settings fixed.
 ## Dense row-group experiment
 
 Reader owns eligibility and buffer lifetime. Qualification owns a signed
-HTTP trace and a pinned independent result oracle. Start after the
-multi-row-group, decoder-driven zero-gap test so the control can already
-batch simultaneously due ranges. Compare existing AUTO and `budgeted`,
+HTTP trace and a pinned independent result oracle. The zero-gap wire
+control is the Rust test experimental_ranges_fetch_only_the_continued_group.
+It proves one request for the second group's adjacent decoder demands
+and wire parity when the first pull satisfies the consumer. Compare existing AUTO and `budgeted`,
 decoder-driven zero gap, and the whole-span candidate at the same pin.
 Use the existing 1 MiB per-window limit and charge the group allocation to
 the same per-file memory budget as any retained chunk windows. Measure
@@ -80,35 +81,44 @@ limit. [Coverage and eligibility](02e-read-window-policy.md#dense-row-group-read
    Track the first group's ordinary prefix. Assert zero later-group requests
    when consumption ends within the first physical batch. A contiguous
    projection supplies the zero-gap control.
-2. Check decline cases for a span over budget, ambiguous offsets, selective
-   predicates or page-index reads, and a delete-bearing group. Compare
-   exact rows and multiplicity, including absolute position deletes and
-   v3 deletion vectors in the fallback. Hold a qualified response mid-body,
+2. Check decline cases for a span over budget, ambiguous offsets, chunks
+   overlapping the validated footer boundary, selective predicates or
+   page-index reads, and a delete-bearing group. The pruned-intermediate
+   regression keeps groups 0 and 2 and asserts no range intersects group
+   1. Compare exact rows and multiplicity, including absolute position
+   deletes and v3 deletion vectors in the fallback. Hold a qualified response mid-body,
    cancel, and require the ordinary interrupt result and a clean same-pin
    retry. Retain a batch across buffer replacement to check ownership.
 3. Ship the threshold with the working reader action. On a fixed 96%-coverage
    fixture, verify the built-in `10000` keeps ordinary reads, `9500` admits
    the action, and `9700` declines it, with all other inputs held constant.
-   Test cluster config reload across two connections and verify an open
-   cursor keeps its original policy after reload. Verify a new execution of
-   a prepared statement samples the new threshold, `SET LOCAL` reverts on
+   Test configuration reload across two connections. For ordinary FDW,
+   `DECLARE` opens the read session, so verify unchanged policy even after
+   a setting change before the first `FETCH`. Separately test paths that
+   open their read session on demand. Verify a new prepared execution
+   samples the new threshold, `SET LOCAL` reverts on
    rollback, and out-of-range settings fail. Run the same pinned case with
    the stock FDW, the managed published arm, and the equivalent Rust profile.
 4. In pinned SF1 and SF10 scans, log the effective threshold, eligible
    group count, decline reasons, wire attempts, useful and extra bytes, peak retained
    and in-flight memory, and latency to first row and completion. Count
    added bytes from early termination separately. Keep the arm opt-in
-   until it improves measured cost or latency on the dense cohort within
-   the budgets, including under concurrent scans.
+   until it improves measured cost or latency on the eligible dense cohort
+   within the budgets, including under concurrent scans. The dense cohort
+   contains authorized, unfiltered, delete-free scans that continue to a
+   later group with at least two decoder-demanded chunks, coverage above
+   the tested threshold, a full span of at most 1 MiB, and at most 64 KiB
+   of extra bytes. A single-group file or a group over a hard limit is a
+   decline control. Record expected eligibility before timing.
 
 ## Fixed contracts
 
 | Boundary | Required behavior |
 |---|---|
 | Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. Gate growth through the authorized, interruptible reader and keep it off by default. |
-| Physical range | Half-open offsets within one validated projected chunk for growth. A coalesced window may span touching projected chunks with proven decoder demand. Include hidden equality-delete leaves in projection-width admission. Empty or ambiguous extents and wider projections follow the legacy reader. A body larger than the cap uses the exact read. |
+| Physical range | Half-open offsets within one validated projected chunk for growth. The small first-batch coalescer can span touching projected chunks. The opt-in continued-group action can merge bounded gaps between simultaneously due ranges or fetch the full validated span of a later group. Required chunks must fit the 1 MiB cap, and extra reads are limited to 64 KiB for the group. The ordinary reader handles the first group of a continued scan and ineligible layouts. Include hidden equality-delete leaves for ordinary growth admission. |
 | Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
-| Memory | At most four retained window payloads, up to 1 MiB each, per admitted open file. Measure additional live response buffers, page bodies, block cache, and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
+| Memory | At most 4 MiB of retained ordinary growth windows per open file, using up to four 1 MiB slots or up to eight 512 KiB slots in the budgeted mode. A continued group retires those windows before fetching at most 1 MiB. Measure the live response, its exact decoder slices, page bodies, the block cache and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
 | Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |
 | Measurement | Count wire attempts and response body bytes independently. A backend-local logical counter covers only successfully served Parquet ranges and may include cache hits. Record JSON metadata ranges separately. |
 
@@ -352,3 +362,14 @@ policies separately under the caller's byte and latency budgets. Record
 policy version, eligible and chosen variants, decline reason and requested
 and granted concurrency under the telemetry policy. Keep key values and
 object identities out of user-facing optimization diagnostics.
+
+## Superseded
+
+On 2026-12-04 the physical-range contract that admitted only touching
+projected chunks was narrowed to the existing small first-batch coalescer.
+The opt-in continued-group action can read a bounded gap or a dense group
+span after the ordinary first batch. Its independently proved decoder
+demand, validated footer boundary, and strict byte budgets make this
+extension testable with the original defaults. The earlier four-slot
+memory description remains the narrow-window configuration. The budgeted
+mode and whole-group path use the limits in the fixed contracts above.

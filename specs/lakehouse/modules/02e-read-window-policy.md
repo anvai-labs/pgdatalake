@@ -58,12 +58,15 @@ Configure each PostgreSQL instance through `postgresql.conf` (or its
 deployment-managed include) and reload. For a fleet, distribute the same
 profile through deployment configuration and verify the effective value on
 each reader. PostgreSQL may also accept a privileged session or transaction
-override for qualification. Active scans retain the effective threshold
-sampled at scan open, including their later pulls and same-scan rescans.
-A new execution of a prepared statement samples the current value. Stock
-FDW and managed TableAM pass the same policy to their published reader.
-Embedded hosts supply the equivalent value in the versioned reader profile
-when opening a stream. Record the effective threshold alongside pinned
+override for qualification. Each read session samples the effective
+threshold at its creation. Ordinary FDW creates that session at executor
+start, including `DECLARE` before the first `FETCH`. The managed published cut
+and FDW COUNT fallback can create the session at first demand. Once created,
+the same session retains the sampled settings across later pulls and
+same-session rescans. A new prepared execution samples the current value.
+Embedded hosts set the equivalent profile on the admitted read plan before
+opening a stream. Its default uses gap 0 and threshold 10000. Record the
+effective threshold alongside pinned
 scan geometry and the chosen action in qualification receipts.
 [PostgreSQL setting scope](https://www.postgresql.org/docs/19/config-setting.html)
 
@@ -90,7 +93,7 @@ fetch and retention reservation within existing reader limits. A zero or
 ambiguous span, overlap with another group or footer metadata, or unproved
 extent selects the ordinary path. Start with unfiltered, delete-free groups
 and ordinary full-chunk decoding. Filtered, delete-bearing, and page-index
-selective scans use their existing paths. [DuckDB coverage rule](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1239-L1279) · [DuckDB threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43)
+selective scans use their existing paths. [DuckDB coverage rule](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1240-L1258) · [DuckDB threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43)
 
 For each eligible group, compare one range GET for the entire span with
 the currently feasible decoder-demanded ranges. Charge extra bytes against
@@ -138,7 +141,7 @@ resources at execution.
 |---|---|---|
 | Plan or construct a scan | FDW 06, or a host adapter, supplies projected fields, predicate dependencies, expected consumption and whether latency means first visible batch or completion. Optional hints include estimated rows, a stop hint and scoped historical aggregates with their age. PostgreSQL uses local statistics. Plain EXPLAIN and default planning issue zero origin requests. | Carry a versioned preference and resource limits with the scan. A planner estimate or SQL LIMIT is a hint about demand. Filters, joins and the managed overlay can change how many physical rows a consumer must pull. |
 | Open the authorized file | Module 01 admits the task. Module 02 reads its required footer, reconciles field IDs, includes hidden delete keys, and applies existing row-group pruning rules. Record selected compressed bytes, extents and gaps, group rows, physical types, encodings and available indexes. NDV, row counts and predicate density can refine estimates when their scope and provenance are known. Missing statistics stay unknown. | Build the eligible action set for the file or surviving group. In managed PostgreSQL this applies to the pinned published arm. Module 03 owns overlay visibility. A governed scan can use only the provider-approved output and scope. |
-| Pull a batch or continue a page | The decoder supplies currently due intervals, resident bytes and same-chunk continuation. The reader checks range bounds, scope, cancellation, projected leaves, retained memory and allowed speculative bytes. | Rank exact or existing conservative reads, a proved zero-gap union, and qualified bounded within-chunk growth. The existing coalescer requires one group of at most 1,024 rows, touching projected chunks, matching decoder demand and a union of at most 64 KiB, among its admission checks. A later decoder pull makes its own demand decision. |
+| Pull a batch or continue a page | The decoder supplies currently due intervals, resident bytes and same-chunk continuation. The reader checks range bounds, scope, cancellation, projected leaves, retained memory and allowed speculative bytes. | Rank ordinary reads and bounded within-chunk growth, the small first-batch zero-gap action, and the continued-group actions when their preconditions hold. For a later group compare bounded unions of currently demanded ranges and one dense whole span. Prefer the smaller span at equal request count. The first-batch coalescer requires a selected group of at most 1,024 rows, matching demand and at most 64 KiB of compressed data. |
 
 The proposed Rust API is `choose(eligible_actions, predicted_outcomes, preference, remaining_budgets) -> (action_id, reason)`. The result refers to a reader-constructed candidate. The reader owns byte ranges, the current grant, retry and terminal errors. Unknown profiles, insufficient evidence and invalid scores select the conservative feasible action. For equally ranked feasible actions prefer the conservative baseline, then stable action ID. Exhausted hard limits follow the reader's resource or cancellation contract. Host adapters can omit unknown inputs. Future Rust, Python and ProximaDB consumers need per-stream options and host-specific qualification. Python early close and native engine backpressure are observable demand signals. [Embedded reader contract](02d-embedded-published-reader.md) · [PostgreSQL and scoped handoff](06b-scoped-read-handoff.md)
 

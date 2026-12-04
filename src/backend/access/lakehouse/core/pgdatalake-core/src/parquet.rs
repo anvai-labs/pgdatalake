@@ -4930,6 +4930,63 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn experimental_ranges_keep_the_pruned_middle_group_unread() {
+        use crate::scan::ScanPredicate;
+        use arrow::array::Int64Array;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let id = Arc::new(Int64Array::from_iter_values(
+            (0..1024).chain(2048..3072).chain(1024..2048),
+        ));
+        let batch = RecordBatch::try_from_iter([
+            ("id", id.clone() as arrow::array::ArrayRef),
+            ("score", id as arrow::array::ArrayRef),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1024))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = Bytes::from(writer.into_inner().unwrap());
+        let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+        let middle = builder.metadata().row_group(1);
+        let (start, _) = middle.column(0).byte_range();
+        let (last, len) = middle.column(1).byte_range();
+        let skipped = start as usize..(last + len) as usize;
+        let fixture = RangeFixture::new(data.to_vec());
+        let mut io = fixture.io.clone();
+        io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
+        let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
+            field: "id".into(),
+            value: 2048.into(),
+        }));
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["id", "score"],
+            RowDeletes::default(),
+            Some(&pred),
+            Box::leak(Box::new(BlockCache::new(0))),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.row_groups_pruned, 1);
+        let after_footer = fixture.ranges().len();
+        for id in 0..2048 {
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(id));
+        }
+        assert!(!rows.next().unwrap());
+        assert!(fixture.ranges()[after_footer..]
+            .iter()
+            .all(|read| read.end <= skipped.start || read.start >= skipped.end));
+    }
+
+    #[test]
     fn coalescing_fetches_only_the_selected_middle_group() {
         use crate::scan::ScanPredicate;
 
