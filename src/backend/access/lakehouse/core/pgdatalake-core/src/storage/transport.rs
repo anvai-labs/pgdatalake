@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use object_store::client::{HttpClient, HttpConnector};
 use object_store::ClientOptions;
 
+use super::request_meter::{metered_client, S3RequestMeter};
+
 const IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_ROUTES: usize = 8;
 const MAX_IDLE_SOCKETS_PER_ROUTE: usize = 2;
@@ -25,19 +27,24 @@ pub(crate) fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct ReadTransport {
     origin: String,
+    meter: Option<S3RequestMeter>,
 }
 
 struct IdleTransport {
-    key: ReadTransport,
-    client: HttpClient,
+    origin: String,
+    client: reqwest_s3::Client,
     used: Instant,
 }
 
 impl ReadTransport {
-    pub(super) fn for_endpoint(endpoint: &str, scoped: bool) -> Option<Self> {
+    pub(super) fn for_endpoint(
+        endpoint: &str,
+        scoped: bool,
+        meter: Option<&S3RequestMeter>,
+    ) -> Option<Self> {
         // Reuse only connections that already use the direct scoped policy.
         if !scoped {
             return None;
@@ -65,6 +72,7 @@ impl ReadTransport {
         }
         Some(Self {
             origin: url.origin().ascii_serialization(),
+            meter: meter.cloned(),
         })
     }
 }
@@ -74,7 +82,10 @@ impl HttpConnector for ReadTransport {
         let now = Instant::now();
         let mut transports = TRANSPORTS.lock().unwrap();
         transports.retain(|entry| now.saturating_duration_since(entry.used) < IDLE_TTL);
-        let entry = if let Some(index) = transports.iter().position(|entry| entry.key == *self) {
+        let entry = if let Some(index) = transports
+            .iter()
+            .position(|entry| entry.origin == self.origin)
+        {
             let mut entry = transports.remove(index).expect("located transport");
             entry.used = now;
             entry
@@ -84,21 +95,19 @@ impl HttpConnector for ReadTransport {
                 transports.pop_front();
             }
             IdleTransport {
-                key: Self {
-                    origin: self.origin.clone(),
-                },
+                origin: self.origin.clone(),
                 client,
                 used: now,
             }
         };
         let client = entry.client.clone();
         transports.push_back(entry);
-        Ok(client)
+        Ok(metered_client(client, self.meter.clone()))
     }
 }
 
 /// Fresh and pooled scoped clients share the direct connection policy.
-fn direct_client(pooled: bool) -> object_store::Result<HttpClient> {
+fn direct_client(pooled: bool) -> object_store::Result<reqwest_s3::Client> {
     let mut builder = reqwest_s3::Client::builder()
         .redirect(reqwest_s3::redirect::Policy::none())
         .no_proxy()
@@ -114,7 +123,6 @@ fn direct_client(pooled: bool) -> object_store::Result<HttpClient> {
     }
     builder
         .build()
-        .map(HttpClient::new)
         .map_err(|source| object_store::Error::Generic {
             store: "direct S3 transport",
             source: Box::new(source),
@@ -123,10 +131,10 @@ fn direct_client(pooled: bool) -> object_store::Result<HttpClient> {
 
 // An explicit endpoint bounds scoped reads and writes.
 #[derive(Debug)]
-pub(super) struct ScopedS3Connector;
+pub(super) struct ScopedS3Connector(pub(super) Option<S3RequestMeter>);
 
 impl HttpConnector for ScopedS3Connector {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
-        direct_client(false)
+        Ok(metered_client(direct_client(false)?, self.0.clone()))
     }
 }

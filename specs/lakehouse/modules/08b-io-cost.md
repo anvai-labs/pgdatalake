@@ -56,6 +56,24 @@ Tail statistics require a comparable release-run distribution, including
 timeouts. Cost improvement requires equivalent rows, fewer billable operations
 and an acceptable byte and memory trade-off. [Qualification](08-qualification.md)
 
+The blocking published-reader API accepts an optional `S3RequestMeter`.
+Create one per independent read and attach it with
+`PublishedTable::with_request_meter`. Retain the handle to snapshot it even
+after an error or early close. Metadata object reads, delete loads and data
+tiles share it. Independent readers retain separate meters even if their
+connections are reused. The meter records whole GET, range GET, HEAD, ListObjectsV2
+and other operations by HTTP outcome. It counts object-store retries that
+reach the HTTP service again and records a cancelled response as unknown.
+It measures response headers, including error status, at the signed service
+boundary. Low-level HTTP-client retries, wire bytes and catalog REST calls
+require their own observations. Keep these attempt counts separate from
+completed logical origin operations and provider-classified billable usage.
+When PostgreSQL resumes an existing scoped handle, its requests go to the
+executor interval that is active at dispatch. An embedded reader's explicit
+meter belongs to that reader across host intervals.
+[Published-reader API](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs) ·
+[S3 request meter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/request_meter.rs)
+
 ## Publication by size or age
 
 Wake workers from durable local pending state. A table with no committed

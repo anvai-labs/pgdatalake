@@ -24,7 +24,7 @@ pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
 use crate::retained_batch::RetainedBatchBudget;
 pub use crate::retained_batch::{RetainedBatch, RetainedBatchError, VisibleBatchStats};
 use crate::session::S3ClientOptions;
-pub use crate::storage::ReadCancellation;
+pub use crate::storage::{ReadCancellation, S3RequestMeter, S3RequestMetrics};
 use crate::storage::{ReadInterrupt, StorageError};
 
 /// Locally trusted binding. The host authenticates its caller and chooses the enrolled
@@ -151,6 +151,16 @@ fn require_blocking_thread() -> Result<(), VisibleReadError> {
 }
 
 impl PublishedTable {
+    /// Measure signed object HTTP attempts across admission, delete loading and
+    /// tile reads. Use a distinct meter for each independently attributed scan.
+    #[must_use]
+    pub fn with_request_meter(&self, meter: S3RequestMeter) -> Self {
+        Self {
+            binding: self.binding.clone().with_request_meter(meter),
+            storage_endpoint: self.storage_endpoint.clone(),
+        }
+    }
+
     /// Construct a binding from host-approved configuration. The catalog response cannot
     /// override these endpoints or vend broader storage credentials.
     pub fn new(

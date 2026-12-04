@@ -329,6 +329,7 @@ enum ProviderResponse {
     Available,
     DenyCatalog,
     DenyRange(&'static str),
+    RetryRange(&'static str),
     Held {
         object: &'static str,
         cancellation: ReadCancellation,
@@ -433,6 +434,13 @@ impl SignedFixture {
                     range,
                 });
                 if request.method() == &Method::Get && provider_response.hold(name) {
+                    continue;
+                }
+                if range.is_some()
+                    && matches!(provider_response, ProviderResponse::RetryRange(retry) if name == retry)
+                {
+                    provider_response = ProviderResponse::Available;
+                    request.respond(Response::empty(503)).unwrap();
                     continue;
                 }
                 if range.is_some()
@@ -1115,10 +1123,15 @@ fn owned_visible_stream_close_after_first_batch_leaves_later_file_unopened() {
 
 #[test]
 fn tiled_published_scan_shares_admission_deletes_and_visible_batch_budget() {
-    let fixture = SignedFixture::ordinary();
+    let fixture = SignedFixture::new(
+        fixture_objects(Some(7)),
+        ProviderResponse::RetryRange(FIRST),
+    );
     let admission = ReadCancellation::default();
+    let meter = crate::storage::S3RequestMeter::default();
     let plan = fixture
         .published_table()
+        .with_request_meter(meter.clone())
         .prepare(
             &["ns"],
             "events",
@@ -1129,6 +1142,7 @@ fn tiled_published_scan_shares_admission_deletes_and_visible_batch_budget() {
             },
         )
         .unwrap();
+    assert!(meter.snapshot().range_get.http_2xx > 0);
     assert_eq!(plan.snapshot_id(), PIN);
     assert_eq!(plan.schema().field(0).name(), "score");
     let limits = ReadTileLimits {
@@ -1189,6 +1203,23 @@ fn tiled_published_scan_shares_admission_deletes_and_visible_batch_budget() {
             .filter(|request| matches!(request.name, CATALOG | DELETE))
             .count()
     );
+    let wire = fixture.requests();
+    let count = |method, ranged| {
+        u64::try_from(
+            wire.iter()
+                .filter(|r| r.name != CATALOG && r.method == method && r.range.is_some() == ranged)
+                .count(),
+        )
+        .unwrap()
+    };
+    let requests = meter.snapshot();
+    assert_eq!(requests.range_get.http_5xx, 1);
+    assert_eq!(requests.range_get.unknown, 0);
+    assert_eq!(requests.range_get.in_flight, 0);
+    assert_eq!(requests.range_get.attempts(), count(Method::Get, true));
+    assert_eq!(requests.whole_get.http_2xx, count(Method::Get, false));
+    assert_eq!(requests.head.http_2xx, count(Method::Head, false));
+    assert_eq!(requests.list.attempts(), 0);
 }
 
 #[test]
@@ -1203,8 +1234,10 @@ fn tiled_read_cancels_held_data_without_cancelling_sibling() {
             release: Some(held),
         },
     );
+    let meter = crate::storage::S3RequestMeter::default();
     let plan = fixture
         .published_table()
+        .with_request_meter(meter.clone())
         .prepare(
             &["ns"],
             "events",
@@ -1226,6 +1259,8 @@ fn tiled_read_cancels_held_data_without_cancelling_sibling() {
         later.next_batch(),
         Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
     ));
+    assert_eq!(meter.snapshot().range_get.unknown, 1);
+    assert_eq!(meter.snapshot().range_get.in_flight, 0);
     release.send(()).unwrap();
     assert!(matches!(
         later.next_batch(),

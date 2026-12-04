@@ -2206,6 +2206,28 @@ pub extern "C" fn pg_datalake_core_read_profile_set_enabled(on: bool) {
     crate::read_profile::set_enabled(on);
 }
 
+/// Start an optional capture for this thread's active executor interval.
+/// A nested caller retains the outer capture and receives false.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_s3_capture_begin() -> bool {
+    crate::storage::begin_request_capture()
+}
+
+/// End the active capture. NULL discards the sample on an executor error.
+///
+/// # Safety
+/// A non-null `out` must be writable for one `S3RequestMetrics`. Only a
+/// caller whose begin returned true may end the capture.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_s3_capture_end(
+    out: *mut crate::storage::S3RequestMetrics,
+) {
+    let metrics = crate::storage::end_request_capture();
+    if !out.is_null() {
+        unsafe { out.write(metrics.unwrap_or_default()) };
+    }
+}
+
 /// Read phase totals, optionally clearing them after copying.
 ///
 /// # Safety

@@ -119,6 +119,27 @@ means a supported measurement observed none. Up to 32 scan details are
 stored per execution with a truncation flag, while totals cover the tree.
 The v1 event omits SQL, key values, object locators and credentials.
 
+Administrators can set `lakehouse.telemetry_storage_attempts` (default off)
+alongside `lakehouse.telemetry`. The fork then adds a versioned
+`reader_event.storage.scoped_s3` summary for each captured statement. It covers
+scoped FDW and managed readers driven during tracked executor intervals in
+that backend, including the optimized managed-cut COUNT. The JSON stores a
+total `attempts`, an `intervals_complete`
+flag, and HTTP outcome counts for whole GET, ranged GET, HEAD, ListObjectsV2
+and other methods. Each request appears in one status class, `unknown`
+when no final response was observed, or `in_flight` at snapshot time.
+Parallel-worker traffic, planner I/O, REST catalog calls, unscoped
+transports and lower-level client retries lie outside this measurement.
+Timing and body bytes retain their existing typed columns and logical scope.
+The nested record flows into the existing archive through `reader_event`.
+
+Use the scoped attempt total as a feature with its scope and coverage. A
+missing record means capture was unavailable or disabled. Zero means the
+active meter observed zero attempts at this boundary. Failed statements
+follow the existing query telemetry capture rules. Keep provider-classified
+usage and versioned monetary estimates in the costing workflow until that
+classification has independent billing evidence.
+
 **Selection and evolution.** Use estimated width, projection, eligibility
 and cost data available at decision time to rank legal tiles. Treat actual
 requests, bytes, groups pruned, observed build size and latency as outcomes.
