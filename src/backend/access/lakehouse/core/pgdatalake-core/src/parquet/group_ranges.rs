@@ -259,6 +259,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_plan_rejects_a_chunk_that_reaches_into_the_footer() {
+        use arrow::{array::Int64Array, record_batch::RecordBatch};
+        use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+        use std::sync::Arc;
+
+        let col = Arc::new(Int64Array::from_iter_values(0..32));
+        let batch = RecordBatch::try_from_iter([
+            ("a", col.clone() as arrow::array::ArrayRef),
+            ("b", col as arrow::array::ArrayRef),
+        ])
+        .unwrap();
+        let options = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(16))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(options)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = Bytes::from(writer.into_inner().unwrap());
+        let grounded = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+        let metadata = grounded.metadata();
+        let projection = ProjectionMask::all();
+        let policy = GroupReadPolicy::from_settings(0, 9_500);
+        let tail = data.last_chunk::<8>().unwrap();
+        let footer =
+            data.len() as u64 - 8 - u64::from(u32::from_le_bytes(tail[..4].try_into().unwrap()));
+        let candidate = group_plan(metadata, &projection, footer, policy, true).unwrap();
+        let data_end = candidate[1].as_ref().unwrap().required.last().unwrap().end;
+        assert!(data_end <= footer);
+        assert!(group_plan(metadata, &projection, data_end - 1, policy, true).is_none());
+    }
+
+    #[test]
     fn exact_threshold_and_independent_gap_limits() {
         let rule = GroupReadPolicy::from_settings(16_384, 9_500);
         assert!(!rule.whole_group(9_500, 10_000));
