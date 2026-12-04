@@ -348,6 +348,7 @@ def write_receipt(connect, args, query_names, database_error, output):
                 settings = ["lakehouse.cache_enabled", "lakehouse.cache_max_bytes",
                             "lakehouse.read_window_growth", "lakehouse.read_coalescing",
                             "lakehouse.parallel_small_ranges", "lakehouse.transport_pool",
+                            "lakehouse.file_open_concurrency", "lakehouse.file_open_server_limit",
                             "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale",
                             "lakehouse.plan_rows_max", "lakehouse.rowgroup_pruning",
                             "lakehouse.read_profile", "lakehouse.telemetry",

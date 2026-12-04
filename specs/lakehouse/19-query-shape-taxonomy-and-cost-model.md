@@ -364,7 +364,8 @@ wrapper alias. It retains plans that fail this check for diagnosis.
 The receipt captures effective planner and reader settings, local table
 estimates and visible join/filter column statistics, source and package
 identifiers, and logical storage operation counts when the package exposes
-them. A timeout, result mismatch or unexpected plan disqualifies the pair.
+them. On builds with file-open admission it records both
+`lakehouse.file_open_concurrency` and `lakehouse.file_open_server_limit`. A timeout, result mismatch or unexpected plan disqualifies the pair.
 A passing canary verifies this q35 pair at the recorded settings. The
 full-sweep and cross-profile gates govern the first fitted L1 selector.
 [Reproduce the paired canary](../../scripts/perf/README.md#compare-the-two-q35-plans)

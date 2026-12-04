@@ -3,9 +3,10 @@ import json
 import tempfile
 import unittest
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from pinned_receipt import (
     TPCDS_IO_TABLES,
@@ -18,6 +19,7 @@ from pinned_receipt import (
     run_pinned,
     summarize_samples,
     verify_attachments,
+    write_receipt,
 )
 
 
@@ -129,6 +131,41 @@ class PinnedReceiptTest(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     run_pinned(fail_connect, args, ["query1"], RuntimeError)
                 self.assertEqual(output.read_text(), written)
+
+    def test_q35_receipt_captures_file_open_settings_when_available(self):
+        args = SimpleNamespace(source_sha="0" * 40, package_sha256="0" * 64,
+                               configuration="fixture", warmup=False, fixture_schema="fixture",
+                               workload="shipped_tpcds_q35_pullup", timeout=1, samples=1,
+                               oracle="unused", queries="unused", profile_id="fixture")
+        oracle = {"tables": {}, "queries": {"query35": {}}}
+        for file_open_settings in ({}, {"lakehouse.file_open_concurrency": "3",
+                                        "lakehouse.file_open_server_limit": "6"}):
+            with self.subTest(file_open_settings=file_open_settings):
+                conn = MagicMock()
+                cur = conn.cursor.return_value.__enter__.return_value
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "0", "off"), (False,)]
+
+                def settings_rows():
+                    query, (requested,) = cur.execute.call_args.args
+                    self.assertIn("pg_settings", query)
+                    return [(name, value) for name, value in file_open_settings.items()
+                            if name in requested]
+
+                cur.fetchall.side_effect = settings_rows
+
+                def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin):
+                    record["status"] = "PASS"
+
+                output = StringIO()
+                with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query35": "SELECT 1"})),
+                      patch("pinned_receipt.preflight"),
+                      patch("pinned_receipt.collect_pullup_statistics", return_value={}),
+                      patch("pinned_receipt.collect_pullup_samples", side_effect=finish_pair)):
+                    self.assertTrue(write_receipt(lambda: conn, args, ("query35",), RuntimeError, output))
+                observed = json.loads(output.getvalue())["observed_settings"]
+                admitted = {name: value for name, value in observed.items()
+                            if name.startswith("lakehouse.file_open_")}
+                self.assertEqual(admitted, file_open_settings)
 
     def test_q35_records_local_statistics_coverage_including_missing_estimates(self):
         cur = Mock()
