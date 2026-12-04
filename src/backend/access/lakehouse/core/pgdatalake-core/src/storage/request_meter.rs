@@ -8,10 +8,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
-};
-use object_store::ClientOptions;
+use futures_util::future::BoxFuture;
+use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -75,28 +73,6 @@ pub(crate) fn end_request_capture() -> Option<S3RequestMetrics> {
         .map(|meter| meter.snapshot())
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum RequestCapture {
-    Meter(S3RequestMeter),
-    Active,
-}
-
-impl RequestCapture {
-    pub(super) fn for_handle(meter: Option<&S3RequestMeter>) -> Option<Self> {
-        if let Some(meter) = meter {
-            return Some(Self::Meter(meter.clone()));
-        }
-        ACTIVE_CAPTURE.with_borrow(|current| current.is_some().then_some(Self::Active))
-    }
-
-    fn meter(&self) -> Option<S3RequestMeter> {
-        match self {
-            Self::Meter(meter) => Some(meter.clone()),
-            Self::Active => ACTIVE_CAPTURE.with_borrow(Clone::clone),
-        }
-    }
-}
-
 type Operation = fn(&mut S3RequestMetrics) -> &mut RequestOutcomes;
 
 impl S3RequestMeter {
@@ -154,32 +130,41 @@ fn classify(request: &HttpRequest) -> Operation {
 }
 
 #[derive(Debug)]
-pub(super) struct MeteredConnector<C>(pub(super) C, pub(super) RequestCapture);
-
-impl<C: HttpConnector> HttpConnector for MeteredConnector<C> {
-    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(MeteredService {
-            inner: self.0.connect(options)?,
-            capture: self.1.clone(),
-        }))
-    }
-}
-
-#[derive(Debug)]
 struct MeteredService {
-    inner: HttpClient,
-    capture: RequestCapture,
+    inner: reqwest_s3::Client,
+    meter: Option<S3RequestMeter>,
 }
 
-#[async_trait::async_trait]
+pub(super) fn metered_client(
+    inner: reqwest_s3::Client,
+    meter: Option<S3RequestMeter>,
+) -> HttpClient {
+    HttpClient::new(MeteredService { inner, meter })
+}
+
 impl HttpService for MeteredService {
-    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let Some(meter) = self.capture.meter() else {
-            return self.inner.execute(request).await;
+    // Match HttpService's async-trait signature so capture-off can return
+    // the underlying future directly, without an additional allocation.
+    fn call<'service, 'future>(
+        &'service self,
+        request: HttpRequest,
+    ) -> BoxFuture<'future, Result<HttpResponse, HttpError>>
+    where
+        'service: 'future,
+        Self: 'future,
+    {
+        let Some(meter) = self
+            .meter
+            .clone()
+            .or_else(|| ACTIVE_CAPTURE.with_borrow(Clone::clone))
+        else {
+            return self.inner.call(request);
         };
-        let mut attempt = meter.start(classify(&request));
-        let response = self.inner.execute(request).await;
-        attempt.status = response.as_ref().ok().map(|res| res.status().as_u16());
-        response
+        Box::pin(async move {
+            let mut attempt = meter.start(classify(&request));
+            let response = self.inner.call(request).await;
+            attempt.status = response.as_ref().ok().map(|res| res.status().as_u16());
+            response
+        })
     }
 }

@@ -15,7 +15,6 @@ use crate::read_profile::{measure, Timer};
 mod request_meter;
 mod transport;
 pub(crate) use request_meter::{begin_request_capture, end_request_capture};
-use request_meter::{MeteredConnector, RequestCapture};
 pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{ReadTransport, ScopedS3Connector};
@@ -442,19 +441,12 @@ impl StorageIo {
                     .endpoint
                     .as_deref()
                     .filter(|_| reuse_transport)
-                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped));
-                let capture = scoped.then(|| RequestCapture::for_handle(meter)).flatten();
-                b = match (pooled, capture) {
-                    (Some(connector), Some(capture)) => {
-                        b.with_http_connector(MeteredConnector(connector, capture))
-                    }
-                    (Some(connector), None) => b.with_http_connector(connector),
-                    (None, Some(capture)) => {
-                        b.with_http_connector(MeteredConnector(ScopedS3Connector, capture))
-                    }
-                    (None, None) if scoped => b.with_http_connector(ScopedS3Connector),
-                    (None, None) => b,
-                };
+                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
+                if let Some(connector) = pooled {
+                    b = b.with_http_connector(connector);
+                } else if scoped {
+                    b = b.with_http_connector(ScopedS3Connector(meter.cloned()));
+                }
                 Box::new(b.build().map_err(|e| StorageError::Config(e.to_string()))?)
             }
             // https(s) metadata locations are rare (signed URLs); wire-up
@@ -979,8 +971,52 @@ mod tests {
 
     #[test]
     fn unscoped_reads_keep_the_default_transport_policy() {
-        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", false).is_none());
-        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", true).is_some());
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", false, None).is_none());
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", true, None).is_some());
+    }
+
+    #[test]
+    fn scoped_handle_observes_capture_started_after_open() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let s3 = S3Options {
+            endpoint: Some(format!("http://{}", server.server_addr())),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("fixture".into()),
+            secret_access_key: Some("fixture-secret".into()),
+            path_style: true,
+        };
+        let responder = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let request = server
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .expect("one signed GET");
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert_eq!(request.url(), "/fixture/table/data");
+                let mut response = tiny_http::Response::from_string("data");
+                response.add_header(
+                    tiny_http::Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT")
+                        .unwrap(),
+                );
+                request.respond(response).unwrap();
+            }
+        });
+        let location = Location::S3 {
+            bucket: "fixture".into(),
+            key: "table".into(),
+        };
+        for pooled in [false, true] {
+            assert!(end_request_capture().is_none());
+            let io = StorageIo::open_bound(&location, &s3, None, pooled, None).unwrap();
+            assert_eq!(io.get_bytes("table/data").unwrap(), b"data");
+            assert!(begin_request_capture());
+            assert!(!begin_request_capture());
+            assert_eq!(io.get_bytes("table/data").unwrap(), b"data");
+            let metrics = end_request_capture().unwrap();
+            assert_eq!(metrics.whole_get.http_2xx, 1);
+            assert_eq!(metrics.whole_get.attempts(), 1);
+        }
+        responder.join().unwrap();
     }
 
     #[test]

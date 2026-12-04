@@ -68,6 +68,9 @@ It measures response headers, including error status, at the signed service
 boundary. Low-level HTTP-client retries, wire bytes and catalog REST calls
 require their own observations. Keep these attempt counts separate from
 completed logical origin operations and provider-classified billable usage.
+When PostgreSQL resumes an existing scoped handle, its requests go to the
+executor interval that is active at dispatch. An embedded reader's explicit
+meter belongs to that reader across host intervals.
 [Published-reader API](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs) ·
 [S3 request meter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/request_meter.rs)
 
