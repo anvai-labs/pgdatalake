@@ -1,0 +1,247 @@
+{
+  "query": "scripts/perf/tpcds/queries99/query35.sql",
+  "source_commit": "8f16f10535f",
+  "scope": "fork; signed loopback, enrolled FDW; single file per table; 10,000 rows per group; same as runtime bound comparison in 21-cache-performance-plan; ordinary hash join retained; AUTO windows, cache off, max_parallel_workers_per_gather=0, enable_nestloop=off, 64 MB work_mem",
+  "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+  "module_sha256": "a9e450c734433e4d08e93ac3640de53e29fdc10221fb1b41b28f22c8dfea654e",
+  "server_sha256": "cdc3c8383354cbe13fd97506b86df559bfedaeab843ade5979ce4ff809aca33b",
+  "tables": {
+    "catalog_sales": {
+      "parquet_sha256": "251fd1121892530a584946e2b5e6fd5654587417ae89a962c57b0a32a5eae8df",
+      "source_rows": 1441548,
+      "rewritten_parquet_sha256": "088fe6c9cdb79326f50df7668b09ed908c2dcd3b11bfeac6bc212abbba090ddf"
+    },
+    "date_dim": {
+      "parquet_sha256": "e67ed01abbfd0fd624454d176b16b50a54472b8a031c01ae52910fa7098d1d28",
+      "source_rows": 73049,
+      "rewritten_parquet_sha256": "a2b4de8837186be985703170c2dcda6ce6a15ccaf5f39946d064896e5823c0ac"
+    },
+    "item": {
+      "parquet_sha256": "efaae14c2231ccd0e05ba7fa32ac8b75beae9aa29ec2e485abf5e5b3ae1e286d",
+      "source_rows": 18000,
+      "rewritten_parquet_sha256": "9c35247bdca806107f7a94560ef2cf5042241f1c2fc93a976c0084875e39149e"
+    }
+  },
+  "result": {
+    "rows": 1,
+    "numeric": "16752.74",
+    "typed_multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+  },
+  "samples": [
+    {
+      "pair": 1,
+      "join_key_pruning": false,
+      "elapsed_seconds": 2.226880017,
+      "object": {
+        "head": 5,
+        "range": 1529,
+        "whole": 10,
+        "bytes": 29225376
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 6,
+      "join_bounds": []
+    },
+    {
+      "pair": 1,
+      "join_key_pruning": true,
+      "elapsed_seconds": 1.130819363,
+      "object": {
+        "head": 5,
+        "range": 870,
+        "whole": 10,
+        "bytes": 16517794
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 138,
+      "join_bounds": [
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": true,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        },
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": false,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "join_key_pruning": true,
+      "elapsed_seconds": 1.135581705,
+      "object": {
+        "head": 5,
+        "range": 870,
+        "whole": 10,
+        "bytes": 16517794
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 138,
+      "join_bounds": [
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": true,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        },
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": false,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "join_key_pruning": false,
+      "elapsed_seconds": 2.209731702,
+      "object": {
+        "head": 5,
+        "range": 1529,
+        "whole": 10,
+        "bytes": 29225376
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 6,
+      "join_bounds": []
+    },
+    {
+      "pair": 3,
+      "join_key_pruning": false,
+      "elapsed_seconds": 2.224963533,
+      "object": {
+        "head": 5,
+        "range": 1529,
+        "whole": 10,
+        "bytes": 29225376
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 6,
+      "join_bounds": []
+    },
+    {
+      "pair": 3,
+      "join_key_pruning": true,
+      "elapsed_seconds": 1.116311356,
+      "object": {
+        "head": 5,
+        "range": 870,
+        "whole": 10,
+        "bytes": 16517794
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 138,
+      "join_bounds": [
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": true,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        },
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": false,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        }
+      ]
+    },
+    {
+      "pair": 4,
+      "join_key_pruning": true,
+      "elapsed_seconds": 1.134197434,
+      "object": {
+        "head": 5,
+        "range": 870,
+        "whole": 10,
+        "bytes": 16517794
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 138,
+      "join_bounds": [
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": true,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        },
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": false,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        }
+      ]
+    },
+    {
+      "pair": 4,
+      "join_key_pruning": false,
+      "elapsed_seconds": 2.169213256,
+      "object": {
+        "head": 5,
+        "range": 1529,
+        "whole": 10,
+        "bytes": 29225376
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 6,
+      "join_bounds": []
+    },
+    {
+      "pair": 5,
+      "join_key_pruning": false,
+      "elapsed_seconds": 2.105566856,
+      "object": {
+        "head": 5,
+        "range": 1529,
+        "whole": 10,
+        "bytes": 29225376
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 6,
+      "join_bounds": []
+    },
+    {
+      "pair": 5,
+      "join_key_pruning": true,
+      "elapsed_seconds": 1.165063819,
+      "object": {
+        "head": 5,
+        "range": 870,
+        "whole": 10,
+        "bytes": 16517794
+      },
+      "row_groups_examined": 308,
+      "row_groups_pruned": 138,
+      "join_bounds": [
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": true,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        },
+        {
+          "active": true,
+          "complete": true,
+          "before_first_pull": false,
+          "empty_probe_retried": false,
+          "observed_nonnull_keys": 91
+        }
+      ]
+    }
+  ]
+}
