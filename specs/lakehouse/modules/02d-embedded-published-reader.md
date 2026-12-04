@@ -345,15 +345,15 @@ single-file first result where feasible, bounded cancellation, rewinds,
 and measurements on both latency-heavy and warm cache cases before changing
 the default.
 
-In a local 40-data-file fixture with position and equality deletes, both
-PostgreSQL builds returned 44 visible rows. With an 8 ms delay per data-object
-request and three paired samples per width, stock PG19 improved from
-1,441 ms to 703 ms median at width four. The fork improved from 1,439 ms to
-706 ms. Both widths issued 168 object requests on each run. `LIMIT 1` opened
-one data file and a two-loop rescan used one catalog load. A denied or delayed
-optional footer let an earlier `LIMIT 4` finish. This fixture measures
-file-open overlap under controlled latency. Qualify real provider profiles
-and cold and warm workloads separately before changing the default.
+In a local 40-file fixture with position and equality deletes, both PostgreSQL
+builds returned 44 visible rows. With an 8 ms delay on each data-object request,
+median execution time at widths one and four was 1,436 ms and 704 ms on stock
+PG19, and 1,440 ms and 703 ms on the fork. Each width had three samples.
+Each scan issued 168 object requests with the same per-object methods and ranges
+at both widths. `LIMIT 1` opened one data file. A two-loop rescan used one catalog
+load. The receipt identifies both binaries, the pinned fixture, the command and
+each sample. [Versioned benchmark receipt](fixtures/file-open-benchmark.json) ·
+[Benchmark harness](../../../src/test/lakehouse/fixtures/file-open-benchmark.py)
 
 #### Setting scope and capacity across connections
 
