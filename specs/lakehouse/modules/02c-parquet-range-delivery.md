@@ -258,6 +258,59 @@ request sequence. The tests qualified signed range cancellation, retry,
 and the existing retained-window cap. The server defaults remain opt-in.
 [Matched qualification receipt](fixtures/parquet-budgeted-continuation.json)
 
+### Touching columns in a later file
+
+The initial batch of a wide scan already reads prefixes of the projected
+chunks. Joining their full spans after that batch can download the prefixes
+again. Qualify the exact merge at the opening of a later requested file,
+after the Rust reader supplied live rows to PostgreSQL and observed EOF
+on an earlier file. PostgreSQL residual filters can still discard those rows.
+An abandoned file or one with no live rows supplies no continuation. Rewind
+creates a fresh admission state. This does not authorize data reads on
+speculative footer lookahead.
+
+The opt-in `budgeted` reader and `lakehouse.read_coalescing` can schedule
+disjoint pairs of touching projected chunks in a single delete-free
+row group without a reader predicate. The ranges must stay before the validated footer and
+have a combined span of at most 1 MiB. Each pair replaces two 512 KiB slots.
+A demand in that pair triggers one signed fetch. Header and page consumers
+copy just their requested bytes from the shared retained allocation.
+A gap, legacy index-page offset, unproved footer or oversized pair keeps the
+ordinary path. This action uses no request timer and needs one I/O permit.
+The first file keeps its existing policy. An early close inside a later
+file may leave part of an admitted pair unread.
+
+The signed red fixture issues a touching pair once, holds its response,
+cancels, and checks the exact pair plan and rows on retry. Its unprojected
+column separates the next pair. In pinned full scans compare against the
+existing wide refill at width one and reconcile the first LIMIT trace,
+typed result bag, actual requests, response bytes and exact per-object
+Parquet byte coverage. Wider I/O waves are a separate qualification.
+
+Three serial pairs per scale used the previously qualified refill as their
+control. SF1 object calls were 226 to 164 and response bytes were
+20,553,194 to 20,539,905. SF10 object calls were 2,045 to 2,037 and
+response bytes were 231,939,706 to 231,937,721. Exact aggregate results,
+unique Parquet coverage and the first-file LIMIT request sequence matched.
+The median elapsed seconds were 14.483 to 14.383 on SF1 and 139.964 to
+145.026 on SF10. This does not qualify a latency improvement at either
+scale.
+
+A separate first-422,805-row SF1 control stopped just inside the second
+file. It matched the aggregate and opened the same two files. Coalescing
+sent six fewer requests and returned 766,464 additional bytes. Preserve
+opt-in admission until a wider layout and partial-consumption study shows
+an acceptable request and byte tradeoff.
+[Full-scan and early-close receipts](fixtures/parquet-touching-chunks.json)
+
+On the pinned SF10 layout, 72 of 73 touching item/customer chunk pairs
+exceed 1 MiB. Their median combined span is 1,347,333 bytes. A segmented
+1.5 MiB logical pair would fit the footer geometry for every file.
+Treat this as a proposal. Preserve the 1 MiB maximum per GET and debit
+the exact retained slice lengths against the existing per-file budget.
+Reassess the remaining ordinary windows and measure bytes after a later-file
+early close before considering a wider admission policy.
+
 **Produces.** Wire receipt, exact trace, a selected bounded policy or an
 explicit unresolved floor. **Stop.** No setting passes by transferring
 work into whole-object GETs, broader projection or redundant reads.

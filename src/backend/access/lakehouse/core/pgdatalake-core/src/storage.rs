@@ -301,6 +301,7 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
+    pub(crate) continued_file: bool,
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) read_window_growth: ReadWindowGrowth,
@@ -481,6 +482,7 @@ impl StorageIo {
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
+            continued_file: false,
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
         })
@@ -888,6 +890,7 @@ mod tests {
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
+            continued_file: false,
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
         };

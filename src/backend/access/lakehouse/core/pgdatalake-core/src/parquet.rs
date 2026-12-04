@@ -117,12 +117,37 @@ struct RangedReader {
 #[derive(Default)]
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
+    touching_pairs: OnceLock<Vec<TouchingPair>>,
     footer_start: OnceLock<u64>,
     growth: OnceLock<WindowBudget>,
     windows: Mutex<ReadWindows>,
     // Arrow and the Parquet header reader can stringify an I/O error.
     // Keep the first storage failure shared only by this open's readers.
     storage_failure: OnceLock<StorageError>,
+}
+
+struct TouchingPair {
+    range: Range<u64>,
+    bytes: Mutex<Option<Vec<u8>>>,
+}
+
+fn touching_pairs(chunks: &[Range<u64>], footer_start: u64) -> Vec<TouchingPair> {
+    let mut pairs = Vec::new();
+    let mut chunks = chunks.iter().peekable();
+    while let Some(left) = chunks.next() {
+        if let Some(right) = chunks.next_if(|right| {
+            left.start >= 4
+                && left.end == right.start
+                && right.end <= footer_start
+                && right.end - left.start <= PARQUET_WINDOW_CAP
+        }) {
+            pairs.push(TouchingPair {
+                range: left.start..right.end,
+                bytes: Mutex::new(None),
+            });
+        }
+    }
+    pairs
 }
 
 #[derive(Default)]
@@ -360,6 +385,32 @@ impl RangedReader {
         Ok(Some(result))
     }
 
+    fn read_touching_pair(&self, demand: Range<u64>) -> Result<Option<Bytes>, StorageError> {
+        let Some(pair) = self
+            .ahead
+            .touching_pairs
+            .get()
+            .and_then(|pairs| pairs.iter().find(|pair| pair.range.contains(&demand.start)))
+        else {
+            return Ok(None);
+        };
+        if demand.end > pair.range.end {
+            return self
+                .fetch(demand, ParquetRangePath::Exact)
+                .map(Bytes::from)
+                .map(Some);
+        }
+        let mut retained = pair.bytes.lock().unwrap();
+        if retained.is_none() {
+            *retained = Some(self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?);
+        }
+        let start = (demand.start - pair.range.start) as usize;
+        let end = (demand.end - pair.range.start) as usize;
+        let bytes = retained.as_ref().unwrap();
+        // A retained decoder page must not keep both compressed chunks alive.
+        Ok(Some(Bytes::copy_from_slice(&bytes[start..end])))
+    }
+
     fn chunk_end(&self, start: u64) -> Option<u64> {
         let chunks = self.ahead.projected_chunks.get()?;
         let index = chunks.partition_point(|chunk| chunk.start <= start);
@@ -448,6 +499,12 @@ impl ChunkReader for RangedReader {
             .checked_add(length as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| ParquetError::EOF("Parquet object range is outside the file".into()))?;
+        if let Some(bytes) = self
+            .read_touching_pair(start..end)
+            .map_err(|error| ParquetError::External(Box::new(error)))?
+        {
+            return Ok(bytes);
+        }
         let mut windows = self.ahead.windows.lock().unwrap();
         let budget = self.ahead.growth.get();
         let key = budget.and_then(|_| self.chunk_end(start));
@@ -518,16 +575,25 @@ impl StdRead for RangedSeqRead {
         if self.buffer.is_empty() {
             self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
                 let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
-                let bytes = self
+                let demand = self.pos..window_end;
+                if let Some(bytes) = self
                     .reader
-                    .fill_window(self.pos..window_end, end)
-                    .map_err(io::Error::other)?;
-                // A page header stream can outlive a slot replacement by
-                // get_bytes. Retain at most its own small header buffer.
-                if self.reader.ahead.growth.get().is_some() {
-                    Bytes::copy_from_slice(&bytes)
-                } else {
+                    .read_touching_pair(demand.clone())
+                    .map_err(io::Error::other)?
+                {
                     bytes
+                } else {
+                    let bytes = self
+                        .reader
+                        .fill_window(demand, end)
+                        .map_err(io::Error::other)?;
+                    // A page header stream can outlive a slot replacement by
+                    // get_bytes. Retain at most its own small header buffer.
+                    if self.reader.ahead.growth.get().is_some() {
+                        Bytes::copy_from_slice(&bytes)
+                    } else {
+                        bytes
+                    }
                 }
             } else {
                 // The chunk boundary clips speculation only. A reader
@@ -1528,6 +1594,26 @@ impl ParquetRows {
                 budget
             })
         };
+        // Each pair replaces two 512 KiB slots. A later demanded file
+        // has no already-consumed chunk prefixes to download again.
+        if io.continued_file
+            && io.read_coalescing
+            && budget.is_some_and(|budget| budget.fill_on_continued_miss)
+            && builder.metadata().page_index().is_none()
+            && builder
+                .metadata()
+                .row_group(0)
+                .columns()
+                .iter()
+                .all(|column| column.index_page_offset().is_none())
+        {
+            if let Some(&footer) = ranged.ahead.footer_start.get() {
+                let _ = ranged
+                    .ahead
+                    .touching_pairs
+                    .set(touching_pairs(&chunks, footer));
+            }
+        }
         let _ = ranged.ahead.projected_chunks.set(chunks);
         if let Some(budget) = budget.filter(|_| io.read_window_growth == ReadWindowGrowth::On) {
             let _ = ranged.ahead.growth.set(budget);
@@ -5812,6 +5898,128 @@ mod pos_delete_applicability_tests {
             offset += nrows;
         }
         assert_eq!(offset, count);
+    }
+
+    #[test]
+    fn requested_later_file_merges_touching_chunks_in_one_bounded_window() {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let columns = ["a", "b", "c", "d", "e", "f"];
+        let count = 2048;
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..count).map(|row| format!("{row:0>128}")),
+        ));
+        let batch = RecordBatch::try_from_iter(
+            ["a", "b", "hidden", "c", "d", "e", "f"]
+                .into_iter()
+                .map(|column| (column, values.clone())),
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(128)
+            .set_write_batch_size(128)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let payload = writer.into_inner().unwrap();
+        let metadata =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload)).unwrap();
+        let group = metadata.metadata().row_group(0);
+        let chunk = |index| {
+            let (start, len) = group.column(index).byte_range();
+            start as usize..(start + len) as usize
+        };
+        let pair = |left, right| {
+            let (left, right) = (chunk(left), chunk(right));
+            assert_eq!(left.end, right.start);
+            left.start..right.end
+        };
+        let pairs = [pair(0, 1), pair(3, 4), pair(5, 6)];
+        let hidden = chunk(2);
+        let fixture = RangeFixture::new(payload);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let open = |io: &StorageIo| {
+            ParquetRows::open_internal(
+                io,
+                "data",
+                &columns,
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap()
+        };
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        {
+            let mut limit = open(&io);
+            assert!(limit.next().unwrap());
+            assert_eq!(limit.value(0), CellValue::Str("0".repeat(128)));
+        }
+        let prefix = fixture.ranges();
+        io.read_coalescing = true;
+        {
+            let mut limit = open(&io);
+            assert!(limit.next().unwrap());
+        }
+        assert_eq!(&fixture.ranges()[prefix.len()..], prefix);
+        io.continued_file = true;
+        let cancellation = crate::storage::ReadCancellation::default();
+        let mut rows = open(&io.clone().with_cancellation(cancellation.clone()));
+        let footer_end = fixture.ranges().len();
+        let started = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range(started.clone());
+        std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancellation.cancel();
+                assert!(started.load(Ordering::Acquire));
+            });
+            assert!(matches!(
+                rows.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            drop(release);
+            canceller.join().unwrap();
+        });
+        let cancelled = fixture.ranges();
+        assert_eq!(&cancelled[footer_end..], &pairs[..1]);
+        assert!(matches!(
+            rows.next_batch(),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(fixture.ranges(), cancelled);
+        drop(rows);
+        let mut retry = open(&io);
+        let start = fixture.ranges().len();
+        let expected = batch.project(&[0, 1, 3, 4, 5, 6]).unwrap();
+        let mut offset = 0;
+        while let Some(view) = retry.next_batch().unwrap() {
+            let nrows = view.rows;
+            assert_eq!(
+                retry.current.as_ref().unwrap().columns(),
+                expected.slice(offset, nrows).columns()
+            );
+            offset += nrows;
+        }
+        assert_eq!(offset, count);
+        let ranges = fixture.ranges();
+        assert_eq!(&ranges[start..], &pairs);
+        assert!(pairs
+            .iter()
+            .all(|p| p.end <= hidden.start || p.start >= hidden.end));
     }
 
     #[test]

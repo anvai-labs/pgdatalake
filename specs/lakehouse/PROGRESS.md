@@ -29,6 +29,13 @@ and the same LIMIT request sequence. The stock PG19 install and setting
 rollback passed. Broader workload coverage and hosted CI remain open.
 [Wide continuation qualification](modules/02c-parquet-range-delivery.md#r2-reduce-the-request-floor-within-the-byte-budget)
 
+Later-file zero-gap coalescing ran at width one. It saved 62 of 226 SF1
+object requests and 8 of 2,045 SF10 requests with identical result and
+unique Parquet coverage. Only one of 73 pinned SF10 pairs fit the single
+GET cap. The later-file early-close control transferred 766,464 extra
+bytes. Keep the policy opt-in. The segmented pair profile remains proposed.
+[Touching-column coalescing](modules/02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
+
 ### Reader performance and host qualification status
 
 Three of eight tracked gates have landed (37.5%). This is a milestone count

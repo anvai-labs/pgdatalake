@@ -20,7 +20,10 @@ after the second physical pull begins. The request stays inside its own
 projected chunk. The header stream sees only its ordinary small prefix,
 and an obsolete window is released before a refill. The first pull and
 byte validation follow the ordinary path. The adapter records the requested
-mode for qualification. [Wide projection
+mode for qualification. A later requested file can also merge two validated
+touching projected chunks into one retained read. PostgreSQL admits this
+only after a file that supplied live rows to the PostgreSQL adapter reaches EOF. The default remains off.
+[Later-file merge](02c-parquet-range-delivery.md#touching-columns-in-a-later-file) [Wide projection
 and cost evidence](08e-iceberg-join-tiles.md#opt-in-budgeted-read-windows)
 
 A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
