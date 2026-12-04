@@ -220,3 +220,25 @@ PR-139 follow-up comment (issuecomment-7395044278). The r4 measurement run
 (targets `38188a1718e`) checks whether #143/#146 moved GETs, bytes, or
 elapsed on the 33-query same-shape suite; its table will be appended here
 when complete.
+
+### r4 results (2026-12-04, `38188a1718e` = #143/#144/#146 on top of r3's base)
+
+33/33 green. **GETs, bytes, HEADs: byte-identical to r3 on every query; zero
+digest drift; wall total +0.1%.** Two notable movements, both at pinned
+geometry:
+
+- **q35: 46.1s → 9.96s (−78%) at identical 248 GETs / 17.8 MB** — a
+  compute-side win attributed to #146's runtime join pruning (fewer rows
+  decoded per fetched byte). Cumulative q35 arc across this engagement:
+  DNF@2400s (53,727 GETs) → 46.1s (248 GETs, #141 decorrelation) →
+  9.96s (identical geometry, #146 pruning).
+- Small-query wall variance widened (q26 0.8→13.1s, q33 3.0→17.2s,
+  q31 22→55s, q22 32→58s) with identical geometry/digests — consistent
+  with the run-to-run noise these queries have shown across all four
+  runs (q27: 0.8→2.9→1.8→8.0→14.1s), but q27's monotonic creep warrants
+  one 3-sample re-run before dismissing it as noise.
+
+Conclusion: #143/#144/#146 are geometry- and correctness-neutral on the
+33-query suite, with one attributable compute win (q35 via #146). No
+falsification-ladder impact — §5's re-based ladder on `38188a1718e`
+stands.
