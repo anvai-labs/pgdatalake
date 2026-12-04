@@ -1831,6 +1831,14 @@ typedef struct LakehouseTableScanDescData
 	int			n_delta;
 	int			delta_pos;
 	bool		delta_loaded;
+
+	/*
+	 * legacy staged read (spec 15 §3.4, #149): published base + unpublished
+	 * delta, installed at the FIRST getnextslot — demand-time, like the
+	 * managed cut — so the scan's registered snapshot decides both halves
+	 */
+	bool		staged_lazy;
+	bool		staged_installed;
 	bool		analyze_block_done;
 	/* ANALYZE row-window cursor (spec 22 Slice 1) */
 	uint64		analyze_overlay_rows;	/* synthetic tid counter for overlay
@@ -1975,6 +1983,8 @@ lookup_scan_for_dml(Oid relid)
 }
 
 static void load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc);
+static void load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc);
+static void install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
 static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
@@ -2033,14 +2043,14 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	scan->projection_csv = proj.data;
 
 	/*
-	 * R2 staged bypass: a table-level WITH (write_mode='staged') makes this a
-	 * delta-only scan — no remote session, zero tasks. Decoded into a
-	 * LOCAL: opts here carries the server-derived endpoint/ warehouse that
-	 * OpenSession needs. Same gate as the write path: discriminate on
-	 * wm_opts.write_mode alone (see get_write_entry) — keying on decode's
-	 * "has identity" return silently ignored a write_mode-only blob. decode
-	 * skips its memset on early returns (no rd_options, foreign layout), so
-	 * zero the struct here first.
+	 * Staged write mode (a table-level WITH (write_mode='staged') or the
+	 * session GUC): no remote session at scan_begin. The view is installed at
+	 * the first getnextslot by install_staged_read — the published base
+	 * pinned to the ledger's newest published snapshot plus the unpublished
+	 * delta, both decided under ONE statement snapshot (see there). Before
+	 * #149 this was a delta-only bypass: once publish_staged flipped the
+	 * segments the table read as EMPTY forever, with its rows sitting in the
+	 * catalog (ds3 pilot, usage_events_mirror).
 	 */
 	{
 		int			wm = lakehouse_rel_write_mode(rel);
@@ -2066,6 +2076,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 
 		if (wm == LAKEHOUSE_WRITE_MODE_STAGED)
 		{
+			scan->staged_lazy = true;
 			scan->session = NULL;
 			scan->task_count = 0;
 			return;
@@ -2402,6 +2413,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	 */
 	if (scan->capture_bound && !scan->cut_installed)
 		install_managed_cut(scan, tupdesc);
+	if (scan->staged_lazy && !scan->staged_installed)
+		install_staged_read(scan, tupdesc);
 
 	for (;;)
 	{
@@ -2709,13 +2722,29 @@ open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 /*
  * load_delta_segments (P3 core): one SPI pass over this table's
  * committed unpublished delta rows, opened as DeltaRowsHandles. SPI
- * inside the running executor uses the active (statement) snapshot, so
- * visibility is exactly MVCC — rows staged by OTHER backends that have
- * committed appear; our own txn's are served by the overlay (and are
- * not yet committed, hence invisible here — no duplicates).
+ * inside the running executor uses the scan's REGISTERED snapshot (the
+ * managed cut's precedent; in READ COMMITTED a fresh GetTransactionSnapshot
+ * would be taken at first row instead, breaking cursor semantics), so
+ * visibility is exactly MVCC — rows staged by OTHER backends that committed
+ * before the snapshot appear; our own txn's are served by the overlay (and
+ * are not yet committed, hence invisible here — no duplicates).
+ *
+ * The body lives in load_delta_segments_in_snapshot so install_staged_read
+ * can read the delta under the SAME pushed snapshot as the base id.
  */
 static void
 load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc)
+{
+	SPI_connect();
+	PushActiveSnapshot(scan->rs_base.rs_snapshot);
+	load_delta_segments_in_snapshot(scan, tupdesc);
+	PopActiveSnapshot();
+	SPI_finish();
+}
+
+/* Caller has connected SPI and pushed the snapshot the delta must be read under. */
+static void
+load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	char	   *schema_json = lakehouse_build_schema_json(tupdesc);
@@ -2727,8 +2756,6 @@ load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->n_delta = 0;
 	scan->delta_pos = 0;
 
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
 	{
 		StringInfoData sql;
 
@@ -2759,8 +2786,98 @@ load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				scan->delta_rows[scan->n_delta++] = rows;
 		}
 	}
-	PopActiveSnapshot();
-	SPI_finish();
+}
+
+/*
+ * install_staged_read (spec 15 §3.4, #149): the legacy staged read = published
+ * base + unpublished delta, installed at the first getnextslot.
+ *
+ * The base is the NEWEST snapshot the ledger shows as published for this
+ * relation — max(published_snapshot_id) — read UNDER THE SAME pushed
+ * registered snapshot as the delta payloads, never the catalog's head:
+ * publish_staged_core commits the catalog snapshot and flips the ledger rows
+ * in one transaction, so a reader whose PG snapshot predates the flip but
+ * whose catalog contact sees the new snapshot would read those rows twice (in
+ * the base AND still unpublished in the delta), and the reverse interleaving
+ * would hide them from both. One snapshot deciding both halves makes the view
+ * exactly consistent for append-only publishes.
+ *
+ * Nothing published yet: no catalog contact at all — delta-only, as before the
+ * fix (a never-published staged table reads its own writes without a remote
+ * table). An explicit pin (the snapshot_id option) is honored as-is and the
+ * delta is skipped: a historical base must not be mixed with current
+ * unpublished rows.
+ *
+ * Known limit: the ledger records only segment publishes. A direct-mode COW
+ * rewrite on the same relation advances the catalog head past the ledger's
+ * newest id, and a staged reader stays on the ledger base until the next
+ * publish records a newer snapshot (mixed COW + staged writes on one relation
+ * are not a supported shape).
+ */
+static void
+install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
+{
+	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
+	int64		base = 0;
+	bool		pinned = scan->opts.snapshot_id != NULL;
+
+	scan->staged_installed = true;
+
+	if (!pinned)
+	{
+		int			ret;
+
+		SPI_connect();
+		PushActiveSnapshot(scan->rs_base.rs_snapshot);
+		ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
+								   " FROM lakehouse.lakehouse_delta_segments"
+								   " WHERE relid = %u AND published"
+								   " AND authority_id IS NULL",
+								   (unsigned) relid),
+						  true, 0);
+		if (ret == SPI_OK_SELECT && SPI_processed == 1)
+		{
+			bool		isnull;
+			Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+										  SPI_tuptable->tupdesc, 1, &isnull);
+
+			if (!isnull)
+				base = DatumGetInt64(d);
+		}
+		load_delta_segments_in_snapshot(scan, tupdesc);
+		PopActiveSnapshot();
+		SPI_finish();
+
+		if (base == 0)
+		{
+			/* nothing published: delta-only, zero catalog contact */
+			scan->session = NULL;
+			scan->task_count = 0;
+			return;
+		}
+
+		/* the pin outlives this call inside scan->opts: re-home it */
+		{
+			MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(scan));
+
+			scan->opts.snapshot_id = psprintf(INT64_FORMAT, base);
+			MemoryContextSwitchTo(old);
+		}
+	}
+	else
+	{
+		/* pinned: serve exactly that snapshot; no delta for this scan */
+		scan->delta_loaded = true;
+		scan->delta_rows = NULL;
+		scan->n_delta = 0;
+		scan->delta_pos = 0;
+	}
+
+	scan->session = lakehouse_OpenSession(&scan->opts, NULL);
+	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
+	scan->rows = NULL;
+	scan->current_task = 0;
 }
 
  /* ---------------- managed cut (03-managed-visibility) ---------------- */
@@ -4795,8 +4912,9 @@ lakehouse_relation_needs_toast_table(Relation rel)
  *   - session-backed scans (cow tables, and capture-bound tables once the
  *     cut is installed): sum the session's task rows.  No second catalog
  *     session is opened; bound tables therefore stay on the admitted route;
- *   - staged-mode tables (no session): the local unpublished delta segments,
- *     counted by walking them (local, no rendering, no catalog).
+ *   - staged-mode tables: the installed view — the session's task rows once
+ *     anything is published, plus the local unpublished delta segments walked
+ *     (no rendering). A never-published staged table still has no session.
  * Returns -1 when unknown.
  */
 static int64
@@ -4806,6 +4924,17 @@ lakehouse_scan_row_count(LakehouseTableScanDesc lscan, TupleDesc tupdesc)
 
 	if (lscan->capture_bound && !lscan->cut_installed)
 		install_managed_cut(lscan, tupdesc);
+
+	/*
+	 * A legacy staged scan installs its base + delta view on demand too; do
+	 * it here so the count comes from the SAME source the ANALYZE scan reads
+	 * (otherwise a table with a published base counts its delta only —
+	 * reltuples collapsed to the staged remainder), and the delta is loaded
+	 * exactly once (the first getnextslot would otherwise reload it over
+	 * these handles and leak them).
+	 */
+	if (lscan->staged_lazy && !lscan->staged_installed)
+		install_staged_read(lscan, tupdesc);
 
 	if (lscan->session != NULL)
 	{
