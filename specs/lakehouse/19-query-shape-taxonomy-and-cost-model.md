@@ -13,6 +13,13 @@ step. L1 and L2 selection are future work with separate evidence gates.
 [q35 planner receipt](#joined-input-extension-to-entry-1) ·
 [Current progress](PROGRESS.md#reader-and-planner-performance)
 
+The SF1 hotspot review distinguishes three decisions on measured plans.
+A correlated aggregate can require a logical rewrite, a lowered semi join
+can require better rescan costing, and a complete join-key interval can
+have very different value across physical layouts. Use the recorded plan
+and scan evidence when proposing a new shape family or cost feature.
+[Ranked plans and controlled alternatives](modules/08c-tpcds-hotspots.md)
+
 ## 2. The taxonomy
 
 | # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |

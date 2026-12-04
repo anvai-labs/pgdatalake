@@ -1,0 +1,137 @@
+# SF1 TPC-DS reader hotspots and planner decisions
+
+q45 benefits from normalizing a correlated count-existence test. q98 already has a semi join and an anti join. q28 has a composite fact join and no subquery. Both q98 and q28 complete much sooner when PostgreSQL considers a different physical plan on the replay fixture. Each calls for a different planner decision.
+
+## Ranking and coverage
+
+The retained SF1 data contains 863 statement records across 14 cohorts. The primary ranking uses the broad DS3 AUTO sweep, with 98 completions and five cancellations across 103 SQL files. Each completion has one timed execution. qN identifies the repository file `queryN.sql`. The replay uses the union of the per-cohort top 20 by completed latency, object requests or object bytes, plus the DS3 timeout watchlist. It covers 63 distinct files. Ties use ascending file number. [All cohort ranks](fixtures/tpcds-hotspots/sweeps.csv) · [Per-query plans, coverage, result checks and decisions](fixtures/tpcds-hotspots/plan-decisions.csv)
+
+Rank within a cohort so that different binaries, engines, layouts, workers and partial sweeps keep their own denominators. The inventory includes both full DS3 exports, the partial OFF export, four LAN arms, two DuckDB sweeps, the pg_duckdb subset, two reference exports and the retained or documented DS3 retries. A retry has its own row. Historical short digests only compare within their original protocol. The five-run q35 comparison uses separate pins and is documented independently. [q35 range and pruning comparison](fixtures/q35-duckdb-comparison.json)
+
+The 98 AUTO completions used 4,843.43 summed statement-seconds, 177,365 requests and 4.393 GB. Each metric’s top 20 accounts for 79.3% of completed latency, 79.7% of requests and 72.6% of bytes, respectively. Summed statement time includes concurrent workers. Request count includes object HEAD, range GET and whole GET. Total body bytes and request count measure separate contributors to cost. Catalog calls are separate. No cloud bill or CPU charge was measured.
+
+| Rank | Latency leader | Seconds | Request leader | Requests | Byte leader | MB |
+|---:|---|---:|---|---:|---|---:|
+| 1 | q98 | 684.70 | q28 | 36,085 | q95 | 935.22 |
+| 2 | q95 | 659.76 | q98 | 24,702 | q28 | 636.25 |
+| 3 | q28 | 628.22 | q68 | 18,259 | q68 | 315.31 |
+| 4 | q4 | 477.37 | q18 | 10,400 | q35 | 150.57 |
+| 5 | q68 | 278.71 | q58 | 10,295 | q58 | 135.71 |
+| 6 | q58 | 189.49 | q95 | 8,780 | q18 | 120.19 |
+| 7 | q18 | 166.13 | q84 | 3,481 | q98 | 118.65 |
+| 8 | q99 | 166.08 | q82 | 3,335 | q31 | 102.74 |
+| 9 | q35 | 76.63 | q4 | 3,210 | q4 | 86.00 |
+| 10 | q82 | 60.64 | q45 | 2,712 | q84 | 70.43 |
+| 11 | q84 | 56.61 | q79 | 2,496 | q48 | 59.86 |
+| 12 | q13 | 49.66 | q13 | 2,432 | q9 | 58.43 |
+| 13 | q31 | 47.33 | q7 | 2,241 | q86 | 53.75 |
+| 14 | q25 | 46.46 | q30 | 2,095 | q5 | 51.71 |
+| 15 | q24 | 46.43 | q35 | 2,070 | q42 | 51.23 |
+| 16 | q45 | 44.12 | q72 | 2,010 | q43 | 51.23 |
+| 17 | q7 | 42.57 | q50 | 1,700 | q13 | 51.07 |
+| 18 | q30 | 42.23 | q25 | 1,682 | q81 | 49.14 |
+| 19 | q79 | 41.06 | q83 | 1,663 | q23 | 47.11 |
+| 20 | q72 | 35.89 | q52 | 1,641 | q82 | 45.22 |
+
+### Canceled statements
+
+The five cancellations account for 181,455 observed requests and 4.242 GB before cancellation. Their final latency and completion costs are unknown. A missing counter or an incomplete run is never encoded as a zero-cost completion in the rankings.
+
+| Query | Observed requests | Observed MB |
+|---|---:|---:|
+| q14 | 61,089 | 560.74 |
+| q15 | 61,148 | 562.99 |
+| q54 | 30,416 | 306.88 |
+| q76 | 16,514 | 1,689.02 |
+| q89 | 12,288 | 1,122.83 |
+
+## What both EXPLAIN plans show
+
+PostgreSQL produced four EXPLAINs per query. Across 63 queries the aggregate pull-up switch changes the full Plan subtree for q1, q6, q35. The reader join-bound switch changes 0 Plan subtrees. With pull-up enabled the queries containing regular SubPlan children are q10, q45. InitPlans, hashed membership and repeated CTE scans have separate execution behavior. DuckDB planned 61 original files. The archive includes original errors and separately tagged dialect-adjusted plans where available. [Complete EXPLAINs and execution events](fixtures/tpcds-hotspots/explain-and-runtime.zip)
+
+| Query | What PostgreSQL and DuckDB do | Planner decision |
+|---|---|---|
+| q45 | PostgreSQL evaluates a scalar aggregate 245 times, with 245 inner item scans in EXPLAIN ANALYZE. DuckDB uses a delimiter join of type SINGLE to process correlated keys. Writing the original existence test as `EXISTS` lets PostgreSQL choose a hash semi join. Both item scans then run once. | Add a narrow, equivalence-checked count-existence rule to the PostgreSQL rewrite seam. Let the existing PostgreSQL semi-join planner choose the implementation. |
+| q98 | PostgreSQL already lowers `EXISTS` and `NOT EXISTS`. Its default plan has three nested loops, including a semi join against a second 719,384-row web-sales scan. DuckDB uses hash joins with ANTI and RIGHT_SEMI delimiter pipelines. | Improve anti-join cardinality and inner rescan costing. Keep the order-number equality and the different-warehouse residual. Include the cost of repeatedly reopening small dimensions. |
+| q28 | PostgreSQL uses three hash joins and four nested loops for inner joins among sales, returns, dates, store and item. DuckDB uses seven hash joins. PostgreSQL can produce seven hash joins on the unchanged SQL. | Estimate filtered composite-key joins and the number and cost of inner invocations. A second rewrite hook has no subquery to act on. |
+| q35, q1, q6 | The existing pull-up switch already removes the correlated aggregate on these shapes. DuckDB uses delimiter joins. | Keep the existing logical hook. Cost the resulting grouping, join order, bound readiness and physical coverage separately. |
+| q10 | PostgreSQL implements the OR of two channel-existence tests as hashed SubPlans. DuckDB uses mark joins for this disjunction. | A hashed membership build differs from q45's per-outer-row aggregate. Test key-set union only if its build, memory and spill costs warrant it and preserve OR semantics and outer multiplicity. |
+| q31, q92 | Independent one-row aggregate outputs participate in cross joins. Discouraging nested loops leaves the measured object-request counts unchanged. | Evaluate sharing a scan across compatible aggregates, taking care with DISTINCT, conditional evaluation and empty inputs. Keep cheap one-row nested loops eligible. |
+
+**q45 controlled rewrite.** Five alternating-order pairs returned the same single nonempty result and typed digest, also matched by the original DuckDB query. PostgreSQL medians were 4.947 s and 0.044 s. Every original execution used 4,186 requests and 21,032,541 bytes. Every rewritten execution used 38 requests and 323,285 bytes. Limit the proof to a built-in ungrouped scalar `count(*) > 0` with preserved correlation, predicate truth, visibility, collation and outer multiplicity. Start with pure, safe quals and no grouping, HAVING, LIMIT/OFFSET, volatile behavior, locking or security-barrier crossing. Retain the original when equivalence is unproven. PostgreSQL probes with duplicate keys, NULLs, unmatched keys and an empty build agreed. A nullable `count(expr)` changed the answer on a qualifying row with a NULL expression. The archive includes that counterexample and both executed ANALYZE plans.
+
+**q98 cardinality and traffic.** In the plan census, web sales joined to Oklahoma addresses was estimated at 16,213 rows. Counting that exact subexpression on the SHA-verified pinned data produced 16,668. After excluding orders with returns it estimated one row. The actual count was 4,509. The date join then left 131, all 131 passed the different-warehouse test, and eight fact rows reached the aggregate. In a separately analyzed 20-second default replay the recorder observed 5,668 web-sales range GETs and 8,333 web-site ranges. The PostgreSQL hash alternative finished in 1.363 s with 962 total object requests and matched the typed DuckDB result (seven distinct orders, shipping 7,967.76 and profit −3,100.53). The q98 ship-date envelope intersects all 44 web-sales groups. This pin makes a poor justification for a date-bound override.
+
+**q28 cardinality and traffic.** The returns/date join was estimated at 812 rows and produced 25,829. Joining those returns to catalog sales on customer and item was estimated at one row and produced 28. The inner store-sales/date subtree was estimated at 1,131 rows and produced 25,646 per complete evaluation. The default plan places it inside the fact nested loop. The longer unmodified PostgreSQL execution recorded 28 store-sales opens and 4,928 row-group examinations, exactly 28 passes over 176 groups. It issued 15,993 store-sales range GETs before the 20-second cap. The seven-hash alternative finished in 4.490 s with 3,691 total object requests and matched the typed DuckDB result. A date-key interval can separately reduce catalog-sales coverage to 10 of 88 groups. The two other fact-date intervals touch all their groups. The archive's `cardinalities.json` contains each counted subexpression and its exact row count. These are independently counted intermediates, distinct from rows reported by PostgreSQL EXPLAIN ANALYZE.
+
+**Scope of physical intervention.** q18, q54 and q58 also cut observed object traffic markedly with a different join plan. q4 produced the same 6,753 requests in its timed-out default attempt and completed hash alternative. q99's default consumed only 720 requests before timeout, while its completing alternative used 1,056. CPU work, spill, time to first row and total object charges need their own observations. The ordinary PostgreSQL foreign-scan path currently prices startup at zero and uses pages and estimated rows for total cost. The PostgreSQL join coster already considers inner rescans. Its fallback reuses the path’s startup and total costs. Improve the inputs to that calculation and the observed join selectivities first. A small authorized inner side or reusable in-memory build can make a nested loop appropriate. Compare hash, merge, nested-loop and materialization alternatives under realistic memory budgets. Keep merge eligible when ordering and sort costs support it. [Foreign-path costing](../../../src/backend/access/lakehouse/fdw_plan.c) · [Nested-loop and rescan costing](../../../src/backend/optimizer/path/costsize.c) · [Existing aggregate pull-up](../../../src/backend/access/lakehouse/agg_pullup.c)
+
+The longer 120-second default controls used unchanged SQL. q28 recorded 78.703 s and 75,016 observed requests and matched the alternative PostgreSQL result. q98 recorded 50.313 s and 37,897 observed requests and matched the alternative PostgreSQL result.
+
+On related shapes, q17 went from timeout at 20.0 s (17,517 observed requests) to 2.535 s (1,762 requests) and matched the original DuckDB typed result. q32 went from 3.433 s (3,312 observed requests) to 3.352 s (3,312 requests) and matched the original DuckDB typed result.
+
+On q10 EXPLAIN ANALYZE recorded 1 invocation of `SubPlan exists_to_any_1`, 1 invocation of `SubPlan exists_to_any_2`.
+
+DuckDB could not bind the unqualified ORDER BY week column in q76 or parse the unquoted returns alias in q81. Qualifying the projected week column and quoting the alias produced separately labeled DuckDB plans. Those two executions matched the respective PostgreSQL results (100 and 44 rows).
+
+## Controlled physical alternatives
+
+The table covers every tested statement with nested loops discouraged. The default and alternative executions use identical SQL and pins. A PostgreSQL GUC changes the cost of every nested loop in the statement, so this experiment tests the whole plan. Columns show complete seconds and object requests, or the status and partial requests. Both timings are exploratory single executions in separate initialized clusters with ANALYZE. ANALYZE sampling can change join order between the plan census and a timed cluster. Each timed PostgreSQL receipt includes its operator counts. The default arm used a 20-second cap and the alternative used 25 seconds. Full plan captures and the longer q28/q98 controls are archived.
+
+| Query | PostgreSQL default | PostgreSQL loops discouraged | Alternative vs default result | Alternative vs original DuckDB result |
+|---|---:|---:|---|---|
+| q4 | timeout / 6,753 | 13.079 / 6,753 | incomplete | match |
+| q7 | 6.367 / 4,864 | 5.597 / 4,864 | match | different |
+| q13 | 9.591 / 6,741 | 6.693 / 5,292 | match | different |
+| q14 | timeout / 16,828 | 12.362 / 5,472 | incomplete | different |
+| q15 | timeout / 18,568 | 12.735 / 5,974 | incomplete | match |
+| q17 | timeout / 17,517 | 2.535 / 1,762 | incomplete | match |
+| q18 | 19.639 / 19,329 | 3.481 / 3,333 | match | match |
+| q28 | timeout / 16,501 | 4.490 / 3,691 | incomplete | match |
+| q30 | 6.305 / 4,687 | 5.517 / 4,687 | match | different |
+| q31 | 11.144 / 8,520 | 10.053 / 8,520 | match | different |
+| q32 | 3.433 / 3,312 | 3.352 / 3,312 | match | match |
+| q35 | 2.194 / 959 | 2.143 / 959 | match | match |
+| q54 | timeout / 15,517 | 2.255 / 2,143 | incomplete | match |
+| q58 | timeout / 15,116 | 1.357 / 859 | incomplete | match |
+| q68 | timeout / 16,544 | 12.004 / 7,415 | incomplete | match |
+| q76 | 7.582 / 6,521 | 7.021 / 6,521 | match | incomplete |
+| q81 | 4.996 / 2,519 | 5.213 / 2,519 | match | incomplete |
+| q89 | 3.429 / 2,033 | 2.810 / 2,009 | match | different |
+| q92 | 10.285 / 7,352 | 9.981 / 7,352 | match | match |
+| q95 | 1.624 / 915 | 1.008 / 675 | match | match |
+| q98 | timeout / 16,280 | 1.363 / 962 | incomplete | match |
+| q99 | timeout / 720 | 4.416 / 1,056 | incomplete | match |
+
+## Pruning and result qualification
+
+Complete filtered date-dimension envelopes exclude at least one row group on 27 of 81 inspected scan edges across 46 statements. Other predicates and joins remain in force. Counts use Parquet footer min/max on these immutable files. Unknown statistics retain the group. A possible exclusion estimates physical coverage. It does not establish that an executor delivered the bound before reading or that paying to build it was worthwhile. [Per-edge footer measurements](fixtures/tpcds-hotspots/date-envelopes.csv)
+
+Across 52 completed PG off/on pairs, 52 had identical whole GETs, range GETs, HEADs and object bytes. The enabled arm reported 27 complete bounds before the first pull, 39 complete bounds after it and 10 incomplete bound records across the paired scans. An early bound can still overlap every candidate group. This layout provides no measured wire savings for the automatic rule on those paired executions.
+
+q35 on these all-column pins illustrates the difference between an eligible interval and a useful delivery. The complete 91-key bound arrived after the first pull. Both PG arms made 959 requests and returned 16752.74. The interval overlaps four of 88 catalog-sales groups. Earlier q35 measurements used a different layout and physical plan. A literal bound is a diagnostic upper limit on possible pruning for its scan, and may itself change the PostgreSQL plan.
+
+With ordinary join choices, all three q35 literal-bound runs and all three q95 literal-bound runs hit the 25-second cap. PostgreSQL switched q35 from three hash joins and one nested loop to four nested loops. q95 changed from four hash joins and two nested loops to two hash joins and four nested loops. Repeated dimension reads outweighed the smaller fact coverage. q28 also timed out at 30 seconds with literal bounds and seven nested loops. On q7 the year interval overlaps all 176 store-sales groups and both forms made the same 4,864 object requests in each pair.
+
+The following pairs use the same loop-discouraging setting, one execution per cell. A redundant literal can still change join order or the build side. Raw physical plans allow checking those differences before attributing a change to the reader.
+
+| Query | Original s / requests / MB | Exact bound s / requests / MB | PG typed result |
+|---|---:|---:|---|
+| q35 | 2.148 s / 959 / 27.87 | 0.176 s / 119 / 3.04 | match |
+| q95 | 0.992 s / 675 / 15.79 | 0.922 s / 633 / 14.57 | match |
+| q28 | 4.350 s / 3,691 / 57.10 | 2.387 s / 3,128 / 44.00 | match |
+| q7 | 5.732 s / 4,864 / 61.60 | 4.534 s / 4,864 / 61.60 | match |
+
+Keep an early runtime bound as an executor-to-reader contract when it is complete and authorized. For a planner-visible estimate of its benefit, distinguish row groups or bytes avoided from selectivity already accounted for by the exact join. Counting the same restriction twice can make a repeated remote inner path look cheap. Examine the build delay, alternative order and avoided scans together.
+
+Across the 63 replay statements, the PG baseline and original DuckDB execution have 30 identical typed multiset digests, 20 different and 13 incomplete comparisons. The different results are q2, q7, q9, q13, q19, q22, q23, q29, q30, q31, q34, q39, q42, q43, q51, q52, q63, q79, q82, q89. PG pruning off/on comparison found 0 different digests (52 comparable pairs). Completeness requires a row count and a canonical SHA-256 of sorted, typed rows with multiplicity. This also compares empty results. Order-sensitive ties and correctness on other data require separate checks. Treat PostgreSQL numeric and SQL semantics as authoritative for the PostgreSQL path. Compare DuckDB performance only for a result-matched arm. Dialect-adjusted SQL, alternative plans and timeouts have separate labels.
+
+## Measurement and planner contracts
+
+The replay used PostgreSQL 20devel with the research reader, DuckDB 1.4.4 with one thread, 24 pinned Iceberg v2 tables exported from an independently generated SF1 database, one Snappy Parquet file per table, and a target of 16,384 rows per group. Both engines read the same data through a signed loopback object service. PostgreSQL resolves immutable pins through REST. DuckDB starts at the pinned metadata. The harness disables reader caches, uses AUTO windows, one file-open slot, 64 MB PostgreSQL work memory, no JIT or gather workers, and a 512 MB DuckDB memory limit. It enables reader telemetry and checks successful PostgreSQL origin GETs and bytes against the independent wire recorder. Reader counters exclude HEAD. Archive wire counters distinguish HEAD, whole GET, range GET and catalog traffic. Timeouts preserve wire observations and omit completion telemetry.
+
+Use `plans/queryN.json` in the archive for original DuckDB EXPLAIN and all four PostgreSQL plans. The PostgreSQL baseline (`off`) enables aggregate pull-up and usual join methods and disables join-key pruning. `on` enables that pruning, `no_pullup` disables the logical rewrite, and `no_nest` discourages nested loops. The latter controls each start at the baseline. The archive also contains per-wave run manifests, source and pin hashes, query SQL hashes, PostgreSQL ANALYZE plans for targeted controls, the replay driver and raw JSONL attempts with per-table wire and nested per-scan events. To validate the CSV ranks, query identities, full matrix, cost counters and receipt counts, run the archived `check.py /path/to/checkout`. To inspect a plan, run `unzip -p explain-and-runtime.zip plans/query98.json`. To reproduce a wave, pass its query IDs, arms, cap, matching database and installed PostgreSQL prefix to the archived `replay.py --help` interface from this checkout.
+
+Keep legality, costing and read execution independently testable. PostgreSQL owns equivalence proofs, security barriers, row visibility, snapshot/parameter lifetimes and final result semantics. Where PG can enumerate an equivalent path, supply costs for first access, rescans, materializing a build, spill, projection and conservative overlap. Calibrate with scan invocation and row-count errors. Use the same portable Anvai Lake reader decision for Iceberg file/group selection and range scheduling in FDW, managed published reads, embedded Python and ProximaDB. Managed-overlay parity, concurrent budgets and external-engine bindings need their own tests. These FDW measurements qualify no production override or SF10 threshold. [Shared kernel selection contract](02d-embedded-published-reader.md#physical-tile-selection) · [Query telemetry and implementation gates](../21-cache-performance-plan.md)
+
+For training, attach the plan fingerprint, join type, estimated and actual rows per invocation, loops, build readiness, groups examined/pruned, separate request kinds, wire bytes, spill, elapsed time, completion and typed-result disposition to the measured action. Keep stable numeric dimensions in typed fields and version-specific operator or per-scan details in the nested event. Mark canceled latency right-censored and spend as observed-to-cancel. Exclude mismatched results from performance rewards. Train and validate across layouts, scales and query families with held-out pins. A file number or benchmark literal must never select a kernel or a PostgreSQL rewrite.

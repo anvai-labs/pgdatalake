@@ -16,6 +16,14 @@ Evidence: dataserver3 SF1 A/B receipts below (branch `feat/origin-stats`
 
 ## 1. Context and evidence
 
+### Full-suite planner and reader evidence
+
+Use the SF1 hotspot review when choosing between a subquery rewrite, a
+physical join alternative and a reader-side pruning change. It includes
+per-cohort latency, request and byte ranks, censored spend, paired PostgreSQL
+and DuckDB EXPLAINs, and controlled PostgreSQL executions.
+[Ranked TPC-DS planner decisions](modules/08c-tpcds-hotspots.md)
+
 ### q35 plan attribution
 
 The SF1 cross-rig comparison measured 53,727 completed range GETs at a
@@ -1409,12 +1417,14 @@ query; storage-operation counters attributed per statement; runs on
 ds3-local (loopback Garage), 3 parallel workers, statement_timeout
 caps.
 
-### 15.1 The 4 DNFs (documented findings, not bugs)
+### 15.1 Four one-hour timeouts
 
-q14, q15, q76, q89 — DNF at 3600s caps. Heavy multi-join; do not
-complete at SF1 with this fixture's data distribution. Compute/join-
-bound (fetch volume small) — the I/O levers (C.2/D) do not apply;
-remediation is a join-shape/parallelism lane (separate slice).
+q14, q15, q76 and q89 reached the 3,600-second cap in the documented
+qualification. A separate broad AUTO arm recorded substantial object
+traffic before cancellation for each of these statements. Distinguishing
+repeated reads from join CPU requires a matched execution and wire
+counters. The later pinned SF1 replay measures the effect of changing the
+physical join plan. [Timeout spend and join controls](modules/08c-tpcds-hotspots.md)
 
 ### 15.2 Heavy-query leaderboard (fetch-bound, slice C.2 targets)
 
