@@ -85,6 +85,9 @@ selected IDs recorded. Run each scale independently, rotate the order of
 `off`, `auto` and `budgeted` over repeated trials, and apply the same
 statement cap to every arm. The fixture uses one backend at a time with
 cache and parallel file opens off. Each execution gets its own recorders.
+Use `--modes auto budgeted` for an incremental diagnostic if the baseline
+is censored and both growth candidates need a longer equal cap. Give a
+single-mode retry a distinct `--out` path to retain the original attempt.
 
 The receipt includes table UUIDs, snapshot IDs, attested catalog metadata
 pointers, original SQL hashes, a plain EXPLAIN, typed result digests and
@@ -109,8 +112,10 @@ Compare the exact SQL and pinned inputs to independent native PostgreSQL
 results. The built-in Lakekeeper references cover SF1 q22 and SF10 q35.
 Supply a `--native-references` directory with completed per-query references
 in the same format as the [checked-in audit](fixtures/tpcds-hotspots/result-audit/)
-to extend coverage. Keep missing or mismatched reference bindings and parity
-between window modes visible as separate statuses.
+to extend coverage. The reference must bind each input named by the plan or
+attested at execution. A foreign scan whose input EXPLAIN cannot identify
+keeps the comparison at arm parity. Keep missing or mismatched reference
+bindings and parity between window modes visible as separate statuses.
 
 Qualify `budgeted` against the shipped `off` baseline and quantify its
 incremental effect against `auto`. For the eligible object-store cohort,
@@ -124,3 +129,58 @@ grants at the existing per-file gate. Unknown scope and ineligible geometry
 start with the ordinary reader.
 [Cohort selection](08d-join-cardinality.md#historical-lan-rankings-and-qualification) ·
 [Provider request pricing](08b-io-cost.md#provider-pricing-catalog-and-lifecycle)
+
+#### Signed LAN diagnostic on SF1 and SF10
+
+The `f3c874a965e` release build ran q9 and q28 from the ranked cohort, plus
+q1 and q35 controls, against pinned Lakekeeper and Garage inputs. Each
+query and mode had three trials at a 30-second cap. Cells show median
+completion seconds and object requests for three completing trials.
+[Plans, raw query events, wire counts and native comparisons](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
+
+| Scale and query | `off` | `auto` | `budgeted` |
+|---|---:|---:|---:|
+| SF1 q1 | 3.06 s / 187 | 1.22 s / 68 | 1.22 s / 68 |
+| SF1 q9 | Censored | 16.35 s / 977 | 16.29 s / 977 |
+| SF1 q28 | Censored | 26.29 s / 1,663 | 13.65 s / 550 |
+| SF1 q35 | 14.03 s / 910 | 5.63 s / 278 | 5.68 s / 278 |
+| SF10 q1 | 19.27 s / 1,355 | 5.70 s / 207 | 5.72 s / 207 |
+| SF10 q9 | Censored | Censored | Censored |
+| SF10 q28 | Censored | Censored | Censored |
+| SF10 q35 | Censored | Censored | Censored |
+
+SF1 q28 had scans with five and six projected fields. `budgeted` reduced
+the completed `auto` request count by 67% and median latency by 48%. The
+change was in range GETs (1,626 to 513). The 17 whole GETs and 20 HEADs were
+constant, and object bodies fell from 37.41 MB to 35.78 MB. At the bundled
+US East S3 Standard gateway tariff, the same completed request mix would
+project $665.20 to $220.00 per million executions in API charges. This
+prices the observed operations under that profile. The LAN emulator has no
+AWS request bill. SF10 q1 cut requests by 85% with the narrow growth path.
+Its object bytes stayed near 24.9 MB, and `budgeted` shared `auto`'s request
+counts. Compare the wider continuation against `auto` inside the physical
+scan. Use projected leaves and continuation alongside query-level latency
+rank to identify eligible scans.
+
+The separate SF10 q28 diagnostic used a 240-second cap. The first
+`budgeted` attempt returned connection error `08000` before making an object
+request. Its retry at the same pins completed in 123.58 seconds with 4,345
+requests and 390.69 MB. `auto` reached the cap after 15,075 requests and
+361.56 MB of observed body data. The AUTO totals cover the measured prefix.
+The retry's typed result matches native PostgreSQL run against independently
+materialized heaps at the same pins. The retry supplies one completing
+sample. Full AUTO latency, requests and bytes remain unknown.
+
+Every completed arm's scoped request telemetry matched the signed recorder.
+The completed SF1 q9, q28 and q35 runs matched native PostgreSQL. SF10 q1
+matched across modes and its independent heap oracle reached the 180-second
+cap. Cover the full ranked cohort and shared resource limits before a
+default change. The tested SF10 namespace also needs `inventory`,
+`promotion` and `ship_mode` for queries that reference those tables.
+
+The q9 plan contains 15 aggregate InitPlans over one fact relation. The
+completed SF1 arms used 977 requests in both growth modes. Test shared
+fact access or conditional aggregation for these plans. Compare a single
+admitted projection against a count-first path that reads only the chosen
+measure columns. Retain exact PostgreSQL numeric behavior and prove when
+aggregates may be evaluated before the original CASE branch is chosen.

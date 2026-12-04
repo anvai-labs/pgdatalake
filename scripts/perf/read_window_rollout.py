@@ -410,8 +410,8 @@ def compare_telemetry(result):
     return "different"
 
 
-def summarize(runs, pairs):
-    required = {(pair, mode) for pair in range(1, pairs + 1) for mode in MODES}
+def summarize(runs, pairs, modes=MODES):
+    required = {(pair, mode) for pair in range(1, pairs + 1) for mode in modes}
     if (
         {(run["pair"], run["mode"]) for run in runs} != required
         or len(runs) != len(required)
@@ -423,7 +423,7 @@ def summarize(runs, pairs):
     if len(answers) != 1 or ("result_mismatch" in native):
         return {"status": "result_mismatch"}
     summary = {}
-    for mode in MODES:
+    for mode in modes:
         group = [run for run in runs if run["mode"] == mode]
         first_rows = [run["first_row_seconds"] for run in group]
         summary[mode] = {
@@ -440,20 +440,34 @@ def summarize(runs, pairs):
             },
             "median_body_bytes": median(run["object_body_bytes"] for run in group),
         }
+    status = "native_match" if native == {"matched"} else "arm_match"
+    if len(modes) == 1:
+        status = "single_mode"
     return {
-        "status": "native_match" if native == {"matched"} else "arm_match",
+        "status": status,
         "native_comparison": sorted(native),
         "modes": summary,
     }
 
 
-def compare_native(result, reference):
+def planned_catalog_routes(plan, tables):
+    if plan["Node Type"] == "Foreign Scan":
+        name = plan.get("Relation Name")
+        yield tables[name]["catalog_route"] if name in tables else None
+    for child in plan.get("Plans", ()):
+        yield from planned_catalog_routes(child, tables)
+
+
+def compare_native(result, reference, planned_routes):
     if result["status"] != "ok":
         return "incomplete_run"
     if reference["status"] != "matched_binding":
         return reference["status"]
-    if set(result["catalog_attested_routes"]) - set(reference["catalog_routes"]):
-        return "missing_observed_binding"
+    if None in planned_routes:
+        return "unresolved_planned_input"
+    required = set(result["catalog_attested_routes"]) | planned_routes
+    if required - set(reference["catalog_routes"]):
+        return "missing_input_binding"
     if (result["rows"], result["digest"]) != (reference["rows"], reference["digest"]):
         return "result_mismatch"
     return "matched"
@@ -493,14 +507,21 @@ def run(args, client, report, module):
                     checkpoint(args.out, report)
                     raise RuntimeError("EXPLAIN recorder did not drain")
                 if record["explain"]["status"] == "ok":
+                    planned_routes = set(
+                        planned_catalog_routes(
+                            record["explain"]["plan"][0]["Plan"], tables
+                        )
+                    )
+                    record["planned_catalog_routes"] = sorted(planned_routes - {None})
+                    record["planned_inputs_resolved"] = None not in planned_routes
                     for pair in range(args.repetitions):
-                        offset = pair % len(MODES)
-                        for mode in MODES[offset:] + MODES[:offset]:
+                        offset = pair % len(args.modes)
+                        for mode in args.modes[offset:] + args.modes[:offset]:
                             result = measure(
                                 args, connect, admin, client, tables, mode, statement
                             )
                             result["native_comparison"] = compare_native(
-                                result, reference
+                                result, reference, planned_routes
                             )
                             record["runs"].append(
                                 {"pair": pair + 1, "mode": mode, **result}
@@ -518,7 +539,9 @@ def run(args, client, report, module):
                             checkpoint(args.out, report)
                             if not result["recorder_drained"]:
                                 raise RuntimeError("query recorder did not drain")
-                record["summary"] = summarize(record["runs"], args.repetitions)
+                record["summary"] = summarize(
+                    record["runs"], args.repetitions, args.modes
+                )
                 checkpoint(args.out, report)
 
 
@@ -541,12 +564,15 @@ def main():
     parser.add_argument("--pg-prefix", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--queries", type=int, nargs="+")
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
     parser.add_argument("--native-references", type=Path, default=REFERENCES)
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=30)
     args = parser.parse_args()
     if args.repetitions < 1 or args.timeout < 1:
         parser.error("repetitions and timeout must be positive")
+    if len(args.modes) != len(set(args.modes)):
+        parser.error("select distinct modes")
     if not args.native_references.is_dir():
         parser.error("native reference directory does not exist")
     args.catalog_url = args.catalog_url.rstrip("/")
@@ -594,6 +620,7 @@ def main():
         "session_settings": SESSION_SETTINGS,
         "ranked_queries": ranked,
         "selected_queries": selected,
+        "selected_modes": args.modes,
         "full_ranked_cohort": set(ranked).issubset(selected),
         "queries": {},
     }

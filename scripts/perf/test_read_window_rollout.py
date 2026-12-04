@@ -11,6 +11,7 @@ from read_window_rollout import (
     RolloutOrigins,
     compare_native,
     compare_telemetry,
+    planned_catalog_routes,
     summarize,
 )
 from signed_scan_fixture import RecordedOrigins
@@ -122,6 +123,12 @@ class ReadWindowRolloutTest(unittest.TestCase):
             for mode in MODES
         ]
         self.assertEqual(summarize(runs[:-1], 1)["status"], "incomplete")
+        self.assertEqual(
+            summarize(runs[1:], 1, ("auto", "budgeted"))["status"], "arm_match"
+        )
+        self.assertEqual(
+            summarize(runs[-1:], 1, ("budgeted",))["status"], "single_mode"
+        )
         self.assertEqual(summarize(runs, 1)["status"], "arm_match")
         for run in runs:
             run["native_comparison"] = "matched"
@@ -142,6 +149,30 @@ class ReadWindowRolloutTest(unittest.TestCase):
             "digest": "result",
             "catalog_routes": ["/first"],
         }
-        self.assertEqual(compare_native(result, native), "missing_observed_binding")
+        self.assertEqual(compare_native(result, native, set()), "missing_input_binding")
         native["catalog_routes"].append("/second")
-        self.assertEqual(compare_native(result, native), "matched")
+        self.assertEqual(
+            compare_native(result, native, {"/planned"}), "missing_input_binding"
+        )
+        self.assertEqual(compare_native(result, native, set()), "matched")
+
+    def test_unnamed_foreign_scan_keeps_native_binding_unresolved(self):
+        plan = {
+            "Node Type": "Result",
+            "Plans": [
+                {"Node Type": "Foreign Scan", "Relation Name": "sales"},
+                {
+                    "Node Type": "Aggregate",
+                    "Plans": [{"Node Type": "Foreign Scan", "Lakehouse count": "on"}],
+                },
+            ],
+        }
+        routes = set(
+            planned_catalog_routes(plan, {"sales": {"catalog_route": "/sales"}})
+        )
+        self.assertEqual(routes, {None, "/sales"})
+        result = {"status": "ok", "catalog_attested_routes": ["/sales"]}
+        native = {"status": "matched_binding", "catalog_routes": ["/sales"]}
+        self.assertEqual(
+            compare_native(result, native, routes), "unresolved_planned_input"
+        )

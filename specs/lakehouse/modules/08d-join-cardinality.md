@@ -31,6 +31,7 @@ Individual regressions need an explicit decision and a retained conservative
 variant. For a latency-only candidate, keep the request and byte impact
 visible and evaluate it as a separate policy choice. Use alternating repetitions
 and run the wide suite after qualifying the pinned controls.
+[Signed SF1/SF10 read-window diagnostic](02e-read-window-policy.md#signed-lan-diagnostic-on-sf1-and-sf10)
 
 The measured overlap puts q4, q18, q24, q25 and q28 in the first latency and
 request cohort. q31 leads the byte ranking. q9 leads latency and ranks 16th
