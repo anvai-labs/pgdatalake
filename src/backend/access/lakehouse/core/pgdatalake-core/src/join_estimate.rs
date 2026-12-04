@@ -1,0 +1,133 @@
+//! Shadow cardinality for one strict integer equijoin. Hosts supply local
+//! fact statistics and every post-filter build key for the edge being studied.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+/// PostgreSQL ANALYZE targets allow up to 10,000 statistics entries.
+const MAX_STATS: usize = 10_001;
+/// A bounded diagnostic for small build domains, including their duplicates.
+pub const MAX_BUILD_KEYS: usize = 4096;
+
+#[derive(Deserialize)]
+pub struct IntegerJoinSample {
+    pub fact_rows: f64,
+    pub null_fraction: f64,
+    pub common_keys: Vec<i64>,
+    pub common_frequencies: Vec<f64>,
+    pub histogram: Vec<i64>,
+    pub build_keys: Vec<Option<i64>>,
+}
+
+impl IntegerJoinSample {
+    /// Estimate pairs using MCV probability mass and equal-depth histogram
+    /// bins. Non-MCV integer positions within a bin share its mass uniformly.
+    /// A missing estimate cannot certify empty output or exclude storage.
+    #[allow(clippy::cast_precision_loss)] // Interpolation is approximate. Subtract keys in i128 first.
+    #[must_use]
+    pub fn estimated_pairs(&self) -> Option<f64> {
+        let valid_fraction = |v: f64| (0.0..=1.0).contains(&v);
+        if !self.fact_rows.is_finite()
+            || self.fact_rows < 0.0
+            || !valid_fraction(self.null_fraction)
+            || self.common_keys.len() != self.common_frequencies.len()
+            || self.common_keys.len() > MAX_STATS
+            || self.histogram.len() > MAX_STATS
+            || self.build_keys.len() > MAX_BUILD_KEYS
+            || !self.histogram.windows(2).all(|w| w[0] < w[1])
+        {
+            return None;
+        }
+        let mut counts = BTreeMap::<i64, u32>::new();
+        for &key in self.build_keys.iter().flatten() {
+            *counts.entry(key).or_default() += 1;
+        }
+        let mut common = BTreeSet::new();
+        let mut mass = self.null_fraction;
+        let mut weighted = 0.0;
+        for (&key, &freq) in self.common_keys.iter().zip(&self.common_frequencies) {
+            if !valid_fraction(freq) || !common.insert(key) {
+                return None;
+            }
+            mass += freq;
+            weighted += freq * f64::from(counts.remove(&key).unwrap_or(0));
+        }
+        // pg_statistic stores fractions as float4. Allow their rounding error.
+        let tolerance = f64::from(f32::EPSILON) * 2.0;
+        if mass > 1.0 + tolerance {
+            return None;
+        }
+        let residual = (1.0 - mass).max(0.0);
+        if !counts.is_empty() {
+            // Even a sample composed entirely of MCVs cannot establish the
+            // frequency of an unseen key on another file of this snapshot.
+            if residual <= tolerance || self.histogram.len() < 2 {
+                return None;
+            }
+            let last = *self.histogram.last()?;
+            if *counts.first_key_value()?.0 < self.histogram[0]
+                || *counts.last_key_value()?.0 > last
+            {
+                // Sample endpoints cannot prove the tails are empty.
+                return None;
+            }
+            let bin_mass = residual / (self.histogram.len() - 1) as f64;
+            for pair in self.histogram.windows(2) {
+                // Assign a shared boundary to the later bin; include the final endpoint.
+                let lo = pair[0];
+                let hi = if pair[1] == last { last } else { pair[1] - 1 };
+                let occurrences: u32 = counts.range(lo..=hi).map(|(_, count)| *count).sum();
+                if occurrences == 0 {
+                    continue;
+                }
+                let slots =
+                    i128::from(hi) - i128::from(lo) + 1 - common.range(lo..=hi).count() as i128;
+                debug_assert!(slots > 0);
+                weighted += bin_mass * f64::from(occurrences) / slots as f64;
+            }
+        }
+        let estimate = weighted * self.fact_rows;
+        estimate.is_finite().then_some(estimate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(keys: &[Option<i64>]) -> IntegerJoinSample {
+        IntegerJoinSample {
+            fact_rows: 1000.0,
+            null_fraction: 0.1,
+            common_keys: vec![2],
+            common_frequencies: vec![0.3],
+            histogram: vec![0, 4, 7],
+            build_keys: keys.to_vec(),
+        }
+    }
+
+    #[test]
+    fn accounts_for_duplicates_nulls_and_common_keys_inside_bins() {
+        let mixed = sample(&[Some(0), Some(2), Some(2), Some(4), None]);
+        assert!((mixed.estimated_pairs().unwrap() - 775.0).abs() < 1e-8);
+        assert_eq!(sample(&[None]).estimated_pairs(), Some(0.0));
+    }
+
+    #[test]
+    fn declines_unknown_residuals_and_handles_extreme_bounds() {
+        assert_eq!(sample(&[Some(8)]).estimated_pairs(), None);
+        let mut s = sample(&[Some(2)]);
+        s.histogram.clear();
+        assert_eq!(s.estimated_pairs(), Some(300.0));
+        s.build_keys = vec![Some(1)];
+        assert_eq!(s.estimated_pairs(), None);
+        s.histogram = vec![i64::MIN, i64::MAX];
+        assert!(s.estimated_pairs().unwrap() > 0.0);
+        s.common_frequencies[0] = 0.9;
+        assert_eq!(s.estimated_pairs(), None);
+        s.common_frequencies[0] = 0.3;
+        s.histogram = vec![1, 1];
+        assert_eq!(s.estimated_pairs(), None);
+    }
+}

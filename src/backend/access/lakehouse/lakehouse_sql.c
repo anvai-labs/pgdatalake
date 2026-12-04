@@ -17,6 +17,7 @@
 
 #include "fmgr.h"
 #include "funcapi.h"
+#include "access/detoast.h"
 #include "access/htup_details.h"
 #include "pg_datalake_core.h"
 #include "utils/builtins.h"
@@ -38,6 +39,45 @@ pg_lakehouse_version(PG_FUNCTION_ARGS)
 	const char *core_version = pg_datalake_core_version();
 
 	PG_RETURN_TEXT_P(cstring_to_text(core_version));
+}
+
+/* Bounded, operator-invoked shadow diagnostic. No SPI or planner hooks. */
+PG_FUNCTION_INFO_V1(pg_lakehouse_shadow_integer_join);
+
+Datum
+pg_lakehouse_shadow_integer_join(PG_FUNCTION_ARGS)
+{
+	double		estimate;
+
+	if (toast_raw_datum_size(PG_GETARG_DATUM(0)) > 1024 * 1024)
+		PG_RETURN_NULL();
+	estimate = pg_datalake_shadow_integer_join(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	if (estimate < 0)
+		PG_RETURN_NULL();
+	PG_RETURN_FLOAT8(estimate);
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_shadow_full_pass);
+
+Datum
+pg_lakehouse_shadow_full_pass(PG_FUNCTION_ARGS)
+{
+	FullPassEstimate estimate;
+	TupleDesc	tupdesc;
+	Datum		values[3];
+	bool		nulls[3] = {false};
+
+	if (toast_raw_datum_size(PG_GETARG_DATUM(0)) > 1024 * 1024)
+		PG_RETURN_NULL();
+	estimate = pg_datalake_shadow_full_pass(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	if (estimate.matching_samples == 0)
+		PG_RETURN_NULL();
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "expected a composite full-pass estimate");
+	values[0] = Int32GetDatum(estimate.matching_samples);
+	values[1] = Int64GetDatum(estimate.logical_requests);
+	values[2] = Int64GetDatum(estimate.body_bytes);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
 /*

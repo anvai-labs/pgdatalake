@@ -16,6 +16,165 @@ Evidence: dataserver3 SF1 A/B receipts below (branch `feat/origin-stats`
 
 ## 1. Context and evidence
 
+### Full-suite planner and reader evidence
+
+Use the SF1 hotspot review when choosing between a subquery rewrite, a
+physical join alternative and a reader-side pruning change. It includes
+per-cohort latency, request and byte ranks, censored spend, paired PostgreSQL
+and DuckDB EXPLAINs, and controlled PostgreSQL executions.
+[Ranked TPC-DS planner decisions](modules/08c-tpcds-hotspots.md)
+
+### q35 plan attribution
+
+The SF1 cross-rig comparison measured 53,727 completed range GETs at a
+2,400 s timeout on `0c1c4157cfd` and 1,944 GETs on the
+`2773933c05a` reference. Both revisions contain #128. The original
+plans placed the correlated aggregate at the sales/item join. The ds3
+plan applied the date restriction first. The local plan applied it later,
+allowing more candidates to reach the SubPlan. The local foreign tables
+lacked column statistics. On the pg_duckdb arm the two placements had
+689 and 17 candidate rows respectively. The timed-out arm supplied a
+partial I/O count.
+
+Forcing date-first order on the newer binary reproduced the reference's
+1,944 GETs, 150,516,417 bytes and 111 HEADs. The inner scan ran 17 times
+with zero block-cache hits. This control attributes the observed
+amplification to plan placement. The grouped rewrite addresses the
+correlated work in the PostgreSQL extension and the per-handle cache
+authorization contract still governs every remote open. Record full
+EXPLAIN, actual loops, effective settings, pins and I/O before comparing
+reader versions. [Planner result](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) ·
+[ds3 sweep receipt](modules/fixtures/ds3-growth-arms-receipts.json) ·
+[Independent physical range policy](modules/02c-parquet-range-delivery.md#bounded-range-overlap)
+
+### Published reader join pruning and event evidence
+
+The opt-in executor adapter learned the date-key interval from the completed
+hash build on the unchanged q35 SQL. All 16 timed executions returned
+`16752.74` at the same three snapshot pins as the literal-bound control.
+
+| Host | Paired runs | Ordinary median | Join-bound median | Object GET + HEAD | Object MB (decimal) |
+|---|---:|---:|---:|---:|---:|
+| PostgreSQL fork | 5 | 2.053 s | 1.061 s | 1,544 → 885 | 29.23 → 16.52 |
+| Stock PG19 | 3 | 1.878 s | 1.021 s | 1,544 → 885 | 29.23 → 16.52 |
+
+In the fork both sales scans had 91 non-NULL build keys. One completed
+before first probe demand and skipped 132 of 145 sales groups. PostgreSQL
+prefetched the other alias. Its open file read all 145 groups. The aggregate
+308 examined groups includes both aliases and the dimensions. Pruned groups
+rose from 6 to 138. Each run had five separate catalog GETs. The 880 optimized
+object GETs plus five HEADs reconcile with the signed wire. A complete-build
+scheduling alternative still needs startup, early-stop and visibility gates.
+
+The same execution events fed the training-layout test. On 20,000 replayed
+rows, median aggregation time was 5.21 ms for fixed columns and 135.76 ms
+for the same paths extracted from JSONB. Inserting the serialized events
+into temporary heaps took 913.60 ms with the six stored features and
+844.24 ms with JSONB alone. One repeated three-feature scan recovered the
+incremental insertion cost on this sample. Both heaps occupied 23,445,504
+bytes here. Event size, TOAST compression, page packing and indexes affect
+storage on other workloads. The test excludes WAL, indexes, replication,
+model fitting and production concurrency.
+[Paired samples and event](modules/fixtures/reader-geometry-telemetry.json) ·
+[Training contract](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+### q35 wire and operator comparison with DuckDB
+
+The signed loopback test used the same Iceberg v2 pins `9007199254741221`
+through `9007199254741223` and the same three projected TPC-DS SF1 files on
+both engines. Each table has one Snappy Parquet data file and no active
+deletes. The sales file has 1,441,548 rows and 145 row groups. All timed
+runs returned the same exact decimal `16752.74`. PostgreSQL used the #143
+fork package, one backend, 64 MiB `work_mem`, and AUTO growth where stated.
+DuckDB 1.4.4 used an explicit Iceberg metadata path and snapshot ID and a
+64 MiB connection memory limit. PostgreSQL resolved the pins through REST.
+Read-side caches were disabled in both engines. The two memory controls
+have different scopes. The parallel and provider results below apply to
+this loopback fixture. [Fixture and measurement receipt](modules/fixtures/q35-duckdb-comparison.json)
+
+Five timings per arm, with alternating order. The recorder counts object
+HTTP attempts and successful response body bytes. Each PostgreSQL query
+also issued five catalog GETs. DuckDB's direct binding made nine object
+requests per connection before query timing. At the S3 Standard rate of
+$0.0004 per 1,000 GET/HEAD requests the last column estimates request
+charges. Compute, transfer, catalog and storage costs are separate.
+[AWS S3 pricing](https://aws.amazon.com/s3/pricing/)
+
+| Arm | Median seconds | Object requests | Object MB | Estimated USD per million queries |
+|---|---:|---:|---:|---:|
+| PostgreSQL correlated | 18.948 | 23,566 | 253.86 | 9,426.40 |
+| PostgreSQL grouped | 2.353 | 2,718 | 29.23 | 1,087.20 |
+| PostgreSQL grouped, AUTO | 1.759 | 1,544 | 29.23 | 617.60 |
+| DuckDB, one thread | 0.064 | 89 | 3.08 | 35.60 |
+| DuckDB, four threads | 0.075 | 89 | 3.08 | 35.60 |
+| DuckDB, one thread, Parquet prefetch disabled | 0.056 | 48 | 14.50 | 19.20 |
+
+With 2 ms of added delay per data-file request, three samples per arm gave
+4.969 s for PostgreSQL grouped AUTO, 0.207 s for DuckDB with one thread,
+and 0.170 s with four threads. Request counts and byte totals stayed the
+same. The prefetch-off arm was measured on the original loopback, where
+a 4.7× increase in bytes accompanied fewer requests and lower latency.
+Keep request price, transferred bytes and latency as independent inputs to
+the policy. Thread width also needs its own first-row and memory guard.
+
+**Geometry.** PostgreSQL grouped AUTO touched all 145 sales row groups in
+two scans. Its median sales range was 8 KiB. DuckDB's default path touched
+13 groups with a 42 KiB median. Of its 42 sales ranges, 26 touched at least
+two projected columns in one group. Disabling DuckDB's `join_filter_pushdown`
+restored all 145 groups and raised the median from 0.066 to 0.242 s, object
+requests from 89 to 337, and object bytes from 3.08 to 29.27 MB. Its
+294 sales ranges included 290 touching multiple columns. That control
+isolates selection from range sizing without changing the fixture.
+[DuckDB correlated-subquery planning](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
+
+A separate PostgreSQL control applied the exact date-key bounds from the
+pinned dimension to both sales references. Every PostgreSQL arm in this
+control used `enable_nestloop=off`. The ordinary grouped AUTO control took
+1.748 s and 1,544 object requests. The bounded arm took 0.198 s and 226
+requests with 3.81 MB, touching the same 13 sales groups seen by DuckDB.
+That is an estimated $90.40 per million queries at the stated API tariff.
+Adding the pinned item-key min and max kept all request and byte totals
+identical. Both literal-bound controls retained the grouped plan and exact
+result. The date bounds demonstrate existing Parquet pruning on a proven
+predicate. Production still needs a safe way to derive and deliver that
+predicate during execution.
+
+**Operator and kernel attribution.** DuckDB's profile shows a delimiter
+join, hash groups and narrowed Iceberg scan outputs. PostgreSQL's grouped
+plan forms the AVG once and emits both full sales scans through the FDW
+batch ABI. The Rust reader prunes from exact footer bounds and pulls typed
+batches. The FDW forms one heap tuple per selected row before ordinary
+PostgreSQL joins and aggregation. In the diagnostic AUTO run, range headers
+accounted for 727 ms inside 1,107 ms of inclusive batch time. Slot filling
+accounted for 414 ms across 2,969,241 row slots. With the exact date bound,
+the control measured 93 ms in range headers, 129 ms inclusive batch time,
+and 17 ms filling 170,461 slots. These phase measurements are single
+observations. Inclusive phases overlap. The receipts do not attribute time
+to specific instructions, SIMD kernels or the FFI crossing.
+[Reader pruning](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs) ·
+[Batch-to-slot path](../../src/backend/access/lakehouse/fdw_exec.c)
+
+The next test should derive a complete bound within the statement and use
+it before scheduling fact files or row groups. Preserve the join and SQL
+residual as the exact checks. Once the scan covers the same groups as the
+control, compare exact demand against bounded column-chunk range unions
+and measure slot and decode work with object requests held fixed. Keep
+full-coverage q9 as the control for row materialization. [Implementation gates](modules/02c-parquet-range-delivery.md#r5-prune-with-a-complete-join-key-bound)
+
+**Implication for tile selection.** The paired PG control leaves about
+1.550 s of completion-time headroom for deriving and delivering the date
+bound on this fixture. It saved 1,318 object requests and 25.42 MB of
+object responses. A production path must pay its incremental build cost
+from those savings. The item bound bought no further I/O reduction, so
+score additional bounds on their marginal coverage. For delivery, DuckDB's
+prefetch-off arm saved 41 requests while transferring 11.42 MB more. Its
+wire ranges touched 66 sales groups compared with 13 in the default arm.
+Distinguish decoder-selected groups from groups overlapped by wire ranges
+when comparing delivery policies. The kernel should choose from feasible
+variants for the observed layout, demand and resource grant. The SF1
+receipt supplies a diagnostic control for that decision.
+[Kernel decision contract](modules/02d-embedded-published-reader.md#physical-tile-selection) · [Measurement receipt](modules/fixtures/q35-duckdb-comparison.json)
+
 ### 1.1 What the q1–q10 executions showed
 
 All receipts from dataserver3 (32c Xeon E5-2630L v3, 30Gi, rotational
@@ -1258,12 +1417,14 @@ query; storage-operation counters attributed per statement; runs on
 ds3-local (loopback Garage), 3 parallel workers, statement_timeout
 caps.
 
-### 15.1 The 4 DNFs (documented findings, not bugs)
+### 15.1 Four one-hour timeouts
 
-q14, q15, q76, q89 — DNF at 3600s caps. Heavy multi-join; do not
-complete at SF1 with this fixture's data distribution. Compute/join-
-bound (fetch volume small) — the I/O levers (C.2/D) do not apply;
-remediation is a join-shape/parallelism lane (separate slice).
+q14, q15, q76 and q89 reached the 3,600-second cap in the documented
+qualification. A separate broad AUTO arm recorded substantial object
+traffic before cancellation for each of these statements. Distinguishing
+repeated reads from join CPU requires a matched execution and wire
+counters. The later pinned SF1 replay measures the effect of changing the
+physical join plan. [Timeout spend and join controls](modules/08c-tpcds-hotspots.md)
 
 ### 15.2 Heavy-query leaderboard (fetch-bound, slice C.2 targets)
 

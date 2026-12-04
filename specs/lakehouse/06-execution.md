@@ -15,6 +15,13 @@ SQL query
       evaluate residual quals in PostgreSQL
 ```
 
+For the proposed runtime join-bound path, the extension admits a legal join
+and exposes the complete build on execution demand. The Anvai Lake kernel
+derives the bound, prunes the probe, and schedules reads for surviving groups.
+The same contract applies to an FDW pin, the published arm of a certified
+managed cut, or an embedded scan. PostgreSQL retains the exact join, visibility
+checks and residuals. [Kernel and host responsibilities](modules/02d-embedded-published-reader.md#physical-tile-selection)
+
 **Never trust, always re-check**: any predicate handed to the core (metrics/
 row-group pruning) is re-evaluated on returned rows.
 
@@ -214,7 +221,13 @@ consumers.)*
 
 ## 5. Parallelism & EXPLAIN
 
-Stock and fork FDW scans run serially. One backend resolves the snapshot
+One PostgreSQL backend drives the scan cursor. Stock and fork FDWs can
+overlap Parquet file opens within an authorized tile. The fork TableAM uses
+the same limit and opener for a managed cut's selected base. Local overlay
+rows stay with the backend that owns the statement snapshot.
+[File-open limits and observability](modules/02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections)
+
+One backend resolves the FDW snapshot
 and reuses its task list for the statement. A ref-movement test appends
 after the catalog response has been captured for a table with an existing
 snapshot and one awaiting its first snapshot. Each scan keeps the exact

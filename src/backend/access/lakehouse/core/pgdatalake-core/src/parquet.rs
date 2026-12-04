@@ -8,10 +8,12 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as StdRead};
@@ -180,6 +182,30 @@ impl RangedReader {
         };
         read_profile::add_parquet_range(path, len);
         Ok(bytes)
+    }
+
+    fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
+        if let Some(error) = self.ahead.storage_failure.get() {
+            return Err(error.clone());
+        }
+        self.io
+            .read(futures_util::future::try_join_all(ranges.iter().map(
+                |range| async {
+                    let len = range.end - range.start;
+                    let data = self
+                        .cache
+                        .get_range_async(&self.io, "", &self.key, range.start, len)
+                        .await?;
+                    if data.len() as u64 != len {
+                        return Err(StorageError::Decode("short Parquet object range".into()));
+                    }
+                    read_profile::add_parquet_range(ParquetRangePath::Coalesced, len);
+                    Ok(Bytes::from(data))
+                },
+            )))
+            .inspect_err(|error| {
+                let _ = self.ahead.storage_failure.set(error.clone());
+            })
     }
 
     fn finish_read<T>(
@@ -791,12 +817,15 @@ impl RowFilter {
             // quals.
             _ => return true,
         };
+        let Some(ord) = ord else {
+            return true;
+        };
         match self {
-            RowFilter::Eq { .. } => ord == Some(Equal),
-            RowFilter::Lt { .. } => ord == Some(Less),
-            RowFilter::Le { .. } => ord != Some(Greater),
-            RowFilter::Gt { .. } => ord == Some(Greater),
-            RowFilter::Ge { .. } => ord != Some(Less),
+            RowFilter::Eq { .. } => ord == Equal,
+            RowFilter::Lt { .. } => ord == Less,
+            RowFilter::Le { .. } => ord != Greater,
+            RowFilter::Gt { .. } => ord == Greater,
+            RowFilter::Ge { .. } => ord != Less,
         }
     }
 }
@@ -832,6 +861,7 @@ impl RowFilterSet {
         use crate::scan::ScanPredicate as P;
 
         match pred {
+            P::PruningOnly(_) => {}
             P::And(v) => {
                 for sub in v {
                     self.compile_into(sub, projection);
@@ -853,9 +883,7 @@ impl RowFilterSet {
         let Some(val) = rg_json_val(value) else {
             return;
         };
-        // literal kind: numeric literals ride Int64 (dates/timestamps are
-        // pushed as epoch days/micros by TranslateQual) or Float64 for
-        // fractions; strings ride Text; bools ride Bool
+        // JSON integers and fractions select distinct numeric batch kinds.
         let mk = |kind: BatchKind| match op {
             "eq" => RowFilter::Eq {
                 kind,
@@ -927,15 +955,10 @@ enum RgVal {
 /// Could ANY value in [min, max] satisfy `op: value`?
 fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Option<bool> {
     use std::cmp::Ordering;
-    // cross-kind compares widen Int to Float (exact for |i64| < 2^53,
-    // i.e. all SF-scale data — the intended widening; no From impl exists
-    // so the cast stays, clippy-allowed)
-    #[allow(clippy::cast_precision_loss)]
+    // A mixed integer/float comparison can lose precision above 2^53.
     let ord = |a: &RgVal, b: &RgVal| -> Option<std::cmp::Ordering> {
         match (a, b) {
             (RgVal::I(x), RgVal::I(y)) => Some(x.cmp(y)),
-            (RgVal::I(x), RgVal::F(y)) => (*x as f64).partial_cmp(y),
-            (RgVal::F(x), RgVal::I(y)) => x.partial_cmp(&(*y as f64)),
             (RgVal::F(x), RgVal::F(y)) => x.partial_cmp(y),
             (RgVal::S(x), RgVal::S(y)) => Some(x.cmp(y)),
             (RgVal::B(x), RgVal::B(y)) => Some(x.cmp(y)),
@@ -949,7 +972,7 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
         }
         "lt" => Some(ord(min, v)? == Ordering::Less),
         "le" => Some(ord(min, v)? != Ordering::Greater),
-        "gt" => Some(ord(max, v)? == Ordering::Less),
+        "gt" => Some(ord(max, v)? == Ordering::Greater),
         "ge" => Some(ord(v, max)? != Ordering::Greater),
         _ => None,
     }
@@ -1053,6 +1076,7 @@ fn rg_pred_truth(
 ) -> RgTruth {
     use crate::scan::ScanPredicate as P;
     match pred {
+        P::PruningOnly(inner) => rg_pred_truth(inner, rg, names),
         P::And(v) => {
             let mut t = RgTruth::Match;
             for p in v {
@@ -1217,6 +1241,7 @@ pub struct ParquetRows {
     /// predicate kept everything, stats were absent, or the schema is not
     /// flat 1:1)
     pub(crate) row_groups_pruned: usize,
+    pub(crate) row_groups_total: usize,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilterSet>,
     num_rows_in_current: usize,
@@ -1253,6 +1278,7 @@ impl ParquetRows {
             column_indices: vec![0],
             projection_len: 1,
             row_groups_pruned: 0,
+            row_groups_total: 0,
             row_filter: None,
             num_rows_in_current: 0,
             batch_start_abs: 0,
@@ -1308,6 +1334,34 @@ impl ParquetRows {
         )
     }
 
+    pub(crate) fn open_with_footer(
+        footer: crate::read_parallel::PreparedFooter,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<Self, StorageError> {
+        let mut reader = ParquetMetaDataReader::new();
+        reader
+            .try_parse_sized(&footer.bytes, footer.file_len)
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        let metadata = reader
+            .finish()
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+        let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), options)
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        let ranged = RangedReader::new(
+            &footer.io,
+            crate::cache::global(),
+            &footer.key,
+            footer.file_len,
+        );
+        drop(footer);
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
+        Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
+    }
+
     fn open_internal(
         io: &StorageIo,
         key: &str,
@@ -1331,6 +1385,19 @@ impl ParquetRows {
             ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
             "parquet open",
         )?;
+        Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
+    }
+
+    fn open_projected(
+        ranged: RangedReader,
+        builder: ParquetRecordBatchReaderBuilder<RangedReader>,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<Self, StorageError> {
+        let file_len = ranged.len;
+        let io = &ranged.io;
         let last_position = deletes
             .deletion_vector
             .as_ref()
@@ -1423,7 +1490,8 @@ impl ParquetRows {
         if growth == ReadWindowGrowth::On {
             let _ = ranged.ahead.growth.set(());
         }
-        let coalescing_projection = io.read_coalescing.then(|| proj_mask.clone());
+        let coalescing_projection =
+            (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
         let builder = builder.with_projection(proj_mask);
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
@@ -1432,6 +1500,8 @@ impl ParquetRows {
         // re-checks every surviving row locally anyway (never-trust law).
         // Flat 1:1 schemas only: stats are keyed by leaf column ordinal,
         // which for our flat tables equals the arrow field index.
+        let row_groups_total = builder.metadata().num_row_groups();
+        let mut single_selected_group = (row_groups_total == 1).then_some(0);
         let mut row_groups_pruned = 0usize;
         let builder = if let Some(pred) = predicate {
             // Position deletes are FILE-ABSOLUTE row positions (slice 20):
@@ -1466,6 +1536,10 @@ impl ParquetRows {
                         _ => keep.push(rg_idx),
                     }
                 }
+                single_selected_group = match keep.as_slice() {
+                    [index] => Some(*index),
+                    _ => None,
+                };
                 row_groups_pruned = md.num_row_groups() - keep.len();
                 if row_groups_pruned > 0 {
                     builder.with_row_groups(keep)
@@ -1481,16 +1555,19 @@ impl ParquetRows {
 
         // P0b3: the reader is stored LAZILY — row groups decode on demand
         // as the consumer walks rows (early termination skips the rest).
-        let coalesced = coalescing_projection
-            .filter(|_| row_groups_pruned == 0)
-            .and_then(|mask| {
-                coalescing::CoalescedRead::prepare(
-                    &ranged,
-                    builder.metadata(),
-                    mask,
-                    binding.is_some(),
-                )
-            });
+        let coalesced =
+            coalescing_projection
+                .zip(single_selected_group)
+                .and_then(|(mask, group_index)| {
+                    coalescing::CoalescedRead::prepare(
+                        &ranged,
+                        builder.metadata(),
+                        mask,
+                        binding.is_some(),
+                        io.parallel_small_ranges,
+                        group_index,
+                    )
+                });
         let batches: BatchReader = if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
@@ -1572,6 +1649,7 @@ impl ParquetRows {
             deletes,
             eq_col_indices,
             row_groups_pruned,
+            row_groups_total,
             row_filter,
         })
     }
@@ -1644,6 +1722,7 @@ impl ParquetRows {
             projection_len: indices.len(),
             column_indices: indices,
             row_groups_pruned: 0,
+            row_groups_total: 0,
             row_filter: None,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
@@ -1767,7 +1846,7 @@ impl ParquetRows {
         &mut self,
         schema: &SchemaRef,
     ) -> Result<Option<RecordBatch>, StorageError> {
-        if self.row_filter.is_some() || self.row_groups_pruned != 0 {
+        if self.row_filter.is_some() {
             return Err(self.stop_after_error(StorageError::Config(
                 "owned Parquet batches require an unfiltered scan".into(),
             )));
@@ -3122,6 +3201,29 @@ mod tests {
         assert!(got.contains(&56), "the would-be-pruned row survives");
     }
 
+    #[test]
+    fn undecidable_numeric_comparisons_keep_candidates() {
+        let bound = RgVal::I(9_007_199_254_740_993);
+        let literal = RgVal::F(9_007_199_254_740_992.0);
+        assert_eq!(rg_interval_satisfies("gt", &literal, &bound, &bound), None);
+
+        let view = BatchColumnView {
+            kind: BatchKind::Float64,
+            f64s: vec![f64::NAN],
+            nulls: vec![0],
+            bools: vec![],
+            i64s: vec![],
+            spans: vec![],
+            rendered: vec![],
+        };
+        let filter = RowFilter::Gt {
+            kind: BatchKind::Float64,
+            col: 0,
+            val: RgVal::F(100.0),
+        };
+        assert!(filter.row_keeps(&view, 0));
+    }
+
     /// 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
     /// Two row groups (ids 1..=100, writer `max_row_group_size` = 50): a
     /// predicate provably empty for group 1 (id >= 60) must skip it —
@@ -3175,24 +3277,30 @@ mod tests {
             field: "id".into(),
             value: serde_json::json!(60),
         };
-        let mut rows = ParquetRows::open_with_deletes(
-            &io,
-            "rg.parquet",
-            &["id"],
-            RowDeletes::default(),
-            Some(&ge60),
-        )
-        .unwrap();
-        assert_eq!(rows.row_groups_pruned, 1, "group 1 (ids 1..=50) pruned");
+        let gt50 = crate::scan::ScanPredicate::Gt {
+            field: "id".into(),
+            value: serde_json::json!(50),
+        };
+        for pred in [ge60, gt50] {
+            let mut rows = ParquetRows::open_with_deletes(
+                &io,
+                "rg.parquet",
+                &["id"],
+                RowDeletes::default(),
+                Some(&pred),
+            )
+            .unwrap();
+            assert_eq!(rows.row_groups_pruned, 1, "group 1 (ids 1..=50) pruned");
 
-        let mut got = Vec::new();
-        while rows.next().unwrap() {
-            match rows.value(0) {
-                CellValue::Int64(v) => got.push(v),
-                other => panic!("unexpected {other:?}"),
+            let mut got = Vec::new();
+            while rows.next().unwrap() {
+                match rows.value(0) {
+                    CellValue::Int64(v) => got.push(v),
+                    other => panic!("unexpected {other:?}"),
+                }
             }
+            assert_eq!(got, (51..=100).collect::<Vec<i64>>());
         }
-        assert_eq!(got, (51..=100).collect::<Vec<i64>>());
 
         // a predicate every group could match keeps both groups
         let le100 = crate::scan::ScanPredicate::Le {
@@ -3669,6 +3777,7 @@ mod pos_delete_applicability_tests {
             let deny_head = deny_next_head.clone();
             let held = next_held_range.clone();
             let worker = std::thread::spawn(move || {
+                let mut held_responses = Vec::new();
                 let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
                 let last_modified =
                     tiny_http::Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT")
@@ -3707,17 +3816,21 @@ mod pos_delete_applicability_tests {
                             assert!(end - start > 1);
                             let mut connection = req.into_writer();
                             write!(
-                                connection,
-                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
-                                end - start,
-                                end - 1,
-                                payload.len()
-                            )
-                            .unwrap();
+                            connection,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
+                            end - start,
+                            end - 1,
+                            payload.len()
+                        )
+                        .unwrap();
                             connection.write_all(&[payload[start]]).unwrap();
                             connection.flush().unwrap();
                             hold.started.store(true, Ordering::Release);
-                            let _ = hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                            held_responses.push(std::thread::spawn(move || {
+                                let _ =
+                                    hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                                drop(connection);
+                            }));
                             continue;
                         }
                         if fail.swap(false, Ordering::Relaxed) {
@@ -3744,6 +3857,9 @@ mod pos_delete_applicability_tests {
                             .with_header(last_modified.clone()),
                     )
                     .unwrap();
+                }
+                for response in held_responses {
+                    response.join().unwrap();
                 }
             });
             let io = StorageIo::open_bound_s3(
@@ -4175,6 +4291,82 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn sparse_small_batch_overlaps_signed_ranges_without_fetching_the_gap() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let values = Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([
+            ("id", values.clone()),
+            ("gap", values.clone()),
+            ("score", Arc::new(Int64Array::from_iter_values(100..164))),
+        ])
+        .unwrap();
+        let properties = parquet::file::properties::WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&data)).unwrap();
+        let column_range = |index| {
+            let (start, len) = builder.metadata().row_group(0).column(index).byte_range();
+            start as usize..(start + len) as usize
+        };
+        let expected = [column_range(0), column_range(2)];
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture.io.clone();
+        io.parallel_small_ranges = true;
+        let cancellation = crate::storage::ReadCancellation::default();
+        let interrupted_io = io.clone().with_cancellation(cancellation.clone());
+        let mut rows = open_advance_fixture(&interrupted_io, &["score", "id"], cache).unwrap();
+        let prefix = fixture.ranges().len();
+
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range(held.clone());
+        std::thread::scope(|scope| {
+            let recorded = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut requested = fixture.ranges()[prefix..].to_vec();
+                requested.sort_by_key(|range| range.start);
+                // Cancel with the first response still outstanding.
+                cancellation.cancel();
+                requested
+            });
+            assert!(matches!(
+                rows.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            drop(release);
+            assert_eq!(recorded.join().unwrap(), expected);
+        });
+
+        let after_cancel = fixture.ranges();
+        assert!(matches!(rows.next(), Err(StorageError::ReadInterrupted)));
+        assert_eq!(fixture.ranges(), after_cancel);
+
+        let mut retry = open_advance_fixture(&io, &["score", "id"], cache).unwrap();
+        let mut count = 0;
+        while retry.next().unwrap() {
+            assert_eq!(retry.value(0), CellValue::Int64(count + 100));
+            assert_eq!(retry.value(1), CellValue::Int64(count));
+            count += 1;
+        }
+        assert_eq!(count, 64);
+    }
+
+    #[test]
     fn projected_pages_coalesce_without_fetching_the_adjacent_column() {
         use arrow::array::{Int64Array, StringArray};
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
@@ -4508,6 +4700,45 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn coalescing_fetches_only_the_selected_middle_group() {
+        use crate::scan::ScanPredicate;
+
+        let bytes = advance_failure_fixture(3072);
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&bytes))
+            .unwrap();
+        let group = meta.metadata().row_group(1);
+        let (start, _) = group.column(0).byte_range();
+        let (end_start, end_size) = group.column(1).byte_range();
+        let fixture = RangeFixture::new(bytes);
+        let mut io = fixture.io.clone();
+        io.read_coalescing = true;
+        let hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Eq {
+            field: "id".into(),
+            value: 1050.into(),
+        }));
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["id", "score"],
+            RowDeletes::default(),
+            Some(&hint),
+            Box::leak(Box::new(BlockCache::new(0))),
+            None,
+        )
+        .unwrap();
+        assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (3, 2));
+        let before = fixture.ranges().len();
+        for key in 1024..2048 {
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(key));
+            assert_eq!(rows.value(1), CellValue::Int64(key));
+        }
+        assert!(!rows.next().unwrap());
+        let expected = start as usize..(end_start + end_size) as usize;
+        assert_eq!(&fixture.ranges()[before..], std::slice::from_ref(&expected));
+    }
+
+    #[test]
     fn coalescing_admits_one_small_adjacent_group_without_extra_bytes() {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
@@ -4637,10 +4868,18 @@ mod pos_delete_applicability_tests {
             .projected_chunks
             .set(projected_chunks(metadata, &mask, file_len))
             .unwrap();
+        assert!(coalescing::CoalescedRead::prepare(
+            &ranged,
+            metadata,
+            mask.clone(),
+            false,
+            false,
+            0
+        )
+        .is_some());
         assert!(
-            coalescing::CoalescedRead::prepare(&ranged, metadata, mask.clone(), false).is_some()
+            coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false, false, 0).is_none()
         );
-        assert!(coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false).is_none());
         assert_eq!(fixture.ranges().len(), 0);
     }
 

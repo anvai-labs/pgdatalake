@@ -7,6 +7,13 @@ Use [the shared identities](00-integration-contracts.md), [field binding and del
 and [range delivery](02c-parquet-range-delivery.md). The first implementation stays in the
 current crate. The pin, authorization and result must have the same meaning to every host.
 
+PostgreSQL consumes typed batches through the scan ABI. ProximaDB and Python
+can consume owned Arrow batches from the same physical reader. The host
+chooses a legal relational plan, evaluates residuals and assigns workers.
+The proposed kernel design puts Iceberg scan costing, pruning and byte
+scheduling in `pgdatalake-core`. [Physical tile selection](#physical-tile-selection) ·
+[SQL rewrite qualification](README.md#reader-performance-and-planner-dependencies)
+
 ## Ownership and execution
 
 | Boundary | Producer → consumer | Contract |
@@ -242,6 +249,17 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   policy explicitly. Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
 
+The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy
+overlaps disjoint windows already demanded for one small batch. Set it
+before the first pull. The stock and fork FDWs select the same policy through
+`lakehouse.parallel_small_ranges` at scan open. It admits at most four
+windows and 64 KiB of projected compressed data for a file with one row
+group of at most 1,024 rows. Contiguous chunks share a window. A host limits
+its active streams as part of admission. Each request uses the active
+task's storage handle and cancellation. Owned output and task order follow
+the same stream contract.
+
+
 The signed regression holds a later data response while another thread
 cancels the stream. It also holds individual admission-stage requests and
 checks that no data is delivered. Retention tests keep one small Arrow slice
@@ -254,6 +272,285 @@ Rust engine can adapt split scheduling and residual evaluation once it proves
 compatible Arrow type identity and a bounded blocking-worker design. Each
 adapter must test backpressure, retained batches, cancellation and exact
 visible bags. The managed overlay still requires its independent MVCC proof.
+
+### File tiles for host scheduling
+
+`PublishedTable::prepare` admits one exact snapshot and projection and loads
+its delete state once. `PublishedReadPlan::tiles` enumerates one disjoint
+covering of its data tasks in inventory order. Each `PublishedReadTile`
+carries its admitted plan and can move to a blocking worker. The stream
+opens its first data file on demand and stops at the tile's exclusive end.
+The serial `open` entry point uses the same plan and covers the entire inventory.
+
+The default grouping allows up to 32 consecutive files with a target of
+64 MiB of whole-object manifest sizes. An oversized file or a file without
+a positive known size forms a singleton. The byte target is a scheduling
+hint. Projection, pruning and window policy determine actual network bytes.
+Keep file-global row positions, delete application and scoped object handles
+within each file. The tile describes file coverage and does not bound decoder
+memory, number of active workers or network requests. Each host caps its
+worker count and schedules only the tiles it needs.
+
+`VisibleScanRequest::cancellation` cancels admission. A tile receives its
+own token when opened, so a host can cancel one tile or use a shared token
+for several. `PublishedTable::open` uses the request token for admission and
+the serial stream. All tiles opened from one prepared plan share its retained
+batch and byte budget, including batches kept after a tile closes. The host
+must pace pulls and release output promptly. It assigns each tile once per
+scan and owns ordering, residual SQL evaluation and handling a failure after
+partial delivery. Prepare a new plan for each query and when its grant changes
+so that authorization and the pin are checked again.
+
+The fork and stock FDW and the published base of a PostgreSQL managed cut
+use the same tile-boundary logic through the scan session ABI. Each cursor
+rewinds its existing inventory and releases lookahead on rescan. A future PostgreSQL worker scheduler
+depends on transferring the leader's authorized file inventory, including
+the empty-pin outcome. ProximaDB and Python still need to qualify their
+Arrow handoff and host scheduling against this contract.
+
+### Stream observations
+
+An embedded host can call `VisibleBatchStream::observation()` immediately
+before dropping a stream, including after EOF or an early stop. It returns a
+typed snapshot of `groups.examined`, `groups.pruned` and `file_open_queue`.
+The queue reports waves, peak wave size and lookahead started, reused, deferred,
+discarded and currently buffered. The snapshot requires no I/O. Serialization
+is optional. Hosts disable capture by skipping the observation and sink write.
+A Python consumer or ProximaDB adapter can use the same serializable Rust value
+without importing PostgreSQL, running a collector thread or joining a global
+counter across concurrent queries. The Python-driven fixture exercises opt-in
+and opt-out across a real Arrow reader. A packaged Python binding and ProximaDB
+deployment have separate qualification gates.
+
+The PostgreSQL reader event carries the same two fields on each detailed FDW
+scan using the shared file-open ABI. It adds its executor's cost estimate,
+rewinds, physical join shape, admission and security context at the host seam.
+Reuse row-group and queue counts only within their declared stream or scan
+scope. Whole-statement origin counters in PostgreSQL cover active backend
+executor calls and have a different scope. Managed cuts retain their own
+visibility contract. [Planner and capture policy](../19-query-shape-taxonomy-and-cost-model.md#count-existence-planning-and-telemetry)
+
+### Physical tile selection
+
+The [Iceberg join planning proposal](08e-iceberg-join-tiles.md#host-and-kernel-contract) specifies how hosts compare repeatable scans, materialization and dynamic pruning using the same kernel estimates. It includes SF1 and SF10 planner sensitivity trials.
+
+The first implementation supports a strict signed 64-bit inner equijoin on
+published Iceberg data. `PublishedTable::prepare_integer_join` takes a scoped
+probe request, a probe field ID and an iterator of authorized, post-filter
+Arrow build-key batches. It seals a constant-space min/max at successful EOF.
+An empty or all-NULL domain keeps the ordinary scan. Unknown file or footer
+bounds preserve the affected unit. The ordinary host join still resolves
+NULLs, duplicates and exact equality. File stats on the plan and group stats
+on each stream can be consumed without PostgreSQL. Python and ProximaDB
+remain separate adapter qualification targets.
+
+The stock and fork PG adapters observe an existing serial inner hash build
+under the admin option `lakehouse.join_key_pruning` (default off). A scoped
+scan accepts the hint for subsequent file opens. PostgreSQL may prefetch an
+outer row, so the already-open file can miss the hint. A rescan returns to
+ordinary pinned coverage. Managed join pruning needs proof over the complete
+base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
+comparison and an enforced build-before-probe alternative remain design work.
+[Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+A join bound can cross native inner hash joins whose output passes through
+the same probe key. Skipping an entire probe can change whether PostgreSQL
+executes a sibling hash build. For an enrolled, independent grouped sibling,
+the adapter allows this crossing only directly above the qual-free probe. If
+the hint excluded files or groups and no visible tuple reached the executor,
+the adapter retries the same pinned probe once without that hint before
+signaling EOF. The kernel reapplies the original deletes. EXPLAIN and the
+per-scan event report the retry. Exclusions on the first pass can be read on
+the retry and must not be counted as net savings. Other opaque siblings,
+custom column input types, correlated parameters and unsafe predicates
+keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)
+
+The unit of assignment is still a disjoint file tile. Within
+each assigned file, the Anvai Lake kernel chooses which row groups survive
+and how to fetch the projected bytes that the decoder demands. This matters
+even for a single large file. In the matched q35 control the sales data fit
+in one file, yet a date bound reduced the groups touched from 145 to 13.
+File-open parallelism alone offers no additional sales file to open.
+[SF1 receipt](fixtures/q35-duckdb-comparison.json)
+
+| Decision point | Host supplies | Kernel returns or performs |
+|---|---|---|
+| Compare paths during planning | A legal strict equality and eligible probe side, field IDs and comparison types, projection and residual dependencies, estimated build cost, expected demand, local statistics, resource ceilings and cost preference. | Estimate an ordinary scan and a scan waiting for a complete build. Return startup and completion estimates, request and byte estimates, assumptions and a decline reason where applicable. Use cached local information and issue zero origin requests. The host compares whole plans in its own cost units. |
+| Bind a selected path on execution demand | Fresh authority for each input, its own exact pin or host visibility cut, execution and parameter scope, and a trusted producer for all authorized build keys. | Accumulate typed key batches and produce a scoped domain only on successful completion. Bind that domain to the eligible probe scan before scheduling its files. A host without a complete producer gets the ordinary scan. |
+| Select physical coverage | An admitted probe inventory and required output, residual and identity fields. | Apply proved exclusions at the earliest supported level. Use file metrics and partition facts while planning tasks, then exact footer statistics when a surviving file opens. Enumerate each surviving file once per scan in inventory order and retain original row-group indices. Unknown statistics keep the affected file or group. |
+| Deliver a batch | Demand, cancellation, current concurrency grant and output budget. | Within a surviving group, rank eligible exact reads, existing window growth, or bounded unions of due ranges. Overlap independent work only within resource grants. Preserve hidden delete columns, original positions where required, and batch ownership. Return counters through the same interface for each host. |
+
+**Completing the build.** Start with a strict inner equijoin on a plain,
+same-type integer key. The host proves operator semantics and supplies keys
+from the build after its visibility rules, security barriers and applicable
+filters. Tap the build already required by the join where possible. If the
+host must materialize, replay or spill build rows for the exact join, charge
+that work to the candidate. The kernel reduces each batch to the inclusive
+minimum and maximum of non-NULL keys. Seal the reduction after every expected
+partition reaches successful EOF, including empty partitions. A cancelled,
+failed or partial producer cannot seal a domain. Propagate demanded failures
+and cancellation. A complete all-NULL or empty build may suppress probe work
+only after the host qualifies that shortcut, including its error semantics.
+
+For example, two partitions emit keys 2 and 44. Starting the probe with
+`[2,2]` after only the first partition can lose the match at 44. The sealed
+interval `[2,44]` keeps a group spanning 8–9 even though neither build key
+matches it. The exact join removes false positives and preserves duplicate
+matches. A compact set of keys could exclude that group in a later variant
+if it pays for its larger build and memory cost. Decline preserved-side
+outer joins, anti joins, null-safe comparisons, volatile expressions and
+unproved type conversions in the first implementation.
+
+**Binding and lifetime.** The host adapter ties the producer to the specific
+join edge, build and probe bindings, comparison, parameter values and current
+grant. Each table resolves its own snapshot. The host must permit using
+build keys to restrict that probe across the two security contexts. If
+policy permits both ordinary scans but forbids sharing the bound, decline
+the optimization. A denied scan still raises its authorization error. Keep
+the sealed result inside the execution. An unchanged rescan can rewind the
+same admitted inventory.
+A changed build parameter invalidates both the domain and the inventory
+filtered with it. Replan coverage from the full authorized inventory for
+that scan's pin. A new execution reauthorizes both sides. A serialized plan
+carries field mappings and dependency identifiers only. The Rust interface
+takes typed values and opaque execution bindings, independent of PostgreSQL
+OIDs, tuple slots or planner nodes. In q35, both sales references have an
+eligible date equality. Prove each edge against its own filtered build.
+Sharing a physical table or an Iceberg pin alone cannot justify applying
+one alias's bound to the other. [q35 SQL](../../../scripts/perf/tpcds/queries99/query35.sql)
+
+**PostgreSQL handoff.** The extension proves SQL eligibility and costs the
+whole plan, including joins and aggregates. An opt-in executor path must
+expose the build producer and delay probe task planning until the build
+finishes. Today a base FDW scan opens its session and obtains its task count
+in `BeginForeignScan`. Attaching a filter at first tuple delivery would miss
+file pruning. Use an extension-owned plan alternative that exposes a build
+child and gates the dependent scan. A base FDW callback alone cannot observe
+completion of an arbitrary PostgreSQL hash build. Qualify this dependency
+on the fork and stock FDW. Keep the ordinary path available when the executor
+cannot supply it.
+PostgreSQL owns DDL, privileges, row security, MVCC, admin limits, slots,
+residuals and EXPLAIN. For a managed probe, pass only the certified published
+base to the kernel and run the exact join over base plus visible overlay.
+A managed **build** must include every eligible overlay key before completion.
+Other hosts can supply the same dependency from their own execution engine.
+[FDW executor](../../../src/backend/access/lakehouse/fdw_exec.c) ·
+[Managed cut](03-managed-visibility.md#published-file-scheduling-after-cut-selection)
+
+**Choosing a physical variant.** Use the ordinary scan as the comparator.
+Estimate the *incremental* cost of obtaining a domain and waiting for it,
+then the work saved on the surviving coverage. Charge footer opens, request
+waves at granted width, transferred bytes, decoding and host materialization.
+Return scan estimates separately so a host can count shared build work once.
+Estimate time to first visible batch separately from completion. Apply hard
+resource limits first, then the caller's cost and latency objective. Recheck
+grants on demand. If several eligible bounds are available, score each on
+the groups remaining after earlier exclusions. A second key that excludes
+no further groups earns no I/O saving. Broad or unknown ranges, small LIMITs
+and expensive builds can favor immediate demand reads. Sparse separated
+ranges can favor bounded parallel reads over fetching a large gap. Use the
+conservative feasible variant on missing evidence or a tie. A future learned
+model may rank the same eligible variants from historical and currently
+available features. The reader and host still enforce proof and admission
+on every execution. [Preference and limits](02e-read-window-policy.md#objective-and-thought-experiments)
+
+The selector requests work from the host's admission service. A session or
+query preference can consume spare capacity within the effective deployment
+grant. Account for active opens, in-flight body bytes, decoder work and
+retained output independently. Release I/O permits on completion, cancellation
+and early close. Charge retained Arrow buffers until the caller releases
+them, even after cursor close. PostgreSQL enforces its file-open limit across FDW
+and managed base reads. An embedded host supplies an equivalent budget
+appropriate to its worker pool. [Existing file-open limits](#setting-scope-and-capacity-across-connections)
+
+### Bounded Parquet file opens
+
+The shared file-open coordinator can overlap HEAD and footer-range requests
+for adjacent files in an authorized tile. PostgreSQL opts in with
+`lakehouse.file_open_concurrency` from 1 through 32. Embedded readers use
+`PublishedReadPlan::with_file_open_concurrency`. A width of 1 is the default.
+The first file of a cursor opens on demand. Continued demand for a second
+file can start a wave within the current tile. The unopened files in the
+wave contribute footer metadata only. Their rows are decoded when demanded.
+Both PostgreSQL access methods invoke the coordinator on the
+backend thread, after the FDW pin or the managed cut selects its authorized
+files. Outstanding futures end before control returns to PostgreSQL.
+
+The Rust process admits up to eight encoded footer slots under widths through
+eight. A wider admitted wave can reserve up to its width, to a maximum of 32
+slots across the process. Existing reservations count against every claim. Each
+slot permits up to 256 KiB of encoded metadata plus its eight-byte tail.
+Demanded files fall back to the ordinary opener if a reservation is unavailable
+or a footer cannot use the bounded path. An optional fetch can run for up to
+150 ms, with at most 25 ms of grace after the demanded footer completes.
+Drop remaining I/O on cancellation, return or rewind. A denied or slow
+lookahead is retried through the ordinary opener only when that file is
+demanded. The cursor keeps successful lookahead with its authorized object
+handle and discards it on close or rewind. Projection, delete validation and
+row-group eligibility still use the same Parquet opener. The output-retention
+budget remains independent of footer admission.
+
+FDW `EXPLAIN ANALYZE` reports file-open waves, peak wave size and how much
+lookahead was started, reused, deferred, discarded or remains buffered.
+`VisibleBatchStream::file_open_stats` exposes the same observations to embedded
+hosts. Match them to provider request counts and timings when qualifying a
+profile. An explicit concurrency override makes this policy testable before
+the cost model can select it automatically. Require result-bag parity, a
+single-file first result where feasible, bounded cancellation, rewinds,
+and measurements on both latency-heavy and warm cache cases before changing
+the default.
+
+In a local 40-file fixture with position and equality deletes, both PostgreSQL
+builds returned 44 visible rows. With an 8 ms delay on each data-object request,
+median execution time at widths one and four was 1,436 ms and 704 ms on stock
+PG19, and 1,440 ms and 703 ms on the fork. Each width had three samples.
+Each scan issued 168 object requests with the same per-object methods and ranges
+at both widths. `LIMIT 1` opened one data file. A two-loop rescan used one catalog
+load. The receipt identifies both binaries, the pinned fixture, the command and
+each sample. [Versioned benchmark receipt](fixtures/file-open-benchmark.json) ·
+[Benchmark harness](../../../src/test/lakehouse/fixtures/file-open-benchmark.py)
+
+#### Setting scope and capacity across connections
+
+| Setting | Scope | Default and range |
+|---|---|---|
+| `lakehouse.file_open_concurrency` | Requested width for a scoped scan. PostgreSQL instance, database and role defaults apply. `SET` overrides the session and `SET LOCAL` overrides the current transaction. | 1, allowed 1–32 |
+| `lakehouse.file_open_server_limit` | Hard aggregate for simultaneous PostgreSQL data-file opens across all databases, logins, FDW servers and managed tables in one postmaster. Preload `lakehouse` on the fork or `anvai_lake_fdw` on stock PG19 and restart to set a custom limit. With dynamic loading PostgreSQL enforces the built-in limit. | 4, configurable at startup from 1–1024 |
+
+A service role can request a wider scan and use idle capacity. For a connection pool,
+put `SET LOCAL lakehouse.file_open_concurrency = 8` and the query in the same
+transaction. The sampled width, eligible files in the current tile and available
+server permits bound each wave. Under contention, a grant leaves room for the
+demanded opens of other registered waiters where capacity permits. Cancellation
+and backend exit release permits. A paused cursor holds no server permits. A separate
+process bound applies to compressed footer buffers retained between pulls.
+
+Ordinary FDW scans and managed TableAM scans take from the same pool. Both can
+overlap footers on an authorized base. Visible-row COUNT fallbacks reuse the same
+session and opener. Foreign ANALYZE sampling, row-version point fetches and COW
+base-file rewrite reads take one permit each. Manifest-only COUNT and local
+staged rows require no data-file open. Catalog, manifest, delete-file and row-group
+requests, object writes, bytes per second and decoder CPU are separate resources.
+The managed selector owns the exact pin, overlay membership, grant and supported
+delete cases. See [managed visibility](03-managed-visibility.md#sql-executor-acceptance).
+
+FDW `EXPLAIN ANALYZE` can report requested width, server ceiling, largest grant
+and number of opens that queued. A file-open wave records how many files the
+reader actually started. `pg_stat_activity.wait_event = 'LakehouseFileOpen'`
+identifies a queued backend for either access method. The mixed-session regression
+holds demand opens at the provider, queues COUNT and ANALYZE, cancels an active
+query and a waiter, and terminates an active backend and another waiter. On the fork it also verifies
+overlapping managed base HEADs, the selected pin and one committed overlay
+member whose value duplicates a published row. [Admission regression](../../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py)
+
+For a deployment with several PostgreSQL servers, embedded Python processes or
+ProximaDB workers, partition an operator budget across those instances or integrate
+a shared admission service. The current PostgreSQL limit covers one postmaster.
+Size network concurrency from provider latency, transfer rates and memory.
+Four is the qualified starting profile for the measured workload. A future CPU
+decoder scheduler should evaluate 25% of the service's available cores, rounded
+down with a minimum of one, against single-job throughput and competing-query
+latency. Calibrate bandwidth separately in bytes per second.
 
 ### Composing the reader with an external execution engine
 

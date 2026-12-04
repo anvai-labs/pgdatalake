@@ -1,0 +1,1751 @@
+{
+  "duckdb_version": "1.4.4",
+  "min_overlap": 32,
+  "inputs": {
+    "store_sales": {
+      "pin": "9007199254742117",
+      "sha256": "86aabd1a3d020752cc9fa86cb0db4a67ec3f1f111c5ca500debc08890ab6d95d"
+    },
+    "store_returns": {
+      "pin": "9007199254742116",
+      "sha256": "8b93eb4a86c7bc10c02b7b139f165c00e0cca8c40b85644d1fee7c50db116e54"
+    },
+    "catalog_sales": {
+      "pin": "9007199254742103",
+      "sha256": "e42c7c2edc97a2ca71974305d60c45c01a8ff03347fb54772944b2bd551d0566"
+    },
+    "catalog_returns": {
+      "pin": "9007199254742102",
+      "sha256": "f3f0b078ee65e2c1b0492c86c69d7aa342fd798a5f578a71fca619a372456d91"
+    },
+    "date_dim": {
+      "pin": "9007199254742107",
+      "sha256": "86abc12804e02561ab8002b9e89eecb3cfeeff742888b566271cd43318bad62c"
+    }
+  },
+  "edges": {
+    "q28_returns_catalog_customer_item": {
+      "inputs": {
+        "lhs": {
+          "rows": 25829,
+          "nonnull_rows": 25366,
+          "distinct_keys": 25366
+        },
+        "rhs": {
+          "rows": 1441548,
+          "nonnull_rows": 1434418,
+          "distinct_keys": 1433779
+        }
+      },
+      "exact_shared_keys": 28,
+      "exact_pairs": 28,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 360262,
+        "k2": 2697868
+      },
+      "independent_pairs": 26.71230950485637,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 4,
+          "estimated_pairs": 64,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 2,
+          "estimated_pairs": 32,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 2,
+          "estimated_pairs": 128,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 1,
+          "estimated_pairs": 64,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q28_dated_returns_catalog_customer_item": {
+      "inputs": {
+        "lhs": {
+          "rows": 25829,
+          "nonnull_rows": 25366,
+          "distinct_keys": 25366
+        },
+        "rhs": {
+          "rows": 149466,
+          "nonnull_rows": 149064,
+          "distinct_keys": 149055
+        }
+      },
+      "exact_shared_keys": 7,
+      "exact_pairs": 7,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 36918,
+        "k2": 421166
+      },
+      "independent_pairs": 4.1121288125453095,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 2,
+          "estimated_pairs": 32,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 1,
+          "estimated_pairs": 64,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q28_sales_returns_customer_item_ticket": {
+      "inputs": {
+        "lhs": {
+          "rows": 25829,
+          "nonnull_rows": 25366,
+          "distinct_keys": 25366
+        },
+        "rhs": {
+          "rows": 25646,
+          "nonnull_rows": 25038,
+          "distinct_keys": 25038
+        }
+      },
+      "exact_shared_keys": 1904,
+      "exact_pairs": 1904,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 30585,
+        "k2": 72770,
+        "k3": 30190
+      },
+      "independent_pairs": 0.00016657918247430778,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 121,
+          "estimated_pairs": 1936,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 121,
+          "estimated_pairs": 1936,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 117,
+          "estimated_pairs": 1872,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 109,
+          "estimated_pairs": 1744,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 125,
+          "estimated_pairs": 2000,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 140,
+          "estimated_pairs": 2240,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 98,
+          "estimated_pairs": 1568,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 130,
+          "estimated_pairs": 2080,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 22,
+          "estimated_pairs": 1408,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 39,
+          "estimated_pairs": 2496,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 34,
+          "estimated_pairs": 2176,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 29,
+          "estimated_pairs": 1856,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 30,
+          "estimated_pairs": 1920,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 36,
+          "estimated_pairs": 2304,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 32,
+          "estimated_pairs": 2048,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 30,
+          "estimated_pairs": 1920,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 7,
+          "estimated_pairs": 1792,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 7,
+          "estimated_pairs": 1792,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 6,
+          "estimated_pairs": 1536,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 8,
+          "estimated_pairs": 2048,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 6,
+          "estimated_pairs": 1536,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 8,
+          "estimated_pairs": 2048,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 9,
+          "estimated_pairs": 2304,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 6,
+          "estimated_pairs": 1536,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q18_returns_catalog_customer_item": {
+      "inputs": {
+        "lhs": {
+          "rows": 40624,
+          "nonnull_rows": 39916,
+          "distinct_keys": 39916
+        },
+        "rhs": {
+          "rows": 1441548,
+          "nonnull_rows": 1434418,
+          "distinct_keys": 1433779
+        }
+      },
+      "exact_shared_keys": 43,
+      "exact_pairs": 43,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 578060,
+        "k2": 4071362
+      },
+      "independent_pairs": 41.104549905368536,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 2,
+          "estimated_pairs": 32,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 2,
+          "estimated_pairs": 32,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 3,
+          "estimated_pairs": 48,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 2,
+          "estimated_pairs": 32,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 3,
+          "estimated_pairs": 48,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 5,
+          "estimated_pairs": 80,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 1,
+          "estimated_pairs": 64,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 1,
+          "estimated_pairs": 64,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 1,
+          "estimated_pairs": 64,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 1,
+          "estimated_pairs": 256,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 1,
+          "estimated_pairs": 256,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q18_dated_returns_catalog_customer_item": {
+      "inputs": {
+        "lhs": {
+          "rows": 40624,
+          "nonnull_rows": 39916,
+          "distinct_keys": 39916
+        },
+        "rhs": {
+          "rows": 159915,
+          "nonnull_rows": 159495,
+          "distinct_keys": 159485
+        }
+      },
+      "exact_shared_keys": 8,
+      "exact_pairs": 8,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 63554,
+        "k2": 571733
+      },
+      "independent_pairs": 5.707449307296537,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 1,
+          "estimated_pairs": 16,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 0,
+          "estimated_pairs": 0,
+          "largest_sampled_key_pairs": 0,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q18_sales_returns_customer_item_ticket": {
+      "inputs": {
+        "lhs": {
+          "rows": 40624,
+          "nonnull_rows": 39916,
+          "distinct_keys": 39916
+        },
+        "rhs": {
+          "rows": 80075,
+          "nonnull_rows": 78194,
+          "distinct_keys": 78194
+        }
+      },
+      "exact_shared_keys": 5832,
+      "exact_pairs": 5832,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 105321,
+        "k2": 288226,
+        "k3": 92763
+      },
+      "independent_pairs": 0.00028905602512244687,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 358,
+          "estimated_pairs": 5728,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 358,
+          "estimated_pairs": 5728,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 382,
+          "estimated_pairs": 6112,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 346,
+          "estimated_pairs": 5536,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 341,
+          "estimated_pairs": 5456,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 382,
+          "estimated_pairs": 6112,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 372,
+          "estimated_pairs": 5952,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 369,
+          "estimated_pairs": 5904,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 89,
+          "estimated_pairs": 5696,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 87,
+          "estimated_pairs": 5568,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 94,
+          "estimated_pairs": 6016,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 91,
+          "estimated_pairs": 5824,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 90,
+          "estimated_pairs": 5760,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 79,
+          "estimated_pairs": 5056,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 96,
+          "estimated_pairs": 6144,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 91,
+          "estimated_pairs": 5824,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 23,
+          "estimated_pairs": 5888,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 18,
+          "estimated_pairs": 4608,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 25,
+          "estimated_pairs": 6400,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 22,
+          "estimated_pairs": 5632,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 26,
+          "estimated_pairs": 6656,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 20,
+          "estimated_pairs": 5120,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 29,
+          "estimated_pairs": 7424,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 28,
+          "estimated_pairs": 7168,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q54_sales_returns_customer_item_ticket": {
+      "inputs": {
+        "lhs": {
+          "rows": 2802,
+          "nonnull_rows": 2761,
+          "distinct_keys": 2761
+        },
+        "rhs": {
+          "rows": 2750554,
+          "nonnull_rows": 2685933,
+          "distinct_keys": 2685933
+        }
+      },
+      "exact_shared_keys": 2016,
+      "exact_pairs": 2016,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 99596,
+        "k2": 506765,
+        "k3": 32320
+      },
+      "independent_pairs": 2.9661745044787515e-05,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 117,
+          "estimated_pairs": 1872,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 117,
+          "estimated_pairs": 1872,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 147,
+          "estimated_pairs": 2352,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 138,
+          "estimated_pairs": 2208,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 117,
+          "estimated_pairs": 1872,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 120,
+          "estimated_pairs": 1920,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 116,
+          "estimated_pairs": 1856,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 122,
+          "estimated_pairs": 1952,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 30,
+          "estimated_pairs": 1920,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 26,
+          "estimated_pairs": 1664,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 45,
+          "estimated_pairs": 2880,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 26,
+          "estimated_pairs": 1664,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 35,
+          "estimated_pairs": 2240,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 19,
+          "estimated_pairs": 1216,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 29,
+          "estimated_pairs": 1856,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 32,
+          "estimated_pairs": 2048,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 9,
+          "estimated_pairs": 2304,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 4,
+          "estimated_pairs": 1024,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 13,
+          "estimated_pairs": 3328,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 6,
+          "estimated_pairs": 1536,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 8,
+          "estimated_pairs": 2048,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 5,
+          "estimated_pairs": 1280,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 8,
+          "estimated_pairs": 2048,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 9,
+          "estimated_pairs": 2304,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": false
+        }
+      ]
+    },
+    "q68_catalog_sales_returns_item_order": {
+      "inputs": {
+        "lhs": {
+          "rows": 144067,
+          "nonnull_rows": 144067,
+          "distinct_keys": 144067
+        },
+        "rhs": {
+          "rows": 1441548,
+          "nonnull_rows": 1441548,
+          "distinct_keys": 1441548
+        }
+      },
+      "exact_shared_keys": 144067,
+      "exact_pairs": 144067,
+      "marginal_pairs_on_complete_keys": {
+        "k1": 14594275,
+        "k2": 1458686
+      },
+      "independent_pairs": 102.50633818834865,
+      "samples": [
+        {
+          "denominator": 16,
+          "seed": 0,
+          "sampled_overlap": 8835,
+          "estimated_pairs": 141360,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 1,
+          "sampled_overlap": 8835,
+          "estimated_pairs": 141360,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 2,
+          "sampled_overlap": 9032,
+          "estimated_pairs": 144512,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 3,
+          "sampled_overlap": 8960,
+          "estimated_pairs": 143360,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 4,
+          "sampled_overlap": 9023,
+          "estimated_pairs": 144368,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 5,
+          "sampled_overlap": 8994,
+          "estimated_pairs": 143904,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 6,
+          "sampled_overlap": 9101,
+          "estimated_pairs": 145616,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 16,
+          "seed": 7,
+          "sampled_overlap": 9101,
+          "estimated_pairs": 145616,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 0,
+          "sampled_overlap": 2240,
+          "estimated_pairs": 143360,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 1,
+          "sampled_overlap": 2235,
+          "estimated_pairs": 143040,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 2,
+          "sampled_overlap": 2270,
+          "estimated_pairs": 145280,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 3,
+          "sampled_overlap": 2293,
+          "estimated_pairs": 146752,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 4,
+          "sampled_overlap": 2241,
+          "estimated_pairs": 143424,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 5,
+          "sampled_overlap": 2270,
+          "estimated_pairs": 145280,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 6,
+          "sampled_overlap": 2254,
+          "estimated_pairs": 144256,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 64,
+          "seed": 7,
+          "sampled_overlap": 2233,
+          "estimated_pairs": 142912,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 0,
+          "sampled_overlap": 564,
+          "estimated_pairs": 144384,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 1,
+          "sampled_overlap": 551,
+          "estimated_pairs": 141056,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 2,
+          "sampled_overlap": 552,
+          "estimated_pairs": 141312,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 3,
+          "sampled_overlap": 567,
+          "estimated_pairs": 145152,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 4,
+          "sampled_overlap": 578,
+          "estimated_pairs": 147968,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 5,
+          "sampled_overlap": 569,
+          "estimated_pairs": 145664,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 6,
+          "sampled_overlap": 539,
+          "estimated_pairs": 137984,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        },
+        {
+          "denominator": 256,
+          "seed": 7,
+          "sampled_overlap": 528,
+          "estimated_pairs": 135168,
+          "largest_sampled_key_pairs": 1,
+          "sufficient_overlap": true
+        }
+      ]
+    }
+  }
+}

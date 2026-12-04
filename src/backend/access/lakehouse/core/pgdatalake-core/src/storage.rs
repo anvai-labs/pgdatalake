@@ -298,6 +298,7 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
+    pub(crate) parallel_small_ranges: bool,
     pub(crate) read_window_growth: ReadWindowGrowth,
 }
 
@@ -317,25 +318,42 @@ pub struct OriginCounters {
     pub stream_bytes: u64,
 }
 
-static ORIGIN: std::sync::Mutex<Option<OriginCounters>> = std::sync::Mutex::new(None);
+// Resetting the SQL diagnostic moves its baseline. Concurrent instrumentation
+// can still difference the monotonic counters over an executor call.
+#[derive(Default)]
+struct OriginMeter {
+    total: OriginCounters,
+    reset_at: OriginCounters,
+}
+static ORIGIN: std::sync::LazyLock<std::sync::Mutex<OriginMeter>> =
+    std::sync::LazyLock::new(Default::default);
 
 fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
-    let mut guard = ORIGIN.lock().unwrap();
-    let counters = guard.get_or_insert_with(OriginCounters::default);
-    f(counters);
+    f(&mut ORIGIN.lock().unwrap().total);
 }
 
-/// Snapshot the process-global origin counters.
+pub(crate) fn origin_lifetime() -> OriginCounters {
+    ORIGIN.lock().unwrap().total
+}
+
+/// Snapshot logical origin operations since the diagnostic reset.
 pub fn origin_snapshot() -> OriginCounters {
-    let guard = ORIGIN.lock().unwrap();
-    guard.unwrap_or_default()
+    let meter = ORIGIN.lock().unwrap();
+    let (total, base) = (&meter.total, &meter.reset_at);
+    OriginCounters {
+        head_gets: total.head_gets - base.head_gets,
+        whole_gets: total.whole_gets - base.whole_gets,
+        range_gets: total.range_gets - base.range_gets,
+        stream_gets: total.stream_gets - base.stream_gets,
+        whole_bytes: total.whole_bytes - base.whole_bytes,
+        range_bytes: total.range_bytes - base.range_bytes,
+        stream_bytes: total.stream_bytes - base.stream_bytes,
+    }
 }
 
-/// Zero the origin counters (measurement harness: attribute a statement
-/// or sweep cleanly by resetting around it).
 pub fn origin_reset() {
-    let mut guard = ORIGIN.lock().unwrap();
-    *guard = Some(OriginCounters::default());
+    let mut meter = ORIGIN.lock().unwrap();
+    meter.reset_at = meter.total;
 }
 
 impl StorageIo {
@@ -448,6 +466,7 @@ impl StorageIo {
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             read_coalescing: false,
+            parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
         })
     }
@@ -482,7 +501,7 @@ impl StorageIo {
         }
     }
 
-    fn read<T>(
+    pub(crate) fn read<T>(
         &self,
         request: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
@@ -524,12 +543,18 @@ impl StorageIo {
     /// cached (a stat is metadata, not the immutable-bytes the §6.2 law
     /// is about).
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
+        self.read(self.stat_len_async(key))
+    }
+
+    pub(crate) async fn stat_len_async(&self, key: &str) -> Result<u64, StorageError> {
         use object_store::ObjectStoreExt;
         let path = Self::full_path(key);
-        let meta = measure(
-            |p| &mut p.head_ns,
-            || self.read_object(self.store.head(&path)),
-        )?;
+        let _timer = Timer::new(|p| &mut p.head_ns);
+        let meta = self
+            .store
+            .head(&path)
+            .await
+            .map_err(StorageError::from_provider_read)?;
         origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
@@ -540,20 +565,32 @@ impl StorageIo {
     /// equal `&get_bytes(key)[offset..offset+len]` (tested). Out-of-range
     /// is an Http error from `object_store`, surfaced as-is.
     pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
+        self.read(self.get_range_async(key, offset, len))
+    }
+
+    pub(crate) async fn get_range_async(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
         let opts = GetOptions {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             ..Default::default()
         };
-        let response = measure(
-            |p| &mut p.range_headers_ns,
-            || self.read_object(self.store.get_opts(&path, opts)),
-        )?;
-        let bytes = measure(
-            |p| &mut p.range_body_ns,
-            || self.read(collect_range_body(response)),
-        )?;
+        let response = {
+            let _timer = Timer::new(|p| &mut p.range_headers_ns);
+            self.store
+                .get_opts(&path, opts)
+                .await
+                .map_err(StorageError::from_provider_read)?
+        };
+        let bytes = {
+            let _timer = Timer::new(|p| &mut p.range_body_ns);
+            collect_range_body(response).await?
+        };
         origin_record(|o| {
             o.range_gets += 1;
             o.range_bytes += bytes.len() as u64;
@@ -835,6 +872,7 @@ mod tests {
             store: store.into(),
             read_interrupt: None,
             read_coalescing: false,
+            parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();

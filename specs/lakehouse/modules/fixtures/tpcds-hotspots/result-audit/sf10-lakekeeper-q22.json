@@ -1,0 +1,40 @@
+{
+  "scale": "sf10",
+  "query": 22,
+  "sql_sha256": "ddd70f5fd4c529b2c129949aab4600b3602921933271a92f4a6e5fb8c81755b1",
+  "module_sha256": "885c328030826b096859179f449965046ecdb3ede1e4c183aa017aef613b6d6f",
+  "tables": {
+    "date_dim": {
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+      "pin": "4331476042592330844",
+      "metadata_location": "s3://warehouse/01a1f6c8-af13-74a9-bc5a-96fb7846dd60/metadata/00001-01a1f6c8-af72-7583-839c-89d69dae40f8.gz.metadata.json",
+      "native_loaded_rows": 73049,
+      "total_data_files": "1"
+    },
+    "warehouse": {
+      "uuid": "01a1f6c8-d363-720b-8746-8f93649a7b4c",
+      "pin": "2605855826461065131",
+      "metadata_location": "s3://warehouse/01a1f6c8-d363-720b-8746-8f93649a7b4c/metadata/00001-01a1f6c8-d38f-730d-aeba-91c3e92d46e4.gz.metadata.json",
+      "native_loaded_rows": 10,
+      "total_data_files": "1"
+    },
+    "item": {
+      "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+      "pin": "3689458578731196815",
+      "metadata_location": "s3://warehouse/01a1f6c8-affe-74a9-a79b-09a0a302e870/metadata/00001-01a1f6c8-b0a7-7417-9930-9ccdbcaa2766.gz.metadata.json",
+      "native_loaded_rows": 102000,
+      "total_data_files": "1"
+    }
+  },
+  "arms": {},
+  "method": "Original SQL over pinned FDW and native PostgreSQL tables independently imported by DuckDB Iceberg scan from the same pins, preserving original column types and all rows. Multiplicity-preserving typed digest.",
+  "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+  "duckdb": "1.4.4",
+  "status": "incomplete_missing_input",
+  "missing": {
+    "namespace": "tpcds",
+    "table": "inventory",
+    "catalog_table_status": 404,
+    "confirmed_in_namespace_list": false
+  }
+}

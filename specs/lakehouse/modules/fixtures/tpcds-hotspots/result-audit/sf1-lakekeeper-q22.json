@@ -1,0 +1,88 @@
+{
+  "scale": "sf1",
+  "query": 22,
+  "sql_sha256": "ddd70f5fd4c529b2c129949aab4600b3602921933271a92f4a6e5fb8c81755b1",
+  "module_sha256": "885c328030826b096859179f449965046ecdb3ede1e4c183aa017aef613b6d6f",
+  "tables": {
+    "date_dim": {
+      "uuid": "01a20b45-60c0-7247-9613-d66f4cfc22fd",
+      "pin": "242371473853207646",
+      "metadata_location": "s3://warehouse/01a20b45-60c0-7247-9613-d66f4cfc22fd/metadata/00001-01a20b45-6126-7325-8963-12eac3d47cf8.gz.metadata.json",
+      "native_loaded_rows": 73049,
+      "total_data_files": "1"
+    },
+    "warehouse": {
+      "uuid": "01a20b45-6a40-706e-ae5c-61582eb60a42",
+      "pin": "7949276520151604853",
+      "metadata_location": "s3://warehouse/01a20b45-6a40-706e-ae5c-61582eb60a42/metadata/00001-01a20b45-6a72-70aa-b7fc-f86b323f402c.gz.metadata.json",
+      "native_loaded_rows": 5,
+      "total_data_files": "1"
+    },
+    "item": {
+      "uuid": "01a20b45-61a5-74df-a8cd-b28c9e9841e2",
+      "pin": "3190359019823815426",
+      "metadata_location": "s3://warehouse/01a20b45-61a5-74df-a8cd-b28c9e9841e2/metadata/00001-01a20b45-61f4-736c-ab36-82801690d0c0.gz.metadata.json",
+      "native_loaded_rows": 18000,
+      "total_data_files": "1"
+    },
+    "inventory": {
+      "uuid": "01a234d7-cdcf-740f-94aa-bb2e363cd8b5",
+      "pin": "8401915521470334795",
+      "metadata_location": "s3://warehouse/01a234d7-cdcf-740f-94aa-bb2e363cd8b5/metadata/00024-01a234d8-5d98-7685-ad3a-8467bd6e474b.gz.metadata.json",
+      "native_loaded_rows": 11688966,
+      "total_data_files": "24"
+    }
+  },
+  "arms": {
+    "native_postgres": {
+      "status": "ok",
+      "rows": 0,
+      "typed_multiset_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "columns": [
+        "w_warehouse_name",
+        "i_item_id",
+        "inv_before",
+        "inv_after"
+      ],
+      "seconds": 0.7272260249592364
+    },
+    "corrected_fdw": {
+      "status": "ok",
+      "rows": 0,
+      "typed_multiset_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "columns": [
+        "w_warehouse_name",
+        "i_item_id",
+        "inv_before",
+        "inv_after"
+      ],
+      "seconds": 115.23154740803875
+    },
+    "original_duckdb": {
+      "status": "ok",
+      "rows": 0,
+      "typed_multiset_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "columns": [
+        "w_warehouse_name",
+        "i_item_id",
+        "inv_before",
+        "inv_after"
+      ]
+    },
+    "integer_division_control": {
+      "status": "ok",
+      "rows": 0,
+      "typed_multiset_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "columns": [
+        "w_warehouse_name",
+        "i_item_id",
+        "inv_before",
+        "inv_after"
+      ]
+    }
+  },
+  "method": "Original SQL over pinned FDW and native PostgreSQL tables independently imported by DuckDB Iceberg scan from the same pins, preserving original column types and all rows. Multiplicity-preserving typed digest.",
+  "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+  "duckdb": "1.4.4",
+  "binding": "Same explicit snapshot_id options and read-only user mapping as the existing LAN FDW scale fixtures, with table UUID and snapshot existence independently rechecked."
+}

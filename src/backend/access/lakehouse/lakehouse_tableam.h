@@ -143,7 +143,6 @@ extern void lakehouse_q4_pivot_guc_init(void);
 extern void lakehouse_cte_stats_hook_begin(List *entries,
 										   MemoryContext plan_ctx);
 extern void lakehouse_cte_stats_hook_end(void);
-extern void lakehouse_agg_pullup_guc_init(void);
 extern void lakehouse_check_capture_read(Oid relid);
 extern bool lakehouse_rel_is_capture_bound(Oid relid);
 extern int64 lakehouse_managed_cut_count(Oid relid);

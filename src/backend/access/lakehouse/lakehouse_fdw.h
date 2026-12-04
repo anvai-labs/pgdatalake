@@ -38,6 +38,8 @@ typedef struct LakehouseShared
  * via fdw_private)
  */
 /* per-executor-node state */
+typedef struct LakehouseJoinBuild LakehouseJoinBuild;
+
 typedef struct LakehouseExecState
 {
 	MemoryContextCallback cleanup;
@@ -50,7 +52,30 @@ typedef struct LakehouseExecState
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
 	uint64		profile_slot_ns;
 	uint64		profile_slot_rows;
+	uint64		observed_build_keys;
+	bool		build_completed;
+	bool		bound_before_probe;
+	uint64		groups_considered;
+	uint64		groups_pruned;
+	uint64		files_opened;
+	uint64		rescan_calls;
+	uint64		join_files_skipped;
+	int			projected_fields;
+	int			window_mode;
+	bool		parallel_ranges;
+	bool		cache_enabled;
+	bool		join_pruning_enabled;
+	bool		rowgroup_pruning_enabled;
+	bool		read_coalescing;
+	uint64		opened_manifest_bytes;
+	bool		probe_started;
+	bool		join_bound_active;
+	bool		preserve_first_slot;
+	bool		empty_probe_retried;
+	LakehouseJoinBuild *build_source;
+	LakehouseJoinBuild *probe_dependency;
 	uint64		current_task;
+	LakehouseFileOpen file_open;
 	uint64		task_count;
 	char	   *projection_csv; /* visible attribute names, comma-joined */
 
@@ -91,14 +116,22 @@ typedef struct LakehouseExecState
 	Oid			count_ftid;
 } LakehouseExecState;
 
+extern void lakehouse_join_bound_init(void);
+extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
+
 extern bool lakehouse_trivial_count_shape(Query *parse);
 
 /* fdw.c */
 extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts);
 
 /* fdw_plan.c */
+extern bool lakehouse_cache_enabled;
+extern bool lakehouse_join_key_pruning;
+extern bool lakehouse_read_coalescing;
 extern bool lakehouse_rowgroup_pruning;
 extern bool lakehouse_read_profile_enabled;
+extern int	lakehouse_read_window_growth;
+extern bool lakehouse_parallel_small_ranges;
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
@@ -126,6 +159,14 @@ extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
 										double *totaldeadrows);
 
 /* fdw_exec.c */
+extern void lakehouse_agg_pullup_guc_init(void);
+extern void lakehouse_agg_pullup(Query *parse);
+extern bool lakehouse_safe_reader_predicate(Node *node);
+extern void lakehouse_rewrite_count_exists(Query *parse);
+#ifdef LAKEHOUSE_STOCK_FDW
+extern void lakehouse_fdw_install_planner_hook(void);
+#endif
+
 extern void lakehouse_BeginForeignScan(ForeignScanState *node, int eflags);
 extern TupleTableSlot *lakehouse_IterateForeignScan(ForeignScanState *node);
 extern void lakehouse_ReScanForeignScan(ForeignScanState *node);

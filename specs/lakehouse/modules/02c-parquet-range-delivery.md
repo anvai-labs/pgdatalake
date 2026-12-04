@@ -1,6 +1,6 @@
 # Parquet range delivery
 
-This is the execution plan for the serial native Parquet reader. Start
+This is the execution plan for the native Parquet reader. Start
 with one work package below. Read [spec 21](../21-cache-performance-plan.md#parquet-range-attribution)
 for benchmark history and [module 02](02-iceberg-reader.md) for Iceberg
 scan semantics. The shared Rust reader owns byte scheduling. PostgreSQL
@@ -14,7 +14,9 @@ SF10 guarded q9. The first bounded continuation finishes a projected chunk
 when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
 further requests against the 64 KiB prototype, with the same bytes on
 both the full q9 and short LIMIT control. Independent phase measurements
-point next to PostgreSQL row materialization. R4 owns the slot-materialization experiment. Prepare its workload in parallel.
+point to PostgreSQL row materialization for full-coverage scans. R4 owns
+that experiment. On selective joins like q35, a complete date-key bound
+removes most scan and slot work before byte scheduling. R5 owns that path.
 Sequence production batch-consumer changes after [E1](02d-embedded-published-reader.md#work-packages-and-integration-order) so both changes preserve empty selections and interrupts. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
 
 ```mermaid
@@ -24,6 +26,9 @@ flowchart LR
   B --> D["R3 · 7.14 s filling 28.8M slots"]
   C --> E["R4 · test slot materialization"]
   D --> E
+  F["R5 · seal build domain"] --> G["Prune files and row groups"]
+  G --> H["Compare ranges on identical surviving groups"]
+  H --> I["Compare decode and slots at fixed I/O"]
 ```
 
 R2 and R3 can run independently after R1. Use separate worktrees. Run
@@ -36,12 +41,32 @@ test and observed failure, the verification command and result, and
 the receipt location. Label each item as measured, proposed, or pending.
 Include the first unmet stop condition when handing off a blocked package.
 
+## Bounded range overlap
+
+The shared Rust task opener can opt into overlapping disjoint byte windows
+for an interruptible Parquet read. The decoder must request the projected
+ranges for the same batch before the reader schedules them. The policy
+admits one row group of up to 1,024 rows and at most four windows totaling
+64 KiB of compressed bytes. Adjacent ranges share a window. Reads stay
+within each projected window and use the authorized task's storage handle,
+cache identity and cancellation. The host bounds active readers.
+
+The fork and stock FDW sample `lakehouse.parallel_small_ranges` at scan
+open. Embedded callers select the same default-off policy before pulling
+from E3. The signed wire fixture held the first response while observing
+the second request, then canceled the batch and checked exact projected
+ranges and sticky cancellation. Qualify end-to-end latency and resource
+bounds on representative layouts before promoting the policy. For
+attribution, hold the planner variant, pin and window-growth settings fixed.
+[Embedded stream contract](02d-embedded-published-reader.md#owned-visible-batches-in-rust) ·
+[Signed overlap test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+
 ## Fixed contracts
 
 | Boundary | Required behavior |
 |---|---|
 | Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. Gate growth through the authorized, interruptible reader and keep it off by default. |
-| Physical range | Half-open offsets within one validated projected chunk. Include hidden equality-delete leaves in projection-width admission. Empty or ambiguous extents and wider projections follow the legacy reader. A body larger than the cap uses the exact read. |
+| Physical range | Half-open offsets within one validated projected chunk for growth. A coalesced window may span touching projected chunks with proven decoder demand. Include hidden equality-delete leaves in projection-width admission. Empty or ambiguous extents and wider projections follow the legacy reader. A body larger than the cap uses the exact read. |
 | Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
 | Memory | At most four retained window payloads, up to 1 MiB each, per admitted open file. Measure additional live response buffers, page bodies, block cache, and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
 | Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |
@@ -225,3 +250,65 @@ The existing Arrow batch ABI supplies values and live indices.
 
 No managed-cut admission follows from the FDW receipt. Cross-execution
 reuse retains its separate [provider and revocation gates](../21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review).
+
+## R5. Prune with a complete join-key bound
+
+The host owns relational legality, the execution dependency and whole-plan
+cost. Implement physical estimates, build-key reduction, exclusion tests and
+range selection once in `pgdatalake-core`. A sealed domain is an optional
+input to the admitted scan. The matched q35 experiment used literal bounds.
+[Physical tile selection and host inputs](02d-embedded-published-reader.md#physical-tile-selection) ·
+[Measured q35 case](../21-cache-performance-plan.md#q35-wire-and-operator-comparison-with-duckdb)
+
+### Implementation gates in dependency order
+
+1. **Prove pruning in the kernel.** Use a Rust test producer for a strict
+   integer inner equijoin. Put the only matching high key in the last build
+   partition. Exercise duplicates, NULLs, empty partitions, out-of-order
+   completion, early close, unknown statistics and changed parameters.
+   Compare the result bag against an exhaustive scan. Every surviving task
+   appears once per scan and an incomplete domain retains the ordinary
+   coverage. Preserve existing guards for position deletes, nonempty deletion
+   vectors and consumers requiring absolute row identities.
+2. **Deliver a real build dependency.** Start with one backend on the stock
+   and fork FDW. During a deliberately delayed build, observe zero probe
+   data-file opens. Check EXPLAIN, LIMIT 0/1, cursor suspension, rescan with
+   new parameters, permission denial, security barriers and prepared execution
+   under a new role or snapshot. Give two aliases different build filters
+   at the same pin and check each against its own result bag. Qualify the
+   fork's managed cut separately with an overlay-only build key and duplicate
+   matches across probe base and overlay. Pair ordinary and dynamically bounded plans with the literal-bound
+   13-of-145 SF1 control. Measure incremental build time, wait, spill, first
+   row, completion, groups, wire counts, bytes and memory. Keep full-coverage
+   q9, a broad domain and an unclustered fixture as negative controls.
+3. **Batch the surviving reads.** A single surviving original group can now use the
+   first-batch coalescer in a multi-group file. It validates the projected
+   ranges against the file index and the push decoder's demand for that
+   group. Caps remain 1,024 rows and 64 KiB. The sparse parallel variant
+   admits up to four ranges. Larger or multiple survivors use the ordinary
+   bounded reader. Generalizing this requires a new byte-coverage receipt. Match *which* groups the decoder selects per
+   scan. Begin with touching demanded ranges in one surviving group of one
+   scoped immutable object. Admit a gap only within an authorized extent and
+   explicit excess-byte, union-size and total in-flight limits. Never bridge
+   a rejected group. Use one read-ahead owner and charge concurrent windows
+   to one budget. Vary gap, width and concurrency on loopback and with added
+   delay. Trace signed byte intervals, overlaps, unused bytes and groups
+   touched on the wire. Exercise short reads, cancellation and early
+   close. [Current coalescer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/coalescing.rs) ·
+   [Reader guard](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+4. **Isolate decode and host costs.** Hold pins, projection, selected group
+   identities and the wire range trace fixed. Compare first batch, finish,
+   slot count, decode time and peak bytes. Replay the same pinned coverage
+   and visibility fixture through the owned Arrow interface when qualifying
+   ProximaDB and Python. Exercise backpressure, cancellation and retaining
+   an earlier batch. Each adapter needs its own pinned integration run.
+
+Use PostgreSQL's typed result and multiplicity as the PG control. Compare
+DuckDB cost or latency only on matching results at the same pins. Promote
+pruning after shaped SF1 and SF10 runs return identical results with lower
+completion time, fewer requests and the same or lower bytes on the selective
+case. Report startup and overhead on negative controls. Evaluate range
+policies separately under the caller's byte and latency budgets. Record
+policy version, eligible and chosen variants, decline reason and requested
+and granted concurrency under the telemetry policy. Keep key values and
+object identities out of user-facing optimization diagnostics.

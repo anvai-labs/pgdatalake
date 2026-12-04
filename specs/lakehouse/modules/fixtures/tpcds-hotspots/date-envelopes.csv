@@ -1,0 +1,82 @@
+q,scope,probe,key,date_filter,build_rows,lo,hi,file_groups,overlap,unknown
+5,channel branch,store_sales,ss_sold_date_sk,d_date BETWEEN DATE '2000-08-19' AND DATE '2000-08-19' + INTERVAL '14 days',15,2451776,2451790,176,176,0
+5,channel branch,store_returns,sr_returned_date_sk,d_date BETWEEN DATE '2000-08-19' AND DATE '2000-08-19' + INTERVAL '14 days',15,2451776,2451790,18,18,0
+5,channel branch,catalog_sales,cs_sold_date_sk,d_date BETWEEN DATE '2000-08-19' AND DATE '2000-08-19' + INTERVAL '14 days',15,2451776,2451790,88,2,0
+5,channel branch,catalog_returns,cr_returned_date_sk,d_date BETWEEN DATE '2000-08-19' AND DATE '2000-08-19' + INTERVAL '14 days',15,2451776,2451790,9,2,0
+5,channel branch,web_sales,ws_sold_date_sk,d_date BETWEEN DATE '2000-08-19' AND DATE '2000-08-19' + INTERVAL '14 days',15,2451776,2451790,44,44,0
+5,channel branch,web_returns,wr_returned_date_sk,d_date BETWEEN DATE '2000-08-19' AND DATE '2000-08-19' + INTERVAL '14 days',15,2451776,2451790,5,5,0
+7,store sales,store_sales,ss_sold_date_sk,d_year=2001,365,2451911,2452275,176,176,0
+13,store sales,store_sales,ss_sold_date_sk,d_year=2001,365,2451911,2452275,176,176,0
+52,store sales,store_sales,ss_sold_date_sk,d_year=2001,365,2451911,2452275,176,176,0
+14,cross-items arm only,store_sales,ss_sold_date_sk,d_year BETWEEN 1999 AND 2001,1096,2451180,2452275,176,176,0
+14,cross-items arm only,web_sales,ws_sold_date_sk,d_year BETWEEN 1999 AND 2001,1096,2451180,2452275,44,44,0
+14,cross-items arm only,catalog_sales,cs_sold_date_sk,d_year BETWEEN 1999 AND 2001,1096,2451180,2452275,88,54,0
+15,cross-items arm only,store_sales,ss_sold_date_sk,d_year BETWEEN 1999 AND 2001,1096,2451180,2452275,176,176,0
+15,cross-items arm only,web_sales,ws_sold_date_sk,d_year BETWEEN 1999 AND 2001,1096,2451180,2452275,44,44,0
+15,cross-items arm only,catalog_sales,cs_sold_date_sk,d_year BETWEEN 1999 AND 2001,1096,2451180,2452275,88,54,0
+18,d1,store_sales,ss_sold_date_sk,d_quarter_name='2001Q1',91,2451911,2452001,176,176,0
+18,d2/d3,catalog_sales,cs_sold_date_sk,"d_quarter_name IN ('2001Q1','2001Q2','2001Q3')",274,2451911,2452184,88,11,0
+18,d2/d3,store_returns,sr_returned_date_sk,"d_quarter_name IN ('2001Q1','2001Q2','2001Q3')",274,2451911,2452184,18,18,0
+23,inventory,inventory,inv_date_sk,d_month_seq BETWEEN 1200 AND 1211,366,2451545,2451910,717,144,0
+24,catalog and web outer branches,catalog_sales,cs_sold_date_sk,d_year=2000 AND d_moy=7,31,2451727,2451757,88,2,0
+24,catalog and web outer branches,web_sales,ws_sold_date_sk,d_year=2000 AND d_moy=7,31,2451727,2451757,44,44,0
+25,catalog and web outer branches,catalog_sales,cs_sold_date_sk,d_year=2000 AND d_moy=7,31,2451727,2451757,88,2,0
+25,catalog and web outer branches,web_sales,ws_sold_date_sk,d_year=2000 AND d_moy=7,31,2451727,2451757,44,44,0
+24,customer/item CTE,store_sales,ss_sold_date_sk,d_year BETWEEN 2000 AND 2003,1461,2451545,2453005,176,176,0
+25,customer/item CTE,store_sales,ss_sold_date_sk,d_year BETWEEN 2000 AND 2003,1461,2451545,2453005,176,176,0
+28,d1,store_sales,ss_sold_date_sk,d_year=1999 AND d_moy=4,30,2451270,2451299,176,176,0
+28,d2/d3,store_returns,sr_returned_date_sk,d_year=1999 AND d_moy BETWEEN 4 AND 10,214,2451270,2451483,18,18,0
+28,d2/d3,catalog_sales,cs_sold_date_sk,d_year=1999 AND d_moy BETWEEN 4 AND 10,214,2451270,2451483,88,10,0
+30,store sales,store_sales,ss_sold_date_sk,d_year=1999,365,2451180,2451544,176,176,0
+35,both sales aliases,catalog_sales,cs_sold_date_sk,d_date BETWEEN DATE '2001-03-09' AND DATE '2001-03-09' + INTERVAL '90 days',91,2451978,2452068,88,4,0
+36,channel branches,store_sales,ss_sold_date_sk,d_year=2001 AND d_moy=3,31,2451970,2452000,176,176,0
+36,channel branches,catalog_sales,cs_sold_date_sk,d_year=2001 AND d_moy=3,31,2451970,2452000,88,2,0
+36,channel branches,web_sales,ws_sold_date_sk,d_year=2001 AND d_moy=3,31,2451970,2452000,44,44,0
+42,materialized aggregate input,inventory,inv_date_sk,d_year=2000,366,2451545,2451910,717,144,0
+43,materialized aggregate input,inventory,inv_date_sk,d_year=2000,366,2451545,2451910,717,144,0
+50,store sales,store_sales,ss_sold_date_sk,"d_year BETWEEN 2000 AND 2002 AND d_dow IN (6,0)",314,2451545,2452638,176,176,0
+54,d2,store_returns,sr_returned_date_sk,d_year=2001 AND d_moy=8,31,2452123,2452153,18,18,0
+58,my_customers,catalog_sales,cs_sold_date_sk,d_year=1999 AND d_moy=1,31,2451180,2451210,88,2,0
+58,my_customers,web_sales,ws_sold_date_sk,d_year=1999 AND d_moy=1,31,2451180,2451210,44,44,0
+58,my_revenue,store_sales,ss_sold_date_sk,d_month_seq BETWEEN (SELECT d_month_seq+1 FROM dates WHERE d_year=1999 AND d_moy=1 LIMIT 1) AND (SELECT d_month_seq+3 FROM dates WHERE d_year=1999 AND d_moy=1 LIMIT 1),89,2451211,2451299,176,176,0
+64,channel branches,store_sales,ss_sold_date_sk,d_year=2000 AND d_moy=10,31,2451819,2451849,176,176,0
+64,channel branches,catalog_sales,cs_sold_date_sk,d_year=2000 AND d_moy=10,31,2451819,2451849,88,3,0
+64,channel branches,web_sales,ws_sold_date_sk,d_year=2000 AND d_moy=10,31,2451819,2451849,44,44,0
+72,"year envelope, other predicates retained",store_sales,ss_sold_date_sk,d_year BETWEEN 1998 AND 2000,1096,2450815,2451910,176,176,0
+76,catalog sold-date edge only,catalog_sales,cs_sold_date_sk,d_year=1998,365,2450815,2451179,88,18,0
+81,channel branches,store_sales,ss_sold_date_sk,d_date BETWEEN DATE '2000-08-10' AND DATE '2000-08-10' + INTERVAL '30 days',31,2451767,2451797,176,176,0
+81,channel branches,catalog_sales,cs_sold_date_sk,d_date BETWEEN DATE '2000-08-10' AND DATE '2000-08-10' + INTERVAL '30 days',31,2451767,2451797,88,3,0
+81,channel branches,web_sales,ws_sold_date_sk,d_date BETWEEN DATE '2000-08-10' AND DATE '2000-08-10' + INTERVAL '30 days',31,2451767,2451797,44,44,0
+81,channel branches,store_returns,sr_returned_date_sk,d_date BETWEEN DATE '2000-08-10' AND DATE '2000-08-10' + INTERVAL '30 days',31,2451767,2451797,18,18,0
+81,channel branches,catalog_returns,cr_returned_date_sk,d_date BETWEEN DATE '2000-08-10' AND DATE '2000-08-10' + INTERVAL '30 days',31,2451767,2451797,9,2,0
+81,channel branches,web_returns,wr_returned_date_sk,d_date BETWEEN DATE '2000-08-10' AND DATE '2000-08-10' + INTERVAL '30 days',31,2451767,2451797,5,5,0
+82,preserved store input only,store_sales,ss_sold_date_sk,d_year=1998,365,2450815,2451179,176,176,0
+83,store sales,store_sales,ss_sold_date_sk,d_year BETWEEN 2000 AND 2002 AND d_dow=1,157,2451547,2452639,176,176,0
+84,preserved sales inputs only,store_sales,ss_sold_date_sk,d_date BETWEEN DATE '2002-08-14' AND DATE '2002-08-14' + INTERVAL '30 days',31,2452501,2452531,176,176,0
+84,preserved sales inputs only,catalog_sales,cs_sold_date_sk,d_date BETWEEN DATE '2002-08-14' AND DATE '2002-08-14' + INTERVAL '30 days',31,2452501,2452531,88,3,0
+84,preserved sales inputs only,web_sales,ws_sold_date_sk,d_date BETWEEN DATE '2002-08-14' AND DATE '2002-08-14' + INTERVAL '30 days',31,2452501,2452531,44,44,0
+86,inventory,inventory,inv_date_sk,d_date BETWEEN DATE '2001-01-13' AND DATE '2001-01-13' + INTERVAL '60 days',61,2451923,2451983,717,23,0
+89,web sales,web_sales,ws_sold_date_sk,d_year=1998,365,2450815,2451179,44,44,0
+95,catalog returns,catalog_returns,cr_returned_date_sk,d_year=2000 AND d_moy=12,31,2451880,2451910,9,3,0
+98,outer web sales only,web_sales,ws_ship_date_sk,d_date BETWEEN DATE '2002-05-01' AND DATE '2002-05-01' + INTERVAL '60 days',61,2452396,2452456,44,44,0
+99,outer web sales only,web_sales,ws_ship_date_sk,d_date BETWEEN DATE '2001-04-01' AND DATE '2001-04-01' + INTERVAL '60 days',61,2452001,2452061,44,44,0
+1,return aggregate,store_returns,sr_returned_date_sk,d_year=2000,366,2451545,2451910,18,18,0
+6,fact date,store_sales,ss_sold_date_sk,d_month_seq = (SELECT DISTINCT d_month_seq FROM dates WHERE d_year=2002 AND d_moy=3),31,2452335,2452365,176,176,0
+8,fact date,store_sales,ss_sold_date_sk,d_qoy=2 AND d_year=1998,91,2450906,2450996,176,176,0
+10,membership test branches,store_sales,ss_sold_date_sk,d_year=2001 AND d_moy BETWEEN 3 AND 6,122,2451970,2452091,176,176,0
+10,membership test branches,web_sales,ws_sold_date_sk,d_year=2001 AND d_moy BETWEEN 3 AND 6,122,2451970,2452091,44,44,0
+10,membership test branches,catalog_sales,cs_sold_date_sk,d_year=2001 AND d_moy BETWEEN 3 AND 6,122,2451970,2452091,88,4,0
+17,outer catalog sales only,catalog_sales,cs_ship_date_sk,d_date BETWEEN DATE '2002-04-01' AND DATE '2002-04-01' + INTERVAL '60 days',61,2452366,2452426,88,5,0
+19,catalog sales,catalog_sales,cs_sold_date_sk,d_year=2001,365,2451911,2452275,88,19,0
+20,store sales,store_sales,ss_sold_date_sk,d_moy=11 AND d_year=2002,30,2452580,2452609,176,176,0
+22,inventory aggregate,inventory,inv_date_sk,d_date BETWEEN DATE '1999-06-22' - INTERVAL '30 days' AND DATE '1999-06-22' + INTERVAL '30 days',61,2451322,2451382,717,26,0
+29,catalog sales,catalog_sales,cs_sold_date_sk,d_year=2002,365,2452276,2452640,88,18,0
+32,d1,store_sales,ss_sold_date_sk,d_moy=4 AND d_year=1998,30,2450905,2450934,176,176,0
+32,d2,store_returns,sr_returned_date_sk,d_moy BETWEEN 4 AND 7 AND d_year=1998,122,2450905,2451026,18,18,0
+32,d3,catalog_sales,cs_sold_date_sk,"d_year IN (1998,1999,2000)",1096,2450815,2451910,88,53,0
+39,store sales,store_sales,ss_sold_date_sk,d_year=2000,366,2451545,2451910,176,176,0
+55,separate cumulative channel inputs,web_sales,ws_sold_date_sk,d_month_seq BETWEEN 1212 AND 1223,365,2451911,2452275,44,44,0
+55,separate cumulative channel inputs,store_sales,ss_sold_date_sk,d_month_seq BETWEEN 1212 AND 1223,365,2451911,2452275,176,176,0
+69,two grouped sales inputs,store_sales,ss_sold_date_sk,d_month_seq BETWEEN 1176 AND 1187,365,2450815,2451179,176,176,0
+71,store sales,store_sales,ss_sold_date_sk,d_month_seq BETWEEN 1217 AND 1228,365,2452062,2452426,176,176,0
+74,store sales,store_sales,ss_sold_date_sk,d_month_seq BETWEEN 1220 AND 1231,365,2452154,2452518,176,176,0

@@ -1,5 +1,62 @@
 # Lakehouse progress and release gates
 
+## Reader and planner performance
+
+The q35 joined-input aggregate rewrite is implemented and locally verified
+on the fork and stock PG19. The SF1 query returned `16752.74` on both builds.
+The fork completed in 4.49 s with 248 range GETs. The date-first correlated
+control used 1,944. Stock PG19 completed in 4.60 s with the rewrite enabled.
+Both builds passed the q1/q6/q35 planner fixture. The verified planner result
+is a single-sample receipt. [Rewrite contract and measurement](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1)
+
+The shared reader's opt-in small-range overlap passed the signed Rust wire
+test with a held response, exact projected ranges, and cancellation.
+Production-scale latency and the ProximaDB and Python adapters still need
+their own receipts. The plan selector is a separate dependency chain.
+It starts with validated rewrites and existing telemetry, then adds L1,
+with L2 conditional on its residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
+
+### Reader performance and host qualification status
+
+Three of eight tracked gates have landed (37.5%). This is a milestone count
+with equal weights. It does not estimate engineering hours or calendar time.
+
+```text
+[DONE q35 attribution] --> [DONE grouped rewrite #141] --> [ACTIVE paired receipt #142]
+                                                                        |
+[ACTIVE P3 sweep and resilience] ---------------------------------------+--> [WAIT scale + selector fit]
+
+[DONE bounded opens #143] --+--> [WAIT ProximaDB tiles]
+                            +--> [WAIT Python Arrow C Stream]
+```
+
+The rewrite and file-open admission are merged. #143 covers both the FDW and
+the published base of managed Iceberg cuts. Its local fault drills exercised
+cancellation, backend exit and rescan at the original pin. Its versioned
+40-file fixture measures about 2x speedup at width four with the same row bag
+and storage requests. The paired q35 receipt tooling is in draft #142. Its
+local test covers the plan change and result parity. Named SF1/SF10 measurements
+remain open. [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
+[Paired q35 qualification](https://github.com/anvai-labs/pgdatalake/pull/142)
+
+The sweep digest update is locally verified. Stock PG19 and DuckDB agreed on
+a fixture with reversed result order, duplicate rows, NULL dates and exact
+decimals. A same-count change failed and withheld the timing summary. The
+catalog-config retry is also verified locally. The loopback fixture observed
+recovery after one connection refusal, failure after two refusals, the
+remaining deadline on retry, and a single attempt on response timeout.
+The fork exposes `lakehouse.read_profile(true)` for snapshot and reset in
+one backend. P3 integration and the full pinned sweep remain open.
+[Sweep contract](../../scripts/perf/README.md#full-sweep-result-checking) ·
+[Catalog contract](03-catalog.md#2-rest-catalog-operation-contracts) ·
+[Read profiling](21-cache-performance-plan.md#opt-in-read-phase-diagnostic)
+
+The ProximaDB and Python qualification gates can proceed independently of
+the PostgreSQL selector fit. Each host still needs its own pin, cancellation
+and retention receipt. Fit the selector once the labeled sweep is complete.
+[Host gates](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) ·
+[Selector gates](19-query-shape-taxonomy-and-cost-model.md#4c-slice-interdependencies-binding-order)
+
 ## Published reader and current dependency order
 
 The [source recovery release](retro/v0.1.0-reader.1.md) is tagged on `lakehouse-dev`

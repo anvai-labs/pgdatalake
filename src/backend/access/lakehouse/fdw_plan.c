@@ -174,10 +174,11 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 #define PLAN_ROWS_METADATA 1
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
-static bool lakehouse_cache_enabled = true;
+bool		lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
-static bool lakehouse_read_coalescing = false;
-static int	lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
+bool		lakehouse_read_coalescing = false;
+bool		lakehouse_parallel_small_ranges = false;
+int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
@@ -193,6 +194,12 @@ static void
 assign_transport_pool(bool enabled, void *extra)
 {
 	pg_datalake_core_read_transport_pool_set_enabled(enabled);
+}
+
+static void
+assign_parallel_small_ranges(bool enabled, void *extra)
+{
+	pg_datalake_core_parallel_small_ranges_set_enabled(enabled);
 }
 
 static void
@@ -247,6 +254,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{NULL, 0, false}
 	};
 
+	lakehouse_join_bound_init();
 	DefineCustomEnumVariable("lakehouse.plan_rows_mode",
 							 "Foreign-table row estimates: \"default\" uses local statistics, \"metadata\" enables operator remote estimates.",
 							 NULL,
@@ -276,6 +284,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_transport_pool, NULL);
+	DefineCustomBoolVariable("lakehouse.parallel_small_ranges",
+							 "Overlap bounded small Parquet ranges requested for one batch.",
+							 NULL,
+							 &lakehouse_parallel_small_ranges,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_parallel_small_ranges, NULL);
 	DefineCustomBoolVariable("lakehouse.read_coalescing",
 							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
 							 NULL,
@@ -283,6 +298,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
+	lakehouse_file_open_guc_init();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",
 							 NULL,
@@ -312,6 +328,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 1e12, 1, 1e15,
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
+	lakehouse_agg_pullup_guc_init();
 }
 
 static bool
@@ -630,10 +647,9 @@ append_json_string(StringInfo buf, const char *s)
  * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
- * not pruning). Numeric semantics: int/date/timestamp constants pass as
- * their binary width (micros for timestamps — matches the parquet stats
- * bounds, doc 05 §4); float passes through. 13-review #4: text types
- * push only under the collation rules above; ALL other types (whose
+ * not pruning). Integer constants retain their numeric values.
+ * Temporal and floating-point comparisons stay local. Text types push
+ * only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility
  * must not call user-defined output functions.
@@ -731,47 +747,23 @@ TranslateQual(Expr *expr, TupleDesc tupdesc)
 				value_buf = psprintf("%lld",
 									 (long long) DatumGetInt32(con->constvalue));
 				break;
-			case DATEOID:
-
-				/*
-				 * PG date = days since 2000-01-01; Iceberg = days since
-				 * 1970-01-01. Pushing the raw datum compared every date
-				 * predicate against bounds 10957 days off.
-				 */
-				value_buf = psprintf("%lld",
-									 (long long) DatumGetInt32(con->constvalue) +
-									 (POSTGRES_EPOCH_JDATE -
-									  UNIX_EPOCH_JDATE));
-				break;
 			case INT8OID:
 				value_buf = psprintf("%lld",
 									 (long long) DatumGetInt64(con->constvalue));
 				break;
+			case DATEOID:
 			case TIMESTAMPOID:
 			case TIMESTAMPTZOID:
-				/* PG micros since 2000 -> Iceberg micros since 1970 */
-				value_buf = psprintf("%lld",
-									 (long long) (DatumGetInt64(con->constvalue) +
-												  946684800000000LL));
-				break;
 			case FLOAT4OID:
 			case FLOAT8OID:
-				{
-					char	   *out = DatumGetCString(typid == FLOAT4OID
-													  ? DirectFunctionCall1(float4out, con->constvalue)
-													  : DirectFunctionCall1(float8out, con->constvalue));
 
-					/*
-					 * out funcs give shortest round-trip decimal (%g loses
-					 * digits and mis-pruned near-bound files); NaN/Infinity
-					 * are not JSON numbers -> no pushdown (the local filter
-					 * still applies)
-					 */
-					if (strstr(out, "NaN") || strstr(out, "Inf"))
-						return NULL;
-					value_buf = out;
-					break;
-				}
+				/*
+				 * A bare JSON number cannot prove temporal units, time zone
+				 * or typmod rounding. Float pruning also needs the SQL
+				 * precision and PostgreSQL's ordering of NaNs. Keep these
+				 * comparisons local until the contract carries them.
+				 */
+				return NULL;
 			case TEXTOID:
 			case VARCHAROID:
 			case NAMEOID:

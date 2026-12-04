@@ -1,0 +1,394 @@
+"""Check shared file-open admission for foreign scans and managed Iceberg cuts."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Condition, Event
+from time import monotonic, sleep
+from uuid import uuid4
+
+from embedded_reader_fixture import VECTOR_PATH, materialize
+
+recorder = import_module("scoped-read-check").recorder
+root = "s3://warehouse/ns/events"
+catalog_route = "/v1/site/namespaces/ns/tables/events"
+fdw_sql = (Path(__file__).resolve().parents[3] / "backend/access/lakehouse/stock/lakehouse--1.0-fdw.sql").read_text()
+
+
+@contextmanager
+def cluster(bindir, module, limit):
+    with TemporaryDirectory() as tmp:
+        data = Path(tmp) / "data"
+        subprocess.run([bindir / "initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"],
+                       check=True, stdout=subprocess.DEVNULL)
+        with (data / "postgresql.conf").open("a") as config:
+            config.write(f"\nport=5432\nlisten_addresses=''\nunix_socket_directories='{tmp}'\n"
+                         f"shared_preload_libraries='{module}'\nlakehouse.file_open_server_limit={limit}\n")
+            if module.name == "lakehouse.so":
+                config.write("lakehouse.publisher_enabled=off\n")
+        ctl = [bindir / "pg_ctl", "-D", data, "-w"]
+        subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
+        try:
+            def sql(statement, *, app="monitor", user="postgres", error=None):
+                env = os.environ | dict(PGHOST=tmp, PGPORT="5432", PGDATABASE="postgres",
+                                        PGUSER=user, PGAPPNAME=app, PGOPTIONS="")
+                result = subprocess.run([bindir / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                                         "-v", "VERBOSITY=verbose"], input=statement, env=env,
+                                        capture_output=True, text=True, timeout=25)
+                if error:
+                    assert result.returncode and error in result.stderr, result
+                elif result.returncode:
+                    raise RuntimeError(result.stderr)
+                return result.stdout.strip()
+            yield sql
+        finally:
+            subprocess.run(ctl + ["-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
+
+
+def wait_for_backend(sql, app):
+    until = monotonic() + 10
+    while monotonic() < until:
+        pid = sql(f"SELECT pid FROM pg_stat_activity WHERE application_name='{app}' "
+                  "AND wait_event_type='Extension' AND wait_event='LakehouseFileOpen'")
+        if pid:
+            return int(pid)
+        sleep(0.02)
+    raise AssertionError(f"{app} did not wait for file admission")
+
+
+def check(args, directory):
+    vector = json.loads(VECTOR_PATH.read_text())
+    managed = args.module.name == "lakehouse.so"
+    # The managed enrollment qualifies exactly one schema. Give the older
+    # file its current field names, keeping its distinct physical column order.
+    vector["data_files"][0]["physical_fields"][1]["name"] = "score"
+    template = vector["data_files"][-1]
+    for index in range(12):
+        vector["data_files"].append(template | {"id": f"part-{index}.parquet", "rows": [[100 + index, "keep"]]})
+    # A disjoint key forces the bound to exclude every physical probe group.
+    vector["schema"].append(dict(id=13, name="disjoint_key", type="long", required=False))
+    for file in vector["data_files"]:
+        file["physical_fields"] = [*file["physical_fields"], dict(id=13, name="disjoint_key")]
+        file["rows"] = [[*row, 1000] for row in file["rows"]]
+        endpoint_value = [dict(key=13, value=(1000).to_bytes(8, "little", signed=True))]
+        file["bounds"] = dict(lower_bounds=endpoint_value, upper_bounds=endpoint_value)
+    data_paths = {f"/warehouse/ns/events/data/{file['id']}" for file in vector["data_files"]}
+    expected = [10, 12, 20, 20, 30, *range(100, 112), None]
+    pointer = materialize(vector, directory, root)
+    metadata = json.loads(pointer.read_text())
+    metadata["schemas"] = [s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"]]
+    pointer.write_text(json.dumps(metadata))
+    entered = Condition()
+    probe_overlap = Event()
+    probing_heads = 0
+    head_overlap = Event()
+    held_heads = 0
+    release = Event()
+    release.set()
+
+    def catalog(method, path, headers):
+        if method != "GET" or path != catalog_route:
+            return 404, [], b""
+        body = json.dumps({"metadata-location": f"{root}/{pointer.relative_to(directory)}"}).encode()
+        return 200, [("Content-Length", str(len(body)))], body
+
+    def objects(method, path, headers):
+        nonlocal held_heads, probing_heads
+        if probe_overlap.is_set() and method == "HEAD" and "/part-" in path:
+            with entered:
+                probing_heads += 1
+                if probing_heads == 2:
+                    head_overlap.set()
+            if not head_overlap.wait(4):
+                return 503, [], b""
+        if not headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 Credential=fixture-key/"):
+            return 403, [], b""
+        if path in data_paths and method == "HEAD" and not release.is_set():
+            with entered:
+                held_heads += 1
+                entered.notify_all()
+            if not release.wait(20):
+                return 503, [], b""
+        file = directory / path.removeprefix("/warehouse/ns/events/")
+        if not file.is_file():
+            return 404, [], b""
+        body = file.read_bytes()
+        status = 200
+        response = [("ETag", '"fixture"'), ("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")]
+        if "Range" in headers:
+            first, last = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+            last = min(last, len(body) - 1)
+            response.append(("Content-Range", f"bytes {first}-{last}/{len(body)}"))
+            body, status = body[first:last + 1], 206
+        return status, response + [("Content-Length", str(len(body)))], body
+
+    limit = args.server_limit
+    with (recorder(catalog) as endpoint, recorder(objects) as storage,
+          cluster(args.bindir, args.module, limit) as sql):
+        sql("CREATE EXTENSION lakehouse" if managed else
+            "CREATE SCHEMA lakehouse;\n" + fdw_sql.replace("MODULE_PATHNAME", str(args.module)))
+        sql(f"""
+            CREATE ROLE batch LOGIN;
+            ALTER ROLE batch SET lakehouse.file_open_concurrency=32;
+            CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{endpoint}', catalog_prefix 'site', warehouse 'smoke', s3_endpoint '{storage}',
+                s3_region 'us-east-1', storage_root '{root}', expected_table_uuid '{vector["table"]["table_uuid"]}');
+            CREATE USER MAPPING FOR batch SERVER enrolled OPTIONS
+                (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE events(score bigint, customer_key text, disjoint_key bigint) SERVER enrolled
+                OPTIONS (table 'ns.events', snapshot_id '{vector["table"]["snapshot_id"]}');
+            ALTER FOREIGN TABLE events OWNER TO batch;
+            GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
+            GRANT USAGE ON SCHEMA lakehouse TO batch;
+        """)
+        sql("SET lakehouse.file_open_server_limit=128", user="batch", error="55P02")
+        assert sql("SHOW lakehouse.file_open_concurrency; BEGIN; SET LOCAL lakehouse.file_open_concurrency=1;"
+                   "SHOW lakehouse.file_open_concurrency; COMMIT; SHOW lakehouse.file_open_concurrency;",
+                   user="batch").splitlines() == ["32", "1", "32"]
+        if managed:
+            pin = vector["table"]["snapshot_id"]
+            binding = uuid4()
+            sql(f"""
+                CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                    endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
+                CREATE TABLE cut_events(score bigint, customer_key text, disjoint_key bigint) USING lakehouse WITH (write_mode='staged');
+                SELECT lakehouse.attach_table('cut_events', 'ns.events', 'cut_catalog');
+                SELECT lakehouse.enroll_managed_capture_with_anchor('cut_events', 'ns.events', 'cut_catalog',
+                    '{uuid4()}', '{binding}', '{uuid4()}', '{vector["table"]["table_uuid"]}', '{root}',
+                    {metadata["current-schema-id"]}, 0, {pin});
+                GRANT SELECT, INSERT ON cut_events TO batch;
+                GRANT EXECUTE ON FUNCTION lakehouse.managed_read_cut_evidence() TO batch;
+                CREATE SERVER cut_reader FOREIGN DATA WRAPPER lakehouse_publication_credentials;
+                CREATE USER MAPPING FOR batch SERVER cut_reader OPTIONS
+                    (purpose 'read', token 'fixture', s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+                SELECT lakehouse.grant_managed_read('{binding}', 'batch', umid, 'site')
+                    FROM pg_user_mappings WHERE srvname='cut_reader' AND usename='batch';
+            """)
+            # A committed local append is visible through the cut only. Its key
+            # duplicates a published row so a lost or repeated overlay changes the bag.
+            sql("INSERT INTO cut_events VALUES (20, 'keep')", user="batch")
+            managed_rows = [10, 12, 20, 20, 20, 30, *range(100, 112), None]
+            probe_overlap.set()
+            try:
+                rows, evidence = sql("SELECT json_agg(score ORDER BY score) FROM cut_events;"
+                                     "SELECT lakehouse.managed_read_cut_evidence()", user="batch").splitlines()
+            finally:
+                probe_overlap.clear()
+            cut = json.loads(evidence)
+            assert json.loads(rows) == managed_rows and cut["pin"] == int(pin) and len(cut["overlay"]) == 1, (rows, cut)
+            assert head_overlap.is_set(), "managed data files opened serially"
+            event = json.loads(sql("""
+                SELECT reader_event FROM lakehouse.query_stats
+                WHERE (reader_event #>> '{coverage,managed_relations}')::integer > 0
+                  AND executor_active_ms > 0 AND origin_gets > 0
+                  AND row_groups_examined IS NULL
+                ORDER BY captured_at DESC LIMIT 1
+            """))
+            assert event["coverage"]["fdw_scans"] == 0 and not event["scans"], event
+            # Exercise the same relational rule through a managed cut with
+            # both published duplicates and a transaction-visible overlay.
+            membership = ("SELECT a.score FROM cut_events a WHERE (SELECT count(*) "
+                          "FROM cut_events b WHERE a.score=b.score) > 0 ORDER BY 1")
+            for gate in ("off", "on"):
+                prefix = f"SET lakehouse.agg_pullup={gate}; SET ROLE batch; "
+                assert list(map(int, sql(prefix + membership).splitlines())) == [
+                    n for n in managed_rows if n is not None]
+                plan = json.loads(sql(prefix + "EXPLAIN (FORMAT JSON) " + membership))
+                assert ('"Parent Relationship": "SubPlan"' in json.dumps(plan)) == (gate == "off")
+
+            # Query capture is admin-controlled, independent of both planning
+            # and query correctness. Suspended portals each own their sample.
+            count_events = "SELECT count(*) FROM lakehouse.query_stats"
+            probe = "SELECT score FROM events LIMIT 1"
+            before = int(sql(count_events))
+            assert sql("SHOW lakehouse.telemetry") == "on"
+            sql("SET lakehouse.telemetry=off", user="batch", error="42501")
+            value = sql("SET lakehouse.telemetry=off; SET ROLE batch; " + probe)
+            assert int(sql(count_events)) == before
+            assert sql("SET lakehouse.telemetry=on; SET ROLE batch; " + probe) == value
+            assert int(sql(count_events)) == before + 1
+            sql("BEGIN; SET LOCAL ROLE batch; DECLARE a CURSOR FOR " + probe +
+                "; DECLARE b CURSOR FOR " + probe + "; FETCH a; " + probe +
+                "; FETCH b; CLOSE b; CLOSE a; COMMIT")
+            assert int(sql(count_events)) == before + 4
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            scan = latest["scans"][0]
+            assert scan["rescan_calls"] == 0 and scan["estimated_rows_per_scan"] >= 0
+            assert scan["file_open_queue"]["lookahead_started"] >= 0
+            assert latest["shape"]["subplans"] == latest["shape"]["semi_joins"] == 0
+            assert "plan_rows" not in latest
+            sql("SET lakehouse.telemetry_plan_rows=on", user="batch", error="42501")
+            measured = ("SELECT p.score FROM events p JOIN events b ON p.score=b.score "
+                        "WHERE b.customer_key='keep'")
+            sql("SET lakehouse.telemetry_plan_rows=on; "
+                "SET enable_nestloop=off; SET enable_mergejoin=off; SET ROLE batch; " + measured)
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            assert not latest["plan_rows_truncated"]
+            scans = {node["node"]: node for node in latest["plan_rows"] if node["kind"] == "foreign_scan"}
+            assert len(scans) == 2 and all(scan["actual_loops"] == 1 for scan in scans.values())
+            assert sorted(scan["actual_rows"] for scan in scans.values()) == [17, 18]
+            assert all(scan["estimated_rows_per_scan"] ==
+                       scans[scan["node"]]["estimated_rows_per_loop"] for scan in latest["scans"])
+            joins = [node for node in latest["plan_rows"] if node["kind"] == "hash_join"]
+            assert len(joins) == 1 and joins[0]["actual_loops"] == 1 and joins[0]["actual_rows"] == 18
+            assert joins[0]["join_type"] == "inner"
+            build = next(node for node in latest["plan_rows"] if node["kind"] == "hash_build")
+            assert joins[0]["inner_node"] == build["node"]
+            assert {joins[0]["outer_node"], build["outer_node"]} == set(scans)
+            repeated = ("SELECT p.score, (SELECT b.customer_key FROM events b "
+                        "WHERE b.score=p.score LIMIT 1) FROM events p ORDER BY p.score")
+            capture = "SET lakehouse.telemetry_plan_rows=on; "
+            sql(capture + "SET ROLE batch; " + repeated)
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            assert sorted(node["actual_loops"] for node in latest["plan_rows"]
+                          if node["kind"] == "foreign_scan") == [1, 18]
+            # One overflowed planner estimate must preserve both records at COMMIT.
+            before = int(sql(count_events))
+            sql("BEGIN; " + capture + "SET LOCAL jit=off; SET LOCAL ROLE batch; " + probe +
+                "; SET LOCAL cpu_operator_cost='1e308'; " + probe + "; COMMIT")
+            assert int(sql(count_events)) == before + 2
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            scan = next(node for node in latest["plan_rows"] if node["kind"] == "foreign_scan")
+            assert scan["estimated_total_cost"] is None and scan["actual_rows"] == 1, scan
+            before = int(sql(count_events))
+            sql(capture + "SET lakehouse.telemetry=off; SET ROLE batch; " + probe)
+            assert int(sql(count_events)) == before
+            direct = ("SELECT a.score FROM events a WHERE "
+                      "(SELECT count(*) FROM events b WHERE b.score=a.score)>0 LIMIT 1")
+            sql("REVOKE USAGE ON SCHEMA lakehouse FROM batch")
+            before = int(sql(count_events))
+            plan = json.loads(sql("SET lakehouse.agg_pullup=on; SET ROLE batch; "
+                                  "EXPLAIN (FORMAT JSON) " + direct))
+            assert '"Parent Relationship": "SubPlan"' not in json.dumps(plan)
+            sql(direct, user="batch")
+            assert int(sql(count_events)) == before + 1
+            for proc in ("pg_catalog.count()", "pg_catalog.int84gt(bigint,integer)"):
+                # The connection aborts this transaction on the expected error.
+                sql("BEGIN; SET plan_cache_mode=force_generic_plan; SET lakehouse.agg_pullup=on; "
+                    "SET ROLE batch; PREPARE probe AS " + direct + "; EXECUTE probe; RESET ROLE; "
+                    "REVOKE EXECUTE ON FUNCTION " + proc + " FROM PUBLIC; SET ROLE batch; "
+                    "EXECUTE probe", error="42501")
+            sql("GRANT USAGE ON SCHEMA lakehouse TO batch")
+            # Relabeling a domain to its base type can hide input constraints.
+            sql("CREATE DOMAIN score_domain AS bigint CHECK (VALUE >= 0); "
+                "CREATE FOREIGN TABLE domain_events(score score_domain, customer_key text) "
+                f"SERVER enrolled OPTIONS (table 'ns.events', snapshot_id '{pin}'); "
+                "ALTER FOREIGN TABLE domain_events OWNER TO batch")
+            domain_count = direct.replace("FROM events b", "FROM domain_events b")
+            domain_plan = sql("SET lakehouse.agg_pullup=on; SET ROLE batch; "
+                              "EXPLAIN (FORMAT JSON) " + domain_count)
+            assert '"Parent Relationship": "SubPlan"' in domain_plan
+            # A rejected telemetry insert must leave the user's commit intact.
+            sql("ALTER TABLE lakehouse.query_stats ADD CONSTRAINT reject_observation CHECK (false) NOT VALID")
+            sql("CREATE TABLE commit_receipt(id int); BEGIN; INSERT INTO commit_receipt VALUES (1); "
+                "SET LOCAL ROLE batch; " + probe + "; COMMIT")
+            assert sql("SELECT id FROM commit_receipt") == "1"
+            sql("ALTER TABLE lakehouse.query_stats DROP CONSTRAINT reject_observation")
+        result_query = "SELECT json_agg(score ORDER BY score) FROM events"
+        assert json.loads(sql(result_query, user="batch")) == expected
+        explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+        plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
+        assert plan["Iceberg file open requested width"] == 32 and plan["Iceberg file open server limit"] == limit, plan
+        assert plan["Iceberg file open peak grant"] == plan["Iceberg file open peak wave size"] == limit, plan
+
+        # Compare SQL bags through the normal executor with nullable duplicate keys.
+        # The admin enables the optimization, then the scan runs as its mapped role.
+        setup = ("SET enable_nestloop=off; SET enable_mergejoin=off; "
+                 "SET max_parallel_workers_per_gather=0; ")
+        def join_run(mode, statement):
+            return sql(setup + f"SET lakehouse.join_key_pruning={mode}; SET ROLE batch; " + statement)
+
+        inner = ("SELECT p.score FROM events p JOIN events b ON p.score=b.score "
+                 "WHERE b.customer_key='keep' ORDER BY p.score")
+        ordinary = join_run("off", inner)
+        assert ordinary and ordinary == join_run("on", inner)
+        assert '"Iceberg completed join bound": true' in join_run("on", explain + inner)
+        outer = ("SELECT p.score,b.score FROM events p LEFT JOIN events b ON "
+                 "p.score=b.score AND b.customer_key='keep' ORDER BY p.score,b.score")
+        assert join_run("off", outer) == join_run("on", outer)
+        assert '"Iceberg completed join bound"' not in join_run("on", explain + outer)
+
+        # A grouped sibling must still execute when a bound hides every probe
+        # row. Grouping and a second key keep the two edges independent.
+        guarded = ("SELECT p.score, g.m FROM (events p JOIN "
+                   "(SELECT score, max(score) AS m FROM events GROUP BY score) g "
+                   "ON p.score=g.score) JOIN events d ON p.disjoint_key=d.score "
+                   "WHERE d.customer_key='keep'")
+        def guarded_run(mode, statement):
+            return join_run(mode, "SET join_collapse_limit=1; SET enable_hashagg=off; " + statement)
+        assert guarded_run("off", guarded) == guarded_run("on", guarded) == ""
+        guarded_plan = json.loads(guarded_run("on", explain + guarded))[0]["Plan"]
+        def plan_nodes(node):
+            yield node
+            for child in node.get("Plans", []):
+                yield from plan_nodes(child)
+        nodes = list(plan_nodes(guarded_plan))
+        assert any(n.get("Iceberg retried empty bound probe") for n in nodes), guarded_plan
+        assert any(n["Node Type"] == "Aggregate" and n["Actual Loops"] == 1 for n in nodes)
+        with ThreadPoolExecutor(max_workers=limit + 3) as pool:
+            release.clear()
+            try:
+                # Hold one demanded file per connection. All connections use the same role.
+                owners = [pool.submit(sql, "SELECT score FROM " +
+                                      ("cut_events" if managed and i % 2 else "events") + " LIMIT 1",
+                                      user="batch", app=f"owner{i}",
+                                      error={0: "57014", 1: "57P01"}.get(i)) for i in range(limit)]
+                with entered:
+                    assert entered.wait_for(lambda: held_heads == limit, timeout=10), held_heads
+                waiter = pool.submit(sql, "ANALYZE events", user="batch", app="waiting_analyze", error="57P01")
+                pid = wait_for_backend(sql, "waiting_analyze")
+                assert sql(f"SELECT pg_terminate_backend({pid})") == "t"
+                waiter.result()
+                waiter = pool.submit(sql, "SELECT count(*) FROM events", user="batch", app="waiting_count", error="57014")
+                pid = wait_for_backend(sql, "waiting_count")
+                assert sql(f"SELECT pg_cancel_backend({pid})") == "t"
+                waiter.result()
+                survivor = pool.submit(sql, explain + "SELECT score FROM events", user="batch", app="survivor")
+                wait_for_backend(sql, "survivor")
+                assert held_heads == limit, held_heads
+                assert sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name='owner0'") == "t"
+                owners[0].result()
+                # With the other reads still held at the provider, the survivor obtained the released permit.
+                with entered:
+                    assert entered.wait_for(lambda: held_heads == limit + 1, timeout=5), held_heads
+                follower = pool.submit(sql, "SELECT score FROM events LIMIT 1", user="batch", app="follower")
+                wait_for_backend(sql, "follower")
+                assert sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='owner1'") == "t"
+                owners[1].result()
+                with entered:
+                    assert entered.wait_for(lambda: held_heads == limit + 2, timeout=5), held_heads
+            finally:
+                release.set()
+            assert follower.result()
+            for owner in owners[2:]:
+                assert owner.result()
+            plan = json.loads(survivor.result())[0]["Plan"]
+            assert plan["Iceberg file open waits"] >= 1 and plan["Actual Rows"] == len(expected), plan
+        # Check that every permit is available again after cancellation and exit.
+        plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
+        assert plan["Iceberg file open peak wave size"] == limit and plan["Iceberg file open waits"] == 0, plan
+        print(json.dumps(dict(server=sql("SHOW server_version"), requested=32, limit=limit,
+                              idle_wave=plan["Iceberg file open peak wave size"], rows=len(expected), managed_cut=managed, overlay_rows=1 if managed else 0,
+                              canceled_waiter="COUNT", terminated_waiter="ANALYZE", canceled_active=True, terminated_active=True)))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bindir", type=Path, required=True)
+    parser.add_argument("--module", type=Path, required=True)
+    parser.add_argument("--server-limit", type=int, choices=range(2, 9), default=2)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("run with Python assertions enabled")
+    args.module = args.module.resolve(strict=True)
+    with TemporaryDirectory() as tmp:
+        check(args, Path(tmp))

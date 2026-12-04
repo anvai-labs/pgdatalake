@@ -23,6 +23,8 @@ struct FixtureRequest {
     transport_projection: Vec<i64>,
     projection: Vec<i64>,
     residual: Option<Residual>,
+    #[serde(default)]
+    telemetry: bool,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +207,7 @@ fn run_fixture(request: FixtureRequest) -> Result<(), &'static str> {
         }
         result.consume(batch.record_batch(), &projection, filter);
     }
+    let observation = request.telemetry.then(|| stream.observation());
     drop(stream);
     result.consume(first.record_batch(), &projection, filter);
 
@@ -212,6 +215,7 @@ fn run_fixture(request: FixtureRequest) -> Result<(), &'static str> {
     serde_json::to_writer(
         io::stdout().lock(),
         &serde_json::json!({
+            "reader_observation": observation,
             "format_version": format_version,
             "transport_fields": fields,
             "projected_ids": projected_ids,

@@ -246,18 +246,17 @@ impl BoundSnapshotPlan {
         })
     }
 
-    pub(crate) fn into_visible_stream(
+    pub(crate) fn prepare_visible(
         mut self,
         field_ids: &[i64],
         max_batches: usize,
         max_bytes: usize,
-        cancellation: ReadCancellation,
+        cancellation: &ReadCancellation,
         growth: crate::parquet::ReadWindowGrowth,
-    ) -> Result<
-        crate::published_reader::VisibleBatchStream,
-        crate::published_reader::VisibleReadError,
-    > {
-        use crate::published_reader::{transport_schema, VisibleBatchStream, VisibleReadError};
+        join: Option<(i64, crate::published_reader::IntegerBuildRange)>,
+    ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
+    {
+        use crate::published_reader::{transport_schema, PublishedReadPlan, VisibleReadError};
         cancellation.check()?;
         if self.predicate.is_some() || max_batches == 0 {
             return Err(VisibleReadError::Unsupported(
@@ -267,16 +266,42 @@ impl BoundSnapshotPlan {
         let schema = transport_schema(&self.schema, field_ids)?;
         self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
         let format_version = self.format_version;
-        let plan = PreparedReadPlan::scoped(self)?;
+        let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
+        let join_stats = join
+            .map(|(field, domain)| plan.restrict_integer_join(field, domain, cancellation))
+            .transpose()?;
         cancellation.check()?;
-        Ok(VisibleBatchStream::new(
+        Ok(PublishedReadPlan::new(
             plan,
             format_version,
             schema,
             crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
-            cancellation,
             growth,
+            join_stats,
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_visible_stream(
+        self,
+        field_ids: &[i64],
+        max_batches: usize,
+        max_bytes: usize,
+        cancellation: ReadCancellation,
+        growth: crate::parquet::ReadWindowGrowth,
+    ) -> Result<
+        crate::published_reader::VisibleBatchStream,
+        crate::published_reader::VisibleReadError,
+    > {
+        self.prepare_visible(
+            field_ids,
+            max_batches,
+            max_bytes,
+            &cancellation,
+            growth,
+            None,
+        )?
+        .open_all(cancellation)
     }
 
     pub(crate) fn prepare_managed(self) -> Result<PreparedReadPlan, ReadError> {

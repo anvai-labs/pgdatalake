@@ -1,0 +1,53 @@
+{
+  "tables": ["store_sales", "store_returns", "catalog_sales", "catalog_returns", "date_dim"],
+  "queries": [
+    {
+      "name": "q28_returns_catalog_customer_item",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_year=1999 AND d.d_moy BETWEEN 4 AND 10",
+      "right": "SELECT cs_bill_customer_sk AS k1, cs_item_sk AS k2 FROM catalog_sales",
+      "arity": 2
+    },
+    {
+      "name": "q28_dated_returns_catalog_customer_item",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_year=1999 AND d.d_moy BETWEEN 4 AND 10",
+      "right": "SELECT cs_bill_customer_sk AS k1, cs_item_sk AS k2 FROM catalog_sales c JOIN date_dim d ON d.d_date_sk=c.cs_sold_date_sk WHERE d.d_year=1999 AND d.d_moy BETWEEN 4 AND 10",
+      "arity": 2
+    },
+    {
+      "name": "q28_sales_returns_customer_item_ticket",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2, sr_ticket_number AS k3 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_year=1999 AND d.d_moy BETWEEN 4 AND 10",
+      "right": "SELECT ss_customer_sk AS k1, ss_item_sk AS k2, ss_ticket_number AS k3 FROM store_sales s JOIN date_dim d ON d.d_date_sk=s.ss_sold_date_sk WHERE d.d_year=1999 AND d.d_moy=4",
+      "arity": 3
+    },
+    {
+      "name": "q18_returns_catalog_customer_item",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_quarter_name IN ('2001Q1','2001Q2','2001Q3')",
+      "right": "SELECT cs_bill_customer_sk AS k1, cs_item_sk AS k2 FROM catalog_sales",
+      "arity": 2
+    },
+    {
+      "name": "q18_dated_returns_catalog_customer_item",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_quarter_name IN ('2001Q1','2001Q2','2001Q3')",
+      "right": "SELECT cs_bill_customer_sk AS k1, cs_item_sk AS k2 FROM catalog_sales c JOIN date_dim d ON d.d_date_sk=c.cs_sold_date_sk WHERE d.d_quarter_name IN ('2001Q1','2001Q2','2001Q3')",
+      "arity": 2
+    },
+    {
+      "name": "q18_sales_returns_customer_item_ticket",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2, sr_ticket_number AS k3 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_quarter_name IN ('2001Q1','2001Q2','2001Q3')",
+      "right": "SELECT ss_customer_sk AS k1, ss_item_sk AS k2, ss_ticket_number AS k3 FROM store_sales s JOIN date_dim d ON d.d_date_sk=s.ss_sold_date_sk WHERE d.d_quarter_name='2001Q1'",
+      "arity": 3
+    },
+    {
+      "name": "q54_sales_returns_customer_item_ticket",
+      "left": "SELECT sr_customer_sk AS k1, sr_item_sk AS k2, sr_ticket_number AS k3 FROM store_returns r JOIN date_dim d ON d.d_date_sk=r.sr_returned_date_sk WHERE d.d_year=2001 AND d.d_moy=8",
+      "right": "SELECT ss_customer_sk AS k1, ss_item_sk AS k2, ss_ticket_number AS k3 FROM store_sales s JOIN date_dim d ON d.d_date_sk=s.ss_sold_date_sk",
+      "arity": 3
+    },
+    {
+      "name": "q68_catalog_sales_returns_item_order",
+      "left": "SELECT cr_item_sk AS k1, cr_order_number AS k2 FROM catalog_returns",
+      "right": "SELECT cs_item_sk AS k1, cs_order_number AS k2 FROM catalog_sales",
+      "arity": 2
+    }
+  ]
+}

@@ -205,6 +205,17 @@ def materialize(vector, root, location=None):
         )
         for file in vector["data_files"]
     ]
+    manifest_schema = MANIFEST_SCHEMA
+    if any("bounds" in file for file in vector["data_files"]):
+        manifest_schema = deepcopy(MANIFEST_SCHEMA)
+        data_field = next(f for f in manifest_schema["fields"] if f["name"] == "data_file")
+        for name, field_id in (("lower_bounds", 125), ("upper_bounds", 128)):
+            entries = avro_record(name + "_entry", [avro_field("key", field_id + 1, "int"),
+                                                    avro_field("value", field_id + 2, "bytes")])
+            data_field["type"]["fields"].append(avro_field(name, field_id,
+                {"type": "array", "logicalType": "map", "items": entries}, optional=True))
+        for file, entry in zip(vector["data_files"], data_entries):
+            entry["data_file"].update(file.get("bounds", {}))
     delete_entries = [
         write_entry(
             data_dir / f"position-{index}.parquet",
@@ -234,7 +245,7 @@ def materialize(vector, root, location=None):
         path = metadata_dir / f"{name}.avro"
         write_avro(
             path,
-            MANIFEST_SCHEMA,
+            manifest_schema,
             {
                 "schema": json.dumps(current_schema),
                 "schema-id": str(schema_id),

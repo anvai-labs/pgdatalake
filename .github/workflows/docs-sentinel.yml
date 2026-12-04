@@ -21,6 +21,7 @@ jobs:
       - name: Check pinned performance receipt rules
         run: |
           python3 -m unittest discover -s scripts/perf -p test_pinned_receipt.py -v
+          python3 -m unittest discover -s scripts/perf -p test_native_result_audit.py -v
           python3 -m unittest discover -s scripts/perf -p test_rebaseline.py -v
           python3 -m unittest discover -s scripts/perf -p test_coalescing_geometry.py -v
           python3 -m unittest discover -s scripts/perf -p test_check_q9_ranges.py -v

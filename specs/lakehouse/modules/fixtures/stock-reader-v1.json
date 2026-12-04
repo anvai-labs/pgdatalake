@@ -7,7 +7,7 @@
     "module_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
     "platform": "linux-x86_64",
     "server_version_num": 190000,
-    "extension_version": "1.0-fdw",
+    "extension_version": "1.1-fdw",
     "passed": ["published_serial_scan", "snapshot_id_option", "v2_position_delete", "prepared_ref_refresh", "schema_restore", "foreign_dml_rejected"],
     "parent": {"snapshot_id": "9007199254740993", "rows": [10, 20, 20, 30]},
     "child": {"snapshot_id": "17", "rows": [10, 20, 30]}

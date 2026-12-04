@@ -1,0 +1,169 @@
+# Join cardinality and the latency and request targets
+
+For the SF1/SF10 planner trials, geometry-to-path mapping and the PostgreSQL, managed and embedded implementation sequence, see [Planning tiled Iceberg joins](08e-iceberg-join-tiles.md).
+
+## Historical LAN rankings and qualification
+
+The r4 same-shape LAN cohort at `38188a1718e` identifies candidates for
+the first optimization wave. The cohort has q1 through q35 excluding q14 and q15.
+Each completed query ran once. The latency top 20 account for 1,011.23 of
+1,149.51 seconds, 28,089 of 31,368 HEAD and GET requests, and 795.28 of
+924.12 MB of object body data. The separate request top 20 account for
+29,175 requests and share 18 queries with the latency top 20.
+[LAN ranks and run identities](fixtures/tpcds-join-cardinality/lan-sweep.json)
+
+These ranks describe the historical executions. For example, q22 ranked
+eighth in latency and eighteenth in requests. Its short digest is consistent
+with an empty result. Native PostgreSQL independently returned zero on a
+later Lakekeeper SF1 snapshot set and 100 on the separate signed SF1
+fixture. Qualify each historical comparison against native PostgreSQL on
+its own pins and original SQL before using it for a release decision or a
+training label. Keep q22 in the historical counts and omit its savings from
+the qualified set until that check succeeds. [Result qualification](08c-tpcds-hotspots.md#returned-values-and-performance-qualification)
+
+Freeze the cohort and rankings before A/B. Report first-row and completion
+latency, HEAD and GET by kind, object bytes, and provider charges under an
+explicit tariff. Paired runs must preserve the typed result, including
+multiplicity. Report canceled attempts and their observed spend separately.
+A default meant to improve both outcomes qualifies when it reduces cohort
+latency and request cost together within the byte and memory budgets.
+Individual regressions need an explicit decision and a retained conservative
+variant. For a latency-only candidate, keep the request and byte impact
+visible and evaluate it as a separate policy choice. Use alternating repetitions
+and run the wide suite after qualifying the pinned controls.
+
+The measured overlap puts q4, q18, q24, q25 and q28 in the first latency and
+request cohort. q31 leads the byte ranking. q9 leads latency and ranks 16th
+for requests. Keep an I/O budget on both while testing projection and range
+delivery. The tuned q35 control sits outside the current latency top 20 and
+remains a regression check. q85 remains on the broader timeout watchlist.
+
+The first replay splits by the observed bottleneck. Use q18 and q28 for
+join cardinality and repeated fact access. Use q4, q24 and q25 for CTE build
+and consumer work. The archived q24 and q25 plans already use hash joins
+and contain no regular SubPlans. q13 and q7 rank second and third for
+requests on the LAN cohort, so use them as request-cost checks. A prior
+q7 join-method perturbation left request counts flat. Check coverage and
+range geometry before attributing savings to a join change.
+[Archived planner decisions](08c-tpcds-hotspots.md#what-both-explain-plans-show)
+
+The r3 and r4 logs agree on all 33 result digests, HEADs, GETs and bytes.
+Reported wall time totals differ by 0.07%. q35 used 263 GETs, including
+248 ranges, in both and elapsed time fell from 46.1 to 9.96 seconds. The
+single-sample timing supports a follow-up with matched instrumentation
+before attributing the change to lower decode work. The current LAN rig
+reports `lakehouse.join_key_pruning=off` from its default and
+`lakehouse.read_window_growth=auto` from the client. Its plain EXPLAIN shows
+an existing grouped `agg_pullup` join for q33 and q85. Disabling
+`lakehouse.agg_pullup` restores one regular SubPlan per query. Measure the
+remaining CTE build and consumer work before extending the matcher.
+[Handoff](https://github.com/anvai-labs/pgdatalake/pull/139) ·
+[GUC and plan observations](fixtures/tpcds-join-cardinality/lan-sweep.json)
+
+## Composite overlap on pinned SF1
+
+The offline probe verifies the pinned Parquet hashes and counts on the same
+inputs as the signed replay. All key components use strict integer equality.
+It groups each filtered input by the full key. Each shared key contributes
+the product of the duplicate counts on both sides. NULL key components
+contribute no pairs. The independence control multiplies the measured
+marginal match fractions over the same complete-key population. This isolates
+correlation from filtered input size. It is a diagnostic, separate from
+PostgreSQL's own selectivity formula.
+[Probe](../../../scripts/perf/composite_join_probe.py) ·
+[Edge definitions](fixtures/tpcds-join-cardinality/edges.json) ·
+[Outputs](fixtures/tpcds-join-cardinality/overlap.json)
+
+| Filtered edge | Exact pairs | Independent marginal estimate |
+|---|---:|---:|
+| q28 returns to catalog sales, customer and item | 28 | 26.71 |
+| q28 with both sides date-filtered, customer and item | 7 | 4.11 |
+| q28 store sales to returns, customer, item and ticket | 1,904 | < 0.01 |
+| q18 store sales to returns, customer, item and ticket | 5,832 | < 0.01 |
+| q54 store sales to returns, customer, item and ticket | 2,016 | < 0.01 |
+| q68 catalog sales to returns, item and order | 144,067 | 102.51 |
+
+A coordinated hash sample is useful when the full keys overlap at enough
+distinct values and the weights are dispersed. With a 1/16 sample and eight
+seeds, the three store-sales/returns edges each cleared the trial floor of
+32 shared keys. The filter-qualified customer/item edges never cleared that
+floor. At 1/64, only four of eight seeds passed for the q28 ticket edge.
+A sparse sample can support a broad overlap estimate while providing too
+little evidence for the rare edge that drives the join tree. The floor is
+an experiment parameter. The kernel needs a bound on estimator uncertainty
+as well as sample size before a planner can trust it.
+
+## Ordinary planner with diagnostic cardinalities
+
+The replay kept the SQL, input pins, authorization, reader and ordinary
+PostgreSQL join settings fixed. A benchmark-only module used the existing
+`joinrel_setup_hook` to substitute completed cardinality measurements
+before path enumeration. The date arm substitutes counts only for fact and
+date edges. The composite arm substitutes counts for connected join subsets
+containing a measured composite edge, including the higher joins around
+that edge. This is an upper-bound experiment on cardinality information.
+The separate hash control discourages nested loops with ordinary estimates.
+[Plan and execution receipts](fixtures/tpcds-join-cardinality/plan-selection.json)
+
+| Query | Ordinary time and requests | Composite counts time and requests | Typed result |
+|---|---|---|---|
+| q28 | Both runs hit 40 s after 36,863–37,803 requests | 4.37 s and 3,691 | Matches the archived completed PostgreSQL run |
+| q18 | 18.33 s and 19,329 | 3.63 s and 3,306 | Same empty result in this fixture |
+| q54 | Both runs hit 30 s after 24,916–25,451 requests | 2.18 s and 2,143 | Matches the completing hash control |
+| q68 | 17.92 s and 7,763 | 17.52 s and 14,897 | Same result |
+
+q28's date-only runs also timed out. Its composite-count arm still chose
+four nested loops and reached the same request count as the completing hash
+control. Which input repeats matters more than the number of nested loops.
+The q68 ordinary and diagnostic arms agreed with each other. The independent
+native SF1 reference reached its 25-second cap, leaving result qualification
+open. The measured q68 I/O also illustrates the cost of selecting on latency alone. The
+q68 arm corrects the catalog-sales/returns join inside the CTE and increases
+requests by 92% with the same result. Its separate hash control used 7,415
+requests. Treat the two-pair timings as diagnostic and the one-pair q68
+timing as exploratory. The controls do not qualify a LAN speedup.
+
+To reproduce the overlap measurement, run `scripts/perf/composite_join_probe.py`
+with the archived hotspot fixture directory and this module's `edges.json`.
+The fixture includes `pins.json` and the materialized Parquet inputs.
+For the plan control, compile [the diagnostic module](../../../scripts/perf/composite_join_plan_probe.c)
+with the target server's PGXS and load the resulting library in the
+replay session. For each unchanged SQL statement, set `cardprobe.rows` to a
+semicolon-separated list of sorted comma-separated alias sets and their
+row counts from `joinrel_actual_counts` in the receipt. Leave the setting
+empty for the ordinary arm. The probe is for exact-fixture experiments in
+an isolated cluster.
+
+## Implementation gates
+
+1. For stats generation, compare compact key-frequency summaries with bounded
+   exact summaries on filtered inputs. Measure sample bytes, refresh work,
+   uncertainty and query-frequency amortization. Evaluate sparse overlap and
+   duplicate-heavy keys explicitly. Preserve authoritative snapshot and
+   field-ID identity on every summary. Condition on verified predicate
+   coverage before trusting a filtered estimate.
+2. Pass estimates and uncertainty into PostgreSQL's existing joinrel setup
+   seam only when relation identities, operators, snapshot, parameter
+   bindings and the authorization context agree. Start with strict inner
+   equality. Base statistics and ordinary costing handle unsupported or
+   unknown shapes. Use the same estimate for a join relation independently
+   of which decomposition discovered it. Validate supported parameterized
+   paths explicitly before using their estimates. Reload and invalidate
+   summaries off the planning hot path. Perform zero remote statistics
+   fetches in the planner.
+3. In the shared Anvai Lake kernel, keep a portable statistics representation
+   containing field IDs, scope, coverage and uncertainty. The PostgreSQL
+   adapter maps eligible predicates and keeps exact execution and visibility.
+   Python and ProximaDB can supply equivalent scoped observations. Start
+   with evidence that can also be collected without a PostgreSQL executor.
+4. Run q28 and q18 against q54 and q68 as held-out cases. Keep cases outside
+   those families in the replay. Require the combined latency and request
+   gate on the LAN cohort, then shaped SF10 and managed-cut cases before
+   changing defaults. Price data-file opens, read volumes and repeat access
+   on the chosen plan. Calibrate the cost of probe work independently of any
+   cardinality correction. Compare bounded range concurrency on identical
+   row-group coverage to isolate its latency benefit and verify request cost.
+
+[Previous hotspot findings](08c-tpcds-hotspots.md) ·
+[Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
+[Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)

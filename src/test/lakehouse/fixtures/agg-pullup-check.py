@@ -31,16 +31,27 @@ def main():
     name = "aggp_" + uuid4().hex[:8]
     table = f"iceberg.{ns}.events"
     item_table = f"iceberg.{ns}.item"
+    sales_table = f"iceberg.{ns}.sales"
+    floats_table = f"iceberg.{ns}.floats"
     trino(f"CREATE SCHEMA iceberg.{ns}")
-    trino(f"CREATE TABLE {table} (id bigint, grp varchar, amt double) "
+    trino(f"CREATE TABLE {table} (id bigint, grp varchar, amt decimal(9, 2), d_day date) "
           "WITH (format_version = 2)")
-    trino(f"INSERT INTO {table} VALUES (1, 'A', 10.0), (2, 'A', 20.0), "
-          "(3, 'B', 30.0), (4, 'B', 40.0), (5, NULL, 50.0)")
-    trino(f"CREATE TABLE {item_table} (i_item_sk bigint, i_current_price double, i_category varchar) "
-          "WITH (format_version = 2)")
+    trino(f"INSERT INTO {table} VALUES "
+          "(1, 'A', 10.0, DATE '2001-03-09'), (2, 'A', 20.0, DATE '2001-03-10'), "
+          "(3, 'B', 30.0, DATE '2001-03-11'), (4, 'B', 40.0, DATE '2001-03-12'), "
+          "(5, NULL, 50.0, DATE '2001-03-13')")
+    trino(f"CREATE TABLE {item_table} (i_item_sk bigint, i_current_price decimal(9, 2), "
+          "i_category varchar) WITH (format_version = 2)")
     trino(f"INSERT INTO {item_table} "
-          "SELECT x, CAST(10.0 AS double), 'cat' || CAST(x % 2 AS varchar) "
+          "SELECT x, CAST(10.0 AS decimal(9, 2)), 'cat' || CAST(x % 2 AS varchar) "
           "FROM UNNEST(sequence(1, 100)) u(x)")
+    trino(f"CREATE TABLE {sales_table} (id bigint, item_id bigint, grp varchar, "
+          "amt decimal(9, 2)) WITH (format_version = 2)")
+    trino(f"INSERT INTO {sales_table} VALUES "
+          "(10, 1, 'A', 10.00), (11, 1, 'B', 30.00), (11, 1, 'B', 30.00), "
+          "(12, 1, 'X', 900.00), (13, 2, 'A', NULL), (14, NULL, 'B', 99.00), (15, 4, 'B', 500.00)")
+    trino(f"CREATE TABLE {floats_table} (id bigint, amt double) WITH (format_version = 2)")
+    trino(f"INSERT INTO {floats_table} VALUES (1, 2e0), (101, 1e308), (101, 1e308)")
     try:
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
@@ -52,10 +63,20 @@ def main():
                     (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
                 CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
                     (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
-                CREATE FOREIGN TABLE events (id bigint, grp varchar, amt double precision) SERVER s
+                CREATE FOREIGN TABLE events (id bigint, grp varchar, amt numeric(9, 2), d_day date) SERVER s
                     OPTIONS (table '{ns}.events');
-                CREATE FOREIGN TABLE item (i_item_sk bigint, i_current_price double precision, i_category varchar) SERVER s
+                CREATE FOREIGN TABLE item (i_item_sk bigint, i_current_price numeric(9, 2), i_category varchar) SERVER s
                     OPTIONS (table '{ns}.item');
+                CREATE FOREIGN TABLE sales (id bigint, item_id bigint, grp varchar, amt numeric(9, 2))
+                    SERVER s OPTIONS (table '{ns}.sales');
+                CREATE FOREIGN TABLE floats (id bigint, amt double precision)
+                    SERVER s OPTIONS (table '{ns}.floats');
+                CREATE FOREIGN TABLE sales_posix
+                    (id bigint, item_id bigint, grp varchar COLLATE "POSIX", amt numeric(9, 2))
+                    SERVER s OPTIONS (table '{ns}.sales');
+                CREATE FOREIGN TABLE events_c
+                    (id bigint, grp varchar COLLATE "C", amt numeric(9, 2), d_day date)
+                    SERVER s OPTIONS (table '{ns}.events');
             """)
 
             def check_rows(query, want):
@@ -63,13 +84,36 @@ def main():
                 got = sorted((int(i), float(v)) for i, v in got)
                 assert got == want, (got, want)
 
-            def check_plan(query, expect_subplan):
-                plan = sql(name, "EXPLAIN (COSTS OFF) " + query)
+            def check_plan(query, expect_subplan, settings=""):
+                plan = sql(name, settings + "EXPLAIN (COSTS OFF) " + query)
                 if expect_subplan:
                     assert "SubPlan" in plan, plan
                 else:
                     assert "SubPlan" not in plan, plan
                     assert "agg_pullup" in plan, plan
+
+            # Grouping would multiply probes for duplicate build keys. EXISTS
+            # instead keeps outer duplicates and ordinary SQL NULL equality.
+            count = ("SELECT a.id FROM events a WHERE (SELECT count(*) FROM events b "
+                     "WHERE (a.grp=b.grp AND b.id=1) OR (a.grp=b.grp AND b.id=2)) > 0 "
+                     "ORDER BY a.id")
+            for gate in ("off", "on"):
+                prefix = f"SET lakehouse.agg_pullup={gate}; "
+                assert sql(name, prefix + count).splitlines() == ["1", "2"]
+                plan = json.loads(sql(name, prefix + "EXPLAIN (FORMAT JSON) " + count))[0]["Plan"]
+                def relationships(node):
+                    yield node.get("Parent Relationship")
+                    for child in node.get("Plans", []):
+                        yield from relationships(child)
+                assert ("SubPlan" in relationships(plan)) == (gate == "off"), plan
+                if gate == "on":
+                    assert "InitPlan" in relationships(plan), plan
+            for rejected in (count.replace("count(*)", "count(b.grp)"),
+                             count.replace("count(*)", "count(*) FILTER (WHERE b.grp IS NOT NULL)"),
+                             count.replace("> 0", "> 1"),
+                             count.replace(")) > 0", ") OFFSET 1) > 0"),
+                             count.replace("b.id=2", "random()<0.5")):
+                assert "SubPlan" in sql(name, "SET lakehouse.agg_pullup=on; EXPLAIN " + rejected)
 
             # ---- q1 (CTE family): rewrite path ----
             q1_shape = """
@@ -152,6 +196,24 @@ def main():
             r = sql(name, "EXPLAIN (COSTS OFF) " + v2_q6)
             assert "SubPlan" not in r and "agg_pullup" in r, r
 
+            # An ORDER BY on the scalar aggregate references its target entry.
+            # Preserve the original planning path for ordered subqueries.
+            ordered = v2_q6.replace("WHERE j.i_category = i.i_category)",
+                                    "WHERE j.i_category = i.i_category ORDER BY 1)")
+            check_plan(ordered, expect_subplan=True)
+            assert sql(name, ordered) == sql(name, "SET lakehouse.agg_pullup = off; " + ordered)
+
+            check_plan(v2_q6.replace("1.2 *", "1.2 /"), expect_subplan=True)
+
+            # An eager grouped pass could overflow on an unprobed float key.
+            float_overflow = """
+                SELECT i.i_item_sk FROM item i
+                WHERE i.i_item_sk = 1 AND 3.0::float8 >
+                      (SELECT avg(f.amt) FROM floats f WHERE f.id = i.i_item_sk)
+            """
+            check_plan(float_overflow, expect_subplan=True)
+            assert sql(name, float_overflow) == "1"
+
             # rewritten vs grouped-oracle identical
             got = sql(name, "SELECT count(*), sum(i.i_item_sk) FROM item i "
                             "WHERE i.i_current_price > (SELECT "
@@ -179,13 +241,88 @@ def main():
                           "j.i_category < i.i_category)")
             assert "SubPlan" in r, r
 
+            # The outer join key has no matching events. A missing group is
+            # equivalent to an empty scalar aggregate only when it yields NULL.
+            unmatched = """
+                SELECT count(*) FROM item i
+                WHERE i.i_item_sk > (SELECT %s FROM events e
+                                     WHERE e.grp = i.i_category)
+            """
+            for aggregate in ("count(*)", "coalesce(avg(e.id), 0)::bigint"):
+                query = unmatched % aggregate
+                baseline = sql(name, "SET lakehouse.agg_pullup = off; " + query)
+                actual = sql(name, query)
+                assert actual == baseline == "100", (aggregate, actual, baseline)
+                check_plan(query, expect_subplan=True)
+
+            unsafe_input = """
+                SELECT count(*) FROM item i
+                WHERE i.i_current_price > (SELECT avg(e.amt / 0) FROM events e
+                                           WHERE e.grp = i.i_category)
+            """
+            check_plan(unsafe_input, expect_subplan=True)
+            assert sql(name, unsafe_input) == "0"
+
+            # q35: both date matches for A contribute to AVG. Duplicate sales
+            # remain duplicates, NULL amounts and absent groups reject the row.
+            q35 = """
+                SELECT s.id
+                FROM sales s, item i, events od
+                WHERE s.item_id = i.i_item_sk
+                  AND s.grp = od.grp
+                  AND od.id BETWEEN 1 AND 3
+                  AND s.amt > (SELECT 1.3 * avg(j.amt)
+                               FROM sales j, events d
+                               WHERE j.item_id = i.i_item_sk
+                                 AND j.grp = d.grp
+                                 AND j.id <> 15
+                                 AND d.id BETWEEN 1 AND 3
+                                 AND d.d_day BETWEEN DATE '2001-03-09'
+                                     AND DATE '2001-03-09' + INTERVAL '90 days')
+                ORDER BY s.id
+            """
+            check_plan(q35, expect_subplan=False)
+            baseline = sql(name, "SET lakehouse.agg_pullup = off; " + q35)
+            assert sql(name, q35) == baseline == "11\n11"
+
+            check_plan(q35.replace("1.3 * avg(j.amt)", "count(j.amt)"),
+                       expect_subplan=True)
+            check_plan(q35.replace("AND d.id BETWEEN 1 AND 3",
+                                   "AND d.id BETWEEN i.i_item_sk AND 3"),
+                       expect_subplan=True)
+            check_plan(q35.replace("AND d.id BETWEEN 1 AND 3",
+                                   "AND d.id BETWEEN 1 AND 3 AND random() < 1"),
+                       expect_subplan=True)
+            bad_collation = """
+                SELECT i.i_item_sk FROM item i, sales s
+                WHERE i.i_item_sk = 99
+                  AND s.amt > (SELECT 1.3 * avg(j.amt)
+                               FROM sales_posix j, events_c d
+                               WHERE j.item_id = i.i_item_sk AND j.grp = d.grp)
+            """
+            seq_join = ("SET enable_hashjoin = off; SET enable_mergejoin = off; "
+                        "SET join_collapse_limit = 1; ")
+            check_plan(bad_collation, expect_subplan=True, settings=seq_join)
+            assert sql(name, seq_join + bad_collation) == ""
+
+            bad_date = q35.replace("WHERE s.item_id", "WHERE false AND s.item_id").replace(
+                "DATE '2001-03-09' + INTERVAL '90 days'",
+                "DATE '5874897-12-31' + INTERVAL '1 day'",
+            )
+            assert sql(name, bad_date) == ""
+            sql(name, "CREATE SEQUENCE audit_seq")
+            check_plan(q35.replace("WHERE s.item_id", "WHERE nextval('audit_seq') <> 0 AND s.item_id"),
+                       expect_subplan=True)
+
             print(json.dumps({"case": "agg-pullup",
                               "v2_pullup": True,
-                              "decline_controls": 5}), flush=True)
+                              "q35_bag": [11, 11],
+                              "decline_controls": 17}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
-        trino(f"DROP TABLE IF EXISTS {item_table}; DROP TABLE IF EXISTS {table}; "
+        trino(f"DROP TABLE IF EXISTS {floats_table}; DROP TABLE IF EXISTS {sales_table}; DROP TABLE IF EXISTS {item_table}; "
+              f"DROP TABLE IF EXISTS {table}; "
               f"DROP SCHEMA iceberg.{ns}")
 
 

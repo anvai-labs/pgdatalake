@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,8 @@ from pinned_receipt import (
     verify_attachments,
 )
 
+from sweep99 import query_files, summarize
+
 
 class PinnedReceiptTest(unittest.TestCase):
     def test_digest_keeps_duplicates_nulls_and_types(self):
@@ -27,6 +30,51 @@ class PinnedReceiptTest(unittest.TestCase):
         self.assertEqual(result_digest(reversed(rows)), result_digest(rows))
         self.assertNotEqual(result_digest(rows[:-1]), result_digest(rows))
         self.assertNotEqual(result_digest([("20",)]), result_digest([(20,)]))
+
+    def test_sweep_accepts_reordered_dates_and_preserves_types(self):
+        rows = [(date(2001, 1, 2), Decimal("20.00")), (None, Decimal("10")), (None, Decimal("10"))]
+        reordered = [rows[1], (date(2001, 1, 2), Decimal("20.0")), rows[2]]
+        record = {"status": "ok", "runs": [
+            {"digest": result_digest(sample)[1], "wall_s": wall}
+            for sample, wall in [(rows, 2), (reordered, 4)]
+        ]}
+        summarize(record)
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["p50"], 3)
+        self.assertNotEqual(result_digest([(date(2001, 1, 2),)]), result_digest([("2001-01-02",)]))
+
+    def test_digest_rejects_json_values_that_overlap_scalar_tags(self):
+        for value in ({"date": "2001-01-02"}, {"numeric": "3"}, [1, 2]):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "Unsupported result type"):
+                result_digest([(value,)])
+
+    def test_digest_rejects_mapping_rows_and_runs_on_positional_rows(self):
+        with self.assertRaisesRegex(TypeError, "Expected a row sequence"):
+            result_digest([{"score": 10}])
+        self.assertEqual(result_digest([[10, None]]), result_digest([(10, None)]))
+
+    def test_sweep_uses_only_canonical_query_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("query10.sql", "query2.sql", "query2.bak"):
+                (directory / name).touch()
+            (directory / "query3.sql").mkdir()
+            self.assertEqual([(n, path.name) for n, path in query_files(directory)],
+                             [(2, "query2.sql"), (10, "query10.sql")])
+            (directory / "query02.sql").touch()
+            with self.assertRaisesRegex(ValueError, "Invalid query filename query02.sql"):
+                query_files(directory)
+
+    def test_sweep_withholds_timing_when_multiplicities_change(self):
+        record = {"status": "ok", "digest": None, "runs": [
+            {"digest": result_digest(rows)[1], "wall_s": 1}
+            for rows in ([(10,), (10,), (20,)], [(10,), (20,), (20,)])
+        ]}
+        summarize(record)
+        self.assertEqual(record["status"], "RESULT_MISMATCH")
+        self.assertIsNone(record["digest"])
+        self.assertNotIn("p50", record)
+        self.assertNotIn("range", record)
 
     def test_equal_cardinality_does_not_hide_wrong_result(self):
         count, digest = result_digest([(10,), (20,), (20,)])

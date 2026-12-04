@@ -24,6 +24,41 @@ SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
   FROM information_schema.routines
  WHERE routine_schema = 'lakehouse'
-   AND routine_name IN ('origin_stats_reset', 'origin_stats', 'read_profile');
+   AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes');
+
+-- Catalog visibility and SQL multiplicity are part of the shadow contract.
+CREATE TEMP TABLE shadow_fact(k bigint, label text);
+INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;
+ANALYZE shadow_fact;
+SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1, 1, NULL]::bigint[]) = 100
+       AS duplicate_pairs;
+CREATE ROLE shadow_stats_reader;
+GRANT USAGE ON SCHEMA lakehouse TO shadow_stats_reader;
+GRANT SELECT (label) ON shadow_fact TO shadow_stats_reader;
+SET ROLE shadow_stats_reader;
+SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1]::bigint[]) IS NULL
+       AS restricted_column;
+RESET ROLE;
+GRANT SELECT (k) ON shadow_fact TO shadow_stats_reader;
+ALTER TABLE shadow_fact ENABLE ROW LEVEL SECURITY;
+SET ROLE shadow_stats_reader;
+SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1]::bigint[]) IS NULL
+       AS restricted_rows;
+RESET ROLE;
+DROP TABLE shadow_fact;
+REVOKE USAGE ON SCHEMA lakehouse FROM shadow_stats_reader;
+DROP ROLE shadow_stats_reader;
+
+SELECT node_id, actual_rows_per_loop, actual_loops
+  FROM lakehouse.shadow_plan_nodes(
+    '{"v":1,"coverage":{"parallel_plan":false},"plan_rows_truncated":false,"plan_rows":[
+       {"node":1,"kind":"material","estimated_rows_per_loop":2,"actual_rows":12,"actual_loops":4},
+       {"node":2,"kind":"foreign_scan","estimated_rows_per_loop":2,"actual_rows":0,"actual_loops":0}]}')
+ ORDER BY node_id;
+SELECT count(*) AS old_event_nodes FROM lakehouse.shadow_plan_nodes('{}');
+SELECT * FROM lakehouse.shadow_full_pass_io(
+  '{"target":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
+    "samples":[{"scope":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
+    "execution_id":"first","completed_full_pass":true,"logical_requests":8,"body_bytes":1024}]}');
 
 DROP EXTENSION lakehouse;

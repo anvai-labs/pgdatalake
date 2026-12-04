@@ -6,14 +6,61 @@
 
 ## 1. Where this stands
 
-At the pullup slice ([PROGRESS](PROGRESS.md) "Cost and expansion" track + the spec-19 row, landed in #104): q1 closed by the planner-hook rewrite (category A below); the matcher declines fail-safe everywhere else. q4/q6 timeouts are not category A and remain undiagnosed. Scans are M1 (projection pushdown only); row transport is tuple-per-row; receipts come from `scripts/perf/lakehouse_perf.py` (medians only, no per-phase resource attribution).
+The deterministic aggregate pullup covers the qualified q1, q6, and q35
+shapes. The q35 path uses the same extension planner code on the fork and
+stock PG19. The matcher validates an eligible rewrite before the application
+step. L1 and L2 selection are future work with separate evidence gates.
+[q35 planner receipt](#joined-input-extension-to-entry-1) ·
+[Current progress](PROGRESS.md#reader-and-planner-performance)
+
+The SF1 hotspot review distinguishes three decisions on measured plans.
+A correlated aggregate can require a logical rewrite, a lowered semi join
+can require better rescan costing, and a complete join-key interval can
+have very different value across physical layouts. Use the recorded plan
+and scan evidence when proposing a new shape family or cost feature.
+[Ranked plans and controlled alternatives](modules/08c-tpcds-hotspots.md) ·
+[SF1/SF10 tiled join costing and EXPLAIN contract](modules/08e-iceberg-join-tiles.md)
+
+### Count-existence planning and telemetry
+
+The PostgreSQL adapter recognizes a top-level conjunct of the form
+`(SELECT count(*) FROM reader WHERE correlated_predicate) > 0` at planning
+time. It requires the built-in aggregate and comparison against integer zero.
+It preserves the complete Boolean predicate and the reader's permissions,
+and delegates the relational EXISTS to the PostgreSQL planner. A separate,
+uncorrelated one-row InitPlan retains the aggregate and comparison privilege
+checks when a cached plan executes. The rule supports a direct Lakehouse FDW
+or managed TableAM source on each side. The proof checks outer restrictions
+and declines custom column types, including domains. Grouping, FILTER, limits, unsafe expressions and
+row security keep the original count. The existing `lakehouse.agg_pullup`
+switch controls this rule. The fork enables it by default. Stock PG19 uses
+the same code behind its opt-in setting.
+
+The fork records physical semi joins, anti joins and regular SubPlan references
+under `reader_event.shape`. Each detailed FDW scan carries PostgreSQL's
+`estimated_rows_per_scan`, observed `rescan_calls`, and the kernel's
+`file_open_queue` counters. A rescan callback counts a rewind request.
+It can precede the first tuple and can reopen zero or many files. Compare it
+with actual opens, wire bytes and requests before pricing repeated reads.
+Existing typed training columns and older events remain readable. Missing
+optional fields mean the producer did not report them. [Measured planner decisions](modules/08c-tpcds-hotspots.md)
+
+The fork's admin-controlled `lakehouse.telemetry` defaults to on. Setting it
+off suppresses new query events. It also suppresses the buffered event batch
+if off at commit. A captured cursor fetched while disabled loses that sample.
+Each suspended cursor owns its own measurement. Executor-active time excludes
+idle time between fetches. The capture switch operates independently of query
+planning, Iceberg visibility, optimizer metadata and operator-sharing consent.
+Stock PG19 exposes plan diagnostics through EXPLAIN and installs no query event
+table. Embedded hosts opt into collecting a stream observation at their own
+sink. [Embedded observation contract](modules/02d-embedded-published-reader.md#stream-observations)
 
 ## 2. The taxonomy
 
 | # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |
 |---|---|---|---|---|
-| A | Correlated-agg SubPlan over a foreign-table CTE | q1 (fixed) | subplan evaluations ≈ outer rows × ctr rows; per-eval time ≈ CTE scan slice | planner pullup (landed): grouped subquery + INNER join, O(N+M) |
-| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, havingQual) | q4, q6 (suspected, unconfirmed) | same rescan signature on declined shapes | executor-side hashed/memoized EXPR SubPlans keyed on the correlation params — **volatile-bearing shapes stay declined with no remedy (memoization is semantics-changing there)**; non-volatile correlated EXPR subplans re-execute per row (uncorrelated ones already run once via InitPlan) |
+| A | Correlated aggregate SubPlan over a foreign input or CTE | q1, q6, and the joined-input q35 | SubPlan loops multiply scan work; join placement determines how many rows reach it | Deterministic pullup to a grouped input and INNER join for the qualified strict comparison |
+| B | Correlated EXPR SubPlans the pullup declines (volatile, OR-embedded, multi-level correlation, HAVING) | Population under qualification | Repeated scans on declined shapes | Proposed keyed memoization for eligible nonvolatile shapes. Volatile shapes keep their evaluation semantics. |
 | C | Row-transport-bound | q2, q7; TPC-H q2/q7 canaries | remote scan fast, executor + client slow; high row count ÷ scan time | typed batch/chunk transport or deeper pushdown |
 | D | Overfetch | q9 (128 s), q5 | files examined = total files regardless of quals; no range-GET reduction | snapshot-stats pruning (per-file min/max), predicate pushdown past M1 |
 | E | Cardinality misestimate on foreign tables | latent everywhere | planner estimated rows vs actual rows divergence; bad join order in EXPLAIN | stats ingestion (composed per-file value_counts + sampling — Iceberg has no global NDV; see §4b), ANALYZE-grade |
@@ -41,6 +88,87 @@ Hard ordering rules:
 4. **Compiled model last**: ONNX enters the hot path only after L1 proves the decision is (a) needed per-statement and (b) expressible as the small feature vector in §6.3.
 
 ## 4. Telemetry contract (L0)
+
+### Reader event and training columns
+
+The fork's 1.28 extension records one versioned `reader_event jsonb` per
+captured execution in the private `lakehouse.query_stats` table. Capture
+defaults on under the existing admin policy and retention. The ordinary
+published FDW and managed TableAM scan both contribute backend I/O. The
+FDW additionally supplies file and row-group coverage. The stock FDW
+exposes execution counters in EXPLAIN. Embedded callers can read typed
+file and group counts from the shared Rust plan and batch stream.
+
+| Training need | Representation and measurement scope |
+|---|---|
+| Group observations and sample over time | Existing typed `queryid`, `captured_at`, `dbid`, `userid`, `foreign_scans` and statement `total_ms`. Query identity describes a family and can change across server versions. Keep tenant and server version in the training dataset provenance. |
+| Frequent shape and outcome projections | Six stored generated columns: `hash_joins integer`, `executor_active_ms double precision`, and bigint `origin_gets`, `origin_bytes`, `row_groups_examined`, `row_groups_pruned`. PostgreSQL computes them on insert from the event so row and payload agree. Training can scan these values without detoasting or parsing the JSON document. |
+| Variable geometry and policy | The v1 event groups `executor`, `origin`, `shape`, `coverage` and a `scans` array. Each scan carries its plan-node ID, projected field counts by fixed/variable width and nullability, estimated plan width, window policy, opened file sizes from manifests, task counts, groups, and requested/peak granted open concurrency and grant waits. A nullable join-bound record describes build completion, observed keys and whether completion preceded first probe demand. |
+| Retain history on Iceberg | The tenant archive takes the same six ordinary scalar columns plus `reader_event text` (UTF-8 JSON). Long training scans can project those physical Parquet columns. Upgrade both the managed table and its enrolled Iceberg schema. Existing archives can drain historical scalar-only rows. New events stay in the local retention window until the complete archive schema is available. The operator share function refuses the private raw-event archive. |
+
+**Interpretation.** `executor_active_ms` is elapsed wall time inside the
+leader's ExecutorStart, Run and Finish calls, including nested work.
+`origin_gets` sums whole, range and stream reads. HEAD has its own JSON
+counter. Bytes are logical object body bytes. Compare these with a signed
+trace to attribute retries, REST traffic or request charges. Group counts
+cover opened FDW files and accumulate across aliases and rescans. A managed
+cut may have data I/O and no measured FDW groups. Parallel plans retain
+leader observations in JSON and leave the whole-query I/O and group columns
+NULL. Historical records have NULL for all six new fields. Measured zero
+means a supported measurement observed none. Up to 32 scan details are
+stored per execution with a truncation flag, while totals cover the tree.
+The v1 event omits SQL, key values, object locators and credentials.
+
+**Selection and evolution.** Use estimated width, projection, eligibility
+and cost data available at decision time to rank legal tiles. Treat actual
+requests, bytes, groups pruned, observed build size and latency as outcomes.
+Separate training and validation by workload family, pin and time. Add optional
+dimensions inside the versioned event first. Promote a field after its units,
+scope, missing-value behavior and a repeated training projection are stable.
+A stored feature adds ingest work and storage in every measured row. Promote
+only when a representative projection saves enough repeated extraction work.
+Use a later migration for changed semantics. An index needs a demonstrated
+selective lookup. Full-table training scans use the stored columns directly.
+
+```sql
+SELECT queryid, hash_joins, executor_active_ms, origin_gets, origin_bytes,
+       row_groups_examined, row_groups_pruned
+FROM lakehouse.query_stats
+WHERE captured_at >= current_date - 7 AND row_groups_examined IS NOT NULL;
+```
+
+The paired pin and training smoke contains signed wire counts and warm scans
+of 20,000 repeated events. The training test compares byte, group and join
+aggregates over identical rows and measures insert cost for both layouts.
+The temporary-heap benchmark excludes WAL and index maintenance. Replay
+with `python3 scripts/perf/reader_feature_scan.py --dsn CONNECTION` in a
+tenant session with read and temporary-table privileges.
+[Receipt](modules/fixtures/reader-geometry-telemetry.json) ·
+[Tile contract](modules/02d-embedded-published-reader.md#physical-tile-selection)
+
+### Join and scan row-estimate diagnostics
+
+On the fork, an administrator can enable `lakehouse.telemetry_plan_rows`
+(default off) alongside `lakehouse.telemetry`. The existing capture switch and
+retention rules still apply. A serial reader query then uses PostgreSQL's
+row-only node instrumentation and adds `plan_rows` and
+`plan_rows_truncated` to the versioned JSONB event. It records up to 64
+distinct join, hash build, materialization, memoization and foreign-scan
+nodes. Entries carry the statement-local node and immediate child IDs, join
+type when applicable, planning cost units, estimated rows per loop, total
+actual rows and actual loop counts. An unbounded planner cost is recorded as JSON null. Divide actual rows by actual loops for
+the per-invocation comparison. A skipped node has zero loops. A partially
+consumed cursor reports only the rows it delivered. A foreign scan's rescan
+callbacks and files opened remain independent counters. Parallel query
+events omit this optional detail until worker totals can be attributed.
+
+Join the node IDs to the FDW entries in the same event to associate an
+estimate error with row-group coverage, rescans and object I/O. Stock
+PostgreSQL provides the corresponding per-node rows and loops in
+`EXPLAIN (ANALYZE, FORMAT JSON)`. Keep these PostgreSQL-specific plan
+observations in the adapter. The shared reader continues to supply physical
+observations for PostgreSQL and embedded consumers.
+[Hotspot costing experiment](modules/08c-tpcds-hotspots.md#fdw-costing-experiment)
 
 ### 4a-gate. Telemetry policy layers and the pre-existing-wheels rule (2026-11-27)
 
@@ -109,6 +237,8 @@ New GUC-gated capture — `lakehouse.telemetry` (bool, default on) gates capture
 
 `lakehouse_perf.py` gains `--telemetry`: one JSON line per query run (fingerprint, timings, counters, resources) appended to a dataset file. No new infrastructure; receipts discipline unchanged.
 
+The [shadow estimator and SQL history interface](modules/08f-shadow-estimates.md) connects current PostgreSQL ANALYZE statistics with separately captured plan-node and object-read observations. It defines scope matching, missing observations and the gate before historical evidence may influence native path selection.
+
 ### 4a. Persistence and consent (L0.5)
 
 Telemetry persists in **extension-internal, tenant-owned** tables — same posture as the staged-delta store (created by the extension script, `REVOKE ALL FROM PUBLIC`, no catalog visibility without explicit grant):
@@ -119,7 +249,7 @@ Telemetry persists in **extension-internal, tenant-owned** tables — same postu
   userid, queryid, rows, total_ms, foreign_scans, retention-bounded by
   `lakehouse.telemetry_retention` (default 100k rows). Capture runs as the
   table owner (RI-trigger user-context switch) so unprivileged invokers are
-  captured without grants. Child streams land with the physical collector
+  captured without grants. The v1 reader event stores bounded per-scan detail. Additional proposed child streams land with the physical collector
   (§4c item 3): `lakehouse.query_stats_scans` (one row per foreign scan,
   FK by query row) and `lakehouse.query_stats_subplans` (one row per
   SubPlan) — per-scan and per-SubPlan counters never collapse into the
@@ -195,10 +325,19 @@ Storage-op telemetry per scan (extends the #66 canary counters, recorded into qu
 1. `feat/spec-19-cbo-taxonomy` (this spec) — the contract.
 2. **Query-stats capture** (L0, branch `feat/telemetry-stats`): internal table + hooks + retention + flush/share/consent. Depends on: this spec. Blocks: everything below.
 3. **Physical stats collector** (L0): `table_stats`/`column_stats` tables + snapshot-scoped collection at first scan per snapshot. Depends on: 2 (persistence + consent machinery). Blocks: D-remedy (pruning), E-remedy (stats).
-4. **Full-sweep qualification with telemetry** — populates the taxonomy empirically (q4/q6 confirm/refute family B). Labeled sweep scope: ALL TPC-DS 99 + TPC-H 21 queries. Depends on: 2 (+3 for D/E labels). Blocks: 5.
-5. **Registry entry 2 — hashed EXPR SubPlans** (the family-B remedy): equivalence table (NULL-parity per operator), matcher, fixtures, q4/q6 receipts. Depends on: 4 confirming family B's scope. Blocks: 6 (the L1 variant choice needs both variants to exist).
+4. **Full-sweep qualification with telemetry** identifies the queries that retain a correlated SubPlan and records their dominant signatures. Label every TPC-DS 99 and TPC-H 21 query. Depends on 2, with 3 required for D/E labels. Supplies the evidence for 5.
+5. **Registry entry 2 — hashed EXPR SubPlans** requires confirmed family-B shapes from 4, an equivalence table with NULL parity per operator, a matcher, and fixtures. Entry 2 supplies a variant for L1 selection on verified family-B shapes.
 6. **L1 parametric model** — depends on: 4's dataset + 5's second variant. Blocks: 7.
 7. **L2 ONNX selector** — depends on: 6's residuals justifying it (§3 rule 3).
+
+Entry 1 already offers a validated rewrite and an ordinary-plan control for
+q1, q6 and q35. Use the match's shape and remedy identity alongside CTE
+statistics, foreign cardinality and labeled execution telemetry when
+qualifying selection. Record physical reader policies with the training
+outcomes. Range overlap changes the cost of delivering an admitted scan.
+It supplies measurement context for the selector while the registry supplies
+the proof of SQL equivalence. [Cross-module dependency
+order](modules/README.md#reader-performance-and-planner-dependencies)
 
 ## 5. Remedy registry (L1)
 
@@ -212,6 +351,61 @@ Each entry: matcher (deterministic, fail-safe declines), rewrite (equivalence pr
 - **Branch types may differ** (real schemas mix double precision and numeric money columns): each branch contributes its own native Aggref clone; column metadata comes from the UNION's resolved type in `ctecoltypes`, and branches not implicitly coercible to it decline. Clones are never shared across branches — a foreign branch's Aggref carries Vars over the wrong base relation.
 - **Pre-mutation contract (binding)**: every decline is decided in a validation pass BEFORE the first mutation; mid-mutation declines are internal errors, never reachable. The sweep covers HAVING, fromlist JoinExpr ON quals, SubLink subselect interiors (expression walkers do not descend into a SubLink's Query), and whole-row references to the CTE — any ref column (aggregate, discriminator, or whole-row) in those positions declines the whole rewrite.
 - Declines keep the ordinary plan (fail-safe); DEBUG1 receipts name every decline reason so a silent decline cannot pass review or the fixture. Fixture: `src/test/lakehouse/fixtures/q4-pivot-check.py` (oracle A/B with the gate, DEBUG receipt assert, decline-preservation cases, mixed branch types, and round-8 regression cases: non-trailing groupexpr, HAVING/ON/SubLink/whole-row uses).
+
+### Joined-input extension to entry 1
+
+TPC-DS q35 has a scalar aggregate in a top-level WHERE conjunct. The
+planned Join Filter can evaluate it before the outer date restriction.
+The extension's matcher accepts the q35 form of a strict numeric comparison,
+a scaled numeric AVG over two foreign inputs, local comparison conjuncts,
+and one integer equality connecting the inner group key to an outer
+fromlist member. The grouped input keeps the original FROM relations,
+permissions and local predicates. Built-in comparisons require a resolved
+collation where applicable. The admitted date-plus-interval bound uses
+constants within the supported date and day-offset ranges. Duplicate join
+matches still contribute to AVG. Empty groups, NULL correlation keys and all-NULL amounts reject
+the original comparison and the rewritten predicate. The join attaches at
+the outer key's own fromlist member. Explicit outer-join ON cases require
+separate proof.
+
+The one-source entry 1 shapes require a built-in integer or bounded decimal
+AVG over a plain column. For q1, the bounded decimal may come from SUM
+of a bounded decimal column in the shared CTE. The qualified q1 and q6
+scale is multiplication by the decimal constant 1.2. The outer predicate
+compares numeric values with a strict built-in comparison. Empty-input
+COUNT, floating-point AVG, arbitrary arithmetic, NULL-absorbing expressions,
+and an ORDER BY inside the scalar aggregate keep their ordinary SubPlan.
+The grouped key uses the original strict built-in equality and collation. A volatile
+expression anywhere in the statement makes the matcher decline because
+the rewrite can change evaluation counts even when the returned rows agree.
+
+The PostgreSQL adapter in `agg_pullup.c` validates a candidate before
+applying it. The decision point receives the original query and a validated
+match in the planner's memory context. The candidate can supply the remedy
+identity and supported shape to a future selector. Cost and telemetry may
+choose to apply it or keep the ordinary plan. They cannot bypass its match.
+Keep CTE statistics, cardinality inputs and execution receipts in their
+existing collectors. Python and ProximaDB consume the shared physical reader
+through the owned-batch seam and use their host's planner. [Embedded reader
+contract](modules/02d-embedded-published-reader.md)
+
+The fork uses its existing `lakehouse.agg_pullup` default. The stock PG19
+extension uses the same entry point with opt-in `lakehouse.agg_pullup=on`.
+Load the extension library before planning queries in a benchmark backend.
+
+On the SF1 LAN fixture, q35 returned `16752.74` with the matcher enabled and
+with it disabled under the date-first control. The grouped aggregate
+executed once. The enabled fork run took 4.49 s, 15 HEADs and 248 range GETs
+(17,770,273 bytes). The date-first correlated fork control used 111 HEADs
+and 1,944 range GETs (150,516,417 bytes). These are single-sample results
+with AUTO growth on the same local server and dataset. The disabled arm
+used explicit join order and session planner settings to reach the
+17-loop reference shape. The stock PG19 extension returned the same value
+in 4.60 s. The planner regression fixture compares duplicate bags and
+covers NULL amounts, missing groups and unsupported correlation.
+[Attribution control](21-cache-performance-plan.md#q35-plan-attribution) ·
+[Planner fixture](../../src/test/lakehouse/fixtures/agg-pullup-check.py)
+
 
 ## 6. The cost-model ladder
 
@@ -238,6 +432,54 @@ branch or early LIMIT can favor independent scans. The q9 experiment in
 demonstrates a candidate for testing. Stock FDW and the managed cut each
 need qualification of their own eligibility and snapshot semantics before
 the candidate is available to a selector.
+
+For correlated groups compare ordinary probes, one probe per distinct key,
+full grouping, and key-restricted grouping after proving the eligible SQL
+semantics in the host. Estimate outer rows and distinct non-null keys at the
+point where the subquery runs, after applicable filters. Model the overlap
+of those keys with admitted files and row groups separately from the size
+of the groups or the build-side memory. A small key set can reduce aggregate
+state or spill while leaving physical coverage unchanged. A dynamic key set
+can eliminate physical work only after the host establishes it is complete
+for that evaluation and the reader proves exclusion for a file or row group.
+
+The physical seam groups the already admitted inventory into adjacent
+[file tiles](modules/02d-embedded-published-reader.md#file-tiles-for-host-scheduling).
+The FDW and managed TableAM use tile boundaries on their admitted base. Embedded hosts can schedule tiles
+independently against a shared retained-output budget. Tile file counts and
+whole-object bytes can inform scheduling and cost features. Use measured
+requests, projected bytes, decode and spill to calibrate costs. File tiling
+alone leaves the SQL and pruning decisions unchanged. Apply key restrictions
+to the inventory once where proved, then tile the surviving work. Covering
+the same files again for each key tile multiplies remote work. The proposed
+kernel selector estimates physical scan alternatives from information the host
+can supply at planning time. PostgreSQL, ProximaDB or another host compares
+complete relational paths, including build startup and materialization, and
+assigns admitted workers. At execution the same Rust reader selects files,
+row groups and byte ranges under the actual scoped pins, completed build and
+resource grant. Its decisions can refine scan work within the host's chosen
+path. Training labels must distinguish information available to the planner
+from information first observed at build completion or decoder demand.
+[Physical tile selection](modules/02d-embedded-published-reader.md#physical-tile-selection)
+
+Cost file-open overlap independently of data-range overlap and host worker
+parallelism. The first shared lane overlaps only admitted
+[Parquet file metadata](modules/02d-embedded-published-reader.md#bounded-parquet-file-opens).
+Estimate waves from surviving files, qualified HEAD and footer latency,
+and expected consumption, and charge lookahead that may be discarded on
+early stop. The runtime limits memory and concurrent file opens regardless
+of the estimate. Compare the same pinned read with serial file opens, using
+first-batch latency, time to completion, monotonic request counters and the
+reuse and deferral counters. Manifest fan-out follows exact-pin selection
+and retains deterministic reconciliation. Decode workers require a separate
+resource budget and, for PostgreSQL, the authorized inventory handoff.
+The current width comes from session policy. A future cost or telemetry model
+can request a smaller eligible width using query shape and estimated demand.
+The execution-time instance budget covers both foreign and managed base scans,
+including callers using the same login. Train on requested width, grant, waits,
+work started and work reused so contention is distinguishable from a poor choice.
+The managed selector must finish its cut proof before scheduling its files. See
+[setting scope and capacity across connections](modules/02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections).
 
 ### 6.3 L2 — ONNX-compiled variant selector in the hot path
 The decision runs in `lakehouse_count_exec_planner` between matcher pass and standard_planner — ONCE per statement at plan time, never per row. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
@@ -362,7 +604,7 @@ remains SeaweedFS until the compose-swap slice lands.
 |---|---|
 | Telemetry | `--telemetry` run over the full labeled sweep produces a complete dataset; per-SubPlan counters reproduce the q1 signature (mechanics note: this needs one throwaway scratch build of the instrumentation against a pre-#104 tree — a RULES-compliant local measurement, never a cherry-pick onto a living branch) |
 | Taxonomy | every timed query carries a family label; composite queries recorded; unknown-signature queries explicitly listed |
-| Registry | entry 2 (hashed subplan) merged with its equivalence table + fixture, red→green, q4/q6 receipts |
+| Registry | entry 2 (hashed subplan) merged with its equivalence table, red→green fixture and receipts for verified family-B shapes |
 | L1 | fitted coefficients published in the spec; leave-one-query-out validation on the sweep; wrong-variant rate < 10% |
 | L2 | ladder receipts published (every level: measured p99 within its budget per §6.4 rules 1 and 3 + wrong-variant rate vs incumbent); model-vs-L1 agreement report; fault-injection fixture covers load failure AND runtime garbage (NaN/Inf, out-of-range class, argmax tie) each falling back to L1; **an equivalence-under-either-choice fixture runs the same statement under the selected and the non-selected proven-equivalent variant and asserts identical rows** (the north-star claim, tested) |
 

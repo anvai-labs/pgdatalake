@@ -37,6 +37,26 @@ typedef struct LakehouseOptions
 	PgDatalakeReadBinding read_binding; /* FDW server-owned read scope */
 } LakehouseOptions;
 
+/* PG host admission shared by the FDW and TableAM. */
+typedef struct LakehouseFileOpen
+{
+	int			requested;
+	int			peak_grant;
+	uint64		waits;
+} LakehouseFileOpen;
+
+extern int	lakehouse_file_open_concurrency;
+extern int	lakehouse_file_open_server_limit;
+extern void lakehouse_file_open_guc_init(void);
+extern bool lakehouse_read_interrupted(void);
+extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 task,
+												const char *projection, LakehouseFileOpen *cursor,
+												char *errbuf, size_t errlen);
+#ifndef LAKEHOUSE_STOCK_FDW
+extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char *path,
+											   const char *projection, char *errbuf, size_t errlen);
+#endif
+
 extern void lakehouse_fdw_plan_guc_init(void);
 
 /* Detect read-only binding options on a foreign server. */
@@ -60,6 +80,6 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 												   const char *rte_selector,
 												   bool (*read_interrupt) (void));
 
-extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest);
+extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
 
 #endif							/* LAKEHOUSE_H */

@@ -15,6 +15,7 @@
 pub mod cache;
 pub mod catalog;
 pub mod ffi;
+pub mod join_estimate;
 pub mod managed_delete;
 pub mod managed_visibility;
 pub mod manifest;
@@ -25,9 +26,12 @@ pub mod publication_worker;
 pub mod published_reader;
 pub mod puffin;
 mod read_binding;
+pub mod read_estimate;
+mod read_parallel;
 mod read_profile;
 #[cfg(test)]
 mod read_task_tests;
+mod read_tile;
 mod retained_batch;
 pub mod scan;
 pub mod session;

@@ -228,9 +228,9 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			{
 				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
-				rh = pg_datalake_rows_open(session, task_order[task_pos],
-										   projection_json,
-										   errbuf, sizeof(errbuf));
+				rh = lakehouse_open_admitted_file(session, task_order[task_pos],
+												  projection_json, NULL, errbuf, sizeof(errbuf));
+				CHECK_FOR_INTERRUPTS();
 				if (rh == NULL)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATA_EXCEPTION),

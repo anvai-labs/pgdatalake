@@ -167,6 +167,20 @@ tables. `FOR …` clause was sketched as ~15 lines of grammar plus a
 `ParseNamespaceItem` field. The TableAM (managed tables) path will consume
 the same RTE field once M2 lands; external-table semantics above are final.
 
+## Reader execution telemetry
+
+Extension 1.28 captures foreign and managed reader executions into the
+admin-only `lakehouse.query_stats` under `lakehouse.telemetry` (default on).
+Training queries can project six stored scalar features directly. Use the
+versioned `reader_event jsonb` for per-scan geometry and policy details.
+Administrators can enable `lakehouse.telemetry_plan_rows` (default off) to
+include actual rows, loops and planner estimates for serial joins and foreign
+scans. [Row and loop diagnostics](19-query-shape-taxonomy-and-cost-model.md#join-and-scan-row-estimate-diagnostics)
+A tenant Iceberg archive can persist the same typed features and a UTF-8
+JSON event. The server administrator can separately enable
+`lakehouse.join_key_pruning` on eligible published scans (default off).
+[Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
 ## 5. GUCs
 
 ```ini
@@ -186,6 +200,11 @@ lakehouse.statement_snapshot = 'latest'     -- | snapshot id | 'tag:NAME'
 
 All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials are
 **never** GUC values (references only) — [09-security.md](09-security.md).
+
+| Reader performance setting | Defaults and scope |
+|---|---|
+| `lakehouse.agg_pullup` | On in the fork and off in the stock PG19 package. The extension library must be loaded before planning. The planner applies only validated shapes. [Rewrite registry](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) |
+| `lakehouse.parallel_small_ranges` | Off in both builds. The FDW samples the setting at scan open. It selects bounded range overlap inside the shared Rust reader. [Range delivery](modules/02c-parquet-range-delivery.md#bounded-range-overlap) |
 
 ## 6. Metadata views (`pg_lakehouse` schema)
 

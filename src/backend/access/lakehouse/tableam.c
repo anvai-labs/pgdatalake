@@ -577,87 +577,95 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 
 						ensure_in_funcs(entry);
 						errbuf[0] = '\0';
-						rows = pg_datalake_rows_open_path(entry->ws,
-														  tf->path,
-														  proj,
-														  errbuf, sizeof(errbuf));
+						rows = lakehouse_open_rewrite_file(entry->ws,
+														   tf->path,
+														   proj,
+														   errbuf, sizeof(errbuf));
 						if (rows == NULL)
 							ereport(ERROR,
 									(errcode(ERRCODE_IO_ERROR),
 									 errmsg("lakehouse: COW rewrite could not open %s: %s",
 											tf->path, errbuf)));
-						for (;;)
+						PG_TRY();
 						{
-							char		nst_err[1024];
-							int			nst;
-
-							nst_err[0] = '\0';
-							nst = pg_datalake_rows_next(rows, nst_err,
-														sizeof(nst_err));
-							if (nst == 1)
-								break;
-							if (nst == 2)
-								ereport(ERROR,
-										(errcode(ERRCODE_DATA_EXCEPTION),
-										 errmsg("lakehouse: COW rewrite read failed in %s: %s",
-												tf->path,
-												nst_err[0] != '\0' ? nst_err : "unknown error")));
-							if (!tomb_file_has_row(tf, src_row))
+							for (;;)
 							{
-								int			k;
-								bool		first_col = true;
+								char		nst_err[1024];
+								int			nst;
 
-								initStringInfo(&row);
-								appendStringInfoChar(&row, '[');
-								for (k = 0; k < tupdesc->natts; k++)
-								{
-									int			pcol;
-									Form_pg_attribute attr = TupleDescAttr(tupdesc, k);
-
-									if (attr->attisdropped)
-										continue;
-
-									/*
-									 * projection column = ordinal among
-									 * visible attrs
-									 */
-									pcol = k;
-									for (int vis = 0; vis < k; vis++)
-										if (TupleDescAttr(tupdesc, vis)->attisdropped)
-											pcol--;
-									if (pg_datalake_rows_col_null(rows, pcol))
-									{
-										if (!first_col)
-											appendStringInfoChar(&row, ',');
-										appendStringInfoString(&row, "null");
-									}
-									else
-									{
-										Datum		v = InputFunctionCall(&entry->in_funcs[k],
-																		  pg_datalake_rows_col_text(rows, pcol),
-																		  entry->typioparams[k],
-																		  attr->atttypmod);
-
-										if (!first_col)
-											appendStringInfoChar(&row, ',');
-										append_cell_json(&row, attr, v, false);
-									}
-									first_col = false;
-								}
-								appendStringInfoChar(&row, ']');
-								errbuf[0] = '\0';
-								if (!pg_datalake_write_push(entry->ws, row.data,
-															errbuf, sizeof(errbuf)))
+								nst_err[0] = '\0';
+								nst = pg_datalake_rows_next(rows, nst_err,
+															sizeof(nst_err));
+								CHECK_FOR_INTERRUPTS();
+								if (nst == 1)
+									break;
+								if (nst == 2)
 									ereport(ERROR,
 											(errcode(ERRCODE_DATA_EXCEPTION),
-											 errmsg("lakehouse: COW rewrite could not re-stage surviving row of %s: %s",
-													tf->path, errbuf)));
-								pfree(row.data);
-								survivors++;
+											 errmsg("lakehouse: COW rewrite read failed in %s: %s",
+													tf->path,
+													nst_err[0] != '\0' ? nst_err : "unknown error")));
+								if (!tomb_file_has_row(tf, src_row))
+								{
+									int			k;
+									bool		first_col = true;
+
+									initStringInfo(&row);
+									appendStringInfoChar(&row, '[');
+									for (k = 0; k < tupdesc->natts; k++)
+									{
+										int			pcol;
+										Form_pg_attribute attr = TupleDescAttr(tupdesc, k);
+
+										if (attr->attisdropped)
+											continue;
+
+										/*
+										 * projection column = ordinal among
+										 * visible attrs
+										 */
+										pcol = k;
+										for (int vis = 0; vis < k; vis++)
+											if (TupleDescAttr(tupdesc, vis)->attisdropped)
+												pcol--;
+										if (pg_datalake_rows_col_null(rows, pcol))
+										{
+											if (!first_col)
+												appendStringInfoChar(&row, ',');
+											appendStringInfoString(&row, "null");
+										}
+										else
+										{
+											Datum		v = InputFunctionCall(&entry->in_funcs[k],
+																			  pg_datalake_rows_col_text(rows, pcol),
+																			  entry->typioparams[k],
+																			  attr->atttypmod);
+
+											if (!first_col)
+												appendStringInfoChar(&row, ',');
+											append_cell_json(&row, attr, v, false);
+										}
+										first_col = false;
+									}
+									appendStringInfoChar(&row, ']');
+									errbuf[0] = '\0';
+									if (!pg_datalake_write_push(entry->ws, row.data,
+																errbuf, sizeof(errbuf)))
+										ereport(ERROR,
+												(errcode(ERRCODE_DATA_EXCEPTION),
+												 errmsg("lakehouse: COW rewrite could not re-stage surviving row of %s: %s",
+														tf->path, errbuf)));
+									pfree(row.data);
+									survivors++;
+								}
+								src_row++;
 							}
-							src_row++;
 						}
-						pg_datalake_rows_close(rows);
+						PG_FINALLY();
+						{
+							pg_datalake_rows_close(rows);
+						}
+						PG_END_TRY();
 						elog(LOG, "lakehouse COW rewrite: %s -> %d surviving rows "
 							 "(%lld tombstoned)", tf->path, survivors,
 							 (long long) tf->nrows);
@@ -1660,6 +1668,7 @@ typedef struct LakehouseTableScanDescData
 	LakehouseOptions opts;
 	ScanSession *session;
 	RowsHandle *rows;
+	LakehouseFileOpen file_open;
 	MemoryContextCallback cleanup;
 	dlist_node	origin_node;
 	uint64		current_task;
@@ -1844,6 +1853,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	bool		first_col = true;
 	int			i;
 
+	scan->file_open.requested = lakehouse_file_open_concurrency;
 	scan->natts = tupdesc->natts;
 	scan->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
 	scan->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
@@ -1934,6 +1944,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	}
 	scan->session = lakehouse_OpenSession(&scan->opts, rte_selector);
 	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
 	scan->rows = NULL;
 	scan->current_task = 0;
 }
@@ -2078,6 +2089,7 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	 */
 	pg_datalake_rows_close(scan->rows);
 	scan->rows = NULL;
+	pg_datalake_scan_file_open_rewind(scan->session);
 	scan->current_task = 0;
 	scan->row_in_task = 0;
 	scan->cur_task_path = NULL;
@@ -2200,11 +2212,9 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			errbuf[0] = '\0';
 			file = pg_datalake_scan_task_file(scan->session,
 											  scan->current_task);
-			scan->rows = pg_datalake_rows_open(scan->session,
-											   scan->current_task,
-											   scan->projection_csv,
-											   errbuf,
-											   sizeof(errbuf));
+			scan->rows = lakehouse_open_admitted_file(scan->session, scan->current_task, scan->projection_csv,
+													  &scan->file_open, errbuf, sizeof(errbuf));
+			CHECK_FOR_INTERRUPTS();
 			if (scan->rows == NULL)
 				ereport(ERROR,
 						(errcode(ERRCODE_IO_ERROR),
@@ -3527,6 +3537,8 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				 errdetail("%s", errbuf[0] != '\0' ? errbuf :
 						   "the selected snapshot failed its schema proof")));
 	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	if (!scan->for_count)
+		pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
 	scan->rows = NULL;
 	scan->current_task = 0;
 
@@ -3543,7 +3555,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("managed COUNT is unsupported on a snapshot with Iceberg deletes")));
-		total = lakehouse_count_pinned_scan(scan->session, NULL);
+		total = lakehouse_count_pinned_scan(scan->session, NULL, &scan->file_open);
 
 		/*
 		 * Only the cut's overlay members count: a segment outside the
@@ -3624,6 +3636,7 @@ lakehouse_managed_cut_count(Oid relid)
 	scan->rs_base.rs_snapshot = GetActiveSnapshot();
 	scan->capture_bound = true;
 	scan->for_count = true;
+	scan->file_open.requested = lakehouse_file_open_concurrency;
 
 	PG_TRY();
 	{
@@ -3816,6 +3829,19 @@ capture_tombstone(Relation rel, ItemPointer tid)
 	tomb_file_note_meta(tf, row.record_count, row.file_size_in_bytes);
 }
 
+/* The ledger stores UTF-8 JSON bytes. Binding bytea directly preserves JSON escapes. */
+static Datum
+staged_payload_bytes(StringInfo payload)
+{
+	char	   *utf8 = pg_server_to_any(payload->data, payload->len, PG_UTF8);
+	int			length = utf8 == payload->data ? payload->len : strlen(utf8);
+	Datum		result = PointerGetDatum(cstring_to_text_with_len(utf8, length));
+
+	if (utf8 != payload->data)
+		pfree(utf8);
+	return result;
+}
+
 /*
  * Run one parameterized insert as the validated ledger owner, after all
  * datum conversion has completed under the writer's ordinary permissions.
@@ -3824,12 +3850,10 @@ capture_tombstone(Relation rel, ItemPointer tid)
 static void
 insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 {
-	char	   *utf8 = pg_server_to_any(payload->data, payload->len, PG_UTF8);
-	int			length = utf8 == payload->data ? payload->len : strlen(utf8);
 	Oid			argtypes[] = {OIDOID, BYTEAOID, INT4OID, UUIDOID};
 	Datum		values[] = {
 		ObjectIdGetDatum(entry->relid),
-		PointerGetDatum(cstring_to_text_with_len(utf8, length)),
+		staged_payload_bytes(payload),
 		Int32GetDatum((int32) entry->staged_rows),
 		UUIDPGetDatum(&entry->binding_id),
 	};
@@ -3837,8 +3861,6 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 	Oid			user;
 	int			sec_context;
 
-	if (utf8 != payload->data)
-		pfree(utf8);
 	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
@@ -3959,16 +3981,16 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 		 * Pre-upgrade rows have NULL row_count and are tolerated (the elision
 		 * declines on NULL).
 		 */
-		Oid			argtypes[2] = {TEXTOID, INT4OID};
+		Oid			argtypes[2] = {BYTEAOID, INT4OID};
 		Datum		values[2];
 		char		nulls[3] = {' ', ' ', '\0'};
 
-		values[0] = CStringGetTextDatum(payload.data);
+		values[0] = staged_payload_bytes(&payload);
 		values[1] = Int32GetDatum((int32) entry->staged_rows);
 		ret = SPI_execute_with_args(psprintf("INSERT INTO"
 											 " lakehouse.lakehouse_delta_segments"
 											 " (relid, payload, row_count)"
-											 " VALUES (%u, $1::bytea, $2)",
+											 " VALUES (%u, $1, $2)",
 											 (unsigned) entry->relid),
 									2, argtypes, values, nulls, false, 0);
 	}
@@ -4220,53 +4242,60 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 		return false;
 
 	errbuf[0] = '\0';
-	rows = pg_datalake_rows_open(scan->session, task_idx,
-								 scan->projection_csv,
-								 errbuf, sizeof(errbuf));
+	rows = lakehouse_open_admitted_file(scan->session, task_idx, scan->projection_csv, NULL,
+										errbuf, sizeof(errbuf));
 	if (rows == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: row-version fetch could not open task %llu: %s",
 						(unsigned long long) task_idx,
 						errbuf[0] != '\0' ? errbuf : "unknown error")));
-	for (i = 0; i <= row.row_position; i++)
+	PG_TRY();
 	{
-		char		nst_err[1024];
-		int			nst;
-
-		nst_err[0] = '\0';
-		nst = pg_datalake_rows_next(rows, nst_err, sizeof(nst_err));
-		if (nst == 1)
+		for (i = 0; i <= row.row_position; i++)
 		{
-			pg_datalake_rows_close(rows);
-			return false;		/* file shrank under us */
+			char		nst_err[1024];
+			int			nst;
+
+			nst_err[0] = '\0';
+			nst = pg_datalake_rows_next(rows, nst_err, sizeof(nst_err));
+			CHECK_FOR_INTERRUPTS();
+			if (nst == 1)
+				break;
+			if (nst == 2)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_EXCEPTION),
+						 errmsg("lakehouse: row-version fetch read failed: %s",
+								nst_err[0] != '\0' ? nst_err : "unknown error")));
 		}
-		if (nst == 2)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_EXCEPTION),
-					 errmsg("lakehouse: row-version fetch read failed: %s",
-							nst_err[0] != '\0' ? nst_err : "unknown error")));
+		if (i > row.row_position)
+		{
+			ExecClearTuple(slot);
+			for (k = 0; k < tupdesc->natts; k++)
+			{
+				int			pcol = scan->slot_index[k];
+
+				if (pcol < 0 || pg_datalake_rows_col_null(rows, pcol))
+				{
+					slot->tts_values[k] = PointerGetDatum(NULL);
+					slot->tts_isnull[k] = true;
+					continue;
+				}
+				slot->tts_values[k] = InputFunctionCall(&scan->in_funcs[k],
+														pg_datalake_rows_col_text(rows, pcol),
+														scan->typioparams[k],
+														TupleDescAttr(tupdesc, k)->atttypmod);
+				slot->tts_isnull[k] = false;
+			}
+			ExecStoreVirtualTuple(slot);
+		}
 	}
-	ExecClearTuple(slot);
-	for (k = 0; k < tupdesc->natts; k++)
+	PG_FINALLY();
 	{
-		int			pcol = scan->slot_index[k];
-
-		if (pcol < 0 || pg_datalake_rows_col_null(rows, pcol))
-		{
-			slot->tts_values[k] = PointerGetDatum(NULL);
-			slot->tts_isnull[k] = true;
-			continue;
-		}
-		slot->tts_values[k] = InputFunctionCall(&scan->in_funcs[k],
-												pg_datalake_rows_col_text(rows, pcol),
-												scan->typioparams[k],
-												TupleDescAttr(tupdesc, k)->atttypmod);
-		slot->tts_isnull[k] = false;
+		pg_datalake_rows_close(rows);
 	}
-	ExecStoreVirtualTuple(slot);
-	pg_datalake_rows_close(rows);
-	return true;
+	PG_END_TRY();
+	return i > row.row_position;
 }
 
 static bool
@@ -4676,8 +4705,6 @@ _PG_init(void)
 	/* spec 19 §5 entry 3: q4-pivot gate */
 	lakehouse_q4_pivot_guc_init();
 
-	/* spec 19 §5: correlated-agg pullup operator gate */
-	lakehouse_agg_pullup_guc_init();
 
 	MarkGUCPrefixReserved("lakehouse");
 
