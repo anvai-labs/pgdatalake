@@ -145,6 +145,30 @@ tenant session with read and temporary-table privileges.
 [Receipt](modules/fixtures/reader-geometry-telemetry.json) ·
 [Tile contract](modules/02d-embedded-published-reader.md#physical-tile-selection)
 
+### Join and scan row-estimate diagnostics
+
+On the fork, an administrator can enable `lakehouse.telemetry_plan_rows`
+(default off) alongside `lakehouse.telemetry`. The existing capture switch and
+retention rules still apply. A serial reader query then uses PostgreSQL's
+row-only node instrumentation and adds `plan_rows` and
+`plan_rows_truncated` to the versioned JSONB event. It records up to 64
+distinct join, hash build, materialization, memoization and foreign-scan
+nodes. Entries carry the statement-local node and immediate child IDs, join
+type when applicable, planning cost units, estimated rows per loop, total
+actual rows and actual loop counts. An unbounded planner cost is recorded as JSON null. Divide actual rows by actual loops for
+the per-invocation comparison. A skipped node has zero loops. A partially
+consumed cursor reports only the rows it delivered. A foreign scan's rescan
+callbacks and files opened remain independent counters. Parallel query
+events omit this optional detail until worker totals can be attributed.
+
+Join the node IDs to the FDW entries in the same event to associate an
+estimate error with row-group coverage, rescans and object I/O. Stock
+PostgreSQL provides the corresponding per-node rows and loops in
+`EXPLAIN (ANALYZE, FORMAT JSON)`. Keep these PostgreSQL-specific plan
+observations in the adapter. The shared reader continues to supply physical
+observations for PostgreSQL and embedded consumers.
+[Hotspot costing experiment](modules/08c-tpcds-hotspots.md#fdw-costing-experiment)
+
 ### 4a-gate. Telemetry policy layers and the pre-existing-wheels rule (2026-11-27)
 
 **Gate layers** — `lakehouse.telemetry` (and `_retention`) are PGC_SUSET:

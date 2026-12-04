@@ -28,6 +28,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am_d.h"
@@ -38,6 +40,7 @@
 #include "utils/resowner.h"
 #include "catalog/pg_class.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "executor/spi.h"
 #include "access/parallel.h"
 #include "miscadmin.h"
@@ -61,6 +64,7 @@ extern int	lakehouse_telemetry_retention;
 
 bool		lakehouse_telemetry_enabled = true;
 int			lakehouse_telemetry_retention = 100000;
+static bool lakehouse_telemetry_plan_rows = false;
 
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ExecutorRun_hook_type prev_executor_run_hook = NULL;
@@ -153,6 +157,7 @@ typedef struct ReaderExecution
 	QueryDesc  *desc;
 	TimestampTz started_at;
 	int			managed_relations;
+	bool		plan_rows;
 	PgDatalakeOriginStats io;
 	int64		active_ns;
 } ReaderExecution;
@@ -226,6 +231,10 @@ end_interval(ReaderExecution *execution, ReaderInterval *sample)
 typedef struct ReaderGeometry
 {
 	StringInfoData scans;
+	StringInfoData plan_rows;
+	bool		include_plan_rows;
+	Bitmapset  *measured_nodes;
+	bool		plan_rows_truncated;
 	int			foreign_scans,
 				our_scans,
 				hash_joins,
@@ -240,6 +249,117 @@ typedef struct ReaderGeometry
 				pruned;
 } ReaderGeometry;
 
+/* JSONB has no representation for an unbounded planner cost. */
+static void
+append_plan_cost(StringInfo json, const char *key, Cost cost)
+{
+	if (isfinite(cost))
+		appendStringInfo(json, ",\"%s\":%.17g", key, cost);
+	else
+		appendStringInfo(json, ",\"%s\":null", key);
+}
+
+/*
+ * Report executor cycles in the same units as EXPLAIN ANALYZE. A
+ * suspended cursor can leave one unfinished cycle at ExecutorEnd.
+ */
+static void
+measure_plan_rows(PlanState *node, ReaderGeometry *geometry)
+{
+	const char *kind;
+	NodeInstrumentation *instr = node->instrument;
+	double		loops;
+	double		rows;
+	const Plan *plan = node->plan;
+	const Plan *outer = outerPlan(plan);
+	const Plan *inner = innerPlan(plan);
+	const char *join_type = NULL;
+
+	switch (nodeTag(node))
+	{
+		case T_ForeignScanState:
+			kind = "foreign_scan";
+			break;
+		case T_HashJoinState:
+			kind = "hash_join";
+			break;
+		case T_MergeJoinState:
+			kind = "merge_join";
+			break;
+		case T_NestLoopState:
+			kind = "nested_loop";
+			break;
+		case T_HashState:
+			kind = "hash_build";
+			break;
+		case T_MaterialState:
+			kind = "material";
+			break;
+		case T_MemoizeState:
+			kind = "memoize";
+			break;
+		default:
+			return;
+	}
+	if (IsA(plan, HashJoin) || IsA(plan, MergeJoin) || IsA(plan, NestLoop))
+	{
+		switch (((const Join *) plan)->jointype)
+		{
+			case JOIN_INNER:
+				join_type = "inner";
+				break;
+			case JOIN_LEFT:
+				join_type = "left";
+				break;
+			case JOIN_RIGHT:
+				join_type = "right";
+				break;
+			case JOIN_FULL:
+				join_type = "full";
+				break;
+			case JOIN_SEMI:
+				join_type = "semi";
+				break;
+			case JOIN_ANTI:
+				join_type = "anti";
+				break;
+			case JOIN_RIGHT_SEMI:
+				join_type = "right_semi";
+				break;
+			case JOIN_RIGHT_ANTI:
+				join_type = "right_anti";
+				break;
+			default:
+				break;
+		}
+	}
+	if (!instr || bms_is_member(plan->plan_node_id, geometry->measured_nodes))
+		return;
+	if (bms_num_members(geometry->measured_nodes) == 64)
+	{
+		geometry->plan_rows_truncated = true;
+		return;
+	}
+	geometry->measured_nodes = bms_add_member(geometry->measured_nodes, plan->plan_node_id);
+	loops = instr->nloops + (instr->running ? 1 : 0);
+	rows = instr->ntuples + (instr->running ? instr->tuplecount : 0);
+	if (geometry->plan_rows.len)
+		appendStringInfoChar(&geometry->plan_rows, ',');
+	appendStringInfo(&geometry->plan_rows,
+					 "{\"node\":%d,\"kind\":\"%s\",\"estimated_rows_per_loop\":%.17g,"
+					 "\"actual_rows\":%.17g,\"actual_loops\":%.17g",
+					 plan->plan_node_id, kind, plan->plan_rows, rows, loops);
+	append_plan_cost(&geometry->plan_rows, "estimated_startup_cost", plan->startup_cost);
+	append_plan_cost(&geometry->plan_rows, "estimated_total_cost", plan->total_cost);
+	if (join_type)
+		appendStringInfo(&geometry->plan_rows, ",\"join_type\":\"%s\"", join_type);
+	if (outer)
+		appendStringInfo(&geometry->plan_rows, ",\"outer_node\":%d", outer->plan_node_id);
+	if (inner)
+		appendStringInfo(&geometry->plan_rows, ",\"inner_node\":%d", inner->plan_node_id);
+	appendStringInfoChar(&geometry->plan_rows, '}');
+}
+
 static bool
 count_foreign_scan_walker(PlanState *node, void *context)
 {
@@ -247,6 +367,8 @@ count_foreign_scan_walker(PlanState *node, void *context)
 
 	if (!node)
 		return false;
+	if (g->include_plan_rows)
+		measure_plan_rows(node, g);
 	g->subplans += list_length(node->subPlan);
 	if (IsA(node, HashJoinState) || IsA(node, MergeJoinState) || IsA(node, NestLoopState))
 	{
@@ -354,6 +476,9 @@ static char *
 reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool parallel_plan)
 {
 	const PgDatalakeOriginStats *io = &execution->io;
+	char	   *plan_rows = g->include_plan_rows ?
+		psprintf(",\"plan_rows\":[%s],\"plan_rows_truncated\":%s", g->plan_rows.data,
+				 g->plan_rows_truncated ? "true" : "false") : "";
 
 	return psprintf("{\"v\":1,\"executor\":{\"active_ns\":" INT64_FORMAT "},"
 					"\"origin\":{\"scope\":\"backend_executor_calls\",\"head\":" UINT64_FORMAT
@@ -361,11 +486,11 @@ reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool par
 					",\"whole_bytes\":" UINT64_FORMAT ",\"range_bytes\":" UINT64_FORMAT ",\"stream_bytes\":" UINT64_FORMAT "},"
 					"\"shape\":{\"hash_joins\":%d,\"merge_joins\":%d,\"nested_loops\":%d,\"semi_joins\":%d,\"anti_joins\":%d,\"subplans\":%d,\"aggregates\":%d,\"limits\":%d},"
 					"\"coverage\":{\"parallel_plan\":%s,\"managed_relations\":%d,\"fdw_scans\":%d,\"row_groups_examined\":" UINT64_FORMAT ",\"row_groups_pruned\":" UINT64_FORMAT "},"
-					"\"scans_truncated\":%s,\"scans\":[%s]}",
+					"\"scans_truncated\":%s,\"scans\":[%s]%s}",
 					execution->active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
 					io->whole_bytes, io->range_bytes, io->stream_bytes,
 					g->hash_joins, g->merge_joins, g->nested_loops, g->semi_joins, g->anti_joins, g->subplans, g->aggregates, g->limits,
-					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false", g->scans.data);
+					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false", g->scans.data, plan_rows);
 }
 
 static void
@@ -443,7 +568,11 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 	bool		capture = saved == NULL && lakehouse_telemetry_enabled &&
 		!IsParallelWorker() && !in_telemetry_flush && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) &&
 		queryDesc->plannedstmt && has_reader_relation(queryDesc->plannedstmt, &managed);
+	bool		plan_rows = capture && lakehouse_telemetry_plan_rows &&
+		!queryDesc->plannedstmt->parallelModeNeeded;
 
+	if (plan_rows)
+		queryDesc->instrument_options |= INSTRUMENT_ROWS;
 	if (capture)
 		begin_interval(&sample);
 	executing_desc = queryDesc;
@@ -460,6 +589,7 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 
 			record->desc = queryDesc;
 			record->managed_relations = managed;
+			record->plan_rows = plan_rows;
 			record->started_at = GetCurrentStatementStartTimestamp();
 			record->cleanup.func = forget_execution;
 			record->cleanup.arg = record;
@@ -553,6 +683,9 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 		PG_TRY();
 		{
 			initStringInfo(&geometry.scans);
+			geometry.include_plan_rows = record->plan_rows;
+			if (geometry.include_plan_rows)
+				initStringInfo(&geometry.plan_rows);
 			count_foreign_scan_walker(queryDesc->planstate, &geometry);
 			telemetry_capture_end(queryDesc, record, &geometry);
 		}
@@ -778,6 +911,10 @@ lakehouse_telemetry_guc_init(void)
 							 NULL,
 							 &lakehouse_telemetry_enabled,
 							 true,
+							 PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.telemetry_plan_rows",
+							 "Include estimated and actual rows and loops for joins and foreign scans.",
+							 NULL, &lakehouse_telemetry_plan_rows, false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.telemetry_retention",
 							"Rows retained in the lakehouse.query_stats internal table (0 disables pruning).",
