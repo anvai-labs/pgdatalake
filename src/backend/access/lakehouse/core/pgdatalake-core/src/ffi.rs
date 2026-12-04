@@ -2737,6 +2737,237 @@ pub unsafe extern "C" fn pg_datalake_create_table(
     }
 }
 
+fn iceberg_type_to_pg_sql(ty: &crate::catalog::metadata::IcebergType) -> Result<String, String> {
+    use crate::catalog::metadata::IcebergType;
+    Ok(match ty {
+        IcebergType::Boolean => "boolean".into(),
+        IcebergType::Int => "integer".into(),
+        IcebergType::Long => "bigint".into(),
+        IcebergType::Float => "real".into(),
+        IcebergType::Double => "double precision".into(),
+        IcebergType::Date => "date".into(),
+        IcebergType::Time => "time without time zone".into(),
+        IcebergType::Timestamp | IcebergType::TimestampNanos => {
+            "timestamp without time zone".into()
+        }
+        IcebergType::Timestamptz | IcebergType::TimestamptzNanos => {
+            "timestamp with time zone".into()
+        }
+        IcebergType::String => "text".into(),
+        // fixed(16) renders as canonical hyphenated text for uuid_in.
+        IcebergType::Uuid => "uuid".into(),
+        IcebergType::Fixed(_) | IcebergType::Binary => "bytea".into(),
+        IcebergType::Decimal { precision, scale } => format!("numeric({precision},{scale})"),
+        // The Parquet reader rejects nested/variant/unknown Arrow types
+        // outright (parquet.rs is_supported_arrow_type): refuse the import
+        // instead of creating an unreadable foreign table.
+        other => {
+            return Err(match other {
+                IcebergType::Unknown => "unknown".to_string(),
+                IcebergType::Variant => "variant".to_string(),
+                IcebergType::Struct(_) => "struct".to_string(),
+                IcebergType::List(_) => "list".to_string(),
+                IcebergType::Map(_) => "map".to_string(),
+                _ => format!("{other:?}"),
+            })
+        }
+    })
+}
+
+/// Error class for `pg_datalake_list_namespace_tables`, written through the
+/// `err_kind` out-parameter so the C host can map SQLSTATEs: 0 = other,
+/// 1 = namespace/table not found, 2 = authentication/authorization refused.
+pub const PG_DATALAKE_IMPORT_ERR_NOT_FOUND: i32 = 1;
+pub const PG_DATALAKE_IMPORT_ERR_DENIED: i32 = 2;
+
+/// List tables in an Iceberg REST namespace and return a record stream of
+/// `name <US> col <US> type <US> required ("1"/"0") <US> ...` per table,
+/// tables separated by `<RS>` (0x1E), fields by `<US>` (0x1F).  `filter` is
+/// a JSON object `{"include": [...], "exclude": [...]}` (empty = all tables)
+/// applied BEFORE any `load_table` so `LIMIT TO` / `EXCEPT` never pay one
+/// metadata fetch per namespace table.  Pagination (`next-page-token`) is
+/// followed to completion (cycle- and cap-bounded).
+///
+/// Caller frees the returned string with `pg_datalake_import_result_free`.
+/// Returns NULL and fills `err_buf` / `err_kind` on failure.
+///
+/// # Safety
+/// All non-null string pointers must be valid NUL-terminated C strings;
+/// `err_buf` must either be NULL or point to `err_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    token: *const c_char,
+    namespace: *const c_char,
+    filter: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+    err_kind: *mut i32,
+) -> *mut c_char {
+    let set_kind = |k: i32| {
+        if !err_kind.is_null() {
+            unsafe { *err_kind = k };
+        }
+    };
+    set_kind(0);
+    let fail = |msg: String| -> *mut c_char {
+        unsafe { set_err(err_buf, err_len, &msg) };
+        std::ptr::null_mut()
+    };
+
+    let run = || -> Result<Vec<u8>, (String, i32)> {
+        let endpoint = unsafe { borrow_string(endpoint) };
+        let warehouse = unsafe { borrow_string(warehouse) };
+        let token = unsafe { borrow_string(token) };
+        let ns = unsafe { borrow_string(namespace) };
+        let filter = unsafe { borrow_string(filter) };
+        // Filter JSON: "" (all), or {"include": [...]} (LIMIT TO), or
+        // {"exclude": [...]} (EXCEPT).  Both are applied BEFORE load_table.
+        let (allow, deny): (Vec<String>, Vec<String>) = if filter.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            #[derive(serde::Deserialize, Default)]
+            #[serde(default)]
+            struct Filter {
+                include: Vec<String>,
+                exclude: Vec<String>,
+            }
+            let flt: Filter = serde_json::from_str(&filter)
+                .map_err(|e| (format!("lakehouse import: invalid filter JSON: {e}"), 0))?;
+            (flt.include, flt.exclude)
+        };
+
+        let ns_levels: Vec<String> = ns
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(std::string::ToString::to_string)
+            .collect();
+        if ns_levels.is_empty() {
+            return Err((
+                "lakehouse import: remote_schema must not be empty".into(),
+                0,
+            ));
+        }
+        let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
+
+        let rest = crate::catalog::rest::RestCatalog::new_scoped(
+            &endpoint,
+            Box::new(crate::catalog::rest::StaticToken(token)),
+        )
+        .map_err(|e| (format!("lakehouse import: {e}"), 0))?;
+
+        // Resolve the catalog prefix exactly as the scan path does.  A
+        // failed config fetch is NOT swallowed: without the prefix every
+        // later request targets the wrong route and surfaces as a
+        // misleading 404.
+        // fetch_config installs the merged prefix itself.  A 404 on /v1/config
+        // means the endpoint is not a REST catalog (HV00N), not a missing schema.
+        rest.fetch_config(Some(warehouse.as_str())).map_err(|e| {
+            let kind = match &e {
+                crate::catalog::rest::RestError::NotFound(_) => 0,
+                other => import_err_kind(other),
+            };
+            (format!("lakehouse import config: {e}"), kind)
+        })?;
+
+        let tables = rest.list_tables(&ns_refs).map_err(|e| {
+            (
+                format!("lakehouse import list_tables: {e}"),
+                import_err_kind(&e),
+            )
+        })?;
+
+        let mut out = Vec::new();
+        let mut first_table = true;
+        for tbl in tables {
+            if !allow.is_empty() && !allow.iter().any(|a| a == &tbl) {
+                continue;
+            }
+            if deny.iter().any(|d| d == &tbl) {
+                continue;
+            }
+            let loaded = rest.load_table(&ns_refs, &tbl).map_err(|e| {
+                // A 404 here is a table that vanished after listTables, not a
+                // missing schema: report it as a generic import failure.
+                let kind = match &e {
+                    crate::catalog::rest::RestError::NotFound(_) => 0,
+                    other => import_err_kind(other),
+                };
+                (format!("lakehouse import load_table({tbl}): {e}"), kind)
+            })?;
+            // loadTable returns metadata inline (REST spec); a missing
+            // schema would silently drop the table from the import.
+            let Some(schema) = loaded.metadata.as_ref().and_then(|m| m.current_schema()) else {
+                return Err((
+                    format!(
+                        "lakehouse import load_table({tbl}): response carried no current schema"
+                    ),
+                    0,
+                ));
+            };
+            if !first_table {
+                out.push(0x1e);
+            }
+            first_table = false;
+            out.extend_from_slice(tbl.as_bytes());
+            for f in &schema.fields {
+                let ty = iceberg_type_to_pg_sql(&f.r#type).map_err(|t| {
+                    (
+                        format!(
+                            "lakehouse import: table \"{tbl}\" column \"{}\" has unsupported Iceberg type {t} (nested/variant types are not readable yet)",
+                            f.name
+                        ),
+                        0,
+                    )
+                })?;
+                out.push(0x1f);
+                out.extend_from_slice(f.name.as_bytes());
+                out.push(0x1f);
+                out.extend_from_slice(ty.as_bytes());
+                out.push(0x1f);
+                out.push(if f.required { b'1' } else { b'0' });
+            }
+        }
+        Ok(out)
+    };
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(payload)) => match CString::new(payload) {
+            Ok(c) => c.into_raw(),
+            Err(_) => fail("lakehouse import: interior NUL in table metadata".into()),
+        },
+        Ok(Err((msg, kind))) => {
+            set_kind(kind);
+            fail(msg)
+        }
+        Err(_) => {
+            fail("lakehouse import: internal panic (reported through Rust panic hook)".into())
+        }
+    }
+}
+
+fn import_err_kind(e: &crate::catalog::rest::RestError) -> i32 {
+    use crate::catalog::rest::RestError;
+    match e {
+        RestError::NotFound(_) => PG_DATALAKE_IMPORT_ERR_NOT_FOUND,
+        RestError::Denied(_) => PG_DATALAKE_IMPORT_ERR_DENIED,
+        _ => 0,
+    }
+}
+
+/// Free a string returned by `pg_datalake_list_namespace_tables`.
+///
+/// # Safety
+/// `ptr` must be NULL or a pointer returned by
+/// `pg_datalake_list_namespace_tables`, freed exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_import_result_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
 /// Free a commit result string.
 ///
 /// # Safety

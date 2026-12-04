@@ -154,5 +154,17 @@ extern LakehouseWriteEntry *get_write_entry(Relation rel);
 extern char *lakehouse_build_schema_json(TupleDesc tupdesc);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
+extern void install_lakehouse_managed_scan(void);
+extern Oid	lakehouse_am_oid_if_exists(void);
+extern int	lakehouse_rel_write_mode(Relation rel);
+extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
+extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
+														 Snapshot snapshot,
+														 const char *pred_json,
+														 List *projection_attrs);
+extern void lakehouse_managed_scan_explain_stats(TableScanDesc scan,
+												 uint64 *tasks_out,
+												 uint64 *files_examined_out,
+												 uint64 *files_pruned_out);
 
 #endif							/* LAKEHOUSE_TABLEAM_H */
