@@ -42,9 +42,13 @@ remain open. [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
 The sweep digest update is locally verified. Stock PG19 and DuckDB agreed on
 a fixture with reversed result order, duplicate rows, NULL dates and exact
 decimals. A same-count change failed and withheld the timing summary. The
-full pinned sweep and the catalog-config connection retry are still open.
-The fork already exposes `lakehouse.read_profile(true)` for snapshot and reset
-in one backend. [Sweep contract](../../scripts/perf/README.md#full-sweep-result-checking) ·
+catalog-config retry is also verified locally. The loopback fixture observed
+recovery after one connection refusal, failure after two refusals, the
+remaining deadline on retry, and a single attempt on response timeout.
+The fork exposes `lakehouse.read_profile(true)` for snapshot and reset in
+one backend. P3 integration and the full pinned sweep remain open.
+[Sweep contract](../../scripts/perf/README.md#full-sweep-result-checking) ·
+[Catalog contract](03-catalog.md#2-rest-catalog-operation-contracts) ·
 [Read profiling](21-cache-performance-plan.md#opt-in-read-phase-diagnostic)
 
 The ProximaDB and Python qualification gates can proceed independently of

@@ -4,13 +4,17 @@
 //! `TokenProvider` (`OAuth2` client-credentials flow with proactive refresh
 //! lands in the next slice; `SigV4` profiles after that).
 
+use std::error::Error;
+use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use super::types::CatalogConfig;
 use crate::storage::{wait_for_read, ReadInterrupt};
+
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Source of the `Authorization: Bearer …` value for each request.
 pub trait TokenProvider: Send + Sync {
@@ -122,6 +126,45 @@ fn check_table_status(
         _ if !status.is_success() => Err(RestError::Http(message())),
         _ => Ok(()),
     }
+}
+
+/// Retry config discovery only on transient socket errors during connection setup.
+fn retryable_config_connect(error: &reqwest::Error) -> bool {
+    if !error.is_connect() || error.is_timeout() {
+        return false;
+    }
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+            );
+        }
+        cause = error.source();
+    }
+    false
+}
+
+fn send_config(
+    timeout: Duration,
+    send: impl Fn(Duration) -> Result<reqwest::blocking::Response, reqwest::Error>,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    let started = Instant::now();
+    let response = send(timeout);
+    if response.as_ref().is_err_and(retryable_config_connect) {
+        if let Some(remaining) = timeout
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+        {
+            return send(remaining);
+        }
+    }
+    response
 }
 
 /// Read only the metadata pointer within the enrolled route and byte budget.
@@ -306,7 +349,7 @@ impl RestCatalog {
             scoped,
             commit_client: Arc::default(),
             inner: client
-                .timeout(Duration::from_secs(30))
+                .timeout(CATALOG_REQUEST_TIMEOUT)
                 .build()
                 .map_err(|e| RestError::Http(e.to_string()))?,
             prefix: Arc::default(),
@@ -323,7 +366,7 @@ impl RestCatalog {
                     client
                 };
                 client
-                    .timeout(Duration::from_secs(30))
+                    .timeout(CATALOG_REQUEST_TIMEOUT)
                     .retry(reqwest::retry::never())
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
@@ -503,16 +546,18 @@ impl RestCatalog {
             use std::fmt::Write as _;
             let _ = write!(url, "?warehouse={}", urlencoding::encode(w));
         }
-        let resp = self
-            .inner
-            .get(&url)
-            .bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            )
-            .send()
-            .map_err(|e| RestError::Http(e.to_string()))?;
+        let token = self
+            .tokens
+            .token()
+            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        let resp = send_config(CATALOG_REQUEST_TIMEOUT, |remaining| {
+            self.inner
+                .get(&url)
+                .bearer_auth(&token)
+                .timeout(remaining)
+                .send()
+        })
+        .map_err(|e| RestError::Http(format!("GET {}: {}", redact_url(&url), e.without_url())))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(RestError::Http(format!(
@@ -520,7 +565,9 @@ impl RestCatalog {
                 redact_url(&url)
             )));
         }
-        let wire: ConfigWire = resp.json().map_err(|e| RestError::Decode(e.to_string()))?;
+        let wire: ConfigWire = resp
+            .json()
+            .map_err(|e| RestError::Decode(e.without_url().to_string()))?;
         let cfg = CatalogConfig {
             defaults: wire.defaults,
             overrides: wire.overrides,
@@ -648,6 +695,140 @@ mod tests {
             cfg.defaults.get("s3.endpoint").map(String::as_str),
             Some("http://s3:9000")
         );
+    }
+
+    /// Count actual connection attempts, with one address per resolution.
+    struct ConfigResolver {
+        lookups: std::sync::atomic::AtomicUsize,
+        refused: std::net::SocketAddr,
+        live: std::net::SocketAddr,
+        refusals: usize,
+    }
+
+    impl reqwest::dns::Resolve for ConfigResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            assert_eq!(name.as_str(), "catalog.test");
+            let attempt = self.lookups.fetch_add(1, Relaxed);
+            let addr = if attempt < self.refusals {
+                self.refused
+            } else {
+                self.live
+            };
+            Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs) })
+        }
+    }
+
+    #[test]
+    fn fetch_config_recovers_from_one_connection_refusal() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for refusals in [1, 2] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let resolver = Arc::new(ConfigResolver {
+                lookups: std::sync::atomic::AtomicUsize::new(0),
+                refused: closed.local_addr().unwrap(),
+                live: server.server_addr().to_ip().unwrap(),
+                refusals,
+            });
+            drop(closed);
+            let catalog = RestCatalog::with_read_client(
+                "http://catalog.test",
+                Box::new(StaticToken("fixture-token".into())),
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .dns_resolver(resolver.clone()),
+                false,
+            )
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                if refusals == 2 {
+                    assert!(server
+                        .recv_timeout(Duration::from_millis(150))
+                        .unwrap()
+                        .is_none());
+                    return;
+                }
+                let req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.method(), &tiny_http::Method::Get);
+                assert_eq!(req.url(), "/v1/config?warehouse=fixture%2Fwarehouse");
+                assert!(req.headers().iter().any(|h| h.field.equiv("Authorization")
+                    && h.value.as_str() == "Bearer fixture-token"));
+                req.respond(tiny_http::Response::from_string(
+                    r#"{"overrides":{"prefix":"site"}}"#,
+                ))
+                .unwrap();
+            });
+
+            let result = catalog.fetch_config(Some("fixture/warehouse"));
+            worker.join().unwrap();
+            assert_eq!(resolver.lookups.load(Relaxed), 2, "{result:?}");
+            if refusals == 1 {
+                assert_eq!(result.unwrap().overrides["prefix"], "site");
+                assert_eq!(catalog.prefix.lock().unwrap().as_deref(), Some("site"));
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("warehouse=***"), "{message}");
+                assert!(!message.contains("fixture"), "{message}");
+                assert!(catalog.prefix.lock().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn config_retry_uses_only_the_remaining_timeout() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/config", closed.local_addr().unwrap());
+        drop(closed);
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let send = |timeout| {
+            attempted.borrow_mut().push(timeout);
+            client.get(&url).timeout(Duration::from_secs(1)).send()
+        };
+        let budget = Duration::from_secs(3);
+        assert!(send_config(budget, send).is_err());
+        {
+            let attempted = attempted.borrow();
+            assert_eq!(attempted.len(), 2);
+            assert_eq!(attempted[0], budget);
+            assert!(attempted[1] < attempted[0] && !attempted[1].is_zero());
+        }
+        attempted.borrow_mut().clear();
+        let budget = Duration::from_millis(5);
+        assert!(send_config(budget, |timeout| {
+            let response = send(timeout);
+            std::thread::sleep(budget);
+            response
+        })
+        .is_err());
+        assert_eq!(*attempted.borrow(), [budget]);
+    }
+
+    #[test]
+    fn config_request_does_not_retry_a_response_timeout() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/config", server.server_addr());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        // The listener accepts TCP connections but supplies no HTTP headers.
+        let result = send_config(Duration::from_millis(50), |timeout| {
+            calls.set(calls.get() + 1);
+            client.get(&url).timeout(timeout).send()
+        });
+        assert!(result.unwrap_err().is_timeout());
+        assert_eq!(calls.get(), 1);
     }
 
     /// Warehouse parameter is appended and URL-encoded (Lakekeeper requires
@@ -866,7 +1047,11 @@ mod tests {
         let server_thread = std::thread::spawn(move || {
             let req = server.recv().unwrap();
             let resp = tiny_http::Response::from_string("not found").with_status_code(404);
-            let _ = req.respond(resp);
+            req.respond(resp).unwrap();
+            assert!(server
+                .recv_timeout(Duration::from_millis(150))
+                .unwrap()
+                .is_none());
         });
 
         let catalog =
