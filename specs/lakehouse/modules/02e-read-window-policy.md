@@ -125,9 +125,34 @@ defaults for deployment. The live workload did not establish request or
 latency gains. Stock PG19 passed the same object geometry, cancellation,
 held cursor, prepared execution, and reload checks. The local managed
 published arm kept the additional staged row and cut 27 range GETs to 13
-with identical body bytes on the controlled fixture. SF10 and workload
-coverage for choosing a deployment default remain open.
+with identical body bytes on the controlled fixture. Workload coverage for
+choosing a deployment default remains open.
 [Qualification receipt](fixtures/parquet-group-policy-qualification.json)
+
+#### SF10 ranked workload and eligible projection
+
+The ds3 pass measured the twenty completed historical SF1 baseline
+statements with the highest equal-weight combined latency and GET/HEAD
+rank, using the repository TPC-DS SQL on the pinned SF10 inputs with the
+32 KiB / 95% canary. This frozen cohort is separate from a fresh full-SF10
+ranking. Two statements completed under a 45-second per-query cap and
+18 were censored. Censored request and byte counts are lower bounds.
+Fourteen statements had only single-group files in their input
+inventories. The sole multi-group file serves six queries that require
+a 1,351,107-byte compressed demographics key in its later row group.
+The continued action is ineligible for all twenty statements on these
+pins, independent of the configured density cutoff.
+
+A separate projection over the same SF10 demographics table omitted that
+key and had a 22,956-byte gap between two required chunks of the later
+group. Across three rotated samples per configuration, both 32 KiB arms
+used 16 object GET/HEAD calls and 65,821 bytes. The two 16 KiB arms used
+17 calls and 42,865 bytes, matching the disabled baseline. The exact
+aggregate result and early-stop I/O matched across all arms. The latency
+ranges overlapped. This establishes the gap boundary on a real SF10
+object. Keep the fleet defaults disabled pending evidence from a dense
+layout that occurs in the intended production workload.
+[SF10 evidence and pin inventory](fixtures/parquet-group-policy-sf10.json)
 
 ## Shared decision and ownership
 
