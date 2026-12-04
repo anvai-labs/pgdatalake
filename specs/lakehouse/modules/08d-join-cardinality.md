@@ -1,5 +1,7 @@
 # Join cardinality and the latency and request targets
 
+For the SF1/SF10 planner trials, geometry-to-path mapping and the PostgreSQL, managed and embedded implementation sequence, see [Planning tiled Iceberg joins](08e-iceberg-join-tiles.md).
+
 ## The shipping target
 
 Use the r4 same-shape LAN cohort at `38188a1718e` to rank the first

@@ -332,6 +332,8 @@ visibility contract. [Planner and capture policy](../19-query-shape-taxonomy-and
 
 ### Physical tile selection
 
+The [Iceberg join planning proposal](08e-iceberg-join-tiles.md#host-and-kernel-contract) specifies how hosts compare repeatable scans, materialization and dynamic pruning using the same kernel estimates. It includes SF1 and SF10 planner sensitivity trials.
+
 The first implementation supports a strict signed 64-bit inner equijoin on
 published Iceberg data. `PublishedTable::prepare_integer_join` takes a scoped
 probe request, a probe field ID and an iterator of authorized, post-filter
