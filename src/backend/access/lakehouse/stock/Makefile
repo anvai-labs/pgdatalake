@@ -2,6 +2,7 @@
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
 DATA = lakehouse--1.0-fdw.sql
+DATA_built = lakehouse--1.0-fdw--1.1-fdw.sql
 # The fork's Meson target consumes the same source manifest.
 shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
@@ -23,6 +24,9 @@ EXTRA_CLEAN = .pgdatalake-build
 
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+lakehouse--1.0-fdw--1.1-fdw.sql: $(lake_dir)/lakehouse--1.28--1.29.sql
+	cp $< $@
 
 vpath %.c $(lake_dir)
 $(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h)

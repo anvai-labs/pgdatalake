@@ -756,11 +756,11 @@ def main():
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         # fork leg pins the 1.6 baseline this drill asserts; the stock package
-        # ships only 1.0-fdw (no update chain), so it must take the plain create
+        # uses its current FDW-only default, so take the plain create
         sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'" if fork else "CREATE EXTENSION lakehouse")
         check_window_growth_setting(db)
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
-        assert extension_version == ("1.6" if fork else "1.0-fdw")
+        assert extension_version == ("1.6" if fork else "1.1-fdw")
         if not fork:
             assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
             assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"

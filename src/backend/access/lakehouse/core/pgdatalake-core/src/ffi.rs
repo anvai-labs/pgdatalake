@@ -28,10 +28,51 @@ pub use publication_material::{
 use crate::parquet::ReadWindowGrowth;
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
+pub use crate::read_estimate::FullPassEstimate;
 use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
 use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
+
+// Both diagnostic callers supply bounded, NUL-terminated text from PostgreSQL.
+unsafe fn shadow_input<T: serde::de::DeserializeOwned>(input: *const c_char) -> Option<T> {
+    if input.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+/// Returns a negative sentinel for unsupported evidence.
+///
+/// # Safety
+/// A non-null pointer must address a NUL-terminated input for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_shadow_integer_join(input: *const c_char) -> f64 {
+    std::panic::catch_unwind(|| {
+        unsafe { shadow_input::<crate::join_estimate::IntegerJoinSample>(input) }?.estimated_pairs()
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(-1.0)
+}
+
+/// Returns zero matching samples when the caller lacks comparable observations.
+///
+/// # Safety
+/// A non-null pointer must address a NUL-terminated input for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_shadow_full_pass(input: *const c_char) -> FullPassEstimate {
+    std::panic::catch_unwind(|| {
+        unsafe { shadow_input::<crate::read_estimate::FullPassHistory>(input) }?.estimate()
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
 
 /// Static, NUL-terminated version string of the core, in the form
 /// `pgdatalake-core <major>.<minor>.<patch> (<milestone>)`.

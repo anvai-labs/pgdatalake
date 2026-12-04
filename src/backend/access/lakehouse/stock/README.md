@@ -1,6 +1,6 @@
 # Stock PostgreSQL 19 read-only FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.0-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
 
@@ -23,7 +23,7 @@ CREATE FOREIGN TABLE events_at_snapshot (id bigint) SERVER analytics
 SELECT id FROM events_at_snapshot ORDER BY id;
 ```
 
-Omit `snapshot_id` to resolve the current table state at execution. A stock read uses foreign table options. Native `FOR ... AS OF` grammar belongs to the fork. The package exposes serial foreign scans. Parallel workers require a separate proof of shared table UUID and snapshot identity across ref movement, including an empty ref. There is no released stock predecessor or cross-flavor in-place upgrade. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
+Omit `snapshot_id` to resolve the current table state at execution. A stock read uses foreign table options. Native `FOR ... AS OF` grammar belongs to the fork. The package exposes serial foreign scans. Parallel workers require a separate proof of shared table UUID and snapshot identity across ref movement, including an empty ref. Existing stock 1.0-fdw installations can run `ALTER EXTENSION lakehouse UPDATE` after installing the package. Cross-flavor in-place upgrades remain unsupported. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
 
 For an ordinary serial scan PostgreSQL supplies the role whose privileges apply to the foreign table. An owner-rights view uses the owner mapping, while a security-invoker view uses the caller mapping. The FDW resolves the mapping at execution, including when a generic prepared plan is reused. Plan sizing uses local statistics if available and PostgreSQL’s foreign-table estimate otherwise. This trades remote cardinality estimates for local planning. EXPLAIN can still start a scan to produce its execution diagnostics.
 
