@@ -190,3 +190,25 @@ The report retains individual timings, signed S3 read attempts and bytes.
 Its cost score uses the number of S3 GET/HEAD attempts per completion.
 A deployment cost comparison also needs a tariff, compute allocation,
 storage and throughput at representative concurrency.
+
+### Full sweep result checking
+
+`sweep99.py` writes one `sweep99-v2-worker<N>.json` per shard. Set
+`SWEEP_RECEIPT_DIR` to a dedicated directory for each benchmark arm.
+`NWORKERS` and `SHARD` select the disjoint shard. `SAMPLES` controls
+repeated execution and `CAP` sets the statement timeout in seconds.
+Each invocation runs its assigned queries.
+
+The receipt's `sha256-sorted-row-json-v1` digest uses the same
+`pinned_receipt.result_digest` function as the pinned canaries. Use that
+function for every comparison engine and compare the same SQL and table
+pins. Row order and insignificant decimal scale do not change the digest.
+Duplicate counts, NULLs, date values and numeric types participate in the
+comparison. If differing rows fall inside a LIMIT because its ordering has
+ties, resolve the SQL comparison first. Comparisons across SQL numeric
+types require explicit, equivalent casts in all arms.
+
+When repeated samples disagree, the worker retains each sample and marks
+the query `RESULT_MISMATCH` without a query timing summary. The exit status
+is nonzero when a query fails. Legacy order-sensitive sweep files retain
+their original meaning and filename.

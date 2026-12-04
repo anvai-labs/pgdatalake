@@ -6,6 +6,7 @@ import re
 import statistics
 import time
 from contextlib import closing
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -26,7 +27,10 @@ SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uui
 
 
 def result_digest(rows):
+    """Hash sorted rows with their multiplicities and SQL value types."""
     def encode(value):
+        if type(value) is date:
+            return {"date": value.isoformat()}
         if isinstance(value, Decimal) and value.is_finite():
             number = format(value, "f") if value else "0"
             if "." in number:

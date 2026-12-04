@@ -6,17 +6,41 @@ Per query: origin reset, EXPLAIN (plan+total cost), timed run
 backend per WORKER (counters are per-backend). Shards are disjoint
 so workers don't share backends.
 """
-import hashlib, json, os, statistics, sys, time
-import psycopg2
+import json
+import os
+from pathlib import Path
+import statistics
+import time
 
-QDIR = os.environ.get("QUERY_DIR", "/home/vsingh/pgdatalake/scripts/perf/tpcds/queries99")
+from pinned_receipt import result_digest
+
+QDIR = os.environ.get("QUERY_DIR", Path(__file__).resolve().parent / "tpcds/queries99")
 DSN = os.environ.get("DSN", "dbname=smoke host=/tmp port=5595 user=vsingh")
 SHARD = int(os.environ.get("SHARD", "0"))
 NWORKERS = int(os.environ.get("NWORKERS", "3"))
 SAMPLES = int(os.environ.get("SAMPLES", "1"))
 CAP = int(os.environ.get("CAP", "900"))
+RECEIPT_DIR = Path(os.environ.get("SWEEP_RECEIPT_DIR", "/tmp"))
+DIGEST_FORMAT = "sha256-sorted-row-json-v1"
+
+
+def summarize(record):
+    digests = {sample["digest"] for sample in record["runs"]}
+    if len(digests) != 1:
+        record["status"] = "RESULT_MISMATCH"
+        return
+    record["digest"] = digests.pop()
+    walls = [sample["wall_s"] for sample in record["runs"]]
+    record["p50"] = statistics.median(walls)
+    record["range"] = [min(walls), max(walls)]
+
 
 def main():
+    import psycopg2
+
+    if not 0 <= SHARD < NWORKERS or SAMPLES < 1 or CAP < 1:
+        raise ValueError("Set 0 <= SHARD < NWORKERS and positive SAMPLES and CAP")
+    RECEIPT_DIR.mkdir(parents=True, exist_ok=True)
     queries = sorted((f for f in os.listdir(QDIR) if f.startswith("query")),
                      key=lambda f: int(''.join(c for c in f if c.isdigit())))
     shard = [q for i, q in enumerate(queries) if i % NWORKERS == SHARD]
@@ -30,21 +54,8 @@ def main():
     # but never applied — workers blocked unbounded on heavy queries)
     timeout_ms = CAP * 1000
     cur.execute("SET statement_timeout = %s", (timeout_ms,))
-    # skip queries already completed by an earlier worker run (their
-    # receipts live in the previous run's logs)
-    done = set()
-    for f in os.listdir("/tmp"):
-        if f.startswith("sweep99-w") and f.endswith(".log"):
-            for ln in open(f"/tmp/{f}"):
-                # only SUCCESS lines carry " ok p50="; failure lines print
-                # " p50=-" and MUST re-run (skipping them would permanently
-                # drop a query that never produced a receipt)
-                if " ok p50=" in ln:
-                    done.add(ln.split(":")[0].strip())
-    shard = [q for q in shard if ''.join(c for c in q if c.isdigit()) not in done]
-    out = {"worker": SHARD, "backend_pid": pid, "queries": {}}
-    print(f"worker {SHARD}: pid {pid}, {len(shard)} queries "
-          f"(skipping {len(done)} done)", flush=True)
+    out = {"worker": SHARD, "backend_pid": pid, "digest_format": DIGEST_FORMAT, "queries": {}}
+    print(f"worker {SHARD}: pid {pid}, {len(shard)} queries", flush=True)
     for qf in shard:
         n = ''.join(c for c in qf if c.isdigit())
         sql = open(os.path.join(QDIR, qf)).read().strip().rstrip(";")
@@ -67,21 +78,13 @@ def main():
                 cur.execute(sql)
                 rows = cur.fetchall()
                 wall = time.perf_counter() - t0
-                # WITHIN-BINARY digest only: md5(repr(rows)) is row-ORDER
-                # sensitive, so cross-binary comparison legitimately differs
-                # for parallel plans without full ORDER BY (values verified
-                # equal separately when comparing binaries)
-                digest = hashlib.md5(repr(rows).encode()).hexdigest()[:12]
-                rec["runs"].append({"wall_s": round(wall, 2), "rows": len(rows), "digest": digest})
+                count, digest = result_digest(rows)
+                rec["runs"].append({"wall_s": round(wall, 2), "rows": count, "digest": digest})
             except Exception as e:
                 rec["status"] = f"RUN_FAIL({i}): {str(e)[:150]}"
                 break
         if rec["status"] == "ok":
-            digests = {r["digest"] for r in rec["runs"]}
-            rec["digest"] = digests.pop() if len(digests) == 1 else "MISMATCH:" + ",".join(sorted(digests))[:40]
-            walls = [r["wall_s"] for r in rec["runs"]]
-            rec["p50"] = statistics.median(walls)
-            rec["range"] = [min(walls), max(walls)]
+            summarize(rec)
         cur.execute("SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes "
                     "FROM lakehouse.origin_stats()")
         rec["origin"] = dict(zip(("head", "whole_get", "whole_bytes", "range_get", "range_bytes"),
@@ -89,9 +92,12 @@ def main():
         out["queries"][n] = rec
         print(f"{n}: {rec['status']} p50={rec.get('p50', '-')} "
               f"digest={rec.get('digest', '-')} origin={rec['origin']}", flush=True)
-    with open(f"/tmp/sweep99-worker{SHARD}.json", "w") as f:
-        json.dump(out, f, indent=1)
-    print(f"worker {SHARD} done", flush=True)
+    output = RECEIPT_DIR / f"sweep99-v2-worker{SHARD}.json"
+    with output.open("w") as receipt:
+        json.dump(out, receipt, indent=1)
+    print(f"worker {SHARD} done: {output}", flush=True)
+    return int(any(query["status"] != "ok" for query in out["queries"].values()))
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
