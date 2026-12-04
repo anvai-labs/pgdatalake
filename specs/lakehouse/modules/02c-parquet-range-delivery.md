@@ -14,7 +14,9 @@ SF10 guarded q9. The first bounded continuation finishes a projected chunk
 when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
 further requests against the 64 KiB prototype, with the same bytes on
 both the full q9 and short LIMIT control. Independent phase measurements
-point next to PostgreSQL row materialization. R4 owns the slot-materialization experiment. Prepare its workload in parallel.
+point to PostgreSQL row materialization for full-coverage scans. R4 owns
+that experiment. On selective joins like q35, a complete date-key bound
+removes most scan and slot work before byte scheduling. R5 owns that path.
 Sequence production batch-consumer changes after [E1](02d-embedded-published-reader.md#work-packages-and-integration-order) so both changes preserve empty selections and interrupts. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
 
 ```mermaid
@@ -245,3 +247,47 @@ The existing Arrow batch ABI supplies values and live indices.
 
 No managed-cut admission follows from the FDW receipt. Cross-execution
 reuse retains its separate [provider and revocation gates](../21-cache-performance-plan.md#6-slice-d-step-3-cross-execution-reuse--p0-redesign-from-review).
+
+## R5. Prune with a complete join-key bound
+
+The PostgreSQL planner owns applicability and cost. The execution host
+owns build completion and the exact statement's snapshot and permission
+context. The shared reader consumes an optional typed bound using its
+existing exact-statistics pruning. PostgreSQL, embedded Rust and other
+hosts can provide the same bound through their authorized scan boundary.
+[Measured q35 case](../21-cache-performance-plan.md#q35-wire-and-operator-comparison-with-duckdb)
+
+1. Start with a serial FDW inner equijoin using a plain integer key and
+   the complete build-side rows visible to that statement. Derive the
+   inclusive minimum and maximum non-NULL keys when the build completes.
+   Preserve the original join predicate, SQL residuals and multiplicity.
+   Admit pruning only where a row group is proved disjoint. Incomplete
+   builds, stale or ambiguous pins or types, missing statistics and
+   unqualified deletion layouts retain the ordinary scan. Qualify empty and
+   all-NULL builds separately before deriving an empty scan.
+2. Put the bound on the scan before file scheduling and keep it scoped to
+   the executing statement. For the managed path, bind it to the selected
+   cut and preserve local overlay visibility and rechecks. Approve the
+   scope for that path separately. PostgreSQL plan estimates and placement
+   can choose a candidate. They supply no completeness proof. Use an
+   extension-owned plan alternative that exposes the completed build when
+   PostgreSQL's existing FDW API cannot publish its hash build state.
+3. First red tests require exact rows for duplicate and NULL keys, partial
+   build, rescan, cancellation and a fresh snapshot. On pinned q35 require
+   identical output and a visible reduction from the full-coverage scan,
+   using the exact-bound 13-of-145 case as the positive control. Measure
+   build time, first row, keys, scanned groups, wire counts, bytes and
+   backend memory. Use a broad domain and LIMIT 1 to assess startup cost.
+   Retain full-coverage q9 and an unclustered fixture as negative controls.
+4. Once coverage matches, qualify a bounded window over already demanded
+   projected chunks. Sweep gap, union size and concurrency; report extra
+   bytes, object requests, first row and memory under both loopback and
+   an explicit delay profile. Keep one read-ahead owner and the current
+   signed-read, cancellation, ordinal and cache contracts. Only compare
+   consumer kernel changes on identical pin, projection and byte coverage.
+
+The candidate remains at the qualification stage until it passes shaped
+SF1 and SF10 tests with the same output and fewer wire requests at the same
+or lower byte cost. Revisit slot conversion and vector filtering based on
+measured work remaining after pruning. Keep the current serving defaults
+while gathering that evidence.
