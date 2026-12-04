@@ -352,6 +352,13 @@ payloads and manifest counts use their existing visibility and integrity checks.
 The mixed-session fixture checks duplicate base and overlay values and admission
 under a shared login. [Reader admission contract](02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections)
 
+For a future join-bound scan, first certify the cut on each managed input.
+An overlay-only build key can match a published probe row. Include it before
+completing the build or decline the bound. On the probe, apply kernel pruning
+to the authorized published files and preserve the existing overlay scan and
+exact join. Exercise both directions and rescan at the same cut before enabling
+this path. [Shared tile contract](02d-embedded-published-reader.md#physical-tile-selection)
+
 #### SQL executor acceptance
 
 Status (2026-11-23): the first executor slice is wired in `tableam.c` —

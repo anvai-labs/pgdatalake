@@ -326,10 +326,16 @@ whole-object bytes can inform scheduling and cost features. Use measured
 requests, projected bytes, decode and spill to calibrate costs. File tiling
 alone leaves the SQL and pruning decisions unchanged. Apply key restrictions
 to the inventory once where proved, then tile the surviving work. Covering
-the same files again for each key tile multiplies remote work. PostgreSQL,
-ProximaDB and Python own candidate selection and scheduling in their
-respective hosts. Future telemetry-based decisions may rank already eligible
-variants through this seam.
+the same files again for each key tile multiplies remote work. The proposed
+kernel selector estimates physical scan alternatives from information the host
+can supply at planning time. PostgreSQL, ProximaDB or another host compares
+complete relational paths, including build startup and materialization, and
+assigns admitted workers. At execution the same Rust reader selects files,
+row groups and byte ranges under the actual scoped pins, completed build and
+resource grant. Its decisions can refine scan work within the host's chosen
+path. Training labels must distinguish information available to the planner
+from information first observed at build completion or decoder demand.
+[Physical tile selection](modules/02d-embedded-published-reader.md#physical-tile-selection)
 
 Cost file-open overlap independently of data-range overlap and host worker
 parallelism. The first shared lane overlaps only admitted

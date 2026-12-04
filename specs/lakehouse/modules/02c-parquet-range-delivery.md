@@ -26,6 +26,9 @@ flowchart LR
   B --> D["R3 · 7.14 s filling 28.8M slots"]
   C --> E["R4 · test slot materialization"]
   D --> E
+  F["R5 · seal build domain"] --> G["Prune files and row groups"]
+  G --> H["Compare ranges on identical surviving groups"]
+  H --> I["Compare decode and slots at fixed I/O"]
 ```
 
 R2 and R3 can run independently after R1. Use separate worktrees. Run
@@ -250,44 +253,60 @@ reuse retains its separate [provider and revocation gates](../21-cache-performan
 
 ## R5. Prune with a complete join-key bound
 
-The PostgreSQL planner owns applicability and cost. The execution host
-owns build completion and the exact statement's snapshot and permission
-context. The shared reader consumes an optional typed bound using its
-existing exact-statistics pruning. PostgreSQL, embedded Rust and other
-hosts can provide the same bound through their authorized scan boundary.
+The host owns relational legality, the execution dependency and whole-plan
+cost. Implement physical estimates, build-key reduction, exclusion tests and
+range selection once in `pgdatalake-core`. A sealed domain is an optional
+input to the admitted scan. The matched q35 experiment used literal bounds.
+[Physical tile selection and host inputs](02d-embedded-published-reader.md#physical-tile-selection) ·
 [Measured q35 case](../21-cache-performance-plan.md#q35-wire-and-operator-comparison-with-duckdb)
 
-1. Start with a serial FDW inner equijoin using a plain integer key and
-   the complete build-side rows visible to that statement. Derive the
-   inclusive minimum and maximum non-NULL keys when the build completes.
-   Preserve the original join predicate, SQL residuals and multiplicity.
-   Admit pruning only where a row group is proved disjoint. Incomplete
-   builds, stale or ambiguous pins or types, missing statistics and
-   unqualified deletion layouts retain the ordinary scan. Qualify empty and
-   all-NULL builds separately before deriving an empty scan.
-2. Put the bound on the scan before file scheduling and keep it scoped to
-   the executing statement. For the managed path, bind it to the selected
-   cut and preserve local overlay visibility and rechecks. Approve the
-   scope for that path separately. PostgreSQL plan estimates and placement
-   can choose a candidate. They supply no completeness proof. Use an
-   extension-owned plan alternative that exposes the completed build when
-   PostgreSQL's existing FDW API cannot publish its hash build state.
-3. First red tests require exact rows for duplicate and NULL keys, partial
-   build, rescan, cancellation and a fresh snapshot. On pinned q35 require
-   identical output and a visible reduction from the full-coverage scan,
-   using the exact-bound 13-of-145 case as the positive control. Measure
-   build time, first row, keys, scanned groups, wire counts, bytes and
-   backend memory. Use a broad domain and LIMIT 1 to assess startup cost.
-   Retain full-coverage q9 and an unclustered fixture as negative controls.
-4. Once coverage matches, qualify a bounded window over already demanded
-   projected chunks. Sweep gap, union size and concurrency; report extra
-   bytes, object requests, first row and memory under both loopback and
-   an explicit delay profile. Keep one read-ahead owner and the current
-   signed-read, cancellation, ordinal and cache contracts. Only compare
-   consumer kernel changes on identical pin, projection and byte coverage.
+### Implementation gates in dependency order
 
-The candidate remains at the qualification stage until it passes shaped
-SF1 and SF10 tests with the same output and fewer wire requests at the same
-or lower byte cost. Revisit slot conversion and vector filtering based on
-measured work remaining after pruning. Keep the current serving defaults
-while gathering that evidence.
+1. **Prove pruning in the kernel.** Use a Rust test producer for a strict
+   integer inner equijoin. Put the only matching high key in the last build
+   partition. Exercise duplicates, NULLs, empty partitions, out-of-order
+   completion, early close, unknown statistics and changed parameters.
+   Compare the result bag against an exhaustive scan. Every surviving task
+   appears once per scan and an incomplete domain retains the ordinary
+   coverage. Preserve existing guards for position deletes, nonempty deletion
+   vectors and consumers requiring absolute row identities.
+2. **Deliver a real build dependency.** Start with one backend on the stock
+   and fork FDW. During a deliberately delayed build, observe zero probe
+   data-file opens. Check EXPLAIN, LIMIT 0/1, cursor suspension, rescan with
+   new parameters, permission denial, security barriers and prepared execution
+   under a new role or snapshot. Give two aliases different build filters
+   at the same pin and check each against its own result bag. Qualify the
+   fork's managed cut separately with an overlay-only build key and duplicate
+   matches across probe base and overlay. Pair ordinary and dynamically bounded plans with the literal-bound
+   13-of-145 SF1 control. Measure incremental build time, wait, spill, first
+   row, completion, groups, wire counts, bytes and memory. Keep full-coverage
+   q9, a broad domain and an unclustered fixture as negative controls.
+3. **Batch the surviving reads.** The opener disables coalescing whenever
+   it prunes any row group. The coalescer also requires a small single-group
+   file. Carry original selected group indices into decoder demand before
+   generalizing either guard. Match *which* groups the decoder selects per
+   scan. Begin with touching demanded ranges in one surviving group of one
+   scoped immutable object. Admit a gap only within an authorized extent and
+   explicit excess-byte, union-size and total in-flight limits. Never bridge
+   a rejected group. Use one read-ahead owner and charge concurrent windows
+   to one budget. Vary gap, width and concurrency on loopback and with added
+   delay. Trace signed byte intervals, overlaps, unused bytes and groups
+   touched on the wire. Exercise short reads, cancellation and early
+   close. [Current coalescer](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/coalescing.rs) ·
+   [Reader guard](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+4. **Isolate decode and host costs.** Hold pins, projection, selected group
+   identities and the wire range trace fixed. Compare first batch, finish,
+   slot count, decode time and peak bytes. Replay the same pinned coverage
+   and visibility fixture through the owned Arrow interface when qualifying
+   ProximaDB and Python. Exercise backpressure, cancellation and retaining
+   an earlier batch. Each adapter needs its own pinned integration run.
+
+Use PostgreSQL's typed result and multiplicity as the PG control. Compare
+DuckDB cost or latency only on matching results at the same pins. Promote
+pruning after shaped SF1 and SF10 runs return identical results with lower
+completion time, fewer requests and the same or lower bytes on the selective
+case. Report startup and overhead on negative controls. Evaluate range
+policies separately under the caller's byte and latency budgets. Record
+policy version, eligible and chosen variants, decline reason and requested
+and granted concurrency under the telemetry policy. Keep key values and
+object identities out of user-facing optimization diagnostics.

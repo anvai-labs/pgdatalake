@@ -24,6 +24,12 @@ For a memory qualification, vary only the session setting at fixed growth mode, 
 
 ## Shared decision and ownership
 
+The [kernel tile selector](02d-embedded-published-reader.md#physical-tile-selection)
+owns this policy for the files and groups that survive pruning. The host
+can ask for estimated cost and latency while comparing relational paths.
+The physical reader chooses actual ranges from decoder demand and scoped
+resources at execution.
+
 | Time | Owner and inputs | Decision |
 |---|---|---|
 | Plan or construct a scan | FDW 06, or a host adapter, supplies projected fields, predicate dependencies, expected consumption and whether latency means first visible batch or completion. Optional hints include estimated rows, a stop hint and scoped historical aggregates with their age. PostgreSQL uses local statistics. Plain EXPLAIN and default planning issue zero origin requests. | Carry a versioned preference and resource limits with the scan. A planner estimate or SQL LIMIT is a hint about demand. Filters, joins and the managed overlay can change how many physical rows a consumer must pull. |
@@ -37,6 +43,7 @@ The proposed Rust API is `choose(eligible_actions, predicted_outcomes, preferenc
 Remove actions that violate hard byte, retained-memory, concurrency or service limits. Among the remaining actions retain the Pareto frontier in estimated charge and the chosen latency metric. Let `p` range from −1 (least charge) through 0 (balanced) to +1 (least latency). Minimize `(1-p)/2 × C/Cref + (1+p)/2 × T/Tref`. Use positive, versioned profile reference units shared by all candidates. The midpoint gives equal weight to a one-reference-unit change on either axis. Charge includes billed operations, retrieval and transfer by profile. Report raw currency, bytes and milliseconds alongside the score. A latency target estimated from samples needs a qualification margin and separate observed violation reporting. [Billing and resource gates](08b-io-cost.md)
 
 - On a cold, narrow LIMIT pull, a large first window can buy unread bytes. A scan that continues through the same chunk can amortize a larger window over subsequent pages. A selective residual predicate can still consume the whole chunk.
+- For two due ranges in one surviving group separated by an authorized gap of `g` bytes, a union can save one GET at an extra transfer time of roughly `g / effective_bytes_per_second`. With one permit, the latency saving can approach a request round trip. With two permits, separate requests may finish in the same wave and the latency saving can disappear. Compare the critical path at the granted width and the provider charge for each choice. The 42 KiB q35 median describes one workload. [q35 receipt](fixtures/q35-duckdb-comparison.json)
 - Internal SF1 q9 reads eight large, single-group fact files. The projected quantity/price and quantity/profit pairs have zero touching edges. Across the cache-off arms, zero-gap coalescing held at 4,628 successful logical range reads while within-chunk growth used 513 at the same 85,781,225 bytes. There was one timing sample per cell. This qualifies the geometry and that observation for the recorded pin and SQL. [Pinned q9 receipts](../21-cache-performance-plan.md#524-large-group-handoff-review-and-decision)
 - Compaction changes future file geometry. An offline layout experiment should compare one-time read/write, compute, retained-version and maintenance charges with expected eligible reads over the layout's useful life. For positive savings per read, break-even reads equal incremental rewrite cost divided by savings per read. Qualify latency and pin retention independently. The scan selector has no publication or rewrite authority. [Publication cost](08b-io-cost.md#publication-by-size-or-age)
 

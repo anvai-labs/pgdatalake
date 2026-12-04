@@ -122,6 +122,20 @@ control, compare exact demand against bounded column-chunk range unions
 and measure slot and decode work with object requests held fixed. Keep
 full-coverage q9 as the control for row materialization. [Implementation gates](modules/02c-parquet-range-delivery.md#r5-prune-with-a-complete-join-key-bound)
 
+**Implication for tile selection.** The paired PG control leaves about
+1.550 s of completion-time headroom for deriving and delivering the date
+bound on this fixture. It saved 1,318 object requests and 25.42 MB of
+object responses. A production path must pay its incremental build cost
+from those savings. The item bound bought no further I/O reduction, so
+score additional bounds on their marginal coverage. For delivery, DuckDB's
+prefetch-off arm saved 41 requests while transferring 11.42 MB more. Its
+wire ranges touched 66 sales groups compared with 13 in the default arm.
+Distinguish decoder-selected groups from groups overlapped by wire ranges
+when comparing delivery policies. The kernel should choose from feasible
+variants for the observed layout, demand and resource grant. The SF1
+receipt supplies a diagnostic control for that decision.
+[Kernel decision contract](modules/02d-embedded-published-reader.md#physical-tile-selection) · [Measurement receipt](modules/fixtures/q35-duckdb-comparison.json)
+
 ### 1.1 What the q1–q10 executions showed
 
 All receipts from dataserver3 (32c Xeon E5-2630L v3, 30Gi, rotational
