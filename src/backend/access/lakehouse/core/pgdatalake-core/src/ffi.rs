@@ -33,6 +33,10 @@ use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
 use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 // Both diagnostic callers supply bounded, NUL-terminated text from PostgreSQL.
 unsafe fn shadow_input<T: serde::de::DeserializeOwned>(input: *const c_char) -> Option<T> {
@@ -183,6 +187,7 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
 pub struct ScanSession {
     read: PreparedReadPlan,
     file_open: FileOpenQueue,
+    completed_visible_file: Arc<AtomicBool>,
     tile_end: usize,
     join_hint: Option<crate::scan::ScanPredicate>,
     join_build: crate::published_reader::IntegerBuildRange,
@@ -238,6 +243,7 @@ impl ScanSession {
         }
         Self {
             file_open: FileOpenQueue::new(1),
+            completed_visible_file: Arc::default(),
             tile_end: 0,
             join_hint: None,
             join_build: crate::published_reader::IntegerBuildRange::default(),
@@ -814,6 +820,8 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
         session.join_build = crate::published_reader::IntegerBuildRange::default();
         session.tile_end = 0;
         session.file_open.reset();
+        // A detached old row handle cannot mark a rewound scan.
+        session.completed_visible_file = Arc::default();
     }
 }
 
@@ -1033,6 +1041,8 @@ pub unsafe extern "C" fn pg_datalake_scan_task_rows(session: *mut ScanSession, i
 /// A projected row iterator over one planned task's parquet file.
 pub struct RowsHandle {
     rows: crate::parquet::ParquetRows,
+    completed_visible_file: Option<Arc<AtomicBool>>,
+    emitted_row: bool,
     column_names: Vec<CString>,
     current_row: Vec<CString>,
     current_null: Vec<bool>,
@@ -1047,6 +1057,16 @@ pub struct RowsHandle {
 }
 
 impl RowsHandle {
+    fn complete_file(&self) {
+        if let Some(flag) = self
+            .completed_visible_file
+            .as_ref()
+            .filter(|_| self.emitted_row)
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn invalidate_views(&mut self) {
         self.current_row.clear();
         self.current_null.clear();
@@ -1078,11 +1098,13 @@ impl RowsHandle {
         self.advance(
             |h| {
                 if !h.rows.next().map_err(|error| error.to_string())? {
+                    h.complete_file();
                     return Ok(false);
                 }
                 let (values, nulls) = render_row(&mut h.rows)?;
                 h.current_row = values;
                 h.current_null = nulls;
+                h.emitted_row = true;
                 Ok(true)
             },
             |panic| {
@@ -1101,6 +1123,7 @@ impl RowsHandle {
         self.advance(
             |h| {
                 let Some(view) = h.rows.next_batch().map_err(|error| error.to_string())? else {
+                    h.complete_file();
                     return Ok(None);
                 };
                 h.batch_cols.reserve(view.cols.len());
@@ -1136,6 +1159,7 @@ impl RowsHandle {
                     cols: h.batch_cols.as_ptr(),
                 };
                 h.current_batch = Some(view);
+                h.emitted_row |= batch.live_count != 0;
                 Ok(Some(batch))
             },
             panic_message,
@@ -1338,6 +1362,7 @@ unsafe fn rows_open_impl(
                 interrupt: read_interrupt,
                 cancellation: None,
                 coalescing: s.read_coalescing,
+                continued_file: s.completed_visible_file.load(Ordering::Relaxed),
                 group_read_policy: s.group_read_policy,
                 parallel_small_ranges: s.parallel_small_ranges,
                 window_growth: s.read_window_growth,
@@ -1361,6 +1386,8 @@ unsafe fn rows_open_impl(
                 .collect();
             Ok(RowsHandle {
                 rows,
+                completed_visible_file: Some(s.completed_visible_file.clone()),
+                emitted_row: false,
                 column_names,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
@@ -2830,6 +2857,8 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
                 .collect();
             Ok(RowsHandle {
                 rows,
+                completed_visible_file: None,
+                emitted_row: false,
                 column_names,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
@@ -4163,6 +4192,8 @@ mod tests {
         let rows = crate::parquet::ParquetRows::open(&io, "nul.parquet", &["s"]).expect("open ok");
         let h = Box::into_raw(Box::new(RowsHandle {
             rows,
+            completed_visible_file: None,
+            emitted_row: false,
             column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
@@ -4219,6 +4250,8 @@ mod tests {
             .expect("LargeUtf8 must open");
         let h = Box::into_raw(Box::new(RowsHandle {
             rows,
+            completed_visible_file: None,
+            emitted_row: false,
             column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
@@ -6225,6 +6258,8 @@ mod scan_advance_tests {
         });
         let mut h = RowsHandle {
             rows: crate::parquet::ParquetRows::from_test_batches(batches),
+            completed_visible_file: None,
+            emitted_row: false,
             column_names: vec![CString::new("s").unwrap()],
             current_row: Vec::new(),
             current_null: Vec::new(),
@@ -6279,6 +6314,45 @@ mod scan_advance_tests {
             2
         };
         assert_eq!(pulls.load(Ordering::Relaxed), expected_pulls);
+    }
+
+    #[test]
+    fn later_file_admission_requires_visible_rows_and_eof() {
+        use arrow::{array::StringArray, record_batch::RecordBatch};
+        use std::sync::Arc;
+
+        let completed = Arc::new(AtomicBool::new(false));
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec!["one"])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let make = |batch: Option<RecordBatch>| RowsHandle {
+            rows: crate::parquet::ParquetRows::from_test_batches(batch.into_iter().map(Ok)),
+            completed_visible_file: Some(completed.clone()),
+            emitted_row: false,
+            column_names: vec![CString::new("s").unwrap()],
+            current_row: Vec::new(),
+            current_null: Vec::new(),
+            last_err: None,
+            current_batch: None,
+            batch_cols: Vec::new(),
+            fallback_cell: CString::default(),
+        };
+        let mut empty = make(None);
+        assert!(empty.advance_batch().unwrap().is_none());
+        assert!(!completed.load(Ordering::Relaxed));
+
+        let mut stopped = make(Some(batch.clone()));
+        assert!(stopped.advance_row().unwrap());
+        drop(stopped);
+        assert!(!completed.load(Ordering::Relaxed));
+
+        let mut exhausted = make(Some(batch));
+        assert_eq!(exhausted.advance_batch().unwrap().unwrap().live_count, 1);
+        assert!(!completed.load(Ordering::Relaxed));
+        assert!(exhausted.advance_batch().unwrap().is_none());
+        assert!(completed.load(Ordering::Relaxed));
     }
 
     #[test]

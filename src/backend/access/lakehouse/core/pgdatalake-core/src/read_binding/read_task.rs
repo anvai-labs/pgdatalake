@@ -64,6 +64,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) interrupt: Option<ReadInterruptProbe>,
     pub(crate) cancellation: Option<&'a ReadCancellation>,
     pub(crate) coalescing: bool,
+    pub(crate) continued_file: bool,
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) window_growth: ReadWindowGrowth,
@@ -386,6 +387,7 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
         ReadWindowGrowth::Off
     });
     io.read_coalescing = interruptible && options.coalescing;
+    io.continued_file = interruptible && options.continued_file;
     io.group_read_policy = if interruptible {
         options.group_read_policy
     } else {
