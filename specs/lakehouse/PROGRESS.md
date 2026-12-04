@@ -55,6 +55,12 @@ Profile CTE build, consumer work and spill on those queries before changing
 the matcher. Treat #141 range overlap and #165 budgeted growth as separate
 opt-in trials. [Reader performance handoff](handoffs/reader-perf-2026-12-03.md)
 
+The #165 release replay qualified all 32 completed FDW statements on the
+signed SF1 fixture. q17 and q28 reached the 40-second cap. Range overlap
+held typed results and I/O fixed in three pairs each for q35 and q31. Use
+q17/q28 for the next planner diagnostic and keep overlap opt-in pending a
+higher RTT measurement. [Pinned replay and native controls](modules/fixtures/tpcds-join-cardinality/develop-reader-rebaseline.json)
+
 The ProximaDB and Python qualification gates can proceed independently of
 the PostgreSQL selector fit. Each host still needs its own pin, cancellation
 and retention receipt. Fit the selector once the labeled sweep is complete.

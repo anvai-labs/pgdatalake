@@ -178,11 +178,45 @@ contract](../modules/08b-io-cost.md#published-scans)
 
 ## Current development replay
 
-Replay the exact SF1 SQL with one backend, an independent catalog snapshot pin per
-table, and explicit planner and read settings. Separate `auto` from the release
-default and compare `parallel_small_ranges` in alternating order on the same
-pinned inputs. Capture per-attempt SQL hash, typed multiset digest, plan, timing
-and successful logical object operations. An independent pinned PostgreSQL heap or
-engine run qualifies a result. A paired timing also requires matched execution
-settings and repeated measurements. Keep historical cohorts and new samples
-separate in the tracker.
+### Signed SF1 loopback
+
+The release build at `92249dfec0f` and DuckDB 1.4.4 read the archived 24-table
+Iceberg v2 fixture. Both used the same immutable Parquet objects and snapshot
+IDs. The PostgreSQL session used 64 MiB `work_mem`, one file-open slot, AUTO
+growth, and ordinary planner choices with aggregate pullup enabled. Reader
+cache, JIT, gather workers, range overlap, and runtime join-key pruning were
+off. DuckDB used one thread and direct pinned Iceberg metadata. Timings and
+recorded signed object operations exclude attachment setup. Catalog GETs are
+recorded separately. [Replay method](../modules/08c-tpcds-hotspots.md#measurement-and-planner-contracts)
+
+PostgreSQL completed 32 of 34 statements under a 40-second cap. q17 and q28
+timed out. DuckDB completed all 34. On the 19 common completions with the
+same typed multiset, the single-run totals were 90.78 s and 11.89 s, and
+the median per-query PostgreSQL / DuckDB ratio was 4.60×. Compare this
+fixture separately from the historical LAN globs and catalogs.
+
+The other 13 common completions matched native PostgreSQL heaps loaded from
+hash-verified Parquet at those same pins. The heap controls also agreed with
+both engines for q33, q35 and q85 and with DuckDB for the two FDW timeouts.
+The native comparisons qualify the completed FDW answers. Use the 19
+cross-engine matches as the denominator for the DuckDB timing comparison.
+
+| Query | Rows | PostgreSQL elapsed / object GET + HEAD | DuckDB elapsed / object GET + HEAD | Regular SubPlans in PostgreSQL |
+|---|---:|---:|---:|---:|
+| q33 | 79 | 0.355 s / 360 | 0.206 s / 233 | 0 |
+| q35 | 1, `16752.74` | 1.700 s / 975 | 0.072 s / 69 | 0 |
+| q85 | 100 | 0.427 s / 365 | 0.188 s / 230 | 0 |
+
+With `agg_pullup=off`, a one-run diagnostic for each of q33 and q85 restored
+one regular SubPlan. The results and object operations matched the enabled
+arms, while elapsed was 7.28 s and 27.48 s respectively. Keep the existing
+matcher for these shapes. The long PostgreSQL times for q17/q28 and the
+remaining q35 request gap are higher priority.
+
+With AUTO and pin fixed, three pairs per query compared
+`parallel_small_ranges=off/on`. q35 medians were 1.563/1.554 s (ranges
+1.558–1.596/1.551–1.592 s). q31 medians were 9.750/9.744 s (ranges
+9.743–9.816/9.712–9.861 s). Each pair preserved the typed result and the
+exact recorded object operations and bytes. The intervals overlap. Keep
+the default off and qualify a higher RTT profile separately. Evaluate
+budgeted growth as its own arm. [Current replay receipt](../modules/fixtures/tpcds-join-cardinality/develop-reader-rebaseline.json)
