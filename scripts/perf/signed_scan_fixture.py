@@ -5,6 +5,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 import sys
+from threading import Lock
 from urllib.parse import unquote, urlsplit
 from urllib.request import urlopen
 
@@ -54,9 +55,11 @@ class RecordedOrigins:
         self.catalog_url = catalog_url
         self.catalog_attempts = 0
         self.roots = []
+        self.counts_lock = Lock()
 
     def catalog(self, method, path, _headers):
-        self.catalog_attempts += 1
+        with self.counts_lock:
+            self.catalog_attempts += 1
         if method != "GET" or not path.startswith("/v1/"):
             return 404, [], b""
         with urlopen(self.catalog_url + path, timeout=12) as response:
