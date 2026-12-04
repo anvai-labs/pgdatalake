@@ -169,6 +169,30 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
     prefix = "/" + rust_binding["storage_root"].removeprefix("s3://")
     case_prefix = "v3-partitioned" if partitioned else "v3"
 
+    def recorded_storage():
+        return json.loads(sql(db, """
+            SELECT reader_event FROM lakehouse.query_stats
+            ORDER BY captured_at DESC LIMIT 1
+        """)).get("storage")
+
+    def check_storage_attempts(expected_attempts=None):
+        storage = recorded_storage()
+        assert storage["v"] == 1, storage
+        io = storage["scoped_s3"]
+        assert io["scope"] == "backend_executor_intervals", io
+        assert io["intervals_complete"] and not io["parallel_workers_included"], io
+        if expected_attempts is not None:
+            assert io["attempts"] == expected_attempts > 0, io
+            return io["attempts"]
+        assert io["attempts"] == len(object_calls) > 0, (io, object_calls)
+        ops = io["operations"]
+        expected = Counter(method for method, _ in object_calls)
+        assert ops["range_get"]["http_2xx"] + ops["whole_get"]["http_2xx"] == expected["GET"], io
+        assert ops["head"]["http_2xx"] == expected["HEAD"], io
+        assert not any(ops["list"].values()) and not any(ops["other"].values()), io
+        assert all(value["in_flight"] == value["unknown"] == 0 for value in ops.values()), io
+        return io["attempts"]
+
     def check_reads(pin, *, pruned=False):
         assert catalog_calls == [("GET", route)], catalog_calls
         assert all(method in {"GET", "HEAD"} for method, _ in object_calls), object_calls
@@ -211,6 +235,8 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
 
         scores = json.loads(sql(db, f"SELECT json_agg(score ORDER BY score) FROM {name}"))
         assert scores == expected, (name, scores)
+        if managed_reader:
+            assert recorded_storage() is None, "storage attempt telemetry should default off"
         check_reads(pin)
 
         count = int(sql(db, f"SELECT count(*) FROM (SELECT FROM {name} OFFSET 0) AS visible"))
@@ -243,25 +269,66 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
             if compare_trino:
                 receipt["surviving_equal_score_file"] = lineage[-1][3]
             if managed_reader:
-                def managed(statement):
-                    return sql(db, f"SET ROLE {managed_reader}; {statement}")
+                meter = "SET lakehouse.telemetry_storage_attempts = on;"
 
-                managed_rows = json.loads(managed("SELECT json_agg(score ORDER BY score) FROM managed"))
+                def managed(statement, *, capture=False):
+                    return sql(db, f"{meter if capture else ''} SET ROLE {managed_reader}; {statement}")
+
+                metered_fdw_rows = json.loads(sql(db, meter +
+                                                "SELECT json_agg(score ORDER BY score) FROM grandchild"))
+                assert metered_fdw_rows == scores, metered_fdw_rows
+                fdw_attempts = check_storage_attempts()
+                check_reads(pin)
+
+                events_before = sql(db, "SELECT count(*) FROM lakehouse.query_stats")
+                disabled = json.loads(sql(db, meter + """
+                    SET lakehouse.telemetry = off;
+                    SELECT json_agg(score ORDER BY score) FROM grandchild;
+                """))
+                assert disabled == scores, disabled
+                check_reads(pin)
+                assert sql(db, "SELECT count(*) FROM lakehouse.query_stats") == events_before
+
+                recovered = sql(db, meter + r"""
+                    BEGIN;
+                    SAVEPOINT before_error;
+                    \set ON_ERROR_STOP off
+                    SELECT 100 / (score - 10) FROM grandchild;
+                    \echo :SQLSTATE
+                    \set ON_ERROR_STOP on
+                    ROLLBACK TO before_error;
+                    SELECT json_agg(score ORDER BY score) FROM grandchild;
+                    COMMIT;
+                """).splitlines()
+                assert recovered[0] == "22012" and json.loads(recovered[1]) == scores, recovered
+                check_storage_attempts(expected_attempts=fdw_attempts)
+                assert catalog_calls == [("GET", route)] * 2, catalog_calls
+                assert len(object_calls) > fdw_attempts, object_calls
+                catalog_calls.clear()
+                object_calls.clear()
+
+                managed_rows = json.loads(managed("SELECT json_agg(score ORDER BY score) FROM managed",
+                                                  capture=True))
                 assert managed_rows == scores, managed_rows
+                managed_attempts = check_storage_attempts()
                 check_reads(pin)
                 query = "SELECT count(*) FROM managed"
                 plan = managed("EXPLAIN (VERBOSE, COSTS OFF) " + query)
                 assert "managed_count_cut" in plan, plan
                 assert not catalog_calls and not object_calls, (catalog_calls, object_calls)
-                managed_count = int(managed(query))
+                managed_count = int(managed(query, capture=True))
                 assert managed_count == count, managed_count
+                count_attempts = check_storage_attempts()
                 check_reads(pin)
                 ledger = sql(db, f"""SELECT (SELECT count(*) FROM {SEG}), (SELECT count(*) FROM {HDR}),
                                      (SELECT count(*) FROM {MEM}), (SELECT count(*) FROM lakehouse.publication_attempts)""")
                 assert ledger == "0|0|0|0", ledger
                 receipt |= {"managed_scores": managed_rows, "managed_count": managed_count,
                             "managed_manifest_list_pin": pin, "managed_catalog_writes": 0,
-                            "managed_object_writes": 0, "managed_publication_ledger_rows": 0}
+                            "managed_object_writes": 0, "managed_publication_ledger_rows": 0,
+                            "fdw_scoped_s3_attempts": fdw_attempts,
+                            "managed_scoped_s3_attempts": managed_attempts,
+                            "managed_count_scoped_s3_attempts": count_attempts}
         if partitioned:
             filtered = [score for score in expected if score == 20]
             rows = json.loads(sql(db, f"""

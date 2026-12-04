@@ -3,7 +3,10 @@
 //! Object-store retries call this service again. Retries within the HTTP
 //! client and consumption of response bodies are outside this observation.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
 
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
@@ -12,6 +15,7 @@ use object_store::ClientOptions;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[repr(C)]
 pub struct RequestOutcomes {
     pub in_flight: u64,
     pub http_2xx: u64,
@@ -35,6 +39,7 @@ impl RequestOutcomes {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[repr(C)]
 pub struct S3RequestMetrics {
     pub whole_get: RequestOutcomes,
     pub range_get: RequestOutcomes,
@@ -47,6 +52,50 @@ pub struct S3RequestMetrics {
 /// Share a handle across tiles and retain it when a read fails or is cancelled.
 #[derive(Clone, Debug, Default)]
 pub struct S3RequestMeter(Arc<Mutex<S3RequestMetrics>>);
+
+thread_local! {
+    // A synchronous host activates the meter only while it drives the reader.
+    // Embedded readers that dispatch across threads pass an explicit meter.
+    static ACTIVE_CAPTURE: RefCell<Option<S3RequestMeter>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn begin_request_capture() -> bool {
+    ACTIVE_CAPTURE.with_borrow_mut(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(S3RequestMeter::default());
+        true
+    })
+}
+
+pub(crate) fn end_request_capture() -> Option<S3RequestMetrics> {
+    ACTIVE_CAPTURE
+        .with_borrow_mut(Option::take)
+        .map(|meter| meter.snapshot())
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum RequestCapture {
+    Meter(S3RequestMeter),
+    Active,
+}
+
+impl RequestCapture {
+    pub(super) fn for_handle(meter: Option<&S3RequestMeter>) -> Option<Self> {
+        if let Some(meter) = meter {
+            return Some(Self::Meter(meter.clone()));
+        }
+        ACTIVE_CAPTURE.with_borrow(|current| current.is_some().then_some(Self::Active))
+    }
+
+    fn meter(&self) -> Option<S3RequestMeter> {
+        match self {
+            Self::Meter(meter) => Some(meter.clone()),
+            Self::Active => ACTIVE_CAPTURE.with_borrow(Clone::clone),
+        }
+    }
+}
 
 type Operation = fn(&mut S3RequestMetrics) -> &mut RequestOutcomes;
 
@@ -105,13 +154,13 @@ fn classify(request: &HttpRequest) -> Operation {
 }
 
 #[derive(Debug)]
-pub(super) struct MeteredConnector<C>(pub(super) C, pub(super) S3RequestMeter);
+pub(super) struct MeteredConnector<C>(pub(super) C, pub(super) RequestCapture);
 
 impl<C: HttpConnector> HttpConnector for MeteredConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         Ok(HttpClient::new(MeteredService {
             inner: self.0.connect(options)?,
-            meter: self.1.clone(),
+            capture: self.1.clone(),
         }))
     }
 }
@@ -119,13 +168,16 @@ impl<C: HttpConnector> HttpConnector for MeteredConnector<C> {
 #[derive(Debug)]
 struct MeteredService {
     inner: HttpClient,
-    meter: S3RequestMeter,
+    capture: RequestCapture,
 }
 
 #[async_trait::async_trait]
 impl HttpService for MeteredService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let mut attempt = self.meter.start(classify(&request));
+        let Some(meter) = self.capture.meter() else {
+            return self.inner.execute(request).await;
+        };
+        let mut attempt = meter.start(classify(&request));
         let response = self.inner.execute(request).await;
         attempt.status = response.as_ref().ok().map(|res| res.status().as_u16());
         response

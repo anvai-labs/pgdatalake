@@ -14,7 +14,8 @@ use crate::read_profile::{measure, Timer};
 
 mod request_meter;
 mod transport;
-use request_meter::MeteredConnector;
+pub(crate) use request_meter::{begin_request_capture, end_request_capture};
+use request_meter::{MeteredConnector, RequestCapture};
 pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{ReadTransport, ScopedS3Connector};
@@ -442,13 +443,14 @@ impl StorageIo {
                     .as_deref()
                     .filter(|_| reuse_transport)
                     .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped));
-                b = match (pooled, meter) {
-                    (Some(connector), Some(meter)) => {
-                        b.with_http_connector(MeteredConnector(connector, meter.clone()))
+                let capture = scoped.then(|| RequestCapture::for_handle(meter)).flatten();
+                b = match (pooled, capture) {
+                    (Some(connector), Some(capture)) => {
+                        b.with_http_connector(MeteredConnector(connector, capture))
                     }
                     (Some(connector), None) => b.with_http_connector(connector),
-                    (None, Some(meter)) => {
-                        b.with_http_connector(MeteredConnector(ScopedS3Connector, meter.clone()))
+                    (None, Some(capture)) => {
+                        b.with_http_connector(MeteredConnector(ScopedS3Connector, capture))
                     }
                     (None, None) if scoped => b.with_http_connector(ScopedS3Connector),
                     (None, None) => b,

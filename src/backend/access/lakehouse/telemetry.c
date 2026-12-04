@@ -39,6 +39,8 @@
 #include "access/table.h"
 #include "utils/resowner.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_proc_d.h"
+#include "catalog/pg_type_d.h"
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "executor/spi.h"
@@ -65,6 +67,7 @@ extern int	lakehouse_telemetry_retention;
 bool		lakehouse_telemetry_enabled = true;
 int			lakehouse_telemetry_retention = 100000;
 static bool lakehouse_telemetry_plan_rows = false;
+static bool lakehouse_telemetry_storage_attempts = false;
 
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ExecutorRun_hook_type prev_executor_run_hook = NULL;
@@ -119,6 +122,43 @@ static void telemetry_drop_buffer(void);
 static void telemetry_flush(void);
 static void telemetry_xact_callback(XactEvent event, void *arg);
 
+/*
+ * The managed COUNT rewrite replaces the range table with a Result target
+ * calling the extension's cut function. Match that function, since a
+ * regclass dependency alone can be a scalar lookup with no scan.
+ */
+static bool
+is_managed_cut_count(PlannedStmt *pstmt)
+{
+	Plan	   *plan = pstmt->planTree;
+	TargetEntry *target;
+	FuncExpr   *function;
+	char	   *name;
+	Oid			extension;
+	bool		cut_count;
+
+	if (plan == NULL || !IsA(plan, Result) || plan->lefttree != NULL ||
+		list_length(plan->targetlist) != 1)
+		return false;
+	target = linitial_node(TargetEntry, plan->targetlist);
+	if (!IsA(target->expr, FuncExpr))
+		return false;
+	function = castNode(FuncExpr, target->expr);
+	if (function->funcresulttype != INT8OID || list_length(function->args) != 1 ||
+		exprType(linitial(function->args)) != REGCLASSOID)
+		return false;
+	name = get_func_name(function->funcid);
+	if (name == NULL)
+		return false;
+	cut_count = strcmp(name, "managed_count_cut") == 0;
+	pfree(name);
+	if (!cut_count)
+		return false;
+	extension = get_extension_oid("lakehouse", true);
+	return OidIsValid(extension) &&
+		getExtensionOfObject(ProcedureRelationId, function->funcid) == extension;
+}
+
 /* The planner's range table includes managed relations below joins and views. */
 static bool
 has_reader_relation(PlannedStmt *pstmt, int *managed_relations)
@@ -143,6 +183,9 @@ has_reader_relation(PlannedStmt *pstmt, int *managed_relations)
 				(*managed_relations)++;
 		}
 	}
+	if (!reader && *managed_relations == 0 && lakehouse_telemetry_storage_attempts &&
+		is_managed_cut_count(pstmt))
+		*managed_relations = 1;
 	return reader || *managed_relations > 0;
 }
 
@@ -159,6 +202,8 @@ typedef struct ReaderExecution
 	int			managed_relations;
 	bool		plan_rows;
 	PgDatalakeOriginStats io;
+	bool		storage_intervals_complete;
+	S3RequestMetrics *storage;
 	int64		active_ns;
 } ReaderExecution;
 
@@ -199,13 +244,33 @@ typedef struct ReaderInterval
 {
 	PgDatalakeOriginStats io;
 	instr_time	start;
+	bool		storage_active;
 } ReaderInterval;
 
 static void
-begin_interval(ReaderInterval *sample)
+begin_interval(ReaderInterval *sample, bool capture_storage)
 {
+	sample->storage_active = capture_storage && pg_datalake_core_s3_capture_begin();
 	pg_datalake_core_origin_lifetime(&sample->io);
 	INSTR_TIME_SET_CURRENT(sample->start);
+}
+
+static void
+discard_interval(const ReaderInterval *sample)
+{
+	if (sample->storage_active)
+		pg_datalake_core_s3_capture_end(NULL);
+}
+
+static void
+add_request_outcomes(RequestOutcomes *total, const RequestOutcomes *interval)
+{
+	total->in_flight += interval->in_flight;
+	total->http_2xx += interval->http_2xx;
+	total->http_3xx += interval->http_3xx;
+	total->http_4xx += interval->http_4xx;
+	total->http_5xx += interval->http_5xx;
+	total->unknown += interval->unknown;
 }
 
 static void
@@ -225,6 +290,20 @@ end_interval(ReaderExecution *execution, ReaderInterval *sample)
 	execution->io.whole_bytes += now.whole_bytes - sample->io.whole_bytes;
 	execution->io.range_bytes += now.range_bytes - sample->io.range_bytes;
 	execution->io.stream_bytes += now.stream_bytes - sample->io.stream_bytes;
+
+	if (sample->storage_active)
+	{
+		S3RequestMetrics interval;
+
+		pg_datalake_core_s3_capture_end(&interval);
+		add_request_outcomes(&execution->storage->whole_get, &interval.whole_get);
+		add_request_outcomes(&execution->storage->range_get, &interval.range_get);
+		add_request_outcomes(&execution->storage->head, &interval.head);
+		add_request_outcomes(&execution->storage->list, &interval.list);
+		add_request_outcomes(&execution->storage->other, &interval.other);
+	}
+	else if (execution->storage != NULL)
+		execution->storage_intervals_complete = false;
 }
 
 /* A bounded list describes individual scans. Totals cover the entire tree. */
@@ -472,6 +551,53 @@ count_foreign_scan_walker(PlanState *node, void *context)
 	return planstate_tree_walker(node, count_foreign_scan_walker, context);
 }
 
+static uint64
+request_attempts(const RequestOutcomes *metric)
+{
+	return metric->in_flight + metric->http_2xx + metric->http_3xx +
+		metric->http_4xx + metric->http_5xx + metric->unknown;
+}
+
+static void
+append_request_outcomes(StringInfo json, const char *key, const RequestOutcomes *metric)
+{
+	appendStringInfo(json, "\"%s\":{\"in_flight\":" UINT64_FORMAT
+					 ",\"http_2xx\":" UINT64_FORMAT ",\"http_3xx\":" UINT64_FORMAT
+					 ",\"http_4xx\":" UINT64_FORMAT ",\"http_5xx\":" UINT64_FORMAT
+					 ",\"unknown\":" UINT64_FORMAT "}",
+					 key, metric->in_flight, metric->http_2xx, metric->http_3xx,
+					 metric->http_4xx, metric->http_5xx, metric->unknown);
+}
+
+static char *
+storage_event(const ReaderExecution *execution)
+{
+	const S3RequestMetrics *metrics = execution->storage;
+	StringInfoData json;
+
+	if (metrics == NULL)
+		return "";
+	initStringInfo(&json);
+	appendStringInfo(&json, ",\"storage\":{\"v\":1,\"scoped_s3\":{"
+					 "\"scope\":\"backend_executor_intervals\",\"intervals_complete\":%s,"
+					 "\"parallel_workers_included\":false,\"attempts\":" UINT64_FORMAT ",\"operations\":{",
+					 execution->storage_intervals_complete ? "true" : "false",
+					 request_attempts(&metrics->whole_get) + request_attempts(&metrics->range_get) +
+					 request_attempts(&metrics->head) + request_attempts(&metrics->list) +
+					 request_attempts(&metrics->other));
+	append_request_outcomes(&json, "whole_get", &metrics->whole_get);
+	appendStringInfoChar(&json, ',');
+	append_request_outcomes(&json, "range_get", &metrics->range_get);
+	appendStringInfoChar(&json, ',');
+	append_request_outcomes(&json, "head", &metrics->head);
+	appendStringInfoChar(&json, ',');
+	append_request_outcomes(&json, "list", &metrics->list);
+	appendStringInfoChar(&json, ',');
+	append_request_outcomes(&json, "other", &metrics->other);
+	appendStringInfoString(&json, "}}}");
+	return json.data;
+}
+
 static char *
 reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool parallel_plan)
 {
@@ -486,11 +612,12 @@ reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool par
 					",\"whole_bytes\":" UINT64_FORMAT ",\"range_bytes\":" UINT64_FORMAT ",\"stream_bytes\":" UINT64_FORMAT "},"
 					"\"shape\":{\"hash_joins\":%d,\"merge_joins\":%d,\"nested_loops\":%d,\"semi_joins\":%d,\"anti_joins\":%d,\"subplans\":%d,\"aggregates\":%d,\"limits\":%d},"
 					"\"coverage\":{\"parallel_plan\":%s,\"managed_relations\":%d,\"fdw_scans\":%d,\"row_groups_examined\":" UINT64_FORMAT ",\"row_groups_pruned\":" UINT64_FORMAT "},"
-					"\"scans_truncated\":%s,\"scans\":[%s]%s}",
+					"\"scans_truncated\":%s,\"scans\":[%s]%s%s}",
 					execution->active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
 					io->whole_bytes, io->range_bytes, io->stream_bytes,
 					g->hash_joins, g->merge_joins, g->nested_loops, g->semi_joins, g->anti_joins, g->subplans, g->aggregates, g->limits,
-					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false", g->scans.data, plan_rows);
+					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false",
+					g->scans.data, plan_rows, storage_event(execution));
 }
 
 static void
@@ -518,8 +645,7 @@ telemetry_capture_end(QueryDesc *queryDesc, const ReaderExecution *execution,
 	if (IsParallelWorker())
 		return;
 
-	if (queryDesc->plannedstmt == NULL ||
-		queryDesc->plannedstmt->rtable == NIL)
+	if (queryDesc->plannedstmt == NULL)
 		return;
 
 	destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
@@ -562,7 +688,7 @@ lakehouse_executor_context(void)
 static void
 lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 {
-	ReaderInterval sample;
+	ReaderInterval sample = {0};
 	QueryDesc  *saved = executing_desc;
 	int			managed = 0;
 	bool		capture = saved == NULL && lakehouse_telemetry_enabled &&
@@ -570,11 +696,12 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 		queryDesc->plannedstmt && has_reader_relation(queryDesc->plannedstmt, &managed);
 	bool		plan_rows = capture && lakehouse_telemetry_plan_rows &&
 		!queryDesc->plannedstmt->parallelModeNeeded;
+	bool		capture_storage = capture && lakehouse_telemetry_storage_attempts;
 
 	if (plan_rows)
 		queryDesc->instrument_options |= INSTRUMENT_ROWS;
 	if (capture)
-		begin_interval(&sample);
+		begin_interval(&sample, capture_storage);
 	executing_desc = queryDesc;
 	PG_TRY();
 	{
@@ -590,6 +717,11 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 			record->desc = queryDesc;
 			record->managed_relations = managed;
 			record->plan_rows = plan_rows;
+			if (capture_storage)
+			{
+				record->storage = MemoryContextAllocZero(context, sizeof(S3RequestMetrics));
+				record->storage_intervals_complete = true;
+			}
 			record->started_at = GetCurrentStatementStartTimestamp();
 			record->cleanup.func = forget_execution;
 			record->cleanup.arg = record;
@@ -598,23 +730,26 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 			end_interval(record, &sample);
 		}
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
+		discard_interval(&sample);
 		executing_desc = saved;
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	executing_desc = saved;
 }
 
 static void
 lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 							 uint64 count)
 {
-	ReaderInterval sample;
+	ReaderInterval sample = {0};
 	QueryDesc  *saved = executing_desc;
 	ReaderExecution *record = find_execution(queryDesc);
 
 	if (record)
-		begin_interval(&sample);
+		begin_interval(&sample, record->storage != NULL);
 	executing_desc = queryDesc;
 	PG_TRY();
 	{
@@ -629,6 +764,7 @@ lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 	{
 		if (record)
 			record->desc = NULL;
+		discard_interval(&sample);
 		executing_desc = saved;
 		PG_RE_THROW();
 	}
@@ -640,12 +776,12 @@ lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 static void
 lakehouse_executor_finish(QueryDesc *queryDesc)
 {
-	ReaderInterval sample;
+	ReaderInterval sample = {0};
 	QueryDesc  *saved = executing_desc;
 	ReaderExecution *record = find_execution(queryDesc);
 
 	if (record)
-		begin_interval(&sample);
+		begin_interval(&sample, record->storage != NULL);
 	executing_desc = queryDesc;
 	PG_TRY();
 	{
@@ -656,11 +792,16 @@ lakehouse_executor_finish(QueryDesc *queryDesc)
 		if (record)
 			end_interval(record, &sample);
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
+		if (record)
+			record->desc = NULL;
+		discard_interval(&sample);
 		executing_desc = saved;
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	executing_desc = saved;
 }
 
 static void
@@ -915,6 +1056,10 @@ lakehouse_telemetry_guc_init(void)
 	DefineCustomBoolVariable("lakehouse.telemetry_plan_rows",
 							 "Include estimated and actual rows and loops for joins and foreign scans.",
 							 NULL, &lakehouse_telemetry_plan_rows, false,
+							 PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.telemetry_storage_attempts",
+							 "Include scoped S3 HTTP attempts in lakehouse query telemetry.",
+							 NULL, &lakehouse_telemetry_storage_attempts, false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.telemetry_retention",
 							"Rows retained in the lakehouse.query_stats internal table (0 disables pruning).",
