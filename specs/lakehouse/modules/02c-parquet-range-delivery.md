@@ -61,6 +61,46 @@ attribution, hold the planner variant, pin and window-growth settings fixed.
 [Embedded stream contract](02d-embedded-published-reader.md#owned-visible-batches-in-rust) ·
 [Signed overlap test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
 
+## Dense row-group experiment
+
+Reader owns eligibility and buffer lifetime. Qualification owns a signed
+HTTP trace and a pinned independent result oracle. Start after the
+multi-row-group, decoder-driven zero-gap test so the control can already
+batch simultaneously due ranges. Compare existing AUTO and `budgeted`,
+decoder-driven zero gap, and the whole-span candidate at the same pin.
+Use the existing 1 MiB per-window limit and charge the group allocation to
+the same per-file memory budget as any retained chunk windows. Measure
+response and decoder allocations separately under the host's admission
+limit. [Coverage and eligibility](02e-read-window-policy.md#dense-row-group-reads)
+
+1. Build a multi-group fixture with controlled compressed offsets, an
+   unprojected interior chunk, and cases just below, exactly at, and just
+   above 95%. The first failing assertion is one GET with the exact second
+   group's byte span for the above-threshold case after a qualifying pull.
+   Track the first group's ordinary prefix. Assert zero later-group requests
+   when consumption ends within the first physical batch. A contiguous
+   projection supplies the zero-gap control.
+2. Check decline cases for a span over budget, ambiguous offsets, selective
+   predicates or page-index reads, and a delete-bearing group. Compare
+   exact rows and multiplicity, including absolute position deletes and
+   v3 deletion vectors in the fallback. Hold a qualified response mid-body,
+   cancel, and require the ordinary interrupt result and a clean same-pin
+   retry. Retain a batch across buffer replacement to check ownership.
+3. Ship the threshold with the working reader action. On a fixed 96%-coverage
+   fixture, verify the built-in `10000` keeps ordinary reads, `9500` admits
+   the action, and `9700` declines it, with all other inputs held constant.
+   Test cluster config reload across two connections and verify an open
+   cursor keeps its original policy after reload. Verify a new execution of
+   a prepared statement samples the new threshold, `SET LOCAL` reverts on
+   rollback, and out-of-range settings fail. Run the same pinned case with
+   the stock FDW, the managed published arm, and the equivalent Rust profile.
+4. In pinned SF1 and SF10 scans, log the effective threshold, eligible
+   group count, decline reasons, wire attempts, useful and extra bytes, peak retained
+   and in-flight memory, and latency to first row and completion. Count
+   added bytes from early termination separately. Keep the arm opt-in
+   until it improves measured cost or latency on the dense cohort within
+   the budgets, including under concurrent scans.
+
 ## Fixed contracts
 
 | Boundary | Required behavior |

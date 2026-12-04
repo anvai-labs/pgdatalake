@@ -26,6 +26,8 @@ use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
+mod group_ranges;
+pub(crate) use group_ranges::{GroupReadPolicy, GROUP_PREFETCH_OFF};
 
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
@@ -112,6 +114,7 @@ struct RangedReader {
 #[derive(Default)]
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
+    footer_start: OnceLock<u64>,
     growth: OnceLock<WindowBudget>,
     windows: Mutex<ReadWindows>,
     // Arrow and the Parquet header reader can stringify an I/O error.
@@ -185,6 +188,17 @@ impl RangedReader {
         }
     }
 
+    fn observe_footer(&self, end: u64, bytes: &[u8]) {
+        if end == self.len {
+            if let Some(tail) = bytes.last_chunk::<8>().filter(|tail| tail[4..] == *b"PAR1") {
+                let length = u64::from(u32::from_le_bytes(tail[..4].try_into().unwrap()));
+                if let Some(start) = end.checked_sub(8 + length).filter(|start| *start >= 4) {
+                    let _ = self.ahead.footer_start.set(start);
+                }
+            }
+        }
+    }
+
     fn fetch(&self, range: Range<u64>, path: ParquetRangePath) -> Result<Vec<u8>, StorageError> {
         if let Some(error) = self.ahead.storage_failure.get() {
             return Err(error.clone());
@@ -204,6 +218,7 @@ impl RangedReader {
                 let _ = self.ahead.storage_failure.set(error.clone());
             })?;
         let path = if self.ahead.projected_chunks.get().is_none() {
+            self.observe_footer(range.end, &bytes);
             ParquetRangePath::Footer
         } else {
             path
@@ -1360,6 +1375,7 @@ impl ParquetRows {
             &footer.key,
             footer.file_len,
         );
+        ranged.observe_footer(footer.file_len, &footer.bytes);
         drop(footer);
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
         Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
@@ -1494,6 +1510,21 @@ impl ParquetRows {
         }
         let coalescing_projection =
             (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
+        let continued = if io.group_read_policy.enabled(io.read_coalescing)
+            && predicate.is_none()
+            && deletes.positions.is_empty()
+            && deletes.equality.is_empty()
+            && deletes.deletion_vector.is_none()
+            && builder.metadata().num_row_groups() > 1
+        {
+            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
+            metadata.ok().and_then(|metadata| {
+                group_ranges::continued_groups(&ranged, metadata, proj_mask.clone())
+            })
+        } else {
+            None
+        };
         let builder = builder.with_projection(proj_mask);
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
@@ -1573,7 +1604,18 @@ impl ParquetRows {
         let batches: BatchReader = if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
-            let mut reader = ranged.finish_read(builder.build(), "parquet reader")?;
+            let mut reader: BatchReader = if let Some(continued) = continued {
+                continued
+            } else {
+                let ordinary = ranged.finish_read(builder.build(), "parquet reader")?;
+                let ranged = ranged.clone();
+                let mut ordinary = ordinary;
+                Box::new(std::iter::from_fn(move || {
+                    ranged
+                        .finish_read(ordinary.next().transpose(), "parquet decode mid-scan")
+                        .transpose()
+                }))
+            };
             let deferred_budget = budget.filter(|_| {
                 matches!(
                     io.read_window_growth,
@@ -1591,9 +1633,7 @@ impl ParquetRows {
                 if let Some(budget) = deferred_budget.filter(|_| auto.promote_on_pull()) {
                     ranged.promote_window_growth(budget);
                 }
-                let batch = ranged
-                    .finish_read(reader.next().transpose(), "parquet decode mid-scan")
-                    .transpose();
+                let batch = reader.next();
                 if let Some(Ok(batch)) = &batch {
                     auto.observe_batch(batch.num_rows());
                 }
@@ -4769,6 +4809,47 @@ mod pos_delete_applicability_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn experimental_ranges_fetch_only_the_continued_group() {
+        let bytes = advance_failure_fixture(3072);
+        let meta =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
+        let group = meta.metadata().row_group(1);
+        let (start, _) = group.column(0).byte_range();
+        let (end_start, end_size) = group.column(1).byte_range();
+        let expected = start as usize..(end_start + end_size) as usize;
+        let fixture = RangeFixture::new(bytes);
+        let mut io = fixture.io.clone();
+        let read = |io: &StorageIo, rows_to_read| {
+            let before = fixture.ranges().len();
+            let mut rows = ParquetRows::open_internal(
+                io,
+                "data",
+                &["id", "score"],
+                RowDeletes::default(),
+                None,
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            for row in 0..rows_to_read {
+                assert!(rows.next().unwrap());
+                assert_eq!(rows.value(0), CellValue::Int64(row));
+                assert_eq!(rows.value(1), CellValue::Int64(row));
+            }
+            fixture.ranges()[before..].to_vec()
+        };
+        let ordinary = read(&io, 1);
+        io.read_coalescing = true;
+        assert_eq!(read(&io, 1), ordinary);
+        let ranges = read(&io, 2048);
+        let group_ranges: Vec<_> = ranges
+            .into_iter()
+            .filter(|r| r.start < expected.end && r.end > expected.start)
+            .collect();
+        assert_eq!(group_ranges, vec![expected]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{future::Future, sync::OnceLock, time::Duration};
 use object_store::{ObjectStore, PutPayload};
 
 use crate::catalog::metadata::TableMetadata;
-use crate::parquet::ReadWindowGrowth;
+use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
 use crate::read_profile::{measure, Timer};
 
 mod request_meter;
@@ -301,6 +301,7 @@ pub struct StorageIo {
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
+    pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) read_window_growth: ReadWindowGrowth,
 }
@@ -478,6 +479,7 @@ impl StorageIo {
             scope_id: scope_id.into(),
             store: std::sync::Arc::from(store),
             read_interrupt: None,
+            group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
@@ -884,6 +886,7 @@ mod tests {
             scope_id: std::sync::Arc::from("test-origin".to_string()),
             store: store.into(),
             read_interrupt: None,
+            group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,

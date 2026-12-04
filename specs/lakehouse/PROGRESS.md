@@ -16,6 +16,12 @@ their own receipts. The plan selector is a separate dependency chain.
 It starts with validated rewrites and existing telemetry, then adds L1,
 with L2 conditional on its residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
 
+The opt-in continued row-group reader passed the ds3 fixture matrix and
+kept exact results on the Garage/Lakekeeper SF1 canaries. The pinned
+live queries used the same requests and bytes across the matrix. Keep
+the disabled defaults and use 32 KiB / 95% for the next dense-layout
+canary. [Coverage policy and receipts](modules/02e-read-window-policy.md#initial-ds3-qualification)
+
 ### Reader performance and host qualification status
 
 Three of eight tracked gates have landed (37.5%). This is a milestone count

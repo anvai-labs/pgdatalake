@@ -25,7 +25,7 @@ pub use publication_material::{
     PgDatalakeCredentialBytes, PgDatalakePublicationCredentialMaterial,
 };
 
-use crate::parquet::ReadWindowGrowth;
+use crate::parquet::{GroupReadPolicy, ReadWindowGrowth, GROUP_PREFETCH_OFF};
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
 pub use crate::read_estimate::FullPassEstimate;
@@ -113,6 +113,20 @@ fn column_stat_slot(
     map.entry(id).or_default()
 }
 
+static READ_GROUP_GAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static READ_GROUP_THRESHOLD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(GROUP_PREFETCH_OFF);
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_group_gap_set(bytes: i32) {
+    READ_GROUP_GAP.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_group_threshold_set(bps: i32) {
+    READ_GROUP_THRESHOLD.store(bps, std::sync::atomic::Ordering::Relaxed);
+}
+
 static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -166,6 +180,7 @@ pub struct ScanSession {
     join_hint: Option<crate::scan::ScanPredicate>,
     join_build: crate::published_reader::IntegerBuildRange,
     read_coalescing: bool,
+    group_read_policy: GroupReadPolicy,
     parallel_small_ranges: bool,
     read_window_growth: ReadWindowGrowth,
     file_paths: Vec<CString>,
@@ -219,6 +234,10 @@ impl ScanSession {
             tile_end: 0,
             join_hint: None,
             join_build: crate::published_reader::IntegerBuildRange::default(),
+            group_read_policy: GroupReadPolicy::from_settings(
+                READ_GROUP_GAP.load(std::sync::atomic::Ordering::Relaxed),
+                READ_GROUP_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
             parallel_small_ranges: PARALLEL_SMALL_RANGES.load(std::sync::atomic::Ordering::Relaxed),
             read_window_growth: read_window_growth_mode(
@@ -1216,6 +1235,7 @@ unsafe fn rows_open_impl(
                 interrupt: read_interrupt,
                 cancellation: None,
                 coalescing: s.read_coalescing,
+                group_read_policy: s.group_read_policy,
                 parallel_small_ranges: s.parallel_small_ranges,
                 window_growth: s.read_window_growth,
                 join_predicate: s.join_hint.as_ref(),

@@ -12,8 +12,8 @@ use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
-use crate::parquet::ParquetRows;
 pub use crate::parquet::ReadWindowGrowth;
+use crate::parquet::{GroupReadPolicy, ParquetRows};
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
@@ -349,6 +349,7 @@ pub struct PublishedReadPlan {
     budget: Arc<RetainedBatchBudget>,
     growth: ReadWindowGrowth,
     file_open_concurrency: usize,
+    group_read_policy: GroupReadPolicy,
     join_stats: Option<JoinPruningStats>,
 }
 
@@ -368,6 +369,7 @@ impl PublishedReadPlan {
             budget: Arc::new(budget),
             growth,
             file_open_concurrency: 1,
+            group_read_policy: GroupReadPolicy::default(),
             join_stats,
         }
     }
@@ -409,6 +411,13 @@ impl PublishedReadPlan {
     #[must_use]
     pub fn with_file_open_concurrency(mut self, width: usize) -> Self {
         self.file_open_concurrency = width;
+        self
+    }
+
+    /// Configure continued row-group reads for all streams opened from this plan.
+    #[must_use]
+    pub fn with_group_reads(mut self, gap_bytes: i32, threshold_bps: i32) -> Self {
+        self.group_read_policy = GroupReadPolicy::from_settings(gap_bytes, threshold_bps);
         self
     }
 
@@ -515,6 +524,7 @@ struct Scan {
     tasks: Range<usize>,
     growth: ReadWindowGrowth,
     parallel_small_ranges: bool,
+    group_read_policy: GroupReadPolicy,
     opened_task: bool,
     file: Option<ParquetRows>,
 }
@@ -559,6 +569,7 @@ impl VisibleBatchStream {
                 file: None,
                 growth: read.growth,
                 parallel_small_ranges: false,
+                group_read_policy: read.group_read_policy,
                 opened_task: false,
             }),
             terminal_error: None,
@@ -681,6 +692,7 @@ impl VisibleBatchStream {
                         cancellation: Some(token),
                         window_growth: scan.growth,
                         parallel_small_ranges: scan.parallel_small_ranges,
+                        group_read_policy: scan.group_read_policy,
                         ..Default::default()
                     },
                     scan.opened_task

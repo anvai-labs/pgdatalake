@@ -33,6 +33,99 @@ The guarded-q9 read experiment holds `work_mem=4MB` with zero parallel workers a
 
 For a memory qualification, vary only the session setting at fixed growth mode, SQL, pins, layout and hardware. Record the actual plan shape, root temporary blocks read/written (per-node totals include children), disk sort method and hash batches when present, signed calls and bytes, result digest, and client latency. At service concurrency, also measure completions per node-hour and peak resident memory against the admission limit. A request-count improvement and a total cost improvement have different evidence requirements. Use paid node-hours per successful completion, chargeable temporary I/O where applicable and applicable object charges, without double-counting temporary I/O already included in the instance price. The service uses measured concurrency before raising tenant defaults. [PostgreSQL resource consumption](https://www.postgresql.org/docs/19/runtime-config-resource.html#GUC-WORK-MEM)
 
+### Dense row-group reads
+
+**Opt-in candidate.** Today's AUTO and `budgeted` modes grow
+windows inside individual projected chunks. Whole-group fetch is a
+separately gated action in the shared Rust reader, with the same authorization,
+continuation and cancellation contract. After the consumer requests another
+physical batch in the same file, evaluate each later group as execution
+reaches it and before fetching any of its column data. Fetch only the admitted
+group. Suffix reads in a group already in progress need their own evidence for
+resident bytes and duplicate fetches.
+
+#### Deployment threshold
+
+**Setting** `lakehouse.parquet_whole_group_threshold_bps`, a
+reloadable PostgreSQL integer (`PGC_SUSET`) in `[0, 10000]`. The built-in
+default `10000` disables the action. `9500` admits coverage strictly above
+95% and is the first qualification arm. `0` admits positive coverage to
+the same eligibility checks and cost comparison. The threshold controls
+whether the action can compete. Authorization, in-flight and retained
+memory, extra-byte limits, and the cost–latency choice apply at every value.
+
+Configure each PostgreSQL instance through `postgresql.conf` (or its
+deployment-managed include) and reload. For a fleet, distribute the same
+profile through deployment configuration and verify the effective value on
+each reader. PostgreSQL may also accept a privileged session or transaction
+override for qualification. Active scans retain the effective threshold
+sampled at scan open, including their later pulls and same-scan rescans.
+A new execution of a prepared statement samples the current value. Stock
+FDW and managed TableAM pass the same policy to their published reader.
+Embedded hosts supply the equivalent value in the versioned reader profile
+when opening a stream. Record the effective threshold alongside pinned
+scan geometry and the chosen action in qualification receipts.
+[PostgreSQL setting scope](https://www.postgresql.org/docs/19/config-setting.html)
+
+The `lakehouse.parquet_range_gap_bytes` setting applies to decoder-demanded
+range unions, from 0 to 65,536 bytes with a default of 0. A positive value
+enables the continued group range action for eligible files. With a zero
+value, `lakehouse.read_coalescing` can opt into adjacent range unions. Both
+settings follow the same capture and override rules as the coverage
+threshold.
+The whole-group action accounts for skipped bytes across the entire span.
+A zero pairwise gap still allows a separately enabled whole-group action
+to read interior gaps when the coverage, extra-byte and cost checks pass.
+
+Compute coverage as the sum of distinct required compressed column-chunk
+bytes divided by the span
+from the first to the last chunk across all columns of the row group. Use
+validated footer offsets, include the dictionary in its chunk, and count
+interior gaps in the span. Use the effective physical projection, including
+any required hidden fields. Compare `required_bytes * 10000` with
+`span_bytes * threshold_bps` using widened integer arithmetic and require
+the former to be larger. Admission also requires a surviving group, exact
+same-object extents, established authorization for every fetched byte and a simultaneous
+fetch and retention reservation within existing reader limits. A zero or
+ambiguous span, overlap with another group or footer metadata, or unproved
+extent selects the ordinary path. Start with unfiltered, delete-free groups
+and ordinary full-chunk decoding. Filtered, delete-bearing, and page-index
+selective scans use their existing paths. [DuckDB coverage rule](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1239-L1279) · [DuckDB threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43)
+
+For each eligible group, compare one range GET for the entire span with
+the currently feasible decoder-demanded ranges. Charge extra bytes against
+both the provider cost model and the in-flight and retained memory budgets.
+The serial candidate selects whole-group read only when it saves an
+additional call over feasible unions. A single union wins a request-count
+tie because it covers the required bytes with the smallest span. The current
+candidate caps added bytes at 64 KiB and the fetched data for one group at
+1 MiB. It uses the footer bytes already observed by a serial open or an
+admitted footer lookahead to validate the data boundary. Keep a single buffer owner and the
+existing byte validation. Return the ordinary projection and preserve row
+order, multiplicity and file-absolute positions. Authorization denial and
+cancellation after dispatch follow the reader's normal error contract.
+[Implementation and qualification](02c-parquet-range-delivery.md#dense-row-group-experiment)
+
+#### Initial ds3 qualification
+
+The four gap and coverage combinations kept the same exact results and
+object traffic for the live Garage/Lakekeeper q35, q85, and six-column
+`LIMIT 1` queries. There were three matched samples per arm. A separate
+three-group signed fixture on ds3 exposed the intended layout. On that
+fixture, 32 KiB / 95% used 12 requests and 2,261,632 bytes versus 18
+requests and 2,224,720 bytes at the disabled baseline. At the same
+request count, 16 KiB / 90% fetched 24,600 additional bytes. The 32 KiB /
+90% arm had the same traffic as 32 KiB / 95%.
+
+Use 32 KiB / 95% as the dense-layout canary. Retain the built-in disabled
+defaults for deployment. The live workload did not establish request or
+latency gains. Stock PG19 passed the same object geometry, cancellation,
+held cursor, prepared execution, and reload checks. The local managed
+published arm kept the additional staged row and cut 27 range GETs to 13
+with identical body bytes on the controlled fixture. SF10 and workload
+coverage for choosing a deployment default remain open.
+[Qualification receipt](fixtures/parquet-group-policy-qualification.json)
+
 ## Shared decision and ownership
 
 The [kernel tile selector](02d-embedded-published-reader.md#physical-tile-selection)
