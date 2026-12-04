@@ -1,7 +1,7 @@
 # Reader performance review and replay handoff
 
-The current development baseline is `92249dfec0f` (#165). This handoff preserves
-the December 3–4 SF1 LAN observations, reconciles the original nine claims, and
+The rebuild checkpoint is `f3c874a965e` (#164). This handoff preserves the
+December 3–4 SF1 LAN observations, reconciles the original nine claims, and
 answers the [PR #139
 follow-up](https://github.com/anvai-labs/pgdatalake/pull/139#issuecomment-7395044278).
 The PostgreSQL planner owns SQL rewrites. The shared Rust reader owns authorized
@@ -50,6 +50,11 @@ overhead. [Storage-local growth
 receipts](../modules/fixtures/ds3-growth-arms-receipts.json) · [Matched signed
 DuckDB
 comparison](../21-cache-performance-plan.md#q35-wire-and-operator-comparison-with-duckdb)
+
+The historical serial LAN rerun took 63.34 s for q4 and 72.30 s for q28.
+The three-worker storage-local runs took about 477 s and 628 s. Host and
+worker width both varied. A contention experiment should hold the host,
+build, pin and layout fixed while varying concurrent clients.
 
 ### q35 attribution and follow-up
 
@@ -180,7 +185,7 @@ contract](../modules/08b-io-cost.md#published-scans)
 
 ### Signed SF1 loopback
 
-The release build at `92249dfec0f` and DuckDB 1.4.4 read the archived 24-table
+The rebuilt `f3c874a965e` release and DuckDB 1.4.4 read the archived 24-table
 Iceberg v2 fixture. Both used the same immutable Parquet objects and snapshot
 IDs. The PostgreSQL session used 64 MiB `work_mem`, one file-open slot, AUTO
 growth, and ordinary planner choices with aggregate pullup enabled. Reader
@@ -191,8 +196,8 @@ recorded separately. [Replay method](../modules/08c-tpcds-hotspots.md#measuremen
 
 PostgreSQL completed 32 of 34 statements under a 40-second cap. q17 and q28
 timed out. DuckDB completed all 34. On the 19 common completions with the
-same typed multiset, the single-run totals were 90.78 s and 11.89 s, and
-the median per-query PostgreSQL / DuckDB ratio was 4.60×. Compare this
+same typed multiset, the single-run totals were 87.45 s and 11.52 s, and
+the median per-query PostgreSQL / DuckDB ratio was 4.50×. Compare this
 fixture separately from the historical LAN globs and catalogs.
 
 The other 13 common completions matched native PostgreSQL heaps loaded from
@@ -201,8 +206,9 @@ both engines for q33, q35 and q85 and with DuckDB for the two FDW timeouts.
 The native comparisons qualify the completed FDW answers. Use the 19
 cross-engine matches as the denominator for the DuckDB timing comparison.
 
-The two canceled attempts each made about 44,800 recorded object requests.
-q17 transferred 1.42 GB and q28 transferred 0.59 GB before cancellation.
+The canceled q17 and q28 attempts made 46,725 and 43,999 recorded object
+requests respectively. q17 transferred 1.48 GB and q28 transferred 0.58 GB
+before cancellation.
 Their plans had three and four nested loops respectively and zero regular
 SubPlans. Use the earlier hash and exact-cardinality controls to diagnose
 which remote inputs repeat. Compare the native planner's alternatives at
@@ -212,20 +218,72 @@ controls](../modules/08c-tpcds-hotspots.md#controlled-physical-alternatives) ·
 
 | Query | Rows | PostgreSQL elapsed / object GET + HEAD | DuckDB elapsed / object GET + HEAD | Regular SubPlans in PostgreSQL |
 |---|---:|---:|---:|---:|
-| q33 | 79 | 0.355 s / 360 | 0.206 s / 233 | 0 |
-| q35 | 1, `16752.74` | 1.700 s / 975 | 0.072 s / 69 | 0 |
-| q85 | 100 | 0.427 s / 365 | 0.188 s / 230 | 0 |
+| q33 | 79 | 0.322 s / 360 | 0.180 s / 233 | 0 |
+| q35 | 1, `16752.74` | 1.572 s / 975 | 0.067 s / 69 | 0 |
+| q85 | 100 | 0.374 s / 365 | 0.166 s / 230 | 0 |
 
 With `agg_pullup=off`, a one-run diagnostic for each of q33 and q85 restored
 one regular SubPlan. The results and object operations matched the enabled
-arms, while elapsed was 7.28 s and 27.48 s respectively. Keep the existing
+arms, while elapsed was 7.26 s and 27.37 s respectively. Keep the existing
 matcher for these shapes. The long PostgreSQL times for q17/q28 and the
 remaining q35 request gap are higher priority.
 
 With AUTO and pin fixed, three pairs per query compared
-`parallel_small_ranges=off/on`. q35 medians were 1.563/1.554 s (ranges
-1.558–1.596/1.551–1.592 s). q31 medians were 9.750/9.744 s (ranges
-9.743–9.816/9.712–9.861 s). Each pair preserved the typed result and the
+`parallel_small_ranges=off/on`. q35 medians were 1.582/1.595 s (ranges
+1.568–1.612/1.575–1.611 s). q31 medians were 9.726/9.699 s (ranges
+9.694–9.736/9.686–9.778 s). Each pair preserved the typed result and the
 exact recorded object operations and bytes. The intervals overlap. Keep
 the default off and qualify a higher RTT profile separately. Evaluate
 budgeted growth as its own arm. [Current replay receipt](../modules/fixtures/tpcds-join-cardinality/develop-reader-rebaseline.json)
+
+### LAN restart after fixture shutdown
+
+The first UTF-8 LAN attempt was interrupted after an older TPC-DS sweep was found
+using the same catalog and store. The old sweep and the two historical local
+fixture postmasters were stopped. The rerun used the rebuilt `f3c874a965e`
+release package, one backend, 29 verified pins, UTF-8, 4 MiB `work_mem`, AUTO
+growth, and range overlap off for the cohort. The package passed all 13
+Lakehouse regression groups before the replay. This benchmark measures the
+published FDW. #164 has a separate managed staged-read contract and fixture.
+[Managed read contract](../15-staged-writes-and-caching.md)
+
+| Query | Partial contended attempt | Clean restart | Range GETs in each |
+|---|---:|---:|---:|
+| q33 | 43.39 s | 2.50 s | 199 |
+| q35 | 21.84 s | 4.56 s | 248 |
+| q85 | 38.25 s | 2.39 s | 186 |
+
+These recorded queries had identical typed results, HEADs, range and whole
+GETs, and object bytes. The attempts use different source SHAs and observed
+background workloads. The table quantifies why the contended timings were
+excluded. A code-level speedup claim requires a controlled comparison on
+one otherwise fixed setup.
+
+The clean cohort completed all 34 queries, including q85. Across the 33
+shared r4 statements, the sum of single-run times was 1,019.96 s versus
+1,149.51 s in r4. Logical object operations and bytes matched exactly on
+32 of 33. q22 added 12 range reads and 538,938 range bytes. The legacy
+ordered digest changed on q3, q30 and q34. Use the typed pinned native
+controls for those results. The clean LAN q17 and q28 finished in 24.74 s
+and 30.17 s. Their behavior depends on the fixture layout and the plan.
+[Per-query receipt](../modules/fixtures/tpcds-join-cardinality/develop-reader-rebaseline.json)
+
+The independent PyIceberg reader materialized the needed columns from the
+exact LAN pins into native PostgreSQL heaps. q30 matched the typed multiset
+exactly. q3 and q34 had the same rows and nonfloating values. The respective
+maximum `double precision` differences were 1.14 × 10⁻¹³ and 3.55 × 10⁻¹⁵.
+The FDW rerun reproduced each baseline digest. Keep q3 and q34 outside an
+exact-multiset timing cohort until it defines an explicit float comparison
+policy. The measured drift is consistent with different aggregation orders.
+
+| LAN overlap control | Complete pairs | Off median (range) | On median (range) |
+|---|---:|---:|---:|
+| q35 | 3 | 24.93 s (11.67–33.05 s) | 13.71 s (4.51–25.93 s) |
+| q31 | 2 | 79.42 s (68.43–90.41 s) | 46.92 s (34.49–59.36 s) |
+
+The completed comparisons preserved the typed multiset and exact logical I/O.
+One q31 `on` attempt hit a catalog connection error before the first range
+read. The receipt retains its partial metadata work. The q35 ranges overlap,
+and the two complete q31 pairs are exploratory. Keep overlap opt-in until a
+larger matched remote sample repeats a useful latency reduction and qualifies
+the concurrent buffer and cancellation budget.
