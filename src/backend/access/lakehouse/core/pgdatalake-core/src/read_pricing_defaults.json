@@ -27,7 +27,8 @@
         "region": "eastus",
         "storage_class": "hot",
         "route": "same-region-direct",
-        "variant": "adls-gen2-hns-lrs"
+        "variant": "adls-gen2-hns-lrs",
+        "storage_family": "azure_data_lake"
       },
       "effective_date": "2026-12-04",
       "source": "https://prices.azure.com/api/retail/prices",

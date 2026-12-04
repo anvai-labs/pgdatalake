@@ -135,7 +135,9 @@ reader follows the admitted endpoint binding.
 
 For cloud pricing, the host supplies the provider, region, tier, network route
 and relevant account variant from its verified deployment binding. The URI
-family must agree with this scope. A scheme identifies the API and leaves
+family must agree with this scope. Azure scopes also require `storage_family`
+set to `azure_blob` or `azure_data_lake`, because the Blob and DFS APIs can
+bill different units on the same account. A scheme identifies the API and leaves
 billing undetermined. A local proxy can still forward to a paid service.
 Unknown scopes or unmatched profiles keep the incumbent cloud policy with
 an unpriced result. For local disk or a verified no-charge emulator, use
@@ -151,6 +153,7 @@ object operations and body bytes for measurement and hypothetical replay.
 | Local disk or verified emulator | Latency and resource consumption. |
 
 [Azure transaction categories](https://learn.microsoft.com/en-us/azure/storage/blobs/map-rest-apis-transaction-categories) ·
+[Azure endpoint pricing](https://learn.microsoft.com/en-us/azure/storage/common/storage-plan-manage-costs#find-the-unit-price-for-each-meter) ·
 [Azure billing examples](https://learn.microsoft.com/en-us/azure/storage/blobs/blob-storage-estimate-costs) ·
 [Google Cloud operations and pricing](https://cloud.google.com/storage/pricing)
 
@@ -227,6 +230,8 @@ cloud `scope` to estimate what that workload would cost on the target.
 Price separate operation, retrieval and transfer charges under the service
 limits. A hypothetical quote can reuse measured operation counts and body
 bytes, provided the target's meter rules have classified that usage.
+Compare classified costs with the inclusive USD cap before rounding the
+reported amounts.
 The current reader qualifies S3-compatible and local file transports.
 Azure and GCS URI recognition and prices are available to adapters that
 supply their own qualified transport and metering.

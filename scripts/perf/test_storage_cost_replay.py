@@ -1,3 +1,4 @@
+from decimal import Decimal
 import unittest
 
 from storage_cost_replay import replay, storage_family
@@ -58,6 +59,7 @@ class StorageCostReplayTest(unittest.TestCase):
             {"read": 30, "other": 5},
             {"read": 10, "other": 5, "list_create_container": 3},
         )
+        receipt["scope"]["storage_family"] = "azure_blob"
         catalog = self.catalog(
             receipt,
             read=(10_000, 0.04),
@@ -91,6 +93,25 @@ class StorageCostReplayTest(unittest.TestCase):
         self.assertEqual(result["choice"]["candidate"]["name"], "baseline")
         self.assertAlmostEqual(result["estimates"]["candidate"]["api_usd"], 0.000017)
         self.assertAlmostEqual(result["estimates"]["candidate"]["retrieval_usd"], 0.002)
+
+    def test_adls_tariff_applies_to_dfs_endpoint(self):
+        receipt = self.receipt("azure_blob", {"read": 10_000}, {"iterative_read": 10_000})
+        receipt["scope"].update(
+            region="eastus", storage_class="hot", route="same-region-direct",
+            variant="adls-gen2-hns-lrs", storage_family="azure_data_lake",
+        )
+        receipt["location"] = "abfss://files@account.dfs.core.windows.net/table"
+        self.assertEqual(replay(receipt)["estimates"]["baseline"]["api_usd"], 0.0052)
+        receipt["location"] = "wasbs://files@account.blob.core.windows.net/table"
+        wrong_api = replay(receipt)
+        self.assertIsNone(wrong_api["estimates"]["baseline"])
+        self.assertIsNone(wrong_api["choice"])
+        receipt.pop("location")
+        self.assertEqual(replay(receipt)["estimates"]["candidate"]["api_usd"], 0.065)
+        receipt["scope"].pop("storage_family")
+        catalog = self.catalog(receipt, read=(10_000, 0.0052))
+        with self.assertRaisesRegex(ValueError, "storage family"):
+            replay(receipt, catalog)
 
     def test_local_uses_latency_and_enforces_memory_with_no_tariffs(self):
         receipt = self.receipt("local", {}, {})
@@ -126,6 +147,19 @@ class StorageCostReplayTest(unittest.TestCase):
         self.assertIsNone(replay(receipt, catalog)["estimates"]["candidate"])
         candidate["billable_usage"] = {}
         self.assertEqual(replay(receipt, catalog)["estimates"]["candidate"]["api_usd"], 0)
+
+    def test_decimal_cost_cap_includes_equal_quote(self):
+        receipt = self.receipt("aws_s3", {"read": 2}, {"read": 1})
+        catalog = self.catalog(receipt, read=(1000, 0.0004))
+        receipt["max_usd"] = 0.0000004
+        result = replay(receipt, catalog)
+        self.assertEqual(result["choice"]["candidate"]["name"], "candidate")
+        self.assertEqual(result["choice"]["candidate"]["cost_per_execution"], receipt["max_usd"])
+        receipt["max_usd"] = Decimal("0.00000039999999999999999")
+        self.assertIsNone(replay(receipt, catalog)["choice"])
+        receipt["max_usd"] = 0.0000004
+        receipt["observations"][1]["billable_usage"]["read"] = 2
+        self.assertIsNone(replay(receipt, catalog)["choice"])
 
     def test_uri_family_replay_for_locally_verified_emulator(self):
         names = {

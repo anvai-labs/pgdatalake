@@ -170,6 +170,25 @@ class ReadPolicyPreferenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "combined GET/HEAD"):
             s3_cost_usd(S3Usage(get_head_attempts=1, head_attempts=1), S3Tariff())
 
+    def test_api_replay_caps_exact_cost_and_retained_memory(self):
+        observation = {"seconds": 10, "body_bytes": 1000, "peak_retained_bytes": 64,
+                       "billable_usage": {"get_attempts": 1}}
+        document = {
+            "baseline": "baseline",
+            "tariff": {"get_head_usd_per_1000": .0004},
+            "max_api_usd": .0000004,
+            "max_peak_retained_bytes": 64,
+            "observations": [
+                observation | {"name": "baseline"},
+                observation | {"name": "faster", "seconds": 1, "peak_retained_bytes": 128},
+            ],
+        }
+        result = replay(document)
+        self.assertEqual(result["choice"]["candidate"]["name"], "baseline")
+        self.assertEqual(result["choice"]["candidate"]["cost_per_execution"], .0000004)
+        document["max_api_usd"] = .00000039
+        self.assertIsNone(replay(document)["choice"])
+
     def test_unpriced_usage_and_invalid_amortization_fail(self):
         self.assertEqual(s3_cost_usd(S3Usage(), S3Tariff()), 0)
         self.assertEqual(s3_cost_usd(S3Usage(put_attempts=1), S3Tariff(put_usd_per_1000=0)), 0)

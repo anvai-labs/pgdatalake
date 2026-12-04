@@ -15,7 +15,7 @@ const BUILTIN_CATALOG: &[u8] = include_bytes!("read_pricing_defaults.json");
 
 /// The protocol family visible in an admitted object locator. This identifies
 /// available routing adapters without attesting a cloud account or tariff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageFamily {
     S3Compatible,
@@ -109,6 +109,10 @@ pub struct PricingScope {
     /// For example Azure account kind and redundancy or GCS namespace mode.
     #[serde(default)]
     pub variant: String,
+    /// Required for Azure because the Blob and Data Lake endpoints bill
+    /// different operation units even for the same account and tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_family: Option<StorageFamily>,
 }
 
 impl PricingScope {
@@ -122,6 +126,11 @@ impl PricingScope {
             ]
             .iter()
             .all(|value| !value.trim().is_empty())
+            && self
+                .storage_family
+                .map_or(self.provider != StorageProvider::AzureBlob, |family| {
+                    family.accepts(self.provider)
+                })
     }
 }
 
@@ -346,7 +355,11 @@ impl PriceCatalog {
         let family = StorageFamily::from_location(location);
         match (verification, usage) {
             (Some(VerifiedPricing::Cloud(scope)), Some(usage))
-                if scope.provider != StorageProvider::Local && family.accepts(scope.provider) =>
+                if scope.provider != StorageProvider::Local
+                    && family.accepts(scope.provider)
+                    && scope
+                        .storage_family
+                        .is_none_or(|expected| family == expected) =>
             {
                 self.quote(scope, usage)
             }
@@ -469,6 +482,8 @@ mod tests {
             storage_class: "tier".into(),
             route: "route".into(),
             variant: "variant".into(),
+            storage_family: (provider == StorageProvider::AzureBlob)
+                .then_some(StorageFamily::AzureBlob),
         }
     }
 
@@ -596,6 +611,7 @@ mod tests {
             storage_class: "standard".into(),
             route: "same-region-gateway".into(),
             variant: "general-purpose".into(),
+            storage_family: None,
         };
         let aws_usage = BTreeMap::from([
             (StorageMeter::List, 1000),
@@ -657,6 +673,7 @@ mod tests {
             storage_class: "standard".into(),
             route: "same-location".into(),
             variant: "hierarchical-namespace".into(),
+            storage_family: None,
         };
         assert_eq!(
             configured.quote_location(
@@ -682,6 +699,7 @@ mod tests {
             storage_class: "hot".into(),
             route: "same-region-direct".into(),
             variant: "adls-gen2-hns-lrs".into(),
+            storage_family: Some(StorageFamily::AzureDataLake),
         };
         assert_eq!(
             catalog.quote_location(
@@ -695,6 +713,14 @@ mod tests {
                 retrieval_usd: 0.0,
                 transfer_usd: 0.0
             }
+        );
+        assert_eq!(
+            catalog.quote_location(
+                "wasbs://files@account.blob.core.windows.net/table",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::from([(StorageMeter::Read, 10_000)]))
+            ),
+            PriceQuote::Unpriced
         );
         assert_eq!(
             catalog.quote_location(

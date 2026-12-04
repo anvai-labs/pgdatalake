@@ -3,12 +3,11 @@
 import argparse
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
-from fractions import Fraction
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from read_policy_preference import Candidate, USD, select_policy
+from read_policy_preference import Candidate, USD, exact_usd, select_policy
 
 # These are metered operations or bytes after provider-specific classification.
 REQUEST_METERS = {
@@ -24,7 +23,7 @@ REQUEST_METERS = {
     "gcs": {"class_a", "class_b", "class_c", "class_d"},
 }
 DATA_METERS = {"transfer_bytes", "retrieval_bytes"}
-SCOPE_KEYS = ("provider", "region", "storage_class", "route", "variant")
+SCOPE_KEYS = ("provider", "region", "storage_class", "route", "variant", "storage_family")
 BUILTIN_CATALOG = (
     Path(__file__).resolve().parents[2]
     / "src/backend/access/lakehouse/core/pgdatalake-core/src/read_pricing_defaults.json"
@@ -67,7 +66,7 @@ def storage_family(location):
 def scope_key(scope):
     if set(scope) - set(SCOPE_KEYS):
         raise ValueError("unsupported pricing scope field")
-    return tuple(scope.get(key, "") for key in SCOPE_KEYS)
+    return tuple(scope.get(key) for key in SCOPE_KEYS)
 
 
 def load_catalog(document):
@@ -81,9 +80,13 @@ def load_catalog(document):
         provider = key[0]
         if provider not in REQUEST_METERS or profile["currency"] != "USD":
             raise ValueError("unsupported provider or currency")
-        identity = (*key, profile["effective_date"], profile["source"])
+        identity = (*key[:-1], profile["effective_date"], profile["source"])
         if not all(isinstance(value, str) and value.strip() for value in identity):
             raise ValueError("incomplete pricing profile")
+        family = key[-1]
+        if ((family is None and provider == "azure_blob")
+                or (family is not None and FAMILY_PROVIDERS.get(family) != provider)):
+            raise ValueError("invalid storage family for pricing profile")
         if key in profiles or not profile["rates"]:
             raise ValueError("duplicate or empty pricing profile")
         rates = {}
@@ -91,21 +94,14 @@ def load_catalog(document):
             if meter not in REQUEST_METERS[provider] | DATA_METERS:
                 raise ValueError(f"unsupported {provider} meter: {meter}")
             units = price["units"]
-            if type(price["usd"]) not in (int, float):
-                raise ValueError(f"invalid USD rate for {meter}")
-            value = Decimal(str(price["usd"]))
-            if (
-                type(units) is not int
-                or units <= 0
-                or not value.is_finite()
-                or value < 0
-            ):
+            if type(units) is not int or units <= 0:
                 raise ValueError(f"invalid price for {meter}")
-            rates[meter] = Fraction(value) / units
+            rates[meter] = exact_usd(price["usd"], f"rate for {meter}") / units
         profiles[key] = {
             "rates": rates,
             "provenance": {
-                "scope": dict(zip(SCOPE_KEYS, key, strict=True)),
+                "scope": {name: value for name, value in zip(SCOPE_KEYS, key, strict=True)
+                          if value is not None},
                 "revision": document["revision"],
                 "source": profile["source"],
                 "effective_date": profile["effective_date"],
@@ -132,7 +128,7 @@ def quote(usage, rates):
 
 def replay(receipt, catalog=None):
     """Minimize priced cloud work, or latency for local disk."""
-    builtin = json.loads(BUILTIN_CATALOG.read_text())
+    builtin = json.loads(BUILTIN_CATALOG.read_text(), parse_float=Decimal)
     profiles = load_catalog(builtin)
     if catalog is not None:
         profiles.update(load_catalog(catalog))
@@ -169,7 +165,12 @@ def replay(receipt, catalog=None):
             DATA_METERS if not latency_only else set()
         )
     profile = profiles.get(key) if not latency_only else None
+    if family is not None and key[-1] is not None and family != key[-1]:
+        profile = None
     rates = profile["rates"] if profile is not None else None
+    max_usd = receipt.get("max_usd")
+    if max_usd is not None:
+        max_usd = exact_usd(max_usd, "cap")
     estimates, candidates = {}, []
     baseline = receipt["baseline"]
     for event in receipt["observations"]:
@@ -212,7 +213,7 @@ def replay(receipt, catalog=None):
             baseline=baseline,
             preference=1 if latency_only else -1,
             max_latency_seconds=receipt.get("max_latency_seconds"),
-            max_cost_per_execution=receipt.get("max_usd"),
+            max_cost_per_execution=max_usd,
             max_body_bytes=receipt.get("max_body_bytes"),
             max_peak_retained_bytes=receipt.get("max_peak_retained_bytes"),
         )
@@ -221,6 +222,7 @@ def replay(receipt, catalog=None):
             choice["candidate"]["cost_per_execution"] = float(
                 choice["candidate"]["cost_per_execution"]
             )
+            choice["candidate"]["latency_seconds"] = float(choice["candidate"]["latency_seconds"])
     return {
         "provider": "emulator" if emulator else provider,
         "storage_family": family,
@@ -239,11 +241,11 @@ def main():
     args = parser.parse_args()
     try:
         catalog = (
-            json.loads(args.pricing_catalog.read_text())
+            json.loads(args.pricing_catalog.read_text(), parse_float=Decimal)
             if args.pricing_catalog
             else None
         )
-        result = replay(json.loads(args.receipt.read_text()), catalog)
+        result = replay(json.loads(args.receipt.read_text(), parse_float=Decimal), catalog)
         print(json.dumps(result, indent=2, allow_nan=False))
     except (InvalidOperation, KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"invalid storage cost receipt: {error}\n")

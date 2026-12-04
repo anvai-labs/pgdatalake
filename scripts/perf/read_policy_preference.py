@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from numbers import Real
 
@@ -29,7 +30,7 @@ class Decision:
 
 
 def _number(value, label, *, minimum=0):
-    if isinstance(value, bool) or not isinstance(value, Real):
+    if isinstance(value, bool) or not isinstance(value, (Real, Decimal)):
         raise ValueError(f"{label} must be numeric")
     try:
         finite = math.isfinite(value)
@@ -45,6 +46,11 @@ def _fraction(value):
     if hasattr(value, "as_integer_ratio"):
         return Fraction(*value.as_integer_ratio())
     return Fraction(float(value))
+
+
+def exact_usd(value, label):
+    """Keep a monetary input in its decimal domain until reporting."""
+    return Fraction(str(_number(value, label)))
 
 
 def _count(value, label):
@@ -156,12 +162,14 @@ def select_policy(candidates, *, baseline, preference, max_latency_seconds=None,
 
     chosen = min(frontier, key=rank)
     cost_ratio = (
-        _number(chosen.cost_per_execution / reference.cost_per_execution,
+        _number(_fraction(chosen.cost_per_execution) / _fraction(reference.cost_per_execution),
                 f"{chosen.name} cost ratio")
         if reference.cost_per_execution else None
     )
-    latency_ratio = _number(chosen.latency_seconds / reference.latency_seconds,
-                            f"{chosen.name} latency ratio")
+    latency_ratio = _number(
+        _fraction(chosen.latency_seconds) / _fraction(reference.latency_seconds),
+        f"{chosen.name} latency ratio",
+    )
     score = None if cost_factor is None else float(weighted_score(chosen))
     return Decision(chosen, None if cost_ratio is None else float(cost_ratio),
                     float(latency_ratio), score)
@@ -219,15 +227,14 @@ def s3_cost_breakdown(usage, tariff):
                 raise ValueError(f"missing tariff {rate_name} for {quantity_name}")
             charges[quantity_name] = 0
             continue
-        charges[quantity_name] = _number(
-            (quantity / divisor) * _number(rate, rate_name), f"{quantity_name} cost"
-        )
+        charge = Fraction(quantity, divisor) * exact_usd(rate, rate_name)
+        charges[quantity_name] = _number(charge, f"{quantity_name} cost")
     return charges
 
 
 def s3_cost_usd(usage, tariff):
     """Return the estimated USD charge for the supported usage classes."""
-    return _number(sum(s3_cost_breakdown(usage, tariff).values()), "S3 cost in USD")
+    return float(_number(sum(s3_cost_breakdown(usage, tariff).values()), "S3 cost in USD"))
 
 
 def amortized_cost_usd_per_execution(*, read_usd_per_execution, rewrite_usd, expected_reads):
