@@ -209,6 +209,21 @@ assign_read_coalescing(bool enabled, void *extra)
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
 }
 
+static int	parquet_range_gap_bytes = 0;
+static int	parquet_whole_group_threshold_bps = 10000;
+
+static void
+assign_parquet_range_gap(int bytes, void *extra)
+{
+	pg_datalake_core_group_gap_set(bytes);
+}
+
+static void
+assign_parquet_whole_group_threshold(int bps, void *extra)
+{
+	pg_datalake_core_group_threshold_set(bps);
+}
+
 static void
 assign_skip_file_head(bool enabled, void *extra)
 {
@@ -314,6 +329,14 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_skip_file_head, NULL);
+	DefineCustomIntVariable("lakehouse.parquet_range_gap_bytes",
+							"Maximum extra bytes between demanded Parquet ranges in a continued row group.",
+							NULL, &parquet_range_gap_bytes, 0, 0, 64 * 1024,
+							PGC_SUSET, 0, NULL, assign_parquet_range_gap, NULL);
+	DefineCustomIntVariable("lakehouse.parquet_whole_group_threshold_bps",
+							"Allow whole row-group reads above this compressed-byte coverage in basis points.",
+							NULL, &parquet_whole_group_threshold_bps, 10000, 0, 10000,
+							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
 	lakehouse_file_open_guc_init();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",

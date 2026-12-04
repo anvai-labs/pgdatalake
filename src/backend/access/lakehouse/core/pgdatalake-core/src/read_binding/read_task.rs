@@ -4,7 +4,8 @@ use super::{BoundSnapshotPlan, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 use crate::parquet::{
-    IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, ScopedFieldMode, ScopedFields,
+    GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, ScopedFieldMode,
+    ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
@@ -63,6 +64,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) interrupt: Option<ReadInterruptProbe>,
     pub(crate) cancellation: Option<&'a ReadCancellation>,
     pub(crate) coalescing: bool,
+    pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) window_growth: ReadWindowGrowth,
     pub(crate) join_predicate: Option<&'a ScanPredicate>,
@@ -384,6 +386,11 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
         ReadWindowGrowth::Off
     });
     io.read_coalescing = interruptible && options.coalescing;
+    io.group_read_policy = if interruptible {
+        options.group_read_policy
+    } else {
+        GroupReadPolicy::default()
+    };
     io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
     io
 }

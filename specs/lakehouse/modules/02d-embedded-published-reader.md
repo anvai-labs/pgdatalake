@@ -517,6 +517,11 @@ each sample. [Versioned benchmark receipt](fixtures/file-open-benchmark.json) ·
 | `lakehouse.file_open_concurrency` | Requested width for a scoped scan. PostgreSQL instance, database and role defaults apply. `SET` overrides the session and `SET LOCAL` overrides the current transaction. | 1, allowed 1–32 |
 | `lakehouse.file_open_server_limit` | Hard aggregate for simultaneous PostgreSQL data-file opens across all databases, logins, FDW servers and managed tables in one postmaster. Preload `lakehouse` on the fork or `anvai_lake_fdw` on stock PG19 and restart to set a custom limit. With dynamic loading PostgreSQL enforces the built-in limit. | 4, configurable at startup from 1–1024 |
 
+The opt-in [whole-group coverage threshold](02e-read-window-policy.md#deployment-threshold)
+is sampled at stream open. An embedded deployment passes it in the same
+reader profile for every stream. Per-open byte admission still determines
+whether a whole-group read fits.
+
 A service role can request a wider scan and use idle capacity. For a connection pool,
 put `SET LOCAL lakehouse.file_open_concurrency = 8` and the query in the same
 transaction. The sampled width, eligible files in the current tile and available
