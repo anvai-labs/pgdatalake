@@ -173,10 +173,11 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	tupdesc = RelationGetDescr(pgrel);
 
 	/*
-	 * Staged-mode tables open no scan session (delta-only scan: own staged
-	 * writes + unpublished segments, filtered locally), so a pushed predicate
-	 * could never be applied and the EXPLAIN line would be false. Keep them
-	 * on the plain SeqScan.
+	 * Staged-mode tables install their scan session on demand at the first
+	 * row (published base + unpublished delta, #149), so at plan time there
+	 * is no session to carry a pushed predicate and the EXPLAIN line would be
+	 * false. Keep them on the plain SeqScan; pushdown for the installed base
+	 * is a separate optimisation.
 	 */
 	if (lakehouse_rel_is_staged_write_mode(pgrel))
 	{

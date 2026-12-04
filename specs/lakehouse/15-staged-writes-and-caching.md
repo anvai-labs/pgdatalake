@@ -230,6 +230,36 @@ order, tombstones applying from all three. Because tombstones are
 identity must be snapshot-scoped), the scan pins its snapshot exactly as
 today; delta merges are append-only and cannot disturb file identity.
 
+**Implementation (2026-12-04, #149).** A staged scan — a table-level
+`WITH (write_mode='staged')` or the session GUC — installs its view at the first
+row: `install_staged_read` reads, under the scan's REGISTERED snapshot (the
+managed cut's precedent — in READ COMMITTED a fresh snapshot taken at the first
+row would break cursor semantics and per-statement cross-table consistency),
+the newest snapshot the ledger shows as published for the relation
+(`max(published_snapshot_id)` over `lakehouse_delta_segments WHERE published AND
+authority_id IS NULL` — legacy publishes only, the publisher's own filter) and
+the unpublished delta payloads, then opens the read session pinned to that
+snapshot (served first, then the own-writes overlay, then the delta). The base is
+the LEDGER's newest published snapshot, not the catalog's current one:
+`publish_staged_core` commits the catalog snapshot and flips the ledger rows in
+one transaction, so a reader whose PostgreSQL snapshot predates the flip but
+whose catalog contact sees the new snapshot would read those rows twice, and the
+reverse interleaving would hide them from both halves; one snapshot deciding both
+makes the view exactly consistent for append-only publishes. Until anything is
+published there is no catalog contact at all (delta-only, as the R2 bypass had
+it); an explicit `snapshot_id` pin is honored as-is and the delta is skipped for
+that scan. Until this landed a staged scan was delta-only, so a table read as
+EMPTY from the moment its segments were published (ds3 pilot,
+`usage_events_mirror`: 0 rows with the parquet in the catalog). Known limit: the
+ledger records only segment publishes, so a direct-mode COW rewrite on the same
+relation advances the catalog past the ledger's newest id and a staged reader
+stays on the ledger base until the next publish — mixed COW + staged writes on
+one relation are not a supported shape. Re-pointing a table's identity with
+`attach_table` after a publish makes every staged read fail loudly (the pinned
+snapshot is absent from the new remote table) instead of the old silent 0 rows.
+`ANALYZE` installs the same view before counting, so `reltuples` is base + delta.
+Pinned by `fixtures/staged-read-check.sh` against the live stack.
+
 FDW external tables are unaffected (they never write).
 
 ### 3.5 What may be staged (scoping decision D2 — the rigor cross-check)
