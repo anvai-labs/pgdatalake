@@ -43,6 +43,16 @@ class PinnedReceiptTest(unittest.TestCase):
         self.assertEqual(record["p50"], 3)
         self.assertNotEqual(result_digest([(date(2001, 1, 2),)]), result_digest([("2001-01-02",)]))
 
+    def test_digest_rejects_json_values_that_overlap_scalar_tags(self):
+        for value in ({"date": "2001-01-02"}, {"numeric": "3"}, [1, 2]):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "Unsupported result type"):
+                result_digest([(value,)])
+
+    def test_digest_rejects_mapping_rows_and_runs_on_positional_rows(self):
+        with self.assertRaisesRegex(TypeError, "Expected a row sequence"):
+            result_digest([{"score": 10}])
+        self.assertEqual(result_digest([[10, None]]), result_digest([(10, None)]))
+
     def test_sweep_withholds_timing_when_multiplicities_change(self):
         record = {"status": "ok", "digest": None, "runs": [
             {"digest": result_digest(rows)[1], "wall_s": 1}

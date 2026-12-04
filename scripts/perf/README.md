@@ -204,8 +204,10 @@ The receipt's `sha256-sorted-row-json-v1` digest uses the same
 function for every comparison engine and compare the same SQL and table
 pins. Row order and insignificant decimal scale do not change the digest.
 Duplicate counts, NULLs, date values and numeric types participate in the
-comparison. If differing rows fall inside a LIMIT because its ordering has
-ties, resolve the SQL comparison first. Comparisons across SQL numeric
+comparison. Decoded objects and arrays fail as unsupported input. Compare
+the selected SQL types when a driver maps different types to the same scalar.
+If differing rows fall inside a LIMIT because its ordering has ties, resolve
+the SQL comparison first. Comparisons across SQL numeric
 types require explicit, equivalent casts in all arms.
 
 When repeated samples disagree, the worker retains each sample and marks
