@@ -1065,13 +1065,22 @@ typedef struct LakehouseRelOptions
 	int32		vl_len_;		/* varlena header */
 	StdRdOptions std;			/* standard prefix core reads safely */
 	int32		blob_len;		/* bytes of identity blob following */
-	char		blob[FLEXIBLE_ARRAY_MEMBER];	/* "table\0endpoint\0warehouse\0s3_endpoint\0" */
+
+	/*
+	 * NUL-terminated slots in lakehouse_relopt_keys order, one slot per key
+	 * (empty slot = unset): "table\0endpoint\0warehouse\0s3_endpoint\0"
+	 * "write_mode\0auto_publish\0". Never persisted as this blob — rebuilt
+	 * from the pg_class.reloptions text[] at every relcache load, so a
+	 * shorter blob only exists inside a pre-1.30 binary.
+	 */
+	char		blob[FLEXIBLE_ARRAY_MEMBER];
 } LakehouseRelOptions;
 
 static const char *lakehouse_relopt_keys[] = {
 	"table", "endpoint", "warehouse", "s3_endpoint", "write_mode",
+	"auto_publish",
 };
-#define LAKEHOUSE_NUM_RELOPTS 5
+#define LAKEHOUSE_NUM_RELOPTS 6
 
 /*
  * credentials (token, s3_access_key, s3_secret_key) are deliberately NOT
@@ -1132,9 +1141,26 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						 errmsg("lakehouse: unrecognized option \"%s\"", key),
 						 errhint("Known options: table, endpoint, warehouse, "
-								 "s3_endpoint, write_mode (credentials come "
-								 "from the attach row or secure settings, "
-								 "never table options).")));
+								 "s3_endpoint, write_mode, auto_publish "
+								 "(credentials come from the attach row or "
+								 "secure settings, never table options).")));
+
+			/*
+			 * auto_publish's value is validated here, at SET time, so a typo
+			 * fails the DDL instead of surfacing as a decode error on the
+			 * first scan of an already-created table (write_mode's lazy
+			 * precedent predates this and stays as is). An empty value means
+			 * "unset" and is fine.
+			 */
+			if (known && validate && strcmp(key, "auto_publish") == 0 &&
+				val[0] != '\0' &&
+				strcmp(val, "on") != 0 && strcmp(val, "off") != 0 &&
+				strcmp(val, "true") != 0 && strcmp(val, "false") != 0 &&
+				strcmp(val, "1") != 0 && strcmp(val, "0") != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("lakehouse: invalid auto_publish \"%s\" (on|off)",
+								val)));
 		}
 	}
 
@@ -1275,10 +1301,26 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 											start)));
 					}
 					break;
+				case 5:			/* auto_publish: bool, not a char* field */
+					if (p > start)
+					{
+						if (strcmp(start, "on") == 0 || strcmp(start, "true") == 0 ||
+							strcmp(start, "1") == 0)
+							opts->auto_publish = true;
+						else if (strcmp(start, "off") == 0 || strcmp(start, "false") == 0 ||
+								 strcmp(start, "0") == 0)
+							opts->auto_publish = false;
+						else
+							ereport(ERROR,
+									(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+									 errmsg("invalid auto_publish \"%s\" (on|off)",
+											start)));
+					}
+					break;
 				default:
 					break;
 			}
-			if (p > start && i != 4)
+			if (p > start && i < 4)
 				*field = pnstrdup(start, p - start);
 			p++;				/* skip the NUL */
 		}
@@ -1300,6 +1342,83 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 			opts->namespace = pstrdup("");
 	}
 	return opts->table != NULL;
+}
+
+/*
+ * Publisher scope (spec 15 §4.1): may the background worker drain this
+ * relation's unpublished legacy segments on its own cycle? Only an explicit
+ * WITH (auto_publish = on) says yes — nothing is handed to the worker by
+ * default. A relid with no lakehouse relation in this database (segments
+ * restored from a dump of another database) or without the option is out of
+ * scope. The manual lakehouse.publish_staged(relid) / publish_table paths
+ * never ask: an explicit call is explicit intent.
+ */
+bool
+lakehouse_publisher_scoped(Oid relid)
+{
+	volatile Relation rel = NULL;
+	volatile bool scoped = false;
+
+	if (!OidIsValid(relid))
+		return false;
+
+	/*
+	 * The OPEN sits inside the PG_TRY on purpose. Relcache load runs
+	 * lakehouse_relation_reloptions with validate = false, but two of its
+	 * checks are not gated on that — an unrecognized key, or endpoint/
+	 * warehouse/s3_endpoint without "table" — so a damaged
+	 * pg_class.reloptions throws inside try_relation_open itself. With the
+	 * open outside the guard that ERROR landed in the worker's outer CATCH
+	 * and aborted the whole discovery every cycle for EVERY table
+	 * (review-reproduced), which is the wedge this predicate exists to
+	 * prevent: base discovery never opened relations, so a bad table failed
+	 * per table inside publish_staged_core and the rest still published.
+	 *
+	 * The relam check comes first: a non-lakehouse relation's rd_options (a
+	 * heap's StdRdOptions) is not a LakehouseRelOptions blob, and the
+	 * decode's size check must never read a blob_len past that struct.
+	 *
+	 * Read the FLAG, not decode's return value: it reports whether the
+	 * identity "table" slot is set, and an attached table (identity from
+	 * lakehouse.attach_table) legitimately carries only auto_publish. Zero
+	 * the struct first — decode returns early without touching it for a
+	 * relation with no options or a legacy blob.
+	 *
+	 * Both `rel` and `scoped` are volatile: assigned in the TRY, read after a
+	 * CATCH, across a longjmp. A lock taken by a relation_open that then
+	 * errored before the entry existed is owned by the resource owner and
+	 * leaves with the discovery transaction.
+	 */
+	PG_TRY();
+	{
+		rel = try_relation_open(relid, AccessShareLock);
+		if (rel != NULL && rel->rd_rel->relam == lakehouse_am_oid() &&
+			rel->rd_options != NULL)
+		{
+			LakehouseOptions opts;
+
+			memset(&opts, 0, sizeof(opts));
+			decode_lakehouse_reloptions(rel, &opts);
+			scoped = opts.auto_publish;
+		}
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		if (rel != NULL)
+		{
+			/* opened, then the decode failed: give the lock back now */
+			table_close((Relation) rel, AccessShareLock);
+			rel = NULL;
+		}
+		ereport(LOG,
+				(errmsg("lakehouse publisher: ignoring table %u: its lakehouse options cannot be loaded or decoded",
+						(unsigned) relid)));
+	}
+	PG_END_TRY();
+	if (rel != NULL)
+		table_close((Relation) rel, AccessShareLock);
+	return scoped;
 }
 
 /* A read must not create transaction-local write state. */

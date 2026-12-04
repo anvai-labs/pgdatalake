@@ -14,3 +14,32 @@ SELECT count(*) >= 1 AS publisher_running
 SHOW lakehouse.publisher_enabled;
 SHOW lakehouse.publish_database;
 SET lakehouse.publisher_enabled = false;
+
+-- Publisher scope (spec 15 §4.1, extension 1.30): the worker drains ONLY the
+-- tables that opted in with WITH (auto_publish = on); nothing is handed to it
+-- by default (the ds3 pilot flushed dump-restored fixture tables on its first
+-- cycle). table_auto_publish() IS the discovery predicate, so these pin the
+-- scope without waiting on a publish cycle. Manual publish_staged never asks.
+CREATE TABLE pub_scope_in (id bigint) USING lakehouse WITH (auto_publish = 'on');
+CREATE TABLE pub_scope_out (id bigint) USING lakehouse;
+SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass) AS opted_in,
+       lakehouse.table_auto_publish('pub_scope_out'::regclass) AS default_out,
+       lakehouse.table_auto_publish(NULL::regclass) AS null_target;
+-- a non-lakehouse relation is out of scope even though it has reloptions
+CREATE TEMP TABLE pub_scope_heap (id bigint) WITH (fillfactor = 80);
+SELECT lakehouse.table_auto_publish('pub_scope_heap'::regclass) AS heap_out_of_scope;
+-- the value is validated at SET time, not on first decode
+CREATE TABLE pub_scope_bad (id bigint) USING lakehouse WITH (auto_publish = 'yes');
+ALTER TABLE pub_scope_in SET (auto_publish = 'maybe');
+-- spelling variants decode to the same flag
+ALTER TABLE pub_scope_in SET (auto_publish = 'off');
+SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass) AS off_word;
+ALTER TABLE pub_scope_in SET (auto_publish = 'false');
+SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass) AS false_word;
+ALTER TABLE pub_scope_in SET (auto_publish = '1');
+SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass) AS one;
+ALTER TABLE pub_scope_in RESET (auto_publish);
+SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass) AS reset_unsets;
+-- the option is a lakehouse key: a heap table's reloptions reject it
+CREATE TABLE pub_scope_heap2 (id bigint) WITH (auto_publish = 'on');
+DROP TABLE pub_scope_in, pub_scope_out;

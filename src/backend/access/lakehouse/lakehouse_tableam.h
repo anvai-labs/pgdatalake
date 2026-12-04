@@ -29,6 +29,9 @@ extern int	lakehouse_publish_max_lag;
 extern bool lakehouse_publisher_enabled;
 extern char *lakehouse_publish_database;
 
+/* publisher scope: true only for a lakehouse relation WITH (auto_publish = on) */
+extern bool lakehouse_publisher_scoped(Oid relid);
+
 /*
  * LakehouseWriteEntry — per-transaction per-relation write state.
  *

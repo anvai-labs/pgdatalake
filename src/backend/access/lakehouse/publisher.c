@@ -160,7 +160,17 @@ lakehouse_publisher_main(Datum main_arg)
 		int			rc;
 		int			ret;
 		int			nrels = 0;
-		Oid		   *relids = NULL;
+
+		/*
+		 * relids lives in TopMemoryContext so it survives the discovery
+		 * transaction's commit; it is pfree'd at the end of every cycle (and
+		 * on the discovery failure path) — before the scope filter, nothing
+		 * was ever freed, and with the filter every non-opted or orphan relid
+		 * with unpublished legacy segments is rediscovered on every cycle
+		 * forever, so the leak became the silent default steady state.
+		 * volatile: assigned in the TRY, read in the CATCH.
+		 */
+		Oid		   *volatile relids = NULL;
 
 		/* one transaction per CYCLE: discover + publish + flip */
 		SetCurrentStatementStartTimestamp();
@@ -195,6 +205,27 @@ lakehouse_publisher_main(Datum main_arg)
 						nrels++;
 				}
 				MemoryContextSwitchTo(sc);
+
+				/*
+				 * Scope (spec 15 §4.1): only a table that opted in with WITH
+				 * (auto_publish = on) is drained by the worker. Nothing is
+				 * handed over by default — the ds3 pilot flushed
+				 * dump-restored fixture tables (27-column, 456k rows) on the
+				 * first cycle because every relid with unpublished legacy
+				 * segments qualified. Manual publish_staged(relid) is
+				 * explicit intent and never consults this. The check opens
+				 * relations and decodes options, so it runs back in the
+				 * TRANSACTION context (the array above is already in
+				 * TopMemoryContext) and compacts in place.
+				 */
+				{
+					int			k = 0;
+
+					for (int i = 0; i < nrels; i++)
+						if (lakehouse_publisher_scoped(relids[i]))
+							relids[k++] = relids[i];
+					nrels = k;
+				}
 			}
 		}
 		PG_CATCH();
@@ -204,6 +235,11 @@ lakehouse_publisher_main(Datum main_arg)
 			SPI_finish();
 			PopActiveSnapshot();
 			AbortCurrentTransaction();
+			if (relids != NULL)
+			{
+				pfree(relids);
+				relids = NULL;
+			}
 			ereport(LOG,
 					(errmsg("lakehouse publisher: discovery failed, retrying")));
 			goto sleep_cycle;
@@ -253,6 +289,13 @@ lakehouse_publisher_main(Datum main_arg)
 								(unsigned) relids[i])));
 			}
 			PG_END_TRY();
+		}
+
+		/* the discovery array is per-cycle: release it before sleeping */
+		if (relids != NULL)
+		{
+			pfree(relids);
+			relids = NULL;
 		}
 
 sleep_cycle:
@@ -438,6 +481,28 @@ pg_lakehouse_publish_staged(PG_FUNCTION_ARGS)
 
 	publish_staged_core(relid, &published_count, &snapshot_id);
 	PG_RETURN_INT32(published_count);
+}
+
+/*
+ * lakehouse.table_auto_publish(regclass): the operator-visible answer to
+ * "will the worker drain this table on its own cycle?" — the SAME predicate
+ * the discovery loop applies (spec 15 §4.1), so a fixture can pin the scope
+ * without waiting on a publish cycle. NULL or a relid without a lakehouse
+ * relation in this database reads false.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_table_auto_publish);
+
+Datum
+pg_lakehouse_table_auto_publish(PG_FUNCTION_ARGS)
+{
+	/*
+	 * Not STRICT: a NULL target reads false rather than NULL, so the answer
+	 * to "will the worker drain this?" is always a definite yes/no. A
+	 * non-strict C function must not read a NULL argument's Datum.
+	 */
+	if (PG_ARGISNULL(0))
+		PG_RETURN_BOOL(false);
+	PG_RETURN_BOOL(lakehouse_publisher_scoped(PG_GETARG_OID(0)));
 }
 
 PG_FUNCTION_INFO_V1(pg_lakehouse_publish_table);

@@ -233,6 +233,16 @@ jobs:
           pg_ctl -D "$SCOPED_PGHOST/data" -l "$SCOPED_PGHOST/server.log" -o "-k $SCOPED_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
           python3 src/test/lakehouse/fixtures/scoped-read-check.py
           pg_ctl -D "$SCOPED_PGHOST/data" -m fast -w stop
+          # publisher scope (spec 15 §4.1) needs the worker ON with a short lag:
+          # its own server — the shared cow-smoke postmaster keeps the worker
+          # off so publication fixtures keep controlling its lifecycle
+          export SCOPE_PGHOST="$RUNNER_TEMP/scope-smoke"
+          export PGHOST="$SCOPE_PGHOST" PGPORT=52596
+          mkdir -m 700 "$SCOPE_PGHOST"
+          initdb -D "$SCOPE_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$SCOPE_PGHOST/data" -l "$SCOPE_PGHOST/server.log" -o "-k $SCOPE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_max_lag=2 -c lakehouse.publish_database=postgres" -w start
+          SERVER_LOG="$SCOPE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-scope-check.sh
+          pg_ctl -D "$SCOPE_PGHOST/data" -m fast -w stop
           export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
           rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
           (
@@ -359,5 +369,6 @@ jobs:
             ${{ runner.temp }}/cow-smoke/server.log
             ${{ runner.temp }}/stock-fdw-smoke/server.log
             ${{ runner.temp }}/scoped-smoke/server.log
+            ${{ runner.temp }}/scope-smoke/server.log
           if-no-files-found: ignore
           retention-days: 7

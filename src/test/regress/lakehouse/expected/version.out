@@ -33,16 +33,17 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.29
+ 1.30
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
   FROM information_schema.routines
  WHERE routine_schema = 'lakehouse'
-   AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes');
+   AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
+                         'table_auto_publish');
  newest_sql_objects 
 --------------------
-                  3
+                  4
 (1 row)
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
