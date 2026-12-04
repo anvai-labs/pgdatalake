@@ -310,7 +310,26 @@ Arrow handoff and host scheduling against this contract.
 
 ### Physical tile selection
 
-**Proposed.** The unit of assignment is still a disjoint file tile. Within
+The first implementation supports a strict signed 64-bit inner equijoin on
+published Iceberg data. `PublishedTable::prepare_integer_join` takes a scoped
+probe request, a probe field ID and an iterator of authorized, post-filter
+Arrow build-key batches. It seals a constant-space min/max at successful EOF.
+An empty or all-NULL domain keeps the ordinary scan. Unknown file or footer
+bounds preserve the affected unit. The ordinary host join still resolves
+NULLs, duplicates and exact equality. File stats on the plan and group stats
+on each stream can be consumed without PostgreSQL. Python and ProximaDB
+remain separate adapter qualification targets.
+
+The stock and fork PG adapters observe an existing serial inner hash build
+under the admin option `lakehouse.join_key_pruning` (default off). A scoped
+scan accepts the hint for subsequent file opens. PostgreSQL may prefetch an
+outer row, so the already-open file can miss the hint. A rescan returns to
+ordinary pinned coverage. Managed join pruning needs proof over the complete
+base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
+comparison and an enforced build-before-probe alternative remain design work.
+[Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+The unit of assignment is still a disjoint file tile. Within
 each assigned file, the Anvai Lake kernel chooses which row groups survive
 and how to fetch the projected bytes that the decoder demands. This matters
 even for a single large file. In the matched q35 control the sales data fit

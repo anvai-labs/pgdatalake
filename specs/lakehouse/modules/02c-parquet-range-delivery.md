@@ -281,10 +281,12 @@ input to the admitted scan. The matched q35 experiment used literal bounds.
    13-of-145 SF1 control. Measure incremental build time, wait, spill, first
    row, completion, groups, wire counts, bytes and memory. Keep full-coverage
    q9, a broad domain and an unclustered fixture as negative controls.
-3. **Batch the surviving reads.** The opener disables coalescing whenever
-   it prunes any row group. The coalescer also requires a small single-group
-   file. Carry original selected group indices into decoder demand before
-   generalizing either guard. Match *which* groups the decoder selects per
+3. **Batch the surviving reads.** A single surviving original group can now use the
+   first-batch coalescer in a multi-group file. It validates the projected
+   ranges against the file index and the push decoder's demand for that
+   group. Caps remain 1,024 rows and 64 KiB. The sparse parallel variant
+   admits up to four ranges. Larger or multiple survivors use the ordinary
+   bounded reader. Generalizing this requires a new byte-coverage receipt. Match *which* groups the decoder selects per
    scan. Begin with touching demanded ranges in one surviving group of one
    scoped immutable object. Admit a gap only within an authorized extent and
    explicit excess-byte, union-size and total in-flight limits. Never bridge

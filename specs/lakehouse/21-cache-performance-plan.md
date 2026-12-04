@@ -39,6 +39,37 @@ reader versions. [Planner result](19-query-shape-taxonomy-and-cost-model.md#join
 [ds3 sweep receipt](modules/fixtures/ds3-growth-arms-receipts.json) ·
 [Independent physical range policy](modules/02c-parquet-range-delivery.md#bounded-range-overlap)
 
+### Published reader join pruning and event evidence
+
+The opt-in executor adapter learned the date-key interval from the completed
+hash build on the unchanged q35 SQL. All 16 timed executions returned
+`16752.74` at the same three snapshot pins as the literal-bound control.
+
+| Host | Paired runs | Ordinary median | Join-bound median | Object GET + HEAD | Object MB (decimal) |
+|---|---:|---:|---:|---:|---:|
+| PostgreSQL fork | 5 | 2.053 s | 1.061 s | 1,544 → 885 | 29.23 → 16.52 |
+| Stock PG19 | 3 | 1.878 s | 1.021 s | 1,544 → 885 | 29.23 → 16.52 |
+
+In the fork both sales scans had 91 non-NULL build keys. One completed
+before first probe demand and skipped 132 of 145 sales groups. PostgreSQL
+prefetched the other alias. Its open file read all 145 groups. The aggregate
+308 examined groups includes both aliases and the dimensions. Pruned groups
+rose from 6 to 138. Each run had five separate catalog GETs. The 880 optimized
+object GETs plus five HEADs reconcile with the signed wire. A complete-build
+scheduling alternative still needs startup, early-stop and visibility gates.
+
+The same execution events fed the training-layout test. On 20,000 replayed
+rows, median aggregation time was 5.21 ms for fixed columns and 135.76 ms
+for the same paths extracted from JSONB. Inserting the serialized events
+into temporary heaps took 913.60 ms with the six stored features and
+844.24 ms with JSONB alone. One repeated three-feature scan recovered the
+incremental insertion cost on this sample. Both heaps occupied 23,445,504
+bytes here. Event size, TOAST compression, page packing and indexes affect
+storage on other workloads. The test excludes WAL, indexes, replication,
+model fitting and production concurrency.
+[Paired samples and event](modules/fixtures/reader-geometry-telemetry.json) ·
+[Training contract](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
 ### q35 wire and operator comparison with DuckDB
 
 The signed loopback test used the same Iceberg v2 pins `9007199254741221`

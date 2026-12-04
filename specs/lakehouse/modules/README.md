@@ -51,6 +51,9 @@ and qualification gates.
 | Integrate ProximaDB and Python | E3 owned published batches and [file tiles](02d-embedded-published-reader.md#file-tiles-for-host-scheduling) over one admitted exact pin. Each host supplies its planner, projections, residuals, scheduling and admission budgets. | ProximaDB qualifies split assignment, Arrow compatibility and blocking-worker bounds. Python qualifies Arrow C Stream/PyCapsule release, cancellation and retained buffers. Each host verifies visible row multiplicities at the same pin. [Host integration order](02d-embedded-published-reader.md#work-packages-and-integration-order) |
 
 Reader measurements can inform plan selection through labeled telemetry.
+The [training schema and measurement scopes](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+connect [shared physical tile selection](02d-embedded-published-reader.md#physical-tile-selection)
+to the tenant's typed training columns, per-scan JSONB and columnar archive.
 Record the effective range policy with each outcome so the model can
 distinguish changes in scan work from changes in delivery time. ProximaDB
 and Python can qualify the reader ahead of L1 or L2. Managed TableAM reads
