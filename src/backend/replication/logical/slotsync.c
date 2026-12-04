@@ -74,6 +74,7 @@
 #include "storage/lmgr.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "storage/procsignal.h"
 #include "storage/subsystems.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
@@ -1196,7 +1197,7 @@ validate_remote_info(WalReceiverConn *wrconn)
 
 	if (res->status != WALRCV_OK_TUPLES)
 		ereport(ERROR,
-				errmsg("could not fetch primary slot name \"%s\" info from the primary server: %s",
+				errmsg("could not fetch information on primary slot (name \"%s\") from the primary server: %s",
 					   PrimarySlotName, res->err),
 				errhint("Check if \"primary_slot_name\" is configured correctly."));
 
@@ -1272,10 +1273,20 @@ CheckAndGetDbnameFromConninfo(void)
 bool
 ValidateSlotSyncParams(int elevel)
 {
+	bool		logical_decoding_enabled;
+
 	/*
 	 * Logical slot sync/creation requires logical decoding to be enabled.
+	 *
+	 * The postmaster cannot acquire locks, so read the flag without the lock.
+	 * The answer can go stale right after the read anyway.
 	 */
-	if (!IsLogicalDecodingEnabled())
+	if (IsPostmasterEnvironment && !IsUnderPostmaster)
+		logical_decoding_enabled = IsLogicalDecodingEnabledNoLock();
+	else
+		logical_decoding_enabled = IsLogicalDecodingEnabled();
+
+	if (!logical_decoding_enabled)
 	{
 		ereport(elevel,
 				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1410,7 +1421,7 @@ slotsync_reread_config(void)
 		Assert(!is_slotsync_worker);
 		ereport(ERROR,
 				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				errmsg("replication slot synchronization will stop because of a parameter change"));
+				errmsg("aborting replication slot synchronization because of a parameter change"));
 	}
 
 }
