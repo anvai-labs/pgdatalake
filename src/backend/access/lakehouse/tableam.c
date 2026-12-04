@@ -265,12 +265,30 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	Relation	mt;
 	TableScanDesc scan;
 	TupleTableSlot *slot;
+	Snapshot	ledger_snap;
+	bool		owned_snap = false;
 	bool		found = false;
 	char	   *identity = NULL;
 	Oid			serverid = InvalidOid;
 
 	mt = table_open(get_managed_tables_relid(), AccessShareLock);
-	scan = table_beginscan(mt, GetActiveSnapshot(), 0, NULL, 0);
+
+	/*
+	 * Scan under a PRIVATE, registered copy of the current snapshot.
+	 * Registering the shared snapshot itself would decrement the executor's
+	 * registration inside a statement; and TRUNCATE of a table created in
+	 * this transaction reaches here from PreCommit_on_commit_actions after
+	 * the executor tore its snapshots down, where an "active" snapshot may be
+	 * unregistered and heap's MVCC checks assert.  Refresh the command id so
+	 * rows this transaction wrote later are visible to the copy.
+	 */
+	PushCopiedSnapshot(ActiveSnapshotSet()
+					   ? GetActiveSnapshot()
+					   : GetTransactionSnapshot());
+	UpdateActiveSnapshotCommandId();
+	ledger_snap = GetActiveSnapshot();
+	owned_snap = true;
+	scan = table_beginscan(mt, ledger_snap, 0, NULL, 0);
 
 	/*
 	 * the slot type must be the scanned table's AM's own (heap scans refuse
@@ -317,6 +335,8 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	ExecDropSingleTupleTableSlot(slot);
 	table_endscan(scan);
 	table_close(mt, AccessShareLock);
+	if (owned_snap)
+		PopActiveSnapshot();
 
 	if (found && serverid != InvalidOid)
 	{
@@ -348,7 +368,7 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 				opts->s3_endpoint = defGetString(def);
 		}
 		{
-			UserMapping *um = GetUserMapping(GetUserId(), serverid);
+			UserMapping *um = GetUserMapping(lakehouse_effective_role(relid), serverid);
 
 			foreach(lc, um->options)
 			{
@@ -2224,7 +2244,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support inheritance scans")));
-			if (check_enable_rls(RelationGetRelid(rel), GetUserId(), false) != RLS_NONE)
+			if (check_enable_rls(RelationGetRelid(rel), lakehouse_effective_role(RelationGetRelid(rel)), false) != RLS_NONE)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support row-level security scans")));
@@ -2750,23 +2770,65 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	char	   *schema_json = lakehouse_build_schema_json(tupdesc);
 	int			ret;
 	int			i;
+	Oid			save_userid;
+	int			save_sec_context;
 
 	scan->delta_loaded = true;
 	scan->delta_rows = NULL;
 	scan->n_delta = 0;
 	scan->delta_pos = 0;
 
+	/*
+	 * The ledger is internal state of the table, not of the querying role: a
+	 * definer's-rights view over a staged managed table must be readable by a
+	 * grantee who has no privileges on the lakehouse schema.  Read it as the
+	 * table owner under a local user switch with restricted operations —
+	 * the same discipline lakehouse_admit_managed_cut uses.  The caller owns
+	 * the SPI connection and the pushed snapshot; only the identity is
+	 * switched here and restored before this body returns.
+	 */
+	save_userid = InvalidOid;
+	save_sec_context = 0;
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(scan->rs_base.rs_rd->rd_rel->relowner,
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+
+	PG_TRY();
 	{
+		/*
+		 * A staged TRUNCATE inserts a mark row.  A segment is hidden iff a
+		 * mark for the table is VISIBLE under this snapshot AND was written
+		 * by a LATER transaction (xmin; seg_id cannot order — sequences
+		 * allocate out of commit order, spec 18).  A snapshot taken before
+		 * the truncate keeps its rows; later segments stay visible.
+		 */
 		StringInfoData sql;
 
 		initStringInfo(&sql);
 		appendStringInfo(&sql,
-						 "SELECT payload FROM lakehouse.lakehouse_delta_segments"
-						 " WHERE relid = %u AND NOT published ORDER BY seg_id",
+						 "SELECT payload FROM lakehouse.lakehouse_delta_segments d"
+						 " WHERE relid = %u AND NOT published"
+						 " AND NOT EXISTS (SELECT 1 FROM lakehouse.lakehouse_truncate_marks m"
+						 "                 WHERE m.relid = d.relid"
+						 "                   AND d.xmin::text::bigint < m.xmin::text::bigint)"
+						 " ORDER BY seg_id",
 						 (unsigned) relid);
 		ret = SPI_execute(sql.data, true, 0);
 	}
-	if (ret == SPI_OK_SELECT && SPI_processed > 0)
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+
+	/* A failed ledger read must never degrade to "no segments". */
+	if (ret != SPI_OK_SELECT)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not read staged delta segments for relation %u (SPI %d)",
+						(unsigned) relid, ret)));
+	if (SPI_processed > 0)
 	{
 		scan->delta_rows =
 			MemoryContextAllocZero(GetMemoryChunkContext(scan),
@@ -2826,25 +2888,45 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	if (!pinned)
 	{
 		int			ret;
+		Oid			save_userid;
+		int			save_sec_context;
 
+		/*
+		 * The ledger is internal table state: read the published-base pointer
+		 * as the table owner (local user switch, restricted operations), as
+		 * load_delta_segments_in_snapshot does, so a definer's-rights view
+		 * grantee without lakehouse-schema privileges still reads.
+		 */
+		GetUserIdAndSecContext(&save_userid, &save_sec_context);
+		SetUserIdAndSecContext(scan->rs_base.rs_rd->rd_rel->relowner,
+							   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+							   SECURITY_RESTRICTED_OPERATION);
 		SPI_connect();
 		PushActiveSnapshot(scan->rs_base.rs_snapshot);
-		ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
-								   " FROM lakehouse.lakehouse_delta_segments"
-								   " WHERE relid = %u AND published"
-								   " AND authority_id IS NULL",
-								   (unsigned) relid),
-						  true, 0);
-		if (ret == SPI_OK_SELECT && SPI_processed == 1)
+		PG_TRY();
 		{
-			bool		isnull;
-			Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
-										  SPI_tuptable->tupdesc, 1, &isnull);
+			ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
+									   " FROM lakehouse.lakehouse_delta_segments"
+									   " WHERE relid = %u AND published"
+									   " AND authority_id IS NULL",
+									   (unsigned) relid),
+							  true, 0);
+			if (ret == SPI_OK_SELECT && SPI_processed == 1)
+			{
+				bool		isnull;
+				Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+											  SPI_tuptable->tupdesc, 1, &isnull);
 
-			if (!isnull)
-				base = DatumGetInt64(d);
+				if (!isnull)
+					base = DatumGetInt64(d);
+			}
+			load_delta_segments_in_snapshot(scan, tupdesc);
 		}
-		load_delta_segments_in_snapshot(scan, tupdesc);
+		PG_FINALLY();
+		{
+			SetUserIdAndSecContext(save_userid, save_sec_context);
+		}
+		PG_END_TRY();
 		PopActiveSnapshot();
 		SPI_finish();
 
@@ -3007,7 +3089,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 {
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
-	Oid			reader = GetUserId();
+	Oid			reader = lakehouse_effective_role(relid);
 	Oid			owner = capture_table_owner("managed_capture_state", true);
 	Oid			user;
 	int			sec_context;
@@ -3297,7 +3379,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	/* ---- 2. fresh-proof frame ---- */
 	{
 		Oid			owner = capture_table_owner("managed_capture_state", true);
-		Oid			reader = GetUserId();
+		Oid			reader = lakehouse_effective_role(RelationGetRelid(scan->rs_base.rs_rd));
 		Oid			user;
 		int			sec_context;
 
@@ -4033,7 +4115,7 @@ lakehouse_managed_cut_count(Oid relid)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support inheritance scans")));
-	if (check_enable_rls(relid, GetUserId(), false) != RLS_NONE)
+	if (check_enable_rls(relid, lakehouse_effective_role(relid), false) != RLS_NONE)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support row-level security scans")));
@@ -5484,6 +5566,7 @@ _PG_init(void)
 		 */
 		install_lakehouse_count_exec();
 		install_lakehouse_managed_scan();
+		install_lakehouse_managed_identity();
 		install_lakehouse_telemetry();
 		install_lakehouse_scan_stats();
 		RegisterXactCallback(lakehouse_xact_callback, NULL);

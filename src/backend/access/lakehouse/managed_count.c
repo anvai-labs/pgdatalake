@@ -2038,7 +2038,11 @@ lakehouse_managed_count_cut(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	AclResult	aclresult;
 
-	aclresult = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
+	/*
+	 * Resolve identity exactly as core did for this statement: a definer's
+	 * rights view over a managed table counts as the view owner.
+	 */
+	aclresult = pg_class_aclcheck(relid, lakehouse_effective_role(relid), ACL_SELECT);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, OBJECT_TABLE, get_rel_name(relid));
 
@@ -2060,10 +2064,12 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 
 	/*
 	 * PERMISSION (the plan carries no rtable, so the executor's
-	 * ExecCheckRTPerms never runs): enforce SELECT as the invoking user with
-	 * the same error the ordinary scan would raise.
+	 * ExecCheckRTPerms never runs): enforce SELECT as the role core checked
+	 * for this statement — the view owner inside a definer's-rights view,
+	 * else the invoking user — with the same error the ordinary scan would
+	 * raise.
 	 */
-	aclresult = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
+	aclresult = pg_class_aclcheck(relid, lakehouse_effective_role(relid), ACL_SELECT);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, OBJECT_TABLE, get_rel_name(relid));
 
@@ -2076,7 +2082,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	 * and inherited rows also require the ordinary aggregate.
 	 */
 	if (lakehouse_find_write_entry(relid) != NULL ||
-		check_enable_rls(relid, GetUserId(), false) != RLS_NONE ||
+		check_enable_rls(relid, lakehouse_effective_role(relid), false) != RLS_NONE ||
 		find_inheritance_children(relid, NoLock) != NIL)
 		goto ordinary_fallback;
 

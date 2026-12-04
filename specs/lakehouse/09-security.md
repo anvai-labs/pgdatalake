@@ -93,6 +93,18 @@ schema dumps, and plain catalog reads. Therefore:
 - Interim state: RESOLVED for the managed side (13-review #6): the
   attach row carries identity + server oid only; credentials resolve
   from USER MAPPINGS on the referenced server (postgres_fdw pattern).
+- Effective identity (2026-12-04, spec 22 follow-up Slice 1): managed
+  reads resolve that USER MAPPING as the role **core checked** for the
+  relation — recorded per RTE by an `ExecutorStart` hook
+  (`managed_identity.c`) from `RTEPermissionInfo.checkAsUser`, exactly as
+  `ExecCheckPermissions` resolved it. Inside a definer's-rights view that is
+  the view owner (postgres_fdw semantics); `security_invoker` views and
+  direct scans use the session user. The same role drives the bound-path
+  `admit_managed_read(regclass, regrole)` reader argument and the managed
+  `COUNT(*)` ACL check. The staged delta ledger is internal table state and
+  is read as the table owner under a local user switch with restricted
+  operations, so a grantee without privileges on the `lakehouse` schema can
+  still select through a view. Both faces now resolve identity identically.
 - Tracked as the doc 09 workstream; blocks M2's production-readiness
   claim, not the M2 gate itself (fixture credentials are fake per
   RULES §6).
