@@ -344,6 +344,57 @@ def check_window_growth_setting(db):
     assert actual == expected + ["off"], actual
 
 
+def check_pruning_results(db):
+    table = f"iceberg.{db}.temporal_bounds"
+    values = """(1, DATE '1969-12-31', TIMESTAMP '1969-12-31 12:00:00', CAST('0.1' AS REAL)),
+                (2, DATE '1999-06-22', TIMESTAMP '1999-06-22 00:00:00', CAST('NaN' AS REAL)),
+                (3, DATE '1999-06-22', TIMESTAMP '1999-06-22 12:00:00', CAST('0.1' AS REAL)),
+                (4, NULL, NULL, NULL),
+                (5, DATE '1999-06-22', TIMESTAMP '1999-06-22 23:59:59.600001', NULL)"""
+    trino(f"CREATE TABLE {table} (id integer, d date, ts timestamp(6), score real) WITH (format='PARQUET')")
+    try:
+        trino(f"INSERT INTO {table} VALUES {values}")
+        _, _, enrolled = import_module("scoped-read-check").catalog_identity(db, "temporal_bounds")
+        pin = enrolled["metadata"]["current-snapshot-id"]
+        predicates = (
+            "2 < id",
+            "score = 0.1::real",
+            "score > 100::real",
+            "d BETWEEN DATE '1999-06-22' - INTERVAL '30 days' AND DATE '1999-06-22' + INTERVAL '30 days'",
+            "TIMESTAMP '1999-06-22 00:00:00.000001' > d",
+            "d = DATE '1999-06-22'",
+            "d = TIMESTAMPTZ '1999-06-22 07:00:00+00'",
+            "DATE '1999-06-22' <= ts",
+            "ts = TIMESTAMPTZ '1999-06-22 07:00:00+00'",
+            "ts > TIMESTAMP '1999-06-22 00:00:00.000001'",
+            "d < 'infinity'::date",
+            "ts < 'infinity'::timestamp",
+            "ts < TIMESTAMP '294276-12-31'",
+        )
+        def compare_ids(predicate, foreign, native):
+            return (f"SELECT ARRAY(SELECT id FROM {foreign} WHERE {predicate} ORDER BY id) = "
+                    f"ARRAY(SELECT id FROM {native} WHERE {predicate} ORDER BY id)")
+
+        checks = [compare_ids(p, "ice_dates", "native_dates") for p in predicates]
+        rounded = "ts = TIMESTAMP '1999-06-23 00:00:00'"
+        checks.append(compare_ids(rounded, "ice_rounded", "native_rounded"))
+        result = sql(db, f"""
+            SET timezone = 'America/Los_Angeles';
+            SET lakehouse.rowgroup_pruning = on;
+            CREATE FOREIGN TABLE ice_dates (id integer, d date, ts timestamp, score real) SERVER lake
+                OPTIONS (table '{db}.temporal_bounds', snapshot_id '{pin}');
+            CREATE FOREIGN TABLE ice_rounded (id integer, ts timestamp(0)) SERVER lake
+                OPTIONS (table '{db}.temporal_bounds', snapshot_id '{pin}');
+            CREATE TEMP TABLE native_dates (id integer, d date, ts timestamp, score real);
+            INSERT INTO native_dates VALUES {values};
+            CREATE TEMP VIEW native_rounded AS SELECT id, ts::timestamp(0) AS ts FROM native_dates;
+            {" UNION ALL ".join(checks)}
+        """)
+        assert result.splitlines() == ["t"] * len(checks), list(zip((*predicates, rounded), result.splitlines()))
+    finally:
+        trino(f"DROP TABLE {table}")
+
+
 def check_demand_window(db):
     # Fix page row counts so both packages exercise a continued body read.
     table = f"iceberg.{db}.window_input"
@@ -783,6 +834,7 @@ def main():
             check_scan_measurement_settings(db)
             check_aggregate_projection(db, parent)
             check_empty_filtered_batch(db, parent)
+            check_pruning_results(db)
             check_read_transport_pool(db, parent)
             check_demand_window(db)
             check_coalesced_range_parity(db, parent, [[10, 1], [20, 2], [20, 3], [30, 4]], limits=True)

@@ -817,12 +817,15 @@ impl RowFilter {
             // quals.
             _ => return true,
         };
+        let Some(ord) = ord else {
+            return true;
+        };
         match self {
-            RowFilter::Eq { .. } => ord == Some(Equal),
-            RowFilter::Lt { .. } => ord == Some(Less),
-            RowFilter::Le { .. } => ord != Some(Greater),
-            RowFilter::Gt { .. } => ord == Some(Greater),
-            RowFilter::Ge { .. } => ord != Some(Less),
+            RowFilter::Eq { .. } => ord == Equal,
+            RowFilter::Lt { .. } => ord == Less,
+            RowFilter::Le { .. } => ord != Greater,
+            RowFilter::Gt { .. } => ord == Greater,
+            RowFilter::Ge { .. } => ord != Less,
         }
     }
 }
@@ -880,9 +883,7 @@ impl RowFilterSet {
         let Some(val) = rg_json_val(value) else {
             return;
         };
-        // literal kind: numeric literals ride Int64 (dates/timestamps are
-        // pushed as epoch days/micros by TranslateQual) or Float64 for
-        // fractions; strings ride Text; bools ride Bool
+        // JSON integers and fractions select distinct numeric batch kinds.
         let mk = |kind: BatchKind| match op {
             "eq" => RowFilter::Eq {
                 kind,
@@ -954,15 +955,10 @@ enum RgVal {
 /// Could ANY value in [min, max] satisfy `op: value`?
 fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Option<bool> {
     use std::cmp::Ordering;
-    // cross-kind compares widen Int to Float (exact for |i64| < 2^53,
-    // i.e. all SF-scale data — the intended widening; no From impl exists
-    // so the cast stays, clippy-allowed)
-    #[allow(clippy::cast_precision_loss)]
+    // A mixed integer/float comparison can lose precision above 2^53.
     let ord = |a: &RgVal, b: &RgVal| -> Option<std::cmp::Ordering> {
         match (a, b) {
             (RgVal::I(x), RgVal::I(y)) => Some(x.cmp(y)),
-            (RgVal::I(x), RgVal::F(y)) => (*x as f64).partial_cmp(y),
-            (RgVal::F(x), RgVal::I(y)) => x.partial_cmp(&(*y as f64)),
             (RgVal::F(x), RgVal::F(y)) => x.partial_cmp(y),
             (RgVal::S(x), RgVal::S(y)) => Some(x.cmp(y)),
             (RgVal::B(x), RgVal::B(y)) => Some(x.cmp(y)),
@@ -976,7 +972,7 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
         }
         "lt" => Some(ord(min, v)? == Ordering::Less),
         "le" => Some(ord(min, v)? != Ordering::Greater),
-        "gt" => Some(ord(max, v)? == Ordering::Less),
+        "gt" => Some(ord(max, v)? == Ordering::Greater),
         "ge" => Some(ord(v, max)? != Ordering::Greater),
         _ => None,
     }
@@ -3205,6 +3201,29 @@ mod tests {
         assert!(got.contains(&56), "the would-be-pruned row survives");
     }
 
+    #[test]
+    fn undecidable_numeric_comparisons_keep_candidates() {
+        let bound = RgVal::I(9_007_199_254_740_993);
+        let literal = RgVal::F(9_007_199_254_740_992.0);
+        assert_eq!(rg_interval_satisfies("gt", &literal, &bound, &bound), None);
+
+        let view = BatchColumnView {
+            kind: BatchKind::Float64,
+            f64s: vec![f64::NAN],
+            nulls: vec![0],
+            bools: vec![],
+            i64s: vec![],
+            spans: vec![],
+            rendered: vec![],
+        };
+        let filter = RowFilter::Gt {
+            kind: BatchKind::Float64,
+            col: 0,
+            val: RgVal::F(100.0),
+        };
+        assert!(filter.row_keeps(&view, 0));
+    }
+
     /// 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
     /// Two row groups (ids 1..=100, writer `max_row_group_size` = 50): a
     /// predicate provably empty for group 1 (id >= 60) must skip it —
@@ -3258,24 +3277,30 @@ mod tests {
             field: "id".into(),
             value: serde_json::json!(60),
         };
-        let mut rows = ParquetRows::open_with_deletes(
-            &io,
-            "rg.parquet",
-            &["id"],
-            RowDeletes::default(),
-            Some(&ge60),
-        )
-        .unwrap();
-        assert_eq!(rows.row_groups_pruned, 1, "group 1 (ids 1..=50) pruned");
+        let gt50 = crate::scan::ScanPredicate::Gt {
+            field: "id".into(),
+            value: serde_json::json!(50),
+        };
+        for pred in [ge60, gt50] {
+            let mut rows = ParquetRows::open_with_deletes(
+                &io,
+                "rg.parquet",
+                &["id"],
+                RowDeletes::default(),
+                Some(&pred),
+            )
+            .unwrap();
+            assert_eq!(rows.row_groups_pruned, 1, "group 1 (ids 1..=50) pruned");
 
-        let mut got = Vec::new();
-        while rows.next().unwrap() {
-            match rows.value(0) {
-                CellValue::Int64(v) => got.push(v),
-                other => panic!("unexpected {other:?}"),
+            let mut got = Vec::new();
+            while rows.next().unwrap() {
+                match rows.value(0) {
+                    CellValue::Int64(v) => got.push(v),
+                    other => panic!("unexpected {other:?}"),
+                }
             }
+            assert_eq!(got, (51..=100).collect::<Vec<i64>>());
         }
-        assert_eq!(got, (51..=100).collect::<Vec<i64>>());
 
         // a predicate every group could match keeps both groups
         let le100 = crate::scan::ScanPredicate::Le {
