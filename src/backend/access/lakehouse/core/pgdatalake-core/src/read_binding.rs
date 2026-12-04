@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::Arc,
     time::Duration,
 };
 
@@ -14,7 +15,7 @@ use crate::parquet::ScopedFieldMode;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{
     fetch_metadata_bytes_bounded, Location, ReadCancellation, ReadInterrupt, ReadInterruptProbe,
-    S3Options, StorageError, StorageIo,
+    S3Options, S3RequestMeter, StorageError, StorageIo,
 };
 
 const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
@@ -104,6 +105,7 @@ pub(crate) fn valid_path(path: &str) -> bool {
 #[derive(Clone)]
 pub(crate) struct S3ReadRoot {
     interrupt: Option<ReadInterrupt>,
+    request_meter: Option<S3RequestMeter>,
     uri: String,
     bucket: String,
     prefix: String,
@@ -131,6 +133,7 @@ impl S3ReadRoot {
         }
         Ok(Self {
             interrupt: None,
+            request_meter: None,
             bucket: bucket.to_owned(),
             prefix: format!("{prefix}/"),
             uri,
@@ -162,7 +165,10 @@ impl S3ReadRoot {
         if let Some(interrupt) = &self.interrupt {
             interrupt.check()?;
         }
-        let io = StorageIo::open_bound_s3(&location, s3)?;
+        let io = match &self.request_meter {
+            Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter)?,
+            None => StorageIo::open_bound_s3(&location, s3)?,
+        };
         let io = match &self.interrupt {
             Some(ReadInterrupt::Token(token)) => io.with_cancellation(token.clone()),
             Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
@@ -204,12 +210,13 @@ pub(crate) fn checked_endpoint(value: &str, storage: bool) -> Result<String, Rea
     Ok(value.to_owned())
 }
 
+#[derive(Clone)]
 pub(crate) struct ReadBinding {
     root: S3ReadRoot,
     table_uuid: uuid::Uuid,
     catalog_prefix: String,
     region: String,
-    catalog: ScopedCatalogReader,
+    catalog: Arc<ScopedCatalogReader>,
 }
 
 /// One metadata observation fetched from the enrolled route and storage root.
@@ -504,6 +511,11 @@ impl BoundReadObservation {
 }
 
 impl ReadBinding {
+    pub(crate) fn with_request_meter(mut self, meter: S3RequestMeter) -> Self {
+        self.root.request_meter = Some(meter);
+        self
+    }
+
     pub(crate) fn new(
         table_uuid: &str,
         root: String,
@@ -530,7 +542,10 @@ impl ReadBinding {
             table_uuid: uuid,
             catalog_prefix,
             region,
-            catalog: ScopedCatalogReader::new(&checked_endpoint(endpoint, false)?, token)?,
+            catalog: Arc::new(ScopedCatalogReader::new(
+                &checked_endpoint(endpoint, false)?,
+                token,
+            )?),
         })
     }
 

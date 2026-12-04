@@ -12,7 +12,10 @@ use crate::catalog::metadata::TableMetadata;
 use crate::parquet::ReadWindowGrowth;
 use crate::read_profile::{measure, Timer};
 
+mod request_meter;
 mod transport;
+use request_meter::MeteredConnector;
+pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{ReadTransport, ScopedS3Connector};
 
@@ -358,11 +361,19 @@ pub fn origin_reset() {
 
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
-        Self::open_inner(loc, s3, false, None, false)
+        Self::open_inner(loc, s3, false, None, false, None)
     }
 
     pub(crate) fn open_bound_s3(loc: &Location, s3: &S3Options) -> Result<Self, StorageError> {
-        Self::open_bound(loc, s3, None, transport::enabled())
+        Self::open_bound(loc, s3, None, transport::enabled(), None)
+    }
+
+    pub(crate) fn open_bound_s3_metered(
+        loc: &Location,
+        s3: &S3Options,
+        meter: &S3RequestMeter,
+    ) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, None, transport::enabled(), Some(meter))
     }
 
     pub(crate) fn open_bound_s3_with_credentials(
@@ -370,7 +381,7 @@ impl StorageIo {
         s3: &S3Options,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
     ) -> Result<Self, StorageError> {
-        Self::open_bound(loc, s3, credentials, false)
+        Self::open_bound(loc, s3, credentials, false, None)
     }
 
     fn open_bound(
@@ -378,13 +389,14 @@ impl StorageIo {
         s3: &S3Options,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
         reuse_transport: bool,
+        meter: Option<&S3RequestMeter>,
     ) -> Result<Self, StorageError> {
         if !matches!(loc, Location::S3 { .. }) || s3.endpoint.is_none() || s3.region.is_none() {
             return Err(StorageError::Config(
                 "bound S3 access requires explicit transport".into(),
             ));
         }
-        Self::open_inner(loc, Some(s3), true, credentials, reuse_transport)
+        Self::open_inner(loc, Some(s3), true, credentials, reuse_transport, meter)
     }
 
     fn open_inner(
@@ -393,6 +405,7 @@ impl StorageIo {
         scoped: bool,
         credentials: Option<object_store::aws::AwsCredentialProvider>,
         reuse_transport: bool,
+        meter: Option<&S3RequestMeter>,
     ) -> Result<Self, StorageError> {
         let store: Box<dyn ObjectStore> = match loc {
             Location::Local { root } => open_local_store(root, local_stores_allowed())?,
@@ -429,11 +442,17 @@ impl StorageIo {
                     .as_deref()
                     .filter(|_| reuse_transport)
                     .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped));
-                if let Some(connector) = pooled {
-                    b = b.with_http_connector(connector);
-                } else if scoped {
-                    b = b.with_http_connector(ScopedS3Connector);
-                }
+                b = match (pooled, meter) {
+                    (Some(connector), Some(meter)) => {
+                        b.with_http_connector(MeteredConnector(connector, meter.clone()))
+                    }
+                    (Some(connector), None) => b.with_http_connector(connector),
+                    (None, Some(meter)) => {
+                        b.with_http_connector(MeteredConnector(ScopedS3Connector, meter.clone()))
+                    }
+                    (None, None) if scoped => b.with_http_connector(ScopedS3Connector),
+                    (None, None) => b,
+                };
                 Box::new(b.build().map_err(|e| StorageError::Config(e.to_string()))?)
             }
             // https(s) metadata locations are rare (signed URLs); wire-up
@@ -964,15 +983,23 @@ mod tests {
 
     #[test]
     fn pooled_s3_reads_resign_on_the_reused_connection() {
+        use futures_util::TryStreamExt;
+
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", server.server_addr());
         let responder = std::thread::spawn(move || {
             let mut peers = Vec::new();
-            for (access_id, status) in [
-                ("first", 200),
-                ("first", 403),
-                ("rotated", 403),
-                ("rotated", 200),
+            for (access_id, status, path, body) in [
+                ("first", 200, "/fixture/t/data.parquet", "data"),
+                ("first", 403, "/fixture/t/data.parquet", "data"),
+                ("rotated", 403, "/fixture/t/data.parquet", "data"),
+                ("rotated", 200, "/fixture/t/data.parquet", "data"),
+                (
+                    "rotated",
+                    200,
+                    "/fixture?list-type=2",
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                ),
             ] {
                 let request = server
                     .recv_timeout(std::time::Duration::from_secs(4))
@@ -988,9 +1015,9 @@ mod tests {
                     .as_str()
                     .contains(&format!("Credential={access_id}/")));
                 assert_eq!(request.method(), &tiny_http::Method::Get);
-                assert_eq!(request.url(), "/fixture/t/data.parquet");
+                assert_eq!(request.url(), path);
                 peers.push(*request.remote_addr().expect("TCP peer"));
-                let mut reply = tiny_http::Response::from_string("data").with_status_code(status);
+                let mut reply = tiny_http::Response::from_string(body).with_status_code(status);
                 for (name, value) in [
                     ("ETag", "\"file\""),
                     ("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT"),
@@ -1006,11 +1033,12 @@ mod tests {
             key: "t".into(),
         };
         let mut scopes = std::collections::HashSet::new();
-        for (access_id, allowed) in [
-            ("first", true),
-            ("first", false),
-            ("rotated", false),
-            ("rotated", true),
+        let mut meters = Vec::new();
+        for (access_id, allowed, list) in [
+            ("first", true, false),
+            ("first", false, false),
+            ("rotated", false, false),
+            ("rotated", true, true),
         ] {
             let s3 = S3Options {
                 endpoint: Some(endpoint.clone()),
@@ -1019,7 +1047,8 @@ mod tests {
                 secret_access_key: Some(format!("fixture-{access_id}")),
                 path_style: true,
             };
-            let io = StorageIo::open_inner(&location, Some(&s3), true, None, true).unwrap();
+            let meter = S3RequestMeter::default();
+            let io = StorageIo::open_bound(&location, &s3, None, true, Some(&meter)).unwrap();
             assert!(scopes.insert(io.scope_id.clone()));
             let result = io.get_bytes("t/data.parquet");
             if allowed {
@@ -1027,6 +1056,21 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(StorageError::ReadDenied(_))));
             }
+            if list {
+                let items = runtime()
+                    .block_on(io.store.list(None).try_collect::<Vec<_>>())
+                    .unwrap();
+                assert_eq!(items, [] as [object_store::ObjectMeta; 0]);
+            }
+            meters.push((meter, allowed, list));
+        }
+        for (meter, allowed, list) in meters {
+            let metrics = meter.snapshot();
+            let get = metrics.whole_get;
+            assert_eq!(get.attempts(), 1);
+            assert_eq!(get.http_2xx, u64::from(allowed));
+            assert_eq!(get.http_4xx, u64::from(!allowed));
+            assert_eq!(metrics.list.http_2xx, u64::from(list));
         }
         let peers = responder.join().unwrap();
         assert!(
