@@ -1,0 +1,2060 @@
+{
+  "cohort": "Signed SF1 all-column hotspot fixture, native stock PostgreSQL heap replay",
+  "row_order": "sorted typed multiset, retaining duplicates",
+  "statement_cap_ms": 25000,
+  "tables": {
+    "call_center": {
+      "pin": "9007199254742100",
+      "uuid": "fb8a16bd-0a2c-5ea7-b3e6-b56d9a5f0ad0",
+      "sha256": "d70f4dd42d1f7c4a58ca8d6732374a44d26ab3a6fd4d82da8aaf82e035bc3af3",
+      "rows": 6,
+      "metadata_sha256": "d0bdd6aad809d8e062ccf9de8ea872607bb52489fdea0ec49bf694514673bf42"
+    },
+    "catalog_page": {
+      "pin": "9007199254742101",
+      "uuid": "2ef59dc4-fe0f-53d5-82a0-ae2ccde39c69",
+      "sha256": "d154f884b32e1eb172f4980d20223e7bb7190041b1fda54116a9546364a19537",
+      "rows": 11718,
+      "metadata_sha256": "f37294d0809d7fa2010937a878b1d8f78b7039bf86359e01105075c0b1a40504"
+    },
+    "catalog_returns": {
+      "pin": "9007199254742102",
+      "uuid": "3d574db8-7841-5c87-b9fd-a096f3af78b4",
+      "sha256": "f3f0b078ee65e2c1b0492c86c69d7aa342fd798a5f578a71fca619a372456d91",
+      "rows": 144067,
+      "metadata_sha256": "3cab045d9536a818c4b08f73ccba44a6fd18219053c6fdf1b1f7df40be531cfa"
+    },
+    "catalog_sales": {
+      "pin": "9007199254742103",
+      "uuid": "d2bf5704-03e2-5fb6-8d72-ecd219144aab",
+      "sha256": "e42c7c2edc97a2ca71974305d60c45c01a8ff03347fb54772944b2bd551d0566",
+      "rows": 1441548,
+      "metadata_sha256": "3b52b5092cffa6d868b65a8ce68c96f5e314e1c9e7f1bb149fd8f6a4696e348b"
+    },
+    "customer": {
+      "pin": "9007199254742104",
+      "uuid": "639d97f1-6f09-5c71-8af8-dc27433ff34c",
+      "sha256": "980405d1bf39498ce18cf71b830ebc66537924fe2fb9dcad83f2c5d53acb778e",
+      "rows": 100000,
+      "metadata_sha256": "837634f467a7f8ede0dd0895a642bb87ef77ce952b00c50a6dcbb9a03d7a1d74"
+    },
+    "customer_address": {
+      "pin": "9007199254742105",
+      "uuid": "ebc951e4-c71c-5dd0-a6e4-cc99a69e481d",
+      "sha256": "a30f056474a2ff0d38590173b22ef8d1ab9c9c51877b7ee33791e31b1fe8c911",
+      "rows": 50000,
+      "metadata_sha256": "e2f3aea954744bedf5c50b4686277740b0f98de84b9168415390522327f15a88"
+    },
+    "customer_demographics": {
+      "pin": "9007199254742106",
+      "uuid": "55b89988-056f-5625-96a5-1add2c555e64",
+      "sha256": "85599694eb8c73879bd6d65df35c80a774975665dc5b3bd8d2376919ea2ba9e7",
+      "rows": 1920800,
+      "metadata_sha256": "6d965a7e6d62c17e88ca4d428c3a1f587e1e36ff587267162a83ac50f56c4959"
+    },
+    "date_dim": {
+      "pin": "9007199254742107",
+      "uuid": "95a291b9-5653-5177-ab4d-1d88ef708804",
+      "sha256": "86abc12804e02561ab8002b9e89eecb3cfeeff742888b566271cd43318bad62c",
+      "rows": 73049,
+      "metadata_sha256": "910066f8251716152c559b3791fb01585850aa332588f884d38408edcd8e6f13"
+    },
+    "household_demographics": {
+      "pin": "9007199254742108",
+      "uuid": "4aece746-81f5-5ba9-8898-8fe00516e23e",
+      "sha256": "19c218b7edecb003e48860572ad5d0926b0783b3f6c63e1a9b23c60470b16541",
+      "rows": 7200,
+      "metadata_sha256": "f52632be380bff7db7b8b784b580f8cc14bb4215ce0af169ded0fe49563d664d"
+    },
+    "income_band": {
+      "pin": "9007199254742109",
+      "uuid": "62bfaf95-de1d-54e4-9e3f-ba1c339e9437",
+      "sha256": "e38585f9759c1f05ba7d849ea3ae606047b1cf7272f15b6150b1011afffda1a6",
+      "rows": 20,
+      "metadata_sha256": "fe6fc06657c8d655ec9c49f268e6593f5b5380b7f6c0e2836a08fd126dd552aa"
+    },
+    "inventory": {
+      "pin": "9007199254742110",
+      "uuid": "82903011-7a53-5eda-8ccf-0a23a93b2d44",
+      "sha256": "704d28088c4be9b5b16cefbd95337eb70d3ef1e25703b29c3b0de2d9d0e8a402",
+      "rows": 11745000,
+      "metadata_sha256": "e034e7ce34d717eb2238cf11e2e82286f7d6afec328b5662612fd1bd904f9663"
+    },
+    "item": {
+      "pin": "9007199254742111",
+      "uuid": "2a5744da-34f7-5b50-a76b-3367ed234967",
+      "sha256": "d25b3e14700695b8aee0a730caae4eea4ed161cb6b1a673bf3be9a92132fd2f7",
+      "rows": 18000,
+      "metadata_sha256": "ed85b59118bb650bba4c216b133493a1af9bf9089178f8a3184db4b19f2c25be"
+    },
+    "promotion": {
+      "pin": "9007199254742112",
+      "uuid": "40c40683-073b-5b6b-bbe5-03cb7437c37f",
+      "sha256": "cfd39cab679ee5d72e3805dfd5e90877386b158ff6f26dfd6fef03bbaa83cfc2",
+      "rows": 300,
+      "metadata_sha256": "61f0286d06cb76e14de463ac0be95cc41b8a7979dff69d4c6efc3c49aa4bfc00"
+    },
+    "reason": {
+      "pin": "9007199254742113",
+      "uuid": "72e0836f-e22a-567c-ba7b-31ea9885d01d",
+      "sha256": "643729222b84972601b57d0679387e133f2f58effc798900c9134b7ff9f1231a",
+      "rows": 35,
+      "metadata_sha256": "32a14a3e512cb6331040b0228efa4bfe08cdb0cbc5253a3607abff904ebb6409"
+    },
+    "ship_mode": {
+      "pin": "9007199254742114",
+      "uuid": "9d34920b-5e52-51b4-88f6-ba756cf2c6b6",
+      "sha256": "f319a4ecce494a17cf1dfed98678b13c7d435207824eea97dc78989a7f162b8c",
+      "rows": 20,
+      "metadata_sha256": "c068341738b6bb72b998618fdaf2e7d66f09aad0d4f7857c2cb1bf6e6e3052ef"
+    },
+    "store": {
+      "pin": "9007199254742115",
+      "uuid": "3a5ff851-5173-5746-af1c-5856857033ee",
+      "sha256": "fd8463697a2c2d8db83a452111d610fac79f684bee7b4e7f9d3b94f7fd5df6f1",
+      "rows": 12,
+      "metadata_sha256": "44062453548b11fabef1a9dbfcb77bfc644394c847d1e91eff373449687f50b8"
+    },
+    "store_returns": {
+      "pin": "9007199254742116",
+      "uuid": "8e34123d-8006-5bd3-baec-49e5bf50c666",
+      "sha256": "8b93eb4a86c7bc10c02b7b139f165c00e0cca8c40b85644d1fee7c50db116e54",
+      "rows": 287867,
+      "metadata_sha256": "74cda6db9b1c241ea2422a609f5e5dec2ef649dba4b77d2506fae60e1c98a5f0"
+    },
+    "store_sales": {
+      "pin": "9007199254742117",
+      "uuid": "d7ffdce5-8fbb-5d51-8e97-c9aa2bc9d21f",
+      "sha256": "86aabd1a3d020752cc9fa86cb0db4a67ec3f1f111c5ca500debc08890ab6d95d",
+      "rows": 2880404,
+      "metadata_sha256": "fae1aa74af5f2c106e3842af5bc62ba4062bf07d54205f1d970f3d8976807c4d"
+    },
+    "time_dim": {
+      "pin": "9007199254742118",
+      "uuid": "57c4e0a3-5e0d-5a10-8722-61f5047bcc9c",
+      "sha256": "6fb781a2d1a65a181a8059e26cee797ee55f929cd9618571c100c05ad64dfb41",
+      "rows": 86400,
+      "metadata_sha256": "a6d032278c3cccff6399349a42dcaea86c7262591a8639b8e7508f40343bf115"
+    },
+    "warehouse": {
+      "pin": "9007199254742119",
+      "uuid": "7bf80a86-b632-5835-a9ff-65cb5e077a6f",
+      "sha256": "fd99c47a6b45c5f1b9215bb131db8f925d8138e99377bc2a3b3fc066c4f6d1e9",
+      "rows": 5,
+      "metadata_sha256": "39b4c91ae8ca1ef6d588fd52bac134fc22734e11c7e7987112044b8966e6f17d"
+    },
+    "web_page": {
+      "pin": "9007199254742120",
+      "uuid": "b9450773-bfa3-587d-a8de-8bd87677f00f",
+      "sha256": "bed71dc71a7091bb6839d056a89c3ebe31ee43334e1a10f4a20ca93bf157a6f4",
+      "rows": 60,
+      "metadata_sha256": "e9da52fce7ba3bdcdc3bee57518dcc0e31f2290a383ab48a15ebcd6005b15766"
+    },
+    "web_returns": {
+      "pin": "9007199254742121",
+      "uuid": "9d5e9575-ff71-5d66-864f-e5345e2a56b1",
+      "sha256": "d7d32d0b552d3ad85f66c3555362a206f2419e3785e07b24fa8bc8d15f82347b",
+      "rows": 71654,
+      "metadata_sha256": "9f8a4013d50bac77d907442867923504f2230f3746aabb83a0c05c45fec878d2"
+    },
+    "web_sales": {
+      "pin": "9007199254742122",
+      "uuid": "ea7490a2-03ac-54c6-8860-f482ed963863",
+      "sha256": "a5d1f66522b5bf8f9bdaf86d59354e8cc0d18ae3c806b36797169b9e7bfeddfd",
+      "rows": 719384,
+      "metadata_sha256": "a51fa1d587d1c386cc53caa863f7c3bde8b18b65c3464a4597ed789b1337f00f"
+    },
+    "web_site": {
+      "pin": "9007199254742123",
+      "uuid": "46d72f9c-9be3-5d41-99a8-c8de8b99a28a",
+      "sha256": "ef28386f58c4099e8883aebf5438b5fae489e566afa456b26b3991f43d6ed82c",
+      "rows": 30,
+      "metadata_sha256": "49b61990bbd28d72e96d0f77c9d58b69d315905fcdbc8ac0e9dc64f2b75a517a"
+    }
+  },
+  "runs": {
+    "2": {
+      "sql_sha256": "dafd37ccffa75b466bfd38050670d1d73d18fee7bf7ae0cd6e295ed69615364d",
+      "status": "ok",
+      "seconds": 0.8925336399115622,
+      "columns": [
+        [
+          "d_week_seq1",
+          20
+        ],
+        [
+          "round",
+          1700
+        ],
+        [
+          "round",
+          1700
+        ],
+        [
+          "round",
+          1700
+        ],
+        [
+          "round",
+          1700
+        ],
+        [
+          "round",
+          1700
+        ],
+        [
+          "round",
+          1700
+        ],
+        [
+          "round",
+          1700
+        ]
+      ],
+      "rows": 2513,
+      "digest": "e4d5a6c1e28a85a2cbdee0fa78a84698f9936fe08a2023a8c1297bd2c673ab52"
+    },
+    "7": {
+      "sql_sha256": "31f782ae0d0754ee6bc8bf8abe2d40c0b9433b60bd6d7a67cf0f9d10270991b6",
+      "status": "ok",
+      "seconds": 0.6459881560876966,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "agg1",
+          1700
+        ],
+        [
+          "agg2",
+          1700
+        ],
+        [
+          "agg3",
+          1700
+        ],
+        [
+          "agg4",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "009d14f958776bd4db12b04b2d2de1a71d4385617c1a02bc4e89499e30e6a0cb"
+    },
+    "9": {
+      "sql_sha256": "fb892473264a1981ca149891e465ff33e275bb0e429677f9a3d1a2d8762f7aaf",
+      "status": "ok",
+      "seconds": 2.0423688900191337,
+      "columns": [
+        [
+          "bucket1",
+          1700
+        ],
+        [
+          "bucket2",
+          1700
+        ],
+        [
+          "bucket3",
+          1700
+        ],
+        [
+          "bucket4",
+          1700
+        ],
+        [
+          "bucket5",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "08809f8265aeb1175ef6de0636c4581887b98cfa97f3db2fbd621418a9cd2b4f"
+    },
+    "13": {
+      "sql_sha256": "79d2d7bc0d44d38da6f8fb8c843dd28cf3e0a960520ad919f124a6d10d6cf8a5",
+      "status": "ok",
+      "seconds": 0.6185143671464175,
+      "columns": [
+        [
+          "avg",
+          1700
+        ],
+        [
+          "avg",
+          1700
+        ],
+        [
+          "avg",
+          1700
+        ],
+        [
+          "sum",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "22998e5ae31cf8a50547582c48122f3d7b6e669ae4874f982614a94d0f4b4c42"
+    },
+    "19": {
+      "sql_sha256": "273bd373f629a2388cb355eb629c1112f7ef184fc63a77bc905f66574f0ae2c5",
+      "status": "ok",
+      "seconds": 0.5948617940302938,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "ca_country",
+          25
+        ],
+        [
+          "ca_state",
+          25
+        ],
+        [
+          "ca_county",
+          25
+        ],
+        [
+          "agg1",
+          1700
+        ],
+        [
+          "agg2",
+          1700
+        ],
+        [
+          "agg3",
+          1700
+        ],
+        [
+          "agg4",
+          1700
+        ],
+        [
+          "agg5",
+          1700
+        ],
+        [
+          "agg6",
+          1700
+        ],
+        [
+          "agg7",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "5a9bc53af4a0dd9eb66c4e4e96c74974214cddcb553a83c8678b0eb9052a467e"
+    },
+    "22": {
+      "sql_sha256": "ddd70f5fd4c529b2c129949aab4600b3602921933271a92f4a6e5fb8c81755b1",
+      "status": "ok",
+      "seconds": 0.7526582020800561,
+      "columns": [
+        [
+          "w_warehouse_name",
+          25
+        ],
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "inv_before",
+          20
+        ],
+        [
+          "inv_after",
+          20
+        ]
+      ],
+      "rows": 100,
+      "digest": "49bef6b50046819d3bff8b7d9fb89c9bfc15623ee38a37658b1c4b740347a87d"
+    },
+    "23": {
+      "sql_sha256": "818f3e4cf3cd9564e5a74ea81186cf227fc562eb7a0412eb90c50f3aab2d5dab",
+      "status": "ok",
+      "seconds": 2.001012549037114,
+      "columns": [
+        [
+          "i_product_name",
+          25
+        ],
+        [
+          "i_brand",
+          25
+        ],
+        [
+          "i_class",
+          25
+        ],
+        [
+          "i_category",
+          25
+        ],
+        [
+          "qoh",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "9600df02071bd0fef359039d6601a0f09bf7e5a24015688f3f2dfdf989b854b4"
+    },
+    "29": {
+      "sql_sha256": "a829e4f451593bbfbada6e77ab18090a0b21704c94230327e634e7ea13e72db9",
+      "status": "ok",
+      "seconds": 0.5940990869421512,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "agg1",
+          1700
+        ],
+        [
+          "agg2",
+          1700
+        ],
+        [
+          "agg3",
+          1700
+        ],
+        [
+          "agg4",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "d99556e7f6d1b96b474908d40f379b6b2412c581f41cfb1f43c2072981f251ab"
+    },
+    "30": {
+      "sql_sha256": "d7f84d4dabbe3e479892f4428c5d2b7e6fd856874c67c64cd81378f500db85d0",
+      "status": "ok",
+      "seconds": 0.36345568601973355,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "s_state",
+          25
+        ],
+        [
+          "g_state",
+          23
+        ],
+        [
+          "agg1",
+          1700
+        ],
+        [
+          "agg2",
+          1700
+        ],
+        [
+          "agg3",
+          1700
+        ],
+        [
+          "agg4",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "11d26551e82b2829c3f4dd5d9405cd60e51fb78a00957fbfa963819548e1badb"
+    },
+    "31": {
+      "sql_sha256": "174903f0c58697e80691f5361810e6e5c8b11a9cd0c34e91abf5e014fc8755f4",
+      "status": "ok",
+      "seconds": 1.4785118028521538,
+      "columns": [
+        [
+          "b1_lp",
+          1700
+        ],
+        [
+          "b1_cnt",
+          20
+        ],
+        [
+          "b1_cntd",
+          20
+        ],
+        [
+          "b2_lp",
+          1700
+        ],
+        [
+          "b2_cnt",
+          20
+        ],
+        [
+          "b2_cntd",
+          20
+        ],
+        [
+          "b3_lp",
+          1700
+        ],
+        [
+          "b3_cnt",
+          20
+        ],
+        [
+          "b3_cntd",
+          20
+        ],
+        [
+          "b4_lp",
+          1700
+        ],
+        [
+          "b4_cnt",
+          20
+        ],
+        [
+          "b4_cntd",
+          20
+        ],
+        [
+          "b5_lp",
+          1700
+        ],
+        [
+          "b5_cnt",
+          20
+        ],
+        [
+          "b5_cntd",
+          20
+        ],
+        [
+          "b6_lp",
+          1700
+        ],
+        [
+          "b6_cnt",
+          20
+        ],
+        [
+          "b6_cntd",
+          20
+        ]
+      ],
+      "rows": 1,
+      "digest": "dfde5af06e6462a5f4604b7818b198a7c209423d77e3868d9ad74332fc90603a"
+    },
+    "34": {
+      "sql_sha256": "db4cba55e84d1a8e58d722e8107966ec95665292579fe2fc6d333416e8a44630",
+      "status": "ok",
+      "seconds": 4.634721317095682,
+      "columns": [
+        [
+          "ca_county",
+          25
+        ],
+        [
+          "d_year",
+          20
+        ],
+        [
+          "web_q1_q2_increase",
+          1700
+        ],
+        [
+          "store_q1_q2_increase",
+          1700
+        ],
+        [
+          "web_q2_q3_increase",
+          1700
+        ],
+        [
+          "store_q2_q3_increase",
+          1700
+        ]
+      ],
+      "rows": 47,
+      "digest": "3dd8aca93384f6be25b028524ebb85881b00b75d322c840070cf530ef786e9ff"
+    },
+    "39": {
+      "sql_sha256": "a5c11d6ff57f5abe92bce2237e9d7e848cda5d3be533c51456cf12084c3bf5e1",
+      "status": "ok",
+      "seconds": 0.48921451694332063,
+      "columns": [
+        [
+          "gross_margin",
+          1700
+        ],
+        [
+          "i_category",
+          25
+        ],
+        [
+          "i_class",
+          25
+        ],
+        [
+          "lochierarchy",
+          23
+        ],
+        [
+          "rank_within_parent",
+          20
+        ]
+      ],
+      "rows": 100,
+      "digest": "cdeda79f72482b0a82bd917ebd5728fc7af2a4c85333e7da5a0bd74cfeccc5ab"
+    },
+    "42": {
+      "sql_sha256": "d3256e0dfae3786911262411b74ce5c62c18da952ede084a63933f67d183858e",
+      "status": "ok",
+      "seconds": 1.8556319761555642,
+      "columns": [
+        [
+          "w_warehouse_sk",
+          20
+        ],
+        [
+          "i_item_sk",
+          20
+        ],
+        [
+          "d_moy",
+          20
+        ],
+        [
+          "mean",
+          1700
+        ],
+        [
+          "cov",
+          1700
+        ],
+        [
+          "w_warehouse_sk",
+          20
+        ],
+        [
+          "i_item_sk",
+          20
+        ],
+        [
+          "d_moy",
+          20
+        ],
+        [
+          "mean",
+          1700
+        ],
+        [
+          "cov",
+          1700
+        ]
+      ],
+      "rows": 230,
+      "digest": "b9aab19a6d62c7e49ccdc7de2fb577e7899c0c16467e6bbb2bd8253e8d8df4d3"
+    },
+    "43": {
+      "sql_sha256": "2fd71dd4a140d91f32fc02dcf02137eae173565f7819bfd335e9358a49ba2b79",
+      "status": "ok",
+      "seconds": 1.8917650280054659,
+      "columns": [
+        [
+          "w_warehouse_sk",
+          20
+        ],
+        [
+          "i_item_sk",
+          20
+        ],
+        [
+          "d_moy",
+          20
+        ],
+        [
+          "mean",
+          1700
+        ],
+        [
+          "cov",
+          1700
+        ],
+        [
+          "w_warehouse_sk",
+          20
+        ],
+        [
+          "i_item_sk",
+          20
+        ],
+        [
+          "d_moy",
+          20
+        ],
+        [
+          "mean",
+          1700
+        ],
+        [
+          "cov",
+          1700
+        ]
+      ],
+      "rows": 6,
+      "digest": "cece6dd30fe18f88d41d80cd49d0b638d3e06c5305cdf5da253c06e70c7679fb"
+    },
+    "51": {
+      "sql_sha256": "06212a94bdf2958d15ddab54ea46300d65daf06bf8ea1a71afe25192ba813057",
+      "status": "ok",
+      "seconds": 1.4503807330038399,
+      "columns": [
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "s_company_name",
+          25
+        ],
+        [
+          "d_year",
+          20
+        ],
+        [
+          "avg_monthly_sales",
+          1700
+        ],
+        [
+          "sum_sales",
+          1700
+        ],
+        [
+          "psum",
+          1700
+        ],
+        [
+          "nsum",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "bb5cd7d63dd88e0fd25804078861ffb1dcb5e0bb5ae44a61bcb5735ea39db017"
+    },
+    "52": {
+      "sql_sha256": "8a930f6572320a7a0d9012016bbbefddac031b258c0787a55694005dfcfa46e9",
+      "status": "ok",
+      "seconds": 0.5858059658203274,
+      "columns": [
+        [
+          "sum",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "e6acd4cb2bfea0d23d072926f1ea10c85efdf26e2a3cb3706e0582a4eb4d6a3d"
+    },
+    "63": {
+      "sql_sha256": "dcea09fdacf203802b94b99168acf33535a115cad40744552af93ca5dc2521c4",
+      "status": "ok",
+      "seconds": 0.9599490170367062,
+      "columns": [
+        [
+          "s_store_name1",
+          25
+        ],
+        [
+          "s_store_id1",
+          25
+        ],
+        [
+          "d_week_seq1",
+          20
+        ],
+        [
+          "?column?",
+          1700
+        ],
+        [
+          "?column?",
+          1700
+        ],
+        [
+          "?column?",
+          1700
+        ],
+        [
+          "?column?",
+          1700
+        ],
+        [
+          "?column?",
+          1700
+        ],
+        [
+          "?column?",
+          1700
+        ],
+        [
+          "?column?",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "0a735750c8db459c653e2c5f94580ab65dbccc22d27e65f8e30a7938bfea1abd"
+    },
+    "79": {
+      "sql_sha256": "fe34dbec2f465ba39c4fbb981e69811ed388f1e30b2478f8229bce93ac7e9c13",
+      "status": "ok",
+      "seconds": 1.2853700360283256,
+      "columns": [
+        [
+          "prev_year",
+          20
+        ],
+        [
+          "year",
+          20
+        ],
+        [
+          "i_brand_id",
+          20
+        ],
+        [
+          "i_class_id",
+          20
+        ],
+        [
+          "i_category_id",
+          20
+        ],
+        [
+          "i_manufact_id",
+          20
+        ],
+        [
+          "prev_yr_cnt",
+          1700
+        ],
+        [
+          "curr_yr_cnt",
+          1700
+        ],
+        [
+          "sales_cnt_diff",
+          1700
+        ],
+        [
+          "sales_amt_diff",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "2f0c0716a64c91e57d7fc46d71b7374c23e114f2f734424946518652f2d156ff"
+    },
+    "82": {
+      "sql_sha256": "42a2eab479d0b986834b4f762412cff399cfa631052e389fe4a7859bb04906bc",
+      "status": "ok",
+      "seconds": 1.767300012987107,
+      "columns": [
+        [
+          "ss_customer_sk",
+          20
+        ],
+        [
+          "ratio",
+          1700
+        ],
+        [
+          "store_qty",
+          1700
+        ],
+        [
+          "store_wholesale_cost",
+          1700
+        ],
+        [
+          "store_sales_price",
+          1700
+        ],
+        [
+          "other_chan_qty",
+          1700
+        ],
+        [
+          "other_chan_wholesale_cost",
+          1700
+        ],
+        [
+          "other_chan_sales_price",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "a345ef52a4938ce5f4f2b811ccdd9702ec308f105649420e08acd7f0db632392"
+    },
+    "89": {
+      "sql_sha256": "ab5df9a565ae0794510f922553185ac91dd4b1c23783690f311253575a46384c",
+      "status": "ok",
+      "seconds": 0.702241939958185,
+      "columns": [
+        [
+          "substr",
+          25
+        ],
+        [
+          "avg",
+          1700
+        ],
+        [
+          "avg",
+          1700
+        ],
+        [
+          "avg",
+          1700
+        ]
+      ],
+      "rows": 7,
+      "digest": "59b878a6a73effda9d3d13e8f0ee0a48b69007ecba8fde80dc262658980852e5"
+    },
+    "1": {
+      "sql_sha256": "85ad09031d1f4d3768f241b784304a9c13585d1a470a78cee97be9da71d08e58",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.000440567964688
+    },
+    "4": {
+      "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.0067847489845
+    },
+    "5": {
+      "sql_sha256": "bcc6c2aaee81ee3e80f239e87e9c8d9cb45a43674f47348b4f2623895a27e590",
+      "status": "ok",
+      "seconds": 0.7612775589805096,
+      "columns": [
+        [
+          "channel",
+          25
+        ],
+        [
+          "id",
+          25
+        ],
+        [
+          "sales",
+          1700
+        ],
+        [
+          "returns",
+          1700
+        ],
+        [
+          "profit",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "02f0f67cc8c5422db941e92a84b7d4809a2aec242efe3da7f0ab9ed978e3a721"
+    },
+    "6": {
+      "sql_sha256": "432b3767e4297c13adf887569d8b7504eab68f43e913c066f19cb85053312eb6",
+      "status": "ok",
+      "seconds": 23.35607141093351,
+      "columns": [
+        [
+          "state",
+          25
+        ],
+        [
+          "cnt",
+          20
+        ]
+      ],
+      "rows": 44,
+      "digest": "c02c2848a769b587a63c27a490ed01015b60fbdd15afeadd25b9c38ace68c809"
+    },
+    "8": {
+      "sql_sha256": "aafc07059a27d1bc035581847426ac73e2c6cca0c54b3f416c5618b46b45fc08",
+      "status": "ok",
+      "seconds": 0.2032599109224975,
+      "columns": [
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "sum",
+          1700
+        ]
+      ],
+      "rows": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "10": {
+      "sql_sha256": "5b4174457be86ed34386445d2bd29d0c7dddb097adfb93e23b2a7fb6656f81d2",
+      "status": "ok",
+      "seconds": 0.6105786950793117,
+      "columns": [
+        [
+          "cd_gender",
+          25
+        ],
+        [
+          "cd_marital_status",
+          25
+        ],
+        [
+          "cd_education_status",
+          25
+        ],
+        [
+          "cnt1",
+          20
+        ],
+        [
+          "cd_purchase_estimate",
+          20
+        ],
+        [
+          "cnt2",
+          20
+        ],
+        [
+          "cd_credit_rating",
+          25
+        ],
+        [
+          "cnt3",
+          20
+        ],
+        [
+          "cd_dep_count",
+          20
+        ],
+        [
+          "cnt4",
+          20
+        ],
+        [
+          "cd_dep_employed_count",
+          20
+        ],
+        [
+          "cnt5",
+          20
+        ],
+        [
+          "cd_dep_college_count",
+          23
+        ],
+        [
+          "cnt6",
+          20
+        ]
+      ],
+      "rows": 2,
+      "digest": "888c625dc400dcae4d6eacca2086a11c425b7b9d3552aeba65641d8a5656dafa"
+    },
+    "11": {
+      "sql_sha256": "db89ac8c3f05007716aa62b907ea10de589987d51803bd09300e22fb192fde80",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.000419438816607
+    },
+    "14": {
+      "sql_sha256": "e6ade4090bb274de2b7bb55f587376379a81a6030194bb70c7ca2188873ca274",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.041775458958
+    },
+    "15": {
+      "sql_sha256": "e96164f2dec49d80118e20cbc0dfbaafcee5ceb8c2b59abd5c0ca584ceeb85a7",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.000377584947273
+    },
+    "17": {
+      "sql_sha256": "372bcb1824dddbc1f31b9c8bd6f64dab2b09349e164967e85bfe97e9d6722f3d",
+      "status": "ok",
+      "seconds": 0.2938628811389208,
+      "columns": [
+        [
+          "order count",
+          20
+        ],
+        [
+          "total shipping cost",
+          1700
+        ],
+        [
+          "total net profit",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "5c4f4e2580cf9ca90945ef3e3fce0c34962f42815d61a3babfc5bbc1bea793c6"
+    },
+    "18": {
+      "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+      "status": "ok",
+      "seconds": 7.417598251020536,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "i_item_desc",
+          25
+        ],
+        [
+          "s_state",
+          25
+        ],
+        [
+          "store_sales_quantitycount",
+          20
+        ],
+        [
+          "store_sales_quantityave",
+          1700
+        ],
+        [
+          "store_sales_quantitystdev",
+          1700
+        ],
+        [
+          "store_sales_quantitycov",
+          1700
+        ],
+        [
+          "store_returns_quantitycount",
+          20
+        ],
+        [
+          "store_returns_quantityave",
+          1700
+        ],
+        [
+          "store_returns_quantitystdev",
+          1700
+        ],
+        [
+          "store_returns_quantitycov",
+          1700
+        ],
+        [
+          "catalog_sales_quantitycount",
+          20
+        ],
+        [
+          "catalog_sales_quantityave",
+          1700
+        ],
+        [
+          "catalog_sales_quantitystdev",
+          1700
+        ],
+        [
+          "catalog_sales_quantitycov",
+          1700
+        ]
+      ],
+      "rows": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "20": {
+      "sql_sha256": "e86601665f7cabad75872091e2d4dcaa51b6d6b5dd4465e2e08fe93d9adfea1f",
+      "status": "ok",
+      "seconds": 0.19799311622045934,
+      "columns": [
+        [
+          "brand_id",
+          20
+        ],
+        [
+          "brand",
+          25
+        ],
+        [
+          "i_manufact_id",
+          20
+        ],
+        [
+          "i_manufact",
+          25
+        ],
+        [
+          "ext_price",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "9371a9c71339b155dd321290f6810ab9ff5c9ec52cb9efe3f14a7c9175b5013a"
+    },
+    "24": {
+      "sql_sha256": "e4f673594d5bb9f9a460a50a81f87c856d846d1c1e62c2dfac51538cb0957e95",
+      "status": "ok",
+      "seconds": 3.096945035038516,
+      "columns": [
+        [
+          "sum",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "161a1bfffa621be8ff92c3a770b613a877f77c8a2d865342c10988ae7f72aa6b"
+    },
+    "25": {
+      "sql_sha256": "25e8abe1533ac231e1a7aec04fd135c96c43e7a0def446cb4bdc81ac4dba856a",
+      "status": "ok",
+      "seconds": 3.2211145360488445,
+      "columns": [
+        [
+          "c_last_name",
+          25
+        ],
+        [
+          "c_first_name",
+          25
+        ],
+        [
+          "sales",
+          1700
+        ]
+      ],
+      "rows": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "26": {
+      "sql_sha256": "7191cb720afcfbcb7aeb09fba1835f51e41c79cf18af38d396cfea691a499e0e",
+      "status": "ok",
+      "seconds": 0.02105872705578804,
+      "columns": [
+        [
+          "c_last_name",
+          25
+        ],
+        [
+          "c_first_name",
+          25
+        ],
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "paid",
+          1700
+        ]
+      ],
+      "rows": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "27": {
+      "sql_sha256": "a187cc8f515ba7c538a04cc6749652772a932d9776c6acb8f8b229b80b425b80",
+      "status": "ok",
+      "seconds": 0.02211939706467092,
+      "columns": [
+        [
+          "c_last_name",
+          25
+        ],
+        [
+          "c_first_name",
+          25
+        ],
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "paid",
+          1700
+        ]
+      ],
+      "rows": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "28": {
+      "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+      "status": "ok",
+      "seconds": 5.039182101842016,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "i_item_desc",
+          25
+        ],
+        [
+          "s_store_id",
+          25
+        ],
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "store_sales_profit",
+          1700
+        ],
+        [
+          "store_returns_loss",
+          1700
+        ],
+        [
+          "catalog_sales_profit",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f"
+    },
+    "32": {
+      "sql_sha256": "ba67dd4b0a4b38b38d479ee343626cb332de89471c383762bee6ec70c8d10a6e",
+      "status": "ok",
+      "seconds": 1.5886824009940028,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "i_item_desc",
+          25
+        ],
+        [
+          "s_store_id",
+          25
+        ],
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "store_sales_quantity",
+          20
+        ],
+        [
+          "store_returns_quantity",
+          20
+        ],
+        [
+          "catalog_sales_quantity",
+          20
+        ]
+      ],
+      "rows": 3,
+      "digest": "d3a99f0cd7d95f53855b9d3e257921af45f6987569e9e2395f88e7b48b0c656f"
+    },
+    "35": {
+      "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+      "status": "ok",
+      "seconds": 14.322795353131369,
+      "columns": [
+        [
+          "excess discount amount",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+    },
+    "36": {
+      "sql_sha256": "e00b6bb0991844df7d92365ca31959e4d30b62244e9f45e0ee7027a8c5d9671f",
+      "status": "ok",
+      "seconds": 0.37926947697997093,
+      "columns": [
+        [
+          "i_manufact_id",
+          20
+        ],
+        [
+          "total_sales",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "213f796501423434def13da769c7943a45a575bcd4092c1f9fb1514ee82994d1"
+    },
+    "45": {
+      "sql_sha256": "6a631cd4b3355678dbfad1f5ddccd491e5af2eb5a400e9e3ab2ed80c4085e07e",
+      "status": "ok",
+      "seconds": 0.25256547797471285,
+      "columns": [
+        [
+          "i_product_name",
+          25
+        ]
+      ],
+      "rows": 1,
+      "digest": "d6ed7ec06a771399c7873bf0e75e590b8d194d909168b464418ad18defb0fa9c"
+    },
+    "48": {
+      "sql_sha256": "0ea87439b14020c55702f72df5d87f40a6122be4d7c5d0d027c8b98657b2bd8d",
+      "status": "ok",
+      "seconds": 0.8479097508825362,
+      "columns": [
+        [
+          "rnk",
+          20
+        ],
+        [
+          "best_performing",
+          25
+        ],
+        [
+          "worst_performing",
+          25
+        ]
+      ],
+      "rows": 10,
+      "digest": "ba6156a25f0df4642da3511174a2d356e0f5c11101118d54685af173c4df4ecd"
+    },
+    "50": {
+      "sql_sha256": "504c8f86f87d0ef8a56ae187220d12aaa0f871756c28d76bec8330a32a1ad303",
+      "status": "ok",
+      "seconds": 0.3033014398533851,
+      "columns": [
+        [
+          "c_last_name",
+          25
+        ],
+        [
+          "c_first_name",
+          25
+        ],
+        [
+          "ca_city",
+          25
+        ],
+        [
+          "bought_city",
+          25
+        ],
+        [
+          "ss_ticket_number",
+          20
+        ],
+        [
+          "amt",
+          1700
+        ],
+        [
+          "profit",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "dc2f47cec0417f6ea528b31b24f9f4792100fefe6abfb9b648d565e30aa0744b"
+    },
+    "54": {
+      "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+      "status": "ok",
+      "seconds": 3.95737771387212,
+      "columns": [
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "s_company_id",
+          20
+        ],
+        [
+          "s_street_number",
+          25
+        ],
+        [
+          "s_street_name",
+          25
+        ],
+        [
+          "s_street_type",
+          25
+        ],
+        [
+          "s_suite_number",
+          25
+        ],
+        [
+          "s_city",
+          25
+        ],
+        [
+          "s_county",
+          25
+        ],
+        [
+          "s_state",
+          25
+        ],
+        [
+          "s_zip",
+          25
+        ],
+        [
+          "30 days",
+          20
+        ],
+        [
+          "31-60 days",
+          20
+        ],
+        [
+          "61-90 days",
+          20
+        ],
+        [
+          "91-120 days",
+          20
+        ],
+        [
+          ">120 days",
+          20
+        ]
+      ],
+      "rows": 6,
+      "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15"
+    },
+    "55": {
+      "sql_sha256": "3df929328dbde2ba3165497515a5e4bfa4f8151a8b159535481e655a2289b8ec",
+      "status": "ok",
+      "seconds": 0.9829693969804794,
+      "columns": [
+        [
+          "item_sk",
+          20
+        ],
+        [
+          "d_date",
+          1082
+        ],
+        [
+          "web_sales",
+          1700
+        ],
+        [
+          "store_sales",
+          1700
+        ],
+        [
+          "web_cumulative",
+          1700
+        ],
+        [
+          "store_cumulative",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "faeeda9781669425c45b4941299437b7815be2e9846ca05bbd9fda212ffaf434"
+    },
+    "58": {
+      "sql_sha256": "33b7fe6cde2a7a3a872b63f4ba16f2bac7674c6326d6adb15b9c4cc91e995c05",
+      "status": "ok",
+      "seconds": 1.8985605649650097,
+      "columns": [
+        [
+          "segment",
+          23
+        ],
+        [
+          "num_customers",
+          20
+        ],
+        [
+          "segment_base",
+          23
+        ]
+      ],
+      "rows": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "64": {
+      "sql_sha256": "67b8e509c4fd6288c58f6acfd70a479bd1f53aee9db7414e82c082b52eb2eb51",
+      "status": "ok",
+      "seconds": 0.38025035499595106,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "total_sales",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "c36aacf5188c0581b91c7baa235350cdef4cc6b0801438ffbd59e70b3c8c5242"
+    },
+    "68": {
+      "sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.04513114481233
+    },
+    "69": {
+      "sql_sha256": "126660f5e899450080294cfbbaf9d0489f6e1c0ea28a003c3e9f9874c52ca5c4",
+      "status": "ok",
+      "seconds": 0.9187679879833013,
+      "columns": [
+        [
+          "s_store_name",
+          25
+        ],
+        [
+          "i_item_desc",
+          25
+        ],
+        [
+          "revenue",
+          1700
+        ],
+        [
+          "i_current_price",
+          1700
+        ],
+        [
+          "i_wholesale_cost",
+          1700
+        ],
+        [
+          "i_brand",
+          25
+        ]
+      ],
+      "rows": 100,
+      "digest": "714fc407b005432e573498d379048aec59ed31e6a0c07025068db800dcc8f2a6"
+    },
+    "71": {
+      "sql_sha256": "8a703acaa6104dea70093fe0aec70010d88d69fea501a36362709fca0a193b53",
+      "status": "ok",
+      "seconds": 3.167111392132938,
+      "columns": [
+        [
+          "i_category",
+          25
+        ],
+        [
+          "i_class",
+          25
+        ],
+        [
+          "i_brand",
+          25
+        ],
+        [
+          "i_product_name",
+          25
+        ],
+        [
+          "d_year",
+          20
+        ],
+        [
+          "d_qoy",
+          20
+        ],
+        [
+          "d_moy",
+          20
+        ],
+        [
+          "s_store_id",
+          25
+        ],
+        [
+          "sumsales",
+          1700
+        ],
+        [
+          "rk",
+          20
+        ]
+      ],
+      "rows": 100,
+      "digest": "a914589ff9d1bc0ff4eeeef57b839f100149796d686fbf3c3b4883eda26835a4"
+    },
+    "72": {
+      "sql_sha256": "ebf6db5c187aac37c60776bffbe1dba99e2d0fd12625d834160d8ed64694542b",
+      "status": "ok",
+      "seconds": 0.23182538920082152,
+      "columns": [
+        [
+          "c_last_name",
+          25
+        ],
+        [
+          "c_first_name",
+          25
+        ],
+        [
+          "ca_city",
+          25
+        ],
+        [
+          "bought_city",
+          25
+        ],
+        [
+          "ss_ticket_number",
+          20
+        ],
+        [
+          "extended_price",
+          1700
+        ],
+        [
+          "extended_tax",
+          1700
+        ],
+        [
+          "list_price",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "afafd3cd79832ffc2bb88e5e2aa28d26711d03d91a92b4e0c8382a1df4e27306"
+    },
+    "74": {
+      "sql_sha256": "23a359e719cda67fa9d33f92bf81280c1d2753014b8a124dfd3903ba18371287",
+      "status": "ok",
+      "seconds": 0.7551614260300994,
+      "columns": [
+        [
+          "total_sum",
+          1700
+        ],
+        [
+          "s_state",
+          25
+        ],
+        [
+          "s_county",
+          25
+        ],
+        [
+          "lochierarchy",
+          23
+        ],
+        [
+          "rank_within_parent",
+          20
+        ]
+      ],
+      "rows": 3,
+      "digest": "536240fdee32dda773c41be8d771b563984e7f896320ab0908380af1352416b4"
+    },
+    "76": {
+      "sql_sha256": "0ba1e2ad1a09601b8e37988b7f599475a128951803c560fa6a5968059d7128ca",
+      "status": "ok",
+      "seconds": 8.22026158310473,
+      "columns": [
+        [
+          "i_item_desc",
+          25
+        ],
+        [
+          "w_warehouse_name",
+          25
+        ],
+        [
+          "d_week_seq",
+          20
+        ],
+        [
+          "no_promo",
+          20
+        ],
+        [
+          "promo",
+          20
+        ],
+        [
+          "total_cnt",
+          20
+        ]
+      ],
+      "rows": 100,
+      "digest": "2813c8e60ebeabe4da66794c1bb1d6dc6e8547513a7ff8c5c60863c69f9bc4a2"
+    },
+    "78": {
+      "sql_sha256": "61c231e61d1d2d88393bc4553de019217faaaf5cab4bdbc6895e314e53e3c5fa",
+      "status": "timeout",
+      "sqlstate": "57014",
+      "seconds": 25.000387032981962
+    },
+    "80": {
+      "sql_sha256": "73bfe6e05fa40339735bd286cdeffa32c79642babab6c3d1ab3b571ce2e2a24f",
+      "status": "ok",
+      "seconds": 0.39411248289979994,
+      "columns": [
+        [
+          "channel",
+          25
+        ],
+        [
+          "col_name",
+          25
+        ],
+        [
+          "d_year",
+          20
+        ],
+        [
+          "d_qoy",
+          20
+        ],
+        [
+          "i_category",
+          25
+        ],
+        [
+          "sales_cnt",
+          20
+        ],
+        [
+          "sales_amt",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "04a75e529de601b9a822918de9f9596dc9ad27e8c44e93322572a0de90590a09"
+    },
+    "81": {
+      "sql_sha256": "07fb4988cb0e3cddadec0c6cea53e5ac40ff5027ab60417c49534acf6d70693f",
+      "status": "ok",
+      "seconds": 0.4023225160781294,
+      "columns": [
+        [
+          "channel",
+          25
+        ],
+        [
+          "id",
+          20
+        ],
+        [
+          "sales",
+          1700
+        ],
+        [
+          "returns",
+          1700
+        ],
+        [
+          "profit",
+          1700
+        ]
+      ],
+      "rows": 44,
+      "digest": "46d9a5a09dec6606e952ffa66ae7f031689b1ef981d5409d698c97d48c9aefbd"
+    },
+    "83": {
+      "sql_sha256": "c3fbde0ab4a2e2007ed8646f67fe4a5701a4836c1e8c329a045d7ff5f9919df4",
+      "status": "ok",
+      "seconds": 0.2794633209705353,
+      "columns": [
+        [
+          "c_last_name",
+          25
+        ],
+        [
+          "c_first_name",
+          25
+        ],
+        [
+          "substr",
+          25
+        ],
+        [
+          "ss_ticket_number",
+          20
+        ],
+        [
+          "amt",
+          1700
+        ],
+        [
+          "profit",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "8592658ac2e12742c52e8a454f4aa28c170c1f7f88e7c4ce1ec9d48c8aae75dd"
+    },
+    "84": {
+      "sql_sha256": "3210c7b9423fe26cb7ca2a57c5c0ddf8ac3f6612fb115aec2e372ba0d71f95fb",
+      "status": "ok",
+      "seconds": 0.39723190292716026,
+      "columns": [
+        [
+          "channel",
+          25
+        ],
+        [
+          "id",
+          25
+        ],
+        [
+          "sales",
+          1700
+        ],
+        [
+          "returns",
+          1700
+        ],
+        [
+          "profit",
+          1700
+        ]
+      ],
+      "rows": 100,
+      "digest": "89c23e43c520573e68a9c7b850351e7fe3527d44fca64c235f52278e839be60a"
+    },
+    "86": {
+      "sql_sha256": "e92bf2b577be880815cbdea0eeb806f9355c7794ab36caef6d81edeb7b6e6b21",
+      "status": "ok",
+      "seconds": 0.807084436994046,
+      "columns": [
+        [
+          "i_item_id",
+          25
+        ],
+        [
+          "i_item_desc",
+          25
+        ],
+        [
+          "i_current_price",
+          1700
+        ]
+      ],
+      "rows": 2,
+      "digest": "b43764b73a3f7636397c614ca67a265edcc8e863c0aaf3d829dc52d8d4ade08c"
+    },
+    "92": {
+      "sql_sha256": "c25163fd5f16ca369ce0bfefbd7b56d5f364af7388429fad3dad89c9eb43012e",
+      "status": "ok",
+      "seconds": 1.4470519800670445,
+      "columns": [
+        [
+          "h8_30_to_9",
+          20
+        ],
+        [
+          "h9_to_9_30",
+          20
+        ],
+        [
+          "h9_30_to_10",
+          20
+        ],
+        [
+          "h10_to_10_30",
+          20
+        ],
+        [
+          "h10_30_to_11",
+          20
+        ],
+        [
+          "h11_to_11_30",
+          20
+        ],
+        [
+          "h11_30_to_12",
+          20
+        ],
+        [
+          "h12_to_12_30",
+          20
+        ]
+      ],
+      "rows": 1,
+      "digest": "7164f1344bf342de0804cf0ef2e7a48517141cc16acd6e6891572756e08ab2b0"
+    },
+    "95": {
+      "sql_sha256": "884be07b6e6626952f8c03d5d4d59685098f199e3adb76a333592f9a022a4423",
+      "status": "ok",
+      "seconds": 0.14850988402031362,
+      "columns": [
+        [
+          "call_center",
+          25
+        ],
+        [
+          "call_center_name",
+          25
+        ],
+        [
+          "manager",
+          25
+        ],
+        [
+          "returns_loss",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "8a203518ee0e3bc7b4789c2fc19c8be0c53dce6f55f38e16127067e52e916df4"
+    },
+    "98": {
+      "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+      "status": "ok",
+      "seconds": 0.45468281698413193,
+      "columns": [
+        [
+          "order count",
+          20
+        ],
+        [
+          "total shipping cost",
+          1700
+        ],
+        [
+          "total net profit",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450"
+    },
+    "99": {
+      "sql_sha256": "3e2c1106f9429851af9eb920c4f33a4e9ba9aceb62de76f031546292dfb8906d",
+      "status": "ok",
+      "seconds": 11.683081563096493,
+      "columns": [
+        [
+          "order count",
+          20
+        ],
+        [
+          "total shipping cost",
+          1700
+        ],
+        [
+          "total net profit",
+          1700
+        ]
+      ],
+      "rows": 1,
+      "digest": "d11c72b53e83200b74af06be8b5798edce8f00ec9a0073ab73b29925e69c10d5"
+    }
+  },
+  "postgres": "PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 14.2.0-4ubuntu2~24.04.1) 14.2.0, 64-bit"
+}

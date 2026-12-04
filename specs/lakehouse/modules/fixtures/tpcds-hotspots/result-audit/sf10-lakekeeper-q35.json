@@ -1,0 +1,64 @@
+{
+  "scale": "sf10",
+  "query": 35,
+  "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+  "module_sha256": "885c328030826b096859179f449965046ecdb3ede1e4c183aa017aef613b6d6f",
+  "tables": {
+    "date_dim": {
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+      "pin": "4331476042592330844",
+      "metadata_location": "s3://warehouse/01a1f6c8-af13-74a9-bc5a-96fb7846dd60/metadata/00001-01a1f6c8-af72-7583-839c-89d69dae40f8.gz.metadata.json",
+      "native_loaded_rows": 73049,
+      "total_data_files": "1"
+    },
+    "item": {
+      "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+      "pin": "3689458578731196815",
+      "metadata_location": "s3://warehouse/01a1f6c8-affe-74a9-a79b-09a0a302e870/metadata/00001-01a1f6c8-b0a7-7417-9930-9ccdbcaa2766.gz.metadata.json",
+      "native_loaded_rows": 102000,
+      "total_data_files": "1"
+    },
+    "catalog_sales": {
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+      "pin": "1016580327535227548",
+      "metadata_location": "s3://warehouse/01a1f6c8-92f2-7275-9b16-36b22be8bb48/metadata/00007-01a1f6c8-ab9b-7258-80f2-523118aab16d.gz.metadata.json",
+      "native_loaded_rows": 14401261,
+      "total_data_files": "55"
+    }
+  },
+  "arms": {
+    "native_postgres": {
+      "status": "ok",
+      "rows": 1,
+      "returned_numeric": "241680.96",
+      "typed_multiset_sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+      "columns": [
+        "excess discount amount"
+      ],
+      "seconds": 1.1368446350097656
+    },
+    "corrected_fdw": {
+      "status": "ok",
+      "rows": 1,
+      "returned_numeric": "241680.96",
+      "typed_multiset_sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+      "columns": [
+        "excess discount amount"
+      ],
+      "seconds": 250.82604905520566
+    },
+    "original_duckdb": {
+      "status": "ok",
+      "rows": 1,
+      "returned_numeric": "241680.96",
+      "typed_multiset_sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+      "columns": [
+        "excess discount amount"
+      ]
+    }
+  },
+  "method": "Original SQL over pinned FDW and native PostgreSQL tables independently imported by DuckDB Iceberg scan from the same pins, preserving original column types and all rows. Multiplicity-preserving typed digest.",
+  "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+  "duckdb": "1.4.4",
+  "binding": "Same explicit snapshot_id options and read-only user mapping as the existing LAN FDW scale fixtures, with table UUID and snapshot existence independently rechecked."
+}

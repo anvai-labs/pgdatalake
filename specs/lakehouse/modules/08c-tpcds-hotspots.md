@@ -10,6 +10,23 @@ Use the original SQL on native PostgreSQL tables over the same typed, pinned dat
 
 PostgreSQL evaluates temporal and floating-point comparisons locally while the pruning interface carries untyped JSON numbers. Enabling them requires agreement between the PostgreSQL comparison semantics, the Iceberg field and the physical Parquet statistics, including precision, time zone, rounding and NaNs. The shared kernel admits a group for a strict greater-than condition when its maximum exceeds the literal. Unknown comparisons retain candidates for the caller's exact filter.
 
+### Independent native replay of the 63 SF1 queries
+
+Stock PostgreSQL loaded all rows of the 24 pinned Parquet files into native tables. The corrected FDW read the same files through Iceberg. Each ran the original SQL with a 25-second statement cap. Native PostgreSQL completed 56 queries and the corrected FDW completed 54. All 51 pairs with two complete results matched on row count and typed multiset digest. The other 12 pairs lack a complete result from at least one arm. The replay checks returned values and multiplicity. Ordering and ties at a LIMIT require separate evidence. [Native executions](fixtures/tpcds-hotspots/result-audit/native-pg-sf1-returns.json) · [Corrected FDW executions](fixtures/tpcds-hotspots/result-audit/corrected-fdw-sf1-returns.json)
+
+| Signed SF1 comparison with native PostgreSQL | Matched | Different | Incomplete |
+|---|---:|---:|---:|
+| Archived FDW, join bound off | 48 | 1 (q22) | 14 |
+| Archived FDW, join bound on | 50 | 1 (q22) | 12 |
+| Archived DuckDB, original SQL | 34 | 20 | 9 |
+| Corrected FDW, join bound off | 51 | 0 | 12 |
+
+Of the 20 original FDW/DuckDB disagreements, the historical FDW matched native PostgreSQL on 19. All 106 completed historical FDW executions in the two original arms also reconciled their object HEADs, combined GETs and response bytes to the independent wire recorder. The workbook keeps request classes, byte counts, censored runs and illustrative request prices separate. Its q98 ANALYZE results describe the pre-correction reader. The corrected q98 default plan reached the 25-second cap. Run the paired cost experiment again before attributing those savings to the current build. [Performance and cost workbook](fixtures/tpcds-hotspots/result-audit/reader-performance-and-cost.xlsx)
+
+The independent Lakekeeper SF1 q22 run returned zero rows from native PostgreSQL, the corrected FDW and DuckDB. On SF10, all three returned the exact q35 numeric value 241680.96. Lakekeeper's SF10 `tpcds` namespace lacked `inventory` for this audit, so q22 has no SF10 result or timing. These are single-run correctness checks. The receipts identify each table UUID and snapshot. [SF1 q22](fixtures/tpcds-hotspots/result-audit/sf1-lakekeeper-q22.json) · [SF10 q35](fixtures/tpcds-hotspots/result-audit/sf10-lakekeeper-q35.json) · [SF10 q22 missing input](fixtures/tpcds-hotspots/result-audit/sf10-lakekeeper-q22.json)
+
+From the repository root, run `python3 -m unittest discover -s scripts/perf -p test_native_result_audit.py -v` to verify the SQL hashes, pinned-file identities, recorded comparisons and original wire totals.
+
 ## Ranking and coverage
 
 The retained SF1 data contains 863 statement records across 14 cohorts. The primary ranking uses the broad DS3 AUTO sweep, with 98 completions and five cancellations across 103 SQL files. Each completion has one timed execution. qN identifies the repository file `queryN.sql`. The replay uses the union of the per-cohort top 20 by completed latency, object requests or object bytes, plus the DS3 timeout watchlist. It covers 63 distinct files. Ties use ascending file number. [All cohort ranks](fixtures/tpcds-hotspots/sweeps.csv) · [Per-query plans, coverage, result checks and decisions](fixtures/tpcds-hotspots/plan-decisions.csv)
