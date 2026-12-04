@@ -37,7 +37,10 @@
 #                    -c lakehouse.publish_database=$PGDATABASE"
 # The extension is created here (the server may be a fresh cluster).
 # Optional: SERVER_LOG=<postmaster log> also asserts the orphan never produced
-# a per-cycle "publish of ... failed" line. Re-runnable: cleans up first.
+# a per-cycle "publish of ... failed" line. Only the lines written DURING this
+# run are examined (the file's line count is captured at start), so a reused
+# local log carrying such a line from an older binary cannot false-FAIL.
+# Re-runnable: cleans up first.
 set -eu
 
 PGHOST=${PGHOST:-localhost}
@@ -55,6 +58,9 @@ SCOPE_WAIT=${SCOPE_WAIT:-40}
 # restored from a dump of another database (ds3 pilot)
 ORPHAN_RELID=${ORPHAN_RELID:-2147483000}
 SERVER_LOG=${SERVER_LOG:-}
+# the log assertion below only looks at lines appended after this point
+SERVER_LOG_MARK=0
+[ -n "$SERVER_LOG" ] && [ -f "$SERVER_LOG" ] && SERVER_LOG_MARK=$(wc -l < "$SERVER_LOG")
 
 NS=pubscope
 REMTBL_IN="$NS.scope_in"
@@ -113,9 +119,14 @@ elif verb == "snapshots":
     else:
         assert status == 200, f"load {name}: HTTP {status}"
         snaps = (body.get("metadata") or {}).get("snapshots", [])
-        # the catalog returns the array in no defined order (observed both
-        # ways within a minute on identical metadata): oldest-first by time
-        snaps = sorted(snaps, key=lambda s: (s.get("timestamp-ms") or 0, s.get("snapshot-id") or 0))
+        # the catalog returns the array in NO defined order (seven distinct
+        # orders of four snapshots across eight GETs on identical metadata):
+        # oldest-first by the catalog-assigned sequence number, which is
+        # strictly monotonic, with the commit timestamp as the fallback
+        # unsequenced snapshots (a pre-sequence-number history) are the OLDEST:
+        # sort them first, not last
+        snaps = sorted(snaps, key=lambda s: (s.get("sequence-number") if s.get("sequence-number") is not None else -1,
+                                             s.get("timestamp-ms") or 0, s.get("snapshot-id") or 0))
         print(len(snaps))
         for s in snaps:
             summary = s.get("summary") or {}
@@ -222,8 +233,8 @@ OUT_STATE=$(psql_val "SELECT published::text || '/' || (published_snapshot_id IS
 [ "$OUT_STATE" = "false/false" ] || { echo "FAIL: the unset table was touched by the worker (state $OUT_STATE)"; exit 1; }
 ORPHAN_STATE=$(psql_val "SELECT published::text FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid")
 [ "$ORPHAN_STATE" = "false" ] || { echo "FAIL: orphan relid row was touched (state $ORPHAN_STATE)"; exit 1; }
-if [ -n "$SERVER_LOG" ] && grep -qE "publish of $ORPHAN_RELID failed" "$SERVER_LOG"; then
-    echo "FAIL: the worker attempted the orphan relid (see $SERVER_LOG)"; exit 1
+if [ -n "$SERVER_LOG" ] && tail -n +$((SERVER_LOG_MARK + 1)) "$SERVER_LOG" | grep -qE "publish of $ORPHAN_RELID failed"; then
+    echo "FAIL: the worker attempted the orphan relid (see $SERVER_LOG after line $SERVER_LOG_MARK)"; exit 1
 fi
 echo "worker left the unset table and the orphan row alone OK"
 
