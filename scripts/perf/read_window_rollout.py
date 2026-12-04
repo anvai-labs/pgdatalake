@@ -48,6 +48,45 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def fixture_binding(catalog_url, object_endpoint, region):
+    return sha256(
+        json.dumps(
+            [catalog_url.rstrip("/"), object_endpoint.rstrip("/"), region]
+        ).encode()
+    )
+
+
+def fixture_mapping(dsn, server):
+    with closing(
+        psycopg2.connect(dsn, options="-c default_transaction_read_only=on")
+    ) as db, db.cursor() as cur:
+        cur.execute(
+            """SELECT o.option_name, o.option_value FROM pg_user_mappings m,
+            LATERAL pg_options_to_table(m.umoptions) o
+            WHERE m.srvname=%s AND m.usename=current_user
+            AND o.option_name IN ('s3_access_key', 's3_secret_key')""",
+            (server,),
+        )
+        return dict(cur.fetchall())
+
+
+def fixture_client(mapping, object_endpoint, region):
+    return boto3.client(
+        "s3",
+        endpoint_url=object_endpoint,
+        region_name=region,
+        aws_access_key_id=mapping["s3_access_key"],
+        aws_secret_access_key=mapping["s3_secret_key"],
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            retries={"total_max_attempts": 1},
+            connect_timeout=5,
+            read_timeout=15,
+        ),
+    )
+
+
 def freeze_queries():
     historical = json.loads(RANKING.read_text())
     rankings = historical["ranked_query_ids"]
@@ -160,7 +199,7 @@ def enroll(cur, args, prefix, tables):
         )
 
 
-def oracle(directory, scale, number, digest, tables):
+def oracle(directory, scale, number, digest, tables, fixture_digest=None):
     source = directory / f"{scale}-lakekeeper-q{number}.json"
     if not source.is_file():
         return {"status": "unavailable"}
@@ -172,10 +211,18 @@ def oracle(directory, scale, number, digest, tables):
         return {"status": "native_incomplete"}
     if reference["sql_sha256"] != digest:
         return {"status": "sql_mismatch"}
+    source_fixture = reference.get("fixture_binding_sha256")
+    if (
+        source_fixture is not None
+        and fixture_digest is not None
+        and source_fixture != fixture_digest
+    ):
+        return {"status": "binding_mismatch"}
     if not reference["tables"] or any(
         name not in tables
         or tables[name]["uuid"] != binding["uuid"]
         or tables[name]["snapshot_id"] != str(binding["pin"])
+        or tables[name]["metadata_location"] != binding.get("metadata_location")
         for name, binding in reference["tables"].items()
     ):
         return {"status": "binding_mismatch"}
@@ -496,7 +543,12 @@ def run(args, client, report, module):
                 statement = raw.decode().strip().rstrip(";")
                 digest = sha256(raw)
                 reference = oracle(
-                    args.native_references, args.scale, number, digest, tables
+                    args.native_references,
+                    args.scale,
+                    number,
+                    digest,
+                    tables,
+                    report["fixture_binding_sha256"],
                 )
                 record = {"sql_sha256": digest, "reference": reference, "runs": []}
                 report["queries"][str(number)] = record
@@ -582,38 +634,16 @@ def main():
     if any(not (SQL_DIR / f"query{number}.sql").is_file() for number in selected):
         parser.error("every selected query must name a TPC-DS SQL file")
     module = next(args.pg_prefix.glob("lib/**/postgresql/lakehouse.so"))
-    with closing(
-        psycopg2.connect(
-            args.mapping_dsn, options="-c default_transaction_read_only=on"
-        )
-    ) as db, db.cursor() as cur:
-        cur.execute(
-            """SELECT o.option_name, o.option_value FROM pg_user_mappings m,
-            LATERAL pg_options_to_table(m.umoptions) o
-            WHERE m.srvname=%s AND m.usename=current_user
-            AND o.option_name IN ('s3_access_key', 's3_secret_key')""",
-            (args.mapping_server,),
-        )
-        mapping = dict(cur.fetchall())
-    client = boto3.client(
-        "s3",
-        endpoint_url=args.object_endpoint,
-        region_name=args.region,
-        aws_access_key_id=mapping["s3_access_key"],
-        aws_secret_access_key=mapping["s3_secret_key"],
-        config=Config(
-            signature_version="s3v4",
-            s3={"addressing_style": "path"},
-            retries={"total_max_attempts": 1},
-            connect_timeout=5,
-            read_timeout=15,
-        ),
-    )
+    mapping = fixture_mapping(args.mapping_dsn, args.mapping_server)
+    client = fixture_client(mapping, args.object_endpoint, args.region)
     report = {
         "version": 1,
         "scale": args.scale,
         "namespace": args.namespace,
         "module_sha256": sha256(module.read_bytes()),
+        "fixture_binding_sha256": fixture_binding(
+            args.catalog_url, args.object_endpoint, args.region
+        ),
         "repetitions": args.repetitions,
         "timeout_seconds": args.timeout,
         "rank_source_sha256": sha256(RANKING.read_bytes()),

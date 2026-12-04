@@ -117,6 +117,28 @@ attested at execution. A foreign scan whose input EXPLAIN cannot identify
 keeps the comparison at arm parity. Keep missing or mismatched reference
 bindings and parity between window modes visible as separate statuses.
 
+Use the [native reference generator](../../../scripts/perf/read_window_native_reference.py)
+on a rollout receipt to verify its completed queries without repeating their
+timed arms. PostgreSQL resolves the original SQL against the enrolled schema
+and records the source relations of its parsed view. The independent
+Iceberg reader materializes full source rows at the captured metadata
+locations and snapshot IDs so whole-row expressions retain their values.
+It reads through the signed fixture's enrolled roots. The loader checks
+the catalog and object snapshot metadata, records the metadata hash, and
+reconciles the extracted and heap row counts with the snapshot summary.
+PostgreSQL then evaluates the original SQL over local heaps with no
+Lakehouse library preloaded. Use trusted S3-compatible test fixtures with
+immutable snapshot objects and selected snapshots free of delete files.
+New rollout receipts record a fingerprint of the catalog endpoint, object
+endpoint and region. The generator checks that fingerprint when present.
+
+`--plan-only` inventories the source tables without opening object
+data. In a materialization run, give each receipt its own `--out` directory.
+The per-query files can serve as `--native-references` on a later replay.
+The comparison file binds to the original receipt hash and records each
+arm's native result and telemetry checks. A capped independent query and
+a capped timed arm retain their separate outcomes.
+
 Qualify `budgeted` against the shipped `off` baseline and quantify its
 incremental effect against `auto`. For the eligible object-store cohort,
 require native result parity, lower completion latency and lower projected
