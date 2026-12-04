@@ -1,0 +1,114 @@
+{
+  "scope": "SF1 signed all-column fixture. Original benchmark SQL; PostgreSQL native heap reference loaded from the same Parquet files. One correctness run per arm; elapsed time is not a performance qualification.",
+  "method": "Native PostgreSQL loaded the referenced columns with their source types. Original SQL ran after ANALYZE. The stock native sweep used all original columns and no extension. Rows were fully fetched. The SHA-256 protocol sorts typed rows with multiplicity. The DuckDB integer-division control makes one explicitly labeled SQL change.",
+  "input_source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+  "original_module_sha256": "2908dd0727a7285c31bffbc40b999404616989c54d2bc919234c5dff33474ae5",
+  "candidate_module_sha256": "885c328030826b096859179f449965046ecdb3ede1e4c183aa017aef613b6d6f",
+  "input_tables": {
+    "catalog_sales": {
+      "uuid": "d2bf5704-03e2-5fb6-8d72-ecd219144aab",
+      "pin": "9007199254742103",
+      "sha256": "e42c7c2edc97a2ca71974305d60c45c01a8ff03347fb54772944b2bd551d0566",
+      "metadata_sha256": "3b52b5092cffa6d868b65a8ce68c96f5e314e1c9e7f1bb149fd8f6a4696e348b",
+      "rows": 1441548
+    },
+    "date_dim": {
+      "uuid": "95a291b9-5653-5177-ab4d-1d88ef708804",
+      "pin": "9007199254742107",
+      "sha256": "86abc12804e02561ab8002b9e89eecb3cfeeff742888b566271cd43318bad62c",
+      "metadata_sha256": "910066f8251716152c559b3791fb01585850aa332588f884d38408edcd8e6f13",
+      "rows": 73049
+    },
+    "inventory": {
+      "uuid": "82903011-7a53-5eda-8ccf-0a23a93b2d44",
+      "pin": "9007199254742110",
+      "sha256": "704d28088c4be9b5b16cefbd95337eb70d3ef1e25703b29c3b0de2d9d0e8a402",
+      "metadata_sha256": "e034e7ce34d717eb2238cf11e2e82286f7d6afec328b5662612fd1bd904f9663",
+      "rows": 11745000
+    },
+    "item": {
+      "uuid": "2a5744da-34f7-5b50-a76b-3367ed234967",
+      "pin": "9007199254742111",
+      "sha256": "d25b3e14700695b8aee0a730caae4eea4ed161cb6b1a673bf3be9a92132fd2f7",
+      "metadata_sha256": "ed85b59118bb650bba4c216b133493a1af9bf9089178f8a3184db4b19f2c25be",
+      "rows": 18000
+    },
+    "warehouse": {
+      "uuid": "7bf80a86-b632-5835-a9ff-65cb5e077a6f",
+      "pin": "9007199254742119",
+      "sha256": "fd99c47a6b45c5f1b9215bb131db8f925d8138e99377bc2a3b3fc066c4f6d1e9",
+      "metadata_sha256": "39b4c91ae8ca1ef6d588fd52bac134fc22734e11c7e7987112044b8966e6f17d",
+      "rows": 5
+    }
+  },
+  "queries": {
+    "22": {
+      "sql_sha256": "ddd70f5fd4c529b2c129949aab4600b3602921933271a92f4a6e5fb8c81755b1",
+      "arms": {
+        "native_pg": {
+          "row_count": 100,
+          "multiset_sha256": "49bef6b50046819d3bff8b7d9fb89c9bfc15623ee38a37658b1c4b740347a87d"
+        },
+        "before_fdw_join_bound_off": {
+          "row_count": 0,
+          "multiset_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "before_fdw_join_bound_on": {
+          "row_count": 0,
+          "multiset_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "after_fdw_join_bound_off": {
+          "row_count": 100,
+          "multiset_sha256": "49bef6b50046819d3bff8b7d9fb89c9bfc15623ee38a37658b1c4b740347a87d"
+        },
+        "after_fdw_join_bound_on": {
+          "row_count": 100,
+          "multiset_sha256": "49bef6b50046819d3bff8b7d9fb89c9bfc15623ee38a37658b1c4b740347a87d"
+        },
+        "original_duckdb": {
+          "row_count": 100,
+          "multiset_sha256": "9aa9028fff10284fa935129532f538ea3b1e6e344c3452bb1acfed502ec51479"
+        },
+        "duckdb_integer_division_control": {
+          "row_count": 100,
+          "multiset_sha256": "49bef6b50046819d3bff8b7d9fb89c9bfc15623ee38a37658b1c4b740347a87d"
+        }
+      }
+    },
+    "35": {
+      "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+      "arms": {
+        "native_pg": {
+          "row_count": 1,
+          "multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+        },
+        "before_fdw_join_bound_off": {
+          "row_count": 1,
+          "multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+        },
+        "before_fdw_join_bound_on": {
+          "row_count": 1,
+          "multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+        },
+        "after_fdw_join_bound_off": {
+          "row_count": 1,
+          "multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+        },
+        "after_fdw_join_bound_on": {
+          "row_count": 1,
+          "multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+        },
+        "original_duckdb": {
+          "row_count": 1,
+          "multiset_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de"
+        }
+      },
+      "returned_numeric": "16752.74"
+    }
+  },
+  "q22_date_window": {
+    "before_fdw": 0,
+    "after_fdw": 61,
+    "native_pg": 61
+  }
+}

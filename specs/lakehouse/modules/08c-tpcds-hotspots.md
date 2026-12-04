@@ -2,6 +2,14 @@
 
 q45 benefits from normalizing a correlated count-existence test. q98 already has a semi join and an anti join. q28 has a composite fact join and no subquery. Both q98 and q28 complete much sooner when PostgreSQL considers a different physical plan on the replay fixture. Each calls for a different planner decision.
 
+## Returned values and performance qualification
+
+A completed FDW run can faithfully record a wrong answer. In the signed SF1 replay, q22 returned zero rows with either join-bound setting. The original SQL on native PostgreSQL tables loaded from the same Parquet files returned 100. A mixed date/timestamp filter had discarded all 61 qualifying dates before PostgreSQL could recheck them. After the correction both FDW arms returned the native 100-row digest. The original DuckDB SQL also returned 100 but with different values. Explicit integer division in a separate DuckDB control reproduced the PostgreSQL digest. For q35 the native heap, both FDW arms and the original DuckDB query returned the exact numeric value 16752.74. [Pinned inputs and result digests](fixtures/tpcds-hotspots/native-result-audit.json)
+
+Use the original SQL on native PostgreSQL tables over the same typed, pinned data as the result reference for PostgreSQL optimizations. Capture the fully fetched row count and typed digest per execution. Preserve duplicates, exact numeric values and NULLs. Check order separately when SQL specifies it and account for ties at a LIMIT. Publish completion status, SQL and input hashes, engine settings and the measurement scope with every comparison. Apply cost and latency comparisons only to equivalent completed results. Keep canceled and different results visible for diagnosis. Historical q22 timings on the affected fixture are ineligible as performance or training wins.
+
+PostgreSQL evaluates temporal and floating-point comparisons locally while the pruning interface carries untyped JSON numbers. Enabling them requires agreement between the PostgreSQL comparison semantics, the Iceberg field and the physical Parquet statistics, including precision, time zone, rounding and NaNs. The shared kernel admits a group for a strict greater-than condition when its maximum exceeds the literal. Unknown comparisons retain candidates for the caller's exact filter.
+
 ## Ranking and coverage
 
 The retained SF1 data contains 863 statement records across 14 cohorts. The primary ranking uses the broad DS3 AUTO sweep, with 98 completions and five cancellations across 103 SQL files. Each completion has one timed execution. qN identifies the repository file `queryN.sql`. The replay uses the union of the per-cohort top 20 by completed latency, object requests or object bytes, plus the DS3 timeout watchlist. It covers 63 distinct files. Ties use ascending file number. [All cohort ranks](fixtures/tpcds-hotspots/sweeps.csv) · [Per-query plans, coverage, result checks and decisions](fixtures/tpcds-hotspots/plan-decisions.csv)
