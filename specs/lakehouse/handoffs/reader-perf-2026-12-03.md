@@ -200,3 +200,23 @@ amplification class entirely; P2 then buys throughput on the clean baseline.
    authorization (per-handle pool vs executor-side gather)?
 5. Any disagreement with the C5 confidence level or the falsification ladder
    ordering?
+
+---
+
+## 10. Reconciliation update (2026-12-04, after #141/#143/#144/#146)
+
+Status of the claims and lanes against what has since landed on lakehouse-dev:
+
+| item | status |
+|---|---|
+| C5 (re-scan reuse regression) | **Practically resolved for q35 by #141** (decorrelation: 53,727 → 248 GETs, digest byte-stable, verified in the r3 sweep on `96335e9e7b0`). The underlying in-statement reuse question remains un-laddered — #143's reader-admission bounding changes the file-open landscape, so the §5 falsification ladder should be re-based on `38188a1718e` before anyone bisects the old range. |
+| C8 (correlated-SubPlan unhandled) | **Partially resolved by #141** for the foreign-table re-scan family (q1/q6/q35 shapes). Remaining: the CTE-tuplestore variant (q85 DNF, q33) — matcher extension proposed in the PR-139 follow-up comment. |
+| P1 (decorrelation) | Landed (#141) with the NULL-on-empty guard and numeric-shape restrictions. |
+| P2 (parallel fetch) | #141 shipped `lakehouse.parallel_small_ranges` (default off, unevaluated here); #143 added `reader_admission.c` bounding + file-open benchmark fixture. The lane is being built — evaluation receipts still needed. |
+| P3 (resilience) | #144 hardened catalog discovery and added full-sweep result validation. |
+
+The r3 verification table and the suite-wide beneficiary scan live in the
+PR-139 follow-up comment (issuecomment-7395044278). The r4 measurement run
+(targets `38188a1718e`) checks whether #143/#146 moved GETs, bytes, or
+elapsed on the 33-query same-shape suite; its table will be appended here
+when complete.
