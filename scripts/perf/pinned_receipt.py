@@ -6,6 +6,7 @@ import re
 import statistics
 import time
 from contextlib import closing
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -26,7 +27,10 @@ SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uui
 
 
 def result_digest(rows):
+    """Hash sorted rows with their multiplicities and decoded scalar types."""
     def encode(value):
+        if type(value) is date:
+            return {"date": value.isoformat()}
         if isinstance(value, Decimal) and value.is_finite():
             number = format(value, "f") if value else "0"
             if "." in number:
@@ -34,9 +38,15 @@ def result_digest(rows):
             return {"numeric": number}
         raise TypeError(f"Unsupported result type: {type(value).__name__}")
 
-    lines = sorted(json.dumps(row, ensure_ascii=False, separators=(",", ":"),
-                              default=encode, allow_nan=False).encode("utf-8")
-                   for row in rows)
+    def row_bytes(row):
+        if not isinstance(row, (list, tuple)):
+            raise TypeError(f"Expected a row sequence, received {type(row).__name__}")
+        values = [value if value is None or type(value) in (bool, int, float, str)
+                  else encode(value) for value in row]
+        return json.dumps(values, ensure_ascii=False, separators=(",", ":"),
+                          allow_nan=False).encode("utf-8")
+
+    lines = sorted(row_bytes(row) for row in rows)
     digest = hashlib.sha256()
     for line in lines:
         digest.update(line + b"\n")

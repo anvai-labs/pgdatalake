@@ -28,6 +28,10 @@ qualify the operation against the enrolled provider.
   Keep the operator-enrolled authority, expected UUID, permitted ref and storage roots
   authoritative. The bound Lakekeeper pilot uses a preconfigured route and storage
   settings. A profile that vends credentials needs an explicit trust and expiry contract.
+  Config discovery can retry once on a refused, reset, aborted or unreachable connection
+  during setup. Both attempts use the same 30-second HTTP budget, route and bearer.
+  HTTP responses, TLS verification failures, timeouts and body errors follow their
+  normal failure path. Table and publication requests have their own retry rules.
 - For OAuth2, enroll the provider's token endpoint and audience separately from
   the catalog route. Scope refresh to the original principal and deadline. Treat
   the deprecated catalog `/v1/oauth/tokens` route as provider-specific
