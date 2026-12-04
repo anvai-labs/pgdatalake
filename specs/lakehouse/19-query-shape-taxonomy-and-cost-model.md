@@ -155,7 +155,7 @@ row-only node instrumentation and adds `plan_rows` and
 distinct join, hash build, materialization, memoization and foreign-scan
 nodes. Entries carry the statement-local node and immediate child IDs, join
 type when applicable, planning cost units, estimated rows per loop, total
-actual rows and actual loop counts. Divide actual rows by actual loops for
+actual rows and actual loop counts. An unbounded planner cost is recorded as JSON null. Divide actual rows by actual loops for
 the per-invocation comparison. A skipped node has zero loops. A partially
 consumed cursor reports only the rows it delivered. A foreign scan's rescan
 callbacks and files opened remain independent counters. Parallel query

@@ -250,6 +250,15 @@ def check(args, directory):
                                     "ORDER BY captured_at DESC LIMIT 1"))
             assert sorted(node["actual_loops"] for node in latest["plan_rows"]
                           if node["kind"] == "foreign_scan") == [1, 18]
+            # One overflowed planner estimate must preserve both records at COMMIT.
+            before = int(sql(count_events))
+            sql("BEGIN; " + capture + "SET LOCAL jit=off; SET LOCAL ROLE batch; " + probe +
+                "; SET LOCAL cpu_operator_cost='1e308'; " + probe + "; COMMIT")
+            assert int(sql(count_events)) == before + 2
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            scan = next(node for node in latest["plan_rows"] if node["kind"] == "foreign_scan")
+            assert scan["estimated_total_cost"] is None and scan["actual_rows"] == 1, scan
             before = int(sql(count_events))
             sql(capture + "SET lakehouse.telemetry=off; SET ROLE batch; " + probe)
             assert int(sql(count_events)) == before

@@ -28,6 +28,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am_d.h"
@@ -247,6 +249,16 @@ typedef struct ReaderGeometry
 				pruned;
 } ReaderGeometry;
 
+/* JSONB has no representation for an unbounded planner cost. */
+static void
+append_plan_cost(StringInfo json, const char *key, Cost cost)
+{
+	if (isfinite(cost))
+		appendStringInfo(json, ",\"%s\":%.17g", key, cost);
+	else
+		appendStringInfo(json, ",\"%s\":null", key);
+}
+
 /*
  * Report executor cycles in the same units as EXPLAIN ANALYZE. A
  * suspended cursor can leave one unfinished cycle at ExecutorEnd.
@@ -335,10 +347,10 @@ measure_plan_rows(PlanState *node, ReaderGeometry *geometry)
 		appendStringInfoChar(&geometry->plan_rows, ',');
 	appendStringInfo(&geometry->plan_rows,
 					 "{\"node\":%d,\"kind\":\"%s\",\"estimated_rows_per_loop\":%.17g,"
-					 "\"estimated_startup_cost\":%.17g,\"estimated_total_cost\":%.17g,"
 					 "\"actual_rows\":%.17g,\"actual_loops\":%.17g",
-					 plan->plan_node_id, kind, plan->plan_rows, plan->startup_cost,
-					 plan->total_cost, rows, loops);
+					 plan->plan_node_id, kind, plan->plan_rows, rows, loops);
+	append_plan_cost(&geometry->plan_rows, "estimated_startup_cost", plan->startup_cost);
+	append_plan_cost(&geometry->plan_rows, "estimated_total_cost", plan->total_cost);
 	if (join_type)
 		appendStringInfo(&geometry->plan_rows, ",\"join_type\":\"%s\"", join_type);
 	if (outer)
