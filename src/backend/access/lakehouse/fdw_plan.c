@@ -297,6 +297,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
+	lakehouse_file_open_guc_init();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",
 							 NULL,

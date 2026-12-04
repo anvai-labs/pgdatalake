@@ -5,8 +5,9 @@ use crate::catalog::metadata::Schema;
 use crate::parquet::{
     IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, ScopedFieldMode, ScopedFields,
 };
+use crate::read_parallel::FileOpenQueue;
 use crate::scan::{load_row_deletes_with_root, open_read_object, ScanPlan, ScanPredicate};
-use crate::storage::{ReadInterruptProbe, S3Options, StorageError};
+use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
 
 struct TaskScope {
     root: S3ReadRoot,
@@ -26,8 +27,9 @@ pub(crate) struct PreparedReadPlan {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ReadTaskOptions {
+pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) interrupt: Option<ReadInterruptProbe>,
+    pub(crate) cancellation: Option<&'a ReadCancellation>,
     pub(crate) coalescing: bool,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) window_growth: ReadWindowGrowth,
@@ -60,6 +62,16 @@ impl PreparedReadPlan {
                 fields,
             }),
         )
+    }
+
+    /// Delete loading used the admission interrupt. Each owned cursor supplies
+    /// its own token when it subsequently opens a data file.
+    pub(super) fn scoped_for_owned(bound: BoundSnapshotPlan) -> Result<Self, StorageError> {
+        let mut prepared = Self::scoped(bound)?;
+        if let Some(scope) = &mut prepared.scope {
+            scope.root.interrupt = None;
+        }
+        Ok(prepared)
     }
 
     pub(crate) fn legacy(
@@ -98,6 +110,10 @@ impl PreparedReadPlan {
         &self.plan
     }
 
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
     pub(crate) fn schema(&self) -> &Schema {
         &self.schema
     }
@@ -114,42 +130,74 @@ impl PreparedReadPlan {
         &self,
         task_index: u64,
         projection: &[&str],
-        options: ReadTaskOptions,
+        options: ReadTaskOptions<'_>,
     ) -> Result<ParquetRows, TaskOpenError> {
-        let task = usize::try_from(task_index)
-            .ok()
-            .and_then(|index| self.plan.tasks.get(index))
-            .ok_or(TaskOpenError::IndexOutOfRange(task_index))?;
+        self.open_task_with_lookahead(task_index, projection, options, None)
+    }
+
+    pub(crate) fn open_task_with_lookahead(
+        &self,
+        task_index: u64,
+        projection: &[&str],
+        options: ReadTaskOptions<'_>,
+        lookahead: Option<(&mut FileOpenQueue, usize)>,
+    ) -> Result<ParquetRows, TaskOpenError> {
+        let invalid = || TaskOpenError::IndexOutOfRange(task_index);
+        let index = usize::try_from(task_index).map_err(|_| invalid())?;
+        let task = self.plan.tasks.get(index).ok_or_else(invalid)?;
         let file = &task.entry.data_file;
         let scope = self.scope.as_ref();
-        let (io, key) = open_read_object(&file.file_path, Some(&self.s3), scope.map(|s| &s.root))?;
-        let interruptible = options.interrupt.is_some()
-            || scope.is_some_and(|scope| scope.root.interrupt.is_some());
-        let mut io = io
-            .with_read_interrupt(options.interrupt)
-            .with_read_window_growth(if interruptible {
-                options.window_growth
-            } else {
-                ReadWindowGrowth::Off
-            });
-        io.read_coalescing = interruptible && options.coalescing;
-        io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
-
+        if let Some(token) = options.cancellation {
+            token.check()?;
+        }
         let deletes =
             self.deletes
                 .for_task(&file.file_path, task.sequence_number, task.partitioned)?;
 
+        let fields = scope.map(|scope| ScopedFields {
+            fields: &scope.fields,
+            mode: scope.field_mode,
+        });
+        let predicate = self.predicate.as_ref();
+        let open = |index: usize| {
+            let path = &self.plan.tasks[index].entry.data_file.file_path;
+            let (io, key) = open_read_object(path, Some(&self.s3), scope.map(|scope| &scope.root))?;
+            Ok((interrupt_io(io, options), key))
+        };
+
+        if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
+            if let Some(mut footer) = queue.take(index, end.min(self.plan.tasks.len()), open)? {
+                footer.io = configure_io(footer.io, options);
+                return Ok(ParquetRows::open_with_footer(
+                    footer, projection, deletes, predicate, fields,
+                )?);
+            }
+        }
+
         // Empty projection still needs the same visibility checks as any other scan.
+        let (io, key) = open(index)?;
+        let io = configure_io(io, options);
         Ok(ParquetRows::open_with_field_ids(
-            &io,
-            &key,
-            projection,
-            deletes,
-            self.predicate.as_ref(),
-            scope.map(|scope| ScopedFields {
-                fields: &scope.fields,
-                mode: scope.field_mode,
-            }),
+            &io, &key, projection, deletes, predicate, fields,
         )?)
     }
+}
+
+fn interrupt_io(io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
+    match options.cancellation {
+        Some(token) => io.with_cancellation(token.clone()),
+        None => io.with_read_interrupt(options.interrupt),
+    }
+}
+
+fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
+    let interruptible = io.read_interrupt().is_some();
+    io = io.with_read_window_growth(if interruptible {
+        options.window_growth
+    } else {
+        ReadWindowGrowth::Off
+    });
+    io.read_coalescing = interruptible && options.coalescing;
+    io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
+    io
 }

@@ -1,0 +1,242 @@
+"""Check shared file-open admission for foreign scans and managed Iceberg cuts."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Condition, Event
+from time import monotonic, sleep
+from uuid import uuid4
+
+from embedded_reader_fixture import VECTOR_PATH, materialize
+
+recorder = import_module("scoped-read-check").recorder
+root = "s3://warehouse/ns/events"
+catalog_route = "/v1/site/namespaces/ns/tables/events"
+fdw_sql = (Path(__file__).resolve().parents[3] / "backend/access/lakehouse/stock/lakehouse--1.0-fdw.sql").read_text()
+
+
+@contextmanager
+def cluster(bindir, module, limit):
+    with TemporaryDirectory() as tmp:
+        data = Path(tmp) / "data"
+        subprocess.run([bindir / "initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"],
+                       check=True, stdout=subprocess.DEVNULL)
+        with (data / "postgresql.conf").open("a") as config:
+            config.write(f"\nport=5432\nlisten_addresses=''\nunix_socket_directories='{tmp}'\n"
+                         f"shared_preload_libraries='{module}'\nlakehouse.file_open_server_limit={limit}\n")
+            if module.name == "lakehouse.so":
+                config.write("lakehouse.publisher_enabled=off\n")
+        ctl = [bindir / "pg_ctl", "-D", data, "-w"]
+        subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
+        try:
+            def sql(statement, *, app="monitor", user="postgres", error=None):
+                env = os.environ | dict(PGHOST=tmp, PGPORT="5432", PGDATABASE="postgres",
+                                        PGUSER=user, PGAPPNAME=app, PGOPTIONS="")
+                result = subprocess.run([bindir / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                                         "-v", "VERBOSITY=verbose"], input=statement, env=env,
+                                        capture_output=True, text=True, timeout=25)
+                if error:
+                    assert result.returncode and error in result.stderr, result
+                elif result.returncode:
+                    raise RuntimeError(result.stderr)
+                return result.stdout.strip()
+            yield sql
+        finally:
+            subprocess.run(ctl + ["-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
+
+
+def wait_for_backend(sql, app):
+    until = monotonic() + 10
+    while monotonic() < until:
+        pid = sql(f"SELECT pid FROM pg_stat_activity WHERE application_name='{app}' "
+                  "AND wait_event_type='Extension' AND wait_event='LakehouseFileOpen'")
+        if pid:
+            return int(pid)
+        sleep(0.02)
+    raise AssertionError(f"{app} did not wait for file admission")
+
+
+def check(args, directory):
+    vector = json.loads(VECTOR_PATH.read_text())
+    managed = args.module.name == "lakehouse.so"
+    # The managed enrollment qualifies exactly one schema. Give the older
+    # file its current field names, keeping its distinct physical column order.
+    vector["data_files"][0]["physical_fields"][1]["name"] = "score"
+    template = vector["data_files"][-1]
+    for index in range(12):
+        vector["data_files"].append(template | {"id": f"part-{index}.parquet", "rows": [[100 + index, "keep"]]})
+    data_paths = {f"/warehouse/ns/events/data/{file['id']}" for file in vector["data_files"]}
+    expected = [10, 12, 20, 20, 30, *range(100, 112), None]
+    pointer = materialize(vector, directory, root)
+    metadata = json.loads(pointer.read_text())
+    metadata["schemas"] = [s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"]]
+    pointer.write_text(json.dumps(metadata))
+    entered = Condition()
+    probe_overlap = Event()
+    probing_heads = 0
+    head_overlap = Event()
+    held_heads = 0
+    release = Event()
+    release.set()
+
+    def catalog(method, path, headers):
+        if method != "GET" or path != catalog_route:
+            return 404, [], b""
+        body = json.dumps({"metadata-location": f"{root}/{pointer.relative_to(directory)}"}).encode()
+        return 200, [("Content-Length", str(len(body)))], body
+
+    def objects(method, path, headers):
+        nonlocal held_heads, probing_heads
+        if probe_overlap.is_set() and method == "HEAD" and "/part-" in path:
+            with entered:
+                probing_heads += 1
+                if probing_heads == 2:
+                    head_overlap.set()
+            if not head_overlap.wait(4):
+                return 503, [], b""
+        if not headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 Credential=fixture-key/"):
+            return 403, [], b""
+        if path in data_paths and method == "HEAD" and not release.is_set():
+            with entered:
+                held_heads += 1
+                entered.notify_all()
+            if not release.wait(20):
+                return 503, [], b""
+        file = directory / path.removeprefix("/warehouse/ns/events/")
+        if not file.is_file():
+            return 404, [], b""
+        body = file.read_bytes()
+        status = 200
+        response = [("ETag", '"fixture"'), ("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")]
+        if "Range" in headers:
+            first, last = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+            last = min(last, len(body) - 1)
+            response.append(("Content-Range", f"bytes {first}-{last}/{len(body)}"))
+            body, status = body[first:last + 1], 206
+        return status, response + [("Content-Length", str(len(body)))], body
+
+    limit = args.server_limit
+    with (recorder(catalog) as endpoint, recorder(objects) as storage,
+          cluster(args.bindir, args.module, limit) as sql):
+        sql("CREATE EXTENSION lakehouse" if managed else
+            "CREATE SCHEMA lakehouse;\n" + fdw_sql.replace("MODULE_PATHNAME", str(args.module)))
+        sql(f"""
+            CREATE ROLE batch LOGIN;
+            ALTER ROLE batch SET lakehouse.file_open_concurrency=32;
+            CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{endpoint}', catalog_prefix 'site', warehouse 'smoke', s3_endpoint '{storage}',
+                s3_region 'us-east-1', storage_root '{root}', expected_table_uuid '{vector["table"]["table_uuid"]}');
+            CREATE USER MAPPING FOR batch SERVER enrolled OPTIONS
+                (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE events(score bigint, customer_key text) SERVER enrolled
+                OPTIONS (table 'ns.events', snapshot_id '{vector["table"]["snapshot_id"]}');
+            ALTER FOREIGN TABLE events OWNER TO batch;
+            GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
+            GRANT USAGE ON SCHEMA lakehouse TO batch;
+        """)
+        sql("SET lakehouse.file_open_server_limit=128", user="batch", error="55P02")
+        assert sql("SHOW lakehouse.file_open_concurrency; BEGIN; SET LOCAL lakehouse.file_open_concurrency=1;"
+                   "SHOW lakehouse.file_open_concurrency; COMMIT; SHOW lakehouse.file_open_concurrency;",
+                   user="batch").splitlines() == ["32", "1", "32"]
+        if managed:
+            pin = vector["table"]["snapshot_id"]
+            binding = uuid4()
+            sql(f"""
+                CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                    endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
+                CREATE TABLE cut_events(score bigint, customer_key text) USING lakehouse WITH (write_mode='staged');
+                SELECT lakehouse.attach_table('cut_events', 'ns.events', 'cut_catalog');
+                SELECT lakehouse.enroll_managed_capture_with_anchor('cut_events', 'ns.events', 'cut_catalog',
+                    '{uuid4()}', '{binding}', '{uuid4()}', '{vector["table"]["table_uuid"]}', '{root}',
+                    {metadata["current-schema-id"]}, 0, {pin});
+                GRANT SELECT, INSERT ON cut_events TO batch;
+                GRANT EXECUTE ON FUNCTION lakehouse.managed_read_cut_evidence() TO batch;
+                CREATE SERVER cut_reader FOREIGN DATA WRAPPER lakehouse_publication_credentials;
+                CREATE USER MAPPING FOR batch SERVER cut_reader OPTIONS
+                    (purpose 'read', token 'fixture', s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+                SELECT lakehouse.grant_managed_read('{binding}', 'batch', umid, 'site')
+                    FROM pg_user_mappings WHERE srvname='cut_reader' AND usename='batch';
+            """)
+            # A committed local append is visible through the cut only. Its key
+            # duplicates a published row so a lost or repeated overlay changes the bag.
+            sql("INSERT INTO cut_events VALUES (20, 'keep')", user="batch")
+            managed_rows = [10, 12, 20, 20, 20, 30, *range(100, 112), None]
+            probe_overlap.set()
+            try:
+                rows, evidence = sql("SELECT json_agg(score ORDER BY score) FROM cut_events;"
+                                     "SELECT lakehouse.managed_read_cut_evidence()", user="batch").splitlines()
+            finally:
+                probe_overlap.clear()
+            cut = json.loads(evidence)
+            assert json.loads(rows) == managed_rows and cut["pin"] == int(pin) and len(cut["overlay"]) == 1, (rows, cut)
+            assert head_overlap.is_set(), "managed data files opened serially"
+        result_query = "SELECT json_agg(score ORDER BY score) FROM events"
+        assert json.loads(sql(result_query, user="batch")) == expected
+        explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+        plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
+        assert plan["Iceberg file open requested width"] == 32 and plan["Iceberg file open server limit"] == limit, plan
+        assert plan["Iceberg file open peak grant"] == plan["Iceberg file open peak wave size"] == limit, plan
+
+        with ThreadPoolExecutor(max_workers=limit + 3) as pool:
+            release.clear()
+            try:
+                # Hold one demanded file per connection. All connections use the same role.
+                owners = [pool.submit(sql, "SELECT score FROM " +
+                                      ("cut_events" if managed and i % 2 else "events") + " LIMIT 1",
+                                      user="batch", app=f"owner{i}",
+                                      error={0: "57014", 1: "57P01"}.get(i)) for i in range(limit)]
+                with entered:
+                    assert entered.wait_for(lambda: held_heads == limit, timeout=10), held_heads
+                waiter = pool.submit(sql, "ANALYZE events", user="batch", app="waiting_analyze", error="57P01")
+                pid = wait_for_backend(sql, "waiting_analyze")
+                assert sql(f"SELECT pg_terminate_backend({pid})") == "t"
+                waiter.result()
+                waiter = pool.submit(sql, "SELECT count(*) FROM events", user="batch", app="waiting_count", error="57014")
+                pid = wait_for_backend(sql, "waiting_count")
+                assert sql(f"SELECT pg_cancel_backend({pid})") == "t"
+                waiter.result()
+                survivor = pool.submit(sql, explain + "SELECT score FROM events", user="batch", app="survivor")
+                wait_for_backend(sql, "survivor")
+                assert held_heads == limit, held_heads
+                assert sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name='owner0'") == "t"
+                owners[0].result()
+                # With the other reads still held at the provider, the survivor obtained the released permit.
+                with entered:
+                    assert entered.wait_for(lambda: held_heads == limit + 1, timeout=5), held_heads
+                follower = pool.submit(sql, "SELECT score FROM events LIMIT 1", user="batch", app="follower")
+                wait_for_backend(sql, "follower")
+                assert sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='owner1'") == "t"
+                owners[1].result()
+                with entered:
+                    assert entered.wait_for(lambda: held_heads == limit + 2, timeout=5), held_heads
+            finally:
+                release.set()
+            assert follower.result()
+            for owner in owners[2:]:
+                assert owner.result()
+            plan = json.loads(survivor.result())[0]["Plan"]
+            assert plan["Iceberg file open waits"] >= 1 and plan["Actual Rows"] == len(expected), plan
+        # Check that every permit is available again after cancellation and exit.
+        plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
+        assert plan["Iceberg file open peak wave size"] == limit and plan["Iceberg file open waits"] == 0, plan
+        print(json.dumps(dict(server=sql("SHOW server_version"), requested=32, limit=limit,
+                              idle_wave=plan["Iceberg file open peak wave size"], rows=len(expected), managed_cut=managed, overlay_rows=1 if managed else 0,
+                              canceled_waiter="COUNT", terminated_waiter="ANALYZE", canceled_active=True, terminated_active=True)))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bindir", type=Path, required=True)
+    parser.add_argument("--module", type=Path, required=True)
+    parser.add_argument("--server-limit", type=int, choices=range(2, 9), default=2)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("run with Python assertions enabled")
+    args.module = args.module.resolve(strict=True)
+    with TemporaryDirectory() as tmp:
+        check(args, Path(tmp))

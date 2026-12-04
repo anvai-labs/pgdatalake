@@ -308,6 +308,48 @@ demonstrates a candidate for testing. Stock FDW and the managed cut each
 need qualification of their own eligibility and snapshot semantics before
 the candidate is available to a selector.
 
+For correlated groups compare ordinary probes, one probe per distinct key,
+full grouping, and key-restricted grouping after proving the eligible SQL
+semantics in the host. Estimate outer rows and distinct non-null keys at the
+point where the subquery runs, after applicable filters. Model the overlap
+of those keys with admitted files and row groups separately from the size
+of the groups or the build-side memory. A small key set can reduce aggregate
+state or spill while leaving physical coverage unchanged. A dynamic key set
+can eliminate physical work only after the host establishes it is complete
+for that evaluation and the reader proves exclusion for a file or row group.
+
+The physical seam groups the already admitted inventory into adjacent
+[file tiles](modules/02d-embedded-published-reader.md#file-tiles-for-host-scheduling).
+The FDW and managed TableAM use tile boundaries on their admitted base. Embedded hosts can schedule tiles
+independently against a shared retained-output budget. Tile file counts and
+whole-object bytes can inform scheduling and cost features. Use measured
+requests, projected bytes, decode and spill to calibrate costs. File tiling
+alone leaves the SQL and pruning decisions unchanged. Apply key restrictions
+to the inventory once where proved, then tile the surviving work. Covering
+the same files again for each key tile multiplies remote work. PostgreSQL,
+ProximaDB and Python own candidate selection and scheduling in their
+respective hosts. Future telemetry-based decisions may rank already eligible
+variants through this seam.
+
+Cost file-open overlap independently of data-range overlap and host worker
+parallelism. The first shared lane overlaps only admitted
+[Parquet file metadata](modules/02d-embedded-published-reader.md#bounded-parquet-file-opens).
+Estimate waves from surviving files, qualified HEAD and footer latency,
+and expected consumption, and charge lookahead that may be discarded on
+early stop. The runtime limits memory and concurrent file opens regardless
+of the estimate. Compare the same pinned read with serial file opens, using
+first-batch latency, time to completion, monotonic request counters and the
+reuse and deferral counters. Manifest fan-out follows exact-pin selection
+and retains deterministic reconciliation. Decode workers require a separate
+resource budget and, for PostgreSQL, the authorized inventory handoff.
+The current width comes from session policy. A future cost or telemetry model
+can request a smaller eligible width using query shape and estimated demand.
+The execution-time instance budget covers both foreign and managed base scans,
+including callers using the same login. Train on requested width, grant, waits,
+work started and work reused so contention is distinguishable from a poor choice.
+The managed selector must finish its cut proof before scheduling its files. See
+[setting scope and capacity across connections](modules/02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections).
+
 ### 6.3 L2 — ONNX-compiled variant selector in the hot path
 The decision runs in `lakehouse_count_exec_planner` between matcher pass and standard_planner — ONCE per statement at plan time, never per row. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
 

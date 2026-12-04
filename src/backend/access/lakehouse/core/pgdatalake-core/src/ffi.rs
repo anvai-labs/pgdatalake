@@ -28,6 +28,9 @@ pub use publication_material::{
 use crate::parquet::ReadWindowGrowth;
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
+use crate::read_parallel::FileOpenQueue;
+pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
+use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
 
 /// Static, NUL-terminated version string of the core, in the form
@@ -115,6 +118,8 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
 
 pub struct ScanSession {
     read: PreparedReadPlan,
+    file_open: FileOpenQueue,
+    tile_end: usize,
     read_coalescing: bool,
     parallel_small_ranges: bool,
     read_window_growth: ReadWindowGrowth,
@@ -155,6 +160,8 @@ impl ScanSession {
             column_stat_slot(&mut column_stats, f.id).covered = covered;
         }
         Self {
+            file_open: FileOpenQueue::new(1),
+            tile_end: 0,
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
             parallel_small_ranges: PARALLEL_SMALL_RANGES.load(std::sync::atomic::Ordering::Relaxed),
             read_window_growth: read_window_growth_mode(
@@ -472,6 +479,91 @@ pub unsafe extern "C" fn pg_datalake_scan_task_count(session: *mut ScanSession) 
         Some(s) => s.read.plan().tasks.len() as u64,
         None => 0,
     }
+}
+
+/// Exclusive end of the default file tile beginning at `first_task`. Returns
+/// `first_task` when there is no tile. This examines manifest metadata only.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_tile_end(
+    session: *mut ScanSession,
+    first_task: u64,
+) -> u64 {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return first_task;
+    };
+    let Ok(start) = usize::try_from(first_task) else {
+        return first_task;
+    };
+    tile_from(&session.read.plan().tasks, start, ReadTileLimits::default())
+        .map_or(first_task, |tile| tile.tasks.end as u64)
+}
+
+/// Configure file-open concurrency for a serial tile cursor before its first pull.
+///
+/// # Safety
+/// `session` must be NULL or an exclusively owned live scan session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
+    session: *mut ScanSession,
+    width: u32,
+) {
+    if let Some(session) = unsafe { session.as_mut() } {
+        session.file_open = FileOpenQueue::new(width as usize);
+    }
+}
+
+/// Number of data-file opens this cursor can issue on this pull. A cached
+/// footer, legacy session or first pull needs only the demanded permit.
+/// Tile boundaries use the already selected inventory, including managed cuts.
+///
+/// # Safety
+/// The caller exclusively owns the live scan session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
+    session: *mut ScanSession,
+    task: u64,
+) -> u32 {
+    let (Some(s), Ok(index)) = (unsafe { session.as_mut() }, usize::try_from(task)) else {
+        return 1;
+    };
+    if !s.read.is_scoped() {
+        return 1;
+    }
+    if index >= s.tile_end {
+        s.tile_end = tile_from(&s.read.plan().tasks, index, ReadTileLimits::default())
+            .map_or(index, |tile| tile.tasks.end);
+    }
+    if index == 0 {
+        1
+    } else {
+        s.file_open.requested(index, s.tile_end) as u32
+    }
+}
+
+/// Release unused lookahead before rewinding a session's task cursor.
+///
+/// # Safety
+/// `session` must be NULL or an exclusively owned live scan session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSession) {
+    if let Some(session) = unsafe { session.as_mut() } {
+        session.tile_end = 0;
+        session.file_open.reset();
+    }
+}
+
+/// Return this scan's file-open observations, or zeroes for a NULL session.
+///
+/// # Safety
+/// `session` must be NULL or a live scan session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_file_open_stats(
+    session: *mut ScanSession,
+) -> FileOpenStats {
+    unsafe { session.as_ref() }.map_or_else(FileOpenStats::default, |s| s.file_open.stats())
 }
 
 /// True when the pinned snapshot carries ANY delete work (v2 position/
@@ -910,54 +1002,116 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut RowsHandle {
+    unsafe {
+        rows_open_impl(
+            session,
+            task_idx,
+            projection,
+            read_interrupt,
+            None,
+            err_buf,
+            err_len,
+        )
+    }
+}
+
+/// Open a file on demand and permit bounded lookahead up to the exclusive
+/// tile end. Pass the current task as `lookahead_end` for a scan's first file.
+///
+/// # Safety
+/// Same as `pg_datalake_rows_open_interruptible`. The session is exclusively
+/// owned by this cursor. Use the same probe throughout the scan.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_open_tiled(
+    session: *mut ScanSession,
+    task_idx: u64,
+    projection: *const c_char,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    lookahead_end: u64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut RowsHandle {
+    unsafe {
+        rows_open_impl(
+            session,
+            task_idx,
+            projection,
+            read_interrupt,
+            Some(lookahead_end),
+            err_buf,
+            err_len,
+        )
+    }
+}
+
+unsafe fn rows_open_impl(
+    session: *mut ScanSession,
+    task_idx: u64,
+    projection: *const c_char,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    lookahead_end: Option<u64>,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut RowsHandle {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.task_open_ns);
-    let result = std::panic::catch_unwind(|| -> Result<RowsHandle, String> {
-        let Some(s) = session.as_ref() else {
-            return Err("NULL scan session".into());
-        };
-        let projection = borrow_string(projection);
-        // counted JSON ARRAY (13-review #8b): comma-separated names broke
-        // on column names containing commas
-        let projection_owned: Vec<String> = if projection.is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(&projection)
-                .map_err(|e| format!("projection is not a JSON array: {e}"))?
-        };
-        let projection: Vec<&str> = projection_owned
-            .iter()
-            .map(std::string::String::as_str)
-            .collect();
-        let rows = s
-            .read
-            .open_task(
-                task_idx,
-                &projection,
-                ReadTaskOptions {
-                    interrupt: read_interrupt,
-                    coalescing: s.read_coalescing,
-                    parallel_small_ranges: s.parallel_small_ranges,
-                    window_growth: s.read_window_growth,
-                },
-            )
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<RowsHandle, String> {
+            let Some(s) = session.as_ref() else {
+                return Err("NULL scan session".into());
+            };
+            let projection = borrow_string(projection);
+            // counted JSON ARRAY (13-review #8b): comma-separated names broke
+            // on column names containing commas
+            let projection_owned: Vec<String> = if projection.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&projection)
+                    .map_err(|e| format!("projection is not a JSON array: {e}"))?
+            };
+            let projection: Vec<&str> = projection_owned
+                .iter()
+                .map(std::string::String::as_str)
+                .collect();
+            let options = ReadTaskOptions {
+                interrupt: read_interrupt,
+                cancellation: None,
+                coalescing: s.read_coalescing,
+                parallel_small_ranges: s.parallel_small_ranges,
+                window_growth: s.read_window_growth,
+            };
+            let rows = if let Some(end) = lookahead_end.and_then(|end| usize::try_from(end).ok()) {
+                let s = &mut *session;
+                s.read.open_task_with_lookahead(
+                    task_idx,
+                    &projection,
+                    options,
+                    Some((&mut s.file_open, end)),
+                )
+            } else {
+                s.read.open_task(task_idx, &projection, options)
+            }
             .map_err(|e| e.to_string())?;
-        let column_names = rows
-            .column_names()
-            .iter()
-            .map(|n| CString::new(n.as_str()).unwrap_or_default())
-            .collect();
-        Ok(RowsHandle {
-            rows,
-            column_names,
-            current_row: Vec::new(),
-            current_null: Vec::new(),
-            last_err: None,
-            current_batch: None,
-            batch_cols: Vec::new(),
-            fallback_cell: CString::new("").unwrap_or_default(),
-        })
-    });
+            let column_names = rows
+                .column_names()
+                .iter()
+                .map(|n| CString::new(n.as_str()).unwrap_or_default())
+                .collect();
+            Ok(RowsHandle {
+                rows,
+                column_names,
+                current_row: Vec::new(),
+                current_null: Vec::new(),
+                last_err: None,
+                current_batch: None,
+                batch_cols: Vec::new(),
+                fallback_cell: CString::new("").unwrap_or_default(),
+            })
+        },
+    ));
     let handle = result.unwrap_or_else(|panic| {
+        if lookahead_end.is_some() {
+            unsafe { pg_datalake_scan_file_open_rewind(session) };
+        }
         Err(if let Some(x) = panic.downcast_ref::<&str>() {
             format!("pgdatalake-core panic: {x}")
         } else if let Some(x) = panic.downcast_ref::<String>() {
@@ -2201,6 +2355,25 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut RowsHandle {
+    unsafe {
+        pg_datalake_rows_open_path_interruptible(ws, path, projection, None, err_buf, err_len)
+    }
+}
+
+/// Open a COW input by its original path with a host cancellation probe.
+///
+/// # Safety
+/// Same contract as `pg_datalake_rows_open_path`. The probe must stay valid
+/// until the returned row handle is closed and never unwind.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
+    ws: *mut WriteSession,
+    path: *const c_char,
+    projection: *const c_char,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut RowsHandle {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<RowsHandle, String> {
             let Some(w) = ws.as_ref() else {
@@ -2226,6 +2399,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path(
                 .collect();
             let (io, key) =
                 crate::scan::open_for(&file_path, Some(&w.state.s3)).map_err(|e| e.to_string())?;
+            let io = io.with_read_interrupt(read_interrupt);
             let rows = crate::parquet::ParquetRows::open(&io, &key, &projection)
                 .map_err(|e| e.to_string())?;
             let column_names = rows
@@ -2805,6 +2979,12 @@ mod tests {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
         assert_eq!(unsafe { pg_datalake_scan_task_count(session) }, 1);
+        assert_eq!(unsafe { pg_datalake_scan_tile_end(session, 0) }, 1);
+        assert_eq!(unsafe { pg_datalake_scan_tile_end(session, 1) }, 1);
+        assert_eq!(
+            unsafe { pg_datalake_scan_tile_end(session, u64::MAX) },
+            u64::MAX
+        );
         let file = unsafe { pg_datalake_scan_task_file(session, 0) };
         assert!(!file.is_null());
         let f = unsafe { CStr::from_ptr(file) };

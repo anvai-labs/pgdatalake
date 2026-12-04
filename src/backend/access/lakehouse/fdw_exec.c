@@ -15,6 +15,7 @@
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
+#include "commands/explain_state.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
@@ -108,15 +109,6 @@ pg_lakehouse_parquet_range_profile(PG_FUNCTION_ARGS)
 	PG_RETURN_NULL();
 }
 
-/* Called from a native object read on the backend thread. Never throw here. */
-static bool
-lakehouse_foreign_read_interrupted(void)
-{
-	return INTERRUPTS_CAN_BE_PROCESSED() &&
-		(QueryCancelPending || ProcDiePending || ClientConnectionLost ||
-		 (TransactionTimeoutPending && TransactionTimeout > 0));
-}
-
 static void
 lakehouse_release_foreign_scan(LakehouseExecState *state)
 {
@@ -185,6 +177,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 			 */
 			state = lakehouse_create_foreign_scan_state(node);
 			state->count_exec = true;
+			state->file_open.requested = lakehouse_file_open_concurrency;
 			state->count_selector = pstrdup(sel);
 			state->count_ftid = (Oid) strtoul(strVal(lthird(fscan->fdw_private)),
 											  NULL, 10);
@@ -278,6 +271,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	if (!lakehouse_rowgroup_pruning)
 		state->predicate_json = NULL;
 
+	state->file_open.requested = lakehouse_file_open_concurrency;
 	state->opts = opts;
 	state->opts.endpoint = opts.endpoint ? pstrdup(opts.endpoint) : NULL;
 	state->opts.warehouse = opts.warehouse ? pstrdup(opts.warehouse) : NULL;
@@ -293,9 +287,11 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 		state->opts.predicate_json = state->predicate_json;
 	CHECK_FOR_INTERRUPTS();
 	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
-													lakehouse_foreign_read_interrupted);
+													lakehouse_read_interrupted);
 	CHECK_FOR_INTERRUPTS();
 	state->task_count = pg_datalake_scan_task_count(state->session);
+	pg_datalake_scan_file_open_configure(state->session,
+										 state->file_open.requested);
 }
 
 /*
@@ -303,10 +299,12 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
  * snapshot. The reader applies the same delete semantics as a normal scan.
  */
 static int64
-lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
+lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks, LakehouseFileOpen *file_open)
 {
 	RowsHandle *volatile rows = NULL;
 	int64		count = 0;
+
+	pg_datalake_scan_file_open_configure(session, file_open->requested);
 
 	PG_TRY();
 	{
@@ -315,9 +313,8 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
 			char		errbuf[1024] = "";
 
 			CHECK_FOR_INTERRUPTS();
-			rows = pg_datalake_rows_open_interruptible(session, task, "[]",
-													   lakehouse_foreign_read_interrupted,
-													   errbuf, sizeof(errbuf));
+			rows = lakehouse_open_admitted_file(session, task, "[]", file_open,
+												errbuf, sizeof(errbuf));
 			CHECK_FOR_INTERRUPTS();
 			if (rows == NULL)
 				ereport(ERROR,
@@ -361,7 +358,7 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks)
 
 /* Borrow the caller's exact authorized scan. Only the caller owns its session. */
 int64
-lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest)
+lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open)
 {
 	int64		total = 0;
 	uint64		tasks = pg_datalake_scan_task_count(session);
@@ -380,7 +377,7 @@ lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest)
 	}
 	if (from_manifest != NULL)
 		*from_manifest = proved;
-	return proved ? total : lakehouse_count_pinned_rows(session, tasks);
+	return proved ? total : lakehouse_count_pinned_rows(session, tasks, file_open);
 }
 
 static void
@@ -393,10 +390,10 @@ lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
 	session = lakehouse_OpenSessionWithProbe(&state->opts,
 											 state->count_selector[0] != '\0'
 											 ? state->count_selector : NULL,
-											 lakehouse_foreign_read_interrupted);
+											 lakehouse_read_interrupted);
 	PG_TRY();
 	{
-		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest);
+		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest, &state->file_open);
 	}
 	PG_FINALLY();
 	{
@@ -459,13 +456,9 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			errbuf[0] = '\0';
 			file = pg_datalake_scan_task_file(state->session,
 											  state->current_task);
-			CHECK_FOR_INTERRUPTS();
-			state->rows = pg_datalake_rows_open_interruptible(state->session,
-															  state->current_task,
-															  state->projection_csv,
-															  lakehouse_foreign_read_interrupted,
-															  errbuf,
-															  sizeof(errbuf));
+			state->rows = lakehouse_open_admitted_file(state->session, state->current_task,
+													   state->projection_csv, state->shared == NULL ? &state->file_open : NULL,
+													   errbuf, sizeof(errbuf));
 			CHECK_FOR_INTERRUPTS();
 			if (state->rows == NULL)
 				ereport(ERROR,
@@ -619,6 +612,14 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 
 	if (state == NULL)
 		return;
+	if (es->analyze && state->file_open.peak_grant > 0 &&
+		(state->file_open.requested > 1 || state->file_open.waits > 0))
+	{
+		ExplainPropertyInteger("Iceberg file open requested width", NULL, state->file_open.requested, es);
+		ExplainPropertyInteger("Iceberg file open server limit", NULL, lakehouse_file_open_server_limit, es);
+		ExplainPropertyInteger("Iceberg file open peak grant", NULL, state->file_open.peak_grant, es);
+		ExplainPropertyUInteger("Iceberg file open waits", NULL, state->file_open.waits, es);
+	}
 	if (state->count_exec)
 	{
 		ExplainPropertyText("Lakehouse count",
@@ -652,6 +653,21 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 	}
 	ExplainPropertyInteger("Iceberg scan tasks", NULL,
 						   (int64) state->task_count, es);
+	if (es->analyze)
+	{
+		FileOpenStats file_open = pg_datalake_scan_file_open_stats(state->session);
+
+		if (file_open.waves > 0)
+		{
+			ExplainPropertyUInteger("Iceberg file open waves", NULL, file_open.waves, es);
+			ExplainPropertyUInteger("Iceberg file open peak wave size", NULL, file_open.peak_wave_files, es);
+			ExplainPropertyUInteger("Iceberg footer lookahead started", NULL, file_open.lookahead_started, es);
+			ExplainPropertyUInteger("Iceberg footer lookahead reused", NULL, file_open.lookahead_reused, es);
+			ExplainPropertyUInteger("Iceberg footer lookahead deferred", NULL, file_open.lookahead_deferred, es);
+			ExplainPropertyUInteger("Iceberg footer lookahead discarded", NULL, file_open.lookahead_discarded, es);
+			ExplainPropertyUInteger("Iceberg footer lookahead buffered", NULL, file_open.lookahead_buffered, es);
+		}
+	}
 	ExplainPropertyInteger("Iceberg rows (parquet metadata)", NULL,
 						   (int64) rows, es);
 	{
@@ -709,7 +725,10 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 	{
 		state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
 		state->task_count = pg_datalake_scan_task_count(state->session);
+		pg_datalake_scan_file_open_configure(state->session,
+											 state->file_open.requested);
 	}
+	pg_datalake_scan_file_open_rewind(state->session);
 	state->current_task = 0;
 }
 
