@@ -15,7 +15,7 @@ payloads at 4 MiB per open file. Projected chunks bound every grown read.
 Legacy header buffers, exact page reads, temporary decode buffers, retained
 output batches and simultaneous readers have separate resource requirements.
 The adapter records the requested mode for qualification. [Wide projection
-and cost evidence](08e-iceberg-join-tiles.md#wide-projections-and-request-spend)
+and cost evidence](08e-iceberg-join-tiles.md#opt-in-budgeted-read-windows)
 
 A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
 
@@ -74,3 +74,53 @@ Fit separate outcome estimates for request counts, bytes and latency offline; es
 2. Run randomized, paired release-build arms at the same pins against an independent row/multiplicity oracle and wire trace. Include sparse and dense projections, different types and encodings, selective residuals, deletes, multi-group layouts, early close, cache states, network profiles and concurrency. Measure tail distributions with timeouts and paired uncertainty. Test compaction separately on equivalent contents with a new layout and pin.
 3. Fit per-action outcomes offline. Training weights represent workload frequency or deliberate coverage of rare cases. Apply the current preference and tariff at selection time. Use train-only scaling, PCA loadings and clustering to choose representative **scan shapes** and inspect gaps. Hold out entire template families, runs and seeds, then test unseen scales, layout/pin families and hosts. Only prior telemetry available at decision time can enter a feature. Compare with the conservative rule and best feasible measured arm using held-out regret, budget violations and per-class results.
 4. Start with measured rules. A proposed initial p99 budget is 10 µs for an in-memory file/group decision, with a cached action and constant-time guard at continuation. Measure overhead on each target host and against end-to-end scan time. Advance to a fitted selector only if paired held-out results improve on the rule within that budget. Suite-wide TPC-DS and TPC-H qualification, compaction/layout trials and downstream host receipts are pending. The q9 canary alone cannot select a default. [Cost-model ladder](../19-query-shape-taxonomy-and-cost-model.md#6-the-cost-model-ladder)
+
+### Qualify an object-store default
+
+Use the [rollout runner](../../../scripts/perf/read_window_rollout.py) with
+a bound Lakekeeper namespace and its signed object fixture. Its default
+cohort is the frozen union of the historical LAN latency and request top 20.
+A named subset supplies a diagnostic, with the complete ranking and the
+selected IDs recorded. Run each scale independently, rotate the order of
+`off`, `auto` and `budgeted` over repeated trials, and apply the same
+statement cap to every arm. The fixture uses one backend at a time with
+cache and parallel file opens off. Each execution gets its own recorders.
+
+The receipt includes table UUIDs, snapshot IDs, attested catalog metadata
+pointers, original SQL hashes, a plain EXPLAIN, typed result digests and
+multiplicity. The first-row timer measures delivery to the streaming libpq
+client, including server-output buffering. Empty completed results have no
+first-row time. Measure the physical first-pull prefix separately with
+early-close and selective cases. The Linux backend RSS high-water mark
+includes executor and transport memory. Measure retained window memory and
+shared in-flight bytes separately for concurrency qualification.
+
+Each arm records operations and response outcomes independently of the
+statement's `lakehouse.query_stats.reader_event`. Enable `lakehouse.telemetry`
+and `lakehouse.telemetry_storage_attempts` for this comparison. Check the
+recorded operations against complete backend telemetry for serial successes
+and keep execution geometry with the raw events. The recorder counts bytes
+from complete upstream response bodies. A canceled backend may consume fewer
+bytes, and a failed upstream body read leaves some bytes unknown. Drain
+outstanding upstream calls before beginning the next arm. Preserve censored
+observations with unknown completion costs.
+
+Compare the exact SQL and pinned inputs to independent native PostgreSQL
+results. The built-in Lakekeeper references cover SF1 q22 and SF10 q35.
+Supply a `--native-references` directory with completed per-query references
+in the same format as the [checked-in audit](fixtures/tpcds-hotspots/result-audit/)
+to extend coverage. Keep missing or mismatched reference bindings and parity
+between window modes visible as separate statuses.
+
+Qualify `budgeted` against the shipped `off` baseline and quantify its
+incremental effect against `auto`. For the eligible object-store cohort,
+require native result parity, lower completion latency and lower projected
+request charges within first-row, byte and memory limits. Price classified
+operations under the deployment tariff. Collect enough repeated samples
+before using tail thresholds. Cover held-out layouts, concurrent service,
+managed cuts and the stock reader before enabling their defaults. The
+adaptive selector should use the host's transport, demand and remaining
+grants at the existing per-file gate. Unknown scope and ineligible geometry
+start with the ordinary reader.
+[Cohort selection](08d-join-cardinality.md#historical-lan-rankings-and-qualification) ·
+[Provider request pricing](08b-io-cost.md#provider-pricing-catalog-and-lifecycle)

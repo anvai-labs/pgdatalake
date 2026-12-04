@@ -52,17 +52,20 @@ class ScanOrigins(RecordedOrigins):
             operation = "range_get" if headers.get("Range") else "whole_get"
         else:
             operation = method.lower()
-        self.calls[operation] += 1
-        if parquet and operation == "whole_get":
+        whole_parquet = parquet and operation == "whole_get"
+        with self.counts_lock:
+            self.calls[operation] += 1
+            self.whole_parquet_gets += whole_parquet
+        if whole_parquet:
             # Fail the experiment before fetching a complete Parquet object.
-            self.whole_parquet_gets += 1
             status, response_headers, body = 403, [], b""
         else:
             status, response_headers, body = super().object(method, path, headers)
-        self.outcomes[str(status)] += 1
-        self.body_bytes[operation] += len(body)
-        if parquet and operation == "range_get":
-            self.max_parquet_range_bytes = max(self.max_parquet_range_bytes, len(body))
+        with self.counts_lock:
+            self.outcomes[str(status)] += 1
+            self.body_bytes[operation] += len(body)
+            if parquet and operation == "range_get":
+                self.max_parquet_range_bytes = max(self.max_parquet_range_bytes, len(body))
         return status, response_headers, body
 
     def reset(self):
