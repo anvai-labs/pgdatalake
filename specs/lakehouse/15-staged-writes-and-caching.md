@@ -277,6 +277,34 @@ process global). Wake triggers: (a) delta bytes/rows above threshold,
 (default 30s, operator-tunable — the G5 knob), (c) idle (quiesce:
 publish anything left, then park).
 
+**Scope (per-table opt-in, extension 1.30):** the worker drains only the
+tables that opted in with `WITH (auto_publish = on)`; nothing is handed to
+it by default. The discovery query still sees every relid with unpublished
+legacy segments, but the cycle keeps only those for which
+`lakehouse.table_auto_publish(relid)` — the same predicate — is true. A
+relid with no relation in the worker's database (a delta ledger restored
+from a dump of another database) or without the option is skipped, not
+published. Rationale: the ds3 pilot's first `start_publisher()` flushed
+dump-restored fixture tables (27-column, 456k rows) because every relid with
+unpublished segments qualified. The opt-in gates the WORKER only: manual
+`lakehouse.publish_staged(relid)` / `lakehouse.publish_table(relid)` are
+explicit intent and never consult it. Pinned by `regress/lakehouse/publisher`
+(the predicate) and `fixtures/publisher-scope-check.sh` (the worker's
+commits, against the live stack).
+
+Two adjacent questions are deliberately OUT of this scope and remain as they
+were: (a) an opted-in table that has no `lakehouse.managed_tables` identity
+row passes the predicate (relam + option only) and then fails per table
+inside `publish_staged_core` with the existing "no lakehouse identity" error
+— logged every cycle, never published, and it cannot affect other tables; the
+operator opted it in, so the loud per-cycle log is the right feedback. (b)
+No age watermark refuses old restored segments; age is still governed only by
+`publish_max_lag`. The predicate also fails soft for a table whose
+`pg_class.reloptions` cannot be loaded at all (the relation open sits inside
+its own `PG_TRY`): such a table is skipped with a log line and the cycle
+continues for every other table, preserving the worker's "one bad table never
+wedges the loop" invariant.
+
 ### 4.2 Emission (small-file prevention, G3)
 
 The publisher coalesces across segments into file emissions bounded by

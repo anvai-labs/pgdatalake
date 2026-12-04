@@ -33,6 +33,14 @@ typedef struct LakehouseOptions
 	char	   *predicate_json; /* translated quals (slice 15) */
 	int			write_mode;		/* 0 = unset (GUC wins), 1 = cow, 2 = staged
 								 * (R2: CREATE/WITH-time sticky mode) */
+
+	/*
+	 * WITH (auto_publish = on|off): whether the publisher bgworker may drain
+	 * this table's unpublished legacy segments on its own cycle. Default
+	 * false — only an explicit opt-in hands a table to the worker; manual
+	 * lakehouse.publish_staged(relid) / publish_table never consult it.
+	 */
+	bool		auto_publish;
 	char	   *snapshot_id;	/* time travel pin (slice 18); NULL = current */
 	PgDatalakeReadBinding read_binding; /* FDW server-owned read scope */
 } LakehouseOptions;

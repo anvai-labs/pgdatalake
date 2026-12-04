@@ -24,7 +24,8 @@ SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
   FROM information_schema.routines
  WHERE routine_schema = 'lakehouse'
-   AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes');
+   AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
+                         'table_auto_publish');
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
