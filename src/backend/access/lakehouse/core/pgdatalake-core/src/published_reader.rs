@@ -382,6 +382,22 @@ impl PublishedReadPlan {
         self.plan.plan().snapshot_id
     }
 
+    /// Return a uniform storage family from the admitted file inventory.
+    /// Empty and mixed plans have no single family. Hosts still verify
+    /// account, route and region before applying a cloud tariff.
+    #[must_use]
+    pub fn storage_family(&self) -> Option<crate::read_pricing::StorageFamily> {
+        use crate::read_pricing::StorageFamily;
+        let plan = self.plan.plan();
+        let mut families = plan
+            .tasks
+            .iter()
+            .chain(&plan.delete_tasks)
+            .map(|task| StorageFamily::from_location(&task.entry.data_file.file_path));
+        let first = families.next()?;
+        families.all(|family| family == first).then_some(first)
+    }
+
     /// Counts from a completed join build and its admitted probe inventory.
     #[must_use]
     pub fn join_pruning_stats(&self) -> Option<JoinPruningStats> {

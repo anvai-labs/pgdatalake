@@ -123,3 +123,133 @@ retrieval and transfer charges at the same pin. The request savings are
 `extra_billed_bytes × (retrieval_rate_per_byte + transfer_rate_per_byte)`.
 Keep the conservative window if a larger one misses the byte, memory or
 first-row latency gate, even when request charges would fall.
+
+## Provider pricing catalog and lifecycle
+
+The kernel infers the storage API from the Iceberg table location returned in
+Lakekeeper's metadata. An adapter can check this classification against the
+actual data and delete file locations in the admitted scan. Mixed families or
+an empty file set yield no uniform scan classification. This check makes no
+network calls and can be cached for the plan. The metadata JSON location can
+use a different storage API, so it remains a separate locator.
+
+| Location | Storage API family |
+|---|---|
+| `s3://`, `s3a://`, `s3n://` | S3-compatible, including AWS S3 and local services such as Garage. |
+| `abfs://`, `abfss://` | Azure Data Lake Storage. Fabric authorities select the separate OneLake family. |
+| `wasb://`, `wasbs://` | Azure Blob Storage, with the same Fabric authority check. |
+| `gs://` | Google Cloud Storage. |
+| `file://` with a local authority, or an absolute filesystem path | Local disk. |
+
+`adls` is a Lakekeeper profile type. Its table URIs use the appropriate Azure
+scheme above. An unrecognized scheme such as `alds://` leaves the family
+unknown. [Lakekeeper storage schemes](https://docs.lakekeeper.io/docs/latest/storage/) ·
+[Azure ABFS URI](https://learn.microsoft.com/en-us/azure/storage/blobs/data-lake-storage-introduction-abfs-uri) ·
+[Fabric OneLake endpoints](https://learn.microsoft.com/en-us/fabric/onelake/onelake-access-api)
+
+Point the authorized S3 endpoint binding at Garage during a local test
+while keeping the table and file locators on `s3://`. The existing signed
+reader follows the admitted endpoint binding.
+
+For cloud pricing, the host supplies the provider, region, tier, network route
+and relevant account variant from its verified deployment binding. The URI
+family must agree with this scope. Azure scopes also require `storage_family`
+set to `azure_blob` or `azure_data_lake`, because the Blob and DFS APIs can
+bill different units on the same account. A scheme identifies the API and leaves
+billing undetermined. A local proxy can still forward to a paid service.
+Unknown scopes or unmatched profiles keep the incumbent cloud policy with
+an unpriced result. For local disk or a verified no-charge emulator, use
+latency under the I/O and retained-memory limits. Emulators preserve their
+object operations and body bytes for measurement and hypothetical replay.
+
+| Backend | Request meters in the catalog |
+|---|---|
+| AWS S3 | Read for GET and HEAD, LIST, write, and other priced operations. |
+| Azure Blob | Read, list/create container, write and other. For example, Get Blob Properties is Other on standard general-purpose v2. |
+| Azure Data Lake Storage Gen2 | Read, write, other, iterative read and iterative write. Azure bills DFS reads in applicable size units, so the adapter classifies usage before pricing. |
+| GCS | Class A and Class B for ordinary object access, with C or D for profiles that use those operation classes. For example, listing objects is Class A and reading an object is Class B. |
+| Local disk or verified emulator | Latency and resource consumption. |
+
+[Azure transaction categories](https://learn.microsoft.com/en-us/azure/storage/blobs/map-rest-apis-transaction-categories) ·
+[Azure endpoint pricing](https://learn.microsoft.com/en-us/azure/storage/common/storage-plan-manage-costs#find-the-unit-price-for-each-meter) ·
+[Azure billing examples](https://learn.microsoft.com/en-us/azure/storage/blobs/blob-storage-estimate-costs) ·
+[Google Cloud operations and pricing](https://cloud.google.com/storage/pricing)
+
+The version 1 JSON catalog contains a revision and a list of profiles.
+Each profile binds a scope to a currency, effective date, source and rates
+indexed by meter. A rate specifies the USD charge and the number of units
+it covers. Operation and byte meters use explicit denominators so provider
+units and tiers can be normalized without depending on a hard-coded regional
+price. Transfer and retrieval are independent lanes. A zero rate is explicit.
+Missing billable rates or unknown usage produce an unpriced forecast.
+Preserve raw telemetry when repricing under a new catalog revision. A priced
+quote carries the exact profile scope, revision, source and date, including when
+an embedded profile supplies the rates for an external catalog's unmatched
+scope. Keep profile revisions distinct when prices change.
+[Shared pricing module](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_pricing.rs)
+
+```json
+{
+  "version": 1,
+  "revision": "example-us-east-1-2026-12-04",
+  "profiles": [{
+    "scope": {
+      "provider": "aws_s3",
+      "region": "us-east-1",
+      "storage_class": "standard",
+      "route": "same-region-gateway",
+      "variant": "general-purpose"
+    },
+    "currency": "USD",
+    "source": "https://aws.amazon.com/s3/pricing/",
+    "effective_date": "2026-12-04",
+    "rates": {
+      "read": {"units": 1000, "usd": 0.0004},
+      "list": {"units": 1000, "usd": 0.005},
+      "transfer_bytes": {"units": 1, "usd": 0}
+    }
+  }]
+}
+```
+
+Hosts call `PricingHandle::load` with an optional local config path during
+initialization. The embedded public USD catalog covers only exact verified
+matches for S3 Standard general-purpose in `us-east-1` over a same-region
+gateway endpoint, Azure Data Lake Storage Gen2 DFS Hot HNS LRS in `eastus`
+over a same-region direct route, and GCS Standard in `us-central1` with
+same-location access for flat and hierarchical namespaces. The snapshot
+records its observed prices as of 2026-12-04. An external profile replaces
+the entire exact scope, with the built-in profiles still available for other
+scopes. A missing rate for nonzero usage leaves the quote unpriced.
+[Embedded rate snapshot](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_pricing_defaults.json) ·
+[AWS S3 prices](https://aws.amazon.com/s3/pricing/) ·
+[AWS S3 gateway endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html)
+
+A host-controlled file refresh validates a replacement before swapping the
+in-memory snapshot. Active decisions keep their original revision. An invalid
+refresh preserves the last valid snapshot. Backend or library restart loads
+from the configured file again. The deployment can refresh public or contract
+prices into the file on its own schedule. The selector only consults in-memory
+state during reads and planning.
+[AWS price catalog](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html) ·
+[Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices) ·
+[Google Cloud Billing Catalog](https://docs.cloud.google.com/billing/v1/how-tos/catalog-api)
+
+Use `python3 scripts/perf/storage_cost_replay.py RECEIPT.json` to rank matched
+observations. The optional `--pricing-catalog CATALOG.json` overrides the
+embedded rates by scope. Each receipt carries a baseline and observations
+with elapsed time, body bytes, retained bytes and classified billable usage.
+Use `null` or omit `billable_usage` when classification is incomplete. An empty
+object records known zero billable units. Raw PostgreSQL attempt counts
+require provider billing classification before pricing.
+For a local emulator, include its `location` and `"emulator": true`.
+Replay the same observations in a separate receipt with a hypothetical
+cloud `scope` to estimate what that workload would cost on the target.
+Price separate operation, retrieval and transfer charges under the service
+limits. A hypothetical quote can reuse measured operation counts and body
+bytes, provided the target's meter rules have classified that usage.
+Compare classified costs with the inclusive USD cap before rounding the
+reported amounts.
+The current reader qualifies S3-compatible and local file transports.
+Azure and GCS URI recognition and prices are available to adapters that
+supply their own qualified transport and metering.

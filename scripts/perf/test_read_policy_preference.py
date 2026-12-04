@@ -1,6 +1,8 @@
 import math
 import unittest
 
+from s3_api_cost_replay import replay
+
 from plot_read_frontier import FIXTURES, load_workloads
 from read_policy_preference import (
     S3_ATTEMPTS,
@@ -9,6 +11,7 @@ from read_policy_preference import (
     S3Tariff,
     S3Usage,
     amortized_cost_usd_per_execution,
+    s3_cost_breakdown,
     s3_cost_usd,
     select_policy,
 )
@@ -109,6 +112,82 @@ class ReadPolicyPreferenceTest(unittest.TestCase):
                     read_usd_per_execution=read_usd, rewrite_usd=rewrite_usd, expected_reads=reads)
                 compact = Candidate("compact", 5, compact_cost, USD)
                 self.assertEqual(self.choose(-1, [compact, baseline]).candidate.name, expected)
+
+    def test_gateway_rank_uses_billable_api_tiers_and_still_caps_bytes(self):
+        tariff = S3Tariff(get_head_usd_per_1000=.0004, list_usd_per_1000=.005,
+                          transfer_usd_per_gib=0)
+        uses = {
+            "baseline": S3Usage(get_attempts=100, head_attempts=10, billed_transfer_bytes=1024),
+            "fewer-gets-but-lists": S3Usage(get_attempts=65, head_attempts=10, list_attempts=3,
+                                          billed_transfer_bytes=2048),
+            "batched": S3Usage(get_attempts=70, head_attempts=10, billed_transfer_bytes=3072),
+        }
+        candidates = [
+            Candidate(name, 10, s3_cost_usd(usage, tariff), USD, usage.billed_transfer_bytes)
+            for name, usage in uses.items()
+        ]
+        self.assertEqual(self.choose(-1, candidates).candidate.name, "batched")
+        self.assertEqual(self.choose(-1, candidates, max_body_bytes=2048).candidate.name, "baseline")
+        self.assertIsNone(self.choose(-1, candidates, max_body_bytes=1023))
+        self.assertIsNone(self.choose(-1, max_body_bytes=4096))  # bytes are unknown
+        amounts = s3_cost_breakdown(uses["fewer-gets-but-lists"], tariff)
+        self.assertAlmostEqual(amounts["head_attempts"], .000004)
+        self.assertAlmostEqual(amounts["list_attempts"], .000015)
+        self.assertEqual(amounts["billed_transfer_bytes"], 0)
+        self.assertAlmostEqual(sum(amounts.values()), .000045)
+
+    def test_api_replay_reports_transfer_independently(self):
+        result = replay({
+            "baseline": "baseline",
+            "tariff": {
+                "get_head_usd_per_1000": .0004,
+                "list_usd_per_1000": .005,
+                "transfer_usd_per_gib": .09,
+            },
+            "max_body_bytes": 2**30,
+            "observations": [
+                {"name": "baseline", "seconds": 10, "body_bytes": 2048,
+                 "billable_usage": {"get_attempts": 20}},
+                {"name": "batched", "seconds": 9, "body_bytes": 2**30,
+                 "billable_usage": {"get_attempts": 15, "billed_transfer_bytes": 2**30}},
+                {"name": "lists", "seconds": 8, "body_bytes": 1024,
+                 "billable_usage": {"get_attempts": 10, "list_attempts": 1}},
+            ],
+        })
+        self.assertEqual(result["choice"]["candidate"]["name"], "batched")
+        self.assertAlmostEqual(result["estimates"]["batched"]["api_usd"], .000006)
+        self.assertEqual(result["estimates"]["batched"]["transfer_usd"], .09)
+        self.assertAlmostEqual(result["estimates"]["lists"]["api_usd"], .000009)
+
+    def test_s3_write_tier_and_unpriced_list(self):
+        tariff = S3Tariff(put_usd_per_1000=.005)
+        self.assertAlmostEqual(
+            s3_cost_usd(S3Usage(put_attempts=1, copy_attempts=1, post_attempts=1), tariff),
+            .000015,
+        )
+        with self.assertRaisesRegex(ValueError, "list_usd_per_1000"):
+            s3_cost_usd(S3Usage(list_attempts=1), tariff)
+        with self.assertRaisesRegex(ValueError, "combined GET/HEAD"):
+            s3_cost_usd(S3Usage(get_head_attempts=1, head_attempts=1), S3Tariff())
+
+    def test_api_replay_caps_exact_cost_and_retained_memory(self):
+        observation = {"seconds": 10, "body_bytes": 1000, "peak_retained_bytes": 64,
+                       "billable_usage": {"get_attempts": 1}}
+        document = {
+            "baseline": "baseline",
+            "tariff": {"get_head_usd_per_1000": .0004},
+            "max_api_usd": .0000004,
+            "max_peak_retained_bytes": 64,
+            "observations": [
+                observation | {"name": "baseline"},
+                observation | {"name": "faster", "seconds": 1, "peak_retained_bytes": 128},
+            ],
+        }
+        result = replay(document)
+        self.assertEqual(result["choice"]["candidate"]["name"], "baseline")
+        self.assertEqual(result["choice"]["candidate"]["cost_per_execution"], .0000004)
+        document["max_api_usd"] = .00000039
+        self.assertIsNone(replay(document)["choice"])
 
     def test_unpriced_usage_and_invalid_amortization_fail(self):
         self.assertEqual(s3_cost_usd(S3Usage(), S3Tariff()), 0)

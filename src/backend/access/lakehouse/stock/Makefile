@@ -34,6 +34,7 @@ $(shlib): $(archive)
 $(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src -name '*.rs') \
     $(lake_dir)/core/pgdatalake-core/Cargo.toml $(lake_dir)/core/Cargo.toml \
     $(lake_dir)/core/Cargo.lock $(lake_dir)/core/cbindgen.toml \
+    $(lake_dir)/core/pgdatalake-core/src/read_pricing_defaults.json \
     $(lake_dir)/core/rust-toolchain.toml $(lake_dir)/rust_build.py
 	mkdir -p "$(rust_dir)"
 	env -u MAKEFLAGS -u MFLAGS python3 "$(lake_dir)/rust_build.py" --manifest-dir "$(lake_dir)/core" \

@@ -1191,12 +1191,43 @@ every placement.
 
 ## 10. Range-request cost sensitivity per query
 
-Apply a dated provider, region and storage-class price to separately
-classified billable attempts. The same-region S3 gateway endpoint can
-avoid a NAT path and has no additional endpoint charge. Compute, storage,
-other transfer, and applicable retrieval or encryption charges are
-separate line items. [AWS S3 pricing](https://aws.amazon.com/s3/pricing/) ·
+Apply the dated tariff for the selected provider, Region, storage class and
+network route. For direct same-Region AWS compute reads from S3 Standard
+through an S3 gateway endpoint, set the transfer price to zero. AWS adds
+no gateway endpoint charge. Rank policies by total S3 API spend, with the
+applicable rates for GET, HEAD, LIST and eligible write operations.
+Include retrieval, encryption, interface endpoint, NAT and other route
+charges where applicable. [Amazon S3 pricing](https://aws.amazon.com/s3/pricing/) ·
+[AWS same-Region transfer FAQ](https://aws.amazon.com/s3/faqs/#Billing) ·
 [S3 gateway endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html)
+
+| S3 Standard API usage | Pricing treatment and recording scope |
+|---|---|
+| GET including ranged GET, and HEAD | Apply the read tier. Distinguish whole GET, ranged GET and HEAD in telemetry. |
+| LIST | Apply the S3 Standard PUT/COPY/POST/LIST tier. Count each page and billable retry. Identify the S3 API operation since LIST can use HTTP GET. |
+| PUT, COPY and POST including billable multipart operations | Apply the relevant write rates. Attribute maintenance writes and the reads that feed them to the rewrite and amortize across qualified reuse. |
+| DELETE and CANCEL | The API operation has no request fee. Retain counts for operations and audit. Apply any other applicable charges independently. |
+
+At illustrative rates of $0.0004 per 1,000 GET/HEAD and $0.005 per
+1,000 LIST, one LIST costs as much as 12.5 GET or HEAD calls. Reuse
+the verified Iceberg manifests for file inventory. Avoid bucket
+enumeration on the pinned scan path. Classify attempts by API operation
+and response before pricing. Preserve unknown billing eligibility when the
+provider outcome is missing, and reconcile provider reports where
+available. Keep LIST and catalog REST distinct. [S3 usage codes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/aws-usage-report-understand.html) ·
+[S3 error-response billing](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ErrorCodeBilling.html)
+
+A zero transfer tariff keeps bytes out of the S3 transfer bill. The planner
+still models served bytes, effective throughput under contention, critical-path
+request wait, memory held in flight, and lookahead discarded on cancel.
+After pruning, a larger contiguous fetch can lower request spend if it
+replaces multiple GETs. It can lower latency when the saved request wait on
+the critical path exceeds the added delivery time. Evaluate both outcomes
+with identical row-group coverage and results, and test near bandwidth
+saturation and under concurrent load. Keep S3 gateway pricing as a
+deployment profile supplied to the shared reader. [Range selection and cost
+objectives](modules/08e-iceberg-join-tiles.md#pricing-and-explain) ·
+[AWS range and concurrency guidance](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html)
 
 The table shows only successful logical ranged reads at the illustrative
 input of $0.0004 per 1,000 requests. Multiply the measured count per
