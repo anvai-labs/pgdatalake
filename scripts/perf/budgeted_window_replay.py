@@ -27,6 +27,8 @@ from signed_scan_fixture import (
     wire,
 )
 
+READ_OPERATIONS = ("range_get", "whole_get", "head", "list")
+
 
 class ScanOrigins(RecordedOrigins):
     """Track API operations and ranges independently of logical counters."""
@@ -37,6 +39,7 @@ class ScanOrigins(RecordedOrigins):
         self.outcomes = Counter()
         self.body_bytes = Counter()
         self.max_parquet_range_bytes = 0
+        self.whole_parquet_gets = 0
 
     def object(self, method, path, headers):
         route = urlsplit(path)
@@ -52,6 +55,7 @@ class ScanOrigins(RecordedOrigins):
         self.calls[operation] += 1
         if parquet and operation == "whole_get":
             # Fail the experiment before fetching a complete Parquet object.
+            self.whole_parquet_gets += 1
             status, response_headers, body = 403, [], b""
         else:
             status, response_headers, body = super().object(method, path, headers)
@@ -67,6 +71,7 @@ class ScanOrigins(RecordedOrigins):
         self.body_bytes.clear()
         self.catalog_attempts = 0
         self.max_parquet_range_bytes = 0
+        self.whole_parquet_gets = 0
 
 
 def setup_table(cur, args, origins, catalog_url, object_url, evidence):
@@ -145,19 +150,42 @@ def measure(cur, origins, mode, statement):
     assert all(
         status in ("200", "206") for status in origins.outcomes
     ), origins.outcomes
-    print(mode, f"{elapsed:.3f}s", dict(origins.calls), flush=True)
+    assert not origins.calls["list"] and not origins.whole_parquet_gets
+    attempts = {operation: origins.calls[operation] for operation in READ_OPERATIONS}
+    print(mode, f"{elapsed:.3f}s", attempts, flush=True)
     return dict(
         mode=mode,
         seconds=elapsed,
         typed_digest=result_digest(rows)[1],
         row_count=len(rows),
-        api_attempts=dict(origins.calls),
+        api_attempts=attempts,
+        api_outcomes=dict(origins.outcomes),
+        whole_parquet_gets=origins.whole_parquet_gets,
         catalog_attempts=origins.catalog_attempts,
         logical_origin=origin,
         body_bytes=sum(origins.body_bytes.values()),
         max_parquet_range_bytes=origins.max_parquet_range_bytes,
         scan=scans[0],
     )
+
+
+def verify_results(result, evidence):
+    field_count = len(evidence["fields"])
+    for observations in (result["first"], result["complete"]):
+        a, b = observations
+        assert a["typed_digest"] == b["typed_digest"]
+        assert a["scan"]["groups"] == b["scan"]["groups"]
+        assert all(r["scan"]["projected_fields"] == field_count for r in observations)
+    a, b = result["first"]
+    assert a["row_count"] == b["row_count"] == 1
+    assert a["api_attempts"] == b["api_attempts"] and a["body_bytes"] == b["body_bytes"]
+    expected = {(r["typed_digest"], r["row_count"]) for r in evidence["complete"]}
+    assert len(expected) == 1, "archived complete projections disagree"
+    for observation in result["complete"]:
+        assert (observation["typed_digest"], observation["row_count"]) in expected, (
+            "complete projection differs from the pinned receipt"
+        )
+        assert observation["scan"]["files"]["opened"] == evidence["pin"]["file_count"]
 
 
 def run(args, origins, evidence):
@@ -207,24 +235,13 @@ def run(args, origins, evidence):
             result["first"].append(measure(cur, origins, mode, first))
         for mode in ("auto", "budgeted"):
             result["complete"].append(measure(cur, origins, mode, complete))
-        for observations in (result["first"], result["complete"]):
-            a, b = observations
-            assert a["typed_digest"] == b["typed_digest"]
-            assert a["scan"]["groups"] == b["scan"]["groups"]
-            assert all(r["scan"]["projected_fields"] == len(cols) for r in observations)
-        a, b = result["first"]
-        assert (
-            a["api_attempts"] == b["api_attempts"]
-            and a["body_bytes"] == b["body_bytes"]
-        )
-        assert all(
-            r["scan"]["files"]["opened"] == evidence["pin"]["file_count"]
-            for r in result["complete"]
-        )
+        verify_results(result, evidence)
     return result
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("receipt validation requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scale", choices=("sf1", "sf10"))
     parser.add_argument("--catalog-url", required=True)
@@ -238,6 +255,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     args.catalog_url = args.catalog_url.rstrip("/")
+    args.pg_prefix = args.pg_prefix.resolve()
     with closing(
         psycopg2.connect(
             args.mapping_dsn, options="-c default_transaction_read_only=on"

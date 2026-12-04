@@ -42,8 +42,8 @@ Each of the eight foreign scans ran once. Two dimension scans recorded a rescan 
 ## Opt-in budgeted read windows
 
 On the signed SF1 and SF10 pinned store-sales scans, AUTO and `budgeted`
-returned identical typed results, opened the same files and examined the
-same row groups for a six-leaf projection. Their `LIMIT 1` controls had
+returned identical typed column counts and sums, opened the same files and
+examined the same row groups for a six-leaf projection. Their `LIMIT 1` controls had
 identical request counts by operation and identical body bytes. The
 recorder observed zero LIST calls and zero whole Parquet GETs.
 
