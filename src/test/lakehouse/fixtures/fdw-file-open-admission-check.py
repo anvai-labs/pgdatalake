@@ -222,6 +222,37 @@ def check(args, directory):
             assert scan["rescan_calls"] == 0 and scan["estimated_rows_per_scan"] >= 0
             assert scan["file_open_queue"]["lookahead_started"] >= 0
             assert latest["shape"]["subplans"] == latest["shape"]["semi_joins"] == 0
+            assert "plan_rows" not in latest
+            sql("SET lakehouse.telemetry_plan_rows=on", user="batch", error="42501")
+            measured = ("SELECT p.score FROM events p JOIN events b ON p.score=b.score "
+                        "WHERE b.customer_key='keep'")
+            sql("SET lakehouse.telemetry_plan_rows=on; "
+                "SET enable_nestloop=off; SET enable_mergejoin=off; SET ROLE batch; " + measured)
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            assert not latest["plan_rows_truncated"]
+            scans = {node["node"]: node for node in latest["plan_rows"] if node["kind"] == "foreign_scan"}
+            assert len(scans) == 2 and all(scan["actual_loops"] == 1 for scan in scans.values())
+            assert sorted(scan["actual_rows"] for scan in scans.values()) == [17, 18]
+            assert all(scan["estimated_rows_per_scan"] ==
+                       scans[scan["node"]]["estimated_rows_per_loop"] for scan in latest["scans"])
+            joins = [node for node in latest["plan_rows"] if node["kind"] == "hash_join"]
+            assert len(joins) == 1 and joins[0]["actual_loops"] == 1 and joins[0]["actual_rows"] == 18
+            assert joins[0]["join_type"] == "inner"
+            build = next(node for node in latest["plan_rows"] if node["kind"] == "hash_build")
+            assert joins[0]["inner_node"] == build["node"]
+            assert {joins[0]["outer_node"], build["outer_node"]} == set(scans)
+            repeated = ("SELECT p.score, (SELECT b.customer_key FROM events b "
+                        "WHERE b.score=p.score LIMIT 1) FROM events p ORDER BY p.score")
+            capture = "SET lakehouse.telemetry_plan_rows=on; "
+            sql(capture + "SET ROLE batch; " + repeated)
+            latest = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                    "ORDER BY captured_at DESC LIMIT 1"))
+            assert sorted(node["actual_loops"] for node in latest["plan_rows"]
+                          if node["kind"] == "foreign_scan") == [1, 18]
+            before = int(sql(count_events))
+            sql(capture + "SET lakehouse.telemetry=off; SET ROLE batch; " + probe)
+            assert int(sql(count_events)) == before
             direct = ("SELECT a.score FROM events a WHERE "
                       "(SELECT count(*) FROM events b WHERE b.score=a.score)>0 LIMIT 1")
             sql("REVOKE USAGE ON SCHEMA lakehouse FROM batch")

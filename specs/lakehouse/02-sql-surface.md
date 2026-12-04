@@ -173,6 +173,9 @@ Extension 1.28 captures foreign and managed reader executions into the
 admin-only `lakehouse.query_stats` under `lakehouse.telemetry` (default on).
 Training queries can project six stored scalar features directly. Use the
 versioned `reader_event jsonb` for per-scan geometry and policy details.
+Administrators can enable `lakehouse.telemetry_plan_rows` (default off) to
+include actual rows, loops and planner estimates for serial joins and foreign
+scans. [Row and loop diagnostics](19-query-shape-taxonomy-and-cost-model.md#join-and-scan-row-estimate-diagnostics)
 A tenant Iceberg archive can persist the same typed features and a UTF-8
 JSON event. The server administrator can separately enable
 `lakehouse.join_key_pruning` on eligible published scans (default off).
