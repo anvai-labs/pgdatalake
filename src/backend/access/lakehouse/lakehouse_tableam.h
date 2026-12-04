@@ -101,6 +101,17 @@ typedef struct LakehouseWriteEntry
 	int			tomb_cap;
 
 	/*
+	 * cow TRUNCATE intent (spec 22 follow-up Slice 3), staged by
+	 * lakehouse_relation_set_new_filelocator and committed as an overwrite
+	 * snapshot at PRE_COMMIT.  Set only on a fresh entry (dynahash does not
+	 * zero HASH_ENTER memory).
+	 */
+	bool		truncate_pending;
+	SubTransactionId truncate_subid;	/* subxact that staged the intent */
+	int64		truncate_base;	/* staged: published base the overwrite must
+								 * delete and re-point (0 = none) */
+
+	/*
 	 * input-function plumbing for the PRE-COMMIT rewrite pass (reads a base
 	 * file, re-encodes surviving rows exactly like staged ones)
 	 */
@@ -154,6 +165,7 @@ extern LakehouseWriteEntry *get_write_entry(Relation rel);
 extern char *lakehouse_build_schema_json(TupleDesc tupdesc);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
+extern Oid	capture_table_owner(const char *name, bool missing_ok);
 extern void install_lakehouse_managed_scan(void);
 extern Oid	lakehouse_am_oid_if_exists(void);
 extern int	lakehouse_rel_write_mode(Relation rel);

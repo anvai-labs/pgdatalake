@@ -2992,6 +2992,76 @@ pub unsafe extern "C" fn pg_datalake_import_result_free(ptr: *mut c_char) {
     }
 }
 
+/// Does the remote Iceberg table exist for writing?  Returns 1 when the
+/// catalog serves it, 0 when the catalog answers "not found" (the only
+/// legitimate "nothing to overwrite" for a TRUNCATE of a ledger-only table),
+/// and -1 on any other error (message in `err_buf`).
+///
+/// # Safety
+/// All non-null string pointers must be valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_write_table_exists(
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    token: *const c_char,
+    namespace: *const c_char,
+    table: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cstr = |p: *const c_char| -> String {
+            if p.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            }
+        };
+        let (endpoint, warehouse, token, ns, table) = (
+            cstr(endpoint),
+            cstr(warehouse),
+            cstr(token),
+            cstr(namespace),
+            cstr(table),
+        );
+        let ns_levels: Vec<String> = ns
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(std::string::ToString::to_string)
+            .collect();
+        let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
+        let rest = crate::catalog::rest::RestCatalog::new(
+            &endpoint,
+            Box::new(crate::catalog::rest::StaticToken(token)),
+        )
+        .map_err(|e| e.to_string())?;
+        rest.fetch_config((!warehouse.is_empty()).then_some(warehouse.as_str()))
+            .map_err(|e| e.to_string())?;
+        match rest.load_table(&ns_refs, &table) {
+            Ok(_) => Ok(1),
+            Err(crate::catalog::rest::RestError::NotFound(_)) => Ok(0),
+            Err(e) => Err(e.to_string()),
+        }
+    }));
+    let outcome = result.unwrap_or_else(|panic| {
+        let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = panic.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unexpected panic in pgdatalake-core".to_string()
+        };
+        Err(msg)
+    });
+    match outcome {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &e) };
+            -1
+        }
+    }
+}
+
 /// Free a commit result string.
 ///
 /// # Safety
