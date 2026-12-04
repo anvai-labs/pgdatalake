@@ -242,3 +242,41 @@ Conclusion: #143/#144/#146 are geometry- and correctness-neutral on the
 33-query suite, with one attributable compute win (q35 via #146). No
 falsification-ladder impact — §5's re-based ladder on `38188a1718e`
 stands.
+
+---
+
+## 11. Reconciliation #2 (2026-12-04, dev @ 7a3a6ca31fd + parallel parity branch)
+
+Environment: the /tmp/wt-relsize worktree was eaten by the tmp-cleaner
+(all state was pushed; receipts under /tmp/lh-shape survived). Worktree
+recreated at dev tip. The same-shape rig's postmaster (:5601) still runs
+on deleted-but-open inodes — it must be STOPPED before any rebuild;
+restarting requires reinstalling binaries from the new worktree first.
+
+New on lakehouse-dev since r4:
+- #157 shadow estimates for integer joins + full-pass reads (planner
+  stats lane — directly relevant to open-queue item 5, the q14/15/72/92/
+  94 join-bound DNF family)
+- #158 ambiguous literal predicates kept local + STRICT > pruning fix —
+  a pruning-semantics change: GET fingerprints on date-predicated queries
+  may legitimately move at the next measurement run; digests must not
+- #148 timestamptz UTC-zoned array writes (write path)
+
+Parallel line (not ours, respect it): origin/feat/managed-fdw-parity
+@ 82f2bbb5152 stacks spec 22 (managed-vs-FDW shape parity matrix) on our
+r4 base — managed CustomScan pushdown (Slice 4), managed ANALYZE
+(Slice 1), parity regress tests. Do not build conflicting planner work
+without checking that branch.
+
+Open-queue status after reconciliation:
+1. q85/q33 CTE-tuplestore matcher extension — unchanged, still the top
+   reader/planner item; Codex silent on PR #139.
+2. Small-query creep re-sample (q26/27/31/33/22, SAMPLES=3) — pending;
+   rig needs stop/rebuild/restart first (deleted binaries).
+3. parallel_small_ranges paired on/off — pending, same rig constraint.
+4. C5 ladder — unchanged, low priority.
+5. DNF join family — now ALSO has #157's shadow estimates to evaluate:
+   re-EXPLAIN q14/15 on 7a3a6ca31fd before investing further.
+New: 6. r5 run on 7a3a6ca31fd checking #158's pruning change for GET
+   movement on date-range queries (q35/q8/q21 class) — digest-invariant
+   must hold.
