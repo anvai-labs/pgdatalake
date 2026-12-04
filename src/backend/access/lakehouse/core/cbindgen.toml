@@ -27,6 +27,7 @@ include = [
     "PG_DATALAKE_WINDOW_OFF",
     "PG_DATALAKE_WINDOW_ON",
     "PG_DATALAKE_WINDOW_AUTO",
+    "PG_DATALAKE_WINDOW_BUDGETED",
     "PgDatalakeReadProfile",
     "pg_datalake_core_read_profile_set_enabled",
     "pg_datalake_core_read_profile",

@@ -4,7 +4,18 @@
 
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, and `auto`. The release default is `off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The release default is `off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+
+The `budgeted` mode uses the same continuation signal. For five through
+eight projected physical leaves, including hidden columns, the leaf count
+sets the number of 512 KiB window slots. Each slot tracks one active column
+chunk. Narrow projections use the ordinary growth budget. It declines wider
+projections or ambiguous chunk extents and caps retained growth-window
+payloads at 4 MiB per open file. Projected chunks bound every grown read.
+Legacy header buffers, exact page reads, temporary decode buffers, retained
+output batches and simultaneous readers have separate resource requirements.
+The adapter records the requested mode for qualification. [Wide projection
+and cost evidence](08e-iceberg-join-tiles.md#wide-projections-and-request-spend)
 
 A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
 
