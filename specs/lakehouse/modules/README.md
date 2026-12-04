@@ -28,6 +28,8 @@ discoverability): [BI reuse](02a-bi-reuse.md) (02),
 [governed published read](06c-governed-published-read.md) (06),
 [core release gates](08a-core-release-gates.md) (08),
 [I/O cost](08b-io-cost.md) (08),
+[Join cardinality and the latency and request targets](08d-join-cardinality.md) (06/08),
+[tiled Iceberg joins in native plans](08e-iceberg-join-tiles.md) (02/03/06/08),
 [cloud profiles](09-cloud-profiles.md) (01),
 [BI marketplace](09a-bi-marketplace.md) (02),
 [downstream handoff](10-downstream-handoff.md) (00).

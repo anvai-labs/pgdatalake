@@ -2,6 +2,8 @@
 
 q45 benefits from normalizing a correlated count-existence test. q98 already has a semi join and an anti join. q28 has a composite fact join and no subquery. Both q98 and q28 complete much sooner when PostgreSQL considers a different physical plan on the replay fixture. Each calls for a different planner decision.
 
+[Follow-up on filtered join estimates and the combined latency and request target](08d-join-cardinality.md)
+
 ## Returned values and performance qualification
 
 A completed FDW run can faithfully record a wrong answer. In the signed SF1 replay, q22 returned zero rows with either join-bound setting. The original SQL on native PostgreSQL tables loaded from the same Parquet files returned 100. A mixed date/timestamp filter had discarded all 61 qualifying dates before PostgreSQL could recheck them. After the correction both FDW arms returned the native 100-row digest. The original DuckDB SQL also returned 100 but with different values. Explicit integer division in a separate DuckDB control reproduced the PostgreSQL digest. For q35 the native heap, both FDW arms and the original DuckDB query returned the exact numeric value 16752.74. [Pinned inputs and result digests](fixtures/tpcds-hotspots/native-result-audit.json)

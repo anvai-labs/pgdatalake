@@ -18,7 +18,8 @@ A correlated aggregate can require a logical rewrite, a lowered semi join
 can require better rescan costing, and a complete join-key interval can
 have very different value across physical layouts. Use the recorded plan
 and scan evidence when proposing a new shape family or cost feature.
-[Ranked plans and controlled alternatives](modules/08c-tpcds-hotspots.md)
+[Ranked plans and controlled alternatives](modules/08c-tpcds-hotspots.md) ·
+[SF1/SF10 tiled join costing and EXPLAIN contract](modules/08e-iceberg-join-tiles.md)
 
 ### Count-existence planning and telemetry
 
