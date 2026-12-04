@@ -298,8 +298,9 @@ row passes the predicate (relam + option only) and then fails per table
 inside `publish_staged_core` with the existing "no lakehouse identity" error
 — logged every cycle, never published, and it cannot affect other tables; the
 operator opted it in, so the loud per-cycle log is the right feedback. (b)
-No age watermark refuses old restored segments; age is still governed only by
-`publish_max_lag`. The predicate also fails soft for a table whose
+No age watermark refuses old restored segments: an opted-in table's segments
+are drained at the worker's next cycle regardless of age (`publish_max_lag`
+is the cycle interval, not an age policy). The predicate also fails soft for a table whose
 `pg_class.reloptions` cannot be loaded at all (the relation open sits inside
 its own `PG_TRY`): such a table is skipped with a log line and the cycle
 continues for every other table, preserving the worker's "one bad table never
@@ -329,6 +330,44 @@ resumed publisher must recover or reconcile the existing operation before
 opening a new claim. Distinguish a rejected commit from an unknown result.
 A completed ledger entry is eligible for cleanup only when its recovery
 state and every supported reader's pinned snapshot allow retirement.
+
+**Legacy segments today (2026-12-04, #150).** The durable-claim contract
+above is implemented only for BOUND segments (`capture_binding_id` /
+`authority_id` set): `lakehouse.publication_claims` → `publication_attempts`
+carry the authority and binding identity a claim needs, and legacy segments
+have neither. A LEGACY segment (`authority_id IS NULL`) is published by
+`publish_staged_core` with a TRANSACTION-scoped claim only — the per-table
+advisory lock, `SELECT … FOR UPDATE` over the exact segment set, one append
+commit, and the exact-cardinality in-row flip — and its accounting is the
+in-row `(published, published_snapshot_id)` pair and nothing else; a
+successful legacy publish therefore leaves `publication_claims` and
+`publication_attempts` empty by design, not by omission. The same holds for a
+relation that is NOT capture-bound but carries an authority-stamped candidate
+row next to a legacy segment: `publish_staged` drains the legacy subset and
+leaves the candidate pending for the certified path; a second publisher whose
+REPEATABLE READ snapshot predates that flip loses with `40001` at the
+`SELECT … FOR UPDATE` (could not serialize access due to concurrent update),
+under READ COMMITTED it blocks on the advisory lock only while the first
+publisher's transaction is open, and a publisher that starts after the flip
+selects nothing and returns 0 — the flip's exact-cardinality check is defense
+in depth, never the stale-publisher guard
+(`fixtures/publication-claim-check.py`, `live_legacy`). On a relation that IS
+capture-bound the legacy publisher refuses outright (`0A000` at
+`open_write_session`), a legacy segment cannot be staged there in-band (the
+insert trigger), and a segment restored from a dump is outside the bound
+reader's visible set (the overlay is `capture_binding_id IS NOT NULL` rows
+only): it stays unpublished, and with `auto_publish = on` the worker logs a
+failure every cycle. Three gaps are acknowledged and tracked in #150: (a) the
+legacy claim is not durable across the `commitTable` → flip crash window, nor
+across an ambiguous commit outcome (`40003`), so a retry can duplicate remote
+rows — the contract above is not yet met for legacy segments; (b) an unbound
+legacy relation appending to the SAME remote table as a bound relation adds
+an uncertified snapshot past the certified head, which latches the addition
+chain incomplete and freezes the bound reader on its last certified pin with
+the full overlay; (c) nothing reconciles a restored legacy segment on a bound
+relation (unpublishable, unreadable, noisy). Routing legacy publishes through
+the durable-claim ledger needs a claim identity for segments without an
+authority — a design decision, not a patch.
 
 After a successful commitTable, the publisher records
 `(segment → published snapshot-id)` IN THE SEGMENT'S DELTA ROW

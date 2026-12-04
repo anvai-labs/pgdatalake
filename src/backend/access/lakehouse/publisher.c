@@ -317,6 +317,15 @@ sleep_cycle:
  * published segments and, when anything was published, the catalog's
  * accepted snapshot id (verified by construction: the commit returned
  * success). Same failures as before, unchanged.
+ *
+ * LEGACY segments only (authority_id IS NULL; bound segments go through the
+ * certified publication ledger). The claim here is TRANSACTION-scoped — the
+ * advisory lock, FOR UPDATE over the exact set, and the flip — and the
+ * accounting is the in-row (published, published_snapshot_id) pair; this
+ * path never writes publication_claims/publication_attempts, by design (spec
+ * 15 §4.3, "Legacy segments today"). Known gap, tracked in #150: nothing
+ * survives a crash between the catalog commit and the flip, so a retry can
+ * duplicate remote rows.
  */
 static void
 publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
