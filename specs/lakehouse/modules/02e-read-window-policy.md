@@ -172,11 +172,11 @@ materialized heaps at the same pins. The retry supplies one completing
 sample. Full AUTO latency, requests and bytes remain unknown.
 
 Every completed arm's scoped request telemetry matched the signed recorder.
-The completed SF1 q9, q28 and q35 runs matched native PostgreSQL. SF10 q1
-matched across modes and its independent heap oracle reached the 180-second
-cap. Cover the full ranked cohort and shared resource limits before a
-default change. The tested SF10 namespace also needs `inventory`,
-`promotion` and `ship_mode` for queries that reference those tables.
+All completed SF1 runs matched native PostgreSQL. SF10 q1 matched across
+modes and its independent heap oracle reached the 180-second cap. Cover
+the full ranked cohort and shared resource limits before a
+default change. The tested SF10 namespace also needs `inventory` and
+`ship_mode` for queries that reference those tables.
 
 The q9 plan contains 15 aggregate InitPlans over one fact relation. The
 completed SF1 arms used 977 requests in both growth modes. Test shared
