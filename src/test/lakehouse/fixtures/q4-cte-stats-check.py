@@ -1,13 +1,13 @@
-"""CTE-output statistics synthesis: q4-family NL -> Hash Join flip.
+"""CTE-output statistics synthesis: q4-family reference estimates.
 
 A CTE referenced >= 2 times, self-joined with per-reference equality
-quals on discriminator columns, must plan Hash Joins once the cte-stats
-hook synthesizes n_distinct from the reference literals (without it,
-DEFAULT_EQ_SEL 0.005 makes each reference look tiny and Nested Loop
-wins — the q4 DNF shape at SF10-scale).
+quals on discriminator columns, receives higher scan estimates when
+the cte-stats hook synthesizes n_distinct from the reference literals.
+Report the planner's actual join choices for both settings.
 """
 
 import importlib
+import json
 import os
 from uuid import uuid4
 
@@ -19,6 +19,22 @@ CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
 S3 = os.getenv("LH_S3", "http://localhost:9000")
 S3_AK = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
 S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
+
+
+def explain(db, query, hook):
+    raw = sql(db, f"SET lakehouse.cte_stats_hook = {hook}; EXPLAIN (FORMAT JSON) {query}")
+    pending = [json.loads(raw)[0]["Plan"]]
+    cte_scan_rows = []
+    joins = []
+    while pending:
+        node = pending.pop()
+        node_type = node["Node Type"]
+        if node_type == "CTE Scan":
+            cte_scan_rows.append(node["Plan Rows"])
+        if "Join Type" in node:
+            joins.append(node_type)
+        pending.extend(reversed(node.get("Plans", [])))
+    return {"cte_scan_rows": cte_scan_rows, "join_nodes": joins}
 
 
 def main():
@@ -63,39 +79,26 @@ def main():
                     AND t_s_firstyear.sale_type = 's'
                     AND t_c_secyear.sale_type = 'c'
             """
-            res = sql(name, q)
+            res = sql(name, "SET lakehouse.cte_stats_hook = on; " + q)
 
-            # what the hook changes is the PLANNER INPUT: per-reference
-            # CTE-scan row estimates. Without stats each reference rides
-            # DEFAULT_EQ_SEL (0.005) -> clamped to 1 row; with the hook,
-            # sale_type ndv=2 (observed literals) -> ~1/2 -> ~75 rows.
-            # Join ALGORITHM is not asserted: at this tiny scale Nested
-            # Loop can legitimately win cost even with real stats.
-            plan = sql(name, "EXPLAIN (COSTS ON) " + q)
-            import re as _re
-            scan_rows = [int(m) for m in
-                         _re.findall(r"CTE Scan on (?:\w+) .*?rows=(\d+)",
-                                     plan)]
-            assert scan_rows and all(r >= 25 for r in scan_rows), \
-                (scan_rows, plan)
+            # The hook uses the two discriminator literals to estimate
+            # selectivity at 1/2. The resulting row estimates depend on
+            # the planner's estimate of the CTE input. Report the join
+            # choice as well so a Nested Loop and a Hash Join are distinct.
+            on = explain(name, q, "on")
+            assert len(on["cte_scan_rows"]) == 2 and all(r >= 25 for r in on["cte_scan_rows"]), on
 
-            # gate off: DEFAULT_EQ_SEL returns (0.005 -> clamped 1)
-            plan_off = sql(name, "SET lakehouse.cte_stats_hook = off; "
-                                 "EXPLAIN (COSTS ON) " + q)
-            off_rows = [int(m) for m in
-                        _re.findall(r"CTE Scan on (?:\w+) .*?rows=(\d+)",
-                                    plan_off)]
-            assert off_rows and all(r <= 5 for r in off_rows), \
-                (off_rows, plan_off)
+            # Without the hook each equality uses DEFAULT_EQ_SEL (0.005).
+            off = explain(name, q, "off")
+            assert len(off["cte_scan_rows"]) == 2 and all(r <= 5 for r in off["cte_scan_rows"]), off
 
             # exact answer: 10 customers, 5 's' rows and 5 'c' rows each
             # (yr unrestricted) -> 25 join pairs per customer = 250
             assert res.strip() == "250", res
+            assert sql(name, "SET lakehouse.cte_stats_hook = off; " + q) == res
 
-            print('{"case": "q4-cte-stats", "scan_rows": %d}' % scan_rows[0],
-                  flush=True)
-            print('{"case": "q4-cte-stats", "join": "Hash Join"}',
-                  flush=True)
+            print(json.dumps({"case": "q4-cte-stats", "hook_on": on, "hook_off": off,
+                              "result": int(res)}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:
