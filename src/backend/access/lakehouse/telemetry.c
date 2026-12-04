@@ -17,29 +17,13 @@
  *
  * Capture must never break a user query, in any error path:
  *
- * - The outermost in-flight execution is tracked by QueryDesc pointer
- *   (NOT a depth counter — a counter leaks after any statement error
- *   between ExecutorStart and ExecutorEnd and silently kills capture
- *   for the rest of the session). ExecutorRun and ExecutorEnd errors
- *   clear the tracking before rethrowing.
- * - Records are allocated in TopMemoryContext (the ambient context at
- *   ExecutorEnd time is the statement's portal context, deleted before
- *   the PRE_COMMIT flush reads the buffer).
- * - The flush runs at XACT_EVENT_PRE_COMMIT; the multi-row INSERT is
- *   a single statement, so it is atomic on its own (no partial rows
- *   can commit). An internal subtransaction is NOT usable here —
- *   BeginInternalSubTransaction is illegal in the callback's
- *   TRANS_COMMIT state and corrupts the allocator. Failures cost the
- *   buffer, never the user's transaction.
- * - The hook chain calls the previous hooks unconditionally.
- *
- * Known v1 caveats (documented, not fixed): statements executed while
- * a portal keeps an executor open (DECLARE CURSOR materialization
- * window, WITH HOLD) are not captured; records from statements rolled
- * back by a savepoint still flush (and an ABORT drops the whole buffer
- * including statements that succeeded) — an asymmetry acceptable for
- * v1; EnableQueryId forces queryId only when compute_query_id is not
- * off.
+ * - Top-level cursors have separate estate-owned records. Nested executor
+ *   calls count toward their caller only while that caller is executing.
+ * - Completed samples survive portal cleanup. The commit callback verifies
+ *   the extension-owned destination and inserts them as one batch.
+ * - Capture follows successful statements, including work later rolled back
+ *   to a savepoint. An aborted outer transaction discards its entire batch.
+ *   Query IDs follow PostgreSQL's compute_query_id policy.
  *---------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -48,6 +32,10 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_am_d.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
+#include "catalog/dependency.h"
+#include "access/table.h"
+#include "utils/resowner.h"
 #include "catalog/pg_class.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
@@ -57,6 +45,8 @@
 #include "nodes/queryjumble.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
+#include "lib/ilist.h"
 #include "utils/lsyscache.h"
 #include "utils/relcache.h"
 #include "utils/snapmgr.h"
@@ -77,9 +67,6 @@ static ExecutorRun_hook_type prev_executor_run_hook = NULL;
 static ExecutorFinish_hook_type prev_executor_finish_hook = NULL;
 static ExecutorEnd_hook_type prev_executor_end_hook = NULL;
 static bool hooks_installed = false;
-
-/* the outermost in-flight execution: NULL means "not capturing" */
-static QueryDesc *active_desc = NULL;
 
 /*
  * The TableAM needs the currently executing query, including nested SPI
@@ -106,6 +93,7 @@ static int64 inserts_since_prune = 0;
 
 typedef struct TelemetryRecord
 {
+	Oid			destination;
 	Oid			userid;
 	Oid			dbid;
 	int64		queryid;
@@ -121,15 +109,6 @@ typedef struct TelemetryRecord
  * transaction boundary the commit-callback flush runs behind
  */
 static List *telemetry_buffer = NIL;
-
-/*
- * owner of lakehouse.query_stats, resolved during capture (inside a
- * transaction — relcache access asserts transaction state) and cached
- * for the flush, which runs in a commit callback where opening
- * relations is not allowed. v1: not invalidated on DROP/re-CREATE
- * within a session (restart re-resolves).
- */
-static Oid	stats_owner = InvalidOid;
 
 static bool count_foreign_scan_walker(PlanState *node, void *context);
 static void telemetry_drop_buffer(void);
@@ -169,13 +148,47 @@ has_reader_relation(PlannedStmt *pstmt, int *managed_relations)
  */
 typedef struct ReaderExecution
 {
+	dlist_node	link;
+	MemoryContextCallback cleanup;
+	QueryDesc  *desc;
+	TimestampTz started_at;
+	int			managed_relations;
 	PgDatalakeOriginStats io;
 	int64		active_ns;
 } ReaderExecution;
 
-static QueryDesc *measured_desc;
-static ReaderExecution execution;
-static int	managed_relations;
+/*
+ * Several top-level cursors can be live in one backend. The estate frees its
+ * own entry on close, error, abandoned portal or transaction abort.
+ */
+static dlist_head live_executions = DLIST_STATIC_INIT(live_executions);
+
+static void
+forget_execution(void *arg)
+{
+	ReaderExecution *record = arg;
+
+	dlist_delete(&record->link);
+}
+
+static ReaderExecution *
+find_execution(QueryDesc *desc)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &live_executions)
+	{
+		ReaderExecution *record = dlist_container(ReaderExecution, link, iter.cur);
+
+		if (record->desc == desc)
+		{
+			if (!lakehouse_telemetry_enabled)
+				record->desc = NULL;
+			return record->desc ? record : NULL;
+		}
+	}
+	return NULL;
+}
 
 typedef struct ReaderInterval
 {
@@ -191,22 +204,22 @@ begin_interval(ReaderInterval *sample)
 }
 
 static void
-end_interval(ReaderInterval *sample)
+end_interval(ReaderExecution *execution, ReaderInterval *sample)
 {
 	PgDatalakeOriginStats now;
 	instr_time	elapsed;
 
 	INSTR_TIME_SET_CURRENT(elapsed);
 	INSTR_TIME_SUBTRACT(elapsed, sample->start);
-	execution.active_ns += INSTR_TIME_GET_NANOSEC(elapsed);
+	execution->active_ns += INSTR_TIME_GET_NANOSEC(elapsed);
 	pg_datalake_core_origin_lifetime(&now);
-	execution.io.head_gets += now.head_gets - sample->io.head_gets;
-	execution.io.whole_gets += now.whole_gets - sample->io.whole_gets;
-	execution.io.range_gets += now.range_gets - sample->io.range_gets;
-	execution.io.stream_gets += now.stream_gets - sample->io.stream_gets;
-	execution.io.whole_bytes += now.whole_bytes - sample->io.whole_bytes;
-	execution.io.range_bytes += now.range_bytes - sample->io.range_bytes;
-	execution.io.stream_bytes += now.stream_bytes - sample->io.stream_bytes;
+	execution->io.head_gets += now.head_gets - sample->io.head_gets;
+	execution->io.whole_gets += now.whole_gets - sample->io.whole_gets;
+	execution->io.range_gets += now.range_gets - sample->io.range_gets;
+	execution->io.stream_gets += now.stream_gets - sample->io.stream_gets;
+	execution->io.whole_bytes += now.whole_bytes - sample->io.whole_bytes;
+	execution->io.range_bytes += now.range_bytes - sample->io.range_bytes;
+	execution->io.stream_bytes += now.stream_bytes - sample->io.stream_bytes;
 }
 
 /* A bounded list describes individual scans. Totals cover the entire tree. */
@@ -218,6 +231,9 @@ typedef struct ReaderGeometry
 				hash_joins,
 				merge_joins,
 				nested_loops,
+				semi_joins,
+				anti_joins,
+				subplans,
 				aggregates,
 				limits;
 	uint64		groups,
@@ -231,6 +247,16 @@ count_foreign_scan_walker(PlanState *node, void *context)
 
 	if (!node)
 		return false;
+	g->subplans += list_length(node->subPlan);
+	if (IsA(node, HashJoinState) || IsA(node, MergeJoinState) || IsA(node, NestLoopState))
+	{
+		JoinType	type = ((Join *) node->plan)->jointype;
+
+		if (type == JOIN_SEMI || type == JOIN_RIGHT_SEMI)
+			g->semi_joins++;
+		else if (type == JOIN_ANTI || type == JOIN_RIGHT_ANTI)
+			g->anti_joins++;
+	}
 	switch (nodeTag(node))
 	{
 		case T_HashJoinState:
@@ -267,6 +293,7 @@ count_foreign_scan_walker(PlanState *node, void *context)
 					int			variable = 0;
 					int			nullable = 0;
 					TupleDesc	desc = RelationGetDescr(fs->ss.ss_currentRelation);
+					FileOpenStats queue = pg_datalake_scan_file_open_stats(scan->session);
 
 					for (int i = 0; i < desc->natts; i++)
 					{
@@ -283,13 +310,19 @@ count_foreign_scan_walker(PlanState *node, void *context)
 					}
 					if (scan->probe_dependency)
 						snprintf(bound, sizeof(bound),
-								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
+								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"empty_probe_retried\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
 								 scan->build_completed ? "true" : "false", scan->join_bound_active ? "true" : "false",
-								 !scan->build_completed ? "null" : scan->bound_before_probe ? "true" : "false", scan->observed_build_keys);
+								 !scan->build_completed ? "null" : scan->bound_before_probe ? "true" : "false",
+								 scan->empty_probe_retried ? "true" : "false", scan->observed_build_keys);
 					if (g->scans.len)
 						appendStringInfoChar(&g->scans, ',');
 					appendStringInfo(&g->scans,
 									 "{\"node\":%d,\"projected_fields\":%d,\"estimated_width_bytes\":%d,"
+									 "\"estimated_rows_per_scan\":%.17g,\"rescan_calls\":" UINT64_FORMAT ","
+									 "\"file_open_queue\":{\"waves\":" UINT64_FORMAT ",\"peak_wave_files\":" UINT64_FORMAT
+									 ",\"lookahead_started\":" UINT64_FORMAT ",\"lookahead_reused\":" UINT64_FORMAT
+									 ",\"lookahead_deferred\":" UINT64_FORMAT ",\"lookahead_discarded\":" UINT64_FORMAT
+									 ",\"lookahead_buffered\":" UINT64_FORMAT "},"
 									 "\"projection\":{\"fixed_width_fields\":%d,\"variable_width_fields\":%d,\"nullable_fields\":%d},"
 									 "\"policy\":{\"read_window\":\"%s\",\"parallel_small_ranges\":%s,"
 									 "\"cache\":%s,\"join_key_pruning\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s},"
@@ -298,6 +331,9 @@ count_foreign_scan_walker(PlanState *node, void *context)
 									 "\"file_open\":{\"requested\":%d,\"peak_grant\":%d,\"waits\":" UINT64_FORMAT "},"
 									 "\"join_bound\":%s}",
 									 node->plan->plan_node_id, scan->projected_fields, node->plan->plan_width,
+									 node->plan->plan_rows, scan->rescan_calls, queue.waves, queue.peak_wave_files,
+									 queue.lookahead_started, queue.lookahead_reused, queue.lookahead_deferred,
+									 queue.lookahead_discarded, queue.lookahead_buffered,
 									 fixed, variable, nullable, scan->window_mode == PG_DATALAKE_WINDOW_AUTO ? "auto" : scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
 									 scan->parallel_ranges ? "true" : "false", scan->cache_enabled ? "true" : "false",
 									 scan->join_pruning_enabled ? "true" : "false", scan->rowgroup_pruning_enabled ? "true" : "false",
@@ -315,21 +351,21 @@ count_foreign_scan_walker(PlanState *node, void *context)
 }
 
 static char *
-reader_event(const ReaderGeometry *g, bool parallel_plan)
+reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool parallel_plan)
 {
-	const PgDatalakeOriginStats *io = &execution.io;
+	const PgDatalakeOriginStats *io = &execution->io;
 
 	return psprintf("{\"v\":1,\"executor\":{\"active_ns\":" INT64_FORMAT "},"
 					"\"origin\":{\"scope\":\"backend_executor_calls\",\"head\":" UINT64_FORMAT
 					",\"whole_get\":" UINT64_FORMAT ",\"range_get\":" UINT64_FORMAT ",\"stream_get\":" UINT64_FORMAT
 					",\"whole_bytes\":" UINT64_FORMAT ",\"range_bytes\":" UINT64_FORMAT ",\"stream_bytes\":" UINT64_FORMAT "},"
-					"\"shape\":{\"hash_joins\":%d,\"merge_joins\":%d,\"nested_loops\":%d,\"aggregates\":%d,\"limits\":%d},"
+					"\"shape\":{\"hash_joins\":%d,\"merge_joins\":%d,\"nested_loops\":%d,\"semi_joins\":%d,\"anti_joins\":%d,\"subplans\":%d,\"aggregates\":%d,\"limits\":%d},"
 					"\"coverage\":{\"parallel_plan\":%s,\"managed_relations\":%d,\"fdw_scans\":%d,\"row_groups_examined\":" UINT64_FORMAT ",\"row_groups_pruned\":" UINT64_FORMAT "},"
 					"\"scans_truncated\":%s,\"scans\":[%s]}",
-					execution.active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
+					execution->active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
 					io->whole_bytes, io->range_bytes, io->stream_bytes,
-					g->hash_joins, g->merge_joins, g->nested_loops, g->aggregates, g->limits,
-					parallel_plan ? "true" : "false", managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false", g->scans.data);
+					g->hash_joins, g->merge_joins, g->nested_loops, g->semi_joins, g->anti_joins, g->subplans, g->aggregates, g->limits,
+					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false", g->scans.data);
 }
 
 static void
@@ -340,10 +376,12 @@ telemetry_drop_buffer(void)
 }
 
 static void
-telemetry_capture_end(QueryDesc *queryDesc, TimestampTz started_at,
+telemetry_capture_end(QueryDesc *queryDesc, const ReaderExecution *execution,
 					  ReaderGeometry *geometry)
 {
 	char	   *event;
+	Oid			destination;
+	Oid			extid;
 	TelemetryRecord *rec;
 	MemoryContext oldcxt;
 
@@ -359,38 +397,21 @@ telemetry_capture_end(QueryDesc *queryDesc, TimestampTz started_at,
 		queryDesc->plannedstmt->rtable == NIL)
 		return;
 
-	/*
-	 * resolve + cache the stats-table owner while in a real transaction
-	 * (relcache asserts transaction state)
-	 */
-	if (!OidIsValid(stats_owner))
-	{
-		Oid			relid = get_relname_relid("query_stats",
-											  get_namespace_oid("lakehouse",
-																true));
-
-		if (OidIsValid(relid))
-		{
-			Relation	rel = RelationIdGetRelation(relid);
-
-			if (RelationIsValid(rel))
-			{
-				stats_owner = rel->rd_rel->relowner;
-				RelationClose(rel);
-			}
-		}
-	}
-	if (!OidIsValid(stats_owner))
+	destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
+	extid = get_extension_oid("lakehouse", true);
+	if (!OidIsValid(destination) || !OidIsValid(extid) ||
+		getExtensionOfObject(RelationRelationId, destination) != extid)
 		return;
 
-	event = reader_event(geometry, queryDesc->plannedstmt->parallelModeNeeded);
+	event = reader_event(geometry, execution, queryDesc->plannedstmt->parallelModeNeeded);
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	rec = palloc(offsetof(TelemetryRecord, event) + strlen(event) + 1);
 	strcpy(rec->event, event);
+	rec->destination = destination;
 	rec->userid = GetUserId();
 	rec->dbid = MyDatabaseId;
 	rec->queryid = queryDesc->plannedstmt->queryId;
-	rec->started_at = started_at;
+	rec->started_at = execution->started_at;
 	rec->ended_at = GetCurrentTimestamp();
 	rec->rows = (queryDesc->operation == CMD_SELECT) ? -1 :
 		(int64) queryDesc->estate->es_processed;
@@ -418,37 +439,40 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 {
 	ReaderInterval sample;
 	QueryDesc  *saved = executing_desc;
-	bool		outer = (active_desc == NULL);
+	int			managed = 0;
+	bool		capture = saved == NULL && lakehouse_telemetry_enabled &&
+		!IsParallelWorker() && !in_telemetry_flush && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) &&
+		queryDesc->plannedstmt && has_reader_relation(queryDesc->plannedstmt, &managed);
 
-	if (outer)
-	{
-		active_desc = queryDesc;
-		measured_desc = lakehouse_telemetry_enabled && !IsParallelWorker() && !in_telemetry_flush && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) &&
-			queryDesc->plannedstmt && has_reader_relation(queryDesc->plannedstmt, &managed_relations) ? queryDesc : NULL;
-		memset(&execution, 0, sizeof(execution));
-	}
-
-	if (measured_desc == queryDesc)
+	if (capture)
 		begin_interval(&sample);
 	executing_desc = queryDesc;
 	PG_TRY();
 	{
-		if (prev_executor_start_hook != NULL)
-			(*prev_executor_start_hook) (queryDesc, eflags);
+		if (prev_executor_start_hook)
+			prev_executor_start_hook(queryDesc, eflags);
 		else
 			standard_ExecutorStart(queryDesc, eflags);
-		if (measured_desc == queryDesc)
-			end_interval(&sample);
+		if (capture)
+		{
+			MemoryContext context = queryDesc->estate->es_query_cxt;
+			ReaderExecution *record = MemoryContextAllocZero(context, sizeof(*record));
+
+			record->desc = queryDesc;
+			record->managed_relations = managed;
+			record->started_at = GetCurrentStatementStartTimestamp();
+			record->cleanup.func = forget_execution;
+			record->cleanup.arg = record;
+			dlist_push_head(&live_executions, &record->link);
+			MemoryContextRegisterResetCallback(context, &record->cleanup);
+			end_interval(record, &sample);
+		}
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
-		if (outer)
-			active_desc = NULL;
 		executing_desc = saved;
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	executing_desc = saved;
 }
 
 static void
@@ -457,28 +481,24 @@ lakehouse_telemetry_exec_run(QueryDesc *queryDesc, ScanDirection direction,
 {
 	ReaderInterval sample;
 	QueryDesc  *saved = executing_desc;
+	ReaderExecution *record = find_execution(queryDesc);
 
-	if (measured_desc == queryDesc)
+	if (record)
 		begin_interval(&sample);
 	executing_desc = queryDesc;
 	PG_TRY();
 	{
-		if (prev_executor_run_hook != NULL)
-			(*prev_executor_run_hook) (queryDesc, direction, count);
+		if (prev_executor_run_hook)
+			prev_executor_run_hook(queryDesc, direction, count);
 		else
 			standard_ExecutorRun(queryDesc, direction, count);
-		if (measured_desc == queryDesc)
-			end_interval(&sample);
+		if (record)
+			end_interval(record, &sample);
 	}
 	PG_CATCH();
 	{
-		/*
-		 * the outermost execution died mid-run (statement timeout,
-		 * constraint, OOM, ...): without this clearing, every later statement
-		 * would be treated as nested and never captured
-		 */
-		if (queryDesc == active_desc)
-			active_desc = NULL;
+		if (record)
+			record->desc = NULL;
 		executing_desc = saved;
 		PG_RE_THROW();
 	}
@@ -492,8 +512,9 @@ lakehouse_executor_finish(QueryDesc *queryDesc)
 {
 	ReaderInterval sample;
 	QueryDesc  *saved = executing_desc;
+	ReaderExecution *record = find_execution(queryDesc);
 
-	if (measured_desc == queryDesc)
+	if (record)
 		begin_interval(&sample);
 	executing_desc = queryDesc;
 	PG_TRY();
@@ -502,8 +523,8 @@ lakehouse_executor_finish(QueryDesc *queryDesc)
 			(*prev_executor_finish_hook) (queryDesc);
 		else
 			standard_ExecutorFinish(queryDesc);
-		if (measured_desc == queryDesc)
-			end_interval(&sample);
+		if (record)
+			end_interval(record, &sample);
 	}
 	PG_FINALLY();
 	{
@@ -516,15 +537,14 @@ static void
 lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 {
 	QueryDesc  *saved = executing_desc;
-	TimestampTz started_at = GetCurrentStatementStartTimestamp();
+	ReaderExecution *record = find_execution(queryDesc);
 	ReaderGeometry geometry = {0};
-	bool		outer = (queryDesc == active_desc);
 
 	/*
 	 * capture BEFORE the standard end: ExecutorEnd shuts the estate down
 	 * (es_processed and the planstate tree are freed by it)
 	 */
-	if (outer && measured_desc == queryDesc && lakehouse_telemetry_enabled &&
+	if (record &&
 		!in_telemetry_flush &&
 		queryDesc->planstate != NULL)
 	{
@@ -534,7 +554,7 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 		{
 			initStringInfo(&geometry.scans);
 			count_foreign_scan_walker(queryDesc->planstate, &geometry);
-			telemetry_capture_end(queryDesc, started_at, &geometry);
+			telemetry_capture_end(queryDesc, record, &geometry);
 		}
 		PG_CATCH();
 		{
@@ -557,25 +577,11 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 		else
 			standard_ExecutorEnd(queryDesc);
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
-		/*
-		 * an error inside ExecutorEnd's body must not leave the tracking
-		 * pointer set (same poisoning as a Run error)
-		 */
-		if (outer)
-			active_desc = NULL;
 		executing_desc = saved;
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	executing_desc = saved;
-
-	if (outer)
-	{
-		active_desc = NULL;
-		measured_desc = NULL;
-	}
 }
 
 /*
@@ -591,39 +597,49 @@ telemetry_flush(void)
 	ListCell   *lc;
 	Oid			save_uid;
 	int			save_sec_context;
+	int			guc_level;
 	StringInfoData buf;
-	bool		connected = false;
-	bool		snap_pushed = false;
+	ResourceOwner oldowner = CurrentResourceOwner;
 	MemoryContext oldcxt;
 
 	if (telemetry_buffer == NIL || !lakehouse_telemetry_enabled ||
-		in_telemetry_flush || !OidIsValid(stats_owner))
+		in_telemetry_flush)
 	{
 		if (!lakehouse_telemetry_enabled)
 			telemetry_drop_buffer();
 		return;
 	}
 
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	oldcxt = CurrentMemoryContext;
 	GetUserIdAndSecContext(&save_uid, &save_sec_context);
-	SetUserIdAndSecContext(stats_owner, save_sec_context |
-						   SECURITY_LOCAL_USERID_CHANGE);
-
+	BeginInternalSubTransaction(NULL);
 	PG_TRY();
 	{
 		bool		first = true;
 		bool		enriched;
+		Oid			extid;
+		Oid			destination;
+		Relation	relation;
 
 		in_telemetry_flush = true;
+		PushActiveSnapshot(GetTransactionSnapshot());
+		extid = get_extension_oid("lakehouse", true);
+		destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
+		relation = OidIsValid(destination) && OidIsValid(extid) &&
+			getExtensionOfObject(RelationRelationId, destination) == extid ?
+			try_table_open(destination, RowExclusiveLock) : NULL;
+		if (!relation ||
+			destination != get_relname_relid("query_stats", get_namespace_oid("lakehouse", true)) ||
+			getExtensionOfObject(RelationRelationId, destination) != extid)
+			goto finish_flush;
 
+		guc_level = NewGUCNestLevel();
+		SetUserIdAndSecContext(relation->rd_rel->relowner, save_sec_context |
+							   SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
+		RestrictSearchPath();
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "telemetry flush: SPI_connect failed");
-		connected = true;
-		/* commit callbacks run without an active snapshot */
-		PushActiveSnapshot(GetTransactionSnapshot());
-		snap_pushed = true;
-
-		enriched = get_attnum(get_relname_relid("query_stats", get_namespace_oid("lakehouse", true)), "reader_event") != InvalidAttrNumber;
+		enriched = get_attnum(destination, "reader_event") != InvalidAttrNumber;
 		initStringInfo(&buf);
 		appendStringInfoString(&buf,
 							   "INSERT INTO lakehouse.query_stats "
@@ -636,6 +652,8 @@ telemetry_flush(void)
 			double		total_ms;
 			char		rowsbuf[32];
 
+			if (rec->destination != destination)
+				continue;
 			total_ms = (double) (rec->ended_at - rec->started_at) / 1000.0;
 			if (rec->rows < 0)
 				snprintf(rowsbuf, sizeof(rowsbuf), "NULL");
@@ -645,21 +663,21 @@ telemetry_flush(void)
 			if (!first)
 				appendStringInfoChar(&buf, ',');
 			first = false;
-			appendStringInfo(&buf, "(%u,%u," INT64_FORMAT ",%s,%.3f,%d,'%s'",
+			appendStringInfo(&buf, "(%u,%u," INT64_FORMAT ",%s,%.3f,%d,%s",
 							 rec->dbid, rec->userid, (int64) rec->queryid,
 							 rowsbuf, total_ms, rec->foreign_scans,
-							 timestamptz_to_str(rec->started_at));
+							 quote_literal_cstr(timestamptz_to_str(rec->started_at)));
 			if (enriched)
 			{
 				if (rec->event[0])
-					appendStringInfo(&buf, ",%s::jsonb", quote_literal_cstr(rec->event));
+					appendStringInfo(&buf, ",%s::pg_catalog.jsonb", quote_literal_cstr(rec->event));
 				else
 					appendStringInfoString(&buf, ",NULL");
 			}
 			appendStringInfoChar(&buf, ')');
 		}
 
-		if (SPI_execute(buf.data, false, 0) != SPI_OK_INSERT)
+		if (!first && SPI_execute(buf.data, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "telemetry flush: insert failed");
 		inserts_since_prune += list_length(telemetry_buffer);
 
@@ -684,34 +702,31 @@ telemetry_flush(void)
 		}
 
 		SPI_finish();
-		connected = false;
-		PopActiveSnapshot();
-		snap_pushed = false;
-		in_telemetry_flush = false;
+		AtEOXact_GUC(false, guc_level);
 		SetUserIdAndSecContext(save_uid, save_sec_context);
-		telemetry_drop_buffer();
+finish_flush:
+		if (relation)
+			table_close(relation, NoLock);
+		PopActiveSnapshot();
+		ReleaseCurrentSubTransaction();
 	}
 	PG_CATCH();
 	{
-		/* best effort, but surface the cause once for diagnosis */
-		MemoryContextSwitchTo(oldcxt);
-		{
-			ErrorData  *err = CopyErrorData();
+		ErrorData  *err;
 
-			elog(WARNING, "telemetry flush failed: %s", err->message);
-			FreeErrorData(err);
-		}
-		in_telemetry_flush = false;
-		SetUserIdAndSecContext(save_uid, save_sec_context);
-		telemetry_drop_buffer();
-		if (snap_pushed)
-			PopActiveSnapshot();
-		if (connected)
-			SPI_finish();
+		MemoryContextSwitchTo(oldcxt);
+		err = CopyErrorData();
 		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		SetUserIdAndSecContext(save_uid, save_sec_context);
+		elog(WARNING, "telemetry flush failed: %s", err->message);
+		FreeErrorData(err);
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	in_telemetry_flush = false;
+	telemetry_drop_buffer();
 }
 
 static void

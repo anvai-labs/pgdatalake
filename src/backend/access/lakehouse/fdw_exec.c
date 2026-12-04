@@ -463,13 +463,36 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			{
 				if (state->join_bound_active)
 				{
-					uint64		next = pg_datalake_join_next_task(state->session, state->current_task);
+					uint64		end = state->current_task + Min(state->task_count - state->current_task, 128);
+					uint64		next = pg_datalake_join_next_task_before(state->session, state->current_task, end);
+
+					CHECK_FOR_INTERRUPTS();
 
 					state->join_files_skipped += next - state->current_task;
 					state->current_task = next;
+					if (next == end && end < state->task_count)
+						continue;
 				}
 				if (state->current_task >= state->task_count)
+				{
+					/*
+					 * A serial hash join may peek at this scan and skip its
+					 * entire sibling on EOF. If pruning hid every visible
+					 * slot, let the ordinary pinned scan decide emptiness.
+					 */
+					if (state->preserve_first_slot && state->join_bound_active &&
+						(state->join_files_skipped || state->groups_pruned))
+					{
+						state->empty_probe_retried = true;
+						state->preserve_first_slot = false;
+						state->join_bound_active = false;
+						pg_datalake_scan_file_open_rewind(state->session);
+						state->current_task = 0;
+						CHECK_FOR_INTERRUPTS();
+						continue;
+					}
 					return ExecClearTuple(slot);
+				}
 			}
 
 			errbuf[0] = '\0';
@@ -520,6 +543,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 					state->current_task++;
 					continue;
 				}
+				state->preserve_first_slot = false;
 				state->batch_valid = true;
 				state->batch_cursor = 0;
 				/* per-batch fast/fallback decision for every attribute */
@@ -638,10 +662,12 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		return;
 	if (es->analyze && !state->count_exec)
 	{
+		ExplainPropertyUInteger("Iceberg rescan calls", NULL, state->rescan_calls, es);
 		ExplainPropertyUInteger("Iceberg row groups examined", NULL, state->groups_considered, es);
 		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
 		if (state->probe_dependency)
 		{
+			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);
 			ExplainPropertyBool("Iceberg completed join bound", state->join_bound_active, es);
 			ExplainPropertyUInteger("Iceberg files skipped by join", NULL, state->join_files_skipped, es);
 		}
@@ -740,6 +766,7 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 		return;
 	}
 
+	state->rescan_calls++;
 	lakehouse_join_bound_rescan(state);
 
 	/*

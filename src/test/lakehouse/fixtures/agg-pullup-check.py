@@ -92,6 +92,29 @@ def main():
                     assert "SubPlan" not in plan, plan
                     assert "agg_pullup" in plan, plan
 
+            # Grouping would multiply probes for duplicate build keys. EXISTS
+            # instead keeps outer duplicates and ordinary SQL NULL equality.
+            count = ("SELECT a.id FROM events a WHERE (SELECT count(*) FROM events b "
+                     "WHERE (a.grp=b.grp AND b.id=1) OR (a.grp=b.grp AND b.id=2)) > 0 "
+                     "ORDER BY a.id")
+            for gate in ("off", "on"):
+                prefix = f"SET lakehouse.agg_pullup={gate}; "
+                assert sql(name, prefix + count).splitlines() == ["1", "2"]
+                plan = json.loads(sql(name, prefix + "EXPLAIN (FORMAT JSON) " + count))[0]["Plan"]
+                def relationships(node):
+                    yield node.get("Parent Relationship")
+                    for child in node.get("Plans", []):
+                        yield from relationships(child)
+                assert ("SubPlan" in relationships(plan)) == (gate == "off"), plan
+                if gate == "on":
+                    assert "InitPlan" in relationships(plan), plan
+            for rejected in (count.replace("count(*)", "count(b.grp)"),
+                             count.replace("count(*)", "count(*) FILTER (WHERE b.grp IS NOT NULL)"),
+                             count.replace("> 0", "> 1"),
+                             count.replace(")) > 0", ") OFFSET 1) > 0"),
+                             count.replace("b.id=2", "random()<0.5")):
+                assert "SubPlan" in sql(name, "SET lakehouse.agg_pullup=on; EXPLAIN " + rejected)
+
             # ---- q1 (CTE family): rewrite path ----
             q1_shape = """
                 WITH ctr AS (SELECT id, grp, sum(amt) AS t

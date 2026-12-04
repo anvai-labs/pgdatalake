@@ -308,6 +308,28 @@ depends on transferring the leader's authorized file inventory, including
 the empty-pin outcome. ProximaDB and Python still need to qualify their
 Arrow handoff and host scheduling against this contract.
 
+### Stream observations
+
+An embedded host can call `VisibleBatchStream::observation()` immediately
+before dropping a stream, including after EOF or an early stop. It returns a
+typed snapshot of `groups.examined`, `groups.pruned` and `file_open_queue`.
+The queue reports waves, peak wave size and lookahead started, reused, deferred,
+discarded and currently buffered. The snapshot requires no I/O. Serialization
+is optional. Hosts disable capture by skipping the observation and sink write.
+A Python consumer or ProximaDB adapter can use the same serializable Rust value
+without importing PostgreSQL, running a collector thread or joining a global
+counter across concurrent queries. The Python-driven fixture exercises opt-in
+and opt-out across a real Arrow reader. A packaged Python binding and ProximaDB
+deployment have separate qualification gates.
+
+The PostgreSQL reader event carries the same two fields on each detailed FDW
+scan using the shared file-open ABI. It adds its executor's cost estimate,
+rewinds, physical join shape, admission and security context at the host seam.
+Reuse row-group and queue counts only within their declared stream or scan
+scope. Whole-statement origin counters in PostgreSQL cover active backend
+executor calls and have a different scope. Managed cuts retain their own
+visibility contract. [Planner and capture policy](../19-query-shape-taxonomy-and-cost-model.md#count-existence-planning-and-telemetry)
+
 ### Physical tile selection
 
 The first implementation supports a strict signed 64-bit inner equijoin on
@@ -328,6 +350,18 @@ ordinary pinned coverage. Managed join pruning needs proof over the complete
 base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
 comparison and an enforced build-before-probe alternative remain design work.
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+A join bound can cross native inner hash joins whose output passes through
+the same probe key. Skipping an entire probe can change whether PostgreSQL
+executes a sibling hash build. For an enrolled, independent grouped sibling,
+the adapter allows this crossing only directly above the qual-free probe. If
+the hint excluded files or groups and no visible tuple reached the executor,
+the adapter retries the same pinned probe once without that hint before
+signaling EOF. The kernel reapplies the original deletes. EXPLAIN and the
+per-scan event report the retry. Exclusions on the first pass can be read on
+the retry and must not be counted as net savings. Other opaque siblings,
+custom column input types, correlated parameters and unsafe predicates
+keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)
 
 The unit of assignment is still a disjoint file tile. Within
 each assigned file, the Anvai Lake kernel chooses which row groups survive

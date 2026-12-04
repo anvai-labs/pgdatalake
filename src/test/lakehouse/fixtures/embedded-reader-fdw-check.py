@@ -55,15 +55,22 @@ def registered_table(namespace, pointer):
         rest(f"{namespaces}/{namespace}", "DELETE")
 
 
-def check_rust_query(reader, binding, format_version, schema, case):
+def check_rust_query(reader, binding, format_version, schema, case, *, telemetry=False):
     transport = case.get("transport_projection", case["projection"])
     request = binding | {
         "projection": case["projection"], "transport_projection": transport,
-        "residual": case.get("residual"),
+        "residual": case.get("residual"), "telemetry": telemetry,
     }
     result = subprocess.run([reader], input=json.dumps(request), check=True, text=True,
                             stdout=subprocess.PIPE, timeout=60)
     actual = json.loads(result.stdout)
+    observation = actual["reader_observation"]
+    if telemetry:
+        assert observation["groups"]["examined"] > 0
+        assert 0 <= observation["groups"]["pruned"] <= observation["groups"]["examined"]
+        assert observation["file_open_queue"]["lookahead_buffered"] == 0
+    else:
+        assert observation is None
     expected = case["expected"]
     schema_by_id = {field["id"]: field for field in schema}
     assert actual["format_version"] == format_version, actual
@@ -105,7 +112,8 @@ def check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader, 
         receipt["fdw_catalog_loads"] = len(catalog_calls)
         if rust_reader:
             catalog_calls.clear()
-            check_rust_query(rust_reader, rust_binding, pin["format_version"], vector["schema"], case)
+            check_rust_query(rust_reader, rust_binding, pin["format_version"], vector["schema"], case,
+                             telemetry=bool(case["projection"]))
             assert catalog_calls == [("GET", route)], catalog_calls
             receipt["rust_compared"] = True
             receipt["rust_catalog_loads"] = len(catalog_calls)

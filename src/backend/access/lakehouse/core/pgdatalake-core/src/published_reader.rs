@@ -494,10 +494,19 @@ struct Scan {
 }
 
 /// Footer coverage across files actually opened by this stream.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct RowGroupStats {
+    #[serde(rename = "examined")]
     pub considered: u64,
     pub pruned: u64,
+}
+
+/// Pull-based snapshot for an embedded host's telemetry sink. Counts are local to
+/// one stream and contain no query text, locators, credentials, or key values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ReaderScanObservation {
+    pub groups: RowGroupStats,
+    pub file_open_queue: FileOpenStats,
 }
 
 /// Serial pull stream. Successful EOF and errors are terminal. Dropping the stream
@@ -571,6 +580,16 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn row_group_stats(&self) -> RowGroupStats {
         self.group_counts
+    }
+
+    /// Snapshot the physical counters without allocation, I/O, or a global sink.
+    /// A host with capture disabled can simply omit this call.
+    #[must_use]
+    pub fn observation(&self) -> ReaderScanObservation {
+        ReaderScanObservation {
+            groups: self.row_group_stats(),
+            file_open_queue: self.file_open_stats(),
+        }
     }
 
     /// Return the next nonempty visible batch. A retention failure ends this stream.

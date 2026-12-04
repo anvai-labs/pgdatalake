@@ -58,6 +58,7 @@ typedef struct LakehouseExecState
 	uint64		groups_considered;
 	uint64		groups_pruned;
 	uint64		files_opened;
+	uint64		rescan_calls;
 	uint64		join_files_skipped;
 	int			projected_fields;
 	int			window_mode;
@@ -69,6 +70,8 @@ typedef struct LakehouseExecState
 	uint64		opened_manifest_bytes;
 	bool		probe_started;
 	bool		join_bound_active;
+	bool		preserve_first_slot;
+	bool		empty_probe_retried;
 	LakehouseJoinBuild *build_source;
 	LakehouseJoinBuild *probe_dependency;
 	uint64		current_task;
@@ -158,6 +161,8 @@ extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
 /* fdw_exec.c */
 extern void lakehouse_agg_pullup_guc_init(void);
 extern void lakehouse_agg_pullup(Query *parse);
+extern bool lakehouse_safe_reader_predicate(Node *node);
+extern void lakehouse_rewrite_count_exists(Query *parse);
 #ifdef LAKEHOUSE_STOCK_FDW
 extern void lakehouse_fdw_install_planner_hook(void);
 #endif

@@ -6,6 +6,8 @@
 #include "executor/executor.h"
 #include "catalog/pg_type_d.h"
 #include "access/stratnum.h"
+#include "access/transam.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_opfamily_d.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
@@ -88,6 +90,18 @@ pure_expressions(List *expressions)
 	return !contain_mutable_functions((Node *) expressions) && !contain_subplans((Node *) expressions);
 }
 
+/*
+ * A foreign column can invoke its declared SQL input function during slot
+ * conversion, even when the plan target is just a Var.
+ */
+static bool
+native_scalar(Oid type)
+{
+	return type == INT2OID || type == INT4OID || type == INT8OID ||
+		type == NUMERICOID || type == DATEOID || type == TIMESTAMPOID ||
+		type == TEXTOID || type == VARCHAROID || type == BOOLOID;
+}
+
 static ForeignScanState *
 base_scan(PlanState *node)
 {
@@ -105,7 +119,14 @@ base_scan(PlanState *node)
 			return NULL;
 		scan = fs->fdw_state;
 		if (scan && scan->session && scan->opts.read_binding.expected_table_uuid && !scan->count_exec)
+		{
+			TupleDesc	desc = RelationGetDescr(fs->ss.ss_currentRelation);
+
+			for (int i = 0; i < desc->natts; i++)
+				if (scan->slot_index[i] >= 0 && !native_scalar(TupleDescAttr(desc, i)->atttypid))
+					return NULL;
 			return fs;
+		}
 	}
 	return NULL;
 }
@@ -123,9 +144,150 @@ key_var(List *keys)
 	return NULL;
 }
 
+/*
+ * Pruning below this node can eliminate a projection, a restriction or an
+ * entire sibling hash build. Only pass through steps whose skipped SQL work
+ * consists of ordinary values and native comparisons on our enrolled reader.
+ */
+static bool
+skippable_plan(PlanState *node)
+{
+	ListCell   *lc;
+
+	if (node->initPlan || node->subPlan || node->plan->allParam ||
+		node->plan->parallel_aware)
+		return false;
+	foreach(lc, node->plan->targetlist)
+	{
+		Expr	   *expr = lfirst_node(TargetEntry, lc)->expr;
+
+		if (!IsA(expr, Var) && !IsA(expr, Const))
+			return false;
+	}
+	foreach(lc, node->plan->qual)
+		if (!lakehouse_safe_reader_predicate(lfirst(lc)))
+		return false;
+	return true;
+}
+
+/*
+ * A materialized sibling may perform arithmetic or aggregation that must
+ * still run on a nonempty probe. Keep this exception within enrolled reads
+ * and built-in scalar/group operations, without user code or parameters.
+ */
+static bool
+unsupported_build_expr(Node *n, void *context)
+{
+	if (!n)
+		return false;
+	if (IsA(n, Var) || IsA(n, Const))
+		return !native_scalar(exprType(n));
+	if (IsA(n, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) n;
+
+		if (op->opno >= FirstNormalObjectId || op->opretset ||
+			func_volatile(get_opcode(op->opno)) != PROVOLATILE_IMMUTABLE)
+			return true;
+	}
+	else if (IsA(n, Aggref))
+	{
+		Aggref	   *agg = (Aggref *) n;
+
+		if (agg->aggfnoid >= FirstNormalObjectId || agg->aggorder ||
+			agg->aggdistinct || agg->aggdirectargs || agg->aggfilter ||
+			func_volatile(agg->aggfnoid) != PROVOLATILE_IMMUTABLE)
+			return true;
+	}
+	else if (!IsA(n, List) && !IsA(n, TargetEntry) && !IsA(n, BoolExpr))
+		return true;
+	return expression_tree_walker(n, unsupported_build_expr, context);
+}
+
+static bool
+unsupported_build(PlanState *node, void *context)
+{
+	Plan	   *plan = node->plan;
+
+	if (node->initPlan || node->subPlan || plan->allParam || plan->parallel_aware ||
+		unsupported_build_expr((Node *) plan->targetlist, NULL) ||
+		unsupported_build_expr((Node *) plan->qual, NULL))
+		return true;
+	if (IsA(node, ForeignScanState))
+		return base_scan(node) == NULL;
+	if (IsA(node, AggState))
+	{
+		Agg		   *agg = (Agg *) plan;
+
+		if (agg->chain || agg->groupingSets || agg->aggsplit != AGGSPLIT_SIMPLE)
+			return true;
+		for (int i = 0; i < agg->numCols; i++)
+			if (agg->grpOperators[i] >= FirstNormalObjectId)
+				return true;
+	}
+	else if (IsA(node, SortState))
+	{
+		Sort	   *sort = (Sort *) plan;
+
+		for (int i = 0; i < sort->numCols; i++)
+			if (sort->sortOperators[i] >= FirstNormalObjectId)
+				return true;
+	}
+	else if (IsA(node, HashJoinState))
+	{
+		HashJoin   *join = (HashJoin *) plan;
+
+		if (join->join.jointype != JOIN_INNER ||
+			unsupported_build_expr((Node *) join->join.joinqual, NULL) ||
+			unsupported_build_expr((Node *) join->hashclauses, NULL) ||
+			unsupported_build_expr((Node *) join->hashkeys, NULL))
+			return true;
+	}
+	else if (IsA(node, HashState))
+	{
+		if (unsupported_build_expr((Node *) ((Hash *) plan)->hashkeys, NULL))
+			return true;
+	}
+	else if (!IsA(node, SubqueryScanState))
+		return true;
+	return planstate_tree_walker(node, unsupported_build, context);
+}
+
+static bool
+skippable_hash_step(PlanState *node, bool *preserve_nonempty)
+{
+	HashJoin   *join = (HashJoin *) node->plan;
+	PlanState  *hash = innerPlanState(node);
+	PlanState  *sibling;
+	ListCell   *lc;
+
+	if (join->join.jointype != JOIN_INNER || !hash || !IsA(hash, HashState) ||
+		!skippable_plan(node) || !skippable_plan(hash) ||
+		!key_var(join->hashkeys) || !key_var(((Hash *) hash->plan)->hashkeys) ||
+		list_length(join->hashoperators) != 1 ||
+		linitial_oid(join->hashoperators) != get_opfamily_member(INTEGER_BTREE_FAM_OID,
+																 INT8OID, INT8OID, BTEqualStrategyNumber))
+		return false;
+	foreach(lc, join->join.joinqual)
+		if (!lakehouse_safe_reader_predicate(lfirst(lc)))
+		return false;
+	sibling = outerPlanState(hash);
+	if (base_scan(sibling) && skippable_plan(sibling))
+		return true;
+
+	/*
+	 * Only the immediate parent can observe the probe leaf's first slot.
+	 * Above it, a nonempty leaf could produce an empty intermediate join.
+	 */
+	if (!sibling || !base_scan(outerPlanState(node)) || unsupported_build(sibling, NULL))
+		return false;
+	*preserve_nonempty = true;
+	return true;
+}
+
 /* Follow only pass-through outer columns of strict inner hash joins. */
 static ForeignScanState *
-probe_scan(PlanState *node, AttrNumber *attribute)
+probe_scan(PlanState *node, AttrNumber *attribute, bool *preserve_nonempty)
 {
 	for (;;)
 	{
@@ -144,15 +306,12 @@ probe_scan(PlanState *node, AttrNumber *attribute)
 		{
 			ForeignScan *plan = (ForeignScan *) node->plan;
 
-			if ((Index) v->varno != plan->scan.scanrelid || node->plan->qual)
+			if ((Index) v->varno != plan->scan.scanrelid || node->plan->qual || !skippable_plan(node))
 				return NULL;
 			return fs;
 		}
-		if (!IsA(node, HashJoinState) || ((HashJoin *) node->plan)->join.jointype != JOIN_INNER ||
-			v->varno != OUTER_VAR || !outerPlanState(node) || node->plan->extParam ||
-			!pure_expressions(node->plan->targetlist) || !pure_expressions(node->plan->qual) ||
-			!pure_expressions(((HashJoin *) node->plan)->join.joinqual) ||
-			!pure_expressions(((HashJoin *) node->plan)->hashclauses))
+		if (!IsA(node, HashJoinState) || v->varno != OUTER_VAR ||
+			!outerPlanState(node) || !skippable_hash_step(node, preserve_nonempty))
 			return NULL;
 		node = outerPlanState(node);
 	}
@@ -166,6 +325,7 @@ attach_hash_build(HashJoinState *join)
 	Var		   *probe_key;
 	Var		   *build_key;
 	AttrNumber	attribute;
+	bool		preserve_nonempty = false;
 	ForeignScanState *outer;
 	ForeignScanState *inner;
 	LakehouseExecState *probe;
@@ -181,7 +341,7 @@ attach_hash_build(HashJoinState *join)
 	if (!probe_key || !build_key)
 		return;
 	attribute = probe_key->varattno;
-	outer = probe_scan(outerPlanState(join), &attribute);
+	outer = probe_scan(outerPlanState(join), &attribute, &preserve_nonempty);
 	inner = base_scan(outerPlanState(hash));
 	if (!outer || !inner)
 		return;
@@ -203,6 +363,7 @@ attach_hash_build(HashJoinState *join)
 	build->child_next = inner->ss.ps.ExecProcNodeReal;
 	source->build_source = build;
 	probe->probe_dependency = build;
+	probe->preserve_first_slot = preserve_nonempty;
 	ExecSetExecProcNode(&inner->ss.ps, observe_build);
 }
 

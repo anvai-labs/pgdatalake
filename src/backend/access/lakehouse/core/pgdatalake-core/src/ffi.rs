@@ -570,12 +570,27 @@ pub unsafe extern "C" fn pg_datalake_join_next_task(
     session: *const ScanSession,
     start: u64,
 ) -> u64 {
-    let Some(s) = session.as_ref() else {
+    unsafe { pg_datalake_join_next_task_before(session, start, u64::MAX) }
+}
+
+/// Return the next eligible task in [start, end), or the bounded end.
+/// Hosts may check for cancellation between inventory windows.
+///
+/// # Safety
+/// The caller owns a live session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_next_task_before(
+    session: *const ScanSession,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let Some(s) = (unsafe { session.as_ref() }) else {
         return start;
     };
     let len = s.read.plan().tasks.len();
     let start = usize::try_from(start).unwrap_or(len).min(len);
-    (start..len).find(|&i| s.join_keeps_task(i)).unwrap_or(len) as u64
+    let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
+    (start..end).find(|&i| s.join_keeps_task(i)).unwrap_or(end) as u64
 }
 
 /// Configure file-open concurrency for a serial tile cursor before its first pull.

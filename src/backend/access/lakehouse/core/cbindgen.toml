@@ -82,6 +82,7 @@ include = [
     "pg_datalake_join_build_keys",
     "pg_datalake_join_build_complete",
     "pg_datalake_join_next_task",
+    "pg_datalake_join_next_task_before",
     "pg_datalake_scan_file_open_configure",
     "pg_datalake_scan_file_open_request",
     "pg_datalake_scan_file_open_rewind",

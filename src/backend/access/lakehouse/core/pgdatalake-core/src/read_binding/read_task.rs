@@ -113,6 +113,7 @@ impl PreparedReadPlan {
         &mut self,
         field_id: i64,
         domain: crate::published_reader::IntegerBuildRange,
+        cancellation: &crate::storage::ReadCancellation,
     ) -> Result<crate::published_reader::JoinPruningStats, StorageError> {
         let field = self
             .schema
@@ -124,16 +125,24 @@ impl PreparedReadPlan {
             })?;
         let before = self.plan.tasks.len();
         if let Some(hint) = domain.pruning_predicate(&field.name) {
-            self.plan.tasks.retain(|task| {
-                crate::scan::bounds_keep(&task.entry.data_file, &self.schema, &hint)
-            });
-            self.plan.data_files = self.plan.tasks.len();
-            self.plan.total_rows = self
-                .plan
-                .tasks
-                .iter()
-                .map(|task| task.entry.data_file.record_count)
-                .sum();
+            let mut selected = 0;
+            let mut rows: i64 = 0;
+            for index in 0..before {
+                if index % 128 == 0 {
+                    cancellation.check()?;
+                }
+                let file = &self.plan.tasks[index].entry.data_file;
+                if crate::scan::bounds_keep(file, &self.schema, &hint) {
+                    rows = rows.checked_add(file.record_count).ok_or_else(|| {
+                        StorageError::Config("selected file row count overflow".into())
+                    })?;
+                    self.plan.tasks.swap(selected, index);
+                    selected += 1;
+                }
+            }
+            self.plan.tasks.truncate(selected);
+            self.plan.data_files = selected;
+            self.plan.total_rows = rows;
             self.plan.files_after_pruning -= before - self.plan.data_files;
             self.predicate = Some(match self.predicate.take() {
                 Some(existing) => ScanPredicate::And(vec![existing, hint]),

@@ -20,6 +20,40 @@ have very different value across physical layouts. Use the recorded plan
 and scan evidence when proposing a new shape family or cost feature.
 [Ranked plans and controlled alternatives](modules/08c-tpcds-hotspots.md)
 
+### Count-existence planning and telemetry
+
+The PostgreSQL adapter recognizes a top-level conjunct of the form
+`(SELECT count(*) FROM reader WHERE correlated_predicate) > 0` at planning
+time. It requires the built-in aggregate and comparison against integer zero.
+It preserves the complete Boolean predicate and the reader's permissions,
+and delegates the relational EXISTS to the PostgreSQL planner. A separate,
+uncorrelated one-row InitPlan retains the aggregate and comparison privilege
+checks when a cached plan executes. The rule supports a direct Lakehouse FDW
+or managed TableAM source on each side. The proof checks outer restrictions
+and declines custom column types, including domains. Grouping, FILTER, limits, unsafe expressions and
+row security keep the original count. The existing `lakehouse.agg_pullup`
+switch controls this rule. The fork enables it by default. Stock PG19 uses
+the same code behind its opt-in setting.
+
+The fork records physical semi joins, anti joins and regular SubPlan references
+under `reader_event.shape`. Each detailed FDW scan carries PostgreSQL's
+`estimated_rows_per_scan`, observed `rescan_calls`, and the kernel's
+`file_open_queue` counters. A rescan callback counts a rewind request.
+It can precede the first tuple and can reopen zero or many files. Compare it
+with actual opens, wire bytes and requests before pricing repeated reads.
+Existing typed training columns and older events remain readable. Missing
+optional fields mean the producer did not report them. [Measured planner decisions](modules/08c-tpcds-hotspots.md)
+
+The fork's admin-controlled `lakehouse.telemetry` defaults to on. Setting it
+off suppresses new query events. It also suppresses the buffered event batch
+if off at commit. A captured cursor fetched while disabled loses that sample.
+Each suspended cursor owns its own measurement. Executor-active time excludes
+idle time between fetches. The capture switch operates independently of query
+planning, Iceberg visibility, optimizer metadata and operator-sharing consent.
+Stock PG19 exposes plan diagnostics through EXPLAIN and installs no query event
+table. Embedded hosts opt into collecting a stream observation at their own
+sink. [Embedded observation contract](modules/02d-embedded-published-reader.md#stream-observations)
+
 ## 2. The taxonomy
 
 | # | Shape family | Known members | Bottleneck signature (telemetry) | Remedy lever |

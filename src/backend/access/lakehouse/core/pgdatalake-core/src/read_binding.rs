@@ -268,7 +268,7 @@ impl BoundSnapshotPlan {
         let format_version = self.format_version;
         let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
         let join_stats = join
-            .map(|(field, domain)| plan.restrict_integer_join(field, domain))
+            .map(|(field, domain)| plan.restrict_integer_join(field, domain, cancellation))
             .transpose()?;
         cancellation.check()?;
         Ok(PublishedReadPlan::new(

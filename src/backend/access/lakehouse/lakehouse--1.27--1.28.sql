@@ -31,7 +31,7 @@ CREATE OR REPLACE FUNCTION lakehouse.flush_query_stats(
 RETURNS record
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, lakehouse
+SET search_path = pg_catalog, lakehouse, pg_temp
 AS $$
 DECLARE
     v_archived bigint := 0;
@@ -55,13 +55,13 @@ BEGIN
     -- Keep enriched samples locally when an existing archive has the v1 schema.
     IF NOT EXISTS (
         SELECT FROM (VALUES
-            ('reader_event', 'text'::regtype), ('hash_joins', 'integer'::regtype),
-            ('executor_active_ms', 'double precision'::regtype), ('origin_gets', 'bigint'::regtype),
-            ('origin_bytes', 'bigint'::regtype), ('row_groups_examined', 'bigint'::regtype),
-            ('row_groups_pruned', 'bigint'::regtype)
+            ('reader_event', 'text'::pg_catalog.regtype), ('hash_joins', 'integer'::pg_catalog.regtype),
+            ('executor_active_ms', 'double precision'::pg_catalog.regtype), ('origin_gets', 'bigint'::pg_catalog.regtype),
+            ('origin_bytes', 'bigint'::pg_catalog.regtype), ('row_groups_examined', 'bigint'::pg_catalog.regtype),
+            ('row_groups_pruned', 'bigint'::pg_catalog.regtype)
         ) required(name, typ)
         WHERE NOT EXISTS (SELECT FROM pg_attribute
-            WHERE attrelid = 'lakehouse.query_stats_archive'::regclass AND NOT attisdropped
+            WHERE attrelid = 'lakehouse.query_stats_archive'::pg_catalog.regclass AND NOT attisdropped
               AND attname = required.name AND atttypid = required.typ)
     ) THEN
         WITH moved AS (
@@ -71,7 +71,7 @@ BEGIN
                 (captured_at, dbid, userid, queryid, rows, total_ms, foreign_scans, reader_event,
                  hash_joins, executor_active_ms, origin_gets, origin_bytes, row_groups_examined, row_groups_pruned)
             SELECT captured_at AT TIME ZONE 'UTC', dbid::bigint, userid::bigint,
-                   queryid, rows, total_ms, foreign_scans, reader_event::text,
+                   queryid, rows, total_ms, foreign_scans, reader_event::pg_catalog.text,
                    hash_joins, executor_active_ms, origin_gets, origin_bytes, row_groups_examined, row_groups_pruned FROM moved
             RETURNING 1
         ) SELECT count(*) INTO v_archived FROM ins;
@@ -104,7 +104,7 @@ CREATE OR REPLACE FUNCTION lakehouse.share_query_stats_with_operator(
 RETURNS record
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, lakehouse
+SET search_path = pg_catalog, lakehouse, pg_temp
 AS $$
 DECLARE
     v_granted boolean;
@@ -118,6 +118,11 @@ BEGIN
             HINT = 'an admin must call lakehouse.grant_operator_telemetry(endpoint)';
     END IF;
     -- A tenant's raw event archive is private even under the v1 operator grant.
+    IF to_regclass('lakehouse.query_stats_archive') IS NULL THEN
+        shared := 0; snapshot_id := NULL; state := 'no archive';
+        RETURN;
+    END IF;
+    LOCK TABLE lakehouse.query_stats_archive IN ACCESS SHARE MODE;
     IF EXISTS (SELECT FROM pg_attribute
                WHERE attrelid = to_regclass('lakehouse.query_stats_archive')
                  AND attname = 'reader_event' AND NOT attisdropped) THEN
