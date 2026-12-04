@@ -199,7 +199,17 @@ enum Builder {
     Binary(arrow::array::BinaryBuilder),
     Date32(arrow::array::Date32Builder),
     Time64Us(arrow::array::Time64MicrosecondBuilder),
+    /// Iceberg `timestamp` — Arrow Timestamp(µs) WITHOUT a timezone.
     TsUs(arrow::array::TimestampMicrosecondBuilder),
+    /// Iceberg `timestamptz` — Arrow Timestamp(µs) WITH the "UTC" timezone.
+    ///
+    /// `arrow_type(Timestamptz)` projects `Timestamp(µs, Some("UTC"))`, and
+    /// `RecordBatch::try_new` compares the schema field's type against the
+    /// finished array's type exactly. A tz-less builder therefore fails every
+    /// flush of a timestamptz column with "column types must match schema
+    /// types, expected Timestamp(µs, \"UTC\") but found Timestamp(µs)" — the
+    /// pilot hit this on every `publish_staged` of a timestamptz table.
+    TsTzUs(arrow::array::TimestampMicrosecondBuilder),
     Decimal(arrow::array::Decimal128Builder),
     Uuid(arrow::array::FixedSizeBinaryBuilder),
 }
@@ -357,8 +367,18 @@ impl BatchWriter {
                     DataType::Time64(TimeUnit::Microsecond) => {
                         Builder::Time64Us(arrow::array::Time64MicrosecondBuilder::new())
                     }
-                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                    DataType::Timestamp(TimeUnit::Microsecond, None) => {
                         Builder::TsUs(arrow::array::TimestampMicrosecondBuilder::new())
+                    }
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => {
+                        // The schema already carries the tz from `arrow_type`
+                        // (today only "UTC"); the array must carry the SAME
+                        // one or the batch build rejects the column — so
+                        // forward whatever was projected rather than assume.
+                        Builder::TsTzUs(
+                            arrow::array::TimestampMicrosecondBuilder::new()
+                                .with_timezone(tz.clone()),
+                        )
                     }
                     DataType::Decimal128(p, s) => {
                         let mut b = arrow::array::Decimal128Builder::new();
@@ -426,6 +446,7 @@ impl BatchWriter {
                     | Builder::Str(_)
                     | Builder::Binary(_)
                     | Builder::TsUs(_)
+                    | Builder::TsTzUs(_)
                     | Builder::Date32(_)
                     | Builder::Time64Us(_)
                     | Builder::Decimal(_)
@@ -437,7 +458,7 @@ impl BatchWriter {
                 | (Builder::Float32(_) | Builder::Float64(_), CellValue::Float64(_))
                 | (Builder::Str(_), CellValue::Str(_))
                 | (Builder::Binary(_), CellValue::Bytes(_))
-                | (Builder::TsUs(_), CellValue::TimestampMicros(_)) => {}
+                | (Builder::TsUs(_) | Builder::TsTzUs(_), CellValue::TimestampMicros(_)) => {}
                 (Builder::Date32(_), CellValue::Str(x)) => {
                     parse_date_days(x).ok_or_else(|| {
                         StorageError::Config(format!("write path: bad date text {x:?}"))
@@ -522,8 +543,10 @@ impl BatchWriter {
                     b.append_value(us);
                 }
                 (Builder::Time64Us(b), CellValue::Null) => b.append_null(),
-                (Builder::TsUs(b), CellValue::TimestampMicros(x)) => b.append_value(*x),
-                (Builder::TsUs(b), CellValue::Null) => b.append_null(),
+                (Builder::TsUs(b) | Builder::TsTzUs(b), CellValue::TimestampMicros(x)) => {
+                    b.append_value(*x);
+                }
+                (Builder::TsUs(b) | Builder::TsTzUs(b), CellValue::Null) => b.append_null(),
                 (Builder::Decimal(b), CellValue::Str(x)) => {
                     // PASS 1 validated parse + scale reconciliation; redo
                     // the (cheap) conversion for the append
@@ -589,7 +612,7 @@ impl BatchWriter {
                 Builder::Binary(b) => Arc::new(b.finish()),
                 Builder::Date32(b) => Arc::new(b.finish()),
                 Builder::Time64Us(b) => Arc::new(b.finish()),
-                Builder::TsUs(b) => Arc::new(b.finish()),
+                Builder::TsUs(b) | Builder::TsTzUs(b) => Arc::new(b.finish()),
                 Builder::Decimal(b) => Arc::new(b.finish()),
                 Builder::Uuid(b) => Arc::new(b.finish()),
             })
@@ -984,6 +1007,10 @@ mod tests {
     #[test]
     fn write_read_roundtrip_with_nulls() {
         let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
         let io = StorageIo::open(
             &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
             None,
@@ -1025,6 +1052,10 @@ mod tests {
     #[test]
     fn write_read_type_matrix_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
         let io = StorageIo::open(
             &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
             None,
@@ -1080,6 +1111,20 @@ mod tests {
                 ty: IcebergType::Binary,
                 field_id: None,
             },
+            // The two timestamp types were the hole in this matrix. Other
+            // tests flush tz-less `timestamp` columns, but none flushed a
+            // `timestamptz` column, so the tz-less-array-under-a-UTC-field
+            // bug survived them all.
+            WriteColumn {
+                name: "ts".into(),
+                ty: IcebergType::Timestamp,
+                field_id: None,
+            },
+            WriteColumn {
+                name: "tstz".into(),
+                ty: IcebergType::Timestamptz,
+                field_id: None,
+            },
         ])
         .unwrap();
         w.push(&[
@@ -1092,6 +1137,8 @@ mod tests {
             CellValue::Str("1234567890.12".into()),
             CellValue::Str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into()),
             CellValue::Bytes(vec![0xde, 0xad]),
+            CellValue::TimestampMicros(1_700_000_000_000_000),
+            CellValue::TimestampMicros(1_700_000_000_000_000),
         ])
         .unwrap();
         let wf = w.write_file(&io, "t/data", 0).unwrap();
@@ -1099,7 +1146,9 @@ mod tests {
         let mut rows = crate::parquet::ParquetRows::open(
             &io,
             &wf.key,
-            &["b", "i", "f", "d", "day", "t", "dec", "u", "bin"],
+            &[
+                "b", "i", "f", "d", "day", "t", "dec", "u", "bin", "ts", "tstz",
+            ],
         )
         .unwrap();
         assert!(rows.next().unwrap());
@@ -1114,7 +1163,116 @@ mod tests {
             CellValue::Str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())
         );
         assert_eq!(rows.value(8), CellValue::Str("\\xdead".into()));
+        assert_eq!(
+            rows.value(9),
+            CellValue::TimestampMicros(1_700_000_000_000_000)
+        );
+        assert_eq!(
+            rows.value(10),
+            CellValue::TimestampMicros(1_700_000_000_000_000)
+        );
         assert!(!rows.next().unwrap());
+    }
+
+    /// Regression (pilot, 2026-12): a `timestamptz` column could never
+    /// flush. `arrow_type(Timestamptz)` projects `Timestamp(µs, "UTC")` into
+    /// the schema, but the builder was the tz-less `TimestampMicrosecondBuilder`,
+    /// so `RecordBatch::try_new` rejected the column on every publish:
+    /// "column types must match schema types, expected Timestamp(µs, \"UTC\")
+    /// but found Timestamp(µs)". The array must carry the SAME tz as the
+    /// field, and the plain `timestamp` column must stay tz-less.
+    #[test]
+    fn timestamptz_column_flushes_tz_aware_array_matching_schema() {
+        use crate::catalog::metadata::IcebergType as IT;
+
+        // --- timestamptz: the exact production failure path ---
+        let mut w = BatchWriter::new(vec![WriteColumn {
+            name: "occurred_at".into(),
+            ty: IT::Timestamptz,
+            field_id: Some(1),
+        }])
+        .unwrap();
+        w.push(&[CellValue::TimestampMicros(1_700_000_000_000_000)])
+            .unwrap();
+        w.push(&[CellValue::Null]).unwrap();
+        // Before the fix this returned Err("... column types must match
+        // schema types ...") and no file was ever produced.
+        let (bytes, stats) = w.flush_bytes_with_stats().unwrap();
+
+        let schema =
+            parquet::arrow::arrow_reader::ArrowReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "timestamptz must be written as a UTC-zoned microsecond array"
+        );
+        assert_eq!(schema.field(0).name(), "occurred_at");
+        assert_eq!(stats.value_counts[&1], 2);
+        assert_eq!(stats.null_value_counts[&1], 1);
+
+        // --- timestamp: must stay tz-less (the other arm of the split) ---
+        let mut w = BatchWriter::new(vec![WriteColumn {
+            name: "written_at".into(),
+            ty: IT::Timestamp,
+            field_id: Some(2),
+        }])
+        .unwrap();
+        w.push(&[CellValue::TimestampMicros(1_700_000_000_000_000)])
+            .unwrap();
+        let (bytes, _) = w.flush_bytes_with_stats().unwrap();
+        let schema =
+            parquet::arrow::arrow_reader::ArrowReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+            "timestamp must NOT acquire a timezone"
+        );
+
+        // --- both in one batch, interleaved with other columns ---
+        let mut w = BatchWriter::new(vec![
+            WriteColumn {
+                name: "id".into(),
+                ty: IT::Long,
+                field_id: Some(1),
+            },
+            WriteColumn {
+                name: "tstz".into(),
+                ty: IT::Timestamptz,
+                field_id: Some(2),
+            },
+            WriteColumn {
+                name: "ts".into(),
+                ty: IT::Timestamp,
+                field_id: Some(3),
+            },
+        ])
+        .unwrap();
+        w.push(&[
+            CellValue::Int64(7),
+            CellValue::TimestampMicros(-1),
+            CellValue::Null,
+        ])
+        .unwrap();
+        let (bytes, _) = w.flush_bytes_with_stats().unwrap();
+        let schema =
+            parquet::arrow::arrow_reader::ArrowReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            schema.field(1).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            schema.field(2).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
     }
 
     /// Row-JSON cells map to canonical `CellValues` per column type (27b).
@@ -1210,6 +1368,10 @@ mod tests {
     #[test]
     fn flush_drains_accumulated_rows() {
         let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
         let io = StorageIo::open(
             &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
             None,
