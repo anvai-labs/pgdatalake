@@ -201,6 +201,15 @@ both engines for q33, q35 and q85 and with DuckDB for the two FDW timeouts.
 The native comparisons qualify the completed FDW answers. Use the 19
 cross-engine matches as the denominator for the DuckDB timing comparison.
 
+The two canceled attempts each made about 44,800 recorded object requests.
+q17 transferred 1.42 GB and q28 transferred 0.59 GB before cancellation.
+Their plans had three and four nested loops respectively and zero regular
+SubPlans. Use the earlier hash and exact-cardinality controls to diagnose
+which remote inputs repeat. Compare the native planner's alternatives at
+fixed pins and budgets before changing production costing. [Earlier physical
+controls](../modules/08c-tpcds-hotspots.md#controlled-physical-alternatives) ·
+[Cardinality replay](../modules/08d-join-cardinality.md#ordinary-planner-with-diagnostic-cardinalities)
+
 | Query | Rows | PostgreSQL elapsed / object GET + HEAD | DuckDB elapsed / object GET + HEAD | Regular SubPlans in PostgreSQL |
 |---|---:|---:|---:|---:|
 | q33 | 79 | 0.355 s / 360 | 0.206 s / 233 | 0 |
