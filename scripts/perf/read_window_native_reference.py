@@ -6,6 +6,7 @@ The control records correctness and uses no timing as a performance result.
 """
 
 import argparse
+import gzip
 import json
 import subprocess
 from contextlib import contextmanager
@@ -215,8 +216,9 @@ def verify_metadata(origins, catalog_url, table):
     if not etag:
         raise ValueError("pinned metadata object has no ETag")
     live = catalog(catalog_url, table["catalog_route"])
+    metadata = gzip.decompress(body) if body.startswith(b"\x1f\x8b") else body
     return (
-        expected_rows(live, table, json.loads(body)),
+        expected_rows(live, table, json.loads(metadata)),
         sha256(body),
         unquote(route),
         etag,
@@ -403,6 +405,12 @@ def run(args, receipt, receipt_digest, db, scratch):
     )
     version = db.execute("SHOW server_version").fetchone()[0]
     db.execute("SELECT set_config('work_mem', '64MB', false)")
+    if args.discourage_nested_loops:
+        db.execute("SET enable_nestloop = off")
+    planner_settings = {
+        name: db.execute("SELECT current_setting(%s)", (name,)).fetchone()[0]
+        for name in ("work_mem", "enable_nestloop")
+    }
     db.execute(
         "SELECT set_config('statement_timeout', %s, false)", (f"{args.timeout}s",)
     )
@@ -426,6 +434,7 @@ def run(args, receipt, receipt_digest, db, scratch):
             "fixture_binding_attested": "fixture_binding_sha256" in receipt,
             "timeout_seconds": args.timeout,
             "postgres": version,
+            "planner_settings": planner_settings,
             "duckdb_input_reader": duckdb.__version__,
             "tables": {name: bindings[name] for name in record.get("sources", ())},
             "arms": {"native_postgres": answer},
@@ -454,6 +463,7 @@ def main():
     parser.add_argument("--duckdb-extension-directory", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--discourage-nested-loops", action="store_true")
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("timeout must be positive")

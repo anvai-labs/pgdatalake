@@ -1,15 +1,19 @@
+import gzip
 import json
 import unittest
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 from read_window_native_reference import (
     choose_queries,
     compare_receipt,
     expected_rows,
     source_tables_from_dependencies,
+    verify_metadata,
 )
+from read_window_rollout import sha256
 
 
 class NativeReferenceTest(unittest.TestCase):
@@ -60,6 +64,40 @@ class NativeReferenceTest(unittest.TestCase):
         document["metadata"]["snapshots"][0]["summary"]["total-position-deletes"] = "1"
         with self.assertRaisesRegex(ValueError, "without delete files"):
             expected_rows(document, table, document["metadata"])
+
+    def test_object_attestation_hashes_the_stored_gzip_bytes(self):
+        table = {
+            "uuid": "id",
+            "snapshot_id": "1",
+            "root": "s3://fixture/sales",
+            "fields": [],
+            "metadata_location": "s3://fixture/sales/metadata/v1.gz.metadata.json",
+            "catalog_route": "/v1/p/ns/sales",
+        }
+        metadata = {
+            "table-uuid": "id",
+            "location": table["root"],
+            "format-version": 2,
+            "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "fields": []}],
+            "snapshots": [{"snapshot-id": 1, "summary": {"total-records": "7"}}],
+        }
+        body = gzip.compress(json.dumps(metadata).encode(), mtime=0)
+        origins = Mock()
+        origins.object.return_value = (200, [("ETag", "stable")], body)
+        with patch(
+            "read_window_native_reference.catalog",
+            return_value={
+                "metadata-location": table["metadata_location"],
+                "metadata": metadata,
+            },
+        ):
+            rows, digest, path, etag = verify_metadata(origins, "fixture", table)
+        self.assertEqual(
+            (rows, path, etag),
+            (7, "/fixture/sales/metadata/v1.gz.metadata.json", "stable"),
+        )
+        self.assertEqual(digest, sha256(body))
 
     def test_default_prioritizes_queries_with_completed_arms(self):
         receipt = {

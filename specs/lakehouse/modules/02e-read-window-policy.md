@@ -97,6 +97,10 @@ first-row time. Measure the physical first-pull prefix separately with
 early-close and selective cases. The Linux backend RSS high-water mark
 includes executor and transport memory. Measure retained window memory and
 shared in-flight bytes separately for concurrency qualification.
+The server file-open grant covers opening and releases when the reader
+returns its file handle. A later pull can retain window buffers after that
+grant is released. Service qualification needs window-byte coverage across
+the lifetime of the active handles. [File-open admission](../../../src/backend/access/lakehouse/reader_admission.c)
 
 Each arm records operations and response outcomes independently of the
 statement's `lakehouse.query_stats.reader_event`. Enable `lakehouse.telemetry`
@@ -138,6 +142,10 @@ The per-query files can serve as `--native-references` on a later replay.
 The comparison file binds to the original receipt hash and records each
 arm's native result and telemetry checks. A capped independent query and
 a capped timed arm retain their separate outcomes.
+Use a separate output directory for an independent retry with
+`--discourage-nested-loops` when the ordinary heap plan reaches its cap.
+This changes the native plan used for the result check. Timing comparisons
+use only the signed FDW arms.
 
 Qualify `budgeted` against the shipped `off` baseline and quantify its
 incremental effect against `auto`. For the eligible object-store cohort,
@@ -206,3 +214,67 @@ fact access or conditional aggregation for these plans. Compare a single
 admitted projection against a count-first path that reads only the chosen
 measure columns. Retain exact PostgreSQL numeric behavior and prove when
 aggregates may be evaluated before the original CASE branch is chosen.
+
+#### Ten-query ranked screen
+
+The next batch screened q4, q7, q10, q13, q18, q22, q23, q24, q25 and q31
+on both scales, with one trial per mode at a 30-second cap. It reused the
+`f3c874a965e` engine build because `360af6b61c8` changed the benchmark and
+specs. In SF10, all 24 executed arms reached the cap. The pinned namespace
+lacked `inventory`, which blocked q22 and q23 at EXPLAIN.
+[Signed plans, request counters, query events and native controls](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip)
+
+| SF1 query | `off` | `auto` | `budgeted` |
+|---|---:|---:|---:|
+| q4 | Censored | Censored | 23.88 s / 872 requests |
+| q7 | Censored | 29.61 s / 2,241 requests | 10.60 s / 489 requests |
+| q18 | 28.38 s / 2,066 requests | 23.06 s / 1,619 requests | 10.23 s / 499 requests |
+| q24 | Censored | Censored | 21.43 s / 839 requests |
+| q25 | Censored | Censored | 22.17 s / 875 requests |
+
+The completing growth arms of SF1 q10, q22, q23 and q31 used identical
+request counts by mode. SF1 q13 reached the cap in every mode. q7 examined
+the same 14 row groups in both completing arms, including an eight-field
+projection over eight fact files. q18 examined the same 20 groups, with
+five- and six-field scan projections. The lower request counts on these
+two queries came from range delivery at the same row-group coverage.
+
+Three alternating SF1 repetitions compared `auto` and `budgeted` at a
+45-second cap. Both modes completed all repeats and agreed on each query's
+typed result and matched native PostgreSQL. All request counts were
+constant within each mode. The ordinary q18 heap plan reached its cap.
+Its independent retry used the same SQL and pins with nested loops
+discouraged and returned the same empty result. The completed SF1 q4 arm
+also matched a native retry with nested loops discouraged. The completed
+SF1 q24 and q25 arms matched ordinary native PostgreSQL.
+
+| Query | Median seconds, AUTO → budgeted | Requests, AUTO → budgeted | Object MB, AUTO → budgeted |
+|---|---:|---:|---:|
+| q7 | 30.18 → 10.61 | 2,241 → 489 | 33.24 → 32.77 |
+| q18 | 22.71 → 10.09 | 1,619 → 499 | 23.69 → 22.07 |
+
+Under the bundled S3 Standard gateway request tariff, these q7 counts
+project $896.40 to $195.60 per million executions. q18 projects $647.60 to
+$199.60. These are estimates for the observed GET and HEAD operations under
+that tariff. [Provider request pricing](08b-io-cost.md#provider-pricing-catalog-and-lifecycle)
+
+The extended SF10 q7 comparison kept the original pins and used a
+240-second cap. `budgeted` completed in 91.88 seconds with 3,880 requests
+and 318.33 MB in one run. The result matched native PostgreSQL.
+`auto` reached the cap after 19,008 requests and 281.67 MB. Those AUTO
+figures cover the measured prefix. Full AUTO latency, requests and bytes
+remain unknown.
+
+A shared-admission diagnostic ran two SF1 q7 clients together with one
+server-wide file-open permit. The `budgeted` wave ran first. Both waves
+recorded admission waits, and all four results matched native PostgreSQL.
+The two-query wave took 31.92 seconds and 4,482 requests under `auto`,
+versus 11.26 seconds and 978 requests under `budgeted`. The sum of sampled
+backend RSS peaked at 118,396 KiB and 110,588 KiB respectively. This RSS
+includes executor memory and shared pages. The smoke measures one point
+under file-open contention. A service default still needs lifetime window
+memory and in-flight-byte coverage over repeated workloads.
+
+Across the two batches, 12 of the 22 ranked IDs were screened. Ten had
+executable arms at both scales. The current release setting defaults to
+`off`.
