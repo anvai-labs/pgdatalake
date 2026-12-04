@@ -148,6 +148,67 @@ For q45, every timed execution returned the same one-row typed result. PostgreSQ
 
 For q35, every execution returned exactly 16752.74. Across its scan nodes PostgreSQL examined 308 row groups and pruned 6 with the hint off and 138 with it on. A separate signed disjoint-key fixture forced the guard to retry the pinned probe and verified that PostgreSQL executed its grouped sibling. The earlier all-column late-arrival case still describes a separate geometry. These tests qualify the measured SF1 layouts. Costed alternatives for q28 and q98, join pruning across a complete managed overlay, and SF10 remain open. [q35 trials and pins](fixtures/tpcds-hotspots/guarded-join-bound.json) · [Physical tile selection](02d-embedded-published-reader.md#physical-tile-selection)
 
+## FDW costing experiment
+
+An experimental FDW cost charged a repeatable first data access and priced
+local qualification and decode on unfiltered input rows. Planning used
+local statistics. The candidate reused the existing page-equivalent estimate
+and charged no new catalog I/O. PostgreSQL's normal nested-loop coster applied
+the same foreign path cost to extra passes. The comparison left
+`enable_nestloop` on for both ordinary arms. A separate control discouraged
+loops to test alternative plans. The experimental path was not retained.
+
+For reproduction, the candidate sets startup to the trial opening charge
+plus the startup cost of base restrictions and of the target expression.
+Run cost is `10 × relpages + max(input_rows, output_rows) ×
+(cpu_tuple_cost + local_qual_per_row) + output_rows × target_per_row`.
+The timed opening charge was 100 PostgreSQL cost units. The plan sensitivity
+test also tried 500, 2,000, 10,000 and 50,000. PostgreSQL's existing ANALYZE and
+the same signed SF1 Iceberg fixture supplied estimates and data. Report
+ANALYZE time separately from query execution when evaluating any sampling
+change.
+
+The candidate was slower on q98. In three alternating pairs, the median
+rose from 54.588 s to 91.990 s, requests from 37,897 to 46,277 and
+object bytes from 164,588,878 to 537,484,744. Every execution returned
+the same typed result. The candidate reduced FDW rescan callbacks from
+4,074 to 1,052, but 526 passes reached the large web-sales input. A lower
+rescan count can therefore increase both requests and bytes. q28 kept
+four nested loops and both runs hit the 32-second cap. Increasing the
+opening charge alone still left four loops on q28 at the tested settings.
+[Runtime and plan-census receipts](fixtures/tpcds-hotspots/fdw-scan-cost.json)
+
+q98 improved under ordinary costing when PostgreSQL had a larger ANALYZE
+sample. An independently initialized cluster at the default target of 100
+took 72.205 s with 37,897 requests and 4,074 FDW rescan callbacks. At
+target 1,000, two fresh clusters completed in 1.351 s and 1.556 s with
+962 requests and zero callbacks. Applying the higher target only while analyzing
+`web_sales` and `web_returns` gave 1.619 s and 962 requests in another fresh
+cluster. All results matched the same typed digest. The resulting plan
+kept one nested loop over a small materialized input and scanned each
+foreign node once. On this fixture, analyzing all 24 tables took 7.175 s at
+target 100, 38.653–41.950 s at target 1,000 and 23.428 s when only the two fact
+tables used the higher target. These are local observations with concurrent
+background work. The repeatable request reduction justifies testing
+targeted sampling on additional pins and query families before changing
+ANALYZE defaults.
+
+A separate q28 control raised the target to 1,000 for the date dimension and
+three fact inputs. Ordinary planning still hit the 32-second cap. With nested
+loops discouraged on that same sample, the query completed in 4.666 s with
+3,691 requests and matched the archived complete PostgreSQL result.
+[Sampling and execution receipts](fixtures/tpcds-hotspots/fdw-scan-cost.json)
+
+The next planner experiment should address cardinality before trying a new
+remote-cost coefficient. For the anti join, test whether the build/probe key
+overlap and the join inputs after local predicates explain the survivor
+error. For the composite fact join, compare independent equality
+selectivities with measured joint key overlap and filtered input sizes.
+Compare calibrated estimates with ordinary PostgreSQL plans using held-out
+query families. Keep join evaluation, authorization and exact residuals in
+the PostgreSQL adapter. Transfer the selected scan geometry to the
+reader through the existing scoped interface. [Optional row and loop diagnostics](../19-query-shape-taxonomy-and-cost-model.md#join-and-scan-row-estimate-diagnostics)
+
 ## Measurement and planner contracts
 
 The replay used PostgreSQL 20devel with the research reader, DuckDB 1.4.4 with one thread, 24 pinned Iceberg v2 tables exported from an independently generated SF1 database, one Snappy Parquet file per table, and a target of 16,384 rows per group. Both engines read the same data through a signed loopback object service. PostgreSQL resolves immutable pins through REST. DuckDB starts at the pinned metadata. The harness disables reader caches, uses AUTO windows, one file-open slot, 64 MB PostgreSQL work memory, no JIT or gather workers, and a 512 MB DuckDB memory limit. It enables reader telemetry and checks successful PostgreSQL origin GETs and bytes against the independent wire recorder. Reader counters exclude HEAD. Archive wire counters distinguish HEAD, whole GET, range GET and catalog traffic. Timeouts preserve wire observations and omit completion telemetry.

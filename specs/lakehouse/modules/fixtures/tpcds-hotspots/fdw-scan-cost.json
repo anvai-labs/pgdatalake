@@ -1,0 +1,3051 @@
+{
+  "dataset": "pinned all-column SF1 Iceberg fixtures from explain-and-runtime.zip/run/pins.json",
+  "scope": "signed loopback with concurrent local background work; one PostgreSQL backend per run, AUTO windows, reader cache and JIT disabled, 64MB work_mem",
+  "candidate": "experimental base FDW path cost; only arms scan_cost/open_* enable it; other arms use ordinary costing",
+  "no_nest": "diagnostic with nested loops discouraged",
+  "census_nested_loop_counts": {
+    "analyze_target_100": {
+      "4": {
+        "off": 1,
+        "scan_cost": 1,
+        "open_500": 1,
+        "open_2000": 1,
+        "open_10000": 1,
+        "open_50000": 1,
+        "no_nest": 0
+      },
+      "18": {
+        "off": 4,
+        "scan_cost": 4,
+        "open_500": 4,
+        "open_2000": 4,
+        "open_10000": 4,
+        "open_50000": 4,
+        "no_nest": 0
+      },
+      "28": {
+        "off": 4,
+        "scan_cost": 4,
+        "open_500": 4,
+        "open_2000": 4,
+        "open_10000": 4,
+        "open_50000": 4,
+        "no_nest": 0
+      },
+      "35": {
+        "off": 1,
+        "scan_cost": 1,
+        "open_500": 1,
+        "open_2000": 1,
+        "open_10000": 1,
+        "open_50000": 1,
+        "no_nest": 0
+      },
+      "54": {
+        "off": 2,
+        "scan_cost": 2,
+        "open_500": 2,
+        "open_2000": 2,
+        "open_10000": 2,
+        "open_50000": 2,
+        "no_nest": 0
+      },
+      "58": {
+        "off": 4,
+        "scan_cost": 4,
+        "open_500": 4,
+        "open_2000": 4,
+        "open_10000": 4,
+        "open_50000": 5,
+        "no_nest": 0
+      },
+      "95": {
+        "off": 2,
+        "scan_cost": 2,
+        "open_500": 2,
+        "open_2000": 2,
+        "open_10000": 2,
+        "open_50000": 2,
+        "no_nest": 0
+      },
+      "98": {
+        "off": 3,
+        "scan_cost": 2,
+        "open_500": 2,
+        "open_2000": 2,
+        "open_10000": 4,
+        "open_50000": 4,
+        "no_nest": 0
+      },
+      "99": {
+        "off": 3,
+        "scan_cost": 3,
+        "open_500": 3,
+        "open_2000": 3,
+        "open_10000": 3,
+        "open_50000": 4,
+        "no_nest": 0
+      }
+    },
+    "analyze_target_1000": {
+      "4": {
+        "off": 2,
+        "scan_cost": 2,
+        "open_500": 2,
+        "open_2000": 2,
+        "open_10000": 2,
+        "open_50000": 2,
+        "no_nest": 0
+      },
+      "18": {
+        "off": 4,
+        "scan_cost": 4,
+        "open_500": 4,
+        "open_2000": 4,
+        "open_10000": 4,
+        "open_50000": 4,
+        "no_nest": 0
+      },
+      "28": {
+        "off": 4,
+        "scan_cost": 4,
+        "open_500": 4,
+        "open_2000": 4,
+        "open_10000": 4,
+        "open_50000": 4,
+        "no_nest": 0
+      },
+      "35": {
+        "off": 1,
+        "scan_cost": 1,
+        "open_500": 1,
+        "open_2000": 1,
+        "open_10000": 1,
+        "open_50000": 1,
+        "no_nest": 0
+      },
+      "54": {
+        "off": 2,
+        "scan_cost": 2,
+        "open_500": 2,
+        "open_2000": 2,
+        "open_10000": 2,
+        "open_50000": 2,
+        "no_nest": 0
+      },
+      "58": {
+        "off": 4,
+        "scan_cost": 4,
+        "open_500": 4,
+        "open_2000": 4,
+        "open_10000": 4,
+        "open_50000": 5,
+        "no_nest": 0
+      },
+      "95": {
+        "off": 2,
+        "scan_cost": 2,
+        "open_500": 2,
+        "open_2000": 2,
+        "open_10000": 2,
+        "open_50000": 2,
+        "no_nest": 0
+      },
+      "98": {
+        "off": 1,
+        "scan_cost": 3,
+        "open_500": 3,
+        "open_2000": 3,
+        "open_10000": 0,
+        "open_50000": 4,
+        "no_nest": 0
+      },
+      "99": {
+        "off": 3,
+        "scan_cost": 3,
+        "open_500": 3,
+        "open_2000": 3,
+        "open_10000": 3,
+        "open_50000": 2,
+        "no_nest": 0
+      }
+    }
+  },
+  "runs": [
+    {
+      "profile": "q98",
+      "stats_target": 100,
+      "statement_cap_seconds": 120,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "405339103fd204dd0efebc6ca488cbadd696bb4d0cc9e09367ee7aff6a9ea34b",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 120,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          98
+        ]
+      },
+      "samples": [
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 51.37714540399611,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 3,
+            "Foreign Scan": 6,
+            "Materialize": 1,
+            "Hash Join": 2,
+            "Hash": 2
+          },
+          "object": {
+            "head": 4078,
+            "range": 33807,
+            "whole": 12,
+            "bytes": 164588878
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 5,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "material",
+              "node": 6,
+              "actual_rows": 307200,
+              "actual_loops": 1200,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 7,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 8,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 9,
+              "actual_rows": 3818,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 57
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 15272,
+              "actual_loops": 3818,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 91865604,
+              "actual_loops": 256,
+              "estimated_rows_per_loop": 719384
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 91.50304127507843,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 2,
+            "Hash Join": 3,
+            "Foreign Scan": 6,
+            "Hash": 3
+          },
+          "object": {
+            "head": 1056,
+            "range": 45209,
+            "whole": 12,
+            "bytes": 537484744
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 5,
+              "actual_rows": 526,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 6,
+              "actual_rows": 526,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 9,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 180756503,
+              "actual_loops": 526,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 32086,
+              "actual_loops": 526,
+              "estimated_rows_per_loop": 57
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "no_nest",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.3451917581260204,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Hash Join": 5,
+            "Foreign Scan": 6,
+            "Hash": 5
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "hash_join",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 6,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 57
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "no_nest",
+          "pair": 1,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.48561887210235,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Hash Join": 5,
+            "Foreign Scan": 6,
+            "Hash": 5
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "hash_join",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 6,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 57
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "scan_cost",
+          "pair": 1,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 91.9904823510442,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 2,
+            "Hash Join": 3,
+            "Foreign Scan": 6,
+            "Hash": 3
+          },
+          "object": {
+            "head": 1056,
+            "range": 45209,
+            "whole": 12,
+            "bytes": 537484744
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 5,
+              "actual_rows": 526,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 6,
+              "actual_rows": 526,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 9,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 180756503,
+              "actual_loops": 526,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 32086,
+              "actual_loops": 526,
+              "estimated_rows_per_loop": 57
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 1,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 54.58780708606355,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 3,
+            "Foreign Scan": 6,
+            "Materialize": 1,
+            "Hash Join": 2,
+            "Hash": 2
+          },
+          "object": {
+            "head": 4078,
+            "range": 33807,
+            "whole": 12,
+            "bytes": 164588878
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 5,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "material",
+              "node": 6,
+              "actual_rows": 307200,
+              "actual_loops": 1200,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 7,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 8,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 9,
+              "actual_rows": 3818,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 57
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 15272,
+              "actual_loops": 3818,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 91865604,
+              "actual_loops": 256,
+              "estimated_rows_per_loop": 719384
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 2,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 68.02302236901596,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 3,
+            "Foreign Scan": 6,
+            "Materialize": 1,
+            "Hash Join": 2,
+            "Hash": 2
+          },
+          "object": {
+            "head": 4078,
+            "range": 33807,
+            "whole": 12,
+            "bytes": 164588878
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 5,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "material",
+              "node": 6,
+              "actual_rows": 307200,
+              "actual_loops": 1200,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 7,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 8,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 9,
+              "actual_rows": 3818,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 57
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 15272,
+              "actual_loops": 3818,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 91865604,
+              "actual_loops": 256,
+              "estimated_rows_per_loop": 719384
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "scan_cost",
+          "pair": 2,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 95.45566169009544,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 2,
+            "Hash Join": 3,
+            "Foreign Scan": 6,
+            "Hash": 3
+          },
+          "object": {
+            "head": 1056,
+            "range": 45209,
+            "whole": 12,
+            "bytes": 537484744
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 5,
+              "actual_rows": 526,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 6,
+              "actual_rows": 526,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 9,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 180756503,
+              "actual_loops": 526,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 32086,
+              "actual_loops": 526,
+              "estimated_rows_per_loop": 57
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "no_nest",
+          "pair": 2,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.351638657040894,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Hash Join": 5,
+            "Foreign Scan": 6,
+            "Hash": 5
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "hash_join",
+              "node": 4,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 6,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 57
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1248
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 71654
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "profile": "related",
+      "stats_target": 100,
+      "statement_cap_seconds": 32,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "405339103fd204dd0efebc6ca488cbadd696bb4d0cc9e09367ee7aff6a9ea34b",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 32,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          28,
+          18,
+          54,
+          58,
+          4,
+          99,
+          95
+        ]
+      },
+      "samples": [
+        {
+          "q": 28,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "status": "timeout",
+          "seconds": 32.00200737291016,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Foreign Scan": 8,
+            "Hash": 3
+          },
+          "object": {
+            "head": 21,
+            "range": 29772,
+            "whole": 16,
+            "bytes": 394433625
+          }
+        },
+        {
+          "q": 28,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "status": "timeout",
+          "seconds": 31.994478930020705,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Foreign Scan": 8,
+            "Hash": 3
+          },
+          "object": {
+            "head": 21,
+            "range": 29652,
+            "whole": 16,
+            "bytes": 392884937
+          }
+        },
+        {
+          "q": 18,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "status": "ok",
+          "seconds": 17.898558530956507,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 1,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "object": {
+            "head": 13,
+            "range": 19300,
+            "whole": 16,
+            "bytes": 188442065
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 3,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 5,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 6,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 7,
+              "actual_rows": 274,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 273
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 10,
+              "actual_rows": 1441548,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1441548
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 287867,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 287867
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 274,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 273
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 23043232,
+              "actual_loops": 8,
+              "estimated_rows_per_loop": 2880404
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 91,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 91
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 20,
+              "actual_rows": 0,
+              "actual_loops": 0,
+              "estimated_rows_per_loop": 12
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 21,
+              "actual_rows": 0,
+              "actual_loops": 0,
+              "estimated_rows_per_loop": 18000
+            }
+          ]
+        },
+        {
+          "q": 18,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "status": "ok",
+          "seconds": 18.575597048038617,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 1,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "object": {
+            "head": 13,
+            "range": 19300,
+            "whole": 16,
+            "bytes": 188442065
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 3,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 5,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 6,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 7,
+              "actual_rows": 274,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 273
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 10,
+              "actual_rows": 1441548,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1441548
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 287867,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 287867
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 274,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 273
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 23043232,
+              "actual_loops": 8,
+              "estimated_rows_per_loop": 2880404
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 91,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 91
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 20,
+              "actual_rows": 0,
+              "actual_loops": 0,
+              "estimated_rows_per_loop": 12
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 21,
+              "actual_rows": 0,
+              "actual_loops": 0,
+              "estimated_rows_per_loop": 18000
+            }
+          ]
+        },
+        {
+          "q": 54,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "status": "timeout",
+          "seconds": 32.001106603071094,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 2,
+            "Hash Join": 2,
+            "Foreign Scan": 5,
+            "Hash": 2
+          },
+          "object": {
+            "head": 1719,
+            "range": 24114,
+            "whole": 10,
+            "bytes": 386684783
+          }
+        },
+        {
+          "q": 54,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "status": "timeout",
+          "seconds": 31.99876806512475,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 2,
+            "Hash Join": 2,
+            "Foreign Scan": 5,
+            "Hash": 2
+          },
+          "object": {
+            "head": 1800,
+            "range": 25261,
+            "whole": 10,
+            "bytes": 404710422
+          }
+        },
+        {
+          "q": 58,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "33b7fe6cde2a7a3a872b63f4ba16f2bac7674c6326d6adb15b9c4cc91e995c05",
+          "status": "ok",
+          "seconds": 18.179866252001375,
+          "operators": {
+            "Limit": 1,
+            "Incremental Sort": 1,
+            "Aggregate": 2,
+            "Sort": 4,
+            "Subquery Scan": 1,
+            "Unique": 3,
+            "Foreign Scan": 11,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Append": 1,
+            "Hash": 3,
+            "Materialize": 2
+          },
+          "object": {
+            "head": 833,
+            "range": 14616,
+            "whole": 22,
+            "bytes": 225148840
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "notable_nodes": [
+            {
+              "kind": "foreign_scan",
+              "node": 33,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 36,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "nested_loop",
+              "node": 6,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 7,
+              "actual_rows": 412,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 8,
+              "actual_rows": 412,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 12,
+              "actual_rows": 520,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 2
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 1441548,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1441548
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 451,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 47
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 21,
+              "actual_rows": 100000,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 100000
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 23,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 26,
+              "actual_rows": 2880404,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 2880404
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 28,
+              "actual_rows": 89,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 365
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 29,
+              "actual_rows": 20600000,
+              "actual_loops": 412,
+              "estimated_rows_per_loop": 50000
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 30,
+              "actual_rows": 4944,
+              "actual_loops": 412,
+              "estimated_rows_per_loop": 12
+            }
+          ]
+        },
+        {
+          "q": 58,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "33b7fe6cde2a7a3a872b63f4ba16f2bac7674c6326d6adb15b9c4cc91e995c05",
+          "status": "ok",
+          "seconds": 19.456220551859587,
+          "operators": {
+            "Limit": 1,
+            "Incremental Sort": 1,
+            "Aggregate": 2,
+            "Sort": 4,
+            "Subquery Scan": 1,
+            "Unique": 3,
+            "Foreign Scan": 11,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Append": 1,
+            "Hash": 3,
+            "Materialize": 2
+          },
+          "object": {
+            "head": 833,
+            "range": 14616,
+            "whole": 22,
+            "bytes": 225148840
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "notable_nodes": [
+            {
+              "kind": "foreign_scan",
+              "node": 33,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 36,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "nested_loop",
+              "node": 6,
+              "actual_rows": 0,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 7,
+              "actual_rows": 412,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 8,
+              "actual_rows": 412,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 12,
+              "actual_rows": 520,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 2
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 1441548,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1441548
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 451,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 47
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 21,
+              "actual_rows": 100000,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 100000
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 23,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 26,
+              "actual_rows": 2880404,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 2880404
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 28,
+              "actual_rows": 89,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 365
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 29,
+              "actual_rows": 20600000,
+              "actual_loops": 412,
+              "estimated_rows_per_loop": 50000
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 30,
+              "actual_rows": 4944,
+              "actual_loops": 412,
+              "estimated_rows_per_loop": 12
+            }
+          ]
+        },
+        {
+          "q": 4,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+          "status": "timeout",
+          "seconds": 32.021614932920784,
+          "operators": {
+            "Limit": 1,
+            "Append": 1,
+            "Aggregate": 6,
+            "Sort": 8,
+            "Hash Join": 6,
+            "Foreign Scan": 9,
+            "Hash": 6,
+            "Incremental Sort": 1,
+            "Merge Join": 4,
+            "Nested Loop": 1,
+            "CTE Scan": 6,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 9,
+            "range": 6726,
+            "whole": 18,
+            "bytes": 121489150
+          }
+        },
+        {
+          "q": 4,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+          "status": "timeout",
+          "seconds": 32.03100522002205,
+          "operators": {
+            "Limit": 1,
+            "Append": 1,
+            "Aggregate": 6,
+            "Sort": 8,
+            "Hash Join": 6,
+            "Foreign Scan": 9,
+            "Hash": 6,
+            "Incremental Sort": 1,
+            "Merge Join": 4,
+            "Nested Loop": 1,
+            "CTE Scan": 6,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 9,
+            "range": 6726,
+            "whole": 18,
+            "bytes": 121489150
+          }
+        },
+        {
+          "q": 99,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "3e2c1106f9429851af9eb920c4f33a4e9ba9aceb62de76f031546292dfb8906d",
+          "status": "timeout",
+          "seconds": 32.03499870491214,
+          "operators": {
+            "Limit": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 7,
+            "Hash": 4,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 3,
+            "Materialize": 1,
+            "CTE Scan": 2
+          },
+          "object": {
+            "head": 7,
+            "range": 747,
+            "whole": 14,
+            "bytes": 9344002
+          }
+        },
+        {
+          "q": 99,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "3e2c1106f9429851af9eb920c4f33a4e9ba9aceb62de76f031546292dfb8906d",
+          "status": "timeout",
+          "seconds": 32.03105475008488,
+          "operators": {
+            "Limit": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 7,
+            "Hash": 4,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 3,
+            "Materialize": 1,
+            "CTE Scan": 2
+          },
+          "object": {
+            "head": 7,
+            "range": 747,
+            "whole": 14,
+            "bytes": 9344002
+          }
+        },
+        {
+          "q": 95,
+          "arm": "scan_cost",
+          "pair": 0,
+          "sql_sha256": "884be07b6e6626952f8c03d5d4d59685098f199e3adb76a333592f9a022a4423",
+          "status": "ok",
+          "seconds": 1.6076095858588815,
+          "operators": {
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 2,
+            "Hash Join": 4,
+            "Foreign Scan": 7,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 22,
+            "range": 879,
+            "whole": 14,
+            "bytes": 20524529
+          },
+          "rows": 1,
+          "digest": "8a203518ee0e3bc7b4789c2fc19c8be0c53dce6f55f38e16127067e52e916df4",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 3,
+              "actual_rows": 1,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 16,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 6,
+              "actual_rows": 109760,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 107491
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 9,
+              "actual_rows": 100000,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 100000
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 144067,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 144067
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 6,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 6
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 20,
+              "actual_rows": 87184,
+              "actual_loops": 16,
+              "estimated_rows_per_loop": 5502
+            }
+          ]
+        },
+        {
+          "q": 95,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "884be07b6e6626952f8c03d5d4d59685098f199e3adb76a333592f9a022a4423",
+          "status": "ok",
+          "seconds": 1.5798709499649704,
+          "operators": {
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 2,
+            "Hash Join": 4,
+            "Foreign Scan": 7,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 22,
+            "range": 879,
+            "whole": 14,
+            "bytes": 20524529
+          },
+          "rows": 1,
+          "digest": "8a203518ee0e3bc7b4789c2fc19c8be0c53dce6f55f38e16127067e52e916df4",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 3,
+              "actual_rows": 1,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "actual_rows": 16,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 6,
+              "actual_rows": 109760,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 107491
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 9,
+              "actual_rows": 100000,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 100000
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 144067,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 144067
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 31,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 31
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 6,
+              "actual_loops": 1,
+              "estimated_rows_per_loop": 6
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 20,
+              "actual_rows": 87184,
+              "actual_loops": 16,
+              "estimated_rows_per_loop": 5502
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "profile": "q98-high-stats",
+      "stats_target": 1000,
+      "statement_cap_seconds": 60,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "21d0e1485c1ec517b55f094a28dc389d6eafb218a901f2a48bb3f5551ac613e5",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 60,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          98
+        ]
+      },
+      "samples": [
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.3895384520292282,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": 0,
+              "inner_node": 18,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 208766.28237500007,
+              "estimated_startup_cost": 107902.83750000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 8,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.525,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 61
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 1,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.3889239670243114,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": 0,
+              "inner_node": 18,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 208766.28237500007,
+              "estimated_startup_cost": 107902.83750000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 8,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.525,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 61
+            }
+          ]
+        },
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 2,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.428838409949094,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": 0,
+              "inner_node": 18,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 208766.28237500007,
+              "estimated_startup_cost": 107902.83750000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 8,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.525,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 61
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "profile": "reanalyze-default",
+      "stats_target": 100,
+      "statement_cap_seconds": 120,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 120,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          98
+        ]
+      },
+      "samples": [
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 72.20501857902855,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 3,
+            "Foreign Scan": 6,
+            "Materialize": 1,
+            "Hash Join": 2,
+            "Hash": 2
+          },
+          "object": {
+            "head": 4078,
+            "range": 33807,
+            "whole": 12,
+            "bytes": 164588878
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": "inner",
+              "inner_node": 6,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 205120.6994950969,
+              "estimated_startup_cost": 17149.3875,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 5,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030.375,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1215
+            },
+            {
+              "kind": "material",
+              "node": 6,
+              "outer_node": 7,
+              "actual_rows": 307200,
+              "actual_loops": 1200,
+              "estimated_total_cost": 200072.1019950969,
+              "estimated_startup_cost": 17149.3875,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 7,
+              "join_type": "semi",
+              "inner_node": 17,
+              "outer_node": 8,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_total_cost": 200072.0969950969,
+              "estimated_startup_cost": 17149.3875,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "nested_loop",
+              "node": 8,
+              "join_type": "inner",
+              "inner_node": 16,
+              "outer_node": 9,
+              "actual_rows": 256,
+              "actual_loops": 1,
+              "estimated_total_cost": 109785.77750000001,
+              "estimated_startup_cost": 17149.3875,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 9,
+              "join_type": "anti",
+              "inner_node": 14,
+              "outer_node": 10,
+              "actual_rows": 3818,
+              "actual_loops": 1,
+              "estimated_total_cost": 109775.6275,
+              "estimated_startup_cost": 17149.3875,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.575,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 63
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 16,
+              "actual_rows": 15272,
+              "actual_loops": 3818,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 91865604,
+              "actual_loops": 256,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            }
+          ]
+        }
+      ],
+      "analyze_seconds_by_table": {
+        "call_center": 0.027555,
+        "catalog_page": 0.044444,
+        "catalog_returns": 0.835704,
+        "catalog_sales": 1.130208,
+        "customer": 0.415079,
+        "customer_address": 0.247629,
+        "customer_demographics": 0.15205,
+        "date_dim": 0.40525,
+        "household_demographics": 0.018805,
+        "income_band": 0.010732,
+        "inventory": 0.071823,
+        "item": 0.20576,
+        "promotion": 0.022909,
+        "reason": 0.010924,
+        "ship_mode": 0.012293,
+        "store": 0.025159,
+        "store_returns": 0.673309,
+        "store_sales": 0.821985,
+        "time_dim": 0.246791,
+        "warehouse": 0.034515,
+        "web_page": 0.027571,
+        "web_returns": 0.56829,
+        "web_sales": 1.141061,
+        "web_site": 0.02535
+      }
+    },
+    {
+      "profile": "reanalyze-high",
+      "stats_target": 1000,
+      "statement_cap_seconds": 120,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 120,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          98
+        ]
+      },
+      "samples": [
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.3513239559251815,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": "inner",
+              "inner_node": 18,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 208767.21625,
+              "estimated_startup_cost": 107902.83750000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 8,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.525,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 61
+            }
+          ]
+        }
+      ],
+      "analyze_seconds_by_table": {
+        "call_center": 0.027397,
+        "catalog_page": 0.043447,
+        "catalog_returns": 1.719619,
+        "catalog_sales": 12.131643,
+        "customer": 0.760984,
+        "customer_address": 0.35923,
+        "customer_demographics": 1.615147,
+        "date_dim": 0.61424,
+        "household_demographics": 0.018988,
+        "income_band": 0.010755,
+        "inventory": 0.739935,
+        "item": 0.217103,
+        "promotion": 0.023989,
+        "reason": 0.010867,
+        "ship_mode": 0.012335,
+        "store": 0.02458,
+        "store_returns": 2.717347,
+        "store_sales": 8.10732,
+        "time_dim": 0.227161,
+        "warehouse": 0.017664,
+        "web_page": 0.017118,
+        "web_returns": 0.789978,
+        "web_sales": 8.420615,
+        "web_site": 0.025519
+      }
+    },
+    {
+      "profile": "reanalyze-facts",
+      "stats_target": 1000,
+      "statement_cap_seconds": 120,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 120,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          98
+        ]
+      },
+      "samples": [
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.6194259061012417,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": "inner",
+              "inner_node": 18,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 208710.65775000007,
+              "estimated_startup_cost": 107904.64500000003,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 8,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030.125,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1205
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.375,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 55
+            }
+          ]
+        }
+      ],
+      "higher_statistics_target_tables": [
+        "web_sales",
+        "web_returns"
+      ],
+      "analyze_seconds_by_table": {
+        "call_center": 0.027119,
+        "catalog_page": 0.043249,
+        "catalog_returns": 0.839017,
+        "catalog_sales": 1.135778,
+        "customer": 0.439837,
+        "customer_address": 0.25399,
+        "customer_demographics": 0.157079,
+        "date_dim": 0.407553,
+        "household_demographics": 0.018626,
+        "income_band": 0.011172,
+        "inventory": 0.072684,
+        "item": 0.22634,
+        "promotion": 0.022461,
+        "reason": 0.011061,
+        "ship_mode": 0.011848,
+        "store": 0.024653,
+        "store_returns": 0.668234,
+        "store_sales": 0.763769,
+        "time_dim": 0.186811,
+        "warehouse": 0.016902,
+        "web_page": 0.016707,
+        "web_returns": 0.802558,
+        "web_sales": 17.238266,
+        "web_site": 0.032698
+      }
+    },
+    {
+      "profile": "reanalyze-high-repeat",
+      "stats_target": 1000,
+      "statement_cap_seconds": 120,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 120,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          98
+        ]
+      },
+      "samples": [
+        {
+          "q": 98,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+          "status": "ok",
+          "seconds": 1.5555270209442824,
+          "operators": {
+            "Limit": 1,
+            "Sort": 2,
+            "Aggregate": 1,
+            "Nested Loop": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Materialize": 1
+          },
+          "object": {
+            "head": 6,
+            "range": 944,
+            "whole": 12,
+            "bytes": 13009967
+          },
+          "rows": 1,
+          "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+          "notable_nodes": [
+            {
+              "kind": "nested_loop",
+              "node": 4,
+              "join_type": "inner",
+              "inner_node": 18,
+              "outer_node": 5,
+              "actual_rows": 8,
+              "actual_loops": 1,
+              "estimated_total_cost": 208766.298625,
+              "estimated_startup_cost": 107902.83750000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 8,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 11,
+              "actual_rows": 719384,
+              "actual_loops": 1,
+              "estimated_total_cost": 89914.6,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 719384
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1200,
+              "actual_loops": 1,
+              "estimated_total_cost": 5030,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1200
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 4,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 4
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 17,
+              "actual_rows": 71654,
+              "actual_loops": 1,
+              "estimated_total_cost": 8951.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 71654
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 19,
+              "actual_rows": 61,
+              "actual_loops": 1,
+              "estimated_total_cost": 7301.525,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 61
+            }
+          ]
+        }
+      ],
+      "analyze_seconds_by_table": {
+        "call_center": 0.029218,
+        "catalog_page": 0.049645,
+        "catalog_returns": 1.787176,
+        "catalog_sales": 12.847535,
+        "customer": 0.829376,
+        "customer_address": 0.375054,
+        "customer_demographics": 1.79435,
+        "date_dim": 0.705148,
+        "household_demographics": 0.02115,
+        "income_band": 0.013859,
+        "inventory": 0.785751,
+        "item": 0.242687,
+        "promotion": 0.025315,
+        "reason": 0.011549,
+        "ship_mode": 0.013146,
+        "store": 0.026713,
+        "store_returns": 2.87474,
+        "store_sales": 8.658304,
+        "time_dim": 0.242077,
+        "warehouse": 0.020808,
+        "web_page": 0.020779,
+        "web_returns": 0.858289,
+        "web_sales": 9.685524,
+        "web_site": 0.031785
+      }
+    },
+    {
+      "profile": "q28-small-stats-change",
+      "stats_target": 1000,
+      "statement_cap_seconds": 32,
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 32,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          28
+        ]
+      },
+      "samples": [
+        {
+          "q": 28,
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "status": "timeout",
+          "seconds": 32.002321884036064,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Foreign Scan": 8,
+            "Hash": 3
+          },
+          "object": {
+            "head": 17,
+            "range": 27434,
+            "whole": 16,
+            "bytes": 362923306
+          }
+        },
+        {
+          "q": 28,
+          "arm": "no_nest",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "status": "ok",
+          "seconds": 4.665978820063174,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "notable_nodes": [
+            {
+              "kind": "hash_join",
+              "node": 3,
+              "join_type": "inner",
+              "inner_node": 23,
+              "outer_node": 4,
+              "actual_rows": 1,
+              "actual_loops": 1,
+              "estimated_total_cost": 618022.8412499998,
+              "estimated_startup_cost": 247147.17625000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 4,
+              "join_type": "inner",
+              "inner_node": 21,
+              "outer_node": 5,
+              "actual_rows": 1,
+              "actual_loops": 1,
+              "estimated_total_cost": 615547.8274999999,
+              "estimated_startup_cost": 244672.17625000002,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 5,
+              "join_type": "inner",
+              "inner_node": 10,
+              "outer_node": 6,
+              "actual_rows": 1,
+              "actual_loops": 1,
+              "estimated_total_cost": 615537.36375,
+              "estimated_startup_cost": 244661.72625000004,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 7,
+              "actual_rows": 2880404,
+              "actual_loops": 1,
+              "estimated_total_cost": 360050.1,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 2880404
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 9,
+              "actual_rows": 30,
+              "actual_loops": 1,
+              "estimated_total_cost": 7300.75,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 30
+            },
+            {
+              "kind": "hash_build",
+              "node": 10,
+              "outer_node": 11,
+              "actual_rows": 7,
+              "actual_loops": 1,
+              "estimated_total_cost": 237360.58375000005,
+              "estimated_startup_cost": 237360.58375000005,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "hash_join",
+              "node": 11,
+              "join_type": "inner",
+              "inner_node": 16,
+              "outer_node": 12,
+              "actual_rows": 7,
+              "actual_loops": 1,
+              "estimated_total_cost": 237360.58375000005,
+              "estimated_startup_cost": 51692.551250000004,
+              "estimated_rows_per_loop": 1
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 13,
+              "actual_rows": 1441548,
+              "actual_loops": 1,
+              "estimated_total_cost": 180188.7,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 1441548
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 15,
+              "actual_rows": 214,
+              "actual_loops": 1,
+              "estimated_total_cost": 7305.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 214
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 18,
+              "actual_rows": 287867,
+              "actual_loops": 1,
+              "estimated_total_cost": 35976.675,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 287867
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 20,
+              "actual_rows": 214,
+              "actual_loops": 1,
+              "estimated_total_cost": 7305.35,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 214
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 22,
+              "actual_rows": 12,
+              "actual_loops": 1,
+              "estimated_total_cost": 10.3,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 12
+            },
+            {
+              "kind": "foreign_scan",
+              "node": 24,
+              "actual_rows": 18000,
+              "actual_loops": 1,
+              "estimated_total_cost": 2250,
+              "estimated_startup_cost": 0,
+              "estimated_rows_per_loop": 18000
+            }
+          ]
+        }
+      ],
+      "higher_statistics_target_tables": [
+        "date_dim",
+        "store_returns",
+        "store_sales",
+        "catalog_sales"
+      ],
+      "analyze_seconds_by_table": {
+        "call_center": 0.027499,
+        "catalog_page": 0.04237,
+        "catalog_returns": 0.837797,
+        "catalog_sales": 20.980039,
+        "customer": 0.528589,
+        "customer_address": 0.353852,
+        "customer_demographics": 0.189276,
+        "date_dim": 0.709491,
+        "household_demographics": 0.025557,
+        "income_band": 0.014199,
+        "inventory": 0.089494,
+        "item": 0.279492,
+        "promotion": 0.029242,
+        "reason": 0.01514,
+        "ship_mode": 0.016381,
+        "store": 0.032745,
+        "store_returns": 3.147307,
+        "store_sales": 8.250821,
+        "time_dim": 0.204305,
+        "warehouse": 0.01835,
+        "web_page": 0.017608,
+        "web_returns": 0.552539,
+        "web_sales": 1.090291,
+        "web_site": 0.024852
+      }
+    }
+  ]
+}
