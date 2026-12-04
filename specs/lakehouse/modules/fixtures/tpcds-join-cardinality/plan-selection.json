@@ -1,0 +1,2091 @@
+{
+  "scope": "signed SF1 loopback fixture from the hotspot archive; concurrently replayed in isolated PostgreSQL clusters; caps per identity; holdout orders alternate within each cluster",
+  "baseline": "lakehouse-dev source 38188a1718e plus optional #152 execution telemetry; no #152 costing change",
+  "explanations": {
+    "off": "Ordinary PostgreSQL planning",
+    "date_truth": "Replace eligible inner joinrel row estimates for date-dimension/fact edges only",
+    "composite_truth": "Use exact joinrel counts for connected subsets containing a composite edge",
+    "oracle": "Use exact row counts for every provided connected subset",
+    "no_nest": "Diagnostic discouraging nested loops; ordinary row estimates"
+  },
+  "census": {
+    "98": {
+      "off": {
+        "nodes": 18,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "date_truth": {
+        "nodes": 18,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "composite_truth": {
+        "nodes": 18,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "oracle": {
+        "nodes": 18,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "no_nest": {
+        "nodes": 20,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      }
+    },
+    "95": {
+      "off": {
+        "nodes": 21,
+        "nested_loops": 2,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "date_truth": {
+        "nodes": 21,
+        "nested_loops": 2,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "composite_truth": {
+        "nodes": 21,
+        "nested_loops": 2,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "oracle": {
+        "nodes": 21,
+        "nested_loops": 2,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "no_nest": {
+        "nodes": 22,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      }
+    },
+    "54": {
+      "off": {
+        "nodes": 14,
+        "nested_loops": 2,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "date_truth": {
+        "nodes": 14,
+        "nested_loops": 2,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "composite_truth": {
+        "nodes": 16,
+        "nested_loops": 1,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "oracle": {
+        "nodes": 16,
+        "nested_loops": 1,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "no_nest": {
+        "nodes": 16,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      }
+    },
+    "18": {
+      "off": {
+        "nodes": 22,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "date_truth": {
+        "nodes": 21,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "composite_truth": {
+        "nodes": 23,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "oracle": {
+        "nodes": 25,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "no_nest": {
+        "nodes": 25,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      }
+    },
+    "68": {
+      "off": {
+        "nodes": 61,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "date_truth": {
+        "nodes": 61,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "composite_truth": {
+        "nodes": 61,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "oracle": {
+        "nodes": 61,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "no_nest": {
+        "nodes": 65,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      }
+    },
+    "28": {
+      "off": {
+        "nodes": 21,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "date_truth": {
+        "nodes": 22,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "composite_truth": {
+        "nodes": 23,
+        "nested_loops": 4,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "oracle": {
+        "nodes": 24,
+        "nested_loops": 3,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      },
+      "no_nest": {
+        "nodes": 25,
+        "nested_loops": 0,
+        "regular_subplans": 0,
+        "aggregate_pullup_filters": []
+      }
+    }
+  },
+  "joinrel_actual_counts": {
+    "28": {
+      "catalog_sales,d3": {
+        "rows": 149466,
+        "types": [
+          "date"
+        ]
+      },
+      "catalog_sales,store_returns": {
+        "rows": 265,
+        "types": [
+          "composite"
+        ]
+      },
+      "d1,store_sales": {
+        "rows": 25646,
+        "types": [
+          "date"
+        ]
+      },
+      "d2,store_returns": {
+        "rows": 25829,
+        "types": [
+          "date"
+        ]
+      },
+      "item,store_sales": {
+        "rows": 2880404,
+        "types": [
+          "dimension"
+        ]
+      },
+      "store,store_sales": {
+        "rows": 2750943,
+        "types": [
+          "dimension"
+        ]
+      },
+      "store_returns,store_sales": {
+        "rows": 209417,
+        "types": [
+          "composite"
+        ]
+      },
+      "catalog_sales,d2,store_returns": {
+        "rows": 28,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d3,store_returns": {
+        "rows": 31,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,store_returns,store_sales": {
+        "rows": 210,
+        "types": [
+          "composite"
+        ]
+      },
+      "d1,item,store_sales": {
+        "rows": 25646,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store,store_sales": {
+        "rows": 25027,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store_returns,store_sales": {
+        "rows": 1931,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "d2,store_returns,store_sales": {
+        "rows": 19015,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "item,store,store_sales": {
+        "rows": 2750943,
+        "types": [
+          "dimension"
+        ]
+      },
+      "item,store_returns,store_sales": {
+        "rows": 209417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "store,store_returns,store_sales": {
+        "rows": 204417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d2,d3,store_returns": {
+        "rows": 7,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d2,store_returns,store_sales": {
+        "rows": 17,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d3,store_returns,store_sales": {
+        "rows": 27,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,item,store_returns,store_sales": {
+        "rows": 210,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "catalog_sales,store,store_returns,store_sales": {
+        "rows": 204,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "d1,d2,store_returns,store_sales": {
+        "rows": 1904,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "d1,item,store,store_sales": {
+        "rows": 25027,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,item,store_returns,store_sales": {
+        "rows": 1931,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store,store_returns,store_sales": {
+        "rows": 1909,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,item,store_returns,store_sales": {
+        "rows": 19015,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,store,store_returns,store_sales": {
+        "rows": 18553,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "item,store,store_returns,store_sales": {
+        "rows": 204417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d1,d3,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d1,item,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,store,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d2,item,store_returns,store_sales": {
+        "rows": 17,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,store,store_returns,store_sales": {
+        "rows": 17,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d3,item,store_returns,store_sales": {
+        "rows": 27,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d3,store,store_returns,store_sales": {
+        "rows": 26,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,item,store,store_returns,store_sales": {
+        "rows": 204,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "d1,d2,item,store_returns,store_sales": {
+        "rows": 1904,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,d2,store,store_returns,store_sales": {
+        "rows": 1883,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,item,store,store_returns,store_sales": {
+        "rows": 1909,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,item,store,store_returns,store_sales": {
+        "rows": 18553,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d1,d2,item,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,store,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d3,item,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d3,store,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,item,store,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,item,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,store,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,item,store,store_returns,store_sales": {
+        "rows": 17,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d3,item,store,store_returns,store_sales": {
+        "rows": 26,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,d2,item,store,store_returns,store_sales": {
+        "rows": 1883,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,item,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,store,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,item,store,store_returns,store_sales": {
+        "rows": 3,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d3,item,store,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,item,store,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,item,store,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      }
+    },
+    "18": {
+      "catalog_sales,d3": {
+        "rows": 159915,
+        "types": [
+          "date"
+        ]
+      },
+      "catalog_sales,store_returns": {
+        "rows": 265,
+        "types": [
+          "composite"
+        ]
+      },
+      "d1,store_sales": {
+        "rows": 80075,
+        "types": [
+          "date"
+        ]
+      },
+      "d2,store_returns": {
+        "rows": 40624,
+        "types": [
+          "date"
+        ]
+      },
+      "item,store_sales": {
+        "rows": 2880404,
+        "types": [
+          "dimension"
+        ]
+      },
+      "store,store_sales": {
+        "rows": 2750943,
+        "types": [
+          "dimension"
+        ]
+      },
+      "store_returns,store_sales": {
+        "rows": 209417,
+        "types": [
+          "composite"
+        ]
+      },
+      "catalog_sales,d2,store_returns": {
+        "rows": 43,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d3,store_returns": {
+        "rows": 34,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,store_returns,store_sales": {
+        "rows": 210,
+        "types": [
+          "composite"
+        ]
+      },
+      "d1,item,store_sales": {
+        "rows": 80075,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store,store_sales": {
+        "rows": 78181,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store_returns,store_sales": {
+        "rows": 5926,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "d2,store_returns,store_sales": {
+        "rows": 30129,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "item,store,store_sales": {
+        "rows": 2750943,
+        "types": [
+          "dimension"
+        ]
+      },
+      "item,store_returns,store_sales": {
+        "rows": 209417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "store,store_returns,store_sales": {
+        "rows": 204417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,store_returns,store_sales": {
+        "rows": 9,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d2,d3,store_returns": {
+        "rows": 8,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d2,store_returns,store_sales": {
+        "rows": 36,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d3,store_returns,store_sales": {
+        "rows": 22,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,item,store_returns,store_sales": {
+        "rows": 210,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "catalog_sales,store,store_returns,store_sales": {
+        "rows": 204,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "d1,d2,store_returns,store_sales": {
+        "rows": 5832,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "d1,item,store,store_sales": {
+        "rows": 78181,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,item,store_returns,store_sales": {
+        "rows": 5926,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store,store_returns,store_sales": {
+        "rows": 5841,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,item,store_returns,store_sales": {
+        "rows": 30129,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,store,store_returns,store_sales": {
+        "rows": 29426,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "item,store,store_returns,store_sales": {
+        "rows": 204417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,store_returns,store_sales": {
+        "rows": 8,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d1,d3,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d1,item,store_returns,store_sales": {
+        "rows": 9,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,store,store_returns,store_sales": {
+        "rows": 9,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d2,item,store_returns,store_sales": {
+        "rows": 36,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,store,store_returns,store_sales": {
+        "rows": 36,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d3,item,store_returns,store_sales": {
+        "rows": 22,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d3,store,store_returns,store_sales": {
+        "rows": 21,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,item,store,store_returns,store_sales": {
+        "rows": 204,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "d1,d2,item,store_returns,store_sales": {
+        "rows": 5832,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,d2,store,store_returns,store_sales": {
+        "rows": 5747,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,item,store,store_returns,store_sales": {
+        "rows": 5841,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,item,store,store_returns,store_sales": {
+        "rows": 29426,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,store_returns,store_sales": {
+        "rows": 0,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "catalog_sales,d1,d2,item,store_returns,store_sales": {
+        "rows": 8,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,store,store_returns,store_sales": {
+        "rows": 8,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d3,item,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d3,store,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,item,store,store_returns,store_sales": {
+        "rows": 9,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,item,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,store,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,item,store,store_returns,store_sales": {
+        "rows": 36,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d3,item,store,store_returns,store_sales": {
+        "rows": 21,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,d2,item,store,store_returns,store_sales": {
+        "rows": 5747,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,item,store_returns,store_sales": {
+        "rows": 0,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,store,store_returns,store_sales": {
+        "rows": 0,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,item,store,store_returns,store_sales": {
+        "rows": 8,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d3,item,store,store_returns,store_sales": {
+        "rows": 1,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d2,d3,item,store,store_returns,store_sales": {
+        "rows": 6,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "catalog_sales,d1,d2,d3,item,store,store_returns,store_sales": {
+        "rows": 0,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      }
+    },
+    "54": {
+      "d1,store_sales": {
+        "rows": 2750554,
+        "types": [
+          "date"
+        ]
+      },
+      "d2,store_returns": {
+        "rows": 2802,
+        "types": [
+          "date"
+        ]
+      },
+      "store,store_sales": {
+        "rows": 2750943,
+        "types": [
+          "dimension"
+        ]
+      },
+      "store_returns,store_sales": {
+        "rows": 209417,
+        "types": [
+          "composite"
+        ]
+      },
+      "d1,store,store_sales": {
+        "rows": 2686024,
+        "types": [
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,store_returns,store_sales": {
+        "rows": 204446,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "d2,store_returns,store_sales": {
+        "rows": 2068,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "store,store_returns,store_sales": {
+        "rows": 204417,
+        "types": [
+          "composite",
+          "dimension"
+        ]
+      },
+      "d1,d2,store_returns,store_sales": {
+        "rows": 2016,
+        "types": [
+          "composite",
+          "date"
+        ]
+      },
+      "d1,store,store_returns,store_sales": {
+        "rows": 201943,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d2,store,store_returns,store_sales": {
+        "rows": 2023,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      },
+      "d1,d2,store,store_returns,store_sales": {
+        "rows": 1994,
+        "types": [
+          "composite",
+          "date",
+          "dimension"
+        ]
+      }
+    },
+    "68": {
+      "catalog_returns,catalog_sales": {
+        "rows": 144067,
+        "types": [
+          "composite"
+        ]
+      }
+    }
+  },
+  "runs": {
+    "18": {
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 40,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          18
+        ]
+      },
+      "samples": [
+        {
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 18.317451121052727,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 1,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 13,
+            "range": 19300,
+            "whole": 16,
+            "bytes": 188442065
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 8
+        },
+        {
+          "arm": "composite_truth",
+          "pair": 0,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 3.7223932908382267,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 2,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "joinrel_overrides": 52,
+          "object": {
+            "head": 6,
+            "range": 3284,
+            "whole": 16,
+            "bytes": 36207220
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "oracle",
+          "pair": 0,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 3.509745341958478,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "joinrel_overrides": 61,
+          "object": {
+            "head": 8,
+            "range": 3309,
+            "whole": 16,
+            "bytes": 37330537
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "no_nest",
+          "pair": 0,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 3.4382639820687473,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 8,
+            "range": 3309,
+            "whole": 16,
+            "bytes": 37330537
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "no_nest",
+          "pair": 1,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 3.4108045320026577,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 8,
+            "range": 3309,
+            "whole": 16,
+            "bytes": 37330537
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "oracle",
+          "pair": 1,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 3.4369136500172317,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "joinrel_overrides": 61,
+          "object": {
+            "head": 8,
+            "range": 3309,
+            "whole": 16,
+            "bytes": 37330537
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "composite_truth",
+          "pair": 1,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 3.534536300925538,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 2,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "joinrel_overrides": 52,
+          "object": {
+            "head": 6,
+            "range": 3284,
+            "whole": 16,
+            "bytes": 36207220
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "off",
+          "pair": 1,
+          "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+          "executed_sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+          "status": "ok",
+          "seconds": 18.345548884011805,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 1,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 13,
+            "range": 19300,
+            "whole": 16,
+            "bytes": 188442065
+          },
+          "rows": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rescan_calls": 8
+        }
+      ]
+    },
+    "28": {
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 40,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          28
+        ]
+      },
+      "samples": [
+        {
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "timeout",
+          "seconds": 40.002292543882504,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Foreign Scan": 8,
+            "Hash": 3
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 23,
+            "range": 36824,
+            "whole": 16,
+            "bytes": 486425283
+          }
+        },
+        {
+          "arm": "date_truth",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "timeout",
+          "seconds": 39.99351523513906,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 3,
+            "Hash Join": 4,
+            "Foreign Scan": 8,
+            "Hash": 4
+          },
+          "joinrel_overrides": 3,
+          "object": {
+            "head": 23,
+            "range": 37324,
+            "whole": 16,
+            "bytes": 492910750
+          }
+        },
+        {
+          "arm": "composite_truth",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "ok",
+          "seconds": 4.387459678109735,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 2,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "joinrel_overrides": 52,
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "rescan_calls": 2
+        },
+        {
+          "arm": "oracle",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "ok",
+          "seconds": 4.4307390549220145,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 3,
+            "Foreign Scan": 8,
+            "Materialize": 2,
+            "Hash Join": 4,
+            "Hash": 4
+          },
+          "joinrel_overrides": 61,
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "rescan_calls": 1
+        },
+        {
+          "arm": "no_nest",
+          "pair": 0,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "ok",
+          "seconds": 4.279860393842682,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "no_nest",
+          "pair": 1,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "ok",
+          "seconds": 4.283546955091879,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 7,
+            "Foreign Scan": 8,
+            "Hash": 7
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "oracle",
+          "pair": 1,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "ok",
+          "seconds": 4.438051432836801,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 3,
+            "Foreign Scan": 8,
+            "Materialize": 2,
+            "Hash Join": 4,
+            "Hash": 4
+          },
+          "joinrel_overrides": 61,
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "rescan_calls": 1
+        },
+        {
+          "arm": "composite_truth",
+          "pair": 1,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "ok",
+          "seconds": 4.356973035028204,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Foreign Scan": 8,
+            "Materialize": 2,
+            "Hash Join": 3,
+            "Hash": 3
+          },
+          "joinrel_overrides": 52,
+          "object": {
+            "head": 8,
+            "range": 3667,
+            "whole": 16,
+            "bytes": 57100543
+          },
+          "rows": 1,
+          "digest": "eceecdbd52b688ea81c0f7f8a60aaef5606b72b3993849798251b8dafeb56d1f",
+          "rescan_calls": 2
+        },
+        {
+          "arm": "date_truth",
+          "pair": 1,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "timeout",
+          "seconds": 39.98833103105426,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 3,
+            "Hash Join": 4,
+            "Foreign Scan": 8,
+            "Hash": 4
+          },
+          "joinrel_overrides": 3,
+          "object": {
+            "head": 23,
+            "range": 37474,
+            "whole": 16,
+            "bytes": 494848394
+          }
+        },
+        {
+          "arm": "off",
+          "pair": 1,
+          "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+          "executed_sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+          "status": "timeout",
+          "seconds": 39.994249045150355,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 4,
+            "Hash Join": 3,
+            "Foreign Scan": 8,
+            "Hash": 3
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 24,
+            "range": 37763,
+            "whole": 16,
+            "bytes": 499018512
+          }
+        }
+      ]
+    },
+    "54": {
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 30,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          54
+        ]
+      },
+      "samples": [
+        {
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "timeout",
+          "seconds": 30.000944269122556,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 2,
+            "Hash Join": 2,
+            "Foreign Scan": 5,
+            "Hash": 2
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 1656,
+            "range": 23250,
+            "whole": 10,
+            "bytes": 372669911
+          }
+        },
+        {
+          "arm": "date_truth",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "timeout",
+          "seconds": 29.99866250390187,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 2,
+            "Hash Join": 2,
+            "Foreign Scan": 5,
+            "Hash": 2
+          },
+          "joinrel_overrides": 2,
+          "object": {
+            "head": 1434,
+            "range": 20155,
+            "whole": 10,
+            "bytes": 323211033
+          }
+        },
+        {
+          "arm": "composite_truth",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "ok",
+          "seconds": 2.1871577168349177,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 1,
+            "Hash Join": 3,
+            "Foreign Scan": 5,
+            "Hash": 3,
+            "Materialize": 1
+          },
+          "joinrel_overrides": 8,
+          "object": {
+            "head": 5,
+            "range": 2128,
+            "whole": 10,
+            "bytes": 23969144
+          },
+          "rows": 6,
+          "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "oracle",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "ok",
+          "seconds": 2.1933495830744505,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 1,
+            "Hash Join": 3,
+            "Foreign Scan": 5,
+            "Hash": 3,
+            "Materialize": 1
+          },
+          "joinrel_overrides": 12,
+          "object": {
+            "head": 5,
+            "range": 2128,
+            "whole": 10,
+            "bytes": 23969144
+          },
+          "rows": 6,
+          "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "no_nest",
+          "pair": 0,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "ok",
+          "seconds": 2.1798286188859493,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 5,
+            "Hash": 4
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 5,
+            "range": 2128,
+            "whole": 10,
+            "bytes": 23969144
+          },
+          "rows": 6,
+          "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "no_nest",
+          "pair": 1,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "ok",
+          "seconds": 2.1732605318538845,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Hash Join": 4,
+            "Foreign Scan": 5,
+            "Hash": 4
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 5,
+            "range": 2128,
+            "whole": 10,
+            "bytes": 23969144
+          },
+          "rows": 6,
+          "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "oracle",
+          "pair": 1,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "ok",
+          "seconds": 2.167847679927945,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 1,
+            "Hash Join": 3,
+            "Foreign Scan": 5,
+            "Hash": 3,
+            "Materialize": 1
+          },
+          "joinrel_overrides": 12,
+          "object": {
+            "head": 5,
+            "range": 2128,
+            "whole": 10,
+            "bytes": 23969144
+          },
+          "rows": 6,
+          "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "composite_truth",
+          "pair": 1,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "ok",
+          "seconds": 2.1787201850675046,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 1,
+            "Hash Join": 3,
+            "Foreign Scan": 5,
+            "Hash": 3,
+            "Materialize": 1
+          },
+          "joinrel_overrides": 8,
+          "object": {
+            "head": 5,
+            "range": 2128,
+            "whole": 10,
+            "bytes": 23969144
+          },
+          "rows": 6,
+          "digest": "ded593880b414efc00765793a15451fab9429d2190db31f367e4eac403dbae15",
+          "rescan_calls": 0
+        },
+        {
+          "arm": "date_truth",
+          "pair": 1,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "timeout",
+          "seconds": 29.99051351286471,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 2,
+            "Hash Join": 2,
+            "Foreign Scan": 5,
+            "Hash": 2
+          },
+          "joinrel_overrides": 2,
+          "object": {
+            "head": 1698,
+            "range": 23828,
+            "whole": 10,
+            "bytes": 382033649
+          }
+        },
+        {
+          "arm": "off",
+          "pair": 1,
+          "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+          "executed_sql_sha256": "67dd478accc9b66b58b9d0375927a039067d1615f4a5db589afaced1cc3afd64",
+          "status": "timeout",
+          "seconds": 29.998753492021933,
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Sort": 1,
+            "Nested Loop": 2,
+            "Hash Join": 2,
+            "Foreign Scan": 5,
+            "Hash": 2
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 1692,
+            "range": 23749,
+            "whole": 10,
+            "bytes": 380805295
+          }
+        }
+      ]
+    },
+    "68": {
+      "identity": {
+        "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+        "module_sha256": "8344741931507039cf0d013837393a5fa846f06bb5aa36ed0e3a0500422bea42",
+        "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+        "duckdb": "1.4.4",
+        "cap_seconds": 30,
+        "pg_work_mem": "64MB",
+        "duck_memory_limit": "512MB",
+        "row_group_target": 16384,
+        "queries": [
+          68
+        ]
+      },
+      "samples": [
+        {
+          "arm": "off",
+          "pair": 0,
+          "sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+          "executed_sql_sha256": "69668999eb9a1ac89c591724a5fd645e4b487cc8eb321b3f0a1140c00d1eb43e",
+          "status": "ok",
+          "seconds": 17.922231047879905,
+          "operators": {
+            "Incremental Sort": 1,
+            "Aggregate": 2,
+            "Sort": 2,
+            "Hash Join": 17,
+            "Foreign Scan": 19,
+            "Hash": 17,
+            "Nested Loop": 2,
+            "Subquery Scan": 1,
+            "CTE Scan": 2
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 106,
+            "range": 7619,
+            "whole": 38,
+            "bytes": 105249643
+          },
+          "rows": 23,
+          "digest": "6a635c91a2b657dc1429798a6d9dff580ce77bf7b30d70f922466dc87ce8f2ef",
+          "rescan_calls": 88
+        },
+        {
+          "arm": "oracle",
+          "pair": 0,
+          "sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+          "executed_sql_sha256": "69668999eb9a1ac89c591724a5fd645e4b487cc8eb321b3f0a1140c00d1eb43e",
+          "status": "ok",
+          "seconds": 17.524638721020892,
+          "operators": {
+            "Incremental Sort": 1,
+            "Aggregate": 2,
+            "Sort": 1,
+            "Hash Join": 14,
+            "Foreign Scan": 19,
+            "Hash": 14,
+            "Nested Loop": 5,
+            "Subquery Scan": 1,
+            "CTE Scan": 2
+          },
+          "joinrel_overrides": 1,
+          "object": {
+            "head": 367,
+            "range": 14492,
+            "whole": 38,
+            "bytes": 208009954
+          },
+          "rows": 23,
+          "digest": "6a635c91a2b657dc1429798a6d9dff580ce77bf7b30d70f922466dc87ce8f2ef",
+          "rescan_calls": 352
+        },
+        {
+          "arm": "no_nest",
+          "pair": 0,
+          "sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+          "executed_sql_sha256": "69668999eb9a1ac89c591724a5fd645e4b487cc8eb321b3f0a1140c00d1eb43e",
+          "status": "ok",
+          "seconds": 9.88178125792183,
+          "operators": {
+            "Sort": 3,
+            "Aggregate": 2,
+            "Hash Join": 19,
+            "Foreign Scan": 19,
+            "Hash": 19,
+            "Subquery Scan": 1,
+            "CTE Scan": 2
+          },
+          "joinrel_overrides": 0,
+          "object": {
+            "head": 19,
+            "range": 7358,
+            "whole": 38,
+            "bytes": 105190483
+          },
+          "rows": 23,
+          "digest": "6a635c91a2b657dc1429798a6d9dff580ce77bf7b30d70f922466dc87ce8f2ef",
+          "rescan_calls": 0
+        }
+      ]
+    }
+  }
+}
