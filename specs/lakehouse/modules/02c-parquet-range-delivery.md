@@ -237,6 +237,27 @@ this work package.
    from body sizing. Require its own red test and its own early-stop and
    byte proof. Seek agreement on a revised threshold before promoting.
 
+The six-column SF1 full scan provides a separate wide control. A pinned
+footer census reconciled both engines to the same unique Parquet byte
+coverage across eight single-row-group files. Earlier PostgreSQL budgeted
+samples took 278 Parquet ranges and DuckDB took 48, including footer ranges.
+No interspan gap fit the 16 KiB allowance. The thin projected footprint did
+not qualify for a whole-group fetch. A zero-gap replay with a 512 KiB
+per-request cap modeled 65 data requests under full consumption. These
+are layout results. A live reader still needs to preserve the first-pull
+prefix and prove continuation before filling retained slots. Qualify the
+wide refill at fixed projection and memory separately from the q9 target.
+
+The continuation refill reduced total object calls from 290 to 226 on SF1
+and from 2,630 to 2,045 on SF10. Median completion time was 16.461 to
+14.764 seconds and 158.845 to 140.416 seconds, respectively, over three
+alternating pairs per scale. Each scale matched exact results and unique
+Parquet coverage. Response bytes held at 20,553,194 on SF1 and
+231,939,706 on SF10. The six-column LIMIT retained its exact object
+request sequence. The tests qualified signed range cancellation, retry,
+and the existing retained-window cap. The server defaults remain opt-in.
+[Matched qualification receipt](fixtures/parquet-budgeted-continuation.json)
+
 **Produces.** Wire receipt, exact trace, a selected bounded policy or an
 explicit unresolved floor. **Stop.** No setting passes by transferring
 work into whole-object GETs, broader projection or redundant reads.

@@ -14,7 +14,13 @@ projections or ambiguous chunk extents and caps retained growth-window
 payloads at 4 MiB per open file. Projected chunks bound every grown read.
 Legacy header buffers, exact page reads, temporary decode buffers, retained
 output batches and simultaneous readers have separate resource requirements.
-The adapter records the requested mode for qualification. [Wide projection
+In a single-group scan without a reader predicate or deletes, the wide
+`budgeted` path can fill an existing slot in one request on a header miss
+after the second physical pull begins. The request stays inside its own
+projected chunk. The header stream sees only its ordinary small prefix,
+and an obsolete window is released before a refill. The first pull and
+byte validation follow the ordinary path. The adapter records the requested
+mode for qualification. [Wide projection
 and cost evidence](08e-iceberg-join-tiles.md#opt-in-budgeted-read-windows)
 
 A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
@@ -120,10 +126,22 @@ requests and 2,224,720 bytes at the disabled baseline. At the same
 request count, 16 KiB / 90% fetched 24,600 additional bytes. The 32 KiB /
 90% arm had the same traffic as 32 KiB / 95%.
 
-Use 32 KiB / 95% as the dense-layout canary. Retain the built-in disabled
-defaults for deployment. The live workload did not establish request or
-latency gains. Stock PG19 passed the same object geometry, cancellation,
-held cursor, prepared execution, and reload checks. The local managed
+Use 16 KiB / 95% as the starting opt-in canary. Set
+`lakehouse.parquet_range_gap_bytes` to `16384`,
+`lakehouse.parquet_whole_group_threshold_bps` to `9500`, and
+`lakehouse.read_coalescing` to `on` for the canary session.
+DuckDB v1.4.4 uses a 16 KiB merge gap and prefetches a whole row group
+above 95% projected compressed-byte coverage on its unfiltered prefetch
+path. These values align the comparison. Anvai Lake also requires
+observed continuation, range admission, and its memory and extra-byte
+limits. [DuckDB merge gap](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/thrift_tools.hpp#L36-L48) ·
+[DuckDB coverage threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43) ·
+[DuckDB prefetch decision](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1239-L1258)
+
+Retain the built-in disabled defaults for deployment. Keep 32 KiB / 95%
+as a wider-gap comparison arm. The live workload did not establish
+request or latency gains. Stock PG19 passed the same object geometry,
+cancellation, held cursor, prepared execution, and reload checks. The local managed
 published arm kept the additional staged row and cut 27 range GETs to 13
 with identical body bytes on the controlled fixture. Workload coverage for
 choosing a deployment default remains open.
@@ -134,7 +152,7 @@ choosing a deployment default remains open.
 The ds3 pass measured the twenty completed historical SF1 baseline
 statements with the highest equal-weight combined latency and GET/HEAD
 rank, using the repository TPC-DS SQL on the pinned SF10 inputs with the
-32 KiB / 95% canary. This frozen cohort is separate from a fresh full-SF10
+32 KiB / 95% arm. This frozen cohort is separate from a fresh full-SF10
 ranking. Two statements completed under a 45-second per-query cap and
 18 were censored. Censored request and byte counts are lower bounds.
 Fourteen statements had only single-group files in their input

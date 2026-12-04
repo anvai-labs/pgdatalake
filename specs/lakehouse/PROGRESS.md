@@ -19,8 +19,15 @@ with L2 conditional on its residuals. [Owners and gates](modules/README.md#reade
 The opt-in continued row-group reader passed the ds3 fixture matrix and
 kept exact results on the Garage/Lakekeeper SF1 canaries. The pinned
 live queries used the same requests and bytes across the matrix. Keep
-the disabled defaults and use 32 KiB / 95% for the next dense-layout
-canary. [Coverage policy and receipts](modules/02e-read-window-policy.md#initial-ds3-qualification)
+the disabled defaults. Start the next dense-layout canary at 16 KiB / 95%
+and retain 32 KiB / 95% as a comparison. [Coverage policy and receipts](modules/02e-read-window-policy.md#initial-ds3-qualification)
+
+The opt-in wide continuation refill passed the single-group wire fixture
+and three pinned pairs each on SF1 and SF10. It reduced full-scan object
+calls by 22% at both scales with identical response bytes, exact results
+and the same LIMIT request sequence. The stock PG19 install and setting
+rollback passed. Broader workload coverage and hosted CI remain open.
+[Wide continuation qualification](modules/02c-parquet-range-delivery.md#r2-reduce-the-request-floor-within-the-byte-budget)
 
 ### Reader performance and host qualification status
 
