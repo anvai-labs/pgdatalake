@@ -39,6 +39,28 @@ Nested Loop
 
 Each of the eight foreign scans ran once. Two dimension scans recorded a rescan callback and each opened one file. The three fact scans recorded zero such callbacks. The candidate returned the same typed one-row result as the SF10 hash control and used precisely the same 139 HEADs, 15,432 range reads, 31 whole reads and 405,975,384 bytes. It finished in 191.95 s versus 207.20 s for the earlier hash control. Each ran once. The evidence confirms that ordinary planning can produce one-pass remote access while retaining nested loops. The comparison gives no reliable latency winner, and the capped ordinary SF10 arm gives no completed cost comparison. No production estimator supplied these counts. [Candidate, sensitivity arms and control events](fixtures/tpcds-join-cardinality/scale-plan-replay.zip)
 
+## Opt-in budgeted read windows
+
+On the signed SF1 and SF10 pinned store-sales scans, AUTO and `budgeted`
+returned identical typed results, opened the same files and examined the
+same row groups for a six-leaf projection. Their `LIMIT 1` controls had
+identical request counts by operation and identical body bytes. The
+recorder observed zero LIST calls and zero whole Parquet GETs.
+
+| Pinned scan | Range GETs, AUTO → budgeted | HEADs / other GETs per arm | Body MB, AUTO → budgeted | Elapsed, AUTO → budgeted |
+|---|---:|---:|---:|---:|
+| SF1 | 1,267 → 279 | 8 / 3 | 22.18 → 20.55 | 19.49 → 6.63 s |
+| SF10 | 12,530 → 2,555 | 73 / 2 | 247.23 → 231.94 | 173.90 → 57.79 s |
+
+These are one paired signed LAN observation per scale. Exact decoder demand
+can exceed the growth-window cap, so the largest requested range does not
+measure retained window memory. The release default is `off`. The
+runner reproduces the two scans through an isolated PostgreSQL cluster on
+the same authorized pins, with cache and parallel file opens disabled.
+[Signed observations](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json) ·
+[Replay script](../../../scripts/perf/budgeted_window_replay.py) ·
+[Read-window policy](02e-read-window-policy.md#deterministic-auto-mode)
+
 ## Candidate mapping
 
 Use a small set of executable alternatives for each eligible subproblem. A join tree can contain several of them. Treat the ordered, disjoint file assignment as the tile boundary. Estimate and prune once against a given qualified inventory before forming the surviving work. A key batch that overlaps earlier files must not silently duplicate a remote scan.

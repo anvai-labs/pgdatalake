@@ -234,6 +234,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{"off", PG_DATALAKE_WINDOW_OFF, false},
 		{"on", PG_DATALAKE_WINDOW_ON, false},
 		{"auto", PG_DATALAKE_WINDOW_AUTO, false},
+		{"budgeted", PG_DATALAKE_WINDOW_BUDGETED, false},
 		{"0", PG_DATALAKE_WINDOW_OFF, true},
 		{"of", PG_DATALAKE_WINDOW_OFF, true},
 		{"f", PG_DATALAKE_WINDOW_OFF, true},

@@ -456,7 +456,10 @@ count_foreign_scan_walker(PlanState *node, void *context)
 									 node->plan->plan_rows, scan->rescan_calls, queue.waves, queue.peak_wave_files,
 									 queue.lookahead_started, queue.lookahead_reused, queue.lookahead_deferred,
 									 queue.lookahead_discarded, queue.lookahead_buffered,
-									 fixed, variable, nullable, scan->window_mode == PG_DATALAKE_WINDOW_AUTO ? "auto" : scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
+									 fixed, variable, nullable,
+									 scan->window_mode == PG_DATALAKE_WINDOW_BUDGETED ? "budgeted" :
+									 scan->window_mode == PG_DATALAKE_WINDOW_AUTO ? "auto" :
+									 scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
 									 scan->parallel_ranges ? "true" : "false", scan->cache_enabled ? "true" : "false",
 									 scan->join_pruning_enabled ? "true" : "false", scan->rowgroup_pruning_enabled ? "true" : "false",
 									 scan->read_coalescing ? "true" : "false", scan->opened_manifest_bytes, scan->task_count, scan->files_opened, scan->join_files_skipped,

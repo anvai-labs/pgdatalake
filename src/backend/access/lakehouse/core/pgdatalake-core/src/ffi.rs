@@ -119,6 +119,7 @@ static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
 pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
 pub const PG_DATALAKE_WINDOW_ON: i32 = 1;
 pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
+pub const PG_DATALAKE_WINDOW_BUDGETED: i32 = 3;
 
 // Backend-local GUC, snapshotted once for each PostgreSQL scan.
 static READ_WINDOW_GROWTH: std::sync::atomic::AtomicI32 =
@@ -128,6 +129,7 @@ fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
     match code {
         PG_DATALAKE_WINDOW_ON => ReadWindowGrowth::On,
         PG_DATALAKE_WINDOW_AUTO => ReadWindowGrowth::Auto,
+        PG_DATALAKE_WINDOW_BUDGETED => ReadWindowGrowth::Budgeted,
         _ => ReadWindowGrowth::Off,
     }
 }
@@ -3001,7 +3003,8 @@ mod tests {
         assert_eq!(read_window_growth_mode(0), ReadWindowGrowth::Off);
         assert_eq!(read_window_growth_mode(1), ReadWindowGrowth::On);
         assert_eq!(read_window_growth_mode(2), ReadWindowGrowth::Auto);
-        for unknown in [-1, 3, i32::MAX] {
+        assert_eq!(read_window_growth_mode(3), ReadWindowGrowth::Budgeted);
+        for unknown in [-1, 4, i32::MAX] {
             assert_eq!(read_window_growth_mode(unknown), ReadWindowGrowth::Off);
         }
     }
