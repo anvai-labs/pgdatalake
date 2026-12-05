@@ -157,8 +157,12 @@ fixture. Supply a v1 pinned oracle containing the shipped SQL digest, an
 independent numeric result digest, and the bindings of both `reason` and
 `store_sales`. The runner uses libpq connection settings, checks the SQL
 types and bindings, executes six cache/coalescing/growth configurations in
-one backend and rolls back. `--check-banked-sf1` selects the exact pins and
-counts in the archived receipt. Omit it for a different layout.
+one backend and rolls back. If group-range settings exist, configure
+`lakehouse.parquet_range_gap_bytes=0` and
+`lakehouse.parquet_whole_group_threshold_bps=10000` for that fixture
+before connecting. The read-only runner verifies those settings.
+`--check-banked-sf1` selects the exact pins and counts in the archived
+receipt. Omit it for a different layout.
 
 ```sh
 python3 scripts/perf/check_q9_ranges.py --fixture-schema "$FIXTURE_SCHEMA" \

@@ -117,7 +117,7 @@ fn column_stat_slot(
     map.entry(id).or_default()
 }
 
-static READ_GROUP_GAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static READ_GROUP_GAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(16 * 1024);
 static READ_GROUP_THRESHOLD: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(GROUP_PREFETCH_OFF);
 

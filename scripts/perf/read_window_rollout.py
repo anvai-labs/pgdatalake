@@ -38,6 +38,8 @@ SESSION_SETTINGS = {
     "lakehouse.telemetry_storage_attempts": "on",
     "lakehouse.cache_enabled": "off",
     "lakehouse.read_coalescing": "off",
+    "lakehouse.parquet_range_gap_bytes": 0,
+    "lakehouse.parquet_whole_group_threshold_bps": 10000,
     "lakehouse.file_open_concurrency": 1,
     "lakehouse.parallel_small_ranges": "off",
     "lakehouse.join_key_pruning": "off",

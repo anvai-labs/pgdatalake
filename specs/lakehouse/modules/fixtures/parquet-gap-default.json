@@ -1,0 +1,787 @@
+{
+  "source_parent": "e3004cdf57f9152e9223e04a5e12e241e98ae9ab",
+  "module_sha256": {
+    "control": "55a7b1bce43716307ce4d6be54455ddd5281564ff0153fb26a062008bd2d379d",
+    "candidate": "387b743cc450db737215d93ab3464e83eaf77075970bec75f71fb8d86fb5ba21"
+  },
+  "candidate_source_sha256": {
+    "src/backend/access/lakehouse/fdw_plan.c": "ada4ae60f67476e44c0d7a129c2eb0e4855aceaacda09d291131ae077b915bd0",
+    "src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs": "0bbc865a42eb82e0b5cb4a618ea789e458080e0384cf87abe4ad6a884acd7d33",
+    "src/test/lakehouse/fixtures/fdw-count-check.py": "9abad0d13a2f5c31c348ad77c9f06c968e916b2bd81a2408950c9fb032c9e0db"
+  },
+  "benchmark_runner_sha256": {
+    "matrix.py": "d8720adb3064feb89f6d8148c93fe045477d07442eae525f73ca26e4e9cd3066",
+    "qualify.sh": "2ef8f31226ff72375677a04af8377e3d34ed05172572cdb34e98cfebf5621cf2",
+    "report.py": "a1ec48e1250777e1de821daa1f73d047d1e7f73e72e97f47ed1feb57cb2f7967"
+  },
+  "scope": "Matched fork PostgreSQL 20devel and Lakekeeper/Garage. The synthetic fixture uses a signed loopback recorder. Cache disabled, work_mem=4MB, one in-flight object request, whole-group reads disabled. Control and candidate use compiled defaults; 32 KiB is an explicit override. Full-wide timings are one pair per scale. Estimated S3 Standard GET/HEAD tariff only.",
+  "gap_controls": {
+    "continued_group_bytes": 1048576,
+    "maximum_group_extra_bytes": 65536,
+    "later_file_touching_pair_bytes": 2097152
+  },
+  "verification": {
+    "stock_pg19_default_and_rollback": "passed",
+    "rust_passed": 312,
+    "rust_ignored": 1,
+    "pg_regress_passed": 13
+  },
+  "cases": {
+    "fixture": {
+      "pins": {
+        "dense": {
+          "snapshot_id": "9007199254740951",
+          "uuid": "18464184-e450-481a-80a6-b0fd23d4b8f4",
+          "rows": 6144,
+          "data_files": 1,
+          "table": "ns.dense"
+        }
+      },
+      "queries": {
+        "dense": "SELECT count(*),sum(octet_length(a)),sum(octet_length(b)) FROM dense",
+        "early": "SELECT octet_length(a),octet_length(b) FROM dense LIMIT 1"
+      },
+      "digests": {
+        "early": "4da3d9f890a910ddb6d8fb733308f9f3ff96fa453b69990543ecdaf2a62853f9",
+        "dense": "46f6f2d2523462dbaaa2ed8608c33021708c11f51d8ebd90cc6bef7cebbd9303"
+      },
+      "samples": {
+        "early": {
+          "gap0": [
+            {
+              "seconds": 0.06366733554750681,
+              "pid": 207973,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            },
+            {
+              "seconds": 0.06245401315391064,
+              "pid": 207979,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            },
+            {
+              "seconds": 0.05434568878263235,
+              "pid": 207985,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 0.06251449324190617,
+              "pid": 213903,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            },
+            {
+              "seconds": 0.054347422905266285,
+              "pid": 213926,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            },
+            {
+              "seconds": 0.05445963982492685,
+              "pid": 213933,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            }
+          ],
+          "gap32": [
+            {
+              "seconds": 0.06590927951037884,
+              "pid": 213911,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            },
+            {
+              "seconds": 0.0542776919901371,
+              "pid": 213919,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            },
+            {
+              "seconds": 0.0540076419711113,
+              "pid": 213957,
+              "range_get": 7,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 10,
+              "object_response_bytes": 881136,
+              "parquet_range_bytes": 877439,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.004
+            }
+          ]
+        },
+        "dense": {
+          "gap0": [
+            {
+              "seconds": 0.07653988059610128,
+              "pid": 207991,
+              "range_get": 15,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 18,
+              "object_response_bytes": 2224720,
+              "parquet_range_bytes": 2221023,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0072
+            },
+            {
+              "seconds": 0.07419391255825758,
+              "pid": 207997,
+              "range_get": 15,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 18,
+              "object_response_bytes": 2224720,
+              "parquet_range_bytes": 2221023,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0072
+            },
+            {
+              "seconds": 0.0742117203772068,
+              "pid": 208003,
+              "range_get": 15,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 18,
+              "object_response_bytes": 2224720,
+              "parquet_range_bytes": 2221023,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0072
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 0.07395452912896872,
+              "pid": 213966,
+              "range_get": 12,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 15,
+              "object_response_bytes": 2237032,
+              "parquet_range_bytes": 2233335,
+              "coalesced_gets": 1,
+              "coalesced_body_bytes": 888904,
+              "s3_std_request_dollars_per_1000": 0.006
+            },
+            {
+              "seconds": 0.07422947231680155,
+              "pid": 214003,
+              "range_get": 12,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 15,
+              "object_response_bytes": 2237032,
+              "parquet_range_bytes": 2233335,
+              "coalesced_gets": 1,
+              "coalesced_body_bytes": 888904,
+              "s3_std_request_dollars_per_1000": 0.006
+            },
+            {
+              "seconds": 0.07074950356036425,
+              "pid": 214009,
+              "range_get": 12,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 15,
+              "object_response_bytes": 2237032,
+              "parquet_range_bytes": 2233335,
+              "coalesced_gets": 1,
+              "coalesced_body_bytes": 888904,
+              "s3_std_request_dollars_per_1000": 0.006
+            }
+          ],
+          "gap32": [
+            {
+              "seconds": 0.07013795152306557,
+              "pid": 213972,
+              "range_get": 9,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 12,
+              "object_response_bytes": 2261632,
+              "parquet_range_bytes": 2257935,
+              "coalesced_gets": 2,
+              "coalesced_body_bytes": 1380496,
+              "s3_std_request_dollars_per_1000": 0.0048
+            },
+            {
+              "seconds": 0.07018068060278893,
+              "pid": 213989,
+              "range_get": 9,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 12,
+              "object_response_bytes": 2261632,
+              "parquet_range_bytes": 2257935,
+              "coalesced_gets": 2,
+              "coalesced_body_bytes": 1380496,
+              "s3_std_request_dollars_per_1000": 0.0048
+            },
+            {
+              "seconds": 0.06678013503551483,
+              "pid": 214015,
+              "range_get": 9,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 12,
+              "object_response_bytes": 2261632,
+              "parquet_range_bytes": 2257935,
+              "coalesced_gets": 2,
+              "coalesced_body_bytes": 1380496,
+              "s3_std_request_dollars_per_1000": 0.0048
+            }
+          ]
+        }
+      },
+      "extra_parquet_coverage_bytes": {
+        "early": {
+          "gap0": 0,
+          "gap16": 0,
+          "gap32": 0
+        },
+        "dense": {
+          "gap0": 0,
+          "gap16": 12312,
+          "gap32": 36912
+        }
+      }
+    },
+    "demographics": {
+      "pins": {
+        "customer_demographics": {
+          "snapshot_id": "7804384206197382274",
+          "uuid": "01a1f6c8-ae0c-72f2-ae67-cb17927e626d",
+          "rows": 1920800,
+          "data_files": 2,
+          "table": "tpcds.customer_demographics"
+        }
+      },
+      "queries": {
+        "demographics_early": "SELECT cd_gender, cd_dep_college_count FROM customer_demographics LIMIT 1",
+        "demographics": "SELECT count(*), sum(octet_length(cd_gender)), sum(cd_dep_college_count) FROM customer_demographics"
+      },
+      "digests": {
+        "demographics_early": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+        "demographics": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193"
+      },
+      "samples": {
+        "demographics_early": {
+          "gap0": [
+            {
+              "seconds": 0.16694313287734985,
+              "pid": 208125,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            },
+            {
+              "seconds": 0.1502736657857895,
+              "pid": 208150,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            },
+            {
+              "seconds": 0.15436451509594917,
+              "pid": 208156,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 0.15819942392408848,
+              "pid": 214066,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            },
+            {
+              "seconds": 0.15086259227246046,
+              "pid": 214104,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            },
+            {
+              "seconds": 0.15027426183223724,
+              "pid": 214110,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            }
+          ],
+          "gap32": [
+            {
+              "seconds": 0.15760149620473385,
+              "pid": 214073,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            },
+            {
+              "seconds": 0.17012271657586098,
+              "pid": 214098,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            },
+            {
+              "seconds": 0.15360241383314133,
+              "pid": 214116,
+              "range_get": 5,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 8,
+              "object_response_bytes": 22597,
+              "parquet_range_bytes": 14863,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0032
+            }
+          ]
+        },
+        "demographics": {
+          "gap0": [
+            {
+              "seconds": 1.622089152224362,
+              "pid": 208163,
+              "range_get": 13,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 17,
+              "object_response_bytes": 42865,
+              "parquet_range_bytes": 35131,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0068
+            },
+            {
+              "seconds": 1.5312059400603175,
+              "pid": 208370,
+              "range_get": 13,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 17,
+              "object_response_bytes": 42865,
+              "parquet_range_bytes": 35131,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0068
+            },
+            {
+              "seconds": 1.5430611576884985,
+              "pid": 208415,
+              "range_get": 13,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 17,
+              "object_response_bytes": 42865,
+              "parquet_range_bytes": 35131,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0068
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 1.5312103042379022,
+              "pid": 214141,
+              "range_get": 13,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 17,
+              "object_response_bytes": 42865,
+              "parquet_range_bytes": 35131,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0068
+            },
+            {
+              "seconds": 1.5828828858211637,
+              "pid": 214241,
+              "range_get": 13,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 17,
+              "object_response_bytes": 42865,
+              "parquet_range_bytes": 35131,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0068
+            },
+            {
+              "seconds": 1.6388050243258476,
+              "pid": 214307,
+              "range_get": 13,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 17,
+              "object_response_bytes": 42865,
+              "parquet_range_bytes": 35131,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0068
+            }
+          ],
+          "gap32": [
+            {
+              "seconds": 1.4986842339858413,
+              "pid": 214188,
+              "range_get": 12,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 16,
+              "object_response_bytes": 65821,
+              "parquet_range_bytes": 58087,
+              "coalesced_gets": 1,
+              "coalesced_body_bytes": 31022,
+              "s3_std_request_dollars_per_1000": 0.0064
+            },
+            {
+              "seconds": 1.650864101946354,
+              "pid": 214213,
+              "range_get": 12,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 16,
+              "object_response_bytes": 65821,
+              "parquet_range_bytes": 58087,
+              "coalesced_gets": 1,
+              "coalesced_body_bytes": 31022,
+              "s3_std_request_dollars_per_1000": 0.0064
+            },
+            {
+              "seconds": 1.5790715776383877,
+              "pid": 214352,
+              "range_get": 12,
+              "head": 2,
+              "whole_get": 2,
+              "total_requests": 16,
+              "object_response_bytes": 65821,
+              "parquet_range_bytes": 58087,
+              "coalesced_gets": 1,
+              "coalesced_body_bytes": 31022,
+              "s3_std_request_dollars_per_1000": 0.0064
+            }
+          ]
+        }
+      },
+      "extra_parquet_coverage_bytes": {
+        "demographics_early": {
+          "gap0": 0,
+          "gap16": 0,
+          "gap32": 0
+        },
+        "demographics": {
+          "gap0": 0,
+          "gap16": 0,
+          "gap32": 22956
+        }
+      }
+    },
+    "wide-sf10": {
+      "pins": {
+        "store_sales": {
+          "snapshot_id": "4463670873295696396",
+          "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7",
+          "rows": 28800991,
+          "data_files": 73,
+          "table": "tpcds.store_sales"
+        }
+      },
+      "queries": {
+        "limit6": "SELECT ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_net_profit FROM store_sales LIMIT 1",
+        "wide": "SELECT CAST(SUM(CAST(ss_sold_date_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_sold_date_sk,CAST(SUM(CAST(ss_item_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_item_sk,CAST(SUM(CAST(ss_customer_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_customer_sk,CAST(SUM(CAST(ss_store_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_store_sk,CAST(SUM(CAST(ss_ticket_number AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_ticket_number,CAST(SUM(CAST(ss_net_profit AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_net_profit FROM store_sales"
+      },
+      "digests": {
+        "limit6": "e4756f849bfdd4c86da3eeb888678c341fbf1c8e09c41e5d5e1c61d59e9c1f57",
+        "wide": "9ec5dd13e709a7018972a17045e9363e1b7c50a24a1a547c8403e7ba04139151"
+      },
+      "samples": {
+        "limit6": {
+          "gap0": [
+            {
+              "seconds": 0.4207776403054595,
+              "pid": 208502,
+              "range_get": 20,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 23,
+              "object_response_bytes": 1346224,
+              "parquet_range_bytes": 1293796,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0092
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 0.4136399207636714,
+              "pid": 214406,
+              "range_get": 20,
+              "head": 1,
+              "whole_get": 2,
+              "total_requests": 23,
+              "object_response_bytes": 1346224,
+              "parquet_range_bytes": 1293796,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0092
+            }
+          ]
+        },
+        "wide": {
+          "gap0": [
+            {
+              "seconds": 138.85995770432055,
+              "pid": 208529,
+              "range_get": 1326,
+              "head": 73,
+              "whole_get": 2,
+              "total_requests": 1401,
+              "object_response_bytes": 231800705,
+              "parquet_range_bytes": 231748277,
+              "coalesced_gets": 72,
+              "coalesced_body_bytes": 97031917,
+              "s3_std_request_dollars_per_1000": 0.5604
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 139.23112540878356,
+              "pid": 214412,
+              "range_get": 1326,
+              "head": 73,
+              "whole_get": 2,
+              "total_requests": 1401,
+              "object_response_bytes": 231800705,
+              "parquet_range_bytes": 231748277,
+              "coalesced_gets": 72,
+              "coalesced_body_bytes": 97031917,
+              "s3_std_request_dollars_per_1000": 0.5604
+            }
+          ]
+        }
+      },
+      "extra_parquet_coverage_bytes": {
+        "limit6": {
+          "gap0": 0,
+          "gap16": 0
+        },
+        "wide": {
+          "gap0": 0,
+          "gap16": 0
+        }
+      }
+    },
+    "wide-sf1": {
+      "pins": {
+        "store_sales": {
+          "snapshot_id": "7550140865775105066",
+          "uuid": "01a20b45-63f8-7509-b601-909afa2b48b1",
+          "rows": 2880404,
+          "data_files": 8,
+          "table": "tpcds_sf1.store_sales"
+        }
+      },
+      "queries": {
+        "limit6": "SELECT ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_net_profit FROM store_sales LIMIT 1",
+        "wide": "SELECT CAST(SUM(CAST(ss_sold_date_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_sold_date_sk,CAST(SUM(CAST(ss_item_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_item_sk,CAST(SUM(CAST(ss_customer_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_customer_sk,CAST(SUM(CAST(ss_store_sk AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_store_sk,CAST(SUM(CAST(ss_ticket_number AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_ticket_number,CAST(SUM(CAST(ss_net_profit AS DECIMAL(18,2))) AS DECIMAL(30,2)) AS ss_net_profit FROM store_sales"
+      },
+      "digests": {
+        "limit6": "e99be5644c8c9c0524b4e84ec968c04049980539d0ded08ed0b987fbae0d7231",
+        "wide": "9ae5c7dedccd51715b416bca9f45b8bba2c23383958f3eba5aaf57d6a989af85"
+      },
+      "samples": {
+        "limit6": {
+          "gap0": [
+            {
+              "seconds": 0.4136105701327324,
+              "pid": 212875,
+              "range_get": 20,
+              "head": 1,
+              "whole_get": 3,
+              "total_requests": 24,
+              "object_response_bytes": 955837,
+              "parquet_range_bytes": 937022,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0096
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 0.40153244975954294,
+              "pid": 218853,
+              "range_get": 20,
+              "head": 1,
+              "whole_get": 3,
+              "total_requests": 24,
+              "object_response_bytes": 955837,
+              "parquet_range_bytes": 937022,
+              "coalesced_gets": 0,
+              "coalesced_body_bytes": 0,
+              "s3_std_request_dollars_per_1000": 0.0096
+            }
+          ]
+        },
+        "wide": {
+          "gap0": [
+            {
+              "seconds": 14.447333519347012,
+              "pid": 212902,
+              "range_get": 153,
+              "head": 8,
+              "whole_get": 3,
+              "total_requests": 164,
+              "object_response_bytes": 20539905,
+              "parquet_range_bytes": 20521090,
+              "coalesced_gets": 7,
+              "coalesced_body_bytes": 6168324,
+              "s3_std_request_dollars_per_1000": 0.0656
+            }
+          ],
+          "gap16": [
+            {
+              "seconds": 12.92659253347665,
+              "pid": 218860,
+              "range_get": 153,
+              "head": 8,
+              "whole_get": 3,
+              "total_requests": 164,
+              "object_response_bytes": 20539905,
+              "parquet_range_bytes": 20521090,
+              "coalesced_gets": 7,
+              "coalesced_body_bytes": 6168324,
+              "s3_std_request_dollars_per_1000": 0.0656
+            }
+          ]
+        }
+      },
+      "extra_parquet_coverage_bytes": {
+        "limit6": {
+          "gap0": 0,
+          "gap16": 0
+        },
+        "wide": {
+          "gap0": 0,
+          "gap16": 0
+        }
+      }
+    }
+  }
+}
