@@ -326,25 +326,27 @@ def checked_parquet_ranges(requests):
 
 def check_window_growth_setting(db):
     setting = "lakehouse.read_window_growth"
+    gap = "lakehouse.parquet_range_gap_bytes"
     aliases = {"on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
                "off": ["0", "f", "fa", "fal", "fals", "false", "n", "no", "of"]}
     statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$",
-                  f"SHOW {setting}", "SHOW lakehouse.read_coalescing", "BEGIN",
+                  f"SHOW {setting}", "SHOW lakehouse.read_coalescing", f"SHOW {gap}", "BEGIN",
                   "SET LOCAL lakehouse.read_coalescing = off", "SHOW lakehouse.read_coalescing",
+                  f"SET LOCAL {gap} = 0", f"SHOW {gap}",
                   f"SET LOCAL {setting} = auto", f"SHOW {setting}"]
-    expected = ["budgeted", "on", "off", "auto"]
+    expected = ["budgeted", "on", "16384", "off", "0", "auto"]
     for canonical, values in aliases.items():
         for value in values:
             statements.extend([f"SET LOCAL {setting} = '{value}'", f"SHOW {setting}"])
             expected.append(canonical)
     statements.extend([f"SET LOCAL {setting} = auto", "ROLLBACK", f"SHOW {setting}",
-                       "SHOW lakehouse.read_coalescing",
+                       "SHOW lakehouse.read_coalescing", f"SHOW {gap}",
                        f"""DO $$ BEGIN
                            PERFORM set_config('{setting}', 'o', true);
                            RAISE EXCEPTION 'ambiguous read-window setting accepted';
                        EXCEPTION WHEN invalid_parameter_value THEN NULL; END $$"""])
     actual = sql(db, ";\n".join(statements) + ";").splitlines()
-    assert actual == expected + ["budgeted", "on"], actual
+    assert actual == expected + ["budgeted", "on", "16384"], actual
 
 
 def check_pruning_results(db):
@@ -449,6 +451,8 @@ def check_demand_window(db):
                     SET LOCAL lakehouse.read_window_growth = {mode};
                     SET LOCAL lakehouse.cache_enabled = off;
                     SET LOCAL lakehouse.read_coalescing = off;
+                    SET LOCAL lakehouse.parquet_range_gap_bytes = 0;
+                    SET LOCAL lakehouse.parquet_whole_group_threshold_bps = 10000;
                     {query};
                     ROLLBACK;
                 """)
@@ -513,6 +517,8 @@ def check_coalesced_range_parity(db, pin, expected, *, limits=False):
                         SET LOCAL lakehouse.transport_pool = off;
                         SET LOCAL lakehouse.cache_enabled = {cache};
                         SET LOCAL lakehouse.read_coalescing = {gate};
+                        SET LOCAL lakehouse.parquet_range_gap_bytes = 0;
+                        SET LOCAL lakehouse.parquet_whole_group_threshold_bps = 10000;
                         {query};
                         ROLLBACK;
                     """)

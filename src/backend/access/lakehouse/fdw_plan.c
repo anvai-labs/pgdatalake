@@ -208,7 +208,9 @@ assign_read_coalescing(bool enabled, void *extra)
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
 }
 
-static int	parquet_range_gap_bytes = 0;
+#define LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT (16 * 1024)
+
+static int	parquet_range_gap_bytes = LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT;
 static int	parquet_whole_group_threshold_bps = 10000;
 
 static void
@@ -316,7 +318,8 @@ lakehouse_fdw_plan_guc_init(void)
 							 NULL, assign_read_coalescing, NULL);
 	DefineCustomIntVariable("lakehouse.parquet_range_gap_bytes",
 							"Maximum extra bytes between demanded Parquet ranges in a continued row group.",
-							NULL, &parquet_range_gap_bytes, 0, 0, 64 * 1024,
+							NULL, &parquet_range_gap_bytes,
+							LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT, 0, 64 * 1024,
 							PGC_SUSET, 0, NULL, assign_parquet_range_gap, NULL);
 	DefineCustomIntVariable("lakehouse.parquet_whole_group_threshold_bps",
 							"Allow whole row-group reads above this compressed-byte coverage in basis points.",

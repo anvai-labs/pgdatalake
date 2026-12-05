@@ -29,14 +29,21 @@ and the same LIMIT request sequence. The stock PG19 install and setting
 rollback passed. Broader workload coverage and hosted CI remain open.
 [Wide continuation qualification](modules/02c-parquet-range-delivery.md#r2-reduce-the-request-floor-within-the-byte-budget)
 
-The rebuilt PostgreSQL packages default to budgeted growth and zero-gap
-coalescing. The 2 MiB later-file pair cut SF10 full-scan object calls
+The first default-on PostgreSQL build used budgeted growth and zero-gap
+coalescing. Its 2 MiB later-file pair cut SF10 full-scan object calls
 from 2,037 to 1,401 with slightly fewer response bytes and the same
 Parquet coverage. SF1 held 164 calls. First-row traces matched and no
 whole Parquet GET was used. An SF10 early stop saved six calls at the
 expense of 985,411 extra projected bytes. Broader workloads and service
 memory limits remain qualification work.
 [Matched default qualification](modules/02c-parquet-range-delivery.md#built-in-2-mib-default-qualification)
+
+The 16 KiB PostgreSQL gap default merged a 12,312-byte gap in a
+controlled continued-group fixture and saved three requests. On the
+pinned SF10 wide scan it preserved all 1,401 object calls, 231,800,705
+response bytes, and 97,031,917 bytes from the 2 MiB touching pairs.
+Whole-group fetch remains an explicit option. Growth-only controls pin
+zero gap. [Gap default qualification](modules/02e-read-window-policy.md#16-kib-default-on-top-of-2-mib-prefetch)
 
 Later-file zero-gap coalescing ran at width one. It saved 62 of 226 SF1
 object requests and 8 of 2,045 SF10 requests with identical result and

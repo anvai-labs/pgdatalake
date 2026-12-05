@@ -80,8 +80,11 @@ scan geometry and the chosen action in qualification receipts.
 [PostgreSQL setting scope](https://www.postgresql.org/docs/19/config-setting.html)
 
 The `lakehouse.parquet_range_gap_bytes` setting applies to decoder-demanded
-range unions, from 0 to 65,536 bytes with a default of 0. A positive value
-enables the continued group range action for eligible files. With a zero
+range unions, from 0 to 65,536 bytes. The PostgreSQL default is 16,384
+bytes. A positive value enables continued-group unions for eligible files.
+The continued-group reader allows at most 64 KiB of extra bytes per group
+and a 1 MiB retained delivery budget. The separate 2 MiB later-file
+touching-pair action admits a zero-byte gap. With a zero
 value, `lakehouse.read_coalescing` can opt into adjacent range unions. Both
 settings follow the same capture and override rules as the coverage
 threshold.
@@ -141,8 +144,8 @@ limits. [DuckDB merge gap](https://github.com/duckdb/duckdb/blob/v1.4.4/extensio
 [DuckDB coverage threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43) ·
 [DuckDB prefetch decision](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1239-L1258)
 
-Retain zero as the default gap and 10000 as the disabled whole-group
-threshold. Keep 32 KiB / 95% as a wider-gap comparison arm. The live workload did not establish
+This experiment used gap zero and threshold 10000 as its control. The
+32 KiB / 95% arm is the historical wider-gap comparison. The live workload did not establish
 request or latency gains. Stock PG19 passed the same object geometry,
 cancellation, held cursor, prepared execution, and reload checks. The local managed
 published arm kept the additional staged row and cut 27 range GETs to 13
@@ -171,9 +174,49 @@ used 16 object GET/HEAD calls and 65,821 bytes. The two 16 KiB arms used
 17 calls and 42,865 bytes, matching the disabled baseline. The exact
 aggregate result and early-stop I/O matched across all arms. The latency
 ranges overlapped. This establishes the gap boundary on a real SF10
-object. Positive gaps and whole-group reads remain opt-in until a dense
-layout in the intended production workload proves the tradeoff.
+object. This experiment preceded the 16 KiB default. Whole-group reads
+remain opt-in.
 [SF10 evidence and pin inventory](fixtures/parquet-group-policy-sf10.json)
+
+### 16 KiB default on top of 2 MiB prefetch
+
+The rebuilt fork compared the new PostgreSQL default with the exact
+`e3004cdf57f` zero-gap build on the same pins. Both used budgeted growth,
+2 MiB touching-pair prefetch, cache off and a whole-group threshold of
+10000. Synthetic and SF10 demographics have three samples per gap. The
+wide scans have one sample per build and scale. The 32 KiB setting was
+an explicit override in the two multi-group cases.
+
+| Workload | Gap | GET + HEAD | Object response bytes | Coalesced body bytes | Extra Parquet byte coverage vs zero | Seconds |
+|---|---:|---:|---:|---:|---:|---:|
+| Controlled multi-group | 0 | 18 | 2,224,720 | 0 | 0 | 0.074 |
+| Controlled multi-group | 16 KiB | 15 | 2,237,032 | 888,904 | 12,312 | 0.074 |
+| Controlled multi-group | 32 KiB | 12 | 2,261,632 | 1,380,496 | 36,912 | 0.070 |
+| SF10 demographics | 0 | 17 | 42,865 | 0 | 0 | 1.543 |
+| SF10 demographics | 16 KiB | 17 | 42,865 | 0 | 0 | 1.583 |
+| SF10 demographics | 32 KiB | 16 | 65,821 | 31,022 | 22,956 | 1.579 |
+| SF10 wide | 0 → 16 KiB | 1,401 | 231,800,705 | 97,031,917 | 0 | 138.860 → 139.231 |
+| SF1 wide | 0 → 16 KiB | 164 | 20,539,905 | 6,168,324 | 0 | 14.447 → 12.927 |
+
+The signed recorder confirmed equal typed results, identical first-row
+request sequences and zero whole Parquet GETs. The SF10 wide scan kept
+its exact byte coverage and all 72 touching-pair GETs. The 16 KiB default
+bridged one 12,312-byte gap in the controlled layout. The 32 KiB arm also
+bridged the 24,600-byte gap there and the 22,956-byte gap in SF10
+demographics. Coalesced body bytes include requested columns. Extra byte
+coverage counts only offsets outside the zero-gap union. The timing
+samples are descriptive.
+
+The rate of $0.0004 per 1,000 S3 Standard GETs and HEADs projects the
+wide SF10 scan at $0.5604 per 1,000 executions for either gap. On the
+controlled layout, the request-only estimate is $0.0072, $0.0060 and
+$0.0048 per 1,000 for the three gaps. Apply transfer charges separately.
+[Measured request and byte receipt](fixtures/parquet-gap-default.json) ·
+[AWS S3 pricing](https://aws.amazon.com/s3/pricing/)
+
+Growth-only comparison scripts pin both group settings. The existing
+read-only q9 receipt tool checks the effective fixture settings and
+refuses a positive gap or enabled whole-group mode before measuring.
 
 ## Shared decision and ownership
 
@@ -426,5 +469,6 @@ On 2026-12-04, the PostgreSQL packages changed their built-in growth
 default from `off` to `budgeted` and enabled zero-gap coalescing. The
 [bounded range contract](02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
 owns the 2 MiB later-file cap and exact retained payload charge. The
-whole-group action still requires a threshold below 10000. Positive gaps
-require an explicit gap setting.
+whole-group action still requires a threshold below 10000. This first
+rollout used zero as the default gap. The follow-up sets PostgreSQL to a
+16 KiB continued-group gap with 32 KiB reserved for comparison.
