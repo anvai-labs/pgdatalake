@@ -54,7 +54,9 @@ def run(command):
 
 
 def parse_imports(listing):
-    """Symbol -> image the linker bound it to, in `dyld_info -imports` output."""
+    """Symbol -> the images the linker bound it to, in `dyld_info -imports`
+    output. A set: a universal image lists every slice, and one slice may
+    bind what another leaves to the loader."""
     bound = {}
     for line in listing.splitlines():
         # "[ordinal]  _symbol[+0xaddend]  [weak-import]  (from image)". The
@@ -65,16 +67,24 @@ def parse_imports(listing):
         before, image = line.split("(from", 1)
         symbols = [part for part in before.split() if part.startswith("_")]
         if symbols:
-            bound[symbols[-1].split("+", 1)[0]] = image.strip().rstrip(")")
+            name = symbols[-1].split("+", 1)[0]
+            bound.setdefault(name, set()).add(image.strip().rstrip(")"))
     return bound
 
 
 def imports(module):
-    """Symbol -> image the linker bound it to."""
+    """Symbol -> the images the linker bound it to."""
     bound = parse_imports(run(["dyld_info", "-imports", str(module)]))
     if not bound:
         raise SystemExit(f"{module}: dyld_info listed no imports")
     return bound
+
+
+def misbound(bound, server_symbols):
+    """Server symbols bound to a library in any slice of the module."""
+    return sorted(name for name, images in bound.items()
+                  if name in server_symbols
+                  and any(image not in LOAD_TIME for image in images))
 
 
 def exports(server):
@@ -92,29 +102,44 @@ def exports(server):
 
 
 def self_test():
-    """Both listings dyld_info prints give the same bindings, an addend
-    included."""
+    """Every listing dyld_info prints parses to the bindings it names: both
+    link formats, a bind with an addend, an image name with a space, and each
+    slice of a universal image on its own."""
+    server = {"_hash_create", "_palloc", "_hash_search"}
     classic = ("_hash_create  (from libSystem)\n"
-               "         _palloc  [weak-import]  (from postgres)\n"
-               "         _lakehouse_own  (from libdyld.dylib)\n"
+               "         _palloc  [weak-import]  (from <main-executable>)\n"
+               "         _lakehouse_own  (from /opt/my lib/libdyld.dylib)\n"
                "         _hash_search  (from libSystem)\n")
-    chained = ("      0x0000  _hash_create  (from libSystem)\n"
-               "      0x0001  _palloc  [weak-import]  (from postgres)\n"
-               "      0x0002  _lakehouse_own  (from libdyld.dylib)\n"
-               # a bind with an addend: the symbol, then an offset
-               "      0x0003  _hash_search+0x100  (from libSystem)\n")
+    # an image linked with chained fixups prints the ordinal column first
+    chained = (f"      0x{number:04X}  {line}\n"
+               for number, line in enumerate(classic.splitlines()))
     listings = {
-        # an image with classic load commands
         "classic": "        -imports:\n" + classic,
-        # an image linked with chained fixups prints the ordinal column first
-        "chained fixups": "        -imports:\n" + chained,
+        "chained fixups": "        -imports:\n" + "".join(chained),
     }
-    expected = {"_hash_create": "libSystem", "_palloc": "postgres",
-                "_lakehouse_own": "libdyld.dylib", "_hash_search": "libSystem"}
+    expected = {"_hash_create": {"libSystem"}, "_palloc": {"<main-executable>"},
+                "_lakehouse_own": {"/opt/my lib/libdyld.dylib"},
+                "_hash_search": {"libSystem"}}
     for name, listing in listings.items():
         bound = parse_imports(listing)
-        if bound != expected:
-            raise SystemExit(f"self-test: a {name} listing parsed as {bound}")
+        wrong = misbound(bound, server)
+        if bound != expected or wrong != ["_hash_create", "_hash_search"]:
+            raise SystemExit(f"self-test: a {name} listing parsed as {bound}, "
+                             f"misbound {wrong}")
+    # a universal image lists each slice: one binds a name the other leaves
+    universal = ("/mod.bundle [x86_64]:\n    -imports:\n"
+                 "      _hash_create  (from libSystem)\n"
+                 "      _palloc  (from <flat-namespace>)\n"
+                 "/mod.bundle [arm64]:\n    -imports:\n"
+                 "      _hash_create  (from <this-image>)\n"
+                 "      _palloc  (from <flat-namespace>)\n")
+    bound = parse_imports(universal)
+    wrong = misbound(bound, server)
+    wanted = {"_hash_create": {"libSystem", "<this-image>"},
+              "_palloc": {"<flat-namespace>"}}
+    if bound != wanted or wrong != ["_hash_create"]:
+        raise SystemExit(f"self-test: a universal image parsed as {bound}, "
+                         f"misbound {wrong}")
     print("check_core_symbol_bindings: self-test OK")
     return 0
 
@@ -135,18 +160,20 @@ def main():
 
     bound = imports(args.module)
     server_symbols = exports(args.server)
-    misbound = sorted(name for name, image in bound.items()
-                      if image not in LOAD_TIME and name in server_symbols)
-    if misbound:
-        print(f"{args.module}: {len(misbound)} server symbol(s) are bound to a library "
+    wrong = misbound(bound, server_symbols)
+    if wrong:
+        print(f"{args.module}: {len(wrong)} server symbol(s) are bound to a library "
               "instead of being left for the server:", file=sys.stderr)
-        for name in misbound[:10]:
-            print(f"  {name}  (from {bound[name]})", file=sys.stderr)
+        for name in wrong[:10]:
+            libraries = ", ".join(sorted(image for image in bound[name]
+                                         if image not in LOAD_TIME))
+            print(f"  {name}  (from {libraries})", file=sys.stderr)
         print("Define each name in the module as a private forward to the server's "
               "function, as src/backend/access/lakehouse/server_symbols.c does.",
               file=sys.stderr)
         return 1
-    resolved = sum(1 for image in bound.values() if image in LOAD_TIME)
+    resolved = sum(1 for images in bound.values() for image in images
+                   if image in LOAD_TIME)
     print(f"{args.module.name}: {resolved} symbol(s) left to the loader, "
           "none of the server's bound to a library")
     return 0
