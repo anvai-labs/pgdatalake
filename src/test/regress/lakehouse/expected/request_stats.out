@@ -57,10 +57,9 @@ SELECT lakehouse.request_stats();
  {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
--- An operator diagnostic. This suite runs its files concurrently in one
--- database and one of them prints a relation OID, so this file creates no
--- catalog object: it checks PUBLIC, the role every other role is a member
--- of, and takes `version` as the control that the check is not vacuous.
+-- An operator diagnostic. The check asks about PUBLIC, the role every other
+-- role is a member of, so the file needs no role of its own in the database
+-- this suite shares. `version` is the control that the check is not vacuous.
 SELECT has_function_privilege('public', 'lakehouse.request_stats()', 'EXECUTE') AS public_may_read;
  public_may_read 
 -----------------
