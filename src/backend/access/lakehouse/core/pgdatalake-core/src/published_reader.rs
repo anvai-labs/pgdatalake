@@ -1,5 +1,7 @@
-//! Blocking Rust reader for enrolled Iceberg v2 and v3 snapshots. Each open establishes its
-//! own authority. Hosts supply their transport fields and evaluate residual predicates.
+//! Blocking Rust reader for enrolled Iceberg v2 and v3 snapshots. Each scan establishes its
+//! own authority, and the first read of every object reaches the provider: through a handle
+//! of its own, or through a clone of the scan's one handle under the statement scope (spec
+//! 23 §4). Hosts supply their transport fields and evaluate residual predicates.
 
 use std::{
     collections::{BTreeMap, HashMap},

@@ -197,13 +197,22 @@ principal, whichever PostgreSQL logins present it. A client whose token comes
 from a token provider shares nothing.
 
 **Seam.** A `ReadAuthority` travels with the prepared plan and is passed
-explicitly: per-open or the statement's handle. With the setting on, objects
-in the statement's bucket are read through clones of that handle; anything
-else opens as before. The length probe (HEAD) is sent on every file open
-unless the manifest-length open is on too (§5). Bound and scoped reads keep
-per-open handles, and the managed cut's authorization flow is not touched.
-A parallel worker is a process of its own with scopes of its own; nothing
-crosses from the leader.
+explicitly: per-open, the statement's handle, or a bound scan's own handle.
+With the setting on, objects in the statement's bucket are read through
+clones of that handle; anything else opens as before. The length probe (HEAD)
+is sent on every file open unless the manifest-length open is on too (§5).
+Bound and scoped reads share per scan:
+under the setting a bound scan opens one handle when it is prepared, and
+every object it opens from the manifest list on is read through a clone of
+it, each open keeping its own token and root-scoping check, while the
+metadata observation that admits the scan keeps a handle of its own
+([06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)).
+The scan takes the setting when it is prepared from the statement running
+now (R2), or, with no statement running, as the setting is then: a scan
+prepared between a cursor's fetches shares within itself only and takes
+nothing from the cursor. The managed cut's authorization flow is not
+touched. A parallel worker is a process of its own with scopes of its own;
+nothing crosses from the leader.
 
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans
@@ -335,7 +344,8 @@ snapshot like `lakehouse.read_coalescing`: a parallel worker prepares its
 own plan and reads it there, and a scan opened outside the executor reads
 it too. Rows, plans and digests do not depend on it (I2). A first read of
 any object still reaches the provider (I1, R1): the footer's tail range
-stands where the HEAD stood. Bound and scoped reads keep per-open handles.
+stands where the HEAD stood. Bound and scoped reads open their objects as
+the seam in §4 says.
 The format 2 deletion-vector path and the Parquet delete files, read whole,
 make the same requests under both settings.
 

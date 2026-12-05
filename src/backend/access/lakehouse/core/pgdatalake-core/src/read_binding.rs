@@ -153,10 +153,43 @@ impl S3ReadRoot {
         self.relative_path(uri).map(|_| ())
     }
 
+    /// Open `uri` through a handle of its own.
     pub(crate) fn open(
         &self,
         uri: &str,
         s3: &S3Options,
+    ) -> Result<(StorageIo, String), StorageError> {
+        self.open_through(uri, s3, None)
+    }
+
+    pub(crate) fn object_location(&self, uri: &str) -> Result<Location, StorageError> {
+        Ok(Location::S3 {
+            bucket: self.bucket.clone(),
+            key: format!("{}{}", self.prefix, self.relative_path(uri)?),
+        })
+    }
+
+    /// One handle for reading the objects under this root (spec 23 §4): a
+    /// scan that shares opens it once, and every object it opens is then read
+    /// through a clone. It carries the root's request meter and no interrupt;
+    /// each open attaches its own.
+    pub(crate) fn open_handle(&self, uri: &str, s3: &S3Options) -> Result<StorageIo, StorageError> {
+        let location = self.object_location(uri)?;
+        match &self.request_meter {
+            Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter),
+            None => StorageIo::open_bound_s3(&location, s3),
+        }
+    }
+
+    /// `open`, reading through a clone of `shared` when the scan has one
+    /// handle (spec 23 §4) instead of a handle of its own. Everything else
+    /// is per open: the root-scoping check, the admission check, and the
+    /// interrupt attached to the returned clone.
+    pub(crate) fn open_through(
+        &self,
+        uri: &str,
+        s3: &S3Options,
+        shared: Option<&StorageIo>,
     ) -> Result<(StorageIo, String), StorageError> {
         let location = self.object_location(uri)?;
         let Location::S3 { key, .. } = &location else {
@@ -165,9 +198,12 @@ impl S3ReadRoot {
         if let Some(interrupt) = &self.interrupt {
             interrupt.check()?;
         }
-        let io = match &self.request_meter {
-            Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter)?,
-            None => StorageIo::open_bound_s3(&location, s3)?,
+        let io = match shared {
+            Some(handle) => handle.clone(),
+            None => match &self.request_meter {
+                Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter)?,
+                None => StorageIo::open_bound_s3(&location, s3)?,
+            },
         };
         let io = match &self.interrupt {
             Some(ReadInterrupt::Token(token)) => io.with_cancellation(token.clone()),
@@ -175,13 +211,6 @@ impl S3ReadRoot {
             None => io,
         };
         Ok((io, key.clone()))
-    }
-
-    pub(crate) fn object_location(&self, uri: &str) -> Result<Location, StorageError> {
-        Ok(Location::S3 {
-            bucket: self.bucket.clone(),
-            key: format!("{}{}", self.prefix, self.relative_path(uri)?),
-        })
     }
 }
 
@@ -234,6 +263,9 @@ pub(crate) struct BoundSnapshotPlan {
     s3: S3Options,
     schema: Schema,
     root: S3ReadRoot,
+    /// What the scan's remaining objects open under: the scan's one handle
+    /// when the statement shares (spec 23 §4), else a handle per object.
+    authority: crate::reuse::authority::ReadAuthority,
     field_mode: ScopedFieldMode,
     predicate: Option<ScanPredicate>,
 }
@@ -249,7 +281,7 @@ impl BoundSnapshotPlan {
         crate::published_reader::VisibleReadError,
     > {
         crate::managed_delete::prepare_from_plan(&self.plan, captured, cancellation, |uri| {
-            self.root.open(uri, &self.s3)
+            self.authority.open(uri, Some(&self.s3), Some(&self.root))
         })
     }
 
@@ -485,6 +517,20 @@ impl BoundReadObservation {
         };
         // Both admitted formats use manifest lists. A new metadata layout
         // must supply its own pinned task inventory at this boundary.
+        //
+        // The scan takes the setting here, when it is prepared, never when a
+        // file opens: its files open later, outside any executor statement
+        // for a published reader. Under the statement scope (spec 23 §4) the
+        // scan opens one handle for its first object and reads every other
+        // object through a clone of it. The observation that admitted it
+        // read the metadata through a handle of its own and is not part of it.
+        let authority = if crate::reuse::scope::scan_shares() {
+            crate::reuse::authority::ReadAuthority::Scan {
+                handle: self.root.open_handle(&snapshot.manifest_list, &self.s3)?,
+            }
+        } else {
+            crate::reuse::authority::ReadAuthority::PerOpen
+        };
         let plan = match md.format_version {
             FormatVersion::V2 | FormatVersion::V3 => crate::scan::plan_snapshot(
                 md,
@@ -493,7 +539,7 @@ impl BoundReadObservation {
                 Some(&self.s3),
                 predicate,
                 Some(&self.root),
-                &crate::reuse::authority::ReadAuthority::PerOpen,
+                &authority,
             ),
         }?;
         plan.validate_scoped_content(md.format_version, &self.root)?;
@@ -505,6 +551,7 @@ impl BoundReadObservation {
             s3: self.s3,
             schema,
             root: self.root,
+            authority,
             field_mode,
             predicate: predicate.cloned(),
         })
@@ -1005,5 +1052,90 @@ mod tests {
                 Err(StorageError::ReadDenied(_))
             ));
         }
+    }
+
+    /// Spec 23 §4, seam: a scan's one handle serves every in-root object
+    /// through clones that share its storage scope and carry no interrupt of
+    /// their own, while each open is still checked against the root and the
+    /// root's interrupt before it reads.
+    #[test]
+    fn a_scans_one_handle_serves_each_object_through_a_clone() {
+        const ROOT: &str = "s3://warehouse/ns/events";
+        let s3 = S3Options {
+            endpoint: Some("http://127.0.0.1:9".into()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some("test".into()),
+            path_style: true,
+        };
+        let list = format!("{ROOT}/metadata/list.avro");
+        let manifest = format!("{ROOT}/metadata/manifest.avro");
+
+        let before = crate::storage::test_remote_opens();
+        let mut root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let handle = root.open_handle(&list, &s3).unwrap();
+        assert!(handle.read_interrupt().is_none());
+        let (list_io, list_key) = root.open_through(&list, &s3, Some(&handle)).unwrap();
+        let (manifest_io, manifest_key) = root.open_through(&manifest, &s3, Some(&handle)).unwrap();
+        assert_eq!(
+            (list_key.as_str(), manifest_key.as_str()),
+            (
+                "ns/events/metadata/list.avro",
+                "ns/events/metadata/manifest.avro"
+            )
+        );
+        assert_eq!(list_io.scope_id, handle.scope_id);
+        assert_eq!(manifest_io.scope_id, handle.scope_id);
+        assert!(list_io.read_interrupt().is_none());
+        assert!(manifest_io.read_interrupt().is_none());
+        assert_eq!(
+            crate::storage::test_remote_opens() - before,
+            1,
+            "the scan's handle, and none per object"
+        );
+
+        // Each open attaches its own token to its own clone; the scan's
+        // handle and the next open never see it.
+        let token = ReadCancellation::default();
+        let held = handle.clone().with_cancellation(token.clone());
+        token.cancel();
+        assert!(matches!(
+            held.read_interrupt(),
+            Some(ReadInterrupt::Token(_))
+        ));
+        let (sibling, _) = root.open_through(&list, &s3, Some(&handle)).unwrap();
+        assert!(sibling.read_interrupt().is_none());
+
+        // Per open: the root-scoping check, then the root's interrupt. A
+        // refused open reads nothing through the scan's handle.
+        assert!(matches!(
+            root.open_through("s3://warehouse/ns/other/file.parquet", &s3, Some(&handle)),
+            Err(StorageError::ReadDenied(_))
+        ));
+        root.interrupt = Some(ReadInterrupt::Token(token));
+        assert!(matches!(
+            root.open_through(&list, &s3, Some(&handle)),
+            Err(StorageError::ReadInterrupted)
+        ));
+        // An admitted open attaches the root's interrupt to its own clone:
+        // the clone observes the admission, the scan's handle observes it not.
+        let admission = ReadCancellation::default();
+        root.interrupt = Some(ReadInterrupt::Token(admission.clone()));
+        let admitted = root.open_through(&manifest, &s3, Some(&handle)).unwrap().0;
+        admission.cancel();
+        assert!(matches!(
+            admitted.read_interrupt().unwrap().check(),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert!(handle.read_interrupt().is_none());
+        assert_eq!(crate::storage::test_remote_opens() - before, 1);
+
+        // Without the scan's handle, every object opens one of its own.
+        root.interrupt = None;
+        let (one, _) = root.open_through(&list, &s3, None).unwrap();
+        let (two, _) = root.open_through(&manifest, &s3, None).unwrap();
+        assert_ne!(one.scope_id, two.scope_id);
+        assert_ne!(one.scope_id, handle.scope_id);
+        assert_eq!(crate::storage::test_remote_opens() - before, 3);
     }
 }
