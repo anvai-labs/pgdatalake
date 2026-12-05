@@ -4,7 +4,7 @@
 
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The release default is `off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers set a policy explicitly. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count
@@ -22,11 +22,11 @@ and an obsolete window is released before a refill. The first pull and
 byte validation follow the ordinary path. The adapter records the requested
 mode for qualification. A later requested file can also merge two validated
 touching projected chunks into one retained read. PostgreSQL admits this
-only after a file that supplied live rows to the PostgreSQL adapter reaches EOF. The default remains off.
+only after a file that supplied live rows to the PostgreSQL adapter reaches EOF. The pair is at most 2 MiB and shares the existing per-file budget with ordinary windows.
 [Later-file merge](02c-parquet-range-delivery.md#touching-columns-in-a-later-file) [Wide projection
 and cost evidence](08e-iceberg-join-tiles.md#opt-in-budgeted-read-windows)
 
-A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
+Growth and later-file pairing preserve the ordinary first-pull prefix for the eligible wide scan. Small-batch coalescing has its own admission rule. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
 
 | Contract boundary | State and operation | Independent qualification |
 |---|---|---|
@@ -345,9 +345,8 @@ sample. Full AUTO latency, requests and bytes remain unknown.
 
 Every completed arm's scoped request telemetry matched the signed recorder.
 All completed SF1 runs matched native PostgreSQL. SF10 q1 matched across
-modes and its independent heap oracle reached the 180-second cap. Cover
-the full ranked cohort and shared resource limits before a
-default change. The tested SF10 namespace also needs `inventory` and
+modes and its independent heap oracle reached the 180-second cap. The ranked runs characterize the prior default-off build. Service-wide
+resource limits and the remaining cohort still need qualification. The tested SF10 namespace also needs `inventory` and
 `ship_mode` for queries that reference those tables.
 
 The q9 plan contains 15 aggregate InitPlans over one fact relation. The
@@ -418,5 +417,14 @@ under file-open contention. A service default still needs lifetime window
 memory and in-flight-byte coverage over repeated workloads.
 
 Across the two batches, 12 of the 22 ranked IDs were screened. Ten had
-executable arms at both scales. The current release setting defaults to
-`off`.
+executable arms at both scales. These runs hold the historical
+`off` setting as their matched baseline.
+
+## Superseded
+
+On 2026-12-04, the PostgreSQL packages changed their built-in growth
+default from `off` to `budgeted` and enabled zero-gap coalescing. The
+[bounded range contract](02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
+owns the 2 MiB later-file cap and exact retained payload charge. The
+whole-group action still requires a threshold below 10000. Positive gaps
+require an explicit gap setting.

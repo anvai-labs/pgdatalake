@@ -329,19 +329,22 @@ def check_window_growth_setting(db):
     aliases = {"on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
                "off": ["0", "f", "fa", "fal", "fals", "false", "n", "no", "of"]}
     statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$",
-                  f"SHOW {setting}", "BEGIN", f"SET LOCAL {setting} = auto", f"SHOW {setting}"]
-    expected = ["off", "auto"]
+                  f"SHOW {setting}", "SHOW lakehouse.read_coalescing", "BEGIN",
+                  "SET LOCAL lakehouse.read_coalescing = off", "SHOW lakehouse.read_coalescing",
+                  f"SET LOCAL {setting} = auto", f"SHOW {setting}"]
+    expected = ["budgeted", "on", "off", "auto"]
     for canonical, values in aliases.items():
         for value in values:
             statements.extend([f"SET LOCAL {setting} = '{value}'", f"SHOW {setting}"])
             expected.append(canonical)
     statements.extend([f"SET LOCAL {setting} = auto", "ROLLBACK", f"SHOW {setting}",
+                       "SHOW lakehouse.read_coalescing",
                        f"""DO $$ BEGIN
                            PERFORM set_config('{setting}', 'o', true);
                            RAISE EXCEPTION 'ambiguous read-window setting accepted';
                        EXCEPTION WHEN invalid_parameter_value THEN NULL; END $$"""])
     actual = sql(db, ";\n".join(statements) + ";").splitlines()
-    assert actual == expected + ["off"], actual
+    assert actual == expected + ["budgeted", "on"], actual
 
 
 def check_pruning_results(db):

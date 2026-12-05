@@ -176,10 +176,10 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
-bool		lakehouse_read_coalescing = false;
+bool		lakehouse_read_coalescing = true;
 static bool lakehouse_skip_file_head = false;
 bool		lakehouse_parallel_small_ranges = false;
-int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
+int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
@@ -319,7 +319,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
 							 NULL,
 							 &lakehouse_read_coalescing,
-							 false,
+							 true,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
 	DefineCustomBoolVariable("lakehouse.skip_file_head",
@@ -342,7 +342,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",
 							 NULL,
 							 &lakehouse_read_window_growth,
-							 PG_DATALAKE_WINDOW_OFF,
+							 PG_DATALAKE_WINDOW_BUDGETED,
 							 read_window_modes,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_window_growth, NULL);

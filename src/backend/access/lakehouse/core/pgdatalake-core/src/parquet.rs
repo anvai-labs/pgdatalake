@@ -37,6 +37,8 @@ const PARQUET_READ_AHEAD: u64 = 8 * 1024;
 const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
 const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
 const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
+const PAIRED_PREFETCH_CAP: u64 = 2 * 1024 * 1024;
+const UNPAIRED_WINDOW_MIN: u64 = 256 * 1024;
 const PARQUET_WINDOW_SLOTS: usize = 4;
 const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
 
@@ -129,24 +131,42 @@ struct ReadAhead {
 
 struct TouchingPair {
     range: Range<u64>,
-    bytes: Mutex<Option<Vec<u8>>>,
+    bytes: Mutex<Option<Box<[u8]>>>,
 }
 
-fn touching_pairs(chunks: &[Range<u64>], footer_start: u64) -> Vec<TouchingPair> {
+fn touching_pairs(
+    chunks: &[Range<u64>],
+    footer_start: u64,
+    ordinary: &mut WindowBudget,
+) -> Vec<TouchingPair> {
     let mut pairs = Vec::new();
+    let mut remaining = ordinary.slots as u64 * ordinary.bytes_per_slot;
     let mut chunks = chunks.iter().peekable();
     while let Some(left) = chunks.next() {
+        let Some(unpaired) = ordinary.slots.checked_sub(2) else {
+            break;
+        };
+        let reserve = unpaired as u64 * UNPAIRED_WINDOW_MIN;
+        let available = remaining.saturating_sub(reserve).min(PAIRED_PREFETCH_CAP);
         if let Some(right) = chunks.next_if(|right| {
             left.start >= 4
                 && left.end == right.start
                 && right.end <= footer_start
-                && right.end - left.start <= PARQUET_WINDOW_CAP
+                && right.end - left.start <= available
         }) {
+            let range = left.start..right.end;
+            remaining -= range.end - range.start;
+            ordinary.slots = unpaired;
             pairs.push(TouchingPair {
-                range: left.start..right.end,
+                range,
                 bytes: Mutex::new(None),
             });
         }
+    }
+    if ordinary.slots != 0 {
+        ordinary.bytes_per_slot = ordinary
+            .bytes_per_slot
+            .min(remaining / ordinary.slots as u64);
     }
     pairs
 }
@@ -333,7 +353,10 @@ impl RangedReader {
         // This slot does not overlap the demand. Release it before
         // charging another window to the same slot.
         *last = None;
-        let bytes = Bytes::from(self.fetch(start..fetch_end, ParquetRangePath::Window)?);
+        let bytes = Bytes::from(
+            self.fetch(start..fetch_end, ParquetRangePath::Window)?
+                .into_boxed_slice(),
+        );
         // A header stream can outlive replacement of this slot. Return
         // only the small requested prefix for the stream to copy.
         let visible = bytes.slice(..visible_len);
@@ -374,7 +397,7 @@ impl RangedReader {
         }
         let prefix = &window.bytes[(body.start - window.start) as usize..];
         let suffix = self.fetch(window_end..fetch_end, ParquetRangePath::Window)?;
-        let bytes = Bytes::from(prepend_range(suffix, prefix));
+        let bytes = Bytes::from(prepend_range(suffix, prefix).into_boxed_slice());
         read_profile::add_exact_overlap(prefix.len() as u64, 0);
         // A decoder can retain the exact page after advancing this slot.
         // Give it just that page so it cannot pin the speculative allocation.
@@ -403,7 +426,12 @@ impl RangedReader {
         }
         let mut retained = pair.bytes.lock().unwrap();
         if retained.is_none() {
-            *retained = Some(self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?);
+            // The response collector may reserve spare Vec capacity. Retain
+            // only the byte length charged to this file's window budget.
+            *retained = Some(
+                self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?
+                    .into_boxed_slice(),
+            );
         }
         let start = (demand.start - pair.range.start) as usize;
         let end = (demand.end - pair.range.start) as usize;
@@ -1650,7 +1678,7 @@ impl ParquetRows {
         let proj_mask =
             ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
         let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
-        let budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
+        let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
             None
         } else {
             let leaf_count = (0..builder.parquet_schema().num_columns())
@@ -1671,8 +1699,8 @@ impl ParquetRows {
                 budget
             })
         };
-        // Each pair replaces two 512 KiB slots. A later demanded file
-        // has no already-consumed chunk prefixes to download again.
+        // Charge the full retained pair to the existing file budget.
+        // A later demanded file has no consumed prefixes to fetch again.
         if io.continued_file
             && io.read_coalescing
             && budget.is_some_and(|budget| budget.fill_on_continued_miss)
@@ -1684,13 +1712,16 @@ impl ParquetRows {
                 .iter()
                 .all(|column| column.index_page_offset().is_none())
         {
-            if let Some(&footer) = ranged.ahead.footer_start.get() {
+            if let (Some(&footer), Some(ordinary)) =
+                (ranged.ahead.footer_start.get(), budget.as_mut())
+            {
                 let _ = ranged
                     .ahead
                     .touching_pairs
-                    .set(touching_pairs(&chunks, footer));
+                    .set(touching_pairs(&chunks, footer, ordinary));
             }
         }
+        let budget = budget.filter(|ordinary| ordinary.slots != 0);
         let _ = ranged.ahead.projected_chunks.set(chunks);
         if let Some(budget) = budget.filter(|_| io.read_window_growth == ReadWindowGrowth::On) {
             let _ = ranged.ahead.growth.set(budget);
@@ -5978,6 +6009,37 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn touching_prefetch_charges_exact_bytes_and_reserves_ordinary_windows() {
+        let mib = 1024 * 1024;
+        let end = 4 + 2 * mib;
+        let next = end + 1;
+        let chunks = [
+            4..4 + mib,
+            4 + mib..end,
+            next..next + mib / 2,
+            next + mib / 2..next + mib,
+            next + mib + 1..next + mib + 2,
+            next + mib + 3..next + mib + 4,
+        ];
+        let initial = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 6).unwrap();
+        let mut ordinary = initial;
+        let pairs = touching_pairs(&chunks, 8 * mib, &mut ordinary);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].range, 4..end);
+        assert_eq!(ordinary.slots, 4);
+        assert_eq!(ordinary.bytes_per_slot, mib / 4);
+        assert_eq!(
+            pairs[0].range.end - pairs[0].range.start
+                + ordinary.slots as u64 * ordinary.bytes_per_slot,
+            initial.slots as u64 * initial.bytes_per_slot,
+        );
+
+        let mut ordinary = initial;
+        assert!(touching_pairs(&[4..4 + mib, 4 + mib..end + 1], 8 * mib, &mut ordinary).is_empty());
+        assert_eq!(ordinary, initial);
+    }
+
+    #[test]
     fn requested_later_file_merges_touching_chunks_in_one_bounded_window() {
         use arrow::array::{ArrayRef, StringArray};
         use arrow::record_batch::RecordBatch;
@@ -5987,15 +6049,21 @@ mod pos_delete_applicability_tests {
 
         let columns = ["a", "b", "c", "d", "e", "f"];
         let count = 2048;
-        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
-            (0..count).map(|row| format!("{row:0>128}")),
-        ));
-        let batch = RecordBatch::try_from_iter(
-            ["a", "b", "hidden", "c", "d", "e", "f"]
-                .into_iter()
-                .map(|column| (column, values.clone())),
-        )
-        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter(["a", "b", "hidden", "c", "d", "e", "f"].into_iter().map(
+                |column| {
+                    let width = if matches!(column, "a" | "b") {
+                        416
+                    } else {
+                        128
+                    };
+                    let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+                        (0..count).map(move |row| format!("{row:0>width$}")),
+                    ));
+                    (column, values)
+                },
+            ))
+            .unwrap();
         let props = WriterProperties::builder()
             .set_data_page_row_count_limit(128)
             .set_write_batch_size(128)
@@ -6018,7 +6086,9 @@ mod pos_delete_applicability_tests {
             left.start..right.end
         };
         let pairs = [pair(0, 1), pair(3, 4), pair(5, 6)];
+        assert!((1_048_577..=2_097_152).contains(&pairs[0].len()));
         let hidden = chunk(2);
+        let file_len = payload.len() as u64;
         let fixture = RangeFixture::new(payload);
         let cache = Box::leak(Box::new(BlockCache::new(0)));
         let open = |io: &StorageIo| {
@@ -6040,7 +6110,7 @@ mod pos_delete_applicability_tests {
         {
             let mut limit = open(&io);
             assert!(limit.next().unwrap());
-            assert_eq!(limit.value(0), CellValue::Str("0".repeat(128)));
+            assert_eq!(limit.value(0), CellValue::Str("0".repeat(416)));
         }
         let prefix = fixture.ranges();
         io.read_coalescing = true;
@@ -6097,6 +6167,26 @@ mod pos_delete_applicability_tests {
         assert!(pairs
             .iter()
             .all(|p| p.end <= hidden.start || p.start >= hidden.end));
+
+        let reader = RangedReader::new(&io, cache, "data", file_len);
+        let range = pairs[0].start as u64..pairs[0].end as u64;
+        assert!(reader
+            .ahead
+            .touching_pairs
+            .set(vec![TouchingPair {
+                range: range.clone(),
+                bytes: Mutex::new(None),
+            }])
+            .is_ok());
+        reader
+            .read_touching_pair(range.start..range.start + 1)
+            .unwrap();
+        let retained = reader.ahead.touching_pairs.get().unwrap()[0]
+            .bytes
+            .lock()
+            .unwrap();
+        let retained: &Option<Box<[u8]>> = &retained;
+        assert_eq!(retained.as_deref().unwrap().len(), pairs[0].len());
     }
 
     #[test]
