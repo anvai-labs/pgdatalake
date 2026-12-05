@@ -289,12 +289,16 @@ need.
   exports `hash_create`, `hash_search` and `hash_destroy`. The managed write
   state therefore reached the system's functions and the backend crashed on
   its first INSERT into a managed table, in every write-path regress file.
-  `src/backend/access/lakehouse/server_symbols.c` defines the three names in
-  the module as private forwards to the server's functions.
-  `scripts/check_core_symbol_bindings.py` reads the linker's record of the
-  linked module and fails when a server symbol is bound to a library; the
-  meson build runs it as the `lakehouse/core-symbol-bindings` test on macOS,
-  so a new collision fails the suite. Another name gets a forward there.
+  PostgreSQL's own modules are linked against the server executable
+  (`-bundle_loader`), which needs the executable when the module links. The
+  lakehouse module is defined earlier in the build, so it assembles its own
+  link line and cannot. `src/backend/access/lakehouse/server_symbols.c`
+  defines the three names in the module as private forwards to the server's
+  functions. `scripts/check_core_symbol_bindings.py` reads the linker's
+  record of the linked module and fails when a server symbol is bound to a
+  library; the meson build runs it as the `lakehouse/core-symbol-bindings`
+  test on macOS, so a new collision fails the suite. Another name gets a
+  forward there.
 - **`psql` must find the build tree's `libpq`.** macOS strips
   `DYLD_LIBRARY_PATH` from the environment when the regress driver launches
   `psql` through `/bin/sh`. Configure with
@@ -305,7 +309,11 @@ need.
   by `codesign -f -s - <binary>`.
 
 With both, `meson test --suite lakehouse`, `meson test --suite regress` and
-the no-Docker fixture drills run unchanged. Evidence produced on macOS is
+the reader-reuse smoke run unchanged. The lakehouse suite loads the
+installed module, so after every rebuild run the install step again (and
+the `libpq` rewrite) before trusting a regress result: the binding check
+inspects the module in the build tree and can fail while the suite still
+passes against the previous install. Evidence produced on macOS is
 local-runtime evidence for the same build; provider behavior still needs
 the Linux hosts' fixtures.
 

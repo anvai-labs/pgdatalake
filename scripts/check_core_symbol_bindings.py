@@ -9,12 +9,17 @@ for that lookup. macOS 26's system library exports `hash_create`,
 of those names was bound to the system's, which take other arguments: the
 managed write state crashed the backend on its first INSERT.
 
-Every symbol the server exports must therefore stay unresolved until load
-time. The lakehouse module keeps the three known names by defining them
-itself as private forwards to the server's functions
-(src/backend/access/lakehouse/server_symbols.c). This checks the linker's
-own record, so it runs on macOS only. The lakehouse meson build runs it as a
-test; run it by hand on any other module:
+PostgreSQL's own modules are linked against the server executable
+(`-bundle_loader`), and the loader takes their server symbols from there.
+The lakehouse module cannot be: it is defined in a directory the build
+processes before that executable exists, so it assembles its own link line.
+It keeps the three known names by defining them itself as private forwards
+to the server's functions (src/backend/access/lakehouse/server_symbols.c).
+
+Every symbol the server exports must therefore be left to the loader, which
+takes it from the server. This checks the linker's own record, so it runs on
+macOS only. The lakehouse meson build runs it as a test; it works on any
+module, however it was linked:
 
     python3 scripts/check_core_symbol_bindings.py MODULE SERVER_BINARY
 
@@ -27,20 +32,29 @@ import subprocess
 import sys
 
 
-# How the linker records a symbol it left for the loader to find.
-LOAD_TIME = ("<flat-namespace>",)
-RESOLVED_AT_LOAD = "<flat-namespace>"
+# How the linker records a symbol the loader will take from the server: left
+# by name, or bound to the main executable (a module linked with -bundle_loader).
+LOAD_TIME = ("<flat-namespace>", "<main-executable>")
+
+
+def run(command):
+    """A tool's output, or a plain message when the tool is not installed."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True,
+                              check=True).stdout
+    except FileNotFoundError:
+        raise SystemExit(f"this check needs {command[0]}: it runs on macOS")
 
 
 def imports(module):
     """Symbol -> image the linker bound it to."""
-    listing = subprocess.run(["dyld_info", "-imports", str(module)],
-                             capture_output=True, text=True, check=True).stdout
+    listing = run(["dyld_info", "-imports", str(module)])
     bound = {}
     for line in listing.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[0].startswith("_") and parts[1] == "(from":
-            bound[parts[0]] = parts[2].rstrip(")")
+        # "_symbol  [weak-import]  (from image)"
+        if "(from" in parts and parts[0].startswith("_"):
+            bound[parts[0]] = parts[parts.index("(from") + 1].rstrip(")")
     if not bound:
         raise SystemExit(f"{module}: dyld_info listed no imports")
     return bound
@@ -49,8 +63,7 @@ def imports(module):
 def exports(server):
     """Symbols the server defines, with 'nm' type letters: an undefined
     entry ('U') is one the server itself imports, such as a libc function."""
-    listing = subprocess.run(["nm", "-g", str(server)],
-                             capture_output=True, text=True, check=True).stdout
+    listing = run(["nm", "-g", str(server)])
     defined = set()
     for line in listing.splitlines():
         parts = line.split()
@@ -80,8 +93,8 @@ def main():
               "function, as src/backend/access/lakehouse/server_symbols.c does.",
               file=sys.stderr)
         return 1
-    resolved = sum(1 for image in bound.values() if image == RESOLVED_AT_LOAD)
-    print(f"{args.module.name}: {resolved} symbol(s) resolved at load time, "
+    resolved = sum(1 for image in bound.values() if image in LOAD_TIME)
+    print(f"{args.module.name}: {resolved} symbol(s) left to the loader, "
           "none of the server's bound to a library")
     return 0
 

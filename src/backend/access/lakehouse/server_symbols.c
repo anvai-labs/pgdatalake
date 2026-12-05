@@ -21,6 +21,14 @@
  * when a server symbol is bound to a library again; a new collision gets a
  * forward here.
  *
+ * PostgreSQL's own modules are linked against the server executable
+ * (-bundle_loader). That needs the executable when the module links, and this
+ * module's directory is processed before the executable is defined.
+ *
+ * scripts/check_core_symbol_bindings.py fails the lakehouse suite on macOS
+ * when a server symbol is bound to a library again; a new collision gets a
+ * forward here.
+ *
  * Portions Copyright (c) 2026, Anvai Labs
  *
  *-------------------------------------------------------------------------
@@ -49,6 +57,12 @@ server_symbol(const char *name)
 {
 	void	   *symbol = dlsym(RTLD_MAIN_ONLY, name);
 
+	/*
+	 * Only a server without the symbol gets here, and such a server cannot
+	 * run this module's write state at all. hash_destroy is called from the
+	 * transaction abort callback, where an ERROR is not allowed to be caught:
+	 * the backend would not survive it either way.
+	 */
 	if (symbol == NULL)
 		elog(ERROR, "lakehouse: the server does not export \"%s\"", name);
 	return symbol;

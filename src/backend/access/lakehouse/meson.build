@@ -59,7 +59,6 @@ if host_system == 'windows'
   ])
 endif
 
-
 lakehouse = shared_module('lakehouse',
   [lakehouse_sources, generated_backend_headers_stamp],
   c_args: cflags_mod,
