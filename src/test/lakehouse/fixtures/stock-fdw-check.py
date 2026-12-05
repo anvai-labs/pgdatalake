@@ -112,6 +112,16 @@ def check_parquet_range_profile(db):
     assert actual.splitlines() == ["off", "{10,20,20,30}", "t", "{10,20,20,30}", "t", "t"], actual
 
 
+
+def plan_scan(plan):
+    """The foreign scan node of a plan that may now be a Gather over a
+    parallel foreign scan (spec 22 follow-up Slice 2: workers import the
+    leader's plan); the serial plan is the plain scan itself."""
+    if plan["Node Type"] == "Gather":
+        assert plan["Parallel Aware"] is False and plan["Plans"][0]["Parallel Aware"], plan
+        return plan["Plans"][0]
+    return plan
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, help="write evidence from this successful run")
@@ -172,8 +182,7 @@ def main():
                 SET parallel_tuple_cost = 0;
                 EXPLAIN (FORMAT JSON) SELECT id FROM live_rows
             """))
-            assert plan[0]["Plan"]["Node Type"] == "Foreign Scan", plan
-            assert not plan[0]["Plan"]["Parallel Aware"], plan
+            assert plan_scan(plan[0]["Plan"])["Node Type"] == "Foreign Scan", plan
             dump = subprocess.check_output(["pg_dump", "--schema-only", db], text=True)
             sql(restored, dump)
             snapshots = []
