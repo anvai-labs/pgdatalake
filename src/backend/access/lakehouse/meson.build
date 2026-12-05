@@ -49,6 +49,7 @@ lakehouse_sources += files(
   'telemetry.c',
   'scan_stats.c',
   'cte_stats_hook.c',
+  'server_symbols.c',
 )
 
 if host_system == 'windows'
@@ -57,6 +58,7 @@ if host_system == 'windows'
     '--FILEDESC', 'lakehouse - format-generic lakehouse storage engine support',
   ])
 endif
+
 
 lakehouse = shared_module('lakehouse',
   [lakehouse_sources, generated_backend_headers_stamp],
@@ -69,6 +71,21 @@ lakehouse = shared_module('lakehouse',
   dependencies: backend_both_deps + os_deps + [pg_datalake_core_dep],
   kwargs: default_mod_args,
 )
+
+# On macOS, no symbol the server defines may stay bound to a library: a later
+# system library can export another of the server's names. Checked on the
+# linked module, so a new collision fails this suite instead of a backend
+# (server_symbols.c holds the definitions that keep the three known ones).
+if host_system == 'darwin'
+  test('lakehouse/core-symbol-bindings', python,
+    args: [
+      meson.project_source_root() / 'scripts/check_core_symbol_bindings.py',
+      lakehouse.full_path(),
+      meson.global_build_root() / 'src/backend/postgres',
+    ],
+    suite: 'lakehouse',
+    depends: lakehouse)
+endif
 
 install_data(
   ['lakehouse.control', 'lakehouse--1.0.sql',
