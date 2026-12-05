@@ -44,20 +44,6 @@
 
 #include "lakehouse.h"
 
-/*
- * PG19's ExecutorRun takes one argument more than PG20's (fdw_exec.c guards
- * its input calls the same way).
- */
-#if PG_VERSION_NUM < 200000
-#define EXECUTOR_RUN_SIGNATURE QueryDesc *queryDesc, ScanDirection direction, \
-	uint64 count, bool run_once
-#define EXECUTOR_RUN_ARGUMENTS queryDesc, direction, count, run_once
-#else
-#define EXECUTOR_RUN_SIGNATURE QueryDesc *queryDesc, ScanDirection direction, \
-	uint64 count
-#define EXECUTOR_RUN_ARGUMENTS queryDesc, direction, count
-#endif
-
 typedef struct ReaderScope
 {
 	QueryDesc  *query;
@@ -246,7 +232,7 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 }
 
 static void
-reader_scope_exec_run(EXECUTOR_RUN_SIGNATURE)
+reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	ExecutorRun_hook_type run = prev_scope_run_hook
 		? prev_scope_run_hook
@@ -262,7 +248,7 @@ reader_scope_exec_run(EXECUTOR_RUN_SIGNATURE)
 	}
 	PG_TRY();
 	{
-		run(EXECUTOR_RUN_ARGUMENTS);
+		run(queryDesc, direction, count);
 	}
 	PG_FINALLY();
 	{
