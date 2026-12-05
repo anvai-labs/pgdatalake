@@ -278,6 +278,37 @@ root `Makefile` (`[core-allowlist]`, 2026-11-19) — it is only reachable in
 meson-only trees (no `GNUmakefile`), which is the supported build mode; see
 RULES.md §9 for the meson-vs-autoconf note.
 
+### Testing on a Mac (2026-12-05)
+
+The lakehouse suites run on macOS with two things the Linux hosts do not
+need.
+
+- **The module must bind the server's symbols to the server.** macOS's
+  linker binds a module's undefined reference to a library on the link line
+  before it leaves it for load-time lookup, and macOS 26's system library
+  exports `hash_create`, `hash_search` and `hash_destroy`. The managed write
+  state therefore reached the system's functions and the backend crashed on
+  its first INSERT into a managed table, in every write-path regress file.
+  `src/backend/access/lakehouse/server_symbols.c` defines the three names in
+  the module as private forwards to the server's functions.
+  `scripts/check_core_symbol_bindings.py` reads the linker's record of the
+  linked module and fails when a server symbol is bound to a library; the
+  meson build runs it as the `lakehouse/core-symbol-bindings` test on macOS,
+  so a new collision fails the suite. Another name gets a forward there.
+- **`psql` must find the build tree's `libpq`.** macOS strips
+  `DYLD_LIBRARY_PATH` from the environment when the regress driver launches
+  `psql` through `/bin/sh`. Configure with
+  `-Dc_link_args=-Wl,-rpath,<build>/tmp_install/usr/local/pgsql/lib`, and
+  after each `meson install` rewrite the installed client tools so that
+  `libpq` is found through that path: `install_name_tool -change
+  /usr/local/pgsql/lib/libpq.5.dylib @rpath/libpq.5.dylib <binary>` followed
+  by `codesign -f -s - <binary>`.
+
+With both, `meson test --suite lakehouse`, `meson test --suite regress` and
+the no-Docker fixture drills run unchanged. Evidence produced on macOS is
+local-runtime evidence for the same build; provider behavior still needs
+the Linux hosts' fixtures.
+
 ### Write-staging serialization decision (2026-11-20)
 
 Question raised in review follow-up: should the managed-write row
