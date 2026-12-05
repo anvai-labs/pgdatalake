@@ -19,12 +19,17 @@ from publication_fixture import HDR, SEG, sql
 
 
 @contextmanager
-def origins(objects, route=None, pointer=None):
+def origins(objects, route=None, pointer=None, headers=None):
+    """Fake catalog + object store. `calls` records (method, path); with
+    `headers` (a list) every request also appends (method, path,
+    Authorization) so a fixture can see which storage credential signed it."""
     calls = []
 
     class Origin(BaseHTTPRequestHandler):
         def respond(self):
             calls.append((self.command, self.path))
+            if headers is not None:
+                headers.append((self.command, self.path, self.headers.get("Authorization")))
             if self.command in {"POST", "PUT", "DELETE"}:
                 self.send_error(405)
                 return

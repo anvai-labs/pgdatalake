@@ -9,6 +9,7 @@
 
 #include "postgres.h"
 #include "nodes/primnodes.h"
+#include "port/atomics.h"
 #include "utils/relcache.h"
 #include "utils/uuid.h"
 #include "lakehouse.h"
@@ -170,6 +171,17 @@ extern void install_lakehouse_managed_scan(void);
 extern Oid	lakehouse_am_oid_if_exists(void);
 extern int	lakehouse_rel_write_mode(Relation rel);
 extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
+extern TableScanDesc lakehouse_begin_managed_worker_scan(Relation rel,
+														 Snapshot snapshot,
+														 const char *pred_json,
+														 List *projection_attrs,
+														 const char *plan_json,
+														 pg_atomic_uint32 *claim_next);
+extern char *lakehouse_export_scan_plan(TableScanDesc scan, bool *has_session,
+										char *errbuf, size_t errlen);
+extern bool lakehouse_scan_parallel_capable(TableScanDesc scan);
+extern bool lakehouse_table_needs_serial_read(Oid relid);
+extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim_next);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,
