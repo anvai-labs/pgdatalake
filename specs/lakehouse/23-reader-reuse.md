@@ -68,8 +68,8 @@ the session so the shape does not move with a default.
 | W3 wide scan | `SELECT sum(id)` over a twelve-file table | 12 | 2 |
 
 **Baseline.** Seven samples per workload per face, one backend, emulated
-10 ms per request at the origin. Requests are identical across samples, so
-one count is reported. Medians and ranges are client wall time in
+10 ms per request at the origin. Requests are identical across samples and
+across runs, so one count is reported. Medians and ranges are client wall time in
 milliseconds. Evidence: emulator or fixture for request behavior (in-process
 origin), local runtime for SQL results (PostgreSQL 20devel, release build
 with assertions, arm64 Darwin). Latency under an emulated delay is
@@ -78,12 +78,12 @@ fixture-class and is not a provider claim.
 
 | Workload | Face | Requests | Non-data | Median | Min–max | Non-data bytes | Data bytes |
 |---|---|---:|---:|---:|---|---:|---:|
-| W1 short read | FDW | 9 | 8 | 115.5 | 109.6–120.8 | 3,775 | 1,883 |
-| W1 short read | managed | 9 | 8 | 116.8 | 112.2–125.5 | 3,775 | 1,883 |
-| W2 three scans | FDW | 27 | 24 | 343.3 | 331.7–362.6 | 11,325 | 5,649 |
-| W2 three scans | managed | 27 | 24 | 348.7 | 340.0–364.5 | 11,325 | 5,649 |
-| W3 wide scan | FDW | 54 | 42 | 710.7 | 688.3–740.8 | 9,204 | 11,688 |
-| W3 wide scan | managed | 54 | 42 | 714.4 | 701.7–726.4 | 9,204 | 11,688 |
+| W1 short read | FDW | 9 | 8 | 117.7 | 110.4–124.4 | 3,775 | 1,883 |
+| W1 short read | managed | 9 | 8 | 113.0 | 102.6–120.0 | 3,775 | 1,883 |
+| W2 three scans | FDW | 27 | 24 | 349.7 | 336.3–392.8 | 11,325 | 5,649 |
+| W2 three scans | managed | 27 | 24 | 352.3 | 344.1–363.5 | 11,325 | 5,649 |
+| W3 wide scan | FDW | 54 | 42 | 752.9 | 706.3–802.9 | 9,204 | 11,688 |
+| W3 wide scan | managed | 54 | 42 | 724.8 | 685.8–799.4 | 9,204 | 11,688 |
 
 What the baseline establishes:
 
@@ -97,7 +97,7 @@ What the baseline establishes:
 3. **A short read is request-bound.** Eight of its nine requests and twice
    its payload in bytes carry no row data.
 4. **Latency is linear in request count.** With 10 ms emulated per request
-   the measured medians are 12.7–13.2 ms per request; the rest is loopback
+   the measured medians are 12.6–13.9 ms per request; the rest is loopback
    fixture overhead. The three workloads fit one line through the origin.
    Requests are issued one after another, so a removed request removes its
    round trip.
