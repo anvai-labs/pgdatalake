@@ -81,12 +81,12 @@ fixture-class and is not a provider claim.
 
 | Workload | Face | Requests | Non-data | Median | Min–max | Non-data bytes | Data bytes |
 |---|---|---:|---:|---:|---|---:|---:|
-| W1 short read | FDW | 9 | 8 | 117.7 | 110.4–124.4 | 3,775 | 1,883 |
-| W1 short read | managed | 9 | 8 | 113.0 | 102.6–120.0 | 3,775 | 1,883 |
-| W2 three scans | FDW | 27 | 24 | 349.7 | 336.3–392.8 | 11,325 | 5,649 |
-| W2 three scans | managed | 27 | 24 | 352.3 | 344.1–363.5 | 11,325 | 5,649 |
-| W3 wide scan | FDW | 54 | 42 | 752.9 | 706.3–802.9 | 9,204 | 11,688 |
-| W3 wide scan | managed | 54 | 42 | 724.8 | 685.8–799.4 | 9,204 | 11,688 |
+| W1 short read | FDW | 9 | 8 | 112.4 | 102.7–120.3 | 3,775 | 1,883 |
+| W1 short read | managed | 9 | 8 | 111.7 | 104.1–117.7 | 3,775 | 1,883 |
+| W2 three scans | FDW | 27 | 24 | 339.3 | 322.7–353.8 | 11,325 | 5,649 |
+| W2 three scans | managed | 27 | 24 | 342.1 | 337.7–366.1 | 11,325 | 5,649 |
+| W3 wide scan | FDW | 54 | 42 | 679.9 | 657.4–692.5 | 9,204 | 11,688 |
+| W3 wide scan | managed | 54 | 42 | 673.4 | 663.6–724.9 | 9,204 | 11,688 |
 
 What the baseline establishes:
 
@@ -100,7 +100,7 @@ What the baseline establishes:
 3. **A short read is request-bound.** Eight of its nine requests and twice
    its payload in bytes carry no row data.
 4. **Latency scales with request count.** With 10 ms emulated per request
-   the median divided by the request count is 12.6–13.9 ms on all six
+   the median divided by the request count is 12.4–12.7 ms on all six
    workloads; the remainder is loopback fixture overhead. Requests are
    issued one after another, so a removed request removes its round trip.
 

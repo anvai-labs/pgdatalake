@@ -1,9 +1,10 @@
 {
  "environment": {
-  "source_sha": "b598379001dc397131a09b2cd1fc19443d7bebc7",
+  "source_sha": "153728afbd19eb926f3ca4c0da57db88edd236cc",
   "source_dirty": false,
-  "module_sha256": "19a2bbb05356fb36d3798d584a0a80e2c4bfeefca93a8a9cc658dc14b206c90b",
+  "module_sha256": "87dc656fd5ab08212f1873ae040e6c6810dbdff230138f98ddfdf47c67214915",
   "server_version": "PostgreSQL 20devel on aarch64-darwin, compiled by clang-21.0.0, 64-bit",
+  "debug_assertions": "on",
   "settings": {
    "lakehouse.cache_enabled": "on",
    "lakehouse.read_coalescing": "off",
@@ -17,7 +18,7 @@
  "samples": 7,
  "workloads": {
   "w1_short_read/fdw": {
-   "statement": "SELECT sum(id) FROM rr_55a34bbc_fdw_small",
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_fdw_small",
    "expected": 20100,
    "requests": {
     "catalog_config": 1,
@@ -54,17 +55,17 @@
     "range_bytes": 2186
    },
    "wall_s": [
-    0.12437395798042417,
-    0.1161027499474585,
-    0.11737941694445908,
-    0.11767704179510474,
-    0.11910316697321832,
-    0.12037108303047717,
-    0.11041341698728502
+    0.12030216702260077,
+    0.11239499994553626,
+    0.10545616713352501,
+    0.10846916702575982,
+    0.11466399999335408,
+    0.10265724989585578,
+    0.11621845816262066
    ]
   },
   "w1_short_read/managed": {
-   "statement": "SELECT sum(id) FROM rr_55a34bbc_managed_small",
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_managed_small",
    "expected": 20100,
    "requests": {
     "catalog_config": 1,
@@ -101,17 +102,17 @@
     "range_bytes": 2186
    },
    "wall_s": [
-    0.11189449997618794,
-    0.11998041695915163,
-    0.11296687508001924,
-    0.11751583311706781,
-    0.11499466607347131,
-    0.10256500006653368,
-    0.11208437499590218
+    0.10531841684132814,
+    0.10409800009801984,
+    0.1117278749588877,
+    0.11516120797023177,
+    0.11772099998779595,
+    0.11586074996739626,
+    0.10915704187937081
    ]
   },
   "w2_three_scans/fdw": {
-   "statement": "SELECT count(*) FROM rr_55a34bbc_fdw_small a JOIN rr_55a34bbc_fdw_small b ON a.id = b.id JOIN rr_55a34bbc_fdw_small c ON b.id = c.id",
+   "statement": "SELECT count(*) FROM rr_abe3f2df_fdw_small a JOIN rr_abe3f2df_fdw_small b ON a.id = b.id JOIN rr_abe3f2df_fdw_small c ON b.id = c.id",
    "expected": 200,
    "requests": {
     "catalog_config": 3,
@@ -148,17 +149,17 @@
     "range_bytes": 6558
    },
    "wall_s": [
-    0.349677458871156,
-    0.342466542031616,
-    0.3362532078754157,
-    0.34893491701222956,
-    0.3553837090730667,
-    0.3599056249950081,
-    0.3928430420346558
+    0.3380292500369251,
+    0.34455979196354747,
+    0.3393190000206232,
+    0.32269279193133116,
+    0.3464674998540431,
+    0.35383183299563825,
+    0.3375899998936802
    ]
   },
   "w2_three_scans/managed": {
-   "statement": "SELECT count(*) FROM rr_55a34bbc_managed_small a JOIN rr_55a34bbc_managed_small b ON a.id = b.id JOIN rr_55a34bbc_managed_small c ON b.id = c.id",
+   "statement": "SELECT count(*) FROM rr_abe3f2df_managed_small a JOIN rr_abe3f2df_managed_small b ON a.id = b.id JOIN rr_abe3f2df_managed_small c ON b.id = c.id",
    "expected": 200,
    "requests": {
     "catalog_config": 3,
@@ -195,17 +196,17 @@
     "range_bytes": 6558
    },
    "wall_s": [
-    0.34839037503115833,
-    0.3440825000870973,
-    0.3560514999553561,
-    0.35230891592800617,
-    0.3635009159334004,
-    0.3490978751797229,
-    0.3546202080324292
+    0.3475432919804007,
+    0.3420572499744594,
+    0.3465853331144899,
+    0.3379780419636518,
+    0.34099995787255466,
+    0.3660656660795212,
+    0.3377242081332952
    ]
   },
   "w3_wide_scan/fdw": {
-   "statement": "SELECT sum(id) FROM rr_55a34bbc_fdw_wide",
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_fdw_wide",
    "expected": 720600,
    "requests": {
     "catalog_config": 1,
@@ -242,17 +243,17 @@
     "range_bytes": 15324
    },
    "wall_s": [
-    0.7063221659045666,
-    0.72497991588898,
-    0.7954790408257395,
-    0.7529332910198718,
-    0.7593815410509706,
-    0.7421202920377254,
-    0.8028763341717422
+    0.689682750031352,
+    0.692519708070904,
+    0.6751070830505341,
+    0.6799218330997974,
+    0.6789948341902345,
+    0.6573527080472559,
+    0.6842403330374509
    ]
   },
   "w3_wide_scan/managed": {
-   "statement": "SELECT sum(id) FROM rr_55a34bbc_managed_wide",
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_managed_wide",
    "expected": 720600,
    "requests": {
     "catalog_config": 1,
@@ -289,13 +290,13 @@
     "range_bytes": 15324
    },
    "wall_s": [
-    0.7993511250242591,
-    0.7925100831780583,
-    0.7694577497895807,
-    0.6990811671130359,
-    0.7248006658628583,
-    0.6857745419256389,
-    0.6975589168723673
+    0.67329958290793,
+    0.6929701250046492,
+    0.6635524169541895,
+    0.6715931249782443,
+    0.6845482920762151,
+    0.6734071250539273,
+    0.7248522078152746
    ]
   }
  }
