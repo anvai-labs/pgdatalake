@@ -202,19 +202,19 @@ behavior; local runtime for SQL results.
 
 | Workload | Requests off | Requests on | Median off | Median on |
 |---|---:|---:|---:|---:|
-| W1 short read, one scan | 9 | 9 | LAT_OFF_w1 | LAT_ON_w1 |
-| W2 three scans of one table | 27 | 11 | LAT_OFF_w2 | LAT_ON_w2 |
-| W3 twelve-file scan, one scan | 54 | 54 | LAT_OFF_w3 | LAT_ON_w3 |
-| W8 function and two subqueries | 27 | 19 | LAT_OFF_w8 | LAT_ON_w8 |
-| W9 two warehouses, two scans | OFF_w9 | ON_w9 | LAT_OFF_w9 | LAT_ON_w9 |
+| W1 short read, one scan | 9 | 9 | 109.8 | 109.8 |
+| W2 three scans of one table | 27 | 11 | 331.7 | 133.6 |
+| W3 twelve-file scan, one scan | 54 | 54 | 662.5 | 658.0 |
+| W8 function and two subqueries | 27 | 19 | 333.1 | 233.8 |
+| W9 two warehouses, two scans | 18 | 18 | 221.1 | 221.0 |
 
 What this establishes:
 
 1. **A statement reads each object once.** In W2 the second and third scan
    stay off the catalog and read their file through the statement's handle:
    16 fewer requests, and the three scans' identical ranges are fetched once.
-2. **Latency follows requests.** W2 drops LAT_PCT_w2 of its median and W8
-   LAT_PCT_w8. W1 and W3, which share nothing, moved LAT_NOISE with identical
+2. **Latency follows requests.** W2 drops 60% of its median and W8
+   30%. W1 and W3, which share nothing, moved by between -1.2% and 0.7% with identical
    requests: that is this fixture's noise band.
 3. **Two warehouses stay apart.** W9 reads one table in each of two
    warehouses behind one catalog endpoint and token, and each is asked.
