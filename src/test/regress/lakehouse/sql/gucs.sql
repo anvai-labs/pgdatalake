@@ -54,3 +54,12 @@ SET lakehouse.rowgroup_pruning = off;
 SHOW lakehouse.rowgroup_pruning;
 RESET lakehouse.rowgroup_pruning;
 SHOW lakehouse.rowgroup_pruning;
+
+-- reader request reuse (spec 23 §4): off unless a statement's session opts in
+SHOW lakehouse.reuse_scope;
+SET lakehouse.reuse_scope = 'statement';
+SHOW lakehouse.reuse_scope;
+RESET lakehouse.reuse_scope;
+SHOW lakehouse.reuse_scope;
+
+SET lakehouse.reuse_scope = 'bogus';

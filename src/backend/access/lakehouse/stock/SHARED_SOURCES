@@ -9,3 +9,4 @@ fdw_analyze.c
 agg_pullup.c
 count_exists.c
 reader_quals.c
+reader_scope.c

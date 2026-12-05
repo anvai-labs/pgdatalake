@@ -71,9 +71,14 @@ fn physical_row_refuses_invalid_metadata_and_preserves_zero_ids() {
         base.tasks[0].sequence_number = 0; // inherited data sequence
         base.tasks[0].entry.sequence_number = None;
         let resolve = |plan| {
-            let prepared =
-                PreparedReadPlan::legacy(plan, read.schema().clone(), S3Options::default(), None)
-                    .unwrap();
+            let prepared = PreparedReadPlan::legacy_under(
+                plan,
+                read.schema().clone(),
+                S3Options::default(),
+                None,
+                crate::reuse::authority::ReadAuthority::PerOpen,
+            )
+            .unwrap();
             let owner = ScanSession::from_read_plan(prepared);
             let mut out = PgDatalakePhysicalRow::default();
             let ok = unsafe { pg_datalake_scan_resolve_row(&raw const owner, 0, 1, &raw mut out) };

@@ -29,7 +29,8 @@ setting or BI workbook field supplies no such authority.
 
 Treat the returned plan, policy/entitlement revision (where supplied), grant
 generation, resource scope and expiry as distinct. A stable data pin does
-not keep a mutable policy current. Default to statement-local reuse.
+not keep a mutable policy current. Default to statement-local reuse ([implemented
+for unbound scans](../23-reader-reuse.md), 2026-12-05).
 Cross-statement reuse requires provider permission for the copy and evidence
 that covers **every** policy input, including group membership, lookup tables,
 and time-dependent decisions. Where there is no authoritative freshness

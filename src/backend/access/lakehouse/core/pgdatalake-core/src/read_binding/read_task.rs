@@ -6,7 +6,8 @@ use crate::parquet::{
     IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::FileOpenQueue;
-use crate::scan::{load_row_deletes_with_root, open_read_object, ScanPlan, ScanPredicate};
+use crate::reuse::authority::ReadAuthority;
+use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
 
 struct TaskScope {
@@ -24,6 +25,9 @@ pub(crate) struct PreparedReadPlan {
     s3: S3Options,
     predicate: Option<ScanPredicate>,
     deletes: LoadedDeletes,
+    /// What the plan's files open under: per-open, or the statement's handle
+    /// for scans planned inside a scope (spec 23 §4).
+    authority: ReadAuthority,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -62,6 +66,7 @@ impl PreparedReadPlan {
                 field_mode,
                 fields,
             }),
+            ReadAuthority::PerOpen,
         )
     }
 
@@ -75,13 +80,15 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
-    pub(crate) fn legacy(
+    /// `legacy`, under the storage authority the table was observed with.
+    pub(crate) fn legacy_under(
         plan: ScanPlan,
         schema: Schema,
         s3: S3Options,
         predicate: Option<ScanPredicate>,
+        authority: ReadAuthority,
     ) -> Result<Self, StorageError> {
-        Self::prepare(plan, schema, s3, predicate, None)
+        Self::prepare(plan, schema, s3, predicate, None, authority)
     }
 
     fn prepare(
@@ -90,12 +97,14 @@ impl PreparedReadPlan {
         s3: S3Options,
         predicate: Option<ScanPredicate>,
         scope: Option<TaskScope>,
+        authority: ReadAuthority,
     ) -> Result<Self, StorageError> {
         let deletes = load_row_deletes_with_root(
             &plan,
             Some(&s3),
             &schema,
             scope.as_ref().map(|scope| (&scope.root, scope.field_mode)),
+            &authority,
         )?;
         Ok(Self {
             plan,
@@ -104,6 +113,7 @@ impl PreparedReadPlan {
             s3,
             predicate,
             deletes,
+            authority,
         })
     }
 
@@ -218,7 +228,8 @@ impl PreparedReadPlan {
         };
         let open = |index: usize| {
             let path = &self.plan.tasks[index].entry.data_file.file_path;
-            let (io, key) = open_read_object(path, Some(&self.s3), scope.map(|scope| &scope.root))?;
+            let root = scope.map(|scope| &scope.root);
+            let (io, key) = self.authority.open(path, Some(&self.s3), root)?;
             Ok((interrupt_io(io, options), key))
         };
 
