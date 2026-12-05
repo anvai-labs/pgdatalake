@@ -493,6 +493,7 @@ impl BoundReadObservation {
                 Some(&self.s3),
                 predicate,
                 Some(&self.root),
+                &crate::reuse::authority::ReadAuthority::PerOpen,
             ),
         }?;
         plan.validate_scoped_content(md.format_version, &self.root)?;

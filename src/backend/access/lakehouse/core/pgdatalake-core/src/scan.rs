@@ -584,6 +584,24 @@ pub fn plan_scan(
     s3: Option<&S3Options>,
     predicate: Option<&ScanPredicate>,
 ) -> Result<ScanPlan, StorageError> {
+    plan_observed(
+        md,
+        selector,
+        s3,
+        predicate,
+        &crate::reuse::authority::ReadAuthority::PerOpen,
+    )
+}
+
+/// `plan_scan` for a table a statement already observed: its manifest list
+/// and manifests open under `authority` (spec 23 §4).
+pub(crate) fn plan_observed(
+    md: &TableMetadata,
+    selector: Option<&SnapshotSelector>,
+    s3: Option<&S3Options>,
+    predicate: Option<&ScanPredicate>,
+    authority: &crate::reuse::authority::ReadAuthority,
+) -> Result<ScanPlan, StorageError> {
     let snapshot = match selector {
         Some(sel) => md.resolve_snapshot(sel).ok_or_else(|| {
             StorageError::NotFound(format!("time-travel selector {sel:?} matches no snapshot"))
@@ -610,7 +628,15 @@ pub fn plan_scan(
             }
         },
     };
-    plan_snapshot(md, snapshot, md.current_schema(), s3, predicate, None)
+    plan_snapshot(
+        md,
+        snapshot,
+        md.current_schema(),
+        s3,
+        predicate,
+        None,
+        authority,
+    )
 }
 
 pub(crate) fn plan_snapshot(
@@ -620,11 +646,12 @@ pub(crate) fn plan_snapshot(
     s3: Option<&S3Options>,
     predicate: Option<&ScanPredicate>,
     bound_root: Option<&crate::read_binding::S3ReadRoot>,
+    authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<ScanPlan, StorageError> {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
-    let (list_io, list_key) = open_read_object(&snapshot.manifest_list, s3, bound_root)?;
+    let (list_io, list_key) = authority.open(&snapshot.manifest_list, s3, bound_root)?;
     let list_bytes = crate::cache::cached_get_bytes(&list_io, &list_key)?;
     let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
     let list_entries = if scoped_v3 {
@@ -689,7 +716,7 @@ pub(crate) fn plan_snapshot(
             }
         };
         check_read_object(&mle.manifest_path, &md.location, bound_root)?;
-        let (io, key) = open_read_object(&mle.manifest_path, s3, bound_root)?;
+        let (io, key) = authority.open(&mle.manifest_path, s3, bound_root)?;
         let bytes = crate::cache::cached_get_bytes(&io, &key)?;
         let (entries, can_prune_by_partition) = if bound_root.is_some() {
             parse_manifest_with_list_entry(&bytes, mle, spec, md.format_version)?
@@ -845,7 +872,13 @@ pub fn load_row_deletes(
     s3: Option<&S3Options>,
     schema: &crate::catalog::metadata::Schema,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
-    load_row_deletes_with_root(plan, s3, schema, None)
+    load_row_deletes_with_root(
+        plan,
+        s3,
+        schema,
+        None,
+        &crate::reuse::authority::ReadAuthority::PerOpen,
+    )
 }
 
 pub(crate) fn load_row_deletes_with_root(
@@ -853,10 +886,11 @@ pub(crate) fn load_row_deletes_with_root(
     s3: Option<&S3Options>,
     schema: &crate::catalog::metadata::Schema,
     read_scope: Option<(&crate::read_binding::S3ReadRoot, ScopedFieldMode)>,
+    authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
     let mut loaded =
         load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
-            open_read_object(path, s3, read_scope.map(|(root, _)| root))
+            authority.open(path, s3, read_scope.map(|(root, _)| root))
         })?;
     // Scoped manifest planning admits equality deletes only from empty specs.
     loaded.global_equality = read_scope.is_some();
@@ -1281,6 +1315,7 @@ mod scoped_v3_delete_tests {
             Some(&s3),
             predicate,
             Some(&root),
+            &crate::reuse::authority::ReadAuthority::PerOpen,
         );
         worker.join().unwrap();
         plan

@@ -495,7 +495,9 @@ leaves its counters untouched. The Parquet reader retains its per-open
 read-ahead window in either mode.
 
 Reuse a client within an authorized execution when the provider and object
-scope match. Cross-execution or disk reuse requires an independently
+scope match. The unbound read path does so behind `lakehouse.reuse_scope`
+(2026-12-05, [spec 23](23-reader-reuse.md)): scans of one table inside one
+statement share one observation and one storage handle. Cross-execution or disk reuse requires an independently
 approved authorization epoch, invalidation on provider policy changes,
 object identity or version, and a verified retention window. Measure live
 request counts, resident memory and exact result digests before enabling

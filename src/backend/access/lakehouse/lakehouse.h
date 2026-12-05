@@ -67,6 +67,9 @@ extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char
 
 extern void lakehouse_fdw_plan_guc_init(void);
 
+/* reader_scope.c: the statement scope and its GUC, for both faces */
+extern void lakehouse_reader_scope_init(void);
+
 /* Detect read-only binding options on a foreign server. */
 extern bool lakehouse_IsBoundServerOption(const char *name);
 

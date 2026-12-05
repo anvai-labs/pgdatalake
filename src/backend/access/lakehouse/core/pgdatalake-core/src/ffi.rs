@@ -468,9 +468,13 @@ pub unsafe extern "C" fn pg_datalake_scan_new_bound_interruptible(
                 .prepare()?
         } else {
             let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
-            let (plan, s3, schema) =
-                client.scan_table(&ns_levels, &table, predicate.as_ref(), selector.as_ref())?;
-            PreparedReadPlan::legacy(plan, schema, s3, predicate)?
+            let (plan, s3, schema, authority) = client.scan_table_observed(
+                &ns_levels,
+                &table,
+                predicate.as_ref(),
+                selector.as_ref(),
+            )?;
+            PreparedReadPlan::legacy_under(plan, schema, s3, predicate, authority)?
         };
         Ok(ScanSession::from_read_plan(read))
     });
@@ -2241,6 +2245,52 @@ pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequ
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_request_stats_reset() {
     crate::reuse::meter::reset();
+}
+
+/// Statement reuse policy codes (spec 23 §4).
+pub const PG_DATALAKE_REUSE_SCOPE_OFF: i32 = 0;
+pub const PG_DATALAKE_REUSE_SCOPE_STATEMENT: i32 = 1;
+
+/// Set what a statement may share (spec 23 §4). Read when a statement
+/// enters a scope and again whenever a scan asks to share.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_reuse_scope_set_mode(code: i32) {
+    crate::reuse::scope::set_mode(if code == PG_DATALAKE_REUSE_SCOPE_STATEMENT {
+        crate::reuse::scope::ReuseScope::Statement
+    } else {
+        crate::reuse::scope::ReuseScope::Off
+    });
+}
+
+/// Enter the scope of the statement identified by `statement`. Returns
+/// false when reuse is off, in which case nothing was entered.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64) -> bool {
+    crate::reuse::scope::enter(statement)
+}
+
+/// Leave the scope of `statement`, and anything entered after it.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
+    crate::reuse::scope::leave(statement);
+}
+
+/// Leave every scope: the host's transaction aborted.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_scope_clear() {
+    crate::reuse::scope::clear();
 }
 
 /// Toggle phase timing on this backend thread.
@@ -5599,6 +5649,122 @@ mod tests {
             "{stats:?} after reset at {base:?}"
         );
         unsafe { pg_datalake_core_request_stats(std::ptr::null_mut()) };
+    }
+
+    /// R1 as the executor sees it. With reuse off, opening a table's file twice
+    /// is two walks and two footer reads. In one statement the second scan plans
+    /// from the observation the first left and reopens the file through the
+    /// statement's handle, so its footer comes from the block cache and only the
+    /// length probe reaches the provider.
+    #[test]
+    fn a_file_reopened_in_a_statement_reads_its_footer_from_the_block_cache() {
+        use crate::reuse::scope::{self, ReuseScope};
+        use crate::reuse::test_origin::{table_objects, Origin, DATA, METADATA, WALK};
+        use tiny_http::Method;
+        let origin = Origin::start(table_objects(), METADATA);
+        let text = |value: &str| CString::new(value).unwrap();
+        let (endpoint, warehouse, namespace, table) = (
+            text(&origin.endpoint),
+            text("smoke"),
+            text("analytics"),
+            text("events"),
+        );
+        let (key, secret, projection) = (text("fixture"), text("secret-a"), text(r#"["id"]"#));
+        let open_file = || {
+            let mut err = [0 as c_char; 1024];
+            let session = unsafe {
+                crate::ffi::pg_datalake_scan_new(
+                    endpoint.as_ptr(),
+                    warehouse.as_ptr(),
+                    std::ptr::null(),
+                    namespace.as_ptr(),
+                    table.as_ptr(),
+                    endpoint.as_ptr(),
+                    key.as_ptr(),
+                    secret.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert!(!session.is_null(), "scan_new failed");
+            let rows = unsafe {
+                crate::ffi::pg_datalake_rows_open(
+                    session,
+                    0,
+                    projection.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert!(
+                !rows.is_null(),
+                "rows_open failed: {:?}",
+                err.iter()
+                    .take_while(|byte| **byte != 0)
+                    .map(|byte| *byte as u8 as char)
+                    .collect::<String>()
+            );
+            unsafe { crate::ffi::pg_datalake_rows_close(rows) };
+            unsafe { crate::ffi::pg_datalake_scan_free(session) };
+        };
+
+        scope::set_mode(ReuseScope::Off);
+        let mark = origin.mark();
+        open_file();
+        open_file();
+        // each: the five-request walk, then HEAD, footer tail, footer metadata
+        assert_eq!(origin.since(mark).len(), 2 * (WALK + 3));
+
+        scope::set_mode(ReuseScope::Statement);
+        scope::enter(1);
+        let mark = origin.mark();
+        open_file();
+        open_file();
+        scope::leave(1);
+        let requests = origin.since(mark);
+        assert_eq!(
+            requests.len(),
+            WALK + 3 + 1,
+            "the second open reaches the provider once"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| *method == Method::Head && path == DATA)
+                .count(),
+            2,
+            "the length probe is never cached"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| *method == Method::Get && path == DATA)
+                .count(),
+            2,
+            "one footer: two ranges, read once"
+        );
+    }
+
+    /// The C struct's fields are read by name on the SQL side. Every walk
+    /// issues one config and one loadTable request, so a swap of the two
+    /// would pass any walk-based test; pin the mapping with distinct values.
+    #[test]
+    fn request_stats_export_keeps_each_counter_in_its_field() {
+        let stats = PgDatalakeRequestStats::from(crate::reuse::meter::RequestCounters {
+            config: 1,
+            load_table: 2,
+            list_tables: 3,
+        });
+        assert_eq!(
+            (
+                stats.catalog_config_gets,
+                stats.catalog_load_table_gets,
+                stats.catalog_list_gets
+            ),
+            (1, 2, 3)
+        );
     }
 
     /// P3 core: delta payload round-trip — rows written in the typed

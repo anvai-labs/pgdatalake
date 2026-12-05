@@ -136,3 +136,27 @@ SHOW lakehouse.rowgroup_pruning;
  on
 (1 row)
 
+-- reader request reuse (spec 23 §4): off unless a statement's session opts in
+SHOW lakehouse.reuse_scope;
+ lakehouse.reuse_scope 
+-----------------------
+ off
+(1 row)
+
+SET lakehouse.reuse_scope = 'statement';
+SHOW lakehouse.reuse_scope;
+ lakehouse.reuse_scope 
+-----------------------
+ statement
+(1 row)
+
+RESET lakehouse.reuse_scope;
+SHOW lakehouse.reuse_scope;
+ lakehouse.reuse_scope 
+-----------------------
+ off
+(1 row)
+
+SET lakehouse.reuse_scope = 'bogus';
+ERROR:  invalid value for parameter "lakehouse.reuse_scope": "bogus"
+HINT:  Available values: off, statement.
