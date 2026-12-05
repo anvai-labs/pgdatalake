@@ -24,6 +24,7 @@ symbols, and one linked in a flat namespace leaves every symbol to the
 loader, which finds the server's first.
 
     python3 scripts/check_core_symbol_bindings.py MODULE SERVER_BINARY
+    python3 scripts/check_core_symbol_bindings.py --self-test
 
 Exit status 1 lists the misbound symbols and says where the fix belongs.
 """
@@ -52,15 +53,24 @@ def run(command):
         raise SystemExit(f"{' '.join(command)} failed: {failure.stderr.strip()}")
 
 
-def imports(module):
-    """Symbol -> image the linker bound it to."""
-    listing = run(["dyld_info", "-imports", str(module)])
+def parse_imports(listing):
+    """Symbol -> image the linker bound it to, in `dyld_info -imports` output."""
     bound = {}
     for line in listing.splitlines():
+        # "[ordinal]  _symbol  [weak-import]  (from image)". The ordinal
+        # column is printed for an image linked with chained fixups only.
         parts = line.split()
-        # "_symbol  [weak-import]  (from image)"
-        if "(from" in parts and parts[0].startswith("_"):
-            bound[parts[0]] = parts[parts.index("(from") + 1].rstrip(")")
+        if "(from" not in parts:
+            continue
+        symbols = [part for part in parts[:parts.index("(from")] if part.startswith("_")]
+        if symbols:
+            bound[symbols[-1]] = parts[parts.index("(from") + 1].rstrip(")")
+    return bound
+
+
+def imports(module):
+    """Symbol -> image the linker bound it to."""
+    bound = parse_imports(run(["dyld_info", "-imports", str(module)]))
     if not bound:
         raise SystemExit(f"{module}: dyld_info listed no imports")
     return bound
@@ -80,11 +90,40 @@ def exports(server):
     return defined
 
 
+def self_test():
+    """Both listings dyld_info prints give the same bindings."""
+    lines = ("_hash_create  (from libSystem)\n"
+             "         _palloc  [weak-import]  (from postgres)\n"
+             "         _lakehouse_own  (from libdyld.dylib)\n")
+    listings = {
+        # an image with classic load commands
+        "classic": "        -imports:\n" + lines,
+        # an image linked with chained fixups prints the ordinal column first
+        "chained fixups": "        -imports:\n" + "".join(
+            f"      0x{number:04X}  {line}\n"
+            for number, line in enumerate(lines.splitlines())),
+    }
+    expected = {"_hash_create": "libSystem", "_palloc": "postgres",
+                "_lakehouse_own": "libdyld.dylib"}
+    for name, listing in listings.items():
+        bound = parse_imports(listing)
+        if bound != expected:
+            raise SystemExit(f"self-test: a {name} listing parsed as {bound}")
+    print("check_core_symbol_bindings: self-test OK")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("module", type=pathlib.Path)
-    parser.add_argument("server", type=pathlib.Path, help="the postgres binary")
+    parser.add_argument("module", type=pathlib.Path, nargs="?")
+    parser.add_argument("server", type=pathlib.Path, nargs="?", help="the postgres binary")
+    parser.add_argument("--self-test", action="store_true",
+                        help="check the listing parser on both of its listings and exit")
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    if args.module is None or args.server is None:
+        parser.error("a module and the server binary are required")
 
     bound = imports(args.module)
     server_symbols = exports(args.server)

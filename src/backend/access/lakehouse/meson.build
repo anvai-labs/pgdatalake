@@ -77,6 +77,15 @@ lakehouse = shared_module('lakehouse',
 # (server_symbols.c holds the definitions that keep the three known ones).
 # The server binary is read by its path: it is defined after this directory,
 # so it cannot be listed in `depends`; `meson test` builds every target first.
+# Its listing parser is checked on every host: dyld_info prints an ordinal
+# column first for an image linked with chained fixups, which no module in
+# this tree is.
+test('lakehouse/core-symbol-bindings-parser', python,
+  args: [
+    meson.project_source_root() / 'scripts/check_core_symbol_bindings.py',
+    '--self-test',
+  ],
+  suite: 'lakehouse')
 if host_system == 'darwin'
   test('lakehouse/core-symbol-bindings', python,
     args: [

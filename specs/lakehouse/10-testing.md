@@ -298,7 +298,9 @@ need.
   record of the linked module and fails when a server symbol is bound to a
   library; the meson build runs it as the `lakehouse/core-symbol-bindings`
   test on macOS, so a new collision fails the suite. Another name gets a
-  forward there.
+  forward there. `dyld_info` lists an image linked with chained fixups with an
+  ordinal column first; the script reads both listings, and its `--self-test`
+  of them runs as `lakehouse/core-symbol-bindings-parser` on every host.
 - **`psql` must find the build tree's `libpq`.** macOS strips
   `DYLD_LIBRARY_PATH` from the environment when the regress driver launches
   `psql` through `/bin/sh`. Configure with
