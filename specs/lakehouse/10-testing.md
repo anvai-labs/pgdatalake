@@ -308,14 +308,13 @@ need.
   /usr/local/pgsql/lib/libpq.5.dylib @rpath/libpq.5.dylib <binary>` followed
   by `codesign -f -s - <binary>`.
 
-With both, `meson test --suite lakehouse`, `meson test --suite regress` and
-the reader-reuse smoke run unchanged. The lakehouse suite loads the
-installed module, so after every rebuild run the install step again (and
-the `libpq` rewrite) before trusting a regress result: the binding check
-inspects the module in the build tree and can fail while the suite still
-passes against the previous install. Evidence produced on macOS is
-local-runtime evidence for the same build; provider behavior still needs
-the Linux hosts' fixtures.
+With both, `meson test --suite lakehouse` and `meson test --suite regress` run
+unchanged. The lakehouse suite loads the installed module, so after every
+rebuild run the install step again (and the `libpq` rewrite) before trusting
+a regress result: the binding check inspects the module in the build tree and
+can fail while the suite still passes against the previous install. Evidence
+produced on macOS is local-runtime evidence for the build that produced it;
+provider behavior still needs the Linux hosts' fixtures.
 
 ### Write-staging serialization decision (2026-11-20)
 

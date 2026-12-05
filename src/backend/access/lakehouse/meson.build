@@ -75,6 +75,8 @@ lakehouse = shared_module('lakehouse',
 # system library can export another of the server's names. Checked on the
 # linked module, so a new collision fails this suite instead of a backend
 # (server_symbols.c holds the definitions that keep the three known ones).
+# The server binary is read by its path: it is defined after this directory,
+# so it cannot be listed in `depends`; `meson test` builds every target first.
 if host_system == 'darwin'
   test('lakehouse/core-symbol-bindings', python,
     args: [

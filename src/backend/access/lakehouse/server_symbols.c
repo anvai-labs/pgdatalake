@@ -17,10 +17,6 @@
  * private to the module: nothing outside it can bind to them. Other systems
  * compile none of this and call the server's functions directly.
  *
- * scripts/check_core_symbol_bindings.py fails the lakehouse suite on macOS
- * when a server symbol is bound to a library again; a new collision gets a
- * forward here.
- *
  * PostgreSQL's own modules are linked against the server executable
  * (-bundle_loader). That needs the executable when the module links, and this
  * module's directory is processed before the executable is defined.

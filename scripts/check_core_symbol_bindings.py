@@ -18,12 +18,14 @@ to the server's functions (src/backend/access/lakehouse/server_symbols.c).
 
 Every symbol the server exports must therefore be left to the loader, which
 takes it from the server. This checks the linker's own record, so it runs on
-macOS only. The lakehouse meson build runs it as a test; it works on any
-module, however it was linked:
+macOS only. The lakehouse meson build runs it as a test. It works on any
+module: one linked with -bundle_loader names the server executable for its
+symbols, and one linked in a flat namespace leaves every symbol to the
+loader, which finds the server's first.
 
     python3 scripts/check_core_symbol_bindings.py MODULE SERVER_BINARY
 
-Exit status 1 lists the symbols and the flag that fixes each.
+Exit status 1 lists the misbound symbols and says where the fix belongs.
 """
 
 import argparse
@@ -33,17 +35,21 @@ import sys
 
 
 # How the linker records a symbol the loader will take from the server: left
-# by name, or bound to the main executable (a module linked with -bundle_loader).
-LOAD_TIME = ("<flat-namespace>", "<main-executable>")
+# by name; bound to the main executable (a module linked with -bundle_loader);
+# or, in a flat namespace, recorded against the module itself and resolved in
+# load order, the server executable first.
+LOAD_TIME = ("<flat-namespace>", "<main-executable>", "<this-image>")
 
 
 def run(command):
-    """A tool's output, or a plain message when the tool is not installed."""
+    """A tool's output, or a plain message when it cannot run."""
     try:
         return subprocess.run(command, capture_output=True, text=True,
                               check=True).stdout
     except FileNotFoundError:
         raise SystemExit(f"this check needs {command[0]}: it runs on macOS")
+    except subprocess.CalledProcessError as failure:
+        raise SystemExit(f"{' '.join(command)} failed: {failure.stderr.strip()}")
 
 
 def imports(module):
