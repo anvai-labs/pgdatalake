@@ -206,19 +206,20 @@ what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
 difference. The two settings were measured in pairs in one backend, which
-arm goes first alternating, 7 pairs, 10 ms emulated per request, FDW face.
-Requests are identical on both faces and across pairs. Latency is client
-wall time in milliseconds. Evidence: emulator or fixture for request
+arm goes first alternating, 7 pairs, 10 ms emulated per request, FDW face
+(the managed face's medians are within 8 ms of these). Requests are
+identical on both faces and across pairs, and so are the results. Latency is
+client wall time in milliseconds. Evidence: emulator or fixture for request
 behavior; local runtime for SQL results.
 [Paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
 
-| Workload | Requests off | Requests on | Median off | Median on |
-|---|---:|---:|---:|---:|
-| W1 short read, one scan | 9 | 9 | 109.8 | 109.8 |
-| W2 three scans of one table | 27 | 11 | 331.7 | 133.6 |
-| W3 twelve-file scan, one scan | 54 | 54 | 662.5 | 658.0 |
-| W8 function and two subqueries | 27 | 19 | 333.1 | 233.8 |
-| W9 two warehouses, two scans | 18 | 18 | 221.1 | 221.0 |
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 9 | 116.6 (112.9–125.1) | 116.9 (113.6–119.0) |
+| W2 three scans of one table | 27 | 11 | 348.8 (333.9–363.0) | 141.4 (136.3–150.5) |
+| W3 twelve-file scan, one scan | 54 | 54 | 691.3 (666.9–705.5) | 695.1 (680.1–724.3) |
+| W8 function and two subqueries | 27 | 19 | 350.4 (333.9–362.5) | 247.6 (231.9–254.2) |
+| W9 two warehouses, two scans | 18 | 18 | 229.3 (221.4–238.0) | 227.3 (226.8–247.9) |
 
 What this establishes:
 
@@ -226,8 +227,12 @@ What this establishes:
    stay off the catalog and read their file through the statement's handle:
    16 fewer requests, and the three scans' identical ranges are fetched once.
 2. **Latency follows requests.** W2 drops about 60% of its median and W8
-   about 30%. W1, W3 and W9, which share nothing, moved by at most NOISE
-   with identical requests: that is this fixture's noise band.
+   about 30%: each request removed takes its round trip with it, about 13 ms
+   here, the emulated 10 and the loopback's own. W1, W3 and W9, which share
+   nothing and issue identical requests, moved by at most 0.9% in the
+   receipt, and by up to 5% across the three runs this receipt took on a
+   machine that carried an unrelated build's load: that is this fixture's
+   noise band.
 3. **Two warehouses stay apart.** W9 reads one table in each of two
    warehouses behind one catalog endpoint and token, and each is asked.
 4. **Nothing leaks past a statement, and nothing joins a cursor.** After
