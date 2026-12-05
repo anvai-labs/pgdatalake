@@ -953,5 +953,114 @@
       "previous_retained_capacity_bytes": 3209144,
       "charged_payload_bytes": 1721024
     }
+  },
+  "footer_guard_replay": {
+    "module_sha256": "55a7b1bce43716307ce4d6be54455ddd5281564ff0153fb26a062008bd2d379d",
+    "stock_module_sha256": "4917addff808b13727e7c68c9619bc5c9bd3d1d43f6e4e7cdeb450fb4f05704d",
+    "candidate_parent": "de9938b3c5aece03ca117dbf3f2a604743c32e1c",
+    "modified_source_blobs_sha256": {
+      "src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs": "ed2add13dfd515db8eeae58fbe74b9c6a1f36c3edf2eaa1f975fa6e80075fd7a",
+      "src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/coalescing.rs": "40121bc673276e985ce0f6f94625430f188d9c6c908b1c2063e8a55a4784b243"
+    },
+    "runner_sha256": {
+      "matrix-wide.py": "fcf10bdf775d8f1dc88b5ff912fda53294fa3133173b3a1d3a6f75117c14d146",
+      "qualify.sh": "49e00c0923119a27aa31d2bba4dcd65030c80b66b15ac78a8008eb682be94e6b"
+    },
+    "scope": "One signed sample per case on the rebuilt footer-guard binary. Both wide layouts exceed the 1024-row small first-batch gate.",
+    "verification": {
+      "rust_passed": 312,
+      "rust_failed": 0,
+      "rust_ignored": 1,
+      "native_regression_groups_passed": 13,
+      "stock_defaults_verified": true,
+      "red_case": "coalescing_declines_a_projected_chunk_crossing_the_footer",
+      "test_lint_only_rebuild_byte_identical": true
+    },
+    "measurements": {
+      "sf10-footer-candidate": {
+        "limit6": {
+          "backend_pid": 180106,
+          "seconds": 0.41052814200520515,
+          "signed_object_trace_sha256": "acec58619fcd5ff7409789142e5a162cf64d3e4172e5fccae2ce8059f541e5b4",
+          "digest": "e4756f849bfdd4c86da3eeb888678c341fbf1c8e09c41e5d5e1c61d59e9c1f57",
+          "result_rows": 1,
+          "range_get": 20,
+          "whole_get": 2,
+          "head": 1,
+          "catalog_requests": 1,
+          "response_bytes": 1346224,
+          "requests": 23
+        },
+        "wide": {
+          "backend_pid": 180113,
+          "seconds": 144.0251375073567,
+          "signed_object_trace_sha256": "978218e61ad382909f66e41c49038542041d2a550108e1cb369506e7f0f5420a",
+          "digest": "9ec5dd13e709a7018972a17045e9363e1b7c50a24a1a547c8403e7ba04139151",
+          "result_rows": 1,
+          "range_get": 1326,
+          "whole_get": 2,
+          "head": 73,
+          "catalog_requests": 1,
+          "response_bytes": 231800705,
+          "requests": 1401
+        }
+      },
+      "sf1-footer-candidate": {
+        "limit6": {
+          "backend_pid": 184886,
+          "seconds": 0.40529906284064054,
+          "signed_object_trace_sha256": "ebe08c304ddd911c195900d0fa29d9aedfae3f8f65159a51822ae04a7920877a",
+          "digest": "e99be5644c8c9c0524b4e84ec968c04049980539d0ded08ed0b987fbae0d7231",
+          "result_rows": 1,
+          "range_get": 20,
+          "whole_get": 3,
+          "head": 1,
+          "catalog_requests": 1,
+          "response_bytes": 955837,
+          "requests": 24
+        },
+        "wide": {
+          "backend_pid": 184894,
+          "seconds": 14.387342077679932,
+          "signed_object_trace_sha256": "682f55b1eb604bc6f3698a891da054b4a7d4793864a68ea3b5b1bbf9527192b2",
+          "digest": "9ae5c7dedccd51715b416bca9f45b8bba2c23383958f3eba5aaf57d6a989af85",
+          "result_rows": 1,
+          "range_get": 153,
+          "whole_get": 3,
+          "head": 8,
+          "catalog_requests": 1,
+          "response_bytes": 20539905,
+          "requests": 164
+        }
+      },
+      "sf10-footer-late-candidate": {
+        "limit6": {
+          "backend_pid": 185335,
+          "seconds": 0.41356700472533703,
+          "signed_object_trace_sha256": "acec58619fcd5ff7409789142e5a162cf64d3e4172e5fccae2ce8059f541e5b4",
+          "digest": "e4756f849bfdd4c86da3eeb888678c341fbf1c8e09c41e5d5e1c61d59e9c1f57",
+          "result_rows": 1,
+          "range_get": 20,
+          "whole_get": 2,
+          "head": 1,
+          "catalog_requests": 1,
+          "response_bytes": 1346224,
+          "requests": 23
+        },
+        "wide": {
+          "backend_pid": 185342,
+          "seconds": 2.8271144973114133,
+          "signed_object_trace_sha256": "ca5b6c2772f6f6420113b9340a883dd6d3ea910b2134ec25cffa0d8fb8d2478c",
+          "digest": "58fd72f6e7e7e1b9d405c16dd9d755c66961f84971d607fa9ae1bc82a41b02b8",
+          "result_rows": 1,
+          "range_get": 41,
+          "whole_get": 2,
+          "head": 2,
+          "catalog_requests": 1,
+          "response_bytes": 5963553,
+          "requests": 45
+        }
+      }
+    }
   }
 }

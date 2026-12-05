@@ -47,8 +47,9 @@ The shared Rust task opener can opt into overlapping disjoint byte windows
 for an interruptible Parquet read. The decoder must request the projected
 ranges for the same batch before the reader schedules them. The policy
 admits one row group of up to 1,024 rows and at most four windows totaling
-64 KiB of compressed bytes. Adjacent ranges share a window. Reads stay
-within each projected window and use the authorized task's storage handle,
+64 KiB of compressed bytes. Adjacent ranges share a window. Each window
+must fit between the leading Parquet magic and the observed footer. Reads
+use the authorized task's storage handle,
 cache identity and cancellation. The host bounds active readers.
 
 The fork and stock FDW sample `lakehouse.parallel_small_ranges` at scan
@@ -116,7 +117,7 @@ limit. [Coverage and eligibility](02e-read-window-policy.md#dense-row-group-read
 | Boundary | Required behavior |
 |---|---|
 | Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. The PostgreSQL adapter defaults to `budgeted` growth and zero-gap coalescing on authorized, interruptible reads. Embedded hosts choose their own policy. |
-| Physical range | Half-open offsets within one validated projected chunk for growth. The small first-batch coalescer can span touching projected chunks. The continued-group action merges simultaneously due ranges, with optional gaps or whole-group reads requiring separate configuration. Continued-group reads retain their 1 MiB cap and 64 KiB extra-byte limit. The separate later-file touching-pair action has a 2 MiB cap per GET. The ordinary reader handles the first group of a continued scan and ineligible layouts. Include hidden equality-delete leaves for ordinary growth admission. |
+| Physical range | Half-open offsets within one validated projected chunk for growth. The small first-batch coalescer can span touching projected chunks between the leading magic bytes and the observed footer. The continued-group action merges simultaneously due ranges, with optional gaps or whole-group reads requiring separate configuration. Continued-group reads retain their 1 MiB cap and 64 KiB extra-byte limit. The separate later-file touching-pair action has a 2 MiB cap per GET. The ordinary reader handles the first group of a continued scan and ineligible layouts. Include hidden equality-delete leaves for ordinary growth admission. |
 | Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
 | Memory | At most 4 MiB of retained window payloads per open file. The ordinary budget uses up to four 1 MiB slots or up to eight 512 KiB slots in `budgeted` mode. Charge exact retained touching-pair bytes to that same file budget. A continued group retires ordinary windows before fetching at most 1 MiB. Measure the live response, its exact decoder slices, page bodies, the block cache and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
 | Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |
@@ -284,9 +285,13 @@ and page consumers copy their requested bytes from the retained allocation.
 A gap, legacy index-page offset, unproved footer or oversized pair keeps the
 ordinary path. The reader uses one I/O permit and keeps the first-file
 ordinary prefix. An early close inside a later file can leave part of an
-admitted pair unused. Setting coalescing `off` disables the pair and the
-other coalescing paths. Setting window growth `off` restores ordinary
-within-chunk reads. Existing deployments can set both values explicitly.
+admitted pair unused. Setting `lakehouse.read_coalescing=off` disables
+later-file pairs and default zero-gap admission. An explicitly enabled
+continued-group policy or parallel small-range mode can still batch
+ranges. To restore the old ordinary reader settings, set coalescing and
+window growth to `off`, `lakehouse.parquet_range_gap_bytes=0`,
+`lakehouse.parquet_whole_group_threshold_bps=10000`, and
+`lakehouse.parallel_small_ranges=off`.
 
 The signed red fixture issues a touching pair once, holds its response,
 cancels, and checks the exact pair plan and rows on retry. Its unprojected
@@ -354,6 +359,14 @@ reached its 180-second cap after 7,281 observed requests and 142,900,222
 response bytes. Those SF10 figures measure the completed prefix. The same
 module served the 1 MiB opt-in control and the old-default diagnostic. [Rebuilt module, exact pins,
 per-trial counts and digests](fixtures/parquet-prefetch-default.json)
+
+The first-batch footer guard was added after the paired qualification.
+The rebuilt module replayed one SF1 wide scan, one SF10 wide scan and
+one SF10 cutoff, each with its first-row control. Their typed results and
+ordered signed object requests matched the earlier 2 MiB execution
+exactly, including response bytes. Full-scan latency in the guard replay
+was 14.387 seconds on SF1 and 144.025 seconds on SF10. The 312-test Rust
+suite and all 13 native SQL regression groups passed with the guard.
 
 **Produces.** Wire receipt, exact trace and a bounded host policy. A
 candidate must preserve coverage and avoid whole-object data downloads.
