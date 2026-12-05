@@ -57,14 +57,15 @@ def parse_imports(listing):
     """Symbol -> image the linker bound it to, in `dyld_info -imports` output."""
     bound = {}
     for line in listing.splitlines():
-        # "[ordinal]  _symbol  [weak-import]  (from image)". The ordinal
-        # column is printed for an image linked with chained fixups only.
-        parts = line.split()
-        if "(from" not in parts:
+        # "[ordinal]  _symbol[+0xaddend]  [weak-import]  (from image)". The
+        # ordinal column is printed for an image linked with chained fixups
+        # only; the addend, for a bind at an offset into the symbol.
+        if "(from" not in line:
             continue
-        symbols = [part for part in parts[:parts.index("(from")] if part.startswith("_")]
+        before, image = line.split("(from", 1)
+        symbols = [part for part in before.split() if part.startswith("_")]
         if symbols:
-            bound[symbols[-1]] = parts[parts.index("(from") + 1].rstrip(")")
+            bound[symbols[-1].split("+", 1)[0]] = image.strip().rstrip(")")
     return bound
 
 
@@ -91,20 +92,25 @@ def exports(server):
 
 
 def self_test():
-    """Both listings dyld_info prints give the same bindings."""
-    lines = ("_hash_create  (from libSystem)\n"
-             "         _palloc  [weak-import]  (from postgres)\n"
-             "         _lakehouse_own  (from libdyld.dylib)\n")
+    """Both listings dyld_info prints give the same bindings, an addend
+    included."""
+    classic = ("_hash_create  (from libSystem)\n"
+               "         _palloc  [weak-import]  (from postgres)\n"
+               "         _lakehouse_own  (from libdyld.dylib)\n"
+               "         _hash_search  (from libSystem)\n")
+    chained = ("      0x0000  _hash_create  (from libSystem)\n"
+               "      0x0001  _palloc  [weak-import]  (from postgres)\n"
+               "      0x0002  _lakehouse_own  (from libdyld.dylib)\n"
+               # a bind with an addend: the symbol, then an offset
+               "      0x0003  _hash_search+0x100  (from libSystem)\n")
     listings = {
         # an image with classic load commands
-        "classic": "        -imports:\n" + lines,
+        "classic": "        -imports:\n" + classic,
         # an image linked with chained fixups prints the ordinal column first
-        "chained fixups": "        -imports:\n" + "".join(
-            f"      0x{number:04X}  {line}\n"
-            for number, line in enumerate(lines.splitlines())),
+        "chained fixups": "        -imports:\n" + chained,
     }
     expected = {"_hash_create": "libSystem", "_palloc": "postgres",
-                "_lakehouse_own": "libdyld.dylib"}
+                "_lakehouse_own": "libdyld.dylib", "_hash_search": "libSystem"}
     for name, listing in listings.items():
         bound = parse_imports(listing)
         if bound != expected:
@@ -121,6 +127,8 @@ def main():
                         help="check the listing parser on both of its listings and exit")
     args = parser.parse_args()
     if args.self_test:
+        if args.module is not None or args.server is not None:
+            parser.error("--self-test takes no module or server")
         return self_test()
     if args.module is None or args.server is None:
         parser.error("a module and the server binary are required")
