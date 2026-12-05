@@ -18,13 +18,10 @@ with L2 conditional on its residuals. [Owners and gates](modules/README.md#reade
 
 ### Reader performance and host qualification status
 
-Three of eight tracked gates have landed (37.5%). This is a milestone count
-with equal weights. It does not estimate engineering hours or calendar time.
-
 ```text
 [DONE q35 attribution] --> [DONE grouped rewrite #141] --> [ACTIVE paired receipt #142]
                                                                         |
-[ACTIVE P3 sweep and resilience] ---------------------------------------+--> [WAIT scale + selector fit]
+[DONE #144 sweep checks and catalog retry] --> [OPEN qualified sweep] ---+--> [WAIT scale + selector fit]
 
 [DONE bounded opens #143] --+--> [WAIT ProximaDB tiles]
                             +--> [WAIT Python Arrow C Stream]
@@ -39,17 +36,32 @@ local test covers the plan change and result parity. Named SF1/SF10 measurements
 remain open. [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
 [Paired q35 qualification](https://github.com/anvai-labs/pgdatalake/pull/142)
 
-The sweep digest update is locally verified. Stock PG19 and DuckDB agreed on
-a fixture with reversed result order, duplicate rows, NULL dates and exact
+The sweep digest update and bounded catalog retry are merged in #144. Stock
+PG19 and DuckDB agreed on a fixture with reversed result order, duplicate rows, NULL dates and exact
 decimals. A same-count change failed and withheld the timing summary. The
 catalog-config retry is also verified locally. The loopback fixture observed
 recovery after one connection refusal, failure after two refusals, the
 remaining deadline on retry, and a single attempt on response timeout.
 The fork exposes `lakehouse.read_profile(true)` for snapshot and reset in
-one backend. P3 integration and the full pinned sweep remain open.
+one backend. The full independently qualified pinned sweep remains open.
 [Sweep contract](../../scripts/perf/README.md#full-sweep-result-checking) ·
 [Catalog contract](03-catalog.md#2-rest-catalog-operation-contracts) ·
 [Read profiling](21-cache-performance-plan.md#opt-in-read-phase-diagnostic)
+
+The reader performance reconciliation keeps the historical LAN cohorts,
+the q35 plan-placement control, and the current baseline separate. q33 and
+q85 already use the grouped CTE rewrite on the archived admitted shape.
+Profile CTE build, consumer work and spill on those queries before changing
+the matcher. Treat #141 range overlap and #165 budgeted growth as separate
+opt-in trials. [Reader performance handoff](handoffs/reader-perf-2026-12-03.md)
+
+The `f3c874a965e` release replay qualified all 32 completed FDW statements on the
+signed SF1 fixture. q17 and q28 reached the 40-second cap. Range overlap
+held typed results and I/O fixed in three pairs each for q35 and q31. Use
+q17/q28 for the next planner diagnostic and keep overlap opt-in pending a
+higher RTT measurement. The clean LAN replay completed all 34 statements
+and had matching logical I/O on 32 of the 33 historical counterparts.
+[Pinned replay and native controls](modules/fixtures/tpcds-join-cardinality/develop-reader-rebaseline.json)
 
 The ProximaDB and Python qualification gates can proceed independently of
 the PostgreSQL selector fit. Each host still needs its own pin, cancellation
@@ -101,8 +113,9 @@ The next independent work
 packages are Python Arrow C Stream release semantics and downstream native
 split scheduling. New managed wiring and cross-host performance evidence
 remain open. See the [module dependency table](modules/02d-embedded-published-reader.md#work-packages-and-integration-order)
-for the file owners and first reds. R4 owns slot cost. Reconcile PR #109's native
-batch/planning proposal on this baseline before it changes a shared interface.
+for the file owners and first reds. R4 owns slot cost. #109 landed the
+shared floating-predicate guard and q4 fixture correction. The reader and
+host adapter contracts own future native batch and planning changes.
 The upstream sync has its separate integration queue.
 
 The read-window policy has a shared Rust `auto` mode for published Parquet reads. It starts conservatively per file and uses the second physical batch pull to admit bounded growth. Explicit `off` and `on` remain controls. The [policy and evidence contract](modules/02e-read-window-policy.md) owns the measured covariates, action labels and promotion gates. [Host adapter work packages](modules/02d-embedded-published-reader.md#composing-the-reader-with-an-external-execution-engine) describe where ProximaDB and the embedded client can consume an admitted owned stream and which visibility guarantees each host must supply.
