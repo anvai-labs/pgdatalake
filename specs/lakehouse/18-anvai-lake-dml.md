@@ -9,6 +9,17 @@ The chosen default for newly created managed tables is v3 once the writer and ma
 
 Start with external reads and staged append. Qualify direct copy-on-write (COW) for bounded corrections. Keep frequent point changes on ordinary PostgreSQL heap tables with a transactionally recorded outbox or CDC path until the managed current-state model meets the same workload. Support deferred UPDATE and DELETE only after proving row identity, conflict handling, and recovery. This sequences the product by customer value and allows an integrated UX without making an Iceberg scan the hot path of an operational application. [Product and publication proposal](17-anvai-lake-product.md)
 
+## Superseded
+
+2026-12-04. Section 3c described direct external writes as "per-statement
+Iceberg COW/DV commits" in a future band. [Module 05b](modules/05b-fdw-direct-writes.md)
+now specifies the first band differently: opt-in append only, one catalog
+commit per transaction per table at pre-commit (a literal per-statement
+commit could not honor `ROLLBACK`), `UPDATE`/`DELETE` still refused, with
+the F1–F11 tests it must pass. The read-only refusal in 3c stays the
+contract until that band is qualified; nothing in the proposal is
+implemented.
+
 ## 1. Current state and release boundaries
 
 Opt-in enrollment binds ordinary staged INSERT to its authority and table. For the enrolled v2 append profile, a scoped fixture exercises claim, send and lookup across a local restart. A separate SQL fixture holds three PostgreSQL snapshots through catalog acceptance and checks the compatible published pin and visible append overlay for each. The COW guard rejects delete-bearing source snapshots and moved source pins. [Restart fixture](../../src/test/lakehouse/fixtures/bound-publication-restart.py) · [Managed SQL fixture](../../src/test/lakehouse/fixtures/managed-cut-sql-check.py) · [Receipt contract](modules/03a-client-receipts.md) · [Core release gates](modules/08a-core-release-gates.md)
@@ -151,9 +162,11 @@ The FDW registers scan routines only — no `PlanForeignModify` /
 tables are refused by core PostgreSQL with `0A000` ("cannot insert into
 foreign table" and the analogous update/delete errors) before any catalog
 request. That refusal is the contract for this profile, with a named
-fail-closed control (boundary test T6). Direct external writes (per-statement
-Iceberg COW/DV commits, no publication coalescing) are a separately gated
-future band — [module 05](modules/05-iceberg-mutations.md).
+fail-closed control (boundary test T6). Direct external writes (no
+publication coalescing; one catalog commit per transaction per table) are a
+separately gated future band — [module 05](modules/05-iceberg-mutations.md);
+the proposed append-only band and its test matrix are specified in
+[module 05b](modules/05b-fdw-direct-writes.md) (proposal, not implemented).
 
 ## 4. Customer journeys and thought experiments
 
