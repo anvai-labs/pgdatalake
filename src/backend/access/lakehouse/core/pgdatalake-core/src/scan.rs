@@ -878,20 +878,28 @@ pub fn load_row_deletes(
         schema,
         None,
         &crate::reuse::authority::ReadAuthority::PerOpen,
+        false,
     )
 }
 
+/// `skip_file_head`: the scan trusts the manifest's file sizes, so a
+/// deletion-vector file is opened at its declared length without a HEAD
+/// (spec 23 §5).
 pub(crate) fn load_row_deletes_with_root(
     plan: &ScanPlan,
     s3: Option<&S3Options>,
     schema: &crate::catalog::metadata::Schema,
     read_scope: Option<(&crate::read_binding::S3ReadRoot, ScopedFieldMode)>,
     authority: &crate::reuse::authority::ReadAuthority,
+    skip_file_head: bool,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
-    let mut loaded =
-        load_row_deletes_from_files(plan, schema, read_scope.map(|(_, mode)| mode), |path| {
-            authority.open(path, s3, read_scope.map(|(root, _)| root))
-        })?;
+    let mut loaded = load_row_deletes_from_files(
+        plan,
+        schema,
+        read_scope.map(|(_, mode)| mode),
+        |path| authority.open(path, s3, read_scope.map(|(root, _)| root)),
+        skip_file_head,
+    )?;
     // Scoped manifest planning admits equality deletes only from empty specs.
     loaded.global_equality = read_scope.is_some();
     Ok(loaded)
@@ -902,6 +910,7 @@ fn load_row_deletes_from_files(
     schema: &crate::catalog::metadata::Schema,
     field_mode: Option<ScopedFieldMode>,
     open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
+    skip_file_head: bool,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
     use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
 
@@ -909,7 +918,7 @@ fn load_row_deletes_from_files(
     let mut loaded = LoadedDeletes::default();
     if let Some(data_files) = &plan.scoped_v3_data {
         loaded.scoped_v3 = true;
-        load_scoped_deletion_vectors(plan, data_files, &open, &mut loaded)?;
+        load_scoped_deletion_vectors(plan, data_files, &open, &mut loaded, skip_file_head)?;
     }
     for t in &plan.delete_tasks {
         let file = &t.entry.data_file;
@@ -1104,6 +1113,7 @@ fn load_scoped_deletion_vectors(
     data_files: &BTreeMap<String, ScopedDataFile>,
     open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
     loaded: &mut crate::parquet::LoadedDeletes,
+    skip_file_head: bool,
 ) -> Result<(), StorageError> {
     let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for task in &plan.delete_tasks {
@@ -1125,7 +1135,8 @@ fn load_scoped_deletion_vectors(
     }
     for (path, entries) in containers {
         let (io, key) = open(path)?;
-        let reader = crate::puffin::PuffinDvReader::open(io, key, entries[0].0.file_size)?;
+        let reader =
+            crate::puffin::PuffinDvReader::open(io, key, entries[0].0.file_size, skip_file_head)?;
         for (descriptor, target, sequence_number) in entries {
             let positions = reader.read_dv(
                 descriptor.target,
@@ -1661,6 +1672,7 @@ mod scoped_v3_delete_tests {
             plan.scoped_v3_data.as_ref().unwrap(),
             |_| panic!("stale deletion vector opened"),
             &mut loaded,
+            false,
         )
         .unwrap();
         assert!(loaded.deletion_vectors.is_empty());
@@ -1676,6 +1688,7 @@ mod scoped_v3_delete_tests {
             plan.scoped_v3_data.as_ref().unwrap(),
             |_| panic!("Puffin opened for a pruned data file"),
             &mut loaded,
+            false,
         )
         .unwrap();
         assert!(loaded.deletion_vectors.is_empty());
@@ -1754,6 +1767,7 @@ mod scoped_v3_delete_tests {
                 Ok((io.clone(), path.rsplit('/').next().unwrap().into()))
             },
             &mut loaded,
+            false,
         )
         .unwrap();
         assert_eq!(opened.get(), 1);
@@ -3814,7 +3828,13 @@ mod eq_delete_binding_tests {
 
         // load deletes with the schema: key binds to [id] via equality_ids
         let scoped_load = |plan: &ScanPlan, schema: &Schema, mode| {
-            load_row_deletes_from_files(plan, schema, Some(mode), |path| open_for(path, None))
+            load_row_deletes_from_files(
+                plan,
+                schema,
+                Some(mode),
+                |path| open_for(path, None),
+                false,
+            )
         };
 
         // Exercise the internal key projection with the key absent from SQL output.

@@ -177,6 +177,7 @@ static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = false;
+static bool lakehouse_skip_file_head = false;
 bool		lakehouse_parallel_small_ranges = false;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
 bool		lakehouse_read_profile_enabled = false;
@@ -206,6 +207,12 @@ static void
 assign_read_coalescing(bool enabled, void *extra)
 {
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
+}
+
+static void
+assign_skip_file_head(bool enabled, void *extra)
+{
+	pg_datalake_core_skip_file_head_set_enabled(enabled);
 }
 
 static void
@@ -300,6 +307,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
+	DefineCustomBoolVariable("lakehouse.skip_file_head",
+							 "Open Parquet data and deletion-vector files at the length the manifest declares, without a HEAD (spec 23 §5). A length that differs is an error.",
+							 NULL,
+							 &lakehouse_skip_file_head,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_skip_file_head, NULL);
 	lakehouse_file_open_guc_init();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",

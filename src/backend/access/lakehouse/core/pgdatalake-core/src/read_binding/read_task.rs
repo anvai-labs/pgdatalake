@@ -2,10 +2,11 @@
 
 use super::{BoundSnapshotPlan, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
+use crate::manifest::DataFile;
 use crate::parquet::{
     IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, ScopedFieldMode, ScopedFields,
 };
-use crate::read_parallel::FileOpenQueue;
+use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
 use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
@@ -28,6 +29,10 @@ pub(crate) struct PreparedReadPlan {
     /// What the plan's files open under: per-open, or the statement's handle
     /// for scans planned inside a scope (spec 23 §4).
     authority: ReadAuthority,
+    /// Whether this scan's opens trust the manifest's file sizes and send no
+    /// HEAD (spec 23 §5). Read from `lakehouse.skip_file_head` once, here,
+    /// before any file is opened.
+    skip_file_head: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -99,12 +104,14 @@ impl PreparedReadPlan {
         scope: Option<TaskScope>,
         authority: ReadAuthority,
     ) -> Result<Self, StorageError> {
+        let skip_file_head = skip_file_head();
         let deletes = load_row_deletes_with_root(
             &plan,
             Some(&s3),
             &schema,
             scope.as_ref().map(|scope| (&scope.root, scope.field_mode)),
             &authority,
+            skip_file_head,
         )?;
         Ok(Self {
             plan,
@@ -114,7 +121,23 @@ impl PreparedReadPlan {
             predicate,
             deletes,
             authority,
+            skip_file_head,
         })
+    }
+
+    /// The handle for one data file, held to the length the manifest
+    /// declares for it when this scan sends no HEAD (spec 23 §5).
+    fn declare_len(&self, file: &DataFile, io: StorageIo) -> Result<StorageIo, StorageError> {
+        if !self.skip_file_head {
+            return Ok(io);
+        }
+        let len = u64::try_from(file.file_size_in_bytes).map_err(|_| {
+            StorageError::Decode(format!(
+                "manifest file size {} for {} is not a byte length",
+                file.file_size_in_bytes, file.file_path
+            ))
+        })?;
+        Ok(io.with_declared_len(len))
     }
 
     /// Called before tiles are issued and after the complete snapshot and its
@@ -227,10 +250,11 @@ impl PreparedReadPlan {
             (base, hint) => base.as_ref().or(hint),
         };
         let open = |index: usize| {
-            let path = &self.plan.tasks[index].entry.data_file.file_path;
+            let file = &self.plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
-            let (io, key) = self.authority.open(path, Some(&self.s3), root)?;
-            Ok((interrupt_io(io, options), key))
+            let (io, key) = self.authority.open(&file.file_path, Some(&self.s3), root)?;
+            let io = self.declare_len(file, interrupt_io(io, options))?;
+            Ok((io, key))
         };
 
         if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {

@@ -160,3 +160,31 @@ SHOW lakehouse.reuse_scope;
 SET lakehouse.reuse_scope = 'bogus';
 ERROR:  invalid value for parameter "lakehouse.reuse_scope": "bogus"
 HINT:  Available values: off, statement.
+-- manifest-length open (spec 23 §5): off unless the session opts in
+SHOW lakehouse.skip_file_head;
+ lakehouse.skip_file_head 
+--------------------------
+ off
+(1 row)
+
+SET lakehouse.skip_file_head = on;
+SHOW lakehouse.skip_file_head;
+ lakehouse.skip_file_head 
+--------------------------
+ on
+(1 row)
+
+SET lakehouse.skip_file_head = off;
+SHOW lakehouse.skip_file_head;
+ lakehouse.skip_file_head 
+--------------------------
+ off
+(1 row)
+
+RESET lakehouse.skip_file_head;
+SHOW lakehouse.skip_file_head;
+ lakehouse.skip_file_head 
+--------------------------
+ off
+(1 row)
+

@@ -144,6 +144,13 @@ pub extern "C" fn pg_datalake_core_read_coalescing_set_enabled(enabled: bool) {
     READ_COALESCING.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `lakehouse.skip_file_head`: scans trust the manifest's file sizes and
+/// open their Parquet files without a HEAD (spec 23 §5).
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_skip_file_head_set_enabled(enabled: bool) {
+    crate::read_parallel::set_skip_file_head(enabled);
+}
+
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_window_growth_set_enabled(enabled: bool) {
     pg_datalake_core_read_window_growth_set_mode(if enabled {

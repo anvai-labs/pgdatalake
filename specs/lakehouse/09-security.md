@@ -154,8 +154,14 @@ share only if they present the same catalog token and the same storage
 credentials; to the catalog and the store that is one principal, whichever
 PostgreSQL logins present it. A client whose token comes from a token provider
 shares nothing. The provider still decides every first read of a key or range
-(spec 21 I1, spec 23 R1), and every file open still sends its length probe.
-With the setting off nothing is shared.
+(spec 21 I1, spec 23 R1). With the manifest-length open off every file open
+sends its length probe; with `lakehouse.skip_file_head = on` (2026-12-05,
+spec 23 §5) the probe is gone and the handle's first read is the footer's
+tail range, which still reaches the provider under the same credentials and
+carries its decision. A scan trusts only a length the catalog's manifest
+declares and the store's response confirms; a differing length is an error,
+never a second request.
+With the reuse setting off nothing is shared.
 
 The scope serves only its statement, and only while that statement runs: it
 ends with the statement, including one that failed inside a savepoint, so no

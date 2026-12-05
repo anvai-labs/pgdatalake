@@ -11,8 +11,9 @@ faces: a foreign table and an attached managed table.
     python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
 
 `--arm off` asserts the request shape before reuse and `--arm on` the shape
-the reuse settings are specified to produce. `--arm paired` runs both, one
-pair at a time in one backend, and is the receipt the spec quotes.
+the reuse settings are specified to produce: no HEAD on a file open (spec 23
+§5) besides the sharing of §4. `--arm paired` runs both, one pair at a time
+in one backend, and is the receipt the spec quotes.
 """
 
 import argparse
@@ -47,10 +48,11 @@ SETTINGS = {
     "lakehouse.parallel_small_ranges": "off",
 }
 # The reuse settings under test (spec 23), by arm. `paired` measures the
-# other two alternately in one backend, so drift affects both equally.
+# other two alternately in one backend, so drift affects both equally. With
+# the manifest-length open on (§5), a file open sends no HEAD.
 ARMS = {
     "off": {},
-    "on": {"lakehouse.reuse_scope": "statement"},
+    "on": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"},
 }
 RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_reset();"
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
@@ -342,14 +344,16 @@ def measure(backend, origin, objects, statement, scopes=0, failures=0):
     }
 
 
-def check(sample, scans, walks, manifests, files):
+def check(sample, scans, walks, manifests, files, skip_head):
     """The request shape of one statement: `scans` of tables with `manifests`
     manifests that open `files` data files per scan, making `walks`
-    independent observations."""
+    independent observations. Each scan sends a HEAD per file it opens,
+    unless it trusts the manifest's lengths (spec 23 §5): then none."""
     requests = sample["requests"]
     expected = {
         "catalog_config": walks, "catalog_load_table": walks, "metadata_whole": walks,
-        "manifest_list": walks, "manifest": walks * manifests, "data_head": scans * files,
+        "manifest_list": walks, "manifest": walks * manifests,
+        "data_head": 0 if skip_head else scans * files,
         "footer_range": 2 * walks * files, "data_range": walks * files, "data_whole": 0,
     }
     for kind, count in expected.items():
@@ -394,7 +398,8 @@ def run_workload(backend, origin, objects, name, relation, function, arm, sample
     walks = scans if arm == "off" else shared_walks
     for sample in runs:
         assert sample["output"] == str(value), (name, sample["output"], value)
-        check(sample, scans=scans, walks=walks, manifests=manifests, files=files)
+        check(sample, scans=scans, walks=walks, manifests=manifests, files=files,
+              skip_head=arm == "on")
     return report(name, relation, runs)
 
 
@@ -416,7 +421,7 @@ def run_paired(backend, origin, objects, name, relation, function, pairs):
             sample = measure(backend, origin, objects, statement)
             assert sample["output"] == str(value), (name, arm, sample["output"], value)
             check(sample, scans=scans, walks=scans if arm == "off" else shared_walks,
-                  manifests=manifests, files=files)
+                  manifests=manifests, files=files, skip_head=arm == "on")
             runs[arm].append(sample)
     return {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
 
@@ -425,7 +430,8 @@ def scans_outside_executor(backend, origin, objects, relations, unanalyzed, scop
     """ANALYZE and a planner estimate open their scans outside the executor.
     They walk the catalog even with a cursor open, and walk no less for it:
     between a cursor's fetches its scope is not running, and nothing that is
-    not the cursor's statement may use it. That holds for ANALYZE of either
+    not the cursor's statement may use it. Both run with the settings on
+    (spec 23 §5: a file open sends no HEAD). That holds for ANALYZE of either
     face, the table the cursor reads included. ANALYZE of a foreign table
     asks the catalog twice (the planner's size estimate and the sample), of a
     managed table once (the sample). The planner asks the catalog only for a
@@ -459,11 +465,11 @@ def probe_next_statement(backend, origin, objects, relation, arm, samples):
             for _ in range(samples)]
     origin.point("small", 0)
     assert before["output"] == "20100", before["output"]
-    check(before, scans=1, walks=1, manifests=1, files=1)
+    check(before, scans=1, walks=1, manifests=1, files=1, skip_head=True)
     for sample in runs:
         assert sample["output"] == "45150", "a statement observed an earlier statement's table"
         # the commit carried the first manifest forward and added one file
-        check(sample, scans=1, walks=1, manifests=2, files=2)
+        check(sample, scans=1, walks=1, manifests=2, files=2, skip_head=True)
     return {"before_commit": before["output"], "after_commit": report(
         "w6_statement_after_a_blind_commit", relation, runs)}
 
@@ -500,7 +506,8 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     declared = measure(backend, origin, objects,
                        f"BEGIN; DECLARE {tag}_cur CURSOR FOR SELECT sum(id) FROM {relation}",
                        scopes=1)
-    check(declared, scans=opened, walks=opened, manifests=1, files=0)
+    check(declared, scans=opened, walks=opened, manifests=1, files=0,
+              skip_head=True)
     # A DO block is not an executor statement: it has no scope of its own,
     # so from it the count is the cursors the transaction holds open.
     from_do = measure(backend, origin, objects,
@@ -522,16 +529,22 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
         for kind in ("catalog_config", "catalog_load_table", "metadata_whole"):
             assert nested["requests"][kind] == 2, (kind, nested["requests"])
         first = measure(backend, origin, objects, f"FETCH 1 IN {tag}_cur;", scopes=1)
-        check(first, scans=1, walks=1, manifests=1, files=1)
+        check(first, scans=1, walks=1, manifests=1, files=1, skip_head=True)
         assert first["output"] == "20100", first["output"]
     origin.point("small", 1)
     # The cursor's scope stays, and only the cursor's statement uses it:
     # another engine has committed, and ANALYZE reads what it finds itself.
     outside_while_open = scans_outside_executor(backend, origin, objects, analyzed,
                                                 next(iter(unanalyzed[1:]), None), 1)
+    # ANALYZE opened each table's file twice, itself: two opens are four
+    # footer ranges that reached the origin, and a HEAD each unless the arm
+    # trusts the manifest's lengths (spec 23 §5). The managed cursor's fetch
+    # cached those very ranges under its own handle; a scan that joined it
+    # would have sent none.
+    heads = 0 if ARMS["on"].get("lakehouse.skip_file_head") == "on" else 2
     for table, requests in outside_while_open["analyze"].items():
-        assert requests["data_head"] == 2, ("ANALYZE read the cursor's old snapshot",
-                                            table, requests)
+        assert requests["data_head"] == heads and requests["footer_range"] == 4, (
+            "ANALYZE read the cursor's old snapshot", table, requests)
     fetched = measure(backend, origin, objects,
                       f"FETCH 1 IN {tag}_cur; CLOSE {tag}_cur; COMMIT;")
     after = measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
@@ -542,7 +555,7 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     assert fetched["requests"]["catalog_config"] == 0, fetched["requests"]
     assert after["output"] == "45150", ("a statement reused the closed cursor's scope",
                                         after["output"])
-    check(after, scans=1, walks=1, manifests=2, files=2)
+    check(after, scans=1, walks=1, manifests=2, files=2, skip_head=True)
     return {"failed_statement": failed["output"].strip(),
             "scopes_seen_from_a_do_block": "live=1",
             "scans_outside_executor_after_failure": outside_after_failure,
@@ -719,7 +732,7 @@ def drop_objects(backend, tag):
 
 
 def run_probes(backend, origin, objects, tag, samples):
-    """The probes run with the setting on, so that they can catch reuse."""
+    """The probes run with the settings on, so that they can catch reuse and a HEAD."""
     backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS["on"].items()))
     found = {}
     for face in ("fdw", "managed"):

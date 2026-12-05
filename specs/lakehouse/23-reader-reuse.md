@@ -1,10 +1,11 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
-Status: PROPOSED v1 (2026-12-05). Slice 0 (§2, measure) and slice 1 (§4,
-statement scope) are implemented. Slices 2 and 3 (§5–§6) are planned and
-land one PR each, behind a GUC that defaults to today's behavior. Amends spec 15 §6.2/§6.3 and spec 21 §6 when
-those slices land. Evidence classes follow RULES §10; every claim below names
-where it was observed.
+Status: PROPOSED v1 (2026-12-05). Slices 0 (§2, measure), 1 (§4, statement
+scope) and 2 (§5, manifest-length open) are implemented. Slice 3 (§6) is
+planned and lands behind a GUC that defaults to today's behavior. Slices 1
+and 2 amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3
+amends spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
+RULES §10; every claim below names where it was observed.
 
 ## 1. Problem
 
@@ -198,10 +199,11 @@ from a token provider shares nothing.
 **Seam.** A `ReadAuthority` travels with the prepared plan and is passed
 explicitly: per-open or the statement's handle. With the setting on, objects
 in the statement's bucket are read through clones of that handle; anything
-else opens as before. The length probe (HEAD) is still sent on every file
-open. Bound and scoped reads keep per-open handles, and the managed cut's
-authorization flow is not touched. A parallel worker is a process of its own
-with scopes of its own; nothing crosses from the leader.
+else opens as before. The length probe (HEAD) is sent on every file open
+unless the manifest-length open is on too (§5). Bound and scoped reads keep
+per-open handles, and the managed cut's authorization flow is not touched.
+A parallel worker is a process of its own with scopes of its own; nothing
+crosses from the leader.
 
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans
@@ -257,14 +259,75 @@ What this establishes:
 6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
 
-## 5. Slice 2 — manifest-length open (planned)
+## 5. Slice 2 — manifest-length open (implemented)
 
-**Not implemented.** GUC `lakehouse.skip_file_head`, default `off`.
+GUC `lakehouse.skip_file_head`, bool, default `off`, `PGC_USERSET`. It is
+read once per scan, when the scan's plan is prepared, so every file that
+scan opens, its delete files included, is opened the same way. With the
+setting off every request sequence is exactly what it was.
 
-The opener takes `file_size_in_bytes` from the manifest and skips the HEAD.
-The first ranged read returns the true object length; a length that differs
-from the manifest is a loud error, the law the deletion-vector reader already
-applies, never a fallback. Expected: W3 drops from 54 requests to 42.
+**What it does.** Every Parquet file open sent one HEAD to learn the
+object's length, then two ranged GETs for the footer. The manifest already
+declares that length (`file_size_in_bytes` on every data and delete file
+entry) and the first footer range's response names it again
+(`Content-Range`). With the setting on the opener takes the declared
+length, places the footer from it, and sends no HEAD. The ranged read
+behind it, `StorageIo::get_range_with_meta`, returns what the response
+carries besides its bytes, the full object length and the ETag, with the
+same request, accounting (`range_gets`, `range_bytes`, the header and body
+timers) and body validation as `get_range`. The ETag is returned for slice
+3's conditional GET; nothing reads it yet. A `file://` store answers the
+same call from the file it opened: its length as stat'ed on that handle,
+and an ETag the store builds from inode, mtime and length. A local stat is
+not a provider request, and the setting applies there unchanged.
+
+**One footer read for both open paths.** `read_parallel::read_footer` reads
+the footer for the per-task open (`ParquetRows::open_internal`, through the
+block cache, as the builder's own footer reads were) and for the lookahead
+wave (`load_footer`, through the handle and never the cache, as before). It
+takes an optional declared length. Without one it sends the HEAD, as before.
+With one it reads the last 8 bytes at once, and a response the store gave
+must name the declared length. A range the block cache served made no
+request and is not checked again: that entry was fetched under the same
+handle, which saw the response. The wave keeps its footer-slot admission,
+its timeout and its cancellation; only its HEAD is gone.
+
+**The loud-mismatch rule.** A length in a response that differs from the
+manifest's is `StorageError::Decode`: "object size N differs from the
+manifest's M". The open raises it: there is no row reader yet, the one range
+that revealed the mismatch is the only request the file received, and no
+HEAD follows, never. A shorter and a longer declared length both fail this
+way (the store clips a longer one, and the `Content-Range` still names the
+true length). A declared length too short to hold a footer, or a negative
+manifest size, is refused without a request. A declared length whose footer
+would begin past the object's end is refused by the store itself (416 on
+S3), before the reader has a length to compare. The deletion-vector reader
+applies the same law: its trailer's range response supplies the length the
+HEAD used to.
+
+**Which opens skip the HEAD.** Established by signed wire tests in the Rust
+core (`read_task_tests.rs`, `puffin/selected.rs`, `read_parallel.rs`) and
+by the smoke through PostgreSQL on both faces.
+
+| Open | Setting off | Setting on |
+|---|---|---|
+| Data file, per-task open (both faces) | HEAD, then 2 footer ranges | 2 footer ranges |
+| Data file, lookahead wave (bound reads) | HEAD, then 2 footer ranges per file | 2 footer ranges per file |
+| Deletion-vector (Puffin) file, format 2 | one whole-object GET | unchanged: no HEAD to skip |
+| Deletion-vector (Puffin) file, format 3 | HEAD, trailer, magic, footer, blob ranges | the same without the HEAD; the trailer's response must name the manifest's size |
+| Parquet position-delete file | one whole-object GET | unchanged: no HEAD to skip |
+| Parquet equality-delete file | one whole-object GET | unchanged: no HEAD to skip |
+| COW rewrite (`pg_datalake_rows_open_path`), the write path's deletion-vector read | HEAD | unchanged: no manifest entry to trust |
+
+**What is unchanged.** With the setting off, every request sequence is
+exactly what it was, pinned by the same tests. The setting is a per-scan
+snapshot like `lakehouse.read_coalescing`: a parallel worker prepares its
+own plan and reads it there, and a scan opened outside the executor reads
+it too. Rows, plans and digests do not depend on it (I2). A first read of
+any object still reaches the provider (I1, R1): the footer's tail range
+stands where the HEAD stood. Bound and scoped reads keep per-open handles.
+The format 2 deletion-vector path and the Parquet delete files, read whole,
+make the same requests under both settings.
 
 ## 6. Slice 3 — cross-statement reuse (planned)
 
@@ -299,5 +362,6 @@ observation under REPEATABLE READ.
 
 - Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
 - Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2: pending.
+- Slice 2, manifest-length open: the paired receipt lands with its
+  measurement commit.
 - Slice 3: pending.

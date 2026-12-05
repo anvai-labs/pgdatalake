@@ -290,6 +290,15 @@ pub(crate) async fn wait_for_read<T>(
     }
 }
 
+/// What the response to a ranged GET carries about the whole object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMetadata {
+    /// The object's full length, as the response's `Content-Range` names it.
+    pub size: u64,
+    /// The object's `ETag`, when the store sent one.
+    pub e_tag: Option<String>,
+}
+
 /// An open handle to one object-store location.
 ///
 /// Cheap to CLONE (the store is behind an Arc): P0b's `RangedReader` owns
@@ -303,6 +312,10 @@ pub struct StorageIo {
     pub(crate) read_coalescing: bool,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) read_window_growth: ReadWindowGrowth,
+    /// The length the manifest declares for the object this handle opens,
+    /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
+    /// without a HEAD, and a response to a footer range must name it.
+    declared_len: Option<u64>,
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
@@ -503,6 +516,7 @@ impl StorageIo {
             read_coalescing: false,
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
+            declared_len: None,
         })
     }
 
@@ -511,6 +525,34 @@ impl StorageIo {
     pub(crate) fn with_read_window_growth(mut self, growth: ReadWindowGrowth) -> Self {
         self.read_window_growth = growth;
         self
+    }
+
+    /// Trust the manifest's `file_size_in_bytes` for the object this handle
+    /// opens (spec 23 §5): the Parquet opener sends no HEAD and holds the
+    /// store to this length.
+    #[must_use]
+    pub(crate) fn with_declared_len(mut self, len: u64) -> Self {
+        self.declared_len = Some(len);
+        self
+    }
+
+    pub(crate) fn declared_len(&self) -> Option<u64> {
+        self.declared_len
+    }
+
+    /// A plain handle over a test-supplied store, with the cache identity
+    /// `scope`: for stores a test observes directly.
+    #[cfg(test)]
+    pub(crate) fn test_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
+        Self {
+            scope_id: scope.into(),
+            store: std::sync::Arc::from(store),
+            read_interrupt: None,
+            read_coalescing: false,
+            parallel_small_ranges: false,
+            read_window_growth: ReadWindowGrowth::Off,
+            declared_len: None,
+        }
     }
 
     pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
@@ -576,7 +618,8 @@ impl StorageIo {
     /// Object length via HEAD (P0b): the parquet `ChunkReader` needs the
     /// file size to seek the footer. One stat per open — cheap, and NOT
     /// cached (a stat is metadata, not the immutable-bytes the §6.2 law
-    /// is about).
+    /// is about). Not sent by a Parquet open that carries a declared
+    /// length (`with_declared_len`, spec 23 §5).
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
         self.read(self.stat_len_async(key))
     }
@@ -609,6 +652,31 @@ impl StorageIo {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        self.get_range_with_meta_async(key, offset, len)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// `get_range_async`, also returning what the response's metadata
+    /// carries about the whole object: its full length and its `ETag` (spec
+    /// 23 §5). Same request, accounting and body validation. A `file://`
+    /// store answers from the file it opened: the length it stat'ed on that
+    /// handle and an `ETag` built from inode, mtime and length.
+    pub fn get_range_with_meta(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.read(self.get_range_with_meta_async(key, offset, len))
+    }
+
+    pub(crate) async fn get_range_with_meta_async(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
         let opts = GetOptions {
@@ -622,6 +690,10 @@ impl StorageIo {
                 .await
                 .map_err(StorageError::from_provider_read)?
         };
+        let meta = ObjectMetadata {
+            size: response.meta.size,
+            e_tag: response.meta.e_tag.clone(),
+        };
         let bytes = {
             let _timer = Timer::new(|p| &mut p.range_body_ns);
             collect_range_body(response).await?
@@ -630,7 +702,7 @@ impl StorageIo {
             o.range_gets += 1;
             o.range_bytes += bytes.len() as u64;
         });
-        Ok(bytes)
+        Ok((bytes, meta))
     }
 
     /// Hash a complete object without retaining its contents or using the scan cache.
@@ -777,8 +849,10 @@ impl StorageIo {
 /// Validate the delivered body before it can become a cache entry.
 async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
     if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
-        // The SDK's direct file read detects truncation. Its stream can
-        // repeatedly yield empty chunks if the file shrinks after opening.
+        // A `file://` store: the SDK's direct file read detects truncation.
+        // Its stream can repeatedly yield empty chunks if the file shrinks
+        // after opening. No provider request was made; the metadata the
+        // caller read off this result is the file's stat on the open handle.
         return Ok(result
             .bytes()
             .await
@@ -909,6 +983,7 @@ mod tests {
             read_coalescing: false,
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
+            declared_len: None,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
 
