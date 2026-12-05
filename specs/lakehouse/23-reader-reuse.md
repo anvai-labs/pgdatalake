@@ -183,19 +183,20 @@ fixture for request behavior; local runtime for SQL results.
 
 | Workload | Requests off | Requests on | Median off | Median on |
 |---|---:|---:|---:|---:|
-| W1 short read, one scan | 9 | 9 | LAT_OFF_w1 | LAT_ON_w1 |
-| W2 three scans of one table | 27 | 11 | LAT_OFF_w2 | LAT_ON_w2 |
-| W3 twelve-file scan, one scan | 54 | 54 | LAT_OFF_w3 | LAT_ON_w3 |
-| W8 function and two subqueries | 27 | 19 | LAT_OFF_w8 | LAT_ON_w8 |
+| W1 short read, one scan | 9 | 9 | 126.9 | 118.8 |
+| W2 three scans of one table | 27 | 11 | 355.0 | 148.5 |
+| W3 twelve-file scan, one scan | 54 | 54 | 687.5 | 694.7 |
+| W8 function and two subqueries | 27 | 19 | 366.6 | 249.5 |
 
 What this establishes:
 
 1. **A statement reads each object once.** In W2 the second and third scan
    stay off the catalog and read their file through the statement's handle:
    16 fewer requests, and the three scans' identical ranges are fetched once.
-2. **Latency follows requests.** Three alternating rounds of the two arms
-   put the W2 saving at 58% of the median and W8 at 36%; W1 and W3, which
-   share nothing, moved by under 4%.
+2. **Latency follows requests.** W2 drops 58% of its median and W8 32%. W1
+   and W3, which share nothing, moved by 6% and −1% with identical requests:
+   that is this fixture's noise band, far from either saving. Three
+   alternating rounds of the two arms gave the same picture (58% and 36%).
 3. **Nothing leaks past a statement.** A statement after another engine's
    commit returns the committed rows and makes a full walk, under both
    settings. A cursor returns the rows of the snapshot it was declared on.
