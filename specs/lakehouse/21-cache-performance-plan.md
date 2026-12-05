@@ -379,10 +379,11 @@ bytes. The same-build gate-off arm used 9,451 and 261,992,424.
 SF1 grouped q1 moved from 3,179,820 bytes to 6,527,353. Both query
 digests matched. The single-slot design failed the read-byte guard.
 
-The revised Rust owner retains one window per admitted chunk, keyed by
-the validated chunk end within the open file. The FDW snapshots
-`lakehouse.read_window_growth` at scan open, defaults it to off and
-requires the existing interruptible read entry point. Admission uses
+The revised Rust owner retained one window per admitted chunk, keyed by
+the validated chunk end within the open file. This benchmark's FDW sampled
+`lakehouse.read_window_growth` at scan open with a built-in default of `off`
+and required the existing interruptible read entry point. See the
+[current policy and defaults](modules/02e-read-window-policy.md#deterministic-auto-mode). Admission uses
 the effective Parquet projection including hidden equality-delete
 columns. More than four projected leaves or unproved chunk extents
 use the legacy path. There is no new scan descriptor or storage
@@ -737,10 +738,11 @@ experiment can test whether larger groups qualify without full-chunk
 overfetch. Record the group-layout distribution on the workload before
 projecting q1/q9/q10 savings.
 
-The confirmed pilot uses an internal Rust demand adapter. The C/FFI
-boundary adds a Boolean setting hook and keeps the scan ABI. The
-`lakehouse.read_coalescing` GUC defaults to off in both packages. Values
-are captured at scan admission and apply to the interruptible FDW path.
+The pilot used an internal Rust demand adapter. The C/FFI boundary added
+a Boolean setting hook and kept the scan ABI. The pilot packages defaulted
+`lakehouse.read_coalescing` to `off`. Values are captured at scan admission
+and apply to the interruptible FDW path. See the
+[current policy and defaults](modules/02e-read-window-policy.md#deterministic-auto-mode).
 Managed scan applicability requires its own cut and parity receipt.
 
 The implementation admits one row group with 1–1,024 rows and at most
@@ -1553,9 +1555,9 @@ per-query byte deltas are in the committed artifact.
   range GETs, −35.6% total range GETs.
 - Compute-bound q4 +7.4% is the exception (join-bound, I/O plays no
   role) — the join-shape lane covers it.
-- Gate-default disposition (§5.2.4 condition): `auto` **stays opt-in** —
-  q4-class compute-bound regressions exist and the §16 sample is one
-  workload; promotion to default requires the SF10 requalification.
+- This campaign kept `auto` opt-in. It sampled one workload and observed
+  a q4 latency regression. The separate bounded `budgeted` rollout has
+  its own [decision and receipt](modules/02e-read-window-policy.md#deterministic-auto-mode).
 - q9 cumulative arc, from committed receipts: 839.26 s (§4
   pre-projection receipt) → 31.58 s here = **26.6×**; the projection fix
   contributed 12.3× of that and #110's bounded conditional bodies the

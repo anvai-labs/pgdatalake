@@ -131,7 +131,7 @@ pub extern "C" fn pg_datalake_core_group_threshold_set(bps: i32) {
     READ_GROUP_THRESHOLD.store(bps, std::sync::atomic::Ordering::Relaxed);
 }
 
-static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
@@ -141,7 +141,7 @@ pub const PG_DATALAKE_WINDOW_BUDGETED: i32 = 3;
 
 // Backend-local GUC, snapshotted once for each PostgreSQL scan.
 static READ_WINDOW_GROWTH: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(PG_DATALAKE_WINDOW_OFF);
+    std::sync::atomic::AtomicI32::new(PG_DATALAKE_WINDOW_BUDGETED);
 
 fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
     match code {

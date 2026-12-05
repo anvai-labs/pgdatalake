@@ -115,10 +115,10 @@ limit. [Coverage and eligibility](02e-read-window-policy.md#dense-row-group-read
 
 | Boundary | Required behavior |
 |---|---|
-| Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. Gate growth through the authorized, interruptible reader and keep it off by default. |
-| Physical range | Half-open offsets within one validated projected chunk for growth. The small first-batch coalescer can span touching projected chunks. The opt-in continued-group action can merge bounded gaps between simultaneously due ranges or fetch the full validated span of a later group. Required chunks must fit the 1 MiB cap, and extra reads are limited to 64 KiB for the group. The ordinary reader handles the first group of a continued scan and ineligible layouts. Include hidden equality-delete leaves for ordinary growth admission. |
+| Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. The PostgreSQL adapter defaults to `budgeted` growth and zero-gap coalescing on authorized, interruptible reads. Embedded hosts choose their own policy. |
+| Physical range | Half-open offsets within one validated projected chunk for growth. The small first-batch coalescer can span touching projected chunks. The continued-group action merges simultaneously due ranges, with optional gaps or whole-group reads requiring separate configuration. Continued-group reads retain their 1 MiB cap and 64 KiB extra-byte limit. The separate later-file touching-pair action has a 2 MiB cap per GET. The ordinary reader handles the first group of a continued scan and ineligible layouts. Include hidden equality-delete leaves for ordinary growth admission. |
 | Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
-| Memory | At most 4 MiB of retained ordinary growth windows per open file, using up to four 1 MiB slots or up to eight 512 KiB slots in the budgeted mode. A continued group retires those windows before fetching at most 1 MiB. Measure the live response, its exact decoder slices, page bodies, the block cache and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
+| Memory | At most 4 MiB of retained window payloads per open file. The ordinary budget uses up to four 1 MiB slots or up to eight 512 KiB slots in `budgeted` mode. Charge exact retained touching-pair bytes to that same file budget. A continued group retires ordinary windows before fetching at most 1 MiB. Measure the live response, its exact decoder slices, page bodies, the block cache and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
 | Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |
 | Measurement | Count wire attempts and response body bytes independently. A backend-local logical counter covers only successfully served Parquet ranges and may include cache hits. Record JSON metadata ranges separately. |
 
@@ -255,7 +255,7 @@ alternating pairs per scale. Each scale matched exact results and unique
 Parquet coverage. Response bytes held at 20,553,194 on SF1 and
 231,939,706 on SF10. The six-column LIMIT retained its exact object
 request sequence. The tests qualified signed range cancellation, retry,
-and the existing retained-window cap. The server defaults remain opt-in.
+and the existing retained-window cap. This experiment used an opt-in server build.
 [Matched qualification receipt](fixtures/parquet-budgeted-continuation.json)
 
 ### Touching columns in a later file
@@ -269,16 +269,24 @@ An abandoned file or one with no live rows supplies no continuation. Rewind
 creates a fresh admission state. This does not authorize data reads on
 speculative footer lookahead.
 
-The opt-in `budgeted` reader and `lakehouse.read_coalescing` can schedule
-disjoint pairs of touching projected chunks in a single delete-free
-row group without a reader predicate. The ranges must stay before the validated footer and
-have a combined span of at most 1 MiB. Each pair replaces two 512 KiB slots.
-A demand in that pair triggers one signed fetch. Header and page consumers
-copy just their requested bytes from the shared retained allocation.
+The PostgreSQL defaults are `lakehouse.read_window_growth=budgeted` and
+`lakehouse.read_coalescing=on`. In a later requested file they can schedule
+disjoint pairs of touching projected chunks from one delete-free row group
+without a reader predicate. Each pair fits before the validated footer and
+spans at most 2 MiB. Charge its exact length to the existing per-file
+budget and reserve at least 256 KiB per unpaired ordinary slot. Six leaves
+still admit at most 3 MiB of retained window payload. The reader retains
+exact-sized allocations. Transient response buffers and decode memory
+have separate lifetimes and resource requirements.
+
+A decoder demand in an admitted pair triggers one signed fetch. Header
+and page consumers copy their requested bytes from the retained allocation.
 A gap, legacy index-page offset, unproved footer or oversized pair keeps the
-ordinary path. This action uses no request timer and needs one I/O permit.
-The first file keeps its existing policy. An early close inside a later
-file may leave part of an admitted pair unread.
+ordinary path. The reader uses one I/O permit and keeps the first-file
+ordinary prefix. An early close inside a later file can leave part of an
+admitted pair unused. Setting coalescing `off` disables the pair and the
+other coalescing paths. Setting window growth `off` restores ordinary
+within-chunk reads. Existing deployments can set both values explicitly.
 
 The signed red fixture issues a touching pair once, holds its response,
 cancels, and checks the exact pair plan and rows on retry. Its unprojected
@@ -298,22 +306,58 @@ scale.
 
 A separate first-422,805-row SF1 control stopped just inside the second
 file. It matched the aggregate and opened the same two files. Coalescing
-sent six fewer requests and returned 766,464 additional bytes. Preserve
-opt-in admission until a wider layout and partial-consumption study shows
-an acceptable request and byte tradeoff.
+sent six fewer requests and returned 766,464 additional bytes against
+the earlier refill-only control. These measurements qualified the 1 MiB
+opt-in build.
 [Full-scan and early-close receipts](fixtures/parquet-touching-chunks.json)
 
 On the pinned SF10 layout, 72 of 73 touching item/customer chunk pairs
-exceed 1 MiB. Their median combined span is 1,347,333 bytes. A segmented
-1.5 MiB logical pair would fit the footer geometry for every file.
-Treat this as a proposal. Preserve the 1 MiB maximum per GET and debit
-the exact retained slice lengths against the existing per-file budget.
-Reassess the remaining ordinary windows and measure bytes after a later-file
-early close before considering a wider admission policy.
+exceed 1 MiB. Their median combined span is 1,347,333 bytes. A 2 MiB cap
+lets more of those pairs compete without splitting a touching span into
+multiple requests. The decoder demand and retained-budget rules still
+determine whether each pair is used.
 
-**Produces.** Wire receipt, exact trace, a selected bounded policy or an
-explicit unresolved floor. **Stop.** No setting passes by transferring
-work into whole-object GETs, broader projection or redundant reads.
+#### Built-in 2 MiB default qualification
+
+The release module rebased onto `c730f521514` was rebuilt after the
+retained-allocation fix. On ds3, the PostgreSQL 20devel fork and extension
+1.30 read the same Lakekeeper and Garage `store_sales` pins in three
+alternating pairs per scale. The 1 MiB control explicitly enabled
+coalescing and `budgeted` growth. The candidate used its loaded defaults.
+All runs used `work_mem=4MB`, no data cache, no parallel workers or
+transport pool, one file-open permit, zero gap and whole groups disabled.
+
+| Scale | Signed range GETs, 1 → 2 MiB | Total GET + HEAD | Object response bytes | Median seconds (observed range) | Estimated S3 request cost per 1,000 |
+|---|---:|---:|---:|---|---:|
+| SF1 | 153 → 153 | 164 → 164 | 20,539,905 → 20,539,905 | 13.948 (13.833–14.198) → 13.980 (13.932–14.349) | $0.0656 → $0.0656 |
+| SF10 | 1,962 → 1,326 | 2,037 → 1,401 | 231,937,721 → 231,800,705 | 143.237 (139.789–143.492) → 140.716 (140.651–141.224) | $0.8148 → $0.5604 |
+
+The six-column aggregates matched the prior typed result digests. The
+signed recorder saw the same unique Parquet ranges for each file and
+zero whole Parquet GETs. Only the manifest and manifest list were fetched
+whole. The first-row `LIMIT` retained the exact object request sequence,
+with 24 calls and 955,837 bytes on SF1 and 23 calls and 1,346,224 bytes on
+SF10. Three samples per arm establish repeatability of request counts. The
+runtime ranges overlapped.
+
+One measured early stop per arm limited the scan to the first row of the
+second file. SF1 held 46 requests and 4,627,117 response bytes. SF10 used
+51 → 45 requests with 4,978,142 → 5,963,553 response bytes and 2.385 →
+2.552 seconds. Each pair matched the result and opened the same two files.
+The extra SF10 bytes came from projected chunks. The estimate uses
+$0.0004 per 1,000 GETs and HEADs. Paid transfer, compute and catalog
+charges are separate. [AWS S3 pricing](https://aws.amazon.com/s3/pricing/)
+
+The old-default SF1 diagnostic took 31.894 seconds, 1,278 requests and
+22,181,347 response bytes in one execution. The old-default SF10 sample
+reached its 180-second cap after 7,281 observed requests and 142,900,222
+response bytes. Those SF10 figures measure the completed prefix. The same
+module served the 1 MiB opt-in control and the old-default diagnostic. [Rebuilt module, exact pins,
+per-trial counts and digests](fixtures/parquet-prefetch-default.json)
+
+**Produces.** Wire receipt, exact trace and a bounded host policy. A
+candidate must preserve coverage and avoid whole-object data downloads.
+Measure bandwidth on early close separately from the full scan.
 
 ## R3. Explain the latency remaining after request reduction
 
@@ -447,3 +491,9 @@ demand, validated footer boundary, and strict byte budgets make this
 extension testable with the original defaults. The earlier four-slot
 memory description remains the narrow-window configuration. The budgeted
 mode and whole-group path use the limits in the fixed contracts above.
+
+On 2026-12-04, the PostgreSQL default-on 2 MiB policy superseded the
+opt-in 1 MiB later-file pair policy. Exact retained range charge and the
+surviving-slot reserve keep the previous per-file payload budget. The
+SF10 full scan reduced signed requests at the same byte coverage.
+Expanded pairs can transfer additional projected bytes in a partial scan.
