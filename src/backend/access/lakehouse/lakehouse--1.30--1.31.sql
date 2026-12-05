@@ -1,6 +1,8 @@
--- 1.31: the reader request ledger (specs/lakehouse/23-reader-reuse.md §0).
--- Catalog requests by purpose, per backend, counted when the exchange
--- completes whatever its status. Object-store operations stay in
+-- 1.31: the reader request ledger (specs/lakehouse/23-reader-reuse.md §2).
+-- The catalog requests the client sends, by purpose and per backend,
+-- counted once the exchange completes whatever its status; a same-origin
+-- redirect the client follows is one request, and token-endpoint and commit
+-- requests are not counted. Object-store operations stay in
 -- lakehouse.origin_stats(). jsonb so a later counter needs no type change.
 -- An operator diagnostic: reset before a statement and read after it in the
 -- same backend.

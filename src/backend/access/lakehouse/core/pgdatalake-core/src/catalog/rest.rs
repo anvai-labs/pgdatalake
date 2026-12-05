@@ -787,7 +787,7 @@ mod tests {
         );
     }
 
-    /// Spec 23 §0: every catalog request the reader issues is counted by
+    /// Spec 23 §2: every catalog request the reader issues is counted by
     /// purpose, so a claim about request counts can be reconciled with an
     /// independent wire recorder. Only a completed exchange counts: a
     /// request that never got a response did not reach the ledger. The
@@ -904,6 +904,49 @@ mod tests {
             crate::reuse::meter::end_capture(),
             RequestCounters::default()
         );
+    }
+
+    /// The ledger counts the requests the client sends, not the exchanges
+    /// on the wire: a same-origin redirect the client follows is one
+    /// request. A redirecting catalog therefore shows more on the wire than
+    /// in the ledger (spec 23 §2 names this limit).
+    #[test]
+    fn a_followed_redirect_is_one_ledger_request() {
+        use crate::reuse::meter::RequestCounters;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let responder = std::thread::spawn(move || {
+            // two exchanges on the wire for one client request
+            let req = server.recv().unwrap();
+            assert_eq!(req.url(), "/v1/config");
+            let _ = req.respond(tiny_http::Response::empty(302).with_header(
+                tiny_http::Header::from_bytes(&b"Location"[..], &b"/v1/config-moved"[..]).unwrap(),
+            ));
+            let req = server.recv().unwrap();
+            assert_eq!(req.url(), "/v1/config-moved");
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+        });
+
+        let catalog = RestCatalog::new(
+            &format!("http://{addr}"),
+            Box::new(StaticToken("tok-123".into())),
+        )
+        .unwrap();
+        crate::reuse::meter::begin_capture();
+        catalog
+            .fetch_config(None)
+            .expect("follows a same-origin redirect");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                config: 1,
+                ..RequestCounters::default()
+            }
+        );
+        responder.join().unwrap();
     }
 
     /// Count actual connection attempts, with one address per resolution.

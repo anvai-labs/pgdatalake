@@ -45,12 +45,15 @@ so this slice adds the counter and the smoke before any optimization.
 
 **Request ledger.** `lakehouse.request_stats()` returns one jsonb object per
 backend with `catalog_config_gets`, `catalog_load_table_gets` and
-`catalog_list_gets`. A request is counted when its exchange completes,
-whatever its status; a request that got no response is not counted, because
-a recorder at the wire may never have seen it. `lakehouse.request_stats_reset()`
-moves the diagnostic baseline. Both are operator functions (extension 1.31).
-Object-store operations stay in `lakehouse.origin_stats()`. Write-path catalog
-requests (commit, tokens) are not counted.
+`catalog_list_gets`. The ledger counts the requests the client sends: one
+per request once its exchange completes, whatever its status. A request that
+got no response is not counted, because a recorder at the wire may never have
+seen it. A redirect the client follows is one request, so a catalog that
+redirects shows more on the wire than in the ledger. Token-endpoint requests
+and commit requests are not counted; the ledger covers the read path.
+`lakehouse.request_stats_reset()` moves the diagnostic baseline. Both are
+operator functions (extension 1.31). Object-store operations stay in
+`lakehouse.origin_stats()`.
 
 **Smoke.** `src/test/lakehouse/fixtures/reader-reuse-smoke.py` serves the REST
 catalog and the object store from one in-process loopback origin and records
@@ -96,15 +99,15 @@ What the baseline establishes:
    ranges, then the data ranges. The smoke asserts these formulas.
 3. **A short read is request-bound.** Eight of its nine requests and twice
    its payload in bytes carry no row data.
-4. **Latency is linear in request count.** With 10 ms emulated per request
-   the measured medians are 12.6–13.9 ms per request; the rest is loopback
-   fixture overhead. The three workloads fit one line through the origin.
-   Requests are issued one after another, so a removed request removes its
-   round trip.
+4. **Latency scales with request count.** With 10 ms emulated per request
+   the median divided by the request count is 12.6–13.9 ms on all six
+   workloads; the remainder is loopback fixture overhead. Requests are
+   issued one after another, so a removed request removes its round trip.
 
-The product ledgers equal the wire record on every workload: `request_stats`
-equals the catalog requests, `whole_gets` equals the metadata objects, and
-`head_gets` and `range_gets` equal the object-store requests.
+The product ledgers equal the wire record on every workload, against an
+origin that does not redirect: `request_stats` equals the catalog requests by
+kind, `whole_gets` equals the metadata objects, and `head_gets` and
+`range_gets` equal the object-store requests.
 
 ## 3. Invariants (binding on every slice)
 
@@ -143,8 +146,8 @@ seam is a `ReadAuthority` passed explicitly: per-open (today) or a statement
 handle. The managed cut's per-statement authorization flow is not touched.
 
 Expected under R1–R2, to be confirmed by receipt: W2 loses the repeated
-catalog and metadata requests of its second and third scan (12 of its 27
-requests), and any file ranges the three scans repeat. A single-scan
+catalog and metadata requests of its second and third scan (10 of its 27
+requests) and any file ranges the three scans repeat. A single-scan
 statement keeps its shape, because there is nothing to share.
 
 ## 5. Slice 2 — manifest-length open (planned)

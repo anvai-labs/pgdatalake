@@ -2202,7 +2202,7 @@ pub unsafe extern "C" fn pg_datalake_core_origin_stats_reset() {
     crate::storage::origin_reset();
 }
 
-/// Reader request counters (spec 23 §0): the catalog requests that
+/// Reader request counters (spec 23 §2): the catalog requests that
 /// completed, by purpose. Object-store operations are in
 /// `PgDatalakeOriginStats`.
 #[derive(Debug)]
@@ -5473,7 +5473,7 @@ mod tests {
         );
     }
 
-    /// Spec 23 §0: the request ledger reaches SQL. A scan opened through
+    /// Spec 23 §2: the request ledger reaches SQL. A scan opened through
     /// the FFI export walks config and loadTable once each, and the export
     /// reports it. The ledger is process-global and tests run in parallel,
     /// so the exact count comes from this thread's capture and the export is

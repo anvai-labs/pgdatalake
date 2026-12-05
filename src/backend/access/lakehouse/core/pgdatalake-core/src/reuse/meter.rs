@@ -1,4 +1,4 @@
-//! The reader request ledger (specs/lakehouse/23-reader-reuse.md §0).
+//! The reader request ledger (specs/lakehouse/23-reader-reuse.md §2).
 //!
 //! `storage::OriginCounters` counts object-store operations and no catalog
 //! request: "REST catalog calls bypass these counters". A claim about the
@@ -22,9 +22,11 @@ pub(crate) enum CatalogCall {
     ListTables,
 }
 
-/// Reader request counters. Every field counts completed exchanges, whatever
-/// their status; a request that got no response is not counted, because a
-/// recorder at the wire may never have seen it.
+/// Reader request counters. Every field counts the requests the client
+/// sends, once their exchange completes, whatever the status. A request that
+/// got no response is not counted, because a recorder at the wire may never
+/// have seen it. A redirect the client follows is one request, so a
+/// redirecting catalog shows more on the wire than in the ledger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestCounters {
     pub config: u64,

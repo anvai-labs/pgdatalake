@@ -168,11 +168,13 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
 }
 
 /*
- * lakehouse.request_stats(): the reader request ledger (spec 23 §0) as one
- * jsonb object, one key per counter. Catalog requests are counted when
- * their exchange completes, whatever the status; a request that got no
- * response is not counted. Object-store operations are in
- * lakehouse.origin_stats(). Reset with lakehouse.request_stats_reset().
+ * lakehouse.request_stats(): the reader request ledger (spec 23 §2) as one
+ * jsonb object, one key per counter. It counts the catalog requests the
+ * client sends, once their exchange completes, whatever the status; a
+ * request that got no response is not counted, and a same-origin redirect
+ * the client follows is one request. Token-endpoint and commit requests are
+ * not counted. Object-store operations are in lakehouse.origin_stats().
+ * Reset with lakehouse.request_stats_reset().
  * jsonb so a later counter needs no composite-type change.
  */
 PG_FUNCTION_INFO_V1(pg_lakehouse_request_stats);

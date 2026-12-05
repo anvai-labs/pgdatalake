@@ -1,4 +1,4 @@
--- Reader request ledger (specs/lakehouse/23-reader-reuse.md §0): the catalog
+-- Reader request ledger (specs/lakehouse/23-reader-reuse.md §2): the catalog
 -- requests a reader issues, by purpose, as one jsonb object per backend.
 -- jsonb so a later counter needs no composite-type change. Object-store
 -- operations stay in lakehouse.origin_stats(). This file pins the SQL

@@ -185,7 +185,7 @@ def classify(requests, objects):
     for method, path, byte_range, status, size in requests:
         assert status in (200, 206), (method, path, status)
         data = objects.get(path)
-        kind = "other"
+        kind = None
         if path.startswith("/v1/config"):
             kind = "catalog_config"
         elif path.startswith("/v1/"):
@@ -206,6 +206,7 @@ def classify(requests, objects):
                 kind = "data_range"
             else:
                 kind = "data_whole"
+        assert kind is not None, ("a request the classifier does not know", method, path)
         counts[kind] += 1
         sizes[kind] += size
     return ({kind: counts[kind] for kind in KINDS}, {kind: sizes[kind] for kind in KINDS})
@@ -255,7 +256,6 @@ def measure(backend, origin, objects, statement):
     ledger, origin_counts = backend.must(LEDGERS).splitlines()
     head, whole, ranges, whole_bytes, range_bytes = map(int, origin_counts.split("|"))
     requests, sizes = classify(origin.requests[mark:], objects)
-    assert len(origin.requests) == mark + sum(requests.values()), "requests arrived after the statement"
     return {
         "statement": statement,
         "output": output,
@@ -282,9 +282,11 @@ def check(sample, scans, manifests, files):
     for kind, count in expected.items():
         assert requests[kind] == count, (kind, requests, expected)
     assert requests["data_range"] >= scans, requests
+    stats = sample["product"]["request_stats"]
+    assert stats["catalog_config_gets"] == requests["catalog_config"], (stats, requests)
+    assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (stats, requests)
+    assert stats["catalog_list_gets"] == 0, stats
     product = sample["product"]
-    wire_catalog = requests["catalog_config"] + requests["catalog_load_table"]
-    assert sum(product["request_stats"].values()) == wire_catalog, (product, requests)
     assert product["whole_gets"] == sum(requests[k] for k in
                                         ("metadata_whole", "manifest_list", "manifest")), product
     assert product["head_gets"] == requests["data_head"], product
@@ -341,6 +343,7 @@ def environment(backend):
         "source_dirty": dirty,
         "module_sha256": module,
         "server_version": backend.must("SELECT version()"),
+        "debug_assertions": backend.must("SHOW debug_assertions"),
         "settings": SETTINGS,
         "origin": "in-process loopback REST catalog and object store",
         "evidence": "Emulator or fixture for request behavior; Local runtime for SQL results",
@@ -375,18 +378,19 @@ def main():
             try:
                 backend.must("\n".join([
                     "CREATE EXTENSION IF NOT EXISTS lakehouse;",
-                    "CREATE FOREIGN DATA WRAPPER rr_wrapper HANDLER lakehouse.lakehouse_fdw_handler;",
-                    f"CREATE SERVER rr_server FOREIGN DATA WRAPPER rr_wrapper OPTIONS "
+                    f"CREATE FOREIGN DATA WRAPPER {tag}_wrapper "
+                    "HANDLER lakehouse.lakehouse_fdw_handler;",
+                    f"CREATE SERVER {tag}_server FOREIGN DATA WRAPPER {tag}_wrapper OPTIONS "
                     f"(endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');",
-                    "CREATE USER MAPPING FOR CURRENT_USER SERVER rr_server OPTIONS "
+                    f"CREATE USER MAPPING FOR CURRENT_USER SERVER {tag}_server OPTIONS "
                     "(s3_access_key 'fixture', s3_secret_key 'fixture-secret');",
                     *(f"SET {name} = {value};" for name, value in SETTINGS.items()),
                     *(f"CREATE FOREIGN TABLE {tag}_fdw_{name} (id bigint, v bigint) "
-                      f"SERVER rr_server OPTIONS (table '{tag}.{name}');" for name in tables),
+                      f"SERVER {tag}_server OPTIONS (table '{tag}.{name}');" for name in tables),
                     *(f"CREATE TABLE {tag}_managed_{name} (id bigint, v bigint) "
                       f"USING lakehouse WITH (write_mode='cow');" for name in tables),
                     *(f"SELECT lakehouse.attach_table('{tag}_managed_{name}', "
-                      f"'{tag}.{name}', 'rr_server');" for name in tables),
+                      f"'{tag}.{name}', '{tag}_server');" for name in tables),
                 ]))
                 receipt = {
                     "environment": environment(backend),
@@ -403,7 +407,8 @@ def main():
                 try:
                     backend.run(f"DROP FOREIGN TABLE IF EXISTS {tag}_fdw_small, {tag}_fdw_wide CASCADE;"
                                 f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide CASCADE;"
-                                "DROP SERVER rr_server CASCADE; DROP FOREIGN DATA WRAPPER rr_wrapper;")
+                                f"DROP SERVER {tag}_server CASCADE; "
+                                f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
                 finally:
                     backend.close()
     if args.receipt:
