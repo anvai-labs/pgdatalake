@@ -1927,6 +1927,7 @@ dependencies = [
  "byteorder",
  "fearless_simd",
  "fearless_simd_macros",
+ "serde",
 ]
 
 [[package]]

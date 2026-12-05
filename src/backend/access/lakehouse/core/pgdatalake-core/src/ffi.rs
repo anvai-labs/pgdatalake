@@ -337,6 +337,98 @@ pub unsafe extern "C" fn pg_datalake_scan_new(
     )
 }
 
+fn plan_panic_msg(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic in pgdatalake-core".to_string()
+    }
+}
+
+/// Export the planned read of a live scan session as a JSON document for
+/// parallel workers (spec 02-iceberg-reader: workers consume the leader's
+/// authorized immutable task list).  Contains the task inventory, delete
+/// membership, schema, storage options and predicate.  The caller frees the
+/// returned string with `pg_datalake_import_result_free`.  Returns NULL and
+/// fills `err_buf` on failure.
+///
+/// # Safety
+/// `session` must be a live `ScanSession`; `err_buf` is NULL or `err_len`
+/// writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_export_plan(
+    session: *mut ScanSession,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session
+            .as_ref()
+            .ok_or_else(|| "NULL scan session".to_string())
+            .and_then(|s| {
+                serde_json::to_string(&s.read.to_export()).map_err(|e| format!("plan export: {e}"))
+            })
+    }));
+    let json: Result<CString, String> = result
+        .unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref())))
+        .and_then(|json| CString::new(json).map_err(|_| "plan export: interior NUL".to_string()));
+    match json {
+        Ok(c) => c.into_raw(),
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &e) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Build a scan session from a leader's exported plan WITHOUT any catalog
+/// request: the worker opens exactly the tasks the leader planned, under the
+/// leader's delete membership.  Read options (coalescing, window growth, small
+/// range parallelism) come from the worker's own defaults, as they do for any
+/// session.  Object-store credentials are not part of the plan (an export
+/// lives in shared memory): the caller supplies this process's own through
+/// `s3_access_key` / `s3_secret_key` (NULL or empty = none).
+///
+/// # Safety
+/// `plan_json` must be a valid NUL-terminated C string produced by
+/// `pg_datalake_scan_export_plan`; the key arguments are NULL or valid
+/// NUL-terminated C strings; the returned session is freed exactly once with
+/// `pg_datalake_scan_free`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_import_plan(
+    plan_json: *const c_char,
+    s3_access_key: *const c_char,
+    s3_secret_key: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut ScanSession {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let json = borrow_string(plan_json);
+        let export: crate::read_binding::PlanExport =
+            serde_json::from_str(&json).map_err(|e| format!("plan import: {e}"))?;
+        let mut read = PreparedReadPlan::from_export(export)?;
+        let key = || -> Option<String> {
+            let k = unsafe { borrow_string(s3_access_key) };
+            (!k.is_empty()).then_some(k)
+        };
+        let secret = || -> Option<String> {
+            let k = unsafe { borrow_string(s3_secret_key) };
+            (!k.is_empty()).then_some(k)
+        };
+        read.set_s3_credentials(key(), secret());
+        Ok(ScanSession::from_read_plan(read))
+    }));
+    match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
+        Ok(session) => Box::into_raw(Box::new(session)),
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &e) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Server-owned inputs for an enrolled S3 read. A non-null binding always
 /// requires all fields, with an empty catalog prefix representing no prefix.
 #[repr(C)]
