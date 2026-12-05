@@ -1,0 +1,907 @@
+{
+  "tariff_note": "Illustrative US$0.0004 per 1,000 S3 Standard GET/HEAD operations. These requests were measured on Garage or the controlled fixture. Compute, storage, retrieval and transfer are excluded.",
+  "cohorts": {
+    "live-final": {
+      "workloads": {
+        "limit6": {
+          "typed_digest": "e99be5644c8c9c0524b4e84ec968c04049980539d0ded08ed0b987fbae0d7231",
+          "row_count": 1,
+          "complete_pairs": [
+            1,
+            2,
+            3
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 3,
+              "median_seconds": 0.3690742440521717,
+              "observed_seconds": [
+                0.3632814949378371,
+                0.3712153434753418
+              ],
+              "head": 1,
+              "range_get": 20,
+              "whole_get": 3,
+              "object_requests": 24,
+              "body_bytes": 955837,
+              "illustrative_request_usd_per_million": 9.6
+            },
+            "gap0": {
+              "samples": 3,
+              "median_seconds": 0.36421963199973106,
+              "observed_seconds": [
+                0.3614818165078759,
+                0.3762245560064912
+              ],
+              "head": 1,
+              "range_get": 20,
+              "whole_get": 3,
+              "object_requests": 24,
+              "body_bytes": 955837,
+              "illustrative_request_usd_per_million": 9.6
+            },
+            "16k-95": {
+              "samples": 3,
+              "median_seconds": 0.380051139742136,
+              "observed_seconds": [
+                0.35353720281273127,
+                0.3921149056404829
+              ],
+              "head": 1,
+              "range_get": 20,
+              "whole_get": 3,
+              "object_requests": 24,
+              "body_bytes": 955837,
+              "illustrative_request_usd_per_million": 9.6
+            },
+            "16k-90": {
+              "samples": 3,
+              "median_seconds": 0.36866606306284666,
+              "observed_seconds": [
+                0.3683204371482134,
+                0.38849794771522284
+              ],
+              "head": 1,
+              "range_get": 20,
+              "whole_get": 3,
+              "object_requests": 24,
+              "body_bytes": 955837,
+              "illustrative_request_usd_per_million": 9.6
+            },
+            "32k-95": {
+              "samples": 3,
+              "median_seconds": 0.3880200618878007,
+              "observed_seconds": [
+                0.363376434892416,
+                0.3968220753595233
+              ],
+              "head": 1,
+              "range_get": 20,
+              "whole_get": 3,
+              "object_requests": 24,
+              "body_bytes": 955837,
+              "illustrative_request_usd_per_million": 9.6
+            },
+            "32k-90": {
+              "samples": 3,
+              "median_seconds": 0.36682152282446623,
+              "observed_seconds": [
+                0.36559899244457483,
+                0.37146689277142286
+              ],
+              "head": 1,
+              "range_get": 20,
+              "whole_get": 3,
+              "object_requests": 24,
+              "body_bytes": 955837,
+              "illustrative_request_usd_per_million": 9.6
+            }
+          }
+        },
+        "q35": {
+          "typed_digest": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+          "row_count": 1,
+          "complete_pairs": [
+            1,
+            2,
+            3
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 3,
+              "median_seconds": 10.466453247703612,
+              "observed_seconds": [
+                10.339906609617174,
+                10.556302363052964
+              ],
+              "head": 15,
+              "range_get": 253,
+              "whole_get": 10,
+              "object_requests": 278,
+              "body_bytes": 17823907,
+              "illustrative_request_usd_per_million": 111.2
+            },
+            "gap0": {
+              "samples": 3,
+              "median_seconds": 10.249875843524933,
+              "observed_seconds": [
+                10.210403567180037,
+                10.568884953856468
+              ],
+              "head": 15,
+              "range_get": 253,
+              "whole_get": 10,
+              "object_requests": 278,
+              "body_bytes": 17823907,
+              "illustrative_request_usd_per_million": 111.2
+            },
+            "16k-95": {
+              "samples": 3,
+              "median_seconds": 10.225450280122459,
+              "observed_seconds": [
+                10.193061308003962,
+                10.335717624053359
+              ],
+              "head": 15,
+              "range_get": 253,
+              "whole_get": 10,
+              "object_requests": 278,
+              "body_bytes": 17823907,
+              "illustrative_request_usd_per_million": 111.2
+            },
+            "16k-90": {
+              "samples": 3,
+              "median_seconds": 10.527919368818402,
+              "observed_seconds": [
+                10.243381310254335,
+                10.542104504071176
+              ],
+              "head": 15,
+              "range_get": 253,
+              "whole_get": 10,
+              "object_requests": 278,
+              "body_bytes": 17823907,
+              "illustrative_request_usd_per_million": 111.2
+            },
+            "32k-95": {
+              "samples": 3,
+              "median_seconds": 10.232546494342387,
+              "observed_seconds": [
+                10.171316213905811,
+                10.240841025486588
+              ],
+              "head": 15,
+              "range_get": 253,
+              "whole_get": 10,
+              "object_requests": 278,
+              "body_bytes": 17823907,
+              "illustrative_request_usd_per_million": 111.2
+            },
+            "32k-90": {
+              "samples": 3,
+              "median_seconds": 10.307348533533514,
+              "observed_seconds": [
+                10.238310610875487,
+                10.324762497097254
+              ],
+              "head": 15,
+              "range_get": 253,
+              "whole_get": 10,
+              "object_requests": 278,
+              "body_bytes": 17823907,
+              "illustrative_request_usd_per_million": 111.2
+            }
+          }
+        },
+        "q85": {
+          "typed_digest": "3a473ad05a7b3a6b7eb0391690ccd97e99842082a10536be6ef397653993a3bc",
+          "row_count": 100,
+          "complete_pairs": [
+            1,
+            2,
+            3
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 3,
+              "median_seconds": 3.717007176950574,
+              "observed_seconds": [
+                3.6845297515392303,
+                3.7380741899833083
+              ],
+              "head": 5,
+              "range_get": 191,
+              "whole_get": 10,
+              "object_requests": 206,
+              "body_bytes": 4078865,
+              "illustrative_request_usd_per_million": 82.4
+            },
+            "gap0": {
+              "samples": 3,
+              "median_seconds": 3.8514120345935225,
+              "observed_seconds": [
+                3.7909538447856903,
+                3.896886601112783
+              ],
+              "head": 5,
+              "range_get": 191,
+              "whole_get": 10,
+              "object_requests": 206,
+              "body_bytes": 4078865,
+              "illustrative_request_usd_per_million": 82.4
+            },
+            "16k-95": {
+              "samples": 3,
+              "median_seconds": 3.816255606710911,
+              "observed_seconds": [
+                3.736983384937048,
+                3.855613324791193
+              ],
+              "head": 5,
+              "range_get": 191,
+              "whole_get": 10,
+              "object_requests": 206,
+              "body_bytes": 4078865,
+              "illustrative_request_usd_per_million": 82.4
+            },
+            "16k-90": {
+              "samples": 3,
+              "median_seconds": 3.8669332759454846,
+              "observed_seconds": [
+                3.781630395911634,
+                3.8715208945795894
+              ],
+              "head": 5,
+              "range_get": 191,
+              "whole_get": 10,
+              "object_requests": 206,
+              "body_bytes": 4078865,
+              "illustrative_request_usd_per_million": 82.4
+            },
+            "32k-95": {
+              "samples": 3,
+              "median_seconds": 3.84297595359385,
+              "observed_seconds": [
+                3.8028746908530593,
+                3.958685889840126
+              ],
+              "head": 5,
+              "range_get": 191,
+              "whole_get": 10,
+              "object_requests": 206,
+              "body_bytes": 4078865,
+              "illustrative_request_usd_per_million": 82.4
+            },
+            "32k-90": {
+              "samples": 3,
+              "median_seconds": 3.8109312150627375,
+              "observed_seconds": [
+                3.773289540782571,
+                3.8312643440440297
+              ],
+              "head": 5,
+              "range_get": 191,
+              "whole_get": 10,
+              "object_requests": 206,
+              "body_bytes": 4078865,
+              "illustrative_request_usd_per_million": 82.4
+            }
+          }
+        }
+      },
+      "failures": [],
+      "receipt_sha256": {
+        "wire.ndjson": "bae78530b128531486526f30a7bc4d639e1ef15d105accfd08af3ed5e1fa471a",
+        "config.json": "94646eab6d92e09b2230ef522e952747db8bde93af36dac05afe417850ba426e",
+        "attempts.ndjson": "d45939f21099b7d563bcfe80bfa892fc4a04c4243b618ac1625ac2e0075c57b1"
+      }
+    },
+    "dense-validated": {
+      "workloads": {
+        "dense": {
+          "typed_digest": "46f6f2d2523462dbaaa2ed8608c33021708c11f51d8ebd90cc6bef7cebbd9303",
+          "row_count": 1,
+          "complete_pairs": [
+            1,
+            2,
+            3
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 3,
+              "median_seconds": 0.07779344916343689,
+              "observed_seconds": [
+                0.07751605659723282,
+                0.08282132539898157
+              ],
+              "head": 1,
+              "range_get": 15,
+              "whole_get": 2,
+              "object_requests": 18,
+              "body_bytes": 2224720,
+              "illustrative_request_usd_per_million": 7.2
+            },
+            "gap0": {
+              "samples": 3,
+              "median_seconds": 0.0771128823980689,
+              "observed_seconds": [
+                0.07631238456815481,
+                0.0842587873339653
+              ],
+              "head": 1,
+              "range_get": 15,
+              "whole_get": 2,
+              "object_requests": 18,
+              "body_bytes": 2224720,
+              "illustrative_request_usd_per_million": 7.2
+            },
+            "16k-95": {
+              "samples": 3,
+              "median_seconds": 0.07725133560597897,
+              "observed_seconds": [
+                0.0753564964979887,
+                0.07886076997965574
+              ],
+              "head": 1,
+              "range_get": 12,
+              "whole_get": 2,
+              "object_requests": 15,
+              "body_bytes": 2237032,
+              "illustrative_request_usd_per_million": 6.0
+            },
+            "16k-90": {
+              "samples": 3,
+              "median_seconds": 0.07319388259202242,
+              "observed_seconds": [
+                0.07148828636854887,
+                0.07372649293392897
+              ],
+              "head": 1,
+              "range_get": 9,
+              "whole_get": 2,
+              "object_requests": 12,
+              "body_bytes": 2286232,
+              "illustrative_request_usd_per_million": 4.8
+            },
+            "32k-95": {
+              "samples": 3,
+              "median_seconds": 0.07300450000911951,
+              "observed_seconds": [
+                0.07300119940191507,
+                0.07516729459166527
+              ],
+              "head": 1,
+              "range_get": 9,
+              "whole_get": 2,
+              "object_requests": 12,
+              "body_bytes": 2261632,
+              "illustrative_request_usd_per_million": 4.8
+            },
+            "32k-90": {
+              "samples": 3,
+              "median_seconds": 0.07163204066455364,
+              "observed_seconds": [
+                0.0713603189215064,
+                0.07455409690737724
+              ],
+              "head": 1,
+              "range_get": 9,
+              "whole_get": 2,
+              "object_requests": 12,
+              "body_bytes": 2261632,
+              "illustrative_request_usd_per_million": 4.8
+            }
+          }
+        },
+        "early": {
+          "typed_digest": "4da3d9f890a910ddb6d8fb733308f9f3ff96fa453b69990543ecdaf2a62853f9",
+          "row_count": 1,
+          "complete_pairs": [
+            1,
+            2,
+            3
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 3,
+              "median_seconds": 0.059569030068814754,
+              "observed_seconds": [
+                0.05763558950275183,
+                0.06278193462640047
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "gap0": {
+              "samples": 3,
+              "median_seconds": 0.057761289179325104,
+              "observed_seconds": [
+                0.057017166167497635,
+                0.06122057978063822
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "16k-95": {
+              "samples": 3,
+              "median_seconds": 0.058678706176579,
+              "observed_seconds": [
+                0.05698169954121113,
+                0.05900728050619364
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "16k-90": {
+              "samples": 3,
+              "median_seconds": 0.057523797266185284,
+              "observed_seconds": [
+                0.056069002486765385,
+                0.06042992416769266
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "32k-95": {
+              "samples": 3,
+              "median_seconds": 0.06361585110425949,
+              "observed_seconds": [
+                0.05866337846964598,
+                0.06559770368039608
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "32k-90": {
+              "samples": 3,
+              "median_seconds": 0.059000542387366295,
+              "observed_seconds": [
+                0.058573522605001926,
+                0.05938032828271389
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            }
+          }
+        }
+      },
+      "failures": [],
+      "receipt_sha256": {
+        "reload.json": "a102d186552833e2ed8547e7d4a5a366cd2cc0383cf03eec43af17deadb1b2ce",
+        "wire.ndjson": "83445ee79d7051c7d2be10d2a94c186a2a7cb137793a7c42e6245e49478f6d4d",
+        "config.json": "13c660362a139b982738837e3b1564d27d5da03274d30fcc28d319f4d54f2e03",
+        "cancel.json": "36234b1dacd5813dc0d15fdc90b939d47e3cb8800de006ff1bb7dfc9963f14ab",
+        "attempts.ndjson": "b52cdeec8d9076d69225b5a2b033959bd18c9948e2f2f2fb44da359a972a7654"
+      },
+      "reload": {
+        "default_bps": 10000,
+        "reloaded_bps": 9500,
+        "set_local_bps": 9000,
+        "rolled_back_bps": 9500,
+        "invalid_sqlstate": "22023"
+      },
+      "cancel": {
+        "sqlstate": "57014",
+        "seconds": 0.02486677933484316,
+        "same_connection_retry": [
+          6144,
+          1085440,
+          1085440
+        ]
+      }
+    },
+    "stock-pg19": {
+      "workloads": {
+        "dense": {
+          "typed_digest": "46f6f2d2523462dbaaa2ed8608c33021708c11f51d8ebd90cc6bef7cebbd9303",
+          "row_count": 1,
+          "complete_pairs": [
+            1
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 1,
+              "median_seconds": 0.01409795111976564,
+              "observed_seconds": [
+                0.01409795111976564,
+                0.01409795111976564
+              ],
+              "head": 1,
+              "range_get": 15,
+              "whole_get": 2,
+              "object_requests": 18,
+              "body_bytes": 2224720,
+              "illustrative_request_usd_per_million": 7.2
+            },
+            "gap0": {
+              "samples": 1,
+              "median_seconds": 0.013422183925285935,
+              "observed_seconds": [
+                0.013422183925285935,
+                0.013422183925285935
+              ],
+              "head": 1,
+              "range_get": 15,
+              "whole_get": 2,
+              "object_requests": 18,
+              "body_bytes": 2224720,
+              "illustrative_request_usd_per_million": 7.2
+            },
+            "16k-95": {
+              "samples": 1,
+              "median_seconds": 0.013151145074516535,
+              "observed_seconds": [
+                0.013151145074516535,
+                0.013151145074516535
+              ],
+              "head": 1,
+              "range_get": 12,
+              "whole_get": 2,
+              "object_requests": 15,
+              "body_bytes": 2237032,
+              "illustrative_request_usd_per_million": 6.0
+            },
+            "16k-90": {
+              "samples": 1,
+              "median_seconds": 0.012900960864499211,
+              "observed_seconds": [
+                0.012900960864499211,
+                0.012900960864499211
+              ],
+              "head": 1,
+              "range_get": 9,
+              "whole_get": 2,
+              "object_requests": 12,
+              "body_bytes": 2286232,
+              "illustrative_request_usd_per_million": 4.8
+            },
+            "32k-95": {
+              "samples": 1,
+              "median_seconds": 0.012300902977585793,
+              "observed_seconds": [
+                0.012300902977585793,
+                0.012300902977585793
+              ],
+              "head": 1,
+              "range_get": 9,
+              "whole_get": 2,
+              "object_requests": 12,
+              "body_bytes": 2261632,
+              "illustrative_request_usd_per_million": 4.8
+            },
+            "32k-90": {
+              "samples": 1,
+              "median_seconds": 0.012666181195527315,
+              "observed_seconds": [
+                0.012666181195527315,
+                0.012666181195527315
+              ],
+              "head": 1,
+              "range_get": 9,
+              "whole_get": 2,
+              "object_requests": 12,
+              "body_bytes": 2261632,
+              "illustrative_request_usd_per_million": 4.8
+            }
+          }
+        },
+        "early": {
+          "typed_digest": "4da3d9f890a910ddb6d8fb733308f9f3ff96fa453b69990543ecdaf2a62853f9",
+          "row_count": 1,
+          "complete_pairs": [
+            1
+          ],
+          "arms": {
+            "baseline": {
+              "samples": 1,
+              "median_seconds": 0.008007824886590242,
+              "observed_seconds": [
+                0.008007824886590242,
+                0.008007824886590242
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "gap0": {
+              "samples": 1,
+              "median_seconds": 0.008903417037799954,
+              "observed_seconds": [
+                0.008903417037799954,
+                0.008903417037799954
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "16k-95": {
+              "samples": 1,
+              "median_seconds": 0.007921932963654399,
+              "observed_seconds": [
+                0.007921932963654399,
+                0.007921932963654399
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "16k-90": {
+              "samples": 1,
+              "median_seconds": 0.00800212798640132,
+              "observed_seconds": [
+                0.00800212798640132,
+                0.00800212798640132
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "32k-95": {
+              "samples": 1,
+              "median_seconds": 0.008551422040909529,
+              "observed_seconds": [
+                0.008551422040909529,
+                0.008551422040909529
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            },
+            "32k-90": {
+              "samples": 1,
+              "median_seconds": 0.008179075084626675,
+              "observed_seconds": [
+                0.008179075084626675,
+                0.008179075084626675
+              ],
+              "head": 1,
+              "range_get": 7,
+              "whole_get": 2,
+              "object_requests": 10,
+              "body_bytes": 881136,
+              "illustrative_request_usd_per_million": 4.0
+            }
+          }
+        }
+      },
+      "failures": [],
+      "receipt_sha256": {
+        "scan-policy.json": "cebd3ec4cb8cc22d55d527a1156ac5824d68631985231e125503b1d8e83acca3",
+        "reload.json": "a102d186552833e2ed8547e7d4a5a366cd2cc0383cf03eec43af17deadb1b2ce",
+        "wire.ndjson": "3ecf43333937e155f4582117fbacb7528a183f8d5e67f2277c487a3ac01c0b2c",
+        "config.json": "5aec787452878c3995cd9c1ef2ddbaf9ffb6a3bf5eee8d661475f2a31a5156b7",
+        "cancel.json": "0a307a71a6ad7e02f49cad380726fc6e4cea3082e69e0f5ba33b2c8e11ba876b",
+        "attempts.ndjson": "5c85a0a060a445a4f063386ed9717bcb76271e67a9307049aed936e5ac45f330"
+      },
+      "reload": {
+        "default_bps": 10000,
+        "reloaded_bps": 9500,
+        "set_local_bps": 9000,
+        "rolled_back_bps": 9500,
+        "invalid_sqlstate": "22023"
+      },
+      "cancel": {
+        "sqlstate": "57014",
+        "seconds": 0.026084525045007467,
+        "same_connection_retry": [
+          6144,
+          1085440,
+          1085440
+        ]
+      },
+      "scan-policy": {
+        "prepared_reexecution_rebound": true,
+        "held_cursor_preserved_policy": true,
+        "exact_cursor_row_count": 6144
+      }
+    }
+  },
+  "provenance": {
+    "source_base": "360af6b61c854b329c66ab9ca0bd9467baa2c800",
+    "ds3_package_sha256": {
+      "postgres": "9214d94e66a267e4d1ac1cec4cf0de4af5602d9dc0b9ea8d08af9644c8f0be54",
+      "lakehouse.so": "5abbfa779e146bdee9674a2a851f3073eb41594a2c7a54b6b24fbe38808b6ecf"
+    },
+    "stock_module_sha256": "4fd911016df34db31e3975e5d629fb5d6c121ad57f81845c2bee66ffe4be9186",
+    "live": "Existing Lakekeeper and Garage on dataserver3. Fresh connections, cache disabled, AUTO, one active scan, matched build. Latency includes the signed HTTP wire recorder.",
+    "controlled": "Generated pinned Iceberg v2 data on a local signed-object fixture on dataserver3. Independent exact aggregates. Object requests are controlled fixture observations."
+  },
+  "controlled_geometry": {
+    "layout": [
+      {
+        "group": 0,
+        "ranges": [
+          [
+            4,
+            438300
+          ],
+          [
+            438300,
+            462900
+          ],
+          [
+            462900,
+            901196
+          ],
+          [
+            901196,
+            925796
+          ]
+        ],
+        "gap": 24600,
+        "coverage_pct": 94.68563132971553
+      },
+      {
+        "group": 1,
+        "ranges": [
+          [
+            925796,
+            1159292
+          ],
+          [
+            1159292,
+            1183892
+          ],
+          [
+            1183892,
+            1417388
+          ],
+          [
+            1417388,
+            1441988
+          ]
+        ],
+        "gap": 24600,
+        "coverage_pct": 90.46866282313557
+      },
+      {
+        "group": 2,
+        "ranges": [
+          [
+            1441988,
+            1880284
+          ],
+          [
+            1880284,
+            1892596
+          ],
+          [
+            1892596,
+            2330892
+          ],
+          [
+            2330892,
+            2343204
+          ]
+        ],
+        "gap": 12312,
+        "coverage_pct": 97.26769165216774
+      }
+    ],
+    "expected": [
+      6144,
+      1085440,
+      1085440
+    ],
+    "snapshot_id": 9007199254740951
+  },
+  "managed_cut_local": {
+    "rows_and_sums": [
+      6145,
+      1085441,
+      1085441
+    ],
+    "wire": {
+      "10000": {
+        "head": 1,
+        "range_get": 27,
+        "whole_get": 2,
+        "bytes": 2347744,
+        "catalog": 1,
+        "failed": 0,
+        "max_object_in_flight": 1,
+        "by_kind": {
+          "fixture-metadata": {
+            "head": 0,
+            "range_get": 1,
+            "whole_get": 2,
+            "bytes": 3697
+          },
+          "parquet": {
+            "head": 1,
+            "range_get": 26,
+            "whole_get": 0,
+            "bytes": 2344047
+          }
+        },
+        "parquet_by_table": {
+          "dense": {
+            "head": 1,
+            "range_get": 26,
+            "whole_get": 0,
+            "bytes": 2344047
+          }
+        }
+      },
+      "9000": {
+        "head": 1,
+        "range_get": 13,
+        "whole_get": 2,
+        "bytes": 2347744,
+        "catalog": 1,
+        "failed": 0,
+        "max_object_in_flight": 1,
+        "by_kind": {
+          "fixture-metadata": {
+            "head": 0,
+            "range_get": 1,
+            "whole_get": 2,
+            "bytes": 3697
+          },
+          "parquet": {
+            "head": 1,
+            "range_get": 12,
+            "whole_get": 0,
+            "bytes": 2344047
+          }
+        },
+        "parquet_by_table": {
+          "dense": {
+            "head": 1,
+            "range_get": 12,
+            "whole_get": 0,
+            "bytes": 2344047
+          }
+        }
+      }
+    }
+  },
+  "rust_suite": {
+    "passed": 305,
+    "failed": 0,
+    "ignored": 1,
+    "clippy": "pass",
+    "fmt": "pass",
+    "pgindent": "pass",
+    "stock_shared_sources": 11
+  }
+}
