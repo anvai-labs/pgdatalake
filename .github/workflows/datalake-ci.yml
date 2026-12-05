@@ -274,6 +274,10 @@ jobs:
           python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
           python3 src/test/lakehouse/fixtures/managed-locator-check.py
           python3 src/test/lakehouse/fixtures/managed-analyze-check.py
+          # parallel scan parity (spec 22 follow-up Slice 2): workers consume
+          # the leader's exported plan; one catalog load per scan
+          python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
+          python3 src/test/lakehouse/fixtures/managed-parallel-check.py
           python3 src/test/lakehouse/fixtures/managed-scan-origin-check.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
@@ -330,6 +334,7 @@ jobs:
           PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw -c lakehouse.agg_pullup=on' \
             python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/fdw-count-check.py
+          python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
           set -o pipefail
           # Keep this TCP listener below the runner's ephemeral port range.
           SCOPED_TLS_PORT=25294 src/test/lakehouse/fixtures/stock-scoped-tls.sh | tee "$RUNNER_TEMP/stock-scoped.log"

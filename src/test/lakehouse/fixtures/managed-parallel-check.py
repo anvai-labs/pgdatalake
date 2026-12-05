@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Parallel managed-scan receipt (spec 22 follow-up Slice 2).
+
+`LakehouseManagedScan` is a parallel-aware CustomScan: the leader opens the
+scan once (the only catalog load of the plan), exports its planned read into
+DSM, and every process — the leader included — claims whole tasks from one
+counter (spec 02-iceberg-reader: workers consume the leader's authorized
+immutable task list).  Observable contract:
+
+  * with parallelism enabled the plan is a Gather over the Custom Scan and
+    workers actually launch; the result equals the serial scan's, with or
+    without a pushed predicate;
+  * the fake REST catalog sees exactly the leader's loadTable — one, however
+    many workers ran;
+  * a staged table, and any managed shape the CustomScan declines (a system
+    column reference), never gets a parallel plan: core's partial SeqScan
+    over this AM would fail at executor start instead of running;
+  * a statement in which a managed table carries state only the leader can
+    see — this transaction's staged rows or tombstones, a truncate intent —
+    runs WITHOUT parallelism for that execution (even when its plan holds a
+    Parallel Hash Join, and with leader participation off), because inside a
+    parallel-aware parent the leader is merely one participant; the result
+    is exactly the serial one;
+  * a plain managed scan (not the parallel-aware CustomScan) keeps its whole
+    statement out of parallel mode too: it would begin at its first fetch,
+    already in parallel mode, where its begin cannot read capture policy
+    under a fresh snapshot;
+  * appendrel members (a UNION ALL arm) are confined like every other managed
+    relation: core's Parallel Append over partial SeqScans is never planned;
+  * the parallel-aware scan admits with the role core checked — the leader
+    opens its scan at executor start, inside ExecutorStart — so a definer
+    view's owner's storage credentials are the only ones the origin sees;
+  * CTAS and SELECT INTO from a parallel managed scan work: their statement
+    snapshot predates the target's creation, so the workers' command id
+    differs and the attach-ledger read must not refresh it there;
+  * the ExecutorRun hook is installed in every database the library is
+    preloaded into and must not throw where the extension is not installed:
+    a parallel heap scan in such a database still runs;
+  * a Gather rescanned as a nested loop's inner side restarts the pass for
+    every outer row (the task counter resets), so the result is exact;
+  * partial execution never runs in parallel: core forces a plan that was
+    already executed or is asked to stop early (a cursor's FETCH, a portal
+    resumed by Execute with a row limit) to run without parallelism, so a
+    cursor and a portal suspended across many Execute messages are served by
+    the leader's own scan — every row exactly once, no extra catalog load.
+
+Run with PG* and psql pointing to a disposable fork cluster.
+"""
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sys.path.insert(0, os.path.dirname(__file__))
+from publication_fixture import sql  # noqa: E402
+
+analyze = import_module("managed-analyze-check")
+
+PARALLEL = ("SET max_parallel_workers_per_gather = 2; "
+            "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
+            "SET min_parallel_table_scan_size = 0; "
+            "SET min_parallel_index_scan_size = 0; ")
+SERIAL = "SET max_parallel_workers_per_gather = 0; "
+# One aggregated column: the CustomScan is offered (projection narrows), and
+# the aggregate forces a real scan instead of the managed COUNT shortcut.
+SCAN = "SELECT count(*), sum(score), min(score), max(score) FROM events"
+
+
+def gather_is_inner(plan, outer_rel, inner_rel):
+    """True when `plan` is a nested loop whose OUTER (probe, listed first)
+    side scans `outer_rel` and whose INNER side is a Gather over a parallel
+    scan of `inner_rel` — the shape that restarts the Gather for every outer
+    row.  Property lines (Join Filter, Workers Planned) are not children."""
+    lines = plan.splitlines()
+
+    def indent(l):
+        return len(l) - len(l.lstrip())
+
+    def node(l):
+        """Node text of an arrow line, or None for a property line."""
+        return l.strip()[2:].strip() if l.lstrip().startswith("->") else None
+
+    nl = next((i for i, l in enumerate(lines) if node(l) == "Nested Loop"), None)
+    if nl is None:
+        return False
+    child_indent = next((indent(l) for l in lines[nl + 1:] if node(l) is not None), None)
+    if child_indent is None:
+        return False
+    starts = [i for i in range(nl + 1, len(lines))
+              if indent(lines[i]) == child_indent and node(lines[i]) is not None]
+    if len(starts) != 2:
+        return False
+    outer = [node(l) for l in lines[starts[0]:starts[1]] if node(l) is not None]
+    inner = [node(l) for l in lines[starts[1]:] if node(l) is not None]
+    return (outer and outer_rel in outer[0] and not any(inner_rel in l for l in outer)
+            and inner and inner[0] == "Gather"
+            and any("Parallel" in l and inner_rel in l for l in inner))
+
+
+PUSHED = "SELECT count(*), sum(score) FROM events WHERE label = 'g1'"
+
+
+def suspended_portal_values(db, sql_text, rows_per_execute, max_executes):
+    """Run one SELECT of a single integer column through the extended protocol,
+    suspended by Execute with a row limit (inside an explicit transaction, on
+    a named portal), and return every value the server delivered."""
+    def msg(t, body):
+        return t + struct.pack("!I", len(body) + 4) + body
+
+    def cstr(x):
+        return x.encode() + b"\0"
+
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(120)
+    sock.connect(f"{os.environ['PGHOST']}/.s.PGSQL.{os.environ['PGPORT']}")
+    settings = "-c max_parallel_workers_per_gather=2 -c parallel_setup_cost=0 -c parallel_tuple_cost=0 -c min_parallel_table_scan_size=0"
+    payload = (cstr("user") + cstr(os.environ["PGUSER"]) + cstr("database") +
+               cstr(db) + cstr("options") + cstr(settings) + b"\0")
+    sock.sendall(struct.pack("!II", 8 + len(payload), 196608) + payload)
+
+    def read_exact(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            assert chunk, "connection closed"
+            buf += chunk
+        return buf
+
+    def drain():
+        """Read one round trip up to ReadyForQuery; return the values delivered
+        and whether the portal completed or was left suspended."""
+        values, end = [], None
+        while True:
+            t = read_exact(1)
+            body = read_exact(struct.unpack("!I", read_exact(4))[0] - 4)
+            if t == b"Z":
+                return values, end
+            if t == b"D":
+                ncols = struct.unpack("!h", body[:2])[0]
+                assert ncols == 1, ncols
+                (length,) = struct.unpack("!i", body[2:6])
+                assert length > 0, "NULL value"
+                values.append(int(body[6:6 + length]))
+            elif t == b"C":
+                end = "complete"
+            elif t == b"s":
+                end = "suspended"
+            elif t == b"E":
+                raise AssertionError("server error: " + repr(body[:200]))
+
+    drain()                                     # parameter status, ReadyForQuery
+    sock.sendall(msg(b"Q", cstr("BEGIN")))
+    drain()
+    sock.sendall(msg(b"P", cstr("") + cstr(sql_text) + struct.pack("!h", 0)) +
+                 msg(b"B", cstr("p") + cstr("") + struct.pack("!h", 0) * 3) +
+                 msg(b"S", b""))
+    drain()
+    values, ends = [], []
+    for _ in range(max_executes):
+        sock.sendall(msg(b"E", cstr("p") + struct.pack("!I", rows_per_execute)) + msg(b"S", b""))
+        got, end = drain()
+        values.extend(got)
+        ends.append(end)
+        if end == "complete":
+            break
+    else:
+        raise AssertionError("portal never completed")
+    sock.sendall(msg(b"Q", cstr("COMMIT")))
+    drain()
+    sock.close()
+    return values, ends
+
+
+def exercise(db, directory):
+    table_uuid = uuid4()
+    location = f"s3://warehouse/{db}"
+    files, rows_per_file = 6, 40000
+    analyze.materialize(directory, location, table_uuid, files=files, rows_per_file=rows_per_file)
+    total = files * rows_per_file
+    per_label = total // 3
+    objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+    objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
+    route = f"/v1/enrolled/namespaces/{db}/tables/events"
+    inline = json.dumps({"metadata-location": f"{location}/metadata.json",
+                         "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
+    objects[route] = inline
+    receipt = {"case": "managed-parallel-scan", "files": files, "rows": total}
+
+    auth_headers = []
+    with analyze.origins(objects, headers=auth_headers) as (endpoint, calls):
+        analyze.attach(db, endpoint)
+        sql(db, "ANALYZE events")
+        serial = sql(db, SERIAL + SCAN)
+        assert serial.split("|")[0] == str(total), serial
+        serial_pushed = sql(db, SERIAL + PUSHED)
+        assert serial_pushed.split("|")[0] == str(per_label), serial_pushed
+
+        # 1. Parallel plan, workers launched, exact result, one catalog load.
+        plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + SCAN)
+        assert "Gather" in plan and "LakehouseManagedScan" in plan, plan
+        assert "Workers Planned" in plan, plan
+        n_before = len(calls)
+        actual = sql(db, PARALLEL + SCAN)
+        assert actual == serial, (actual, serial)
+        loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
+        assert len(loads) == 1, ("workers contacted the catalog", loads)
+        analyzed = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)
+        launched = re.search(r"Workers Launched: (\d+)", analyzed)
+        assert launched and int(launched.group(1)) >= 1, analyzed
+        pushed = sql(db, PARALLEL + PUSHED)
+        assert pushed == serial_pushed, (pushed, serial_pushed)
+        receipt.update({"plan": [l.strip() for l in plan.splitlines()
+                                 if "Gather" in l or "LakehouseManagedScan" in l],
+                        "workers_launched": int(launched.group(1)),
+                        "catalog_loads_in_parallel_statement": len(loads),
+                        "result_matches_serial": actual == serial,
+                        "pushed_result_matches_serial": pushed == serial_pushed})
+
+        # 1b. Without leader participation the workers alone read every task;
+        #     two managed scans of the same remote in one statement are two
+        #     parallel CustomScans under one Gather.
+        no_leader = PARALLEL + "SET parallel_leader_participation = off; "
+        assert sql(db, no_leader + SCAN) == serial
+        assert "Workers Launched" in sql(db, no_leader + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)
+        sql(db, f"""
+            CREATE TABLE events2 (score bigint, label text) USING lakehouse WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('events2', '{db}.events', 'catalog');
+        """)
+        two_scans = ("SELECT count(*) FROM events a JOIN events2 b ON a.score = b.score")
+        two_serial = sql(db, SERIAL + two_scans)
+        assert two_serial == str(total), two_serial
+        two_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + two_scans)
+        assert two_plan.count("Parallel Custom Scan (LakehouseManagedScan)") == 2, two_plan
+        assert sql(db, PARALLEL + two_scans) == two_serial
+        receipt.update({"leader_opt_out_exact": True, "two_scans_in_one_statement": True})
+
+        # 1c. A plain managed scan keeps its whole statement out of parallel
+        #     mode: with the small managed table as the inner side the plan
+        #     still holds a Gather over the events twin, but no worker is
+        #     launched and the leader reads both tables serially.
+        (directory / "small").mkdir()
+        analyze.materialize(directory / "small", f"s3://warehouse/{db}small", uuid4(), 1, 300)
+        for extra in (directory / "small").iterdir():
+            objects[f"/warehouse/{db}small/{extra.name}"] = extra.read_bytes()
+        objects[f"/v1/enrolled/namespaces/{db}/tables/eventssmall"] = json.dumps({
+            "metadata-location": f"s3://warehouse/{db}small/metadata.json",
+            "metadata": json.loads((directory / "small" / "metadata.json").read_bytes())}).encode()
+        sql(db, f"""
+            CREATE TABLE eventssmall (score bigint, label text) USING lakehouse WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('eventssmall', '{db}.eventssmall', 'catalog');
+            ANALYZE eventssmall;
+        """)
+        non_aware = ("SET enable_hashjoin = off; SET enable_mergejoin = off; "
+                     "SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label")
+        realistic = ("SET max_parallel_workers_per_gather = 2; SET parallel_tuple_cost = 0.001; "
+                     "SET min_parallel_table_scan_size = 0; ")
+        non_aware_serial = sql(db, SERIAL + non_aware)
+        assert non_aware_serial == str(total * 100), non_aware_serial
+        non_aware_plan = sql(db, realistic + non_aware.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
+        assert "Gather" in non_aware_plan and "Parallel" not in " ".join(
+            l for l in non_aware_plan.splitlines() if "eventssmall" in l), non_aware_plan
+        non_aware_analyzed = sql(db, realistic + non_aware.replace(
+            "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)"))
+        assert "Workers Launched: 0" in non_aware_analyzed, non_aware_analyzed
+        assert sql(db, realistic + non_aware) == non_aware_serial
+        # appendrel members: core's Parallel Append over partial SeqScans of
+        # managed tables failed at executor start before this slice
+        union_all = "SELECT count(*) FROM (SELECT score FROM events UNION ALL SELECT score FROM events2) u"
+        assert sql(db, SERIAL + union_all) == str(2 * total)
+        assert sql(db, PARALLEL + union_all) == str(2 * total)
+        union_plan = sql(db, PARALLEL + union_all.replace("SELECT count(*) FROM", "EXPLAIN (COSTS OFF) SELECT count(*) FROM"))
+        assert "Parallel Seq Scan" not in union_plan and "Parallel Append" not in union_plan, union_plan
+        receipt.update({"plain_scan_keeps_statement_serial": True, "union_all_members_confined": True})
+
+        # 2. Staged tables and declined shapes stay serial under the same
+        #    settings — and run.  (Before this slice core's partial SeqScan
+        #    was planned for them and failed at executor start: 0A000.)
+        sql(db, f"""
+            CREATE TABLE evst (score bigint, label text) USING lakehouse WITH (write_mode='staged');
+            SELECT lakehouse.attach_table('evst', '{db}.evst', 'catalog');
+            INSERT INTO evst VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        """)
+        staged_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM evst")
+        assert "Gather" not in staged_plan, staged_plan
+        assert sql(db, PARALLEL + "SELECT count(*), sum(score) FROM evst") == "3|6"
+        ctid_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*) FROM events WHERE ctid::text IS NOT NULL")
+        assert "Gather" not in ctid_plan, ctid_plan
+        assert sql(db, PARALLEL + "SELECT count(*) FROM events WHERE ctid::text IS NOT NULL") == str(total)
+        receipt["declined_shapes_stay_serial"] = True
+
+        # 3. Leader-only state keeps the statement out of parallel mode —
+        #    for the plan that is a Parallel Hash Join over two twins (the
+        #    shape where "workers idle, leader serial" returned 0 of 240000
+        #    in 9 of 30 runs, and always with leader participation off), and
+        #    for a single-scan aggregate.  The plan still holds its Gather;
+        #    no worker is launched; the answer is the serial one.
+        join2 = "SELECT count(*) FROM events a JOIN events2 b ON a.score = b.score"
+        cases = {
+            "staged row": ("INSERT INTO events VALUES (987654321, 'x'); ", total, total + 1),
+            "tombstone": ("DELETE FROM events WHERE score = 0; ", total - 1, total - 1),
+            "truncate intent": ("TRUNCATE events; ", 0, 0),
+        }
+        receipt["leader_only_state_serial"] = {}
+        for name, (stmt, want_join, want_agg) in cases.items():
+            for participation in ("on", "off"):
+                pre = PARALLEL + (f"SET parallel_leader_participation = {participation}; ")
+                got_join = sql(db, pre + "BEGIN; " + stmt + join2 + "; ROLLBACK;")
+                assert got_join == str(want_join), (name, participation, got_join, want_join)
+                got_agg = sql(db, pre + "BEGIN; " + stmt + SCAN + "; ROLLBACK;")
+                assert got_agg.split("|")[0] == str(want_agg), (name, participation, got_agg)
+                analyzed = sql(db, pre + "BEGIN; " + stmt + join2.replace(
+                    "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)") + "; ROLLBACK;")
+                if name != "truncate intent":
+                    assert "Parallel Hash Join" in analyzed, (name, analyzed)
+                # (after TRUNCATE pg_class reports an empty table and the
+                # planner may not bother with a parallel plan at all)
+                assert "Gather" not in analyzed or "Workers Launched: 0" in analyzed, (name, participation, analyzed)
+            receipt["leader_only_state_serial"][name] = want_join
+
+        # 3b. The parallel-aware leader admits with the role core checked:
+        #     its scan opens at executor start (inside ExecutorStart), which
+        #     must still resolve the definer view owner's identity.  The
+        #     grantee's own storage key must never reach the origin.
+        sql(db, f"""
+            CREATE ROLE par_reader NOLOGIN;
+            GRANT USAGE ON SCHEMA public TO par_reader;
+            CREATE USER MAPPING FOR par_reader SERVER catalog OPTIONS
+                (s3_access_key 'intruder', s3_secret_key 'intruder-secret');
+            CREATE VIEW par_v AS SELECT score, label FROM events;
+            GRANT SELECT ON par_v TO par_reader;
+        """)
+        n_auth = len(auth_headers)
+        via_view = sql(db, PARALLEL + "SET ROLE par_reader; " +
+                       "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*), sum(score) FROM par_v; RESET ROLE;")
+        assert "Workers Launched: 2" in via_view and "Parallel Custom Scan" in via_view, via_view[-600:]
+        creds = [a for (_, _, a) in auth_headers[n_auth:] if a]
+        signatures = [a for a in creds if a.startswith("AWS4-HMAC-SHA256")]
+        assert creds and all("intruder" not in a for a in creds), creds
+        assert signatures and all("Credential=fixture/" in a for a in signatures), signatures[:2]
+        assert sql(db, PARALLEL + "SET ROLE par_reader; SELECT count(*) FROM par_v; RESET ROLE;") == str(total)
+        sql(db, "DROP VIEW par_v; DROP USER MAPPING FOR par_reader SERVER catalog; "
+                "REVOKE USAGE ON SCHEMA public FROM par_reader; REVOKE SELECT ON events FROM par_reader; DROP ROLE par_reader")
+        receipt["leader_admits_as_checked_role"] = True
+
+        # 3c. CTAS and SELECT INTO from a parallel managed scan: the plan is
+        #     parallel (workers launched), the target's creation bumps the
+        #     command id after the statement snapshot was taken, and the
+        #     workers' attach-ledger read must leave the snapshot alone.
+        ctas_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT label, count(*) n FROM events GROUP BY label")
+        assert "Gather" in ctas_plan and "Parallel Custom Scan" in ctas_plan, ctas_plan
+        assert sql(db, PARALLEL + "CREATE TABLE par_ctas AS SELECT label, count(*) n FROM events GROUP BY label; "
+                                 "SELECT count(*), sum(n) FROM par_ctas;") == "3|" + str(total)
+        assert sql(db, PARALLEL + "SELECT score INTO TEMP TABLE par_into FROM events WHERE label = 'g0'; "
+                                 "SELECT count(*) FROM par_into; DROP TABLE par_into;") == str(per_label)
+        sql(db, "DROP TABLE par_ctas")
+        receipt["ctas_from_parallel_scan"] = True
+
+        # 4. Rescan: the Gather is the inner side of a nested loop, restarted
+        #    once per outer row.  A counter that did not reset would serve
+        #    the first outer row's matches only (per_label instead of total).
+        sql(db, "CREATE TABLE tiny AS SELECT unnest(ARRAY['g0', 'g1', 'g2']) k")
+        # keep the 3-row table itself out of parallel mode, so the nested loop
+        # probes with it and restarts the Gather over the lakehouse table
+        sql(db, "ALTER TABLE tiny SET (parallel_workers = 0); ANALYZE tiny")
+        join_sql = ("SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off; "
+                    "SELECT count(*) FROM tiny t JOIN events e ON e.label = t.k")
+        join_serial = sql(db, SERIAL + join_sql)
+        assert join_serial == str(total), join_serial
+        join_plan = sql(db, PARALLEL + join_sql.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
+        assert gather_is_inner(join_plan, "tiny", "events"), join_plan
+        join_parallel = sql(db, PARALLEL + join_sql)
+        assert join_parallel == join_serial, (join_parallel, join_serial)
+        receipt["rescan_exact"] = join_parallel == join_serial
+
+        # 4b. A TID point scan of a managed table is a plain scan as well: the
+        #     statement stays out of parallel mode (the scan would otherwise
+        #     begin at its first fetch inside parallel mode and be refused).
+        sql(db, "CREATE TABLE tiny2 AS SELECT unnest(ARRAY['g0', 'g1', 'g2']) k; ANALYZE tiny2")
+        tid_pre = "SET enable_hashjoin = off; SET enable_mergejoin = off; "
+        tid_q = "SELECT count(*) FROM tiny2 t JOIN events e ON e.label = t.k AND e.ctid = '(6,1)'"
+        tid_serial = sql(db, SERIAL + tid_pre + tid_q)
+        tid_plan = sql(db, PARALLEL + tid_pre + tid_q.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
+        assert "Tid Scan on events" in tid_plan and "Gather" in tid_plan, tid_plan
+        tid_analyzed = sql(db, PARALLEL + tid_pre + tid_q.replace(
+            "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)"))
+        assert "Workers Launched: 0" in tid_analyzed, tid_analyzed
+        assert sql(db, PARALLEL + tid_pre + tid_q) == tid_serial
+        sql(db, "DROP TABLE tiny2")
+        receipt["tid_scan_keeps_statement_serial"] = True
+
+        # 5. Partial execution stays out of parallel mode and stays exact:
+        #    a cursor fetched in several rounds, and the same statement
+        #    suspended by Execute with a row limit — once coarsely and once
+        #    a few hundred rows at a time — deliver every row exactly once,
+        #    with no catalog load beyond the leader's first.
+        g0_scores = sorted(int(l) for l in
+                           sql(db, SERIAL + "SELECT score FROM events WHERE label = 'g0'").splitlines())
+        cursor_rows = sql(db, PARALLEL + "BEGIN; "
+                          "DECLARE c NO SCROLL CURSOR FOR SELECT score FROM events WHERE label = 'g0'; "
+                          "FETCH 100 FROM c; "
+                          "FETCH ALL FROM c; "
+                          "COMMIT;")
+        seen = [int(l) for l in cursor_rows.splitlines() if l.strip().isdigit()]
+        assert sorted(seen) == g0_scores, (len(seen), len(set(seen)), per_label)
+        all_scores = list(range(total))
+        loads_before = sum(1 for (m, p) in calls if m == "GET" and p == route)
+        for per_execute in (100000, 700):
+            values, ends = suspended_portal_values(db, "SELECT score FROM events", per_execute, 400)
+            assert values == all_scores, (per_execute, len(values), len(set(values)))
+            assert ends[-1] == "complete" and "suspended" in ends, ends[:3]
+        extra_loads = sum(1 for (m, p) in calls if m == "GET" and p == route) - loads_before
+        assert extra_loads == 2, ("one leader load per suspended statement", extra_loads)
+        receipt.update({"cursor_rows": len(seen), "suspended_portal_exact": True})
+
+        sql(db, "DROP TABLE evst; DROP TABLE tiny; DROP TABLE events2; DROP TABLE eventssmall")
+    # 6. The ExecutorRun hook runs for every parallel statement of every
+    #    database the library is preloaded into.  In a database WITHOUT the
+    #    extension a parallel heap scan must still run (the hook's first
+    #    version threw "access method \"lakehouse\" does not exist" on every
+    #    parallel table scan there).
+    assert "lakehouse" in sql("postgres", "SHOW shared_preload_libraries").lower(), "fixture needs the library preloaded"
+    noext = f"par_noext_{os.getpid()}"
+    sql("postgres", f"CREATE DATABASE {noext} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    try:
+        assert sql(noext, "SELECT count(*) FROM pg_extension WHERE extname = 'lakehouse'") == "0"
+        sql(noext, "CREATE TABLE t AS SELECT generate_series(1, 300000) AS id; ANALYZE t")
+        ext_plan = sql(noext, "EXPLAIN (COSTS OFF) SELECT count(*) FROM t")
+        assert "Gather" in ext_plan and "Parallel Seq Scan" in ext_plan, ext_plan
+        assert sql(noext, "SELECT count(*) FROM t; SELECT id FROM t WHERE id = 7;") == "300000\n7"
+        receipt["parallel_heap_scan_without_extension"] = True
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {noext} WITH (FORCE)")
+    print(json.dumps(receipt))
+
+
+if __name__ == "__main__":
+    db = f"par_{os.getpid()}"
+    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    try:
+        with TemporaryDirectory() as directory:
+            exercise(db, Path(directory))
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")

@@ -139,6 +139,30 @@ lakehouse_identity_exec_end(QueryDesc *queryDesc)
 }
 
 /*
+ * The statement whose ExecutorStart is in progress, or NULL.  ExecutorStart
+ * is the one moment a scan may need its statement's identity before the
+ * estate executes: a parallel-aware managed CustomScan opens the leader's
+ * scan at node initialization (managed_scan.c), inside standard_ExecutorStart
+ * — before this hook has built the estate's frame and before ExecutorRun
+ * marks the estate as executing.  While a statement is starting, its own
+ * permission decisions answer; a nested ExecutorStart (SPI inside a scan's
+ * begin) saves and restores it, and nothing else runs concurrently in the
+ * backend.  Outside a start the executing estate alone answers.
+ */
+static PlannedStmt *starting_pstmt = NULL;
+
+static void
+lakehouse_refuse_two_identities(Oid relid)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: managed table %s is referenced with two different permission identities in one statement",
+					get_rel_name(relid)),
+			 errdetail("A managed table reached through definer's-rights views with different owners cannot be scanned as one relation."),
+			 errhint("Reference the table through a single view per statement.")));
+}
+
+/*
  * ExecutorStart hook (chained after telemetry/join_bound): after core has run
  * ExecCheckPermissions, snapshot the per-RTE checked role for this execution.
  * Lives on es_query_cxt so it is released with the estate and cannot outlive
@@ -150,11 +174,21 @@ static void
 lakehouse_identity_exec_start(QueryDesc *queryDesc, int eflags)
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
+	PlannedStmt *saved_starting = starting_pstmt;
 
-	if (prev_exec_start_hook)
-		prev_exec_start_hook(queryDesc, eflags);
-	else
-		standard_ExecutorStart(queryDesc, eflags);
+	starting_pstmt = pstmt;
+	PG_TRY();
+	{
+		if (prev_exec_start_hook)
+			prev_exec_start_hook(queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
+	PG_FINALLY();
+	{
+		starting_pstmt = saved_starting;
+	}
+	PG_END_TRY();
 
 	/*
 	 * After core's ExecCheckPermissions: record, per relation, the role it
@@ -215,12 +249,36 @@ lakehouse_checked_role_for_rel(Oid relid)
 
 	/*
 	 * Only the frame of the estate CURRENTLY EXECUTING answers — the role
-	 * core checked for THIS statement.  A statement with no frame of its own
-	 * (the managed COUNT rewrite's plan carries no rtable) has made no
-	 * permission decision for the relation: it resolves to InvalidOid and
+	 * core checked for THIS statement — and, while a statement is starting,
+	 * that statement's own plan (a parallel-aware managed scan opens the
+	 * leader's scan at node initialization).  A statement with no frame of
+	 * its own (the managed COUNT rewrite's plan carries no rtable) has made
+	 * no permission decision for the relation: it resolves to InvalidOid and
 	 * callers fall back to the session user, never to a decision another
 	 * portal made.
 	 */
+	if (starting_pstmt != NULL)
+	{
+		/*
+		 * The statement is starting: its own plan is the permission decision
+		 * for every scan it opens now (same refusal for disagreeing RTEs).
+		 */
+		ListCell   *lc;
+
+		foreach(lc, starting_pstmt->permInfos)
+		{
+			RTEPermissionInfo *pinfo = (RTEPermissionInfo *) lfirst(lc);
+
+			if (pinfo->relid != relid)
+				continue;
+			if (seen && checked != pinfo->checkAsUser)
+				lakehouse_refuse_two_identities(relid);
+			checked = pinfo->checkAsUser;
+			seen = true;
+		}
+		return seen ? checked : InvalidOid;
+	}
+
 	if (executing_estate == NULL)
 		return InvalidOid;
 	frame = lakehouse_identity_frame_for(executing_estate);
@@ -242,12 +300,7 @@ lakehouse_checked_role_for_rel(Oid relid)
 		if (frame->roles[i].relid != relid)
 			continue;
 		if (seen && checked != frame->roles[i].role)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("lakehouse: managed table %s is referenced with two different permission identities in one statement",
-							get_rel_name(relid)),
-					 errdetail("A managed table reached through definer's-rights views with different owners cannot be scanned as one relation."),
-					 errhint("Reference the table through a single view per statement.")));
+			lakehouse_refuse_two_identities(relid);
 		checked = frame->roles[i].role;
 		seen = true;
 	}

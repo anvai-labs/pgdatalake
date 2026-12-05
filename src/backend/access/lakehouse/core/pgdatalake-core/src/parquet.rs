@@ -521,7 +521,7 @@ impl StdRead for RangedSeqRead {
 }
 
 /// A decoded cell of one row.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CellValue {
     Null,
     Bool(bool),
@@ -599,7 +599,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// matches this entry's value (slice 20, doc 07). `sequence_number` is the
 /// delete file's effective sequence — it applies only to data files with a
 /// strictly lower sequence (Iceberg v2 applicability).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EqDeleteMatch {
     pub columns: Vec<String>,
     pub values: Vec<CellValue>,
@@ -618,9 +618,36 @@ pub struct RowDeletes {
     pub equality: Vec<EqDeleteMatch>,
 }
 
+/// serde shim: `Arc<RoaringTreemap>` has no Serialize/Deserialize itself, but
+/// the bitmap does; serialize the map of bitmaps and re-wrap in Arc on the way
+/// out (parallel-plan export/import only).
+mod arc_roaring_map {
+    type ArcBitmapMap =
+        std::collections::BTreeMap<String, (i64, std::sync::Arc<roaring::RoaringTreemap>)>;
+    type BitmapMap = std::collections::BTreeMap<String, (i64, roaring::RoaringTreemap)>;
+
+    pub fn serialize<S: serde::Serializer>(m: &ArcBitmapMap, s: S) -> Result<S::Ok, S::Error> {
+        use serde::Serialize;
+        let plain: BitmapMap = m
+            .iter()
+            .map(|(k, (seq, bm))| (k.clone(), (*seq, (**bm).clone())))
+            .collect();
+        plain.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ArcBitmapMap, D::Error> {
+        use serde::Deserialize;
+        let raw: BitmapMap = BitmapMap::deserialize(d)?;
+        Ok(raw
+            .into_iter()
+            .map(|(k, (seq, bm))| (k, (seq, std::sync::Arc::new(bm))))
+            .collect())
+    }
+}
+
 /// Delete files loaded for one scan (session-level); sliced into a
 /// per-data-file [`RowDeletes`] at rows-open time.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LoadedDeletes {
     /// data file path -> (delete sequence -> deleted absolute positions).
     /// Per-sequence so `for_task` can enforce v2 applicability: a position
@@ -631,6 +658,7 @@ pub struct LoadedDeletes {
         String,
         std::collections::BTreeMap<i64, std::collections::BTreeSet<u64>>,
     >,
+    #[serde(with = "arc_roaring_map")]
     pub(crate) deletion_vectors:
         std::collections::BTreeMap<String, (i64, std::sync::Arc<roaring::RoaringTreemap>)>,
     pub(crate) scoped_v3: bool,
@@ -1101,7 +1129,7 @@ fn rg_pred_truth(
 
 pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScopedFieldMode {
     Stable,
     StableWithNameMapping,
