@@ -132,11 +132,16 @@ pub fn parse_location(loc: &str) -> Result<Location, StorageError> {
 /// S3 connection options, assembled from the effective catalog config
 /// (defaults overlaid by overrides; doc 03 §2 merge order) plus client-side
 /// credentials that the Postgres layer supplies from secure settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct S3Options {
     pub endpoint: Option<String>,
     pub region: Option<String>,
+    /// Credentials never travel in an exported plan: an export crosses a
+    /// shared-memory boundary, so these are left out on serialization and the
+    /// importing process supplies its own (`set_s3_credentials`).
+    #[serde(skip_serializing, default)]
     pub access_key_id: Option<String>,
+    #[serde(skip_serializing, default)]
     pub secret_access_key: Option<String>,
     pub path_style: bool,
 }
@@ -1354,5 +1359,24 @@ mod tests {
         let io = StorageIo::open(&loc, None).expect("open store");
         let err = io.get_bytes("nope/missing.json").unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)), "{err}");
+    }
+
+    /// An exported plan crosses shared memory, so `S3Options` carries no
+    /// credentials when serialized: the importing process supplies its own.
+    #[test]
+    fn s3_options_export_carries_no_credentials() {
+        let s3 = S3Options {
+            endpoint: Some("http://s3:9000".into()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("AKIA-EXPORT-MUST-NOT-CARRY".into()),
+            secret_access_key: Some("SECRET-EXPORT-MUST-NOT-CARRY".into()),
+            path_style: true,
+        };
+        let json = serde_json::to_string(&s3).unwrap();
+        assert!(!json.contains("EXPORT-MUST-NOT-CARRY"), "{json}");
+        let back: S3Options = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.endpoint.as_deref(), Some("http://s3:9000"));
+        assert_eq!(back.access_key_id, None);
+        assert_eq!(back.secret_access_key, None);
     }
 }

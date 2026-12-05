@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
 /// turns each task into a worker's parquet read (doc 06 §3).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScanTask {
     pub entry: ManifestEntry,
     /// Effective sequence number: the entry's own when present, else the
@@ -32,7 +32,7 @@ pub struct ScanTask {
 }
 
 /// A planned snapshot scan.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScanPlan {
     pub table_uuid: uuid::Uuid,
     pub schema_id: i64,
@@ -56,7 +56,7 @@ pub struct ScanPlan {
     scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ScopedDataFile {
     file_format: String,
     record_count: u64,
@@ -212,7 +212,7 @@ impl ScanPlan {
 /// (conservative — non-identity transforms are never pruned). Slice 14:
 /// Eq/Lt/Le/Gt/Ge bounds pruning over parquet column stats; non-identity
 /// transforms, unknown fields and missing bounds always KEEP the file.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ScanPredicate {
     /// Restrict physical coverage only. The host retains the exact join.
     PruningOnly(Box<ScanPredicate>),

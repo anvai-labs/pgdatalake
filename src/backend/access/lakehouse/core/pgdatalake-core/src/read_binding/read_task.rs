@@ -26,6 +26,24 @@ pub(crate) struct PreparedReadPlan {
     deletes: LoadedDeletes,
 }
 
+/// Serializable form of a prepared read: everything a parallel worker needs
+/// to open the planned files WITHOUT a catalog request.  The leader exports
+/// it once the scan is planned; a worker reassembles a `PreparedReadPlan`
+/// from it (`from_export`), so workers consume the leader's authorized,
+/// immutable task list and delete membership instead of re-loading the table
+/// (spec 02-iceberg-reader "Reopening parallel admission requires the
+/// leader's immutable task list").
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct PlanExport {
+    plan: ScanPlan,
+    schema: Schema,
+    s3: S3Options,
+    predicate: Option<ScanPredicate>,
+    field_mode: Option<ScopedFieldMode>,
+    root_uri: Option<String>,
+    deletes: LoadedDeletes,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) interrupt: Option<ReadInterruptProbe>,
@@ -82,6 +100,62 @@ impl PreparedReadPlan {
         predicate: Option<ScanPredicate>,
     ) -> Result<Self, StorageError> {
         Self::prepare(plan, schema, s3, predicate, None)
+    }
+
+    /// Serialize this prepared read for parallel workers.  The object-store
+    /// credentials in `s3` are NOT part of it (`S3Options` skips them): an
+    /// export lives in shared memory, so each importing process supplies its
+    /// own with `set_s3_credentials`.
+    pub(crate) fn to_export(&self) -> PlanExport {
+        PlanExport {
+            plan: self.plan.clone(),
+            schema: self.schema.clone(),
+            s3: self.s3.clone(),
+            predicate: self.predicate.clone(),
+            field_mode: self.scope.as_ref().map(|s| s.field_mode),
+            root_uri: self.scope.as_ref().map(|s| s.root.uri().to_string()),
+            deletes: self.deletes.clone(),
+        }
+    }
+
+    /// Supply this process's own object-store credentials to an imported
+    /// read (they are deliberately absent from the export).
+    pub(crate) fn set_s3_credentials(
+        &mut self,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+    ) {
+        self.s3.access_key_id = access_key_id;
+        self.s3.secret_access_key = secret_access_key;
+    }
+
+    /// Reassemble a prepared read from a leader's export.  No I/O: the delete
+    /// membership the leader already loaded (and admitted) is reused.
+    pub(crate) fn from_export(e: PlanExport) -> Self {
+        let scope = match (e.root_uri, e.field_mode) {
+            (Some(uri), Some(mode)) => match S3ReadRoot::parse(uri) {
+                Ok(root) => Some(TaskScope {
+                    root,
+                    field_mode: mode,
+                    fields: e
+                        .schema
+                        .fields
+                        .iter()
+                        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+                        .collect(),
+                }),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        Self {
+            plan: e.plan,
+            schema: e.schema,
+            scope,
+            s3: e.s3,
+            predicate: e.predicate,
+            deletes: e.deletes,
+        }
     }
 
     fn prepare(

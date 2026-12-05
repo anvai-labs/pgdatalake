@@ -22,7 +22,7 @@ const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
 
 mod read_task;
-pub(crate) use read_task::{PreparedReadPlan, ReadTaskOptions};
+pub(crate) use read_task::{PlanExport, PreparedReadPlan, ReadTaskOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -112,6 +112,11 @@ pub(crate) struct S3ReadRoot {
 }
 
 impl S3ReadRoot {
+    /// The canonical `s3://bucket/prefix` root this scope was parsed from.
+    pub(crate) fn uri(&self) -> &str {
+        &self.uri
+    }
+
     pub(crate) fn parse(uri: String) -> Result<Self, ReadError> {
         let Some((bucket, prefix)) = uri.strip_prefix("s3://").and_then(|s| s.split_once('/'))
         else {
