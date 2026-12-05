@@ -148,10 +148,19 @@ With `lakehouse.reuse_scope = statement` the scans of one table inside one
 SQL statement share what the first of them observed: the catalog's answer,
 the metadata, and one object-store handle the provider already admitted for
 that statement's credentials. The sharing is bound by a digest of the catalog
-endpoint, the bearer token, the storage endpoint, region, access key and
-secret, and the `namespace.table`. Only the digest is kept. Two logins never
-share an observation, and a client whose token comes from a token provider
+endpoint, warehouse and bearer token, the storage endpoint, region, access
+key and secret, and the `namespace.table`. Only the digest is kept. Two scans
+share only if they present the same catalog token and the same storage
+credentials; to the catalog and the store that is one principal, whichever
+PostgreSQL logins present it. A client whose token comes from a token provider
 shares nothing. The provider still decides every first read of a key or range
 (spec 21 I1, spec 23 R1), and every file open still sends its length probe.
-The scope lives exactly as long as the statement that opened it, so no
-observation reaches a later statement or another transaction.
+With the setting off nothing is shared.
+
+The scope lives exactly as long as the statement that opened it, including a
+statement that failed inside a savepoint, so no observation reaches a later
+statement or another transaction. A scan opened outside the executor (ANALYZE,
+a planner estimate, the truncate proof) never joins another statement's
+scope. `lakehouse.request_stats()` exposes the count of live scopes, so a
+scope that outlived its statement is visible: it must be zero between
+statements.

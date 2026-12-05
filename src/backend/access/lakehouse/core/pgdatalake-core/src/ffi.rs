@@ -2215,6 +2215,11 @@ pub struct PgDatalakeRequestStats {
     pub catalog_config_gets: u64,
     pub catalog_load_table_gets: u64,
     pub catalog_list_gets: u64,
+    /// Reader scopes live in this backend other than the statement reading
+    /// this (spec 23 §4). The reader's own statement always has one on top.
+    /// Zero between statements; one per cursor the transaction holds open;
+    /// anything else is a scope that outlived its statement.
+    pub read_scopes: u64,
 }
 
 impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
@@ -2222,6 +2227,8 @@ impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
         Self {
             catalog_config_gets: s.config,
             catalog_load_table_gets: s.load_table,
+            // The live scopes are not a counter; the export fills this in.
+            read_scopes: 0,
             catalog_list_gets: s.list_tables,
         }
     }
@@ -2234,7 +2241,10 @@ impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequestStats) {
     if let Some(out) = out.as_mut() {
-        *out = crate::reuse::meter::snapshot().into();
+        *out = PgDatalakeRequestStats {
+            read_scopes: crate::reuse::scope::depth().saturating_sub(1) as u64,
+            ..crate::reuse::meter::snapshot().into()
+        };
     }
 }
 
@@ -5612,6 +5622,7 @@ mod tests {
             catalog_config_gets: 0,
             catalog_load_table_gets: 0,
             catalog_list_gets: 0,
+            read_scopes: 0,
         };
         unsafe { pg_datalake_core_request_stats_reset() };
         assert_eq!(
@@ -5632,6 +5643,7 @@ mod tests {
             catalog_config_gets: u64::MAX,
             catalog_load_table_gets: u64::MAX,
             catalog_list_gets: u64::MAX,
+            read_scopes: u64::MAX,
         };
         unsafe { pg_datalake_core_request_stats(&raw mut base) };
         assert_eq!(
@@ -5732,7 +5744,7 @@ mod tests {
         assert_eq!(
             requests
                 .iter()
-                .filter(|(method, path, _)| *method == Method::Head && path == DATA)
+                .filter(|(method, path, _, _)| *method == Method::Head && path == DATA)
                 .count(),
             2,
             "the length probe is never cached"
@@ -5740,11 +5752,35 @@ mod tests {
         assert_eq!(
             requests
                 .iter()
-                .filter(|(method, path, _)| *method == Method::Get && path == DATA)
+                .filter(|(method, path, _, _)| *method == Method::Get && path == DATA)
                 .count(),
             2,
             "one footer: two ranges, read once"
         );
+    }
+
+    /// `read_scopes` must let an operator see a scope that outlived its
+    /// statement. It does not count the statement reading it: that one's
+    /// scope is on top while it runs.
+    #[test]
+    fn request_stats_reports_the_live_reader_scopes() {
+        let scopes = |scopes: u64| {
+            let mut stats = PgDatalakeRequestStats {
+                catalog_config_gets: 0,
+                catalog_load_table_gets: 0,
+                catalog_list_gets: 0,
+                read_scopes: 0,
+            };
+            unsafe { pg_datalake_core_request_stats(&raw mut stats) };
+            assert_eq!(stats.read_scopes, scopes);
+        };
+        scopes(0);
+        crate::reuse::scope::enter(11);
+        scopes(0);
+        crate::reuse::scope::enter(12);
+        scopes(1);
+        crate::reuse::scope::leave(11);
+        scopes(0);
     }
 
     /// The C struct's fields are read by name on the SQL side. Every walk

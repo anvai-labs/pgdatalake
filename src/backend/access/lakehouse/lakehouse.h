@@ -67,8 +67,16 @@ extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char
 
 extern void lakehouse_fdw_plan_guc_init(void);
 
-/* reader_scope.c: the statement scope and its GUC, for both faces */
+/*
+ * reader_scope.c: the statement scope and its GUC, for both faces. A scan
+ * opened outside the executor (ANALYZE, a planner estimate, a proof at
+ * PRE_COMMIT) opens its session here, so it never joins a statement's scope.
+ */
 extern void lakehouse_reader_scope_init(void);
+extern uint64_t lakehouse_reader_scope_private(void);
+extern void lakehouse_reader_scope_private_end(uint64_t id);
+extern ScanSession *lakehouse_OpenSessionOutsideExecutor(LakehouseOptions *opts,
+														 const char *selector);
 
 /* Detect read-only binding options on a foreign server. */
 extern bool lakehouse_IsBoundServerOption(const char *name);

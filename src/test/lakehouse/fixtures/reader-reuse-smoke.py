@@ -8,10 +8,11 @@ faces: a foreign table and an attached managed table.
 
     python3 reader-reuse-smoke.py                      # CI: exact assertions, reuse off
     python3 reader-reuse-smoke.py --arm on             # CI: exact assertions, reuse on
-    python3 reader-reuse-smoke.py --arm on --receipt out.json --samples 7 --latency-ms 10
+    python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
 
-`--arm on` sets the reuse settings under test and asserts the request shape they
-are specified to produce; `--arm off` asserts the shape before reuse.
+`--arm off` asserts the request shape before reuse and `--arm on` the shape
+the reuse settings are specified to produce. `--arm paired` runs both, one
+pair at a time in one backend, and is the receipt the spec quotes.
 """
 
 import argparse
@@ -24,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -44,7 +46,8 @@ SETTINGS = {
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
 }
-# The reuse settings under test (spec 23), by arm.
+# The reuse settings under test (spec 23), by arm. `paired` measures the
+# other two alternately in one backend, so drift affects both equally.
 ARMS = {
     "off": {},
     "on": {"lakehouse.reuse_scope": "statement"},
@@ -54,21 +57,25 @@ LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
            "FROM lakehouse.origin_stats();")
 # table: (data files at the first version, manifests)
-TABLE_SHAPE = {"small": (1, 1), "wide": (12, 2)}
+TABLE_SHAPE = {"small": (1, 1), "beta_small": (1, 1), "wide": (12, 2)}
 # table: (sum of id at each version)
-TABLE_SUMS = {"small": (20100, 45150), "wide": (720600,)}
-# name: (fixture table, statement, expected value, scans, walks with reuse on).
-# A walk is one observation of the table: with reuse off every scan walks,
-# with reuse on the scans of one statement share a walk. Every scan here
-# opens the table's files (a bare count(*) would be answered from the
-# manifests).
+TABLE_SUMS = {"small": (20100, 45150), "beta_small": (45050,), "wide": (720600,)}
+# name: (fixture table, statement, expected value, scans, walks with reuse on,
+#        the second table the statement reads, if any).
+# A walk is one observation of a table: with reuse off every scan walks, with
+# reuse on the scans of one statement share a walk. Every scan here opens the
+# table's files (a bare count(*) would be answered from the manifests).
 WORKLOADS = {
-    "w1_short_read": ("small", "SELECT sum(id) FROM {t}", 20100, 1, 1),
+    "w1_short_read": ("small", "SELECT sum(id) FROM {t}", 20100, 1, 1, None),
     "w2_three_scans": ("small", "SELECT count(*) FROM {t} a JOIN {t} b ON a.id = b.id "
-                                 "JOIN {t} c ON b.id = c.id", 200, 3, 1),
-    "w3_wide_scan": ("wide", "SELECT sum(id) FROM {t}", 720600, 1, 1),
+                                 "JOIN {t} c ON b.id = c.id", 200, 3, 1, None),
+    "w3_wide_scan": ("wide", "SELECT sum(id) FROM {t}", 720600, 1, 1, None),
     "w8_nested_statement": ("small", "SELECT {fn}() + (SELECT sum(id) FROM {t}) "
-                                      "+ (SELECT sum(id) FROM {t})", 60300, 3, 2),
+                                      "+ (SELECT sum(id) FROM {t})", 60300, 3, 2, None),
+    # one statement, two warehouses behind one catalog endpoint and token
+    "w9_two_warehouses": ("small", "SELECT (SELECT sum(id) FROM {t}) "
+                                        "+ (SELECT sum(id) FROM {u})", 65150, 2, 2,
+                          "beta_small"),
 }
 
 
@@ -155,11 +162,16 @@ def iceberg_table(directory, location, table_uuid, groups, files_per_manifest, c
 class Origin:
     """The REST catalog and the object store in one process, on loopback."""
 
-    def __init__(self, objects, namespace, versions, latency):
+    def __init__(self, objects, namespace, catalog, prefixes, latency):
         self.objects, self.latency = objects, latency
-        # what loadTable answers for each table, by version
-        self.versions = {f"/v1/namespaces/{namespace}/tables/{name}": pointers
-                         for name, pointers in versions.items()}
+        # what loadTable answers for each table, by version, by warehouse
+        self.versions = {}
+        for warehouse, tables in catalog.items():
+            prefix = prefixes.get(warehouse, "")
+            route = f"/v1/{prefix + '/' if prefix else ''}namespaces/{namespace}/tables/"
+            self.versions.update({route + name: pointers for name, pointers in tables.items()})
+        # each warehouse's table-route prefix, as its config response names it
+        self.prefixes = prefixes
         self.routes = {}
         self.requests = []  # (method, path, Range header or None, status, body bytes)
 
@@ -180,6 +192,12 @@ class Origin:
                 data, status, headers = b"", 404, []
                 if self.command not in ("GET", "HEAD"):
                     status = 405
+                elif self.path.startswith("/v1/config?"):
+                    warehouse = self.path.split("warehouse=", 1)[1].split("&", 1)[0]
+                    prefix = origin.prefixes.get(warehouse, "")
+                    overrides = {"prefix": prefix} if prefix else {}
+                    data = json.dumps({"defaults": {}, "overrides": overrides}).encode()
+                    status = 200
                 elif self.path in origin.routes:
                     data = json.dumps({"metadata-location": origin.routes[self.path]}).encode()
                     status = 200
@@ -291,8 +309,9 @@ class Backend:
         self.psql.wait(timeout=10)
 
 
-def measure(backend, origin, objects, statement):
-    """Run one statement in the backend and reconcile wire and ledgers."""
+def measure(backend, origin, objects, statement, scopes=0):
+    """Run one statement in the backend and reconcile wire and ledgers.
+    `scopes` is how many reader scopes may be live once it has completed."""
     mark = len(origin.requests)
     backend.must(RESET)
     started = time.perf_counter()
@@ -301,14 +320,17 @@ def measure(backend, origin, objects, statement):
     ledger, origin_counts = backend.must(LEDGERS).splitlines()
     head, whole, ranges, whole_bytes, range_bytes = map(int, origin_counts.split("|"))
     requests, sizes = classify(origin.requests[mark:], objects)
+    stats = json.loads(ledger)
+    assert stats["read_scopes"] == scopes, (stats, "live reader scopes after the statement")
     return {
         "statement": statement,
         "output": output,
+        "scopes": scopes,
         "wall_s": wall,
         "requests": requests,
         "bytes": sizes,
         "product": {
-            "request_stats": json.loads(ledger),
+            "request_stats": stats,
             "head_gets": head, "whole_gets": whole, "range_gets": ranges,
             "whole_bytes": whole_bytes, "range_bytes": range_bytes,
         },
@@ -316,9 +338,9 @@ def measure(backend, origin, objects, statement):
 
 
 def check(sample, scans, walks, manifests, files):
-    """The request shape of one statement: `scans` of one table with
-    `manifests` manifests that opens `files` data files per scan, making
-    `walks` independent observations of the table."""
+    """The request shape of one statement: `scans` of tables with `manifests`
+    manifests that open `files` data files per scan, making `walks`
+    independent observations."""
     requests = sample["requests"]
     expected = {
         "catalog_config": walks, "catalog_load_table": walks, "metadata_whole": walks,
@@ -331,6 +353,7 @@ def check(sample, scans, walks, manifests, files):
     assert stats["catalog_config_gets"] == requests["catalog_config"], (stats, requests)
     assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (stats, requests)
     assert stats["catalog_list_gets"] == 0, stats
+    assert stats["read_scopes"] == sample["scopes"], (stats, "a scope outlived its statement")
     product = sample["product"]
     assert product["whole_gets"] == sum(requests[k] for k in
                                         ("metadata_whole", "manifest_list", "manifest")), product
@@ -358,15 +381,60 @@ def report(name, relation, runs):
 def run_workload(backend, origin, objects, name, relation, function, arm, samples):
     """Run one workload `samples` times; every run must return the expected
     value and have the request shape its arm is specified to produce."""
-    table, template, value, scans, shared_walks = WORKLOADS[name]
-    statement = template.format(t=relation, fn=function)
+    table, template, value, scans, shared_walks, other = WORKLOADS[name]
+    statement = template.format(t=relation, fn=function,
+                                u=relation.replace("_small", "_beta_small"))
     runs = [measure(backend, origin, objects, statement) for _ in range(samples)]
+    files, manifests = TABLE_SHAPE[table]
     walks = scans if arm == "off" else shared_walks
     for sample in runs:
         assert sample["output"] == str(value), (name, sample["output"], value)
-        check(sample, scans=scans, walks=walks, manifests=TABLE_SHAPE[table][1],
-              files=TABLE_SHAPE[table][0])
+        check(sample, scans=scans, walks=walks, manifests=manifests, files=files)
     return report(name, relation, runs)
+
+
+def run_paired(backend, origin, objects, name, relation, function, pairs):
+    """`pairs` samples of each arm, taken alternately in one backend."""
+    table, template, value, scans, shared_walks, other = WORKLOADS[name]
+    statement = template.format(t=relation, fn=function,
+                                u=relation.replace("_small", "_beta_small"))
+    files, manifests = TABLE_SHAPE[table]
+    runs = {"off": [], "on": []}
+    for pair in range(pairs):
+        # which arm goes first alternates too
+        order = ("off", "on") if pair % 2 == 0 else ("on", "off")
+        for arm in order:
+            # each setting under test: this arm's value, or the default
+            backend.must("\n".join(
+                f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS[arm] else f"RESET {name};"
+                for name in ARMS["on"]))
+            sample = measure(backend, origin, objects, statement)
+            assert sample["output"] == str(value), (name, arm, sample["output"], value)
+            check(sample, scans=scans, walks=scans if arm == "off" else shared_walks,
+                  manifests=manifests, files=files)
+            runs[arm].append(sample)
+    return {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
+
+
+def scans_outside_executor(backend, origin, objects, relation, unanalyzed, scopes):
+    """ANALYZE and a planner estimate open their scans outside the executor.
+    Each of ANALYZE's two sessions and the planner's one must walk the
+    catalog: they never join a statement's scope or a paused cursor's. The
+    planner asks the catalog only for a table without local statistics, so
+    its check reads a table ANALYZE has not touched. `scopes` is how many
+    scopes are legitimately live besides the reporting statement."""
+    analyzed = measure(backend, origin, objects, f"ANALYZE {relation}", scopes)
+    assert "ERROR" not in analyzed["output"], analyzed["output"]
+    assert analyzed["requests"]["catalog_config"] == 2, analyzed["requests"]
+    assert analyzed["requests"]["catalog_load_table"] == 2, analyzed["requests"]
+    assert analyzed["requests"]["metadata_whole"] == 2, analyzed["requests"]
+    planned = measure(backend, origin, objects,
+                      "SET lakehouse.plan_rows_mode = 'metadata'; "
+                      f"EXPLAIN SELECT * FROM {unanalyzed}; RESET lakehouse.plan_rows_mode;",
+                      scopes)
+    assert planned["requests"]["catalog_config"] == 1, planned["requests"]
+    assert planned["requests"]["catalog_load_table"] == 1, planned["requests"]
+    return {"analyze": analyzed["requests"], "plan": planned["requests"]}
 
 
 def probe_next_statement(backend, origin, objects, relation, arm, samples):
@@ -388,25 +456,47 @@ def probe_next_statement(backend, origin, objects, relation, arm, samples):
         "w6_statement_after_a_blind_commit", relation, runs)}
 
 
-def probe_cursor(backend, origin, objects, relation):
-    """A cursor holds the session it opened with; a statement after it does
-    not hold the cursor's scope. Each statement here is its own psql
-    round trip, so the cursor needs an explicit transaction."""
+def probe_cursor(backend, origin, objects, relation, unanalyzed, broken, tag):
+    """A cursor holds the session it opened with, from DECLARE to CLOSE, and
+    its scope stays as long. Nothing else may use that scope: a statement of
+    its own, a scan outside the executor, or a statement that failed inside a
+    savepoint (which never gets its executor's end). Each statement here is
+    its own psql round trip, so the cursor needs an explicit transaction."""
     origin.point("small", 0)
-    tag = relation.rsplit("_fdw_", 1)[0]
+    # A statement that fails inside a savepoint, after its own scan, never
+    # gets its executor's end. Checked before the COMMIT: a commit would end
+    # the scope whatever removed it. The ledger statement that reads the
+    # count runs inside the same transaction.
+    failed = measure(backend, origin, objects,
+                     f"BEGIN; SAVEPOINT {tag}_s; SELECT {broken}(); "
+                     f"ROLLBACK TO SAVEPOINT {tag}_s;")
+    assert "raised after a scan" in failed["output"], failed["output"]
+    outside_after_failure = scans_outside_executor(backend, origin, objects, relation,
+                                                    unanalyzed, 0)
+    backend.must("COMMIT;")
+
     declared = measure(backend, origin, objects,
-                       f"BEGIN; DECLARE {tag}_cur CURSOR FOR SELECT sum(id) FROM {relation}")
+                       f"BEGIN; DECLARE {tag}_cur CURSOR FOR SELECT sum(id) FROM {relation}",
+                       scopes=1)
+    check(declared, scans=1, walks=1, manifests=1, files=0)
     origin.point("small", 1)
+    # the cursor's own scope is live until CLOSE: exactly one besides the reader
+    outside_while_open = scans_outside_executor(backend, origin, objects, relation, unanalyzed, 1)
     fetched = measure(backend, origin, objects,
                       f"FETCH 1 IN {tag}_cur; CLOSE {tag}_cur; COMMIT;")
     after = measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
     origin.point("small", 0)
     assert fetched["output"] == "20100", ("the cursor left its DECLARE snapshot",
                                           fetched["output"])
+    assert fetched["requests"]["catalog_config"] == 0, fetched["requests"]
     assert after["output"] == "45150", ("a statement reused the closed cursor's scope",
                                         after["output"])
-    check(declared, scans=1, walks=1, manifests=1, files=0)
-    return {"declared": declared["requests"], "fetched": fetched["requests"],
+    check(after, scans=1, walks=1, manifests=2, files=2)
+    return {"failed_statement": failed["output"].strip(),
+            "scans_outside_executor_after_failure": outside_after_failure,
+            "declared": declared["requests"],
+            "scans_outside_executor_while_open": outside_while_open,
+            "fetched": fetched["output"], "fetched_requests": fetched["requests"],
             "after": after["output"]}
 
 
@@ -444,32 +534,41 @@ def main():
     if not __debug__:
         raise RuntimeError("the reader-reuse smoke requires Python assertions")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arm", choices=sorted(ARMS), default="off")
+    parser.add_argument("--arm", choices=sorted(ARMS) + ["paired"], default="off")
     parser.add_argument("--receipt", help="write every workload's samples to this JSON file")
-    parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--samples", type=int, default=1, help="samples per arm")
+    parser.add_argument("--pairs", type=int, default=5,
+                        help="pairs of samples in --arm paired (which arm goes first alternates)")
     parser.add_argument("--latency-ms", type=float, default=0.0,
                         help="emulated origin latency per request")
     args = parser.parse_args()
-    settings = {**SETTINGS, **ARMS[args.arm]}
+    paired = args.arm == "paired"
+    settings = {**SETTINGS, **ARMS.get(args.arm, {})}
 
     tag = "rr_" + uuid4().hex[:8]
-    with tempfile.TemporaryDirectory() as scratch:
-        small, wide = Path(scratch) / "small", Path(scratch) / "wide"
+    scratch = Path(tempfile.mkdtemp(prefix="reader-reuse-"))
+    try:
+        # the second warehouse's table has its own data under its own root
         tables = {
-            "small": iceberg_table(small, f"s3://warehouse/{tag}/small", uuid4(), [ids(1, 200)],
-                                   files_per_manifest=1, commit=[[ids(201, 300)]]),
-            "wide": iceberg_table(wide, f"s3://warehouse/{tag}/wide", uuid4(),
+            "small": iceberg_table(scratch / "small", f"s3://warehouse/{tag}/small", uuid4(),
+                                   [ids(1, 200)], files_per_manifest=1, commit=[[ids(201, 300)]]),
+            "wide": iceberg_table(scratch / "wide", f"s3://warehouse/{tag}/wide", uuid4(),
                                   [ids(step * 100 + 1, step * 100 + 100) for step in range(12)],
                                   files_per_manifest=6),
         }
-        for name, (sums) in TABLE_SUMS.items():
-            assert len(tables[name][1]) == len(sums), name
+        beta = iceberg_table(scratch / "beta_small", f"s3://warehouse/{tag}/beta_small", uuid4(),
+                             [ids(401, 500)], files_per_manifest=1)
+        catalog = {"smoke": {name: pointers for name, (_, pointers) in tables.items()},
+                   "beta": {"beta_small": beta[1]}}
+        for name, sums in TABLE_SUMS.items():
+            pointers = beta[1] if name == "beta_small" else tables[name][1]
+            assert len(pointers) == len(sums), name
         objects = {path: body for bodies, _ in tables.values() for path, body in bodies.items()}
-        origin = Origin({"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {}}', **objects},
-                        namespace=tag,
-                        versions={name: pointers for name, (_, pointers) in tables.items()},
+        objects.update(beta[0])
+        origin = Origin(objects,
+                        namespace=tag, catalog=catalog, prefixes={"beta": "beta"},
                         latency=args.latency_ms / 1000)
-        for name in tables:
+        for name in ("small", "wide", "beta_small"):
             origin.point(name, 0)
         with origin.serve() as endpoint:
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
@@ -479,19 +578,31 @@ def main():
                     "CREATE EXTENSION IF NOT EXISTS plpgsql;",
                     f"CREATE FOREIGN DATA WRAPPER {tag}_wrapper "
                     "HANDLER lakehouse.lakehouse_fdw_handler;",
-                    f"CREATE SERVER {tag}_server FOREIGN DATA WRAPPER {tag}_wrapper OPTIONS "
-                    f"(endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');",
-                    f"CREATE USER MAPPING FOR CURRENT_USER SERVER {tag}_server OPTIONS "
-                    "(s3_access_key 'fixture', s3_secret_key 'fixture-secret');",
+                    *(f"CREATE SERVER {tag}_{name}_server FOREIGN DATA WRAPPER {tag}_wrapper "
+                      f"OPTIONS (endpoint '{endpoint}', warehouse '{warehouse}', "
+                      f"s3_endpoint '{endpoint}');" for name, warehouse in
+                      (("alpha", "smoke"), ("beta", "beta"))),
+                    *(f"CREATE USER MAPPING FOR CURRENT_USER SERVER {tag}_{name}_server OPTIONS "
+                      "(s3_access_key 'fixture', s3_secret_key 'fixture-secret');"
+                      for name in ("alpha", "beta")),
                     *(f"SET {name} = '{value}';" for name, value in settings.items()),
                     *(f"CREATE FOREIGN TABLE {tag}_fdw_{name} (id bigint, v bigint) "
-                      f"SERVER {tag}_server OPTIONS (table '{tag}.{name}');" for name in tables),
+                      f"SERVER {tag}_{server}_server OPTIONS (table '{tag}.{name}');"
+                      for name, server in (("small", "alpha"), ("wide", "alpha"),
+                                           ("beta_small", "beta"))),
                     *(f"CREATE TABLE {tag}_managed_{name} (id bigint, v bigint) "
-                      f"USING lakehouse WITH (write_mode='cow');" for name in tables),
+                      f"USING lakehouse WITH (write_mode='cow');" for name in
+                      ("small", "wide", "beta_small")),
                     *(f"SELECT lakehouse.attach_table('{tag}_managed_{name}', "
-                      f"'{tag}.{name}', '{tag}_server');" for name in tables),
+                      f"'{tag}.{name}', '{tag}_{server}_server');"
+                      for name, server in (("small", "alpha"), ("wide", "alpha"),
+                                           ("beta_small", "beta"))),
                     *(f"CREATE FUNCTION {tag}_{face}_fn() RETURNS bigint LANGUAGE plpgsql AS $$ "
                       f"BEGIN RETURN (SELECT sum(id) FROM {tag}_{face}_small); END $$;"
+                      for face in ("fdw", "managed")),
+                    *(f"CREATE FUNCTION {tag}_{face}_broken() RETURNS bigint LANGUAGE plpgsql AS $$ "
+                      f"DECLARE n bigint; BEGIN SELECT sum(id) INTO n FROM {tag}_{face}_small; "
+                      f"RAISE EXCEPTION 'raised after a scan'; END $$;"
                       for face in ("fdw", "managed")),
                 ]))
                 receipt = {
@@ -500,34 +611,52 @@ def main():
                     "settings": settings,
                     "latency_ms": args.latency_ms,
                     "samples": args.samples,
+                    "pairs": args.pairs if paired else 0,
                     "workloads": {},
                 }
                 workloads = receipt["workloads"]
                 for name in WORKLOADS:
                     for face in ("fdw", "managed"):
-                        table = WORKLOADS[name][0]
-                        workloads[f"{name}/{face}"] = run_workload(
-                            backend, origin, objects, name, f"{tag}_{face}_{table}",
-                            f"{tag}_{face}_fn", args.arm, args.samples)
+                        relation = f"{tag}_{face}_{WORKLOADS[name][0]}"
+                        function = f"{tag}_{face}_fn"
+                        if paired:
+                            workloads[f"{name}/{face}"] = run_paired(
+                                backend, origin, objects, name, relation, function, args.pairs)
+                        else:
+                            workloads[f"{name}/{face}"] = run_workload(
+                                backend, origin, objects, name, relation, function,
+                                args.arm, args.samples)
+                # the probes run with the setting on, so they can catch reuse
+                backend.must("\n".join(f"SET {name} = '{value}';"
+                                       for name, value in ARMS["on"].items()))
                 for face in ("fdw", "managed"):
                     workloads[f"w6_after_blind_commit/{face}"] = probe_next_statement(
-                        backend, origin, objects, f"{tag}_{face}_small", args.arm, args.samples)
-                workloads["w5_cursor"] = probe_cursor(backend, origin, objects,
-                                                       f"{tag}_fdw_small")
+                        backend, origin, objects, f"{tag}_{face}_small", "on", args.samples)
+                workloads["w5_cursor_and_scans_outside_the_executor"] = probe_cursor(
+                    backend, origin, objects, f"{tag}_fdw_small", f"{tag}_fdw_wide",
+                    f"{tag}_fdw_broken", tag)
             finally:
-                # A failed run must not hide behind its own cleanup.
+                # A failed run must not hide behind its own cleanup, and a
+                # failed cleanup must not pass for a clean one.
                 try:
-                    backend.run(f"DROP FOREIGN TABLE IF EXISTS {tag}_fdw_small, {tag}_fdw_wide CASCADE;"
-                                f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide CASCADE;"
-                                f"DROP FUNCTION IF EXISTS {tag}_fdw_fn, {tag}_managed_fn;"
-                                f"DROP SERVER {tag}_server CASCADE; "
+                    backend.run(f"DROP FOREIGN TABLE IF EXISTS {tag}_fdw_small, {tag}_fdw_wide, "
+                                f"{tag}_fdw_beta_small CASCADE;"
+                                f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide, "
+                                f"{tag}_managed_beta_small CASCADE;"
+                                f"DROP FUNCTION IF EXISTS {tag}_fdw_fn, {tag}_managed_fn, "
+                                f"{tag}_fdw_broken, {tag}_managed_broken;"
+                                f"DROP SERVER {tag}_alpha_server, {tag}_beta_server CASCADE; "
                                 f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
-                except (OSError, ValueError, RuntimeError):
-                    pass
+                except (OSError, ValueError, RuntimeError) as cleanup:
+                    print(f"reader-reuse: cleanup failed, objects named {tag}_* may remain: "
+                          f"{cleanup}", file=sys.stderr, flush=True)
                 try:
                     backend.close()
-                except (OSError, ValueError, RuntimeError):
-                    pass
+                except (OSError, ValueError, RuntimeError) as close:
+                    print(f"reader-reuse: could not close the backend: {close}",
+                          file=sys.stderr, flush=True)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     if args.receipt:
         Path(args.receipt).write_text(json.dumps(receipt, indent=1) + "\n")
         print(json.dumps({"case": "reader-reuse", "receipt": args.receipt}), flush=True)

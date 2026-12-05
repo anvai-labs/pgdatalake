@@ -3,10 +3,15 @@
 //! The request ledger (§2) is the exact oracle for catalog requests; the
 //! origin's own record is the oracle for object requests.
 
+use std::collections::BTreeMap;
+
 use crate::catalog::metadata::SnapshotSelector;
 use crate::reuse::meter::RequestCounters;
 use crate::reuse::scope::{self, ReuseScope};
-use crate::reuse::test_origin::{counted, table_objects, Origin, METADATA, METADATA_V2, WALK};
+use crate::reuse::test_origin::{
+    counted, table_objects, Origin, DEFAULT_ROUTE, METADATA, METADATA_V2, WALK,
+};
+use crate::storage::S3Options;
 
 fn catalog(config: u64, load_table: u64) -> RequestCounters {
     RequestCounters {
@@ -112,7 +117,7 @@ fn scope_exit_discards_the_memo_so_the_next_statement_observes_again() {
 
     // Another engine commits: the catalog's pointer names a new metadata
     // version whose current snapshot is 43.
-    *origin.pointer.lock().unwrap() = METADATA_V2.to_string();
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
 
     scope::enter(2);
     assert_eq!(origin.scan("", "secret-a", None).0, 43);
@@ -144,4 +149,132 @@ fn observations_never_cross_credentials() {
         "the first credentials still hit"
     );
     scope::leave(1);
+}
+
+/// Two warehouses behind one catalog endpoint and token: the config
+/// response, and with it the table route, is the warehouse's. Nothing is
+/// shared across warehouses.
+#[test]
+fn a_statement_touching_two_warehouses_keeps_them_apart() {
+    let routes = BTreeMap::from([
+        (
+            "/v1/alpha/namespaces/analytics/tables/events".to_string(),
+            METADATA.to_string(),
+        ),
+        (
+            "/v1/beta/namespaces/analytics/tables/events".to_string(),
+            METADATA_V2.to_string(),
+        ),
+    ]);
+    let prefixes = BTreeMap::from([
+        ("alpha".to_string(), "alpha".to_string()),
+        ("beta".to_string(), "beta".to_string()),
+    ]);
+    let origin = Origin::with_warehouses(table_objects(), routes, prefixes);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let alpha = origin.scan_in("alpha", "fixture", "", "secret-a", None);
+    let beta = origin.scan_in("beta", "fixture", "", "secret-a", None);
+    scope::leave(1);
+
+    assert_eq!((alpha.0, alpha.1), (42, 1));
+    assert_eq!(
+        (beta.0, beta.1),
+        (43, 0),
+        "the second warehouse must not be answered from the first"
+    );
+    assert_eq!(alpha.2, catalog(1, 1));
+    assert_eq!(beta.2, catalog(1, 1), "each warehouse is asked");
+}
+
+/// The handle a statement shares is keyed by the bucket and the whole
+/// connection identity. Each part alone makes another handle.
+#[test]
+fn the_handle_key_changes_with_every_part_of_the_connection() {
+    let base = S3Options {
+        endpoint: Some("http://origin-a".into()),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("key-a".into()),
+        secret_access_key: Some("secret-a".into()),
+        path_style: true,
+    };
+    let key = scope::handle_key("bucket", &base);
+    assert_ne!(key, scope::handle_key("another-bucket", &base));
+    for other in [
+        S3Options {
+            endpoint: Some("http://origin-b".into()),
+            ..base.clone()
+        },
+        S3Options {
+            region: Some("eu-west-1".into()),
+            ..base.clone()
+        },
+        S3Options {
+            access_key_id: Some("key-b".into()),
+            ..base.clone()
+        },
+        S3Options {
+            secret_access_key: Some("secret-b".into()),
+            ..base.clone()
+        },
+        S3Options {
+            path_style: false,
+            ..base.clone()
+        },
+    ] {
+        assert_ne!(key, scope::handle_key("bucket", &other), "{other:?}");
+    }
+}
+
+/// A scan under other storage keys reads through a handle of its own: the
+/// provider decides for those keys, not for the first scan's.
+#[test]
+fn other_storage_keys_never_read_through_the_statement_handle() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    assert_eq!(
+        origin.scan_in("smoke", "key-a", "", "secret-a", None).2,
+        catalog(1, 1)
+    );
+    let mark = origin.mark();
+    let second = origin.scan_in("smoke", "key-b", "", "secret-b", None);
+    scope::leave(1);
+
+    assert_eq!(second.2, catalog(0, 1));
+    let object_reads: Vec<_> = origin
+        .since(mark)
+        .into_iter()
+        .filter(|(_, path, _, _)| !path.starts_with("/v1/"))
+        .collect();
+    assert_eq!(object_reads.len(), WALK - 2, "its metadata and manifests");
+    for (_, path, _, access_key) in &object_reads {
+        assert_eq!(access_key, "key-b", "read of {path}");
+    }
+}
+
+/// With reuse off nothing is shared, the handle inside one scan included:
+/// every remote object opens a handle of its own, as before.
+#[test]
+fn with_reuse_off_every_remote_object_opens_its_own_handle() {
+    let origin = Origin::start(table_objects(), METADATA);
+
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(1);
+    let before = crate::storage::test_remote_opens();
+    origin.scan("", "secret-a", None);
+    let opened = crate::storage::test_remote_opens() - before;
+    scope::leave(1);
+    assert_eq!(opened, 3, "metadata, manifest list and manifest");
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(2);
+    let before = crate::storage::test_remote_opens();
+    origin.scan("", "secret-a", None);
+    let first = crate::storage::test_remote_opens() - before;
+    origin.scan("", "secret-a", None);
+    let again = crate::storage::test_remote_opens() - before;
+    scope::leave(2);
+    assert_eq!(first, 1, "one handle for the statement");
+    assert_eq!(again, 1, "and none for its second scan");
 }

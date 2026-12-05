@@ -134,38 +134,57 @@ Three rules make the reuse tiers satisfy them:
 
 ## 4. Slice 1 — statement scope (implemented)
 
-GUC `lakehouse.reuse_scope`: `off` (default) or `statement`. It is read when
-a statement enters its scope and again whenever a scan asks to share.
+GUC `lakehouse.reuse_scope`: `off` (default) or `statement`. It is read
+when a statement starts; a statement that started with it off never shares,
+whatever a function does to the setting meanwhile.
 
-**What a statement shares.** All scans of one table inside one statement
-share one observation: one `loadTable`, one metadata and manifest fetch, and
-one storage handle. The handle is one object-store client and one
-`scope_id`, so the existing `BlockCache` serves what the statement already
-read whenever a later scan reads it again; there is no new cache. Scans
-through one catalog and token share its config response and its HTTP client.
-A selector (`FOR … AS OF`) resolves inside the observation.
+**What a statement shares.** With the setting on, all scans of one table
+inside one statement share one observation: one `loadTable`, one metadata and
+manifest fetch, and one storage handle. The handle is one object-store client
+and one `scope_id`, so the existing `BlockCache` serves what the statement
+already read whenever a later scan reads it again; there is no new cache.
+Scans through one catalog endpoint, warehouse and token share its config
+response and its HTTP client. A write session takes that client too and
+always asks the catalog afresh. A selector (`FOR … AS OF`) resolves inside
+the observation.
+
+With the setting off nothing is shared: every scan walks, and every object
+opens a handle of its own, as before.
 
 **How long.** The host enters the scope before the executor starts and
 leaves it when the executor ends (`reader_scope.c`, compiled into both
-faces). A failed `ExecutorStart` leaves on the way out; a transaction abort
-leaves every scope. Every statement has a scope of its own, nested or not: a
-query run by a function inside a statement makes its own observation. A scan
-opened outside the executor (ANALYZE, planner estimates) gets a scope that
-ends with the call that opened it.
+faces). PostgreSQL skips a failed statement's executor shutdown, so a
+statement that failed inside a savepoint would never reach that end: the host
+remembers each scope with its subtransaction, and the subtransaction abort
+callback ends every scope entered in the aborted part. An abort, a commit
+and a prepare end every scope.
 
-**What is bound.** An observation belongs to one catalog endpoint and bearer
-token, one set of storage credentials (endpoint, region, access key, secret)
-and one `namespace.table`. The parts are hashed; only the digest is kept.
-Two roles never share an observation. An observation is never written for a
-client whose token comes from a token provider.
+Every executor statement has a scope of its own while it runs, sharing or
+not, so a live statement never finds another statement's scope on top. A
+cursor's scope stays from DECLARE to CLOSE. A scan opened outside the
+executor (ANALYZE, a planner estimate, the truncate proof at `PRE_COMMIT`)
+does not join it: such a scan opens through
+`lakehouse_OpenSessionOutsideExecutor` and shares nothing it did not read.
+
+`lakehouse.request_stats()` reports `read_scopes`, the scopes live besides
+the statement reading it. Between statements it is the number of cursors the
+transaction holds open, and nothing else.
+
+**What is bound.** An observation belongs to one catalog endpoint, warehouse
+and bearer token, one set of storage credentials (endpoint, region, access
+key, secret) and one `namespace.table`. The parts are hashed; only the
+digest is kept. Two scans share only if they present the same catalog token
+and the same storage credentials. To the catalog and the store that is one
+principal, whichever PostgreSQL logins present it. A client whose token comes
+from a token provider shares nothing.
 
 **Seam.** A `ReadAuthority` travels with the prepared plan and is passed
-explicitly: per-open (the behavior before reuse) or the statement's handle.
-Objects in the statement's bucket are read through clones of that handle;
-anything else opens as before. The length probe (HEAD) is still sent on
-every file open. Bound and scoped reads keep per-open handles, and the
-managed cut's authorization flow is not touched. A worker that imports a
-leader's plan opens per file.
+explicitly: per-open or the statement's handle. With the setting on, objects
+in the statement's bucket are read through clones of that handle; anything
+else opens as before. The length probe (HEAD) is still sent on every file
+open. Bound and scoped reads keep per-open handles, and the managed cut's
+authorization flow is not touched. A parallel worker is a process of its own
+with scopes of its own; nothing crosses from the leader.
 
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans
@@ -174,35 +193,40 @@ Across statements nothing changes: the first scan of each statement observes
 the catalog afresh.
 
 **Measured.** Same drill, same origin, the reuse setting the only
-difference. Requests are identical on both faces and across samples and
-runs. Latency is client wall time in milliseconds, median of 7 samples in
-one backend, 10 ms emulated per request, FDW face. Evidence: emulator or
-fixture for request behavior; local runtime for SQL results.
-[Reuse off](modules/fixtures/reader-reuse-scope-off.json) ·
-[Reuse on](modules/fixtures/reader-reuse-scope-on.json)
+difference. The two settings were measured in pairs in one backend, which
+arm goes first alternating, 7 pairs, 10 ms emulated per request, FDW face.
+Requests are identical on both faces and across pairs. Latency is client
+wall time in milliseconds. Evidence: emulator or fixture for request
+behavior; local runtime for SQL results.
+[Paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
 
 | Workload | Requests off | Requests on | Median off | Median on |
 |---|---:|---:|---:|---:|
-| W1 short read, one scan | 9 | 9 | 126.9 | 118.8 |
-| W2 three scans of one table | 27 | 11 | 355.0 | 148.5 |
-| W3 twelve-file scan, one scan | 54 | 54 | 687.5 | 694.7 |
-| W8 function and two subqueries | 27 | 19 | 366.6 | 249.5 |
+| W1 short read, one scan | 9 | 9 | LAT_OFF_w1 | LAT_ON_w1 |
+| W2 three scans of one table | 27 | 11 | LAT_OFF_w2 | LAT_ON_w2 |
+| W3 twelve-file scan, one scan | 54 | 54 | LAT_OFF_w3 | LAT_ON_w3 |
+| W8 function and two subqueries | 27 | 19 | LAT_OFF_w8 | LAT_ON_w8 |
+| W9 two warehouses, two scans | OFF_w9 | ON_w9 | LAT_OFF_w9 | LAT_ON_w9 |
 
 What this establishes:
 
 1. **A statement reads each object once.** In W2 the second and third scan
    stay off the catalog and read their file through the statement's handle:
    16 fewer requests, and the three scans' identical ranges are fetched once.
-2. **Latency follows requests.** W2 drops 58% of its median and W8 32%. W1
-   and W3, which share nothing, moved by 6% and −1% with identical requests:
-   that is this fixture's noise band, far from either saving. Three
-   alternating rounds of the two arms gave the same picture (58% and 36%).
-3. **Nothing leaks past a statement.** A statement after another engine's
-   commit returns the committed rows and makes a full walk, under both
-   settings. A cursor returns the rows of the snapshot it was declared on.
-4. **A nested statement is separate.** In W8 the function's query makes its
+2. **Latency follows requests.** W2 drops LAT_PCT_w2 of its median and W8
+   LAT_PCT_w8. W1 and W3, which share nothing, moved LAT_NOISE with identical
+   requests: that is this fixture's noise band.
+3. **Two warehouses stay apart.** W9 reads one table in each of two
+   warehouses behind one catalog endpoint and token, and each is asked.
+4. **Nothing leaks past a statement.** After another engine's commit, a
+   statement returns the committed rows and makes a full walk. A statement
+   that failed inside a savepoint leaves no scope behind, checked before the
+   commit. A cursor returns the rows of the snapshot it was declared on, and
+   while it is open ANALYZE and a planner estimate each walk the catalog
+   instead of joining it.
+5. **A nested statement is separate.** In W8 the function's query makes its
    own walk.
-5. **A single-scan statement is unchanged.** There is nothing for it to
+6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
 
 ## 5. Slice 2 — manifest-length open (planned)
@@ -246,6 +270,6 @@ observation under REPEATABLE READ.
 ## 8. Evidence index
 
 - Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
-- Slice 1, statement scope: [reuse off](modules/fixtures/reader-reuse-scope-off.json) · [reuse on](modules/fixtures/reader-reuse-scope-on.json)
+- Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
 - Slice 2: pending.
 - Slice 3: pending.

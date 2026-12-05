@@ -21,9 +21,9 @@ SELECT pg_typeof(lakehouse.request_stats());
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                  request_stats                                   
-----------------------------------------------------------------------------------
- {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                           request_stats                                            
+----------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- Only a completed exchange counts. An unreachable catalog never answers, so
@@ -39,9 +39,9 @@ BEGIN
 END $$;
 NOTICE:  caught sqlstate=08000
 SELECT lakehouse.request_stats();
-                                  request_stats                                   
-----------------------------------------------------------------------------------
- {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                           request_stats                                            
+----------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- The reset moves the baseline of a per-backend ledger.
@@ -52,9 +52,9 @@ SELECT lakehouse.request_stats_reset();
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                  request_stats                                   
-----------------------------------------------------------------------------------
- {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                           request_stats                                            
+----------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- An operator diagnostic. The check asks about PUBLIC, the role every other

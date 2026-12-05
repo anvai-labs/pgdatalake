@@ -40,6 +40,10 @@ const IMPLICIT: u64 = u64::MAX;
 
 struct Scope {
     id: u64,
+    /// Whether the setting was on when the statement started. A statement
+    /// that started with it off never shares, whatever a function does to
+    /// the setting meanwhile.
+    enabled: bool,
     configs: BTreeMap<[u8; 32], Arc<CatalogBootstrap>>,
     observations: BTreeMap<[u8; 32], Arc<TableObservation>>,
     handles: BTreeMap<[u8; 32], StorageIo>,
@@ -115,24 +119,21 @@ pub(crate) fn fingerprint(parts: &[&str]) -> [u8; 32] {
     key
 }
 
-/// Set what a statement may share. Read when a statement starts a scope and
-/// again whenever a scan asks, so a change applies to the next decision.
+/// Set what a statement may share. Read when a statement starts.
 pub(crate) fn set_mode(mode: ReuseScope) {
     MODE.with(|cell| cell.set(mode));
 }
 
-/// Enter the scope of statement `id`. Returns false when reuse is off, in
-/// which case nothing was entered.
+/// Enter the scope of statement `id`. Every executor statement gets one
+/// with an id of its own, so a live statement always has its own scope on
+/// top and never joins a paused cursor's or a dead statement's; whether it
+/// shares was decided by the setting at start.
 pub(crate) fn enter(id: u64) -> bool {
-    if MODE.with(Cell::get) != ReuseScope::Statement {
-        return false;
-    }
-    // A scope of this id cannot still be live: a missed leave must not let
-    // one statement's observations reach a later one.
-    leave(id);
+    let enabled = MODE.with(Cell::get) == ReuseScope::Statement;
     STACK.with(|stack| {
         stack.borrow_mut().push(Scope {
             id,
+            enabled,
             configs: BTreeMap::new(),
             observations: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -151,13 +152,19 @@ pub(crate) fn leave(id: u64) {
     });
 }
 
+/// How many scopes are live on this thread. Between statements it is the
+/// number of cursors the transaction holds open, and nothing else.
+pub(crate) fn depth() -> usize {
+    STACK.with(|stack| stack.borrow().len())
+}
+
 /// Leave every scope: the host's transaction aborted.
 pub(crate) fn clear() {
     STACK.with(|stack| stack.borrow_mut().clear());
 }
 
-/// A scope for a scan opened outside the executor. It ends when the guard
-/// is dropped, so a scan shares with itself and with nothing that follows.
+/// A scope for a scan opened with no statement around it. It ends when the
+/// guard is dropped, so the scan shares with itself and with nothing else.
 pub(crate) struct ImplicitScope(Option<u64>);
 
 impl Drop for ImplicitScope {
@@ -175,11 +182,15 @@ pub(crate) fn implicit() -> ImplicitScope {
     ImplicitScope(enter(IMPLICIT).then_some(IMPLICIT))
 }
 
+/// The scope of the statement being run, when it shares.
 fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
-    if MODE.with(Cell::get) != ReuseScope::Statement {
-        return None;
-    }
-    STACK.with(|stack| stack.borrow_mut().last_mut().map(f))
+    STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if !stack.last().is_some_and(|scope| scope.enabled) {
+            return None;
+        }
+        stack.last_mut().map(f)
+    })
 }
 
 /// The catalog config the statement already learned under `key`.
@@ -232,32 +243,44 @@ pub(crate) fn remember_observation(key: [u8; 32], observation: Arc<TableObservat
     });
 }
 
-/// A handle for reading `uri` under `s3`, and the authority later objects of
-/// the statement are opened through. A remote location is read through the
-/// statement's one handle for its bucket and credentials; anything else
-/// opens as it always did.
-pub(crate) fn storage_handle(
-    uri: &str,
-    s3: &S3Options,
-) -> Result<(StorageIo, String, ReadAuthority), StorageError> {
-    let Location::S3 { bucket, key } = parse_location(uri)? else {
-        let (io, key) = open_for(uri, Some(s3))?;
-        return Ok((io, key, ReadAuthority::PerOpen));
-    };
-    let handle_key = fingerprint(&[
-        &bucket,
+/// What a statement's storage handle is keyed by: the bucket and the whole
+/// connection identity, credentials included (as a digest).
+pub(crate) fn handle_key(bucket: &str, s3: &S3Options) -> [u8; 32] {
+    fingerprint(&[
+        bucket,
         s3.endpoint.as_deref().unwrap_or(""),
         s3.region.as_deref().unwrap_or(""),
         s3.access_key_id.as_deref().unwrap_or(""),
         s3.secret_access_key.as_deref().unwrap_or(""),
         if s3.path_style { "path" } else { "virtual" },
-    ]);
+    ])
+}
+
+/// A handle for reading `uri` under `s3`, and the authority later objects of
+/// the statement are opened through.
+///
+/// Inside a statement that shares, a remote location is read through the
+/// statement's one handle for its bucket and credentials. Anything else, a
+/// local location included, opens as it always did: one handle per object.
+pub(crate) fn storage_handle(
+    uri: &str,
+    s3: &S3Options,
+) -> Result<(StorageIo, String, ReadAuthority), StorageError> {
+    let own = |uri: &str, s3: &S3Options| {
+        open_for(uri, Some(s3)).map(|(io, key)| (io, key, ReadAuthority::PerOpen))
+    };
+    let Location::S3 { bucket, key } = parse_location(uri)? else {
+        return own(uri, s3);
+    };
+    let handle_key = handle_key(&bucket, s3);
     let mut known = None;
-    with_scope(|scope| {
-        if let Some(handle) = scope.handles.get(&handle_key) {
-            known = Some(handle.clone());
-        }
-    });
+    if with_scope(|scope| {
+        known = scope.handles.get(&handle_key).cloned();
+    })
+    .is_none()
+    {
+        return own(uri, s3);
+    }
     let Some(handle) = known else {
         let opened = open_for(uri, Some(s3))?.0;
         with_scope(|scope| {

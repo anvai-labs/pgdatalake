@@ -90,9 +90,13 @@ impl CatalogClient {
         token: &str,
         s3_client: &S3ClientOptions,
     ) -> Result<Self, crate::storage::StorageError> {
-        let statement_key = Some(scope::fingerprint(&["catalog", endpoint, token]));
-        // A statement's second scan through this catalog takes the client
-        // the first one made: same route prefix, same HTTP pool.
+        // One catalog endpoint, warehouse and token. The config response and
+        // the table routes are the warehouse's: nothing is shared across
+        // warehouses.
+        let statement_key = Some(scope::fingerprint(&["catalog", endpoint, warehouse, token]));
+        // A statement's second scan through the same warehouse of this
+        // catalog takes the client the first one made: same route prefix,
+        // same HTTP pool.
         let rest = match statement_key.and_then(|key| scope::catalog(&key)) {
             Some(rest) => rest,
             None => RestCatalog::new(endpoint, Box::new(StaticToken(token.to_string())))

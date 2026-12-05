@@ -16,39 +16,64 @@ pub(crate) const METADATA: &str = "s3://fixture/table/metadata/00000-x.metadata.
 pub(crate) const METADATA_V2: &str = "s3://fixture/table/metadata/00001-y.metadata.json";
 pub(crate) const DATA: &str = "/fixture/table/data/a.parquet";
 
-pub(crate) type Request = (Method, String, Option<(u64, Option<u64>)>);
+pub(crate) type Request = (Method, String, Option<(u64, Option<u64>)>, String);
+
+/// The table route of the single-warehouse origin.
+pub(crate) const DEFAULT_ROUTE: &str = "/v1/namespaces/analytics/tables/events";
+pub(crate) const DEFAULT_WAREHOUSE: &str = "smoke";
+pub(crate) const DEFAULT_KEY: &str = "fixture";
 
 /// config, loadTable, metadata.json, manifest list, manifest.
 pub(crate) const WALK: usize = 5;
 
-/// The REST catalog and the object store in one loopback server.
+/// The REST catalog and the object store in one loopback server. Several
+/// warehouses can sit behind one endpoint, each with the table-route prefix
+/// its config response names. Every request is recorded with the access key
+/// that signed it.
 pub(crate) struct Origin {
     pub(crate) endpoint: String,
-    /// What the catalog's loadTable answers.
-    pub(crate) pointer: Arc<Mutex<String>>,
+    /// What the catalog's loadTable answers, by table route.
+    routes: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Each warehouse's table-route prefix.
+    prefixes: Arc<BTreeMap<String, String>>,
     pub(crate) objects: Arc<BTreeMap<String, Vec<u8>>>,
     pub(crate) requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Origin {
     pub(crate) fn start(objects: BTreeMap<String, Vec<u8>>, pointer: &str) -> Self {
+        Self::with_warehouses(
+            objects,
+            BTreeMap::from([(DEFAULT_ROUTE.to_string(), pointer.to_string())]),
+            BTreeMap::new(),
+        )
+    }
+
+    pub(crate) fn with_warehouses(
+        objects: BTreeMap<String, Vec<u8>>,
+        routes: BTreeMap<String, String>,
+        prefixes: BTreeMap<String, String>,
+    ) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", server.server_addr());
         let origin = Self {
             endpoint,
-            pointer: Arc::new(Mutex::new(pointer.to_string())),
+            routes: Arc::new(Mutex::new(routes)),
+            prefixes: Arc::new(prefixes),
             objects: Arc::new(objects),
             requests: Arc::new(Mutex::new(Vec::new())),
         };
-        let (current, objects, requests) = (
-            Arc::clone(&origin.pointer),
+        let (routes, prefixes, objects, requests) = (
+            Arc::clone(&origin.routes),
+            Arc::clone(&origin.prefixes),
             Arc::clone(&origin.objects),
             Arc::clone(&origin.requests),
         );
         std::thread::spawn(move || {
             for request in server.incoming_requests() {
                 let url = request.url();
-                let path = url.split('?').next().unwrap_or(url).to_string();
+                let (path, query) = url.split_once('?').unwrap_or((url, ""));
+                let path = path.to_string();
                 let byte_range = request
                     .headers()
                     .iter()
@@ -61,15 +86,40 @@ impl Origin {
                             .split_once('-')?;
                         Some((start.parse().ok()?, end.parse().ok()))
                     });
-                requests
-                    .lock()
-                    .unwrap()
-                    .push((request.method().clone(), path.clone(), byte_range));
+                let access_key = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Authorization"))
+                    .and_then(|header| {
+                        header
+                            .value
+                            .as_str()
+                            .split("Credential=")
+                            .nth(1)
+                            .and_then(|rest| rest.split('/').next())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                requests.lock().unwrap().push((
+                    request.method().clone(),
+                    path.clone(),
+                    byte_range,
+                    access_key,
+                ));
                 let (status, body, content_range): (u16, Vec<u8>, Option<String>) =
                     if path == "/v1/config" {
-                        (200, br#"{"defaults": {}, "overrides": {}}"#.to_vec(), None)
-                    } else if path.starts_with("/v1/namespaces/") {
-                        let pointer = current.lock().unwrap().clone();
+                        let warehouse = query
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("warehouse="))
+                            .unwrap_or_default();
+                        let body = match prefixes.get(warehouse) {
+                            Some(prefix) => format!(
+                                r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
+                            ),
+                            None => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
+                        };
+                        (200, body.into_bytes(), None)
+                    } else if let Some(pointer) = routes.lock().unwrap().get(&path).cloned() {
                         (
                             200,
                             format!(r#"{{"metadata-location": "{pointer}", "config": {{}}}}"#)
@@ -104,15 +154,30 @@ impl Origin {
         origin
     }
 
-    fn client(&self, token: &str, secret: &str) -> CatalogClient {
+    /// Make the catalog answer a table route with another version: another
+    /// engine's commit.
+    pub(crate) fn point(&self, route: &str, pointer: &str) {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(route.to_string(), pointer.to_string());
+    }
+
+    fn client_in(
+        &self,
+        warehouse: &str,
+        access_key: &str,
+        token: &str,
+        secret: &str,
+    ) -> CatalogClient {
         CatalogClient::new(
             &self.endpoint,
-            "smoke",
+            warehouse,
             token,
             &S3ClientOptions {
                 endpoint: Some(self.endpoint.clone()),
                 region: Some("us-east-1".into()),
-                access_key_id: Some("fixture".into()),
+                access_key_id: Some(access_key.into()),
                 secret_access_key: Some(secret.into()),
                 path_style: true,
             },
@@ -120,17 +185,20 @@ impl Origin {
         .unwrap()
     }
 
-    /// One scan of `analytics.events` through a client of its own: the
-    /// snapshot it planned, its tasks and the catalog requests it issued.
-    pub(crate) fn scan(
+    /// One scan of `analytics.events` in `warehouse`, through a client of
+    /// its own: the snapshot it planned, its tasks and the catalog requests
+    /// it issued.
+    pub(crate) fn scan_in(
         &self,
+        warehouse: &str,
+        access_key: &str,
         token: &str,
         secret: &str,
         selector: Option<&SnapshotSelector>,
     ) -> (i64, usize, RequestCounters) {
         crate::reuse::meter::begin_capture();
         let plan = self
-            .client(token, secret)
+            .client_in(warehouse, access_key, token, secret)
             .scan_table(&["analytics"], "events", None, selector)
             .unwrap()
             .0;
@@ -139,6 +207,15 @@ impl Origin {
             plan.tasks.len(),
             crate::reuse::meter::end_capture(),
         )
+    }
+
+    pub(crate) fn scan(
+        &self,
+        token: &str,
+        secret: &str,
+        selector: Option<&SnapshotSelector>,
+    ) -> (i64, usize, RequestCounters) {
+        self.scan_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret, selector)
     }
 
     pub(crate) fn mark(&self) -> usize {
@@ -153,7 +230,7 @@ impl Origin {
 pub(crate) fn counted(requests: &[Request], path: &str) -> usize {
     requests
         .iter()
-        .filter(|(method, seen, _)| *method == Method::Get && seen == path)
+        .filter(|(method, seen, _, _)| *method == Method::Get && seen == path)
         .count()
 }
 
