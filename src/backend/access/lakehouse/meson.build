@@ -84,7 +84,7 @@ install_data(
    'lakehouse--1.17--1.18.sql', 'lakehouse--1.18--1.19.sql',
    'lakehouse--1.19--1.20.sql',
    'lakehouse--1.20--1.21.sql', 'lakehouse--1.21--1.22.sql', 'lakehouse--1.22--1.23.sql', 'lakehouse--1.23--1.24.sql', 'lakehouse--1.24--1.25.sql', 'lakehouse--1.25--1.26.sql',
-   'lakehouse--1.26--1.27.sql', 'lakehouse--1.27--1.28.sql', 'lakehouse--1.28--1.29.sql', 'lakehouse--1.29--1.30.sql'],
+   'lakehouse--1.26--1.27.sql', 'lakehouse--1.27--1.28.sql', 'lakehouse--1.28--1.29.sql', 'lakehouse--1.29--1.30.sql', 'lakehouse--1.30--1.31.sql'],
   install_dir: dir_data_extension,
 )
 
@@ -97,7 +97,7 @@ tests += {
   'sd': meson.project_source_root() / 'src/test/regress/lakehouse',
   'bd': meson.current_build_dir(),
   'regress': {
-    'sql': ['version', 'scan_files', 'fdw', 'fdw_auth', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity'],
+    'sql': ['version', 'scan_files', 'fdw', 'fdw_auth', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'request_stats'],
     'test_kwargs': {'timeout': 120},
     'deps': [lakehouse],
   },

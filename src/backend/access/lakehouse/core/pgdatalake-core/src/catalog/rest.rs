@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::types::CatalogConfig;
+use crate::reuse::meter::{self, CatalogCall};
 use crate::storage::{wait_for_read, ReadInterrupt};
 
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -226,6 +227,7 @@ impl ScopedCatalogReader {
                 .send()
                 .await
                 .map_err(|error| RestError::Http(error.without_url().to_string()))?;
+            meter::record(CatalogCall::LoadTable);
             check_table_status(response.status(), &url, true)?;
             if response
                 .content_length()
@@ -426,6 +428,7 @@ impl RestCatalog {
             )
             .send()
             .map_err(|e| RestError::Http(e.to_string()))?;
+        meter::record(CatalogCall::LoadTable);
         check_table_status(resp.status(), &url, self.scoped)?;
         Ok(resp)
     }
@@ -477,6 +480,7 @@ impl RestCatalog {
                 req = req.query(&[("page-token", tok)]);
             }
             let resp = req.send().map_err(|e| RestError::Http(e.to_string()))?;
+            meter::record(CatalogCall::ListTables);
             check_table_status(resp.status(), &base, self.scoped)?;
 
             let body: ListTablesResponse =
@@ -632,6 +636,7 @@ impl RestCatalog {
                 .send()
         })
         .map_err(|e| RestError::Http(format!("GET {}: {}", redact_url(&url), e.without_url())))?;
+        meter::record(CatalogCall::Config);
         let status = resp.status();
         if self.scoped
             && (status == reqwest::StatusCode::UNAUTHORIZED
@@ -779,6 +784,125 @@ mod tests {
         assert_eq!(
             cfg.defaults.get("s3.endpoint").map(String::as_str),
             Some("http://s3:9000")
+        );
+    }
+
+    /// Spec 23 §0: every catalog request the reader issues is counted by
+    /// purpose, so a claim about request counts can be reconciled with an
+    /// independent wire recorder. Only a completed exchange counts: a
+    /// request that never got a response did not reach the ledger. The
+    /// ledger is process-global and tests run in parallel, so attribution
+    /// uses this thread's capture.
+    #[test]
+    fn rest_calls_are_counted_in_the_request_ledger() {
+        use crate::reuse::meter::RequestCounters;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let responder = std::thread::spawn(move || {
+            for (url, body) in [
+                (
+                    "/v1/config?warehouse=wh",
+                    r#"{"defaults": {}, "overrides": {}}"#,
+                ),
+                (
+                    "/v1/namespaces/analytics/tables/events",
+                    r#"{"metadata-location": "file:///tmp/00001.metadata.json"}"#,
+                ),
+                (
+                    "/v1/namespaces/analytics/tables",
+                    r#"{"identifiers": [{"namespace": ["analytics"], "name": "events"}]}"#,
+                ),
+                (
+                    "/v1/namespaces/analytics/tables/events",
+                    r#"{"metadata-location": "file:///tmp/00001.metadata.json"}"#,
+                ),
+            ] {
+                let req = server
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .expect("one request per catalog call");
+                assert_eq!(req.url(), url);
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+            assert!(server
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none());
+        });
+
+        let catalog = RestCatalog::new(
+            &format!("http://{addr}"),
+            Box::new(StaticToken("tok-123".into())),
+        )
+        .unwrap();
+
+        crate::reuse::meter::begin_capture();
+        catalog.fetch_config(Some("wh")).expect("fetch_config");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                config: 1,
+                ..RequestCounters::default()
+            }
+        );
+
+        crate::reuse::meter::begin_capture();
+        catalog
+            .load_table(&["analytics"], "events")
+            .expect("load_table");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                load_table: 1,
+                ..RequestCounters::default()
+            }
+        );
+
+        crate::reuse::meter::begin_capture();
+        catalog.list_tables(&["analytics"]).expect("list_tables");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                list_tables: 1,
+                ..RequestCounters::default()
+            }
+        );
+
+        let scoped = ScopedCatalogReader::new(&format!("http://{addr}"), "tok-123".into()).unwrap();
+        crate::reuse::meter::begin_capture();
+        scoped
+            .load_metadata_location(
+                &["analytics"],
+                "events",
+                None,
+                4096,
+                Duration::from_secs(4),
+                None,
+            )
+            .expect("scoped pointer");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                load_table: 1,
+                ..RequestCounters::default()
+            }
+        );
+        responder.join().unwrap();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let catalog = RestCatalog::new(
+            &format!("http://{dead}"),
+            Box::new(StaticToken("tok-123".into())),
+        )
+        .unwrap();
+        crate::reuse::meter::begin_capture();
+        assert!(catalog.fetch_config(None).is_err());
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters::default()
         );
     }
 

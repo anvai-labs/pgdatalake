@@ -19,6 +19,7 @@
 #include "funcapi.h"
 #include "access/detoast.h"
 #include "access/htup_details.h"
+#include "lib/stringinfo.h"
 #include "pg_datalake_core.h"
 #include "utils/builtins.h"
 
@@ -164,6 +165,45 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
 	values[14] = Int64GetDatum((int64) profile.slot_rows);
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * lakehouse.request_stats(): the reader request ledger (spec 23 §0) as one
+ * jsonb object, one key per counter. Catalog requests are counted when
+ * their exchange completes, whatever the status; a request that got no
+ * response is not counted. Object-store operations are in
+ * lakehouse.origin_stats(). Reset with lakehouse.request_stats_reset().
+ * jsonb so a later counter needs no composite-type change.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_request_stats);
+
+Datum
+pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
+{
+	PgDatalakeRequestStats stats;
+	StringInfoData json;
+
+	pg_datalake_core_request_stats(&stats);
+
+	initStringInfo(&json);
+	appendStringInfo(&json, "{\"catalog_config_gets\": " UINT64_FORMAT,
+					 stats.catalog_config_gets);
+	appendStringInfo(&json, ", \"catalog_load_table_gets\": " UINT64_FORMAT,
+					 stats.catalog_load_table_gets);
+	appendStringInfo(&json, ", \"catalog_list_gets\": " UINT64_FORMAT "}",
+					 stats.catalog_list_gets);
+
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
+										CStringGetDatum(json.data)));
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_request_stats_reset);
+
+Datum
+pg_lakehouse_request_stats_reset(PG_FUNCTION_ARGS)
+{
+	pg_datalake_core_request_stats_reset();
+	PG_RETURN_VOID();
 }
 #endif
 
