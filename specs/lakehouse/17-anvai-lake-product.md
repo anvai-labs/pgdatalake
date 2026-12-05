@@ -78,7 +78,12 @@ COW UPDATE/DELETE on the qualified profile, whose rewrite debt is an
 operator-managed fragmentation trade ([routing contract and
 caveat](18-anvai-lake-dml.md#3a-direct-cow-routing-contract-qualified-profile--implemented-boundary-tested));
 the FDW is reads-only today, and its future direct-write mode would commit
-per statement **without** publication coalescing — simpler, not cheaper.
+**without** publication coalescing — simpler, not cheaper. *(Superseded
+2026-12-04, [module 05b](modules/05b-fdw-direct-writes.md): the commit unit
+is one catalog commit per transaction per table at `PRE_COMMIT`, not "per
+statement" — a literal per-statement catalog commit could not honor
+`ROLLBACK`; "no publication coalescing" means there is no publisher to wait
+for.)*
 
 Adopt one catalog as authority per physical table. Register aliases and consumers against the same table UUID, with storage access from each engine. Compare pinned results and metadata through the catalog. Avoid multiple independent catalogs writing the same storage prefix. For coexistence with external writers, read the published base plus only those locally visible segments absent from that base. Publication must be idempotent by durable operation ID, including after a lost response. External time travel sees historical published snapshots; pending rows are a local transaction feature. [Publication correctness and remaining gates](16-release-reassessment-and-scale.md#publishing-must-reconcile-remote-success-with-local-visibility)
 
