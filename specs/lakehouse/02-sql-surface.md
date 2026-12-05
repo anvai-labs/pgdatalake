@@ -88,8 +88,12 @@ WITH (catalog = 'prod', location = 's3://anvai-warehouse/public/sessions',
   AMs get no drop hook). Supported in the skeleton: scans (delegating to the
   FDW session pipeline — one scan engine, two attach surfaces) and
   `DEFAULT_TABLE_ACCESS_METHOD`. Cleanly rejected until their slices: INSERT
-  (27), UPDATE/DELETE/TRUNCATE (28), MERGE (29), indexes / parallel scans /
-  TOAST / CLUSTER / TABLESPACE moves (29+).
+  (27), UPDATE/DELETE (28), MERGE (29), indexes / parallel scans /
+  TOAST / CLUSTER / TABLESPACE moves (29+). `TRUNCATE` landed with the
+  spec 22 follow-ups (transactional: overwrite snapshot for `cow`; for
+  `staged` an MVCC DELETE of unpublished segments plus a deferred overwrite
+  of the published base; `ON COMMIT DELETE ROWS` on a same-transaction table
+  stays `0A000`).
 - Iceberg partition spec derived from `PARTITION BY`; supported partition
   transforms v1: identity, year, month, day, hour, bucket[N], truncate[W].
   Syntax: `PARTITION BY RANGE (month(at)), HASH (bucket(16, uid))` — parsed by the

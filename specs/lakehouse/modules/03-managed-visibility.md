@@ -388,13 +388,18 @@ statement frame (registered snapshot: visible segments + payload
 retention) → compatible-pin selection → digest-verified overlay load →
 exact-pin plan. `lakehouse.managed_read_cut_evidence()` exposes the
 installed pin, proof flag and overlay IDs of the current backend.
-DOCUMENTED GAP (until RTE-aware admission lands): scans derived from
-views and redirected permission identities (`checkAsUser`) are not
-detectable at scan_begin; the role-specific `purpose=read` credential
-mapping structurally prevents a definer view from widening admission
-(the invoker's identity admits), and the fresh-frame recheck rejects
-mapping rotation, revocation, prefix, region and option changes
-mid-scan. Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object lease or equivalent provider proof across portal lifetime still needs qualification, along with separate telemetry for compatibility refusal, origin timeout and oversized proof.
+LANDED (2026-12-04, spec 22 follow-up Slice 1 — RTE-aware admission):
+scans derived from views admit as the role core checked for the RTE.
+An `ExecutorStart` hook (`managed_identity.c`) records
+`RTEPermissionInfo.checkAsUser` per relation for the live execution and
+`lakehouse_effective_role(relid)` resolves it (view owner inside a
+definer's-rights view, session user otherwise). The bound path passes
+that role as the `admit_managed_read` reader and resolves the
+`purpose=read` mapping as the same identity the FDW face would use; the
+fresh-frame recheck continues to reject mapping rotation, revocation,
+prefix, region and option changes mid-scan. The staged ledger SPI runs
+as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. Receipt:
+`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object lease or equivalent provider proof across portal lifetime still needs qualification, along with separate telemetry for compatibility refusal, origin timeout and oversized proof (unchanged by this slice).
 
 Use a v2 Lakekeeper table with parent pin `P` containing `[10]`. Hold one
 PostgreSQL snapshot before both source commits and another between them.

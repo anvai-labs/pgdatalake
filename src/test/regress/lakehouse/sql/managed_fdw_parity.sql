@@ -51,9 +51,11 @@ FROM pg_stats
 WHERE tablename = 'parity_staged'
 ORDER BY attname;
 
--- Slice 3: TRUNCATE is refused loudly (0A000): a local-only reset would keep
--- the published base pin, committed deltas and PRE_COMMIT-captured rows.
-BEGIN;
+-- Slice 3 (follow-up): TRUNCATE is transactional.  A staged table's
+-- unpublished rows live in the local delta ledger; TRUNCATE deletes them
+-- with a plain MVCC DELETE inside the transaction (ROLLBACK / ROLLBACK TO
+-- SAVEPOINT restore them, the publisher never sees them), and rows already
+-- published into the catalog base are overwritten at PRE_COMMIT.
 CREATE TABLE parity_trunc (id int) USING lakehouse WITH (
     table = 'ns.parity_trunc',
     endpoint = 'http://127.0.0.1:9',
@@ -61,16 +63,173 @@ CREATE TABLE parity_trunc (id int) USING lakehouse WITH (
 );
 INSERT INTO parity_trunc VALUES (1), (2), (3);
 SELECT count(*) AS before_trunc FROM parity_trunc;
+BEGIN;
 TRUNCATE parity_trunc;
 ROLLBACK;
+SELECT count(*) AS after_rollback FROM parity_trunc;
+TRUNCATE parity_trunc;
+SELECT count(*) AS after_truncate FROM parity_trunc;
+INSERT INTO parity_trunc VALUES (10), (11);
+SELECT count(*) AS after_reinsert FROM parity_trunc;
+SELECT string_agg(id::text, ',' ORDER BY id) AS rows_after_reinsert FROM parity_trunc;
 
--- ON COMMIT DELETE ROWS hits the same callback: must fail loudly, not
--- silently keep the staged rows that PRE_COMMIT already captured.
+-- Same-transaction truncate + write is refused (55000) in BOTH orders: a
+-- truncate supersedes this transaction's own staged rows, never merges.
+BEGIN;
+TRUNCATE parity_trunc;
+INSERT INTO parity_trunc VALUES (99);
+ROLLBACK;
+SELECT count(*) AS after_trunc_then_insert FROM parity_trunc;
+BEGIN;
+INSERT INTO parity_trunc VALUES (98);
+TRUNCATE parity_trunc;
+ROLLBACK;
+SELECT count(*) AS after_insert_then_trunc FROM parity_trunc;
+
+-- ROLLBACK TO SAVEPOINT undoes the truncate with the savepoint (heap
+-- semantics): the ledger rows come back, no truncate is committed.
+BEGIN;
+SAVEPOINT s;
+TRUNCATE parity_trunc;
+ROLLBACK TO s;
+COMMIT;
+SELECT count(*) AS after_savepoint_undo FROM parity_trunc;
+
+-- The truncate is visible to this transaction's own reads (heap semantics).
+BEGIN;
+TRUNCATE parity_trunc;
+SELECT count(*) AS same_txn_after_truncate FROM parity_trunc;
+ROLLBACK;
+SELECT count(*) AS after_read_rollback FROM parity_trunc;
+
+-- A repeated TRUNCATE in one transaction is allowed (heap semantics),
+-- within one subtransaction and across a savepoint boundary.
+BEGIN;
+TRUNCATE parity_trunc;
+TRUNCATE parity_trunc;
+COMMIT;
+SELECT count(*) AS after_repeated_truncate FROM parity_trunc;
+INSERT INTO parity_trunc VALUES (5), (6);
+BEGIN;
+TRUNCATE parity_trunc;
+SAVEPOINT s3;
+TRUNCATE parity_trunc;
+COMMIT;
+SELECT count(*) AS after_repeat_across_savepoint FROM parity_trunc;
+
+-- A table created earlier in the SAME transaction and truncated inside a
+-- NESTED subtransaction (savepoint; the plpgsql EXCEPTION-block shape)
+-- takes the same-transaction semantics: the truncate is visible at once.
+BEGIN;
+CREATE TABLE parity_nested (id int) USING lakehouse WITH (
+    table = 'ns.parity_nested',
+    endpoint = 'http://127.0.0.1:9',
+    write_mode = 'staged'
+);
+INSERT INTO parity_nested VALUES (1), (2);
+SAVEPOINT sn;
+TRUNCATE parity_nested;
+SELECT count(*) AS nested_same_txn_after_truncate FROM parity_nested;
+ROLLBACK TO sn;
+SELECT count(*) AS nested_after_rollback_to FROM parity_nested;
+SAVEPOINT sn2;
+TRUNCATE parity_nested;
+RELEASE SAVEPOINT sn2;
+SELECT count(*) AS nested_after_release FROM parity_nested;
+ROLLBACK;
+
+-- The intent is armed only AFTER every fallible step: when the base read
+-- fails inside a savepoint, ROLLBACK TO must leave the table exactly as it
+-- was (nothing armed, nothing committed), as heap does.
+BEGIN;
+CREATE TABLE parity_armed (id int) USING lakehouse WITH (
+    table = 'ns.parity_armed',
+    endpoint = 'http://127.0.0.1:9',
+    write_mode = 'staged'
+);
+INSERT INTO parity_armed VALUES (1), (2);
+SAVEPOINT sa;
+-- make the base read fail: the ledger column it names is gone for this txn
+ALTER TABLE lakehouse.lakehouse_delta_segments RENAME COLUMN published_snapshot_id TO published_snapshot_id_x;
+\set VERBOSITY terse
+TRUNCATE parity_armed;
+\unset VERBOSITY
+ROLLBACK TO sa;
+SELECT count(*) AS armed_after_failed_base_read FROM parity_armed;
+COMMIT;
+SELECT count(*) AS armed_after_commit FROM parity_armed;
+DROP TABLE parity_armed;
+
+-- A refused enrollment must not leave a half-built write entry behind: for a
+-- table without identity, TRUNCATE and INSERT fail inside a savepoint, and
+-- after ROLLBACK TO both must fail again with the SAME error — never
+-- "succeed" on the retry and then fail the COMMIT with a catalog error.
+CREATE TABLE parity_noid (id int) USING lakehouse WITH (write_mode = 'staged');
+BEGIN;
+SAVEPOINT sn;
+\set VERBOSITY terse
+TRUNCATE parity_noid;
+ROLLBACK TO sn;
+INSERT INTO parity_noid VALUES (1);
+ROLLBACK TO sn;
+TRUNCATE parity_noid;
+\unset VERBOSITY
+ROLLBACK;
+DROP TABLE parity_noid;
+
+-- A FAILED multi-table TRUNCATE must leave the other table's rows alone, as
+-- heap does.  parity_mt_b is an EARLIER-transaction table with a pending
+-- INSERT in this transaction -> 55000 -> the whole statement fails after
+-- parity_mt_a's callback ran; parity_mt_a's own rows must survive.
+CREATE TABLE parity_mt_b (id int) USING lakehouse WITH (
+    table = 'ns.parity_mt_b',
+    endpoint = 'http://127.0.0.1:9',
+    write_mode = 'staged'
+);
+BEGIN;
+CREATE TABLE parity_mt_a (id int) USING lakehouse WITH (
+    table = 'ns.parity_mt_a',
+    endpoint = 'http://127.0.0.1:9',
+    write_mode = 'staged'
+);
+INSERT INTO parity_mt_a VALUES (1), (2);
+INSERT INTO parity_mt_b VALUES (9);
+SAVEPOINT sm;
+TRUNCATE parity_mt_a, parity_mt_b;
+ROLLBACK TO sm;
+SELECT count(*) AS mt_a_after_failed_truncate FROM parity_mt_a;
+ROLLBACK;
+DROP TABLE parity_mt_b;
+
+-- A never-published staged table: TRUNCATE then INSERT in the same
+-- transaction is still refused (both orders, both modes — nothing to
+-- overwrite does not weaken the guard).
+BEGIN;
+TRUNCATE parity_trunc;
+INSERT INTO parity_trunc VALUES (97);
+ROLLBACK;
+
+-- A prune of tombstones by ROLLBACK TO SAVEPOINT leaves no pending work:
+-- TRUNCATE is not refused for a write session merely left open.
+INSERT INTO parity_trunc VALUES (1), (2);
+BEGIN;
+SAVEPOINT s2;
+SELECT count(*) AS before_prune FROM parity_trunc WHERE id = 1;
+ROLLBACK TO s2;
+TRUNCATE parity_trunc;
+COMMIT;
+SELECT count(*) AS after_prune_then_truncate FROM parity_trunc;
+
+-- ON COMMIT DELETE ROWS truncates a table created in the SAME transaction:
+-- that runs after PRE_COMMIT captured this transaction's staged rows, with
+-- no snapshot to hide them under.  Refused loudly (0A000) rather than
+-- reporting success while the rows survive.
 CREATE TEMP TABLE parity_oncommit (id int) USING lakehouse WITH (
     table = 'ns.parity_oncommit',
     endpoint = 'http://127.0.0.1:9',
     write_mode = 'staged'
 ) ON COMMIT DELETE ROWS;
+
 
 -- COPY FROM in cow mode: lakehouse_multi_insert stages through the same
 -- write session as single-row INSERT, which opens on the first row.  With

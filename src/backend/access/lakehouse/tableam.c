@@ -89,7 +89,7 @@
  * The 1.7 tables are optional. When present, only the extension-owned,
  * permanent heap tables can supply capture policy or receive elevated writes.
  */
-static Oid
+Oid
 capture_table_owner(const char *name, bool missing_ok)
 {
 	Oid			namespace_id = get_namespace_oid("lakehouse", false);
@@ -229,6 +229,35 @@ lakehouse_check_capture_read(Oid relid)
  * compile-time oid; cached and re-resolved if the extension is recreated).
  */
 static Oid
+get_lakehouse_table_relid(const char *name, Oid *cached_relid)
+{
+	if (OidIsValid(*cached_relid) &&
+		SearchSysCacheExists1(RELOID, ObjectIdGetDatum(*cached_relid)))
+		return *cached_relid;
+
+	{
+		Oid			ns = get_namespace_oid("lakehouse", false);
+		Oid			relid = get_relname_relid(name, ns);
+
+		if (!OidIsValid(relid))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("lakehouse.%s is missing — "
+							"reinstall the lakehouse extension", name)));
+		*cached_relid = relid;
+		return relid;
+	}
+}
+
+static Oid
+get_delta_segments_relid(void)
+{
+	static Oid	cached = InvalidOid;
+
+	return get_lakehouse_table_relid("lakehouse_delta_segments", &cached);
+}
+
+static Oid
 get_managed_tables_relid(void)
 {
 	static Oid	cached_relid = InvalidOid;
@@ -265,12 +294,30 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	Relation	mt;
 	TableScanDesc scan;
 	TupleTableSlot *slot;
+	Snapshot	ledger_snap;
+	bool		owned_snap = false;
 	bool		found = false;
 	char	   *identity = NULL;
 	Oid			serverid = InvalidOid;
 
 	mt = table_open(get_managed_tables_relid(), AccessShareLock);
-	scan = table_beginscan(mt, GetActiveSnapshot(), 0, NULL, 0);
+
+	/*
+	 * Scan under a PRIVATE, registered copy of the current snapshot.
+	 * Registering the shared snapshot itself would decrement the executor's
+	 * registration inside a statement.  Refresh the command id so rows this
+	 * transaction wrote earlier are visible to the copy.  (No snapshot is
+	 * active only outside a statement; the ON COMMIT path never reaches here,
+	 * because the same-transaction TRUNCATE refuses before resolving identity
+	 * when no snapshot is set.)
+	 */
+	PushCopiedSnapshot(ActiveSnapshotSet()
+					   ? GetActiveSnapshot()
+					   : GetTransactionSnapshot());
+	UpdateActiveSnapshotCommandId();
+	ledger_snap = GetActiveSnapshot();
+	owned_snap = true;
+	scan = table_beginscan(mt, ledger_snap, 0, NULL, 0);
 
 	/*
 	 * the slot type must be the scanned table's AM's own (heap scans refuse
@@ -317,6 +364,8 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	ExecDropSingleTupleTableSlot(slot);
 	table_endscan(scan);
 	table_close(mt, AccessShareLock);
+	if (owned_snap)
+		PopActiveSnapshot();
 
 	if (found && serverid != InvalidOid)
 	{
@@ -348,7 +397,7 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 				opts->s3_endpoint = defGetString(def);
 		}
 		{
-			UserMapping *um = GetUserMapping(GetUserId(), serverid);
+			UserMapping *um = GetUserMapping(lakehouse_effective_role(relid), serverid);
 
 			foreach(lc, um->options)
 			{
@@ -446,6 +495,169 @@ extern char *lakehouse_publish_database;
 static bool xact_callbacks_registered = false;
 
 static void staged_capture_segment(LakehouseWriteEntry *entry);
+static void lakehouse_stage_truncate(Relation rel);
+static void lakehouse_repoint_published_base(Oid relid, Relation ledger, int64 from_base, int64 to_base);
+static void lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel);
+static int64 lakehouse_published_base(Relation rel);
+static bool lakehouse_remote_table_exists(LakehouseWriteEntry *entry);
+
+/*
+ * Prepared (not yet committed) overwrite for one TRUNCATE.  PRE_COMMIT runs
+ * every table's PREPARE first — open the write session, prove the base, list
+ * the files to delete — and only when all of them passed does it run the
+ * irreversible overwrites.  A deterministic failure for a later table (a
+ * moved base -> 55000, an unreachable catalog -> 08000) therefore aborts the
+ * transaction with nothing truncated remotely, instead of leaving earlier
+ * tables empty while the local ledger DELETEs roll back.  Only a failure
+ * DURING an overwrite (the network/commitTable race itself) can still leave
+ * a partial state.
+ */
+typedef struct LakehouseTruncatePrepared
+{
+	LakehouseWriteEntry *entry;
+	int64		expected_base;
+	StringInfoData del;			/* deleted-file list JSON */
+} LakehouseTruncatePrepared;
+
+static void
+lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
+						   LakehouseWriteEntry *entry)
+{
+	char		errbuf[1024];
+	Relation	ledger;
+
+	prep->entry = entry;
+	prep->expected_base = entry->truncate_base;
+	initStringInfo(&prep->del);
+
+	open_write_session(entry, entry->tupdesc);
+
+	/*
+	 * Enumerate the base snapshot's live files.  cow: the scan resolves to
+	 * the current ref and matches_scan proves it equals the write session's
+	 * base (a moved ref is 40001, never a wrong delete).  staged: the scan is
+	 * pinned to the ledger base; a write session on a different head fails
+	 * the same proof.
+	 */
+	{
+		LakehouseOptions opts = entry->opts;
+		ScanSession *scan;
+		uint64		tasks;
+		uint64		i;
+
+		/*
+		 * A TRUNCATE acts on the head (or, for a staged table, on exactly the
+		 * ledger's published base): the relation's time-travel read pin never
+		 * steers it, otherwise the head proof below would compare the write
+		 * session's head against a pinned, older snapshot and refuse every
+		 * truncate of a pinned table.
+		 */
+		opts.snapshot_id = NULL;
+		if (prep->expected_base > 0)
+			opts.snapshot_id = psprintf(INT64_FORMAT, prep->expected_base);
+		scan = lakehouse_OpenSession(&opts, NULL);
+		PG_TRY();
+		{
+			if (!pg_datalake_write_matches_scan(entry->ws, scan))
+				ereport(ERROR,
+						prep->expected_base > 0
+						? errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
+						: errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						prep->expected_base > 0
+						? errmsg("lakehouse: cannot truncate a staged table whose published base is behind the catalog")
+						: errmsg("lakehouse: TRUNCATE source snapshot changed concurrently"),
+						prep->expected_base > 0
+						? errdetail("Publication is in progress; retry once the publisher has caught up.")
+						: 0);
+			tasks = pg_datalake_scan_task_count(scan);
+			appendStringInfoChar(&prep->del, '[');
+			for (i = 0; i < tasks; i++)
+			{
+				const char *file = pg_datalake_scan_task_file(scan, i);
+
+				if (file == NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: TRUNCATE could not resolve task %llu's file",
+									(unsigned long long) i)));
+				if (i > 0)
+					appendStringInfoChar(&prep->del, ',');
+				appendStringInfoChar(&prep->del, '[');
+				escape_json(&prep->del, file);	/* emits its own quotes */
+				appendStringInfo(&prep->del, ",%lld,%lld]",
+								 (long long) pg_datalake_scan_task_rows(scan, i),
+								 (long long) pg_datalake_scan_task_size(scan, i));
+			}
+			appendStringInfoChar(&prep->del, ']');
+		}
+		PG_FINALLY();
+		{
+			pg_datalake_scan_free(scan);
+		}
+		PG_END_TRY();
+	}
+
+	/*
+	 * The write session stays open on the entry between PREPARE and COMMIT:
+	 * it is the pinned base the overwrite will be asserted against.  Nothing
+	 * here is irreversible; an ERROR unwinds to the ABORT callback, which
+	 * frees the sessions.
+	 */
+	(void) errbuf;
+	(void) ledger;
+}
+
+static void
+lakehouse_truncate_commit(LakehouseTruncatePrepared *prep)
+{
+	LakehouseWriteEntry *entry = prep->entry;
+	char		errbuf[1024];
+	char	   *loc;
+	int64		new_base;
+	Relation	ledger;
+
+	/* Nothing live: an empty table truncates to itself. */
+	if (prep->del.len <= 2)
+		new_base = prep->expected_base;
+	else
+	{
+		errbuf[0] = '\0';
+		loc = pg_datalake_write_commit_overwrite(entry->ws, prep->del.data, 0,
+												 errbuf, sizeof(errbuf));
+		if (loc == NULL)
+			ereport(ERROR,
+					(errcode(lakehouse_commit_errcode(entry)),
+					 errmsg("lakehouse: TRUNCATE commit failed: %s",
+							errbuf[0] != '\0' ? errbuf : "unknown error")));
+		pg_datalake_write_commit_result_free(loc);
+		new_base = pg_datalake_write_last_snapshot_id(entry->ws);
+	}
+
+	/*
+	 * Re-point the ledger's published rows at the new snapshot so the staged
+	 * read follows the truncate (the unpublished ones were DELETEd at
+	 * statement time).  As the table owner, like every other ledger access.
+	 * The ledger relation is opened here, not the truncated table.
+	 */
+	if (prep->expected_base > 0 && new_base > 0 && new_base != prep->expected_base)
+	{
+		ledger = table_open(get_delta_segments_relid(), AccessShareLock);
+		PG_TRY();
+		{
+			lakehouse_repoint_published_base(entry->relid, ledger,
+											 prep->expected_base, new_base);
+		}
+		PG_FINALLY();
+		{
+			table_close(ledger, AccessShareLock);
+		}
+		PG_END_TRY();
+	}
+	pfree(prep->del.data);
+}
+
+static bool lakehouse_remote_table_exists(LakehouseWriteEntry *entry);
+static void lakehouse_same_transaction_truncate(Relation rel);
 
 
 static HTAB *write_entries = NULL;
@@ -515,15 +727,35 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 			 * freed with it.
 			 */
 			LakehouseWriteEntry **staged_list;
+			LakehouseWriteEntry **truncate_list;
+			struct LakehouseTruncatePrepared *truncate_preps;
 			int			n_staged = 0;
+			int			n_truncates = 0;
 
 			staged_list = (LakehouseWriteEntry **)
 				palloc(hash_get_num_entries(write_entries) *
 					   sizeof(LakehouseWriteEntry *));
+			truncate_list = (LakehouseWriteEntry **)
+				palloc(hash_get_num_entries(write_entries) *
+					   sizeof(LakehouseWriteEntry *));
+			truncate_preps = (struct LakehouseTruncatePrepared *)
+				palloc0(hash_get_num_entries(write_entries) *
+						sizeof(struct LakehouseTruncatePrepared));
 
 			hash_seq_init(&seq, write_entries);
 			while ((entry = hash_seq_search(&seq)) != NULL)
 			{
+				/*
+				 * cow TRUNCATE intent (spec 22 follow-up Slice 3): an
+				 * overwrite snapshot deleting every base file, committed here
+				 * so ROLLBACK leaves the table untouched.
+				 */
+				if (entry->truncate_pending)
+				{
+					truncate_list[n_truncates++] = entry;
+					continue;
+				}
+
 				/*
 				 * staged mode (D1-rev): the delta row IS the commit —
 				 * durability from the heap+WAL machinery, no remote I/O
@@ -766,6 +998,63 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 
 				for (ci = 0; ci < n_staged; ci++)
 					staged_capture_segment(staged_list[ci]);
+			}
+
+			/*
+			 * TRUNCATEs (spec 22 follow-up Slice 3) commit LAST, after every
+			 * local capture of the transaction: the remote overwrite is the
+			 * one irreversible step, so a failing capture (ledger lock, disk)
+			 * aborts the transaction before anything was truncated.  What
+			 * remains is the unavoidable commitTable race itself.
+			 */
+			{
+				int			ti;
+
+				for (ti = 0; ti < n_truncates; ti++)
+				{
+					LakehouseWriteEntry *e = truncate_list[ti];
+
+					/*
+					 * A STAGED table with no published ledger row has nothing
+					 * in the catalog: the DELETE was the whole truncate.  A
+					 * cow table never writes ledger rows, so its base is the
+					 * catalog head (truncate_base 0 = "no ledger pin"); it
+					 * always attempts the overwrite, which is a no-op on an
+					 * empty base.
+					 */
+
+					/*
+					 * The overwrite is attempted whenever the ledger shows no
+					 * published base — for ANY flavor, never by the session
+					 * GUC, which says nothing about where a reloption-less
+					 * table keeps its rows.  The only "nothing to overwrite"
+					 * is the catalog itself answering that the table does not
+					 * exist (a ledger-only staged table); any other failure
+					 * is loud.
+					 */
+					if (e->truncate_base == 0 &&
+						!lakehouse_remote_table_exists(e))
+					{
+						e->truncate_pending = false;
+						truncate_list[ti] = NULL;
+						continue;
+					}
+					lakehouse_truncate_prepare(&truncate_preps[ti], e);
+				}
+
+				/*
+				 * Phase 2: every base proved and every file list built —
+				 * now the irreversible overwrites, then the ledger re-points.
+				 * A deterministic failure for a later table in phase 1
+				 * therefore aborts with nothing truncated remotely.
+				 */
+				for (ti = 0; ti < n_truncates; ti++)
+				{
+					if (truncate_list[ti] == NULL)
+						continue;
+					lakehouse_truncate_commit(&truncate_preps[ti]);
+					truncate_list[ti]->truncate_pending = false;
+				}
 			}
 		}						/* staged_list collection scope */
 	}
@@ -1441,6 +1730,9 @@ get_write_entry(Relation rel)
 	Oid			relid = RelationGetRelid(rel);
 	pg_uuid_t	binding_id;
 	bool		bound;
+	LakehouseOptions opts;
+	bool		have_identity;
+	int			write_mode;
 
 	entry = lakehouse_find_write_entry(relid);
 	if (entry != NULL)
@@ -1463,11 +1755,70 @@ get_write_entry(Relation rel)
 
 	/*
 	 * A rejected enrollment must not leave an entry behind after savepoint
-	 * abort.
+	 * abort: EVERY fallible identity step (the capture-binding lookup, the
+	 * reloption decode, the attach-row lookup and its USER MAPPING, and the
+	 * no-identity refusal) runs before the entry exists.  An entry found in
+	 * the hash is therefore always fully initialized.  (An earlier version
+	 * inserted first: an identity-less table refused inside a savepoint left
+	 * a half-built entry — no tupdesc, zeroed options — that a retry
+	 * after ROLLBACK TO SAVEPOINT reused.)
 	 */
 	bound = lookup_capture_binding(relid, &binding_id);
 	if (bound)
 		pfree(lakehouse_build_schema_json(RelationGetDescr(rel)));
+	memset(&opts, 0, sizeof(opts));
+
+	/*
+	 * WITH-options identity wins; attach row still supplies the credentials
+	 * (they never live in reloptions — doc 09)
+	 */
+	have_identity = decode_lakehouse_reloptions(rel, &opts);
+
+	/*
+	 * R2: WITH (write_mode=...) sticks over the session GUC — resolved on
+	 * EVERY identity path (attach row included), not just the WITH-options
+	 * one
+	 */
+	{
+		/*
+		 * R2: a TABLE-LEVEL write_mode sticks over the session GUC —
+		 * resolved on EVERY reloption path, NOT just the ones that also carry
+		 * identity keys. decode_lakehouse_reloptions returns "has identity"
+		 * (opts->table != NULL), which is the WRONG gate: a blob holding
+		 * write_mode alone (CREATE-time write_mode without identity — legal
+		 * per the validator; ALTER TABLE SET is its post-create form) was
+		 * silently ignored and the session GUC won. Discriminate on
+		 * wm_opts.write_mode instead. decode skips its memset on the
+		 * early-return paths (no rd_options, foreign layout), so zero the
+		 * struct here first.
+		 */
+		LakehouseOptions wm_opts;
+
+		memset(&wm_opts, 0, sizeof(wm_opts));
+		decode_lakehouse_reloptions(rel, &wm_opts);
+		write_mode = (wm_opts.write_mode != 0)
+			? wm_opts.write_mode
+			: lakehouse_write_mode;
+	}
+	if (bound)
+		write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
+	else if (ExtractManagedIdentity(relid, &opts))
+		have_identity = true;
+	if (!bound && !have_identity)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("managed table %s has no lakehouse identity",
+						RelationGetRelationName(rel)),
+				 errdetail("Managed DDL wiring arrives with the next slice; "
+						   "for now attach one explicitly."),
+				 errhint("SELECT lakehouse.attach_table('%s'::regclass, "
+						 "'namespace.table_name', endpoint => '...');",
+						 RelationGetRelationName(rel))));
+
+	/*
+	 * The identity strings were pstrdup'd into the caller's context; the
+	 * entry re-copies them into its own transaction context below.
+	 */
 	if (write_entries == NULL)
 	{
 		HASHCTL		ctl;
@@ -1512,62 +1863,23 @@ get_write_entry(Relation rel)
 		entry->tomb_files = NULL;
 		entry->n_tomb_files = 0;
 		entry->tomb_cap = 0;
+		/* dynahash HASH_ENTER memory is NOT zeroed: every field must be set. */
+		entry->truncate_pending = false;
+
+		entry->truncate_subid = InvalidSubTransactionId;
+		entry->truncate_base = 0;
 		entry->in_funcs = NULL;
 		entry->typioparams = NULL;
 		entry->have_in_funcs = false;
-		memset(&entry->opts, 0, sizeof(entry->opts));
-
-		/*
-		 * WITH-options identity wins; attach row still supplies the
-		 * credentials (they never live in reloptions — doc 09)
-		 */
-		entry->have_identity = decode_lakehouse_reloptions(rel, &entry->opts);
-
-		/*
-		 * R2: WITH (write_mode=...) sticks over the session GUC — resolved
-		 * on EVERY identity path (attach row included), not just the
-		 * WITH-options one
-		 */
-		{
-			/*
-			 * R2: a TABLE-LEVEL write_mode sticks over the session GUC —
-			 * resolved on EVERY reloption path, NOT just the ones that also
-			 * carry identity keys. decode_lakehouse_reloptions returns "has
-			 * identity" (opts->table != NULL), which is the WRONG gate: a
-			 * blob holding write_mode alone (CREATE-time write_mode without
-			 * identity — legal per the validator; ALTER TABLE SET is its
-			 * post-create form) was silently ignored and the session GUC won.
-			 * Discriminate on wm_opts.write_mode instead. decode skips its
-			 * memset on the early-return paths (no rd_options, foreign
-			 * layout), so zero the struct here first.
-			 */
-			LakehouseOptions wm_opts;
-
-			memset(&wm_opts, 0, sizeof(wm_opts));
-			decode_lakehouse_reloptions(rel, &wm_opts);
-			entry->write_mode = (wm_opts.write_mode != 0)
-				? wm_opts.write_mode
-				: lakehouse_write_mode;
-		}
+		entry->opts = opts;
+		entry->have_identity = have_identity;
+		entry->write_mode = write_mode;
 		entry->bound_capture = bound;
 		if (bound)
 		{
 			entry->binding_id = binding_id;
-			entry->write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
 			entry->checked_layout_cid = InvalidCommandId;
 		}
-		else if (ExtractManagedIdentity(relid, &entry->opts))
-			entry->have_identity = true;
-		if (!bound && !entry->have_identity)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("managed table %s has no lakehouse identity",
-							RelationGetRelationName(rel)),
-					 errdetail("Managed DDL wiring arrives with the next slice; "
-							   "for now attach one explicitly."),
-					 errhint("SELECT lakehouse.attach_table('%s'::regclass, "
-							 "'namespace.table_name', endpoint => '...');",
-							 RelationGetRelationName(rel))));
 
 		/*
 		 * EVERYTHING the PRE-COMMIT callback touches must live in the
@@ -1604,6 +1916,9 @@ get_write_entry(Relation rel)
 				entry->opts.s3_access_key = pstrdup(entry->opts.s3_access_key);
 			if (entry->opts.s3_secret_key != NULL)
 				entry->opts.s3_secret_key = pstrdup(entry->opts.s3_secret_key);
+			/* the read pin is read at PRE_COMMIT by the truncate path */
+			if (entry->opts.snapshot_id != NULL)
+				entry->opts.snapshot_id = pstrdup(entry->opts.snapshot_id);
 			MemoryContextSwitchTo(old);
 		}
 	}
@@ -2224,7 +2539,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support inheritance scans")));
-			if (check_enable_rls(RelationGetRelid(rel), GetUserId(), false) != RLS_NONE)
+			if (check_enable_rls(RelationGetRelid(rel), lakehouse_effective_role(RelationGetRelid(rel)), false) != RLS_NONE)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support row-level security scans")));
@@ -2411,10 +2726,30 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	 * portals keep the installed cut (zero re-admission, zero catalog
 	 * resolutions).
 	 */
-	if (scan->capture_bound && !scan->cut_installed)
-		install_managed_cut(scan, tupdesc);
-	if (scan->staged_lazy && !scan->staged_installed)
-		install_staged_read(scan, tupdesc);
+
+
+	/*
+	 * A TRUNCATE staged by this transaction (spec 22 follow-up Slice 3) is
+	 * visible to the transaction's own reads, as heap's is: no published base
+	 * is installed, the ledger is not read, and only rows written AFTER the
+	 * truncate (none: refused) could appear.
+	 */
+	if (scan->entry != NULL && scan->entry->truncate_pending)
+	{
+		scan->task_count = 0;
+		scan->current_task = 0;
+		scan->n_delta = 0;
+		scan->delta_pos = 0;
+		scan->delta_loaded = true;
+		scan->staged_installed = true;	/* never install a base for it */
+	}
+	else
+	{
+		if (scan->capture_bound && !scan->cut_installed)
+			install_managed_cut(scan, tupdesc);
+		if (scan->staged_lazy && !scan->staged_installed)
+			install_staged_read(scan, tupdesc);
+	}
 
 	for (;;)
 	{
@@ -2434,7 +2769,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			{
 				LakehouseWriteEntry *entry = scan->entry;
 
-				while (entry != NULL &&
+				while (entry != NULL && !entry->truncate_pending &&
 					   scan->staged_pos < entry->staged_rows)
 				{
 					int			k;
@@ -2750,23 +3085,55 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	char	   *schema_json = lakehouse_build_schema_json(tupdesc);
 	int			ret;
 	int			i;
+	Oid			save_userid;
+	int			save_sec_context;
 
 	scan->delta_loaded = true;
 	scan->delta_rows = NULL;
 	scan->n_delta = 0;
 	scan->delta_pos = 0;
 
+	/*
+	 * The ledger is internal state of the table, not of the querying role: a
+	 * definer's-rights view over a staged managed table must be readable by a
+	 * grantee who has no privileges on the lakehouse schema.  Read it as the
+	 * table owner under a local user switch with restricted operations —
+	 * the same discipline lakehouse_admit_managed_cut uses.  The caller owns
+	 * the SPI connection and the pushed snapshot; only the identity is
+	 * switched here and restored before this body returns.
+	 */
+	save_userid = InvalidOid;
+	save_sec_context = 0;
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+
+	PG_TRY();
 	{
 		StringInfoData sql;
 
 		initStringInfo(&sql);
 		appendStringInfo(&sql,
 						 "SELECT payload FROM lakehouse.lakehouse_delta_segments"
-						 " WHERE relid = %u AND NOT published ORDER BY seg_id",
+						 " WHERE relid = %u AND NOT published AND authority_id IS NULL"
+						 " ORDER BY seg_id",
 						 (unsigned) relid);
 		ret = SPI_execute(sql.data, true, 0);
 	}
-	if (ret == SPI_OK_SELECT && SPI_processed > 0)
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+
+	/* A failed ledger read must never degrade to "no segments". */
+	if (ret != SPI_OK_SELECT)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not read staged delta segments for relation %u (SPI %d)",
+						(unsigned) relid, ret)));
+	if (SPI_processed > 0)
 	{
 		scan->delta_rows =
 			MemoryContextAllocZero(GetMemoryChunkContext(scan),
@@ -2826,25 +3193,45 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	if (!pinned)
 	{
 		int			ret;
+		Oid			save_userid;
+		int			save_sec_context;
 
+		/*
+		 * The ledger is internal table state: read the published-base pointer
+		 * as the table owner (local user switch, restricted operations), as
+		 * load_delta_segments_in_snapshot does, so a definer's-rights view
+		 * grantee without lakehouse-schema privileges still reads.
+		 */
+		GetUserIdAndSecContext(&save_userid, &save_sec_context);
+		SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+							   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+							   SECURITY_RESTRICTED_OPERATION);
 		SPI_connect();
 		PushActiveSnapshot(scan->rs_base.rs_snapshot);
-		ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
-								   " FROM lakehouse.lakehouse_delta_segments"
-								   " WHERE relid = %u AND published"
-								   " AND authority_id IS NULL",
-								   (unsigned) relid),
-						  true, 0);
-		if (ret == SPI_OK_SELECT && SPI_processed == 1)
+		PG_TRY();
 		{
-			bool		isnull;
-			Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
-										  SPI_tuptable->tupdesc, 1, &isnull);
+			ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
+									   " FROM lakehouse.lakehouse_delta_segments"
+									   " WHERE relid = %u AND published"
+									   " AND authority_id IS NULL",
+									   (unsigned) relid),
+							  true, 0);
+			if (ret == SPI_OK_SELECT && SPI_processed == 1)
+			{
+				bool		isnull;
+				Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+											  SPI_tuptable->tupdesc, 1, &isnull);
 
-			if (!isnull)
-				base = DatumGetInt64(d);
+				if (!isnull)
+					base = DatumGetInt64(d);
+			}
+			load_delta_segments_in_snapshot(scan, tupdesc);
 		}
-		load_delta_segments_in_snapshot(scan, tupdesc);
+		PG_FINALLY();
+		{
+			SetUserIdAndSecContext(save_userid, save_sec_context);
+		}
+		PG_END_TRY();
 		PopActiveSnapshot();
 		SPI_finish();
 
@@ -3007,7 +3394,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 {
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
-	Oid			reader = GetUserId();
+	Oid			reader = lakehouse_effective_role(relid);
 	Oid			owner = capture_table_owner("managed_capture_state", true);
 	Oid			user;
 	int			sec_context;
@@ -3297,7 +3684,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	/* ---- 2. fresh-proof frame ---- */
 	{
 		Oid			owner = capture_table_owner("managed_capture_state", true);
-		Oid			reader = GetUserId();
+		Oid			reader = lakehouse_effective_role(RelationGetRelid(scan->rs_base.rs_rd));
 		Oid			user;
 		int			sec_context;
 
@@ -4033,7 +4420,7 @@ lakehouse_managed_cut_count(Oid relid)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support inheritance scans")));
-	if (check_enable_rls(relid, GetUserId(), false) != RLS_NONE)
+	if (check_enable_rls(relid, lakehouse_effective_role(relid), false) != RLS_NONE)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support row-level security scans")));
@@ -4111,6 +4498,13 @@ stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc)
 {
 	int			j;
 	MemoryContext old;
+
+	/* A TRUNCATE staged earlier in this transaction supersedes later writes. */
+	if (entry->truncate_pending)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: cannot write to a table truncated earlier in the same transaction"),
+				 errhint("Run TRUNCATE in its own transaction before writing new rows.")));
 
 	if (entry->bound_capture)
 	{
@@ -4228,6 +4622,11 @@ capture_tombstone(Relation rel, ItemPointer tid)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture only supports staged inserts")));
 	entry = get_write_entry(rel);
+	if (entry->truncate_pending)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: cannot delete from a table truncated earlier in the same transaction"),
+				 errhint("Run TRUNCATE in its own transaction before writing new rows.")));
 	open_write_session(entry, entry->tupdesc);
 	if (!pg_datalake_write_matches_scan(entry->ws, scan->session))
 		ereport(ERROR,
@@ -4413,6 +4812,214 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 	pfree(payload.data);
 }
 
+/*
+ * Run one ledger statement as the table owner.
+ *
+ * lakehouse.lakehouse_delta_segments is internal table state (REVOKE ALL
+ * FROM PUBLIC), and every path that touches it — the scan's delta read, the
+ * managed COUNT(*), a staged TRUNCATE — must see the same rows regardless
+ * of who queries, exactly as the bound-cut admission already does.  The
+ * identity switch is always undone (PG_FINALLY): an ERROR or cancellation
+ * inside SPI must never leave the session running as the owner with
+ * SECURITY_RESTRICTED_OPERATION still set.  Returns SPI_execute's status.
+ *
+ * `legacy_only` adds the bound-capture filter the reader, the publisher and
+ * the base lookup all apply (authority_id IS NULL): segments claimed by the
+ * certified publication path belong to it and are never deleted, re-pointed
+ * or counted here.
+ */
+static int
+lakehouse_ledger_exec(Relation rel, const char *sql, bool read_only, bool legacy_only)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+	char	   *full;
+	volatile int ret_v = -1;
+
+	/* Append the legacy filter before ORDER BY / trailing clauses, if any. */
+	if (legacy_only)
+	{
+		const char *tail = strstr(sql, " ORDER BY");
+		Size		head = tail ? (Size) (tail - sql) : strlen(sql);
+
+		full = psprintf("%.*s AND authority_id IS NULL%s", (int) head, sql,
+						tail ? tail : "");
+	}
+	else
+		full = pstrdup(sql);
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	PG_TRY();
+	{
+		/*
+		 * TRUNCATE is a write: under REPEATABLE READ the transaction snapshot
+		 * predates segments committed by others after it began, which the
+		 * DELETE must still remove (heap's TRUNCATE sees them too).  Use a
+		 * fresh, non-historic snapshot for the ledger statement; it is pushed
+		 * and popped here and never becomes the transaction snapshot.
+		 */
+		SPIPlanPtr	plan;
+		Snapshot	snap = GetLatestSnapshot();
+
+		SPI_connect();
+
+		/*
+		 * A plain SPI_execute would push its OWN GetTransactionSnapshot() on
+		 * top for a write, silently replacing the fresh snapshot above under
+		 * REPEATABLE READ — so the statement runs through
+		 * SPI_execute_snapshot with that snapshot.
+		 */
+		plan = SPI_prepare(full, 0, NULL);
+		if (plan == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("lakehouse: could not prepare a ledger statement")));
+		ret_v = SPI_execute_snapshot(plan, NULL, NULL, snap, InvalidSnapshot,
+									 read_only, true, 0);
+		SPI_finish();
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+	return ret_v;
+}
+
+/* Delete the table's UNPUBLISHED ledger rows (staged TRUNCATE). */
+static void
+lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel)
+{
+	int			ret = lakehouse_ledger_exec(rel,
+											psprintf("DELETE FROM lakehouse.lakehouse_delta_segments"
+													 " WHERE relid = %u AND NOT published",
+													 (unsigned) entry->relid),
+											false, true);
+
+	if (ret != SPI_OK_DELETE)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not remove the staged rows of relation %u (SPI %d)",
+						(unsigned) entry->relid, ret)));
+}
+
+/*
+ * The newest snapshot the ledger shows as PUBLISHED for this relation — the
+ * same query install_staged_read uses to pick the base.  0 = nothing
+ * published.
+ */
+static int64
+lakehouse_published_base(Relation rel)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+	int64		base = 0;
+	volatile int ret_v = -1;
+	SPIPlanPtr	plan;
+	StringInfoData sql;
+
+	initStringInfo(&sql);
+	appendStringInfo(&sql,
+					 "SELECT max(published_snapshot_id)"
+					 " FROM lakehouse.lakehouse_delta_segments"
+					 " WHERE relid = %u AND published AND authority_id IS NULL",
+					 (unsigned) RelationGetRelid(rel));
+
+	/*
+	 * Same owner-context discipline as lakehouse_ledger_exec, but the result
+	 * datum must be read while SPI is still connected — the tuple table is
+	 * gone after SPI_finish.
+	 */
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	PG_TRY();
+	{
+		Snapshot	snap = GetLatestSnapshot();
+
+		SPI_connect();
+		/* Same fresh-snapshot discipline as lakehouse_ledger_exec. */
+		plan = SPI_prepare(sql.data, 0, NULL);
+		if (plan == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("lakehouse: could not prepare the published-base statement")));
+		ret_v = SPI_execute_snapshot(plan, NULL, NULL, snap, InvalidSnapshot,
+									 true, false, 0);
+		if (ret_v == SPI_OK_SELECT && SPI_processed == 1)
+		{
+			bool		isnull;
+			Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+										  SPI_tuptable->tupdesc, 1, &isnull);
+
+			if (!isnull)
+				base = DatumGetInt64(d);
+		}
+		SPI_finish();
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+	pfree(sql.data);
+	if (ret_v != SPI_OK_SELECT)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not read the published base of relation %u (SPI %d)",
+						(unsigned) RelationGetRelid(rel), ret_v)));
+	return base;
+}
+
+/*
+ * Re-point the ledger's published rows from `from_base` to `to_base` after a
+ * truncate's overwrite committed, so install_staged_read follows the
+ * truncate instead of pinning the immutable old base forever.
+ */
+static void
+lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
+								 int64 to_base)
+{
+	int			ret = lakehouse_ledger_exec(rel,
+											psprintf("UPDATE lakehouse.lakehouse_delta_segments"
+													 " SET published_snapshot_id = %lld"
+													 " WHERE relid = %u AND published"
+													 " AND published_snapshot_id = %lld",
+													 (long long) to_base,
+													 (unsigned) relid,
+													 (long long) from_base),
+											false, true);
+
+	if (ret != SPI_OK_UPDATE)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not re-point the published base of relation %u",
+						(unsigned) relid)));
+}
+
+/*
+ * Commit a TRUNCATE's published half at PRE_COMMIT: an overwrite snapshot
+ * deleting every live base file and adding none ("fast append-only overwrite
+ * commit", doc 09).  ROLLBACK never reaches here, so a rolled-back truncate
+ * leaves the catalog untouched.
+ *
+ * expected_base > 0 (staged tables): readers pin max(published_snapshot_id)
+ * (#164), so the scan that enumerates the files is opened AT that base and
+ * one pg_datalake_write_matches_scan proves the write session loaded the
+ * same base — a single catalog load.  A catalog head past it means a
+ * publisher is mid-flight and deleting it would remove rows readers cannot
+ * see yet: refuse.  An empty base is a no-op (heap TRUNCATE of an empty
+ * table succeeds).  After the commit the ledger's published rows are
+ * re-pointed at the new (empty) snapshot so install_staged_read follows.
+ *
+ * Uses the entry's own tupdesc: the relation may have been dropped later in
+ * this transaction, and a commit callback must not open it.
+ */
+
 static void
 lakehouse_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 					   uint32 options, BulkInsertStateData *bistate)
@@ -4540,11 +5147,31 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 	SMgrRelation srel;
 
 	/*
-	 * Managed tables keep a (hollow) local relfilelocator so relkind 'r'
+	 * CREATE TABLE keeps a (hollow) local relfilelocator so relkind 'r'
 	 * machinery — pg_class storage, DROP, relsize reporting — works
-	 * unchanged. All real data lives on the object store; this file never
-	 * gets tuples while INSERT is unsupported.
+	 * unchanged; all real data lives on the object store.  A relation being
+	 * created has rd_createSubid set (RelationBuildLocalRelation) and no new
+	 * relfilenumber yet; TRUNCATE of a table from an earlier transaction
+	 * (ExecuteTruncateGuts -> RelationSetNewRelfilenumber) has neither.  A
+	 * fresh hollow relfile alone would report success while every Iceberg
+	 * row, committed delta segment and PRE_COMMIT-captured row survived, so
+	 * stage the truncate instead.
 	 */
+
+	/*
+	 * This callback serves CREATE and TRUNCATE.  Three cases, told apart by
+	 * what exists when it runs: - TRUNCATE of a table from an earlier
+	 * transaction: no createSubid. - CREATE: a createSubid and NO pg_class
+	 * row yet (AddNewRelationTuple is heap_create step 5, after storage) —
+	 * nothing to truncate. - TRUNCATE of a same-transaction table at ANY
+	 * subtransaction level (core routes a nested-savepoint truncate here, not
+	 * to the nontransactional callback): a createSubid AND a pg_class row.
+	 */
+	if (rel->rd_createSubid == InvalidSubTransactionId)
+		lakehouse_stage_truncate(rel);
+	else if (SearchSysCacheExists1(RELOID, ObjectIdGetDatum(RelationGetRelid(rel))))
+		lakehouse_same_transaction_truncate(rel);
+
 	*freezeXid = RecentXmin;
 	*minmulti = GetOldestMultiXactId();
 	srel = RelationCreateStorage(*newrlocator, persistence, true);
@@ -4556,18 +5183,152 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 	smgrclose(srel);
 }
 
+/*
+ * Stage a TRUNCATE on the relation's write entry.  A truncate mixed with
+ * this transaction's own writes is refused (never merged), in either order.
+ * Reached for a table from an EARLIER transaction.
+ *
+ * staged: the UNPUBLISHED half is settled now by a plain MVCC DELETE of the
+ * ledger rows (rollback- and savepoint-safe; the publisher never sees them).
+ * The PUBLISHED half — rows in the catalog base readers pin to (#164) — is
+ * an overwrite deferred to PRE_COMMIT, so ROLLBACK leaves the catalog
+ * untouched; it re-points the ledger's published rows at the new snapshot.
+ * cow: the overwrite of every base file, deferred to PRE_COMMIT.
+ */
+static void
+lakehouse_stage_truncate(Relation rel)
+{
+	LakehouseWriteEntry *entry = get_write_entry(rel);
+
+	if (entry->bound_capture)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: TRUNCATE is not supported on bound managed capture tables")));
+
+	/*
+	 * A truncate already staged by this transaction makes a repeat a no-op
+	 * (heap allows a repeated TRUNCATE, across savepoints too): the ledger
+	 * DELETE already ran, the intent stands, nothing new to stage.
+	 */
+	if (entry->truncate_pending)
+		return;
+
+	/*
+	 * Only staged rows and tombstones are pending work; a write session left
+	 * open by a ROLLBACK TO SAVEPOINT that pruned its tombstones is not.
+	 */
+	if (entry->staged_rows > 0 || entry->n_tomb_files > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: cannot truncate a table with pending INSERT/UPDATE/DELETE in the same transaction"),
+				 errhint("Run TRUNCATE in its own transaction before writing new rows.")));
+
+	/*
+	 * State-driven, not write-mode-driven: a table's write mode is resolved
+	 * from the SESSION GUC when it has no reloption, so a cow table truncated
+	 * from a session with write_mode=staged must not become a silent no-op,
+	 * and a GUC-staged table's ledger rows must not survive a truncate from a
+	 * default session.  Act on what exists: unpublished ledger rows are
+	 * deleted if any (none for a pure cow table), and the published base is
+	 * overwritten if one exists (none for a never- published table).  The
+	 * base is read AFTER the DELETE, under a fresh snapshot: the statement
+	 * snapshot may predate a publisher that committed while this statement
+	 * waited for the table lock.
+	 */
+	lakehouse_delete_unpublished_segments(entry, rel);
+	entry->truncate_base = lakehouse_published_base(rel);
+
+	/*
+	 * Even with nothing to overwrite, the intent is recorded: it makes the
+	 * truncate visible to this transaction's own reads and refuses later
+	 * writes in the same transaction (both orders, both modes).
+	 *
+	 * The intent is consumed by this transaction's XACT_EVENT_PRE_COMMIT
+	 * callback, which core calls BEFORE PreCommit_on_commit_actions — so a
+	 * truncate that first arrived from the latter would never be committed:
+	 * the ledger DELETE would stand and the published base would silently
+	 * survive.  This path cannot be reached after PRE_COMMIT today.  The ON
+	 * COMMIT DELETE ROWS route goes through the nontransactional callback
+	 * (lakehouse_same_transaction_truncate, refused without a snapshot), and
+	 * an earlier-transaction ON COMMIT managed table cannot exist because its
+	 * CREATE fails at its own COMMIT.  Any relaxation must refuse here or
+	 * move the truncate ahead of PRE_COMMIT.
+	 */
+	entry->truncate_pending = true;
+	entry->truncate_subid = GetCurrentSubTransactionId();
+}
+
+/*
+ * A table created (or already truncated) in THIS transaction, at any
+ * subtransaction level: no earlier snapshot to protect.  Settle the
+ * unpublished ledger rows (idempotent) and record the intent so this
+ * transaction's reads and writes see the truncate.
+ *
+ * ON COMMIT DELETE ROWS is the exception: its rows are captured at
+ * XACT_EVENT_PRE_COMMIT, which runs BEFORE PreCommit_on_commit_actions, so
+ * the truncate arrives with no statement snapshot or portal (SPI refuses) —
+ * refuse loudly rather than report success while the rows survive.
+ */
+static void
+lakehouse_same_transaction_truncate(Relation rel)
+{
+	LakehouseWriteEntry *entry;
+
+	if (!ActiveSnapshotSet())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: TRUNCATE of a managed table created in the same transaction is not supported"),
+				 errdetail("ON COMMIT DELETE ROWS runs after this transaction's staged rows are captured, with no snapshot to hide them under.")));
+
+	entry = get_write_entry(rel);
+	if (entry->bound_capture)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: TRUNCATE is not supported on bound managed capture tables")));
+
+	if (entry->truncate_pending)
+		return;
+
+	/*
+	 * Write-then-TRUNCATE inside the creating transaction is heap-like, and
+	 * heap is ROLLBACK-safe: nothing of this transaction's own is discarded
+	 * here.  The scan hides every row under the intent and PRE_COMMIT skips
+	 * the entry's staged rows and tombstones, so the truncate is total; and
+	 * when a ROLLBACK TO SAVEPOINT (or a failed multi-table TRUNCATE) undoes
+	 * it, the subxact callback drops the intent and the transaction's own
+	 * rows are simply there again, exactly as heap restores them.  The ledger
+	 * DELETE below is itself MVCC and rolls back with the statement.
+	 * TRUNCATE-then-write is still refused (stage_slot and capture_tombstone
+	 * check the intent).
+	 *
+	 * Order matters for ROLLBACK safety: every fallible step comes BEFORE the
+	 * intent is armed.  If the base read below ERRORs inside a
+	 * subtransaction, no intent exists yet, so there is nothing for the
+	 * subxact abort guard to miss — ROLLBACK TO SAVEPOINT simply leaves the
+	 * table as it was, and nothing is committed at PRE_COMMIT.
+	 */
+	lakehouse_delete_unpublished_segments(entry, rel);
+
+	/*
+	 * State-driven, exactly like the earlier-transaction path: the ledger
+	 * says whether a published base exists (a table created in this
+	 * transaction has a new per-relid ledger, so normally none — but the
+	 * resolved write MODE must never decide this, because it comes from the
+	 * session GUC whenever the table has no write_mode reloption, and a
+	 * same-transaction table can NAME AN EXISTING REMOTE TABLE whose rows
+	 * must be overwritten).  PRE_COMMIT then skips the overwrite only when
+	 * there is no published base AND the catalog says the table does not
+	 * exist; an unreachable catalog is loud, as everywhere else.
+	 */
+	entry->truncate_base = lakehouse_published_base(rel);
+	entry->truncate_pending = true;
+	entry->truncate_subid = GetCurrentSubTransactionId();
+}
+
 static void
 lakehouse_relation_nontransactional_truncate(Relation rel)
 {
-	/*
-	 * TRUNCATE is deliberately unsupported (spec 22 §2.2, P1 gap): the
-	 * published Iceberg base pin, committed lakehouse_delta_segments and
-	 * PRE_COMMIT-captured rows all outlive a local relfilelocator reset, so
-	 * accepting TRUNCATE would report success while every row survives
-	 * (including ON COMMIT DELETE ROWS, whose staged capture runs at
-	 * XACT_EVENT_PRE_COMMIT before this callback).  Fail loudly instead.
-	 */
-	LAKEHOUSE_UNSUPPORTED("TRUNCATE", "28");
+	lakehouse_same_transaction_truncate(rel);
 }
 
 static void
@@ -4796,6 +5557,32 @@ bool
 lakehouse_rel_is_staged_write_mode(Relation rel)
 {
 	return lakehouse_rel_write_mode(rel) == LAKEHOUSE_WRITE_MODE_STAGED;
+}
+
+/*
+ * Does the remote Iceberg table exist?  true / false from the catalog, ERROR
+ * on any other failure (an unreachable catalog is never "nothing to
+ * overwrite").  Used only to decide whether a TRUNCATE with no published
+ * ledger base has anything to overwrite.
+ */
+static bool
+lakehouse_remote_table_exists(LakehouseWriteEntry *entry)
+{
+	char		errbuf[512] = {0};
+	int			rc = pg_datalake_write_table_exists(entry->opts.endpoint,
+													entry->opts.warehouse ? entry->opts.warehouse : "",
+													entry->opts.token ? entry->opts.token : "",
+													entry->opts.namespace,
+													entry->opts.table,
+													errbuf, sizeof(errbuf));
+
+	if (rc < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_EXCEPTION),
+				 errmsg("lakehouse: could not reach the catalog to check the table of relation %u: %s",
+						(unsigned) entry->relid,
+						errbuf[0] ? errbuf : "unknown error")));
+	return rc == 1;
 }
 
 /* ---------------- sizing / analysis ---------------- */
@@ -5282,6 +6069,16 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		int			w = 0;
 		int			i;
 
+		/*
+		 * A TRUNCATE staged inside the aborted subtransaction is undone with
+		 * it (heap semantics): drop its pending intent.  The staged DELETE of
+		 * ledger rows is undone by the subtransaction itself.
+		 */
+		if (entry->truncate_pending && entry->truncate_subid >= mySubid)
+		{
+			entry->truncate_pending = false;
+			entry->truncate_base = 0;
+		}
 		if (entry->staged_rows == 0)
 			continue;
 		for (i = 0; i < entry->staged_rows; i++)
@@ -5337,6 +6134,21 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 				 */
 			}
 			entry->n_tomb_files = w;
+
+			/*
+			 * The abort left no pending work: release the write session too.
+			 * It is pinned to the catalog head of the moment the undone
+			 * statement opened it; keeping it would make a later TRUNCATE in
+			 * this transaction fail the base proof (40001) against a head
+			 * that moved since, although nothing of this transaction
+			 * conflicts.  A later write simply reopens a session.
+			 */
+			if (entry->n_tomb_files == 0 && entry->staged_rows == 0 &&
+				!entry->truncate_pending && entry->ws != NULL)
+			{
+				pg_datalake_write_free(entry->ws);
+				entry->ws = NULL;
+			}
 		}
 	}
 	(void) parentSubid;
@@ -5484,6 +6296,7 @@ _PG_init(void)
 		 */
 		install_lakehouse_count_exec();
 		install_lakehouse_managed_scan();
+		install_lakehouse_managed_identity();
 		install_lakehouse_telemetry();
 		install_lakehouse_scan_stats();
 		RegisterXactCallback(lakehouse_xact_callback, NULL);

@@ -52,6 +52,7 @@
 #include "parser/parse_coerce.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
+#include "catalog/pg_class.h"
 #include "utils/syscache.h"
 
 #include "lakehouse.h"
@@ -2038,7 +2039,11 @@ lakehouse_managed_count_cut(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	AclResult	aclresult;
 
-	aclresult = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
+	/*
+	 * Resolve identity exactly as core did for this statement: a definer's
+	 * rights view over a managed table counts as the view owner.
+	 */
+	aclresult = pg_class_aclcheck(relid, lakehouse_effective_role(relid), ACL_SELECT);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, OBJECT_TABLE, get_rel_name(relid));
 
@@ -2057,13 +2062,17 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	int			ret;
 	int64		result = 0;
 	bool		from_ledger = false;
+	Oid			save_userid;
+	int			save_sec_context;
 
 	/*
 	 * PERMISSION (the plan carries no rtable, so the executor's
-	 * ExecCheckRTPerms never runs): enforce SELECT as the invoking user with
-	 * the same error the ordinary scan would raise.
+	 * ExecCheckRTPerms never runs): enforce SELECT as the role core checked
+	 * for this statement — the view owner inside a definer's-rights view,
+	 * else the invoking user — with the same error the ordinary scan would
+	 * raise.
 	 */
-	aclresult = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
+	aclresult = pg_class_aclcheck(relid, lakehouse_effective_role(relid), ACL_SELECT);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, OBJECT_TABLE, get_rel_name(relid));
 
@@ -2075,49 +2084,84 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	 * state for this relation must use the same overlay as a normal scan. RLS
 	 * and inherited rows also require the ordinary aggregate.
 	 */
+
+	/*
+	 * A TRUNCATE staged by this transaction empties the table for its own
+	 * reads; the ordinary aggregate (which honours it) must serve.  Any write
+	 * state already forces that path (staged overlay above).
+	 */
 	if (lakehouse_find_write_entry(relid) != NULL ||
-		check_enable_rls(relid, GetUserId(), false) != RLS_NONE ||
+		check_enable_rls(relid, lakehouse_effective_role(relid), false) != RLS_NONE ||
 		find_inheritance_children(relid, NoLock) != NIL)
 		goto ordinary_fallback;
 
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-	ret = SPI_execute(psprintf("SELECT"
-							   " count(*) FILTER (WHERE published) AS p,"
-							   " count(*) FILTER (WHERE NOT published AND"
-							   " row_count IS NULL) AS n,"
-							   " COALESCE(sum(row_count) FILTER (WHERE NOT"
-							   " published), 0) AS s"
-							   " FROM lakehouse.lakehouse_delta_segments"
-							   " WHERE relid = %u",
-							   (unsigned) relid),
-					  true, 0);
-	if (ret == SPI_OK_SELECT && SPI_processed == 1)
-	{
-		bool		dummy;
-		int64		published = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-															SPI_tuptable->tupdesc,
-															1, &dummy));
-		int64		null_counts = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-															  SPI_tuptable->tupdesc,
-															  2, &dummy));
+	/*
+	 * The ledger is internal table state: read it as the table owner (local
+	 * user switch, restricted operations), exactly like the scan path, so a
+	 * definer's-rights view counts for its grantee.
+	 */
+	save_userid = InvalidOid;
+	save_sec_context = 0;
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
 
-		/*
-		 * decode counts as INT8 (the gated-off predecessor read the NULL
-		 * counter with DatumGetBool — wrong for any count whose low byte is
-		 * 0). Any published segment or NULL row_count: the ledger does not
-		 * cover the whole table -> ordinary aggregate.
-		 */
-		if (published == 0 && null_counts == 0)
+	/*
+	 * The ledger is internal table state owned by the extension owner (the
+	 * discipline lakehouse_admit_managed_cut uses), not by the user table's
+	 * owner: a non-superuser table owner has no privileges on it.
+	 */
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	PG_TRY();
+	{
+		SPI_connect();
+		PushActiveSnapshot(GetTransactionSnapshot());
+		ret = SPI_execute(psprintf("SELECT"
+								   " count(*) FILTER (WHERE published) AS p,"
+								   " count(*) FILTER (WHERE NOT published AND"
+								   " row_count IS NULL) AS n,"
+								   " COALESCE(sum(row_count) FILTER (WHERE NOT"
+								   " published), 0) AS s"
+								   " FROM lakehouse.lakehouse_delta_segments"
+								   " WHERE relid = %u AND authority_id IS NULL",
+								   (unsigned) relid),
+						  true, 0);
+		if (ret == SPI_OK_SELECT && SPI_processed == 1)
 		{
-			result = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-												 SPI_tuptable->tupdesc,
-												 3, &dummy));
-			from_ledger = true;
+			bool		dummy;
+			int64		published = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+																SPI_tuptable->tupdesc,
+																1, &dummy));
+			int64		null_counts = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+																  SPI_tuptable->tupdesc,
+																  2, &dummy));
+
+			/*
+			 * decode counts as INT8 (the gated-off predecessor read the NULL
+			 * counter with DatumGetBool — wrong for any count whose low
+			 * byte is 0). Any published segment or NULL row_count: the ledger
+			 * does not cover the whole table -> ordinary aggregate.
+			 */
+			if (published == 0 && null_counts == 0)
+			{
+				result = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+													 SPI_tuptable->tupdesc,
+													 3, &dummy));
+				from_ledger = true;
+			}
 		}
+		PopActiveSnapshot();
+		SPI_finish();
 	}
-	PopActiveSnapshot();
-	SPI_finish();
+	PG_FINALLY();
+	{
+		/*
+		 * An ERROR or cancel inside SPI must not leave the session as the
+		 * owner.
+		 */
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
 
 	ereport(DEBUG1,
 			(errmsg("lakehouse managed_count relid %u: %s = %lld",

@@ -95,4 +95,14 @@ extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
 extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);
 extern BlockNumber lakehouse_relpages_from_rows(double rows);
 
+/*
+ * Executor-checked role for managed-table admission (managed_identity.c):
+ * the role core checked for relid in the live execution (view owner inside a
+ * definer's-rights view), else InvalidOid.  lakehouse_effective_role falls
+ * back to the session user.
+ */
+extern Oid	lakehouse_checked_role_for_rel(Oid relid);
+extern Oid	lakehouse_effective_role(Oid relid);
+extern void install_lakehouse_managed_identity(void);
+
 #endif							/* LAKEHOUSE_H */
