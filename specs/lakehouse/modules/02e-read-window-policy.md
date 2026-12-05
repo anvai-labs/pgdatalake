@@ -141,8 +141,8 @@ limits. [DuckDB merge gap](https://github.com/duckdb/duckdb/blob/v1.4.4/extensio
 [DuckDB coverage threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43) ·
 [DuckDB prefetch decision](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1239-L1258)
 
-Retain the built-in disabled defaults for deployment. Keep 32 KiB / 95%
-as a wider-gap comparison arm. The live workload did not establish
+Retain zero as the default gap and 10000 as the disabled whole-group
+threshold. Keep 32 KiB / 95% as a wider-gap comparison arm. The live workload did not establish
 request or latency gains. Stock PG19 passed the same object geometry,
 cancellation, held cursor, prepared execution, and reload checks. The local managed
 published arm kept the additional staged row and cut 27 range GETs to 13
@@ -171,8 +171,8 @@ used 16 object GET/HEAD calls and 65,821 bytes. The two 16 KiB arms used
 17 calls and 42,865 bytes, matching the disabled baseline. The exact
 aggregate result and early-stop I/O matched across all arms. The latency
 ranges overlapped. This establishes the gap boundary on a real SF10
-object. Keep the fleet defaults disabled pending evidence from a dense
-layout that occurs in the intended production workload.
+object. Positive gaps and whole-group reads remain opt-in until a dense
+layout in the intended production workload proves the tradeoff.
 [SF10 evidence and pin inventory](fixtures/parquet-group-policy-sf10.json)
 
 ## Shared decision and ownership

@@ -5179,6 +5179,47 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn coalescing_declines_a_projected_chunk_crossing_the_footer() {
+        let data = Bytes::from(advance_failure_fixture(64));
+        let file_len = data.len() as u64;
+        let decoded = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+        let metadata = decoded.metadata();
+        let group = metadata.row_group(0);
+        let mut columns = group.columns().to_vec();
+        let (start, _) = columns[1].byte_range();
+        columns[1] = columns[1]
+            .clone()
+            .into_builder()
+            .set_total_compressed_size((file_len - start) as i64)
+            .build()
+            .unwrap();
+        let overlong = group
+            .clone()
+            .into_builder()
+            .set_column_metadata(columns)
+            .build()
+            .unwrap();
+        let overlong = Arc::new(ParquetMetaData::new(
+            metadata.file_metadata().clone(),
+            vec![overlong],
+        ));
+        let fixture = RangeFixture::new(data.to_vec());
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let ranged = RangedReader::new(&fixture.io, cache, "data", file_len);
+        ranged.observe_footer(file_len, &data);
+        let mask = ProjectionMask::all();
+        let chunks = projected_chunks(&overlong, &mask, file_len);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].end, file_len);
+        assert!(chunks[1].end > *ranged.ahead.footer_start.get().unwrap());
+        ranged.ahead.projected_chunks.set(chunks).unwrap();
+        assert!(
+            coalescing::CoalescedRead::prepare(&ranged, &overlong, mask, false, false, 0).is_none()
+        );
+        assert_eq!(fixture.ranges().len(), 0);
+    }
+
+    #[test]
     fn coalescing_declines_legacy_index_page_metadata() {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
@@ -5213,6 +5254,7 @@ mod pos_delete_applicability_tests {
         let fixture = RangeFixture::new(data.to_vec());
         let cache = Box::leak(Box::new(BlockCache::new(0)));
         let ranged = RangedReader::new(&fixture.io, cache, "data", file_len);
+        ranged.observe_footer(file_len, &data);
         let mask = ProjectionMask::all();
         ranged
             .ahead
