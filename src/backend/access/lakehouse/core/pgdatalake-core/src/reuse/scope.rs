@@ -1,11 +1,13 @@
 //! The statement scope (specs/lakehouse/23-reader-reuse.md §4): what one
 //! SQL statement may share, and for how long.
 //!
-//! The host enters a scope before a statement's executor starts and leaves
-//! it when the executor ends (R2). A scan opened while a scope is active
-//! finds the table's observation there, or makes one and leaves it there.
-//! A scan opened outside any scope (ANALYZE, planning) gets a scope that
-//! ends with the call that opened it, so nothing outlives a statement.
+//! The host enters a scope before a statement's executor starts, marks it
+//! running while it runs the statement, and leaves it when the executor
+//! ends (R2). A scan opened then finds the table's observation in that
+//! scope, or makes one and leaves it there. A scan opened at any other
+//! time, in ANALYZE or planning or between the fetches of a cursor, joins
+//! nothing: it gets a scope that ends with the call that opened it. So
+//! nothing is shared beyond one statement's own run.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -44,6 +46,10 @@ struct Scope {
     /// that started with it off never shares, whatever a function does to
     /// the setting meanwhile.
     enabled: bool,
+    /// Whether the host is running the statement now. A cursor's scope
+    /// stays on the stack from DECLARE to CLOSE, but between its fetches
+    /// nothing that runs is the cursor's.
+    running: bool,
     configs: BTreeMap<[u8; 32], Arc<CatalogBootstrap>>,
     observations: BTreeMap<[u8; 32], Arc<TableObservation>>,
     handles: BTreeMap<[u8; 32], StorageIo>,
@@ -124,38 +130,56 @@ pub(crate) fn set_mode(mode: ReuseScope) {
     MODE.with(|cell| cell.set(mode));
 }
 
-/// Enter the scope of statement `id`. Every executor statement gets one
-/// with an id of its own, so a live statement always has its own scope on
-/// top and never joins a paused cursor's or a dead statement's; whether it
-/// shares was decided by the setting at start.
-pub(crate) fn enter(id: u64) -> bool {
+/// Enter the scope of statement `id`, running: the host is starting the
+/// statement's executor, which is when its scans open. Every executor
+/// statement gets one with an id of its own, so a live statement always
+/// has a scope of its own and never joins a paused cursor's or a dead
+/// statement's; whether it shares was decided by the setting at start.
+pub(crate) fn enter(id: u64) {
     let enabled = MODE.with(Cell::get) == ReuseScope::Statement;
     STACK.with(|stack| {
         stack.borrow_mut().push(Scope {
             id,
             enabled,
+            running: true,
             configs: BTreeMap::new(),
             observations: BTreeMap::new(),
             handles: BTreeMap::new(),
         });
     });
-    true
 }
 
-/// Leave the scope of statement `id`, and anything entered after it.
-pub(crate) fn leave(id: u64) {
+/// Whether the host is running statement `id` now. Between a cursor's
+/// fetches it is not, and nothing may share what the cursor observed.
+pub(crate) fn set_running(id: u64, running: bool) {
     STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        if let Some(at) = stack.iter().rposition(|scope| scope.id == id) {
-            stack.truncate(at);
+        if let Some(scope) = stack
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find(|scope| scope.id == id)
+        {
+            scope.running = running;
         }
     });
 }
 
-/// How many scopes are live on this thread. Between statements it is the
-/// number of cursors the transaction holds open, and nothing else.
-pub(crate) fn depth() -> usize {
-    STACK.with(|stack| stack.borrow().len())
+/// Leave the scope of statement `id`, and no other: each ends with its own
+/// statement, a cursor's with its CLOSE, below or above the others.
+pub(crate) fn leave(id: u64) {
+    STACK.with(|stack| {
+        let at = stack.borrow().iter().rposition(|scope| scope.id == id);
+        if let Some(at) = at {
+            stack.borrow_mut().remove(at);
+        }
+    });
+}
+
+/// How many live scopes belong to a statement that is not running. Between
+/// statements this is the number of cursors the transaction holds open, and
+/// nothing else; whatever statement reads it sees the same number.
+pub(crate) fn paused() -> usize {
+    STACK.with(|stack| stack.borrow().iter().filter(|scope| !scope.running).count())
 }
 
 /// Leave every scope: the host's transaction aborted.
@@ -163,8 +187,9 @@ pub(crate) fn clear() {
     STACK.with(|stack| stack.borrow_mut().clear());
 }
 
-/// A scope for a scan opened with no statement around it. It ends when the
-/// guard is dropped, so the scan shares with itself and with nothing else.
+/// Join the scope of the statement being run. A scan opened with no
+/// statement running gets a scope that ends when the guard is dropped, so
+/// it shares with itself and with nothing else.
 pub(crate) struct ImplicitScope(Option<u64>);
 
 impl Drop for ImplicitScope {
@@ -176,20 +201,25 @@ impl Drop for ImplicitScope {
 }
 
 pub(crate) fn implicit() -> ImplicitScope {
-    if !STACK.with(|stack| stack.borrow().is_empty()) {
+    let running = STACK.with(|stack| {
+        let stack = stack.borrow();
+        stack.iter().rev().any(|scope| scope.running)
+    });
+    if running {
         return ImplicitScope(None);
     }
-    ImplicitScope(enter(IMPLICIT).then_some(IMPLICIT))
+    enter(IMPLICIT);
+    ImplicitScope(Some(IMPLICIT))
 }
 
-/// The scope of the statement being run, when it shares.
+/// The scope of the statement being run, when it shares: the innermost
+/// running one. A statement that does not share is still the statement being
+/// run, so nothing reaches a sharing statement below it.
 fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
     STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        if !stack.last().is_some_and(|scope| scope.enabled) {
-            return None;
-        }
-        stack.last_mut().map(f)
+        let running = stack.iter_mut().rev().find(|scope| scope.running)?;
+        running.enabled.then(|| f(running))
     })
 }
 

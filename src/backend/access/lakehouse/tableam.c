@@ -555,7 +555,7 @@ lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 		opts.snapshot_id = NULL;
 		if (prep->expected_base > 0)
 			opts.snapshot_id = psprintf(INT64_FORMAT, prep->expected_base);
-		scan = lakehouse_OpenSessionOutsideExecutor(&opts, NULL);
+		scan = lakehouse_OpenSession(&opts, NULL);
 		PG_TRY();
 		{
 			if (!pg_datalake_write_matches_scan(entry->ws, scan))

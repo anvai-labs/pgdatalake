@@ -8,7 +8,12 @@
  * observed: the catalog's answer for a table, its metadata, and one storage
  * handle the provider already admitted. The core keeps that in a scope. This
  * file enters the scope before a statement's executor starts and leaves it
- * when the executor ends (R2), so nothing outlives a statement.
+ * when the executor ends (R2), and marks the scope running while it runs
+ * the executor. The core shares only a running scope, so a cursor's, which
+ * stays from DECLARE to CLOSE, gives nothing to what runs between its
+ * fetches: ANALYZE, a planner estimate and another statement each get a
+ * scope of their own from the core, which ends with the call that asked for
+ * it. Nothing outlives a statement, and nothing joins one it is not part of.
  *
  * The end hook is not enough on its own: PostgreSQL skips a failed portal's
  * executor shutdown, so a statement that failed inside a savepoint never
@@ -22,13 +27,8 @@
  * happened to get the same one must not be mistaken for the statement that
  * failed.
  *
- * A scan opened outside the executor (ANALYZE, a planner estimate, the
- * truncate proof at PRE_COMMIT) must not join whatever scope is on top: a
- * cursor's stays from DECLARE to CLOSE. Such a scan opens a scope of its own
- * through lakehouse_OpenSessionOutsideExecutor, which ends with the call.
- *
  * Every executor statement gets a scope, whatever the setting says: a live
- * statement then always has its own on top. The scope records the setting as
+ * statement then always has one of its own. The scope records the setting as
  * it was when the statement started. Off by default (spec 21 I4). This file
  * is compiled into the fork and into the stock FDW package.
  *
@@ -45,13 +45,18 @@
 #include "lakehouse.h"
 
 /*
- * Scopes this backend remembers. Past it a scope is still entered in the
- * core and left by its ExecutorEnd or by the transaction's end.
+ * PG19's ExecutorRun takes one argument more than PG20's (fdw_exec.c guards
+ * its input calls the same way).
  */
-#define MAX_TRACKED_SCOPES 64
-
-/* A private scope's id: never a statement's, which start at 1. */
-#define PRIVATE_SCOPE_BASE (UINT64CONST(1) << 63)
+#if PG_VERSION_NUM < 200000
+#define EXECUTOR_RUN_SIGNATURE QueryDesc *queryDesc, ScanDirection direction, \
+	uint64 count, bool run_once
+#define EXECUTOR_RUN_ARGUMENTS queryDesc, direction, count, run_once
+#else
+#define EXECUTOR_RUN_SIGNATURE QueryDesc *queryDesc, ScanDirection direction, \
+	uint64 count
+#define EXECUTOR_RUN_ARGUMENTS queryDesc, direction, count
+#endif
 
 typedef struct ReaderScope
 {
@@ -63,12 +68,17 @@ typedef struct ReaderScope
 static int	lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_OFF;
 
 static ExecutorStart_hook_type prev_scope_start_hook = NULL;
+static ExecutorRun_hook_type prev_scope_run_hook = NULL;
 static ExecutorEnd_hook_type prev_scope_end_hook = NULL;
 
-static ReaderScope tracked_scopes[MAX_TRACKED_SCOPES];
+/*
+ * Scopes this backend remembers, in the order they were entered. Each
+ * cursor a transaction holds open keeps one, so the list grows as needed.
+ */
+static ReaderScope *tracked_scopes = NULL;
 static int	n_tracked_scopes = 0;
+static int	tracked_scopes_size = 0;
 static uint64 next_statement_id = 0;
-static uint64 next_private_scope = 0;
 
 static void
 assign_reuse_scope(int mode, void *extra)
@@ -85,22 +95,50 @@ static const struct config_enum_entry reuse_scope_options[] = {
 static void
 track_scope(QueryDesc *query, uint64 id)
 {
-	if (n_tracked_scopes < MAX_TRACKED_SCOPES)
-	{
-		ReaderScope *scope = &tracked_scopes[n_tracked_scopes++];
+	ReaderScope *scope;
 
-		scope->query = query;
-		scope->id = id;
-		scope->subxact = GetCurrentSubTransactionId();
+	if (n_tracked_scopes == tracked_scopes_size)
+	{
+		Size		bytes;
+
+		/* repalloc keeps the chunk in its context; the first is the top one's */
+		tracked_scopes_size = tracked_scopes_size * 2 + 16;
+		bytes = tracked_scopes_size * sizeof(ReaderScope);
+		tracked_scopes = tracked_scopes
+			? repalloc(tracked_scopes, bytes)
+			: MemoryContextAlloc(TopMemoryContext, bytes);
 	}
+	scope = &tracked_scopes[n_tracked_scopes++];
+	scope->query = query;
+	scope->id = id;
+	scope->subxact = GetCurrentSubTransactionId();
+}
+
+/* Forget the scope at `at`, the others keeping their order. */
+static void
+forget_scope(int at)
+{
+	memmove(&tracked_scopes[at], &tracked_scopes[at + 1],
+			(n_tracked_scopes - at - 1) * sizeof(ReaderScope));
+	n_tracked_scopes--;
+}
+
+/* The innermost scope remembered for `query`, or -1. */
+static int
+query_scope(QueryDesc *query)
+{
+	for (int i = n_tracked_scopes - 1; i >= 0; i--)
+	{
+		if (tracked_scopes[i].query == query)
+			return i;
+	}
+	return -1;
 }
 
 static int
 scope_index(uint64 id)
 {
-	int			i;
-
-	for (i = n_tracked_scopes - 1; i >= 0; i--)
+	for (int i = n_tracked_scopes - 1; i >= 0; i--)
 	{
 		if (tracked_scopes[i].id == id)
 			return i;
@@ -109,28 +147,9 @@ scope_index(uint64 id)
 }
 
 /*
- * The innermost scope entered for `query`, forgetting it with anything
- * entered after it. Zero when none is remembered.
+ * End the scope `id`, here and in the core, and no other: each ends with
+ * its own statement.
  */
-static uint64
-untrack_scope(QueryDesc *query)
-{
-	int			i;
-
-	for (i = n_tracked_scopes - 1; i >= 0; i--)
-	{
-		if (tracked_scopes[i].query == query)
-		{
-			uint64		id = tracked_scopes[i].id;
-
-			n_tracked_scopes = i;
-			return id;
-		}
-	}
-	return 0;
-}
-
-/* End the scope `id` and anything entered after it, here and in the core. */
 static void
 leave_scope(uint64 id)
 {
@@ -138,7 +157,7 @@ leave_scope(uint64 id)
 
 	pg_datalake_core_read_scope_leave(id);
 	if (i >= 0)
-		n_tracked_scopes = i;
+		forget_scope(i);
 }
 
 static void
@@ -182,7 +201,7 @@ reader_scope_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		return;
 	while (n_tracked_scopes > 0 &&
 		   tracked_scopes[n_tracked_scopes - 1].subxact >= mySubid)
-		leave_scope(tracked_scopes[--n_tracked_scopes].id);
+		leave_scope(tracked_scopes[n_tracked_scopes - 1].id);
 }
 
 static void
@@ -191,16 +210,15 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	uint64		statement = 0;
 
 	/*
-	 * Enter the statement's scope before the executor starts: a scan that
-	 * opens during ExecutorStart must find it. EXPLAIN opens no scan.
+	 * Enter the statement's scope before the executor starts, running: a scan
+	 * that opens during ExecutorStart is the statement's own. EXPLAIN opens
+	 * no scan.
 	 */
 	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
 	{
 		statement = ++next_statement_id;
-		if (pg_datalake_core_read_scope_enter(statement))
-			track_scope(queryDesc, statement);
-		else
-			statement = 0;
+		pg_datalake_core_read_scope_enter(statement);
+		track_scope(queryDesc, statement);
 	}
 	PG_TRY();
 	{
@@ -216,6 +234,43 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/*
+	 * From here until ExecutorRun nothing of the statement runs, however long
+	 * that lasts: a cursor is not run at its DECLARE, and its scope must not
+	 * be taken for one of the statements run before its first FETCH.
+	 * ExecutorRun marks it running again.
+	 */
+	if (statement != 0)
+		pg_datalake_core_read_scope_set_running(statement, false);
+}
+
+static void
+reader_scope_exec_run(EXECUTOR_RUN_SIGNATURE)
+{
+	ExecutorRun_hook_type run = prev_scope_run_hook
+		? prev_scope_run_hook
+		: standard_ExecutorRun;
+	uint64		statement = 0;
+	int			i = query_scope(queryDesc);
+
+	/* The scans the statement opens while it runs are its own. */
+	if (i >= 0)
+	{
+		statement = tracked_scopes[i].id;
+		pg_datalake_core_read_scope_set_running(statement, true);
+	}
+	PG_TRY();
+	{
+		run(EXECUTOR_RUN_ARGUMENTS);
+	}
+	PG_FINALLY();
+	{
+		/* Also after a failure, which skips the end hook. */
+		if (statement != 0)
+			pg_datalake_core_read_scope_set_running(statement, false);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -225,7 +280,14 @@ reader_scope_exec_end(QueryDesc *queryDesc)
 	 * Find the statement's scope before anything runs: the executor ends
 	 * while the previous hook runs, and that frees the QueryDesc.
 	 */
-	uint64		statement = untrack_scope(queryDesc);
+	uint64		statement = 0;
+	int			i = query_scope(queryDesc);
+
+	if (i >= 0)
+	{
+		statement = tracked_scopes[i].id;
+		forget_scope(i);
+	}
 
 	/* Leave after the executor ends: a scan is freed while it ends. */
 	PG_TRY();
@@ -238,53 +300,9 @@ reader_scope_exec_end(QueryDesc *queryDesc)
 	PG_FINALLY();
 	{
 		if (statement != 0)
-			leave_scope(statement);
+			pg_datalake_core_read_scope_leave(statement);
 	}
 	PG_END_TRY();
-}
-
-/*
- * A scope for a scan opened outside the executor. It shares with nothing
- * opened before it. Ends with lakehouse_reader_scope_private_end, or with
- * the abort when the scan fails.
- */
-uint64_t
-lakehouse_reader_scope_private(void)
-{
-	uint64		id = PRIVATE_SCOPE_BASE + next_private_scope++;
-
-	if (lakehouse_reuse_scope == PG_DATALAKE_REUSE_SCOPE_OFF)
-		return 0;
-	if (pg_datalake_core_read_scope_enter(id))
-		track_scope(NULL, id);
-	else
-		id = 0;
-	return id;
-}
-
-void
-lakehouse_reader_scope_private_end(uint64_t id)
-{
-	if (id != 0)
-		leave_scope(id);
-}
-
-/*
- * Open a scan session outside the executor (ANALYZE, a planner estimate, the
- * truncate proof at PRE_COMMIT). The scan shares nothing with any statement
- * or with a paused cursor: it gets a scope of its own, and the scope ends
- * with this call.
- */
-ScanSession *
-lakehouse_OpenSessionOutsideExecutor(LakehouseOptions *opts, const char *selector)
-{
-	ScanSession *session;
-	uint64		scope = lakehouse_reader_scope_private();
-
-	/* If the open fails, the abort ends the scope. */
-	session = lakehouse_OpenSession(opts, selector);
-	lakehouse_reader_scope_private_end(scope);
-	return session;
 }
 
 void
@@ -301,6 +319,8 @@ lakehouse_reader_scope_init(void)
 
 	prev_scope_start_hook = ExecutorStart_hook;
 	ExecutorStart_hook = reader_scope_exec_start;
+	prev_scope_run_hook = ExecutorRun_hook;
+	ExecutorRun_hook = reader_scope_exec_run;
 	prev_scope_end_hook = ExecutorEnd_hook;
 	ExecutorEnd_hook = reader_scope_exec_end;
 	RegisterXactCallback(reader_scope_xact_callback, NULL);

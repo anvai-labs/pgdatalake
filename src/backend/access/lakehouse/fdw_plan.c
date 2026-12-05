@@ -403,7 +403,7 @@ planner_metadata_rows(Oid foreigntableid, const char *selector, int64 *rows_out)
 			uint64		tasks;
 
 			CHECK_FOR_INTERRUPTS();
-			session = lakehouse_OpenSessionOutsideExecutor(&opts, selector);
+			session = lakehouse_OpenSession(&opts, selector);
 			CHECK_FOR_INTERRUPTS();
 			tasks = pg_datalake_scan_task_count(session);
 			available = true;

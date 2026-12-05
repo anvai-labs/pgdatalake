@@ -110,7 +110,7 @@ lakehouse_AnalyzeForeignTable(Relation rel, AcquireSampleRowsFunc *func,
 	bool		use_file_pages;
 
 	ExtractOptions(relid, GetUserId(), &opts);
-	session = lakehouse_OpenSessionOutsideExecutor(&opts, NULL);
+	session = lakehouse_OpenSession(&opts, NULL);
 	/* Every successfully opened bound session requires a table UUID. */
 	use_file_pages = opts.snapshot_id != NULL && opts.read_binding.expected_table_uuid == NULL;
 	for (uint64 i = 0; i < pg_datalake_scan_task_count(session); i++)
@@ -188,7 +188,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 	{
 		ExtractOptions(relid, GetUserId(), &opts);
 		errbuf[0] = '\0';
-		session = lakehouse_OpenSessionOutsideExecutor(&opts, NULL);
+		session = lakehouse_OpenSession(&opts, NULL);
 
 		ntasks = pg_datalake_scan_task_count(session);
 		for (uint64 i = 0; i < ntasks; i++)

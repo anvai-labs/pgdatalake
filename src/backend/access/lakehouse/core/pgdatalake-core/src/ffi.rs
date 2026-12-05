@@ -2215,10 +2215,10 @@ pub struct PgDatalakeRequestStats {
     pub catalog_config_gets: u64,
     pub catalog_load_table_gets: u64,
     pub catalog_list_gets: u64,
-    /// Reader scopes live in this backend other than the statement reading
-    /// this (spec 23 §4). The reader's own statement always has one on top.
-    /// Zero between statements; one per cursor the transaction holds open;
-    /// anything else is a scope that outlived its statement.
+    /// Reader scopes live in this backend whose statement is not running
+    /// (spec 23 §4). Zero between statements; one per cursor the
+    /// transaction holds open; anything else is a scope that outlived its
+    /// statement.
     pub read_scopes: u64,
 }
 
@@ -2242,7 +2242,7 @@ impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
 pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequestStats) {
     if let Some(out) = out.as_mut() {
         *out = PgDatalakeRequestStats {
-            read_scopes: crate::reuse::scope::depth().saturating_sub(1) as u64,
+            read_scopes: crate::reuse::scope::paused() as u64,
             ..crate::reuse::meter::snapshot().into()
         };
     }
@@ -2262,7 +2262,7 @@ pub const PG_DATALAKE_REUSE_SCOPE_OFF: i32 = 0;
 pub const PG_DATALAKE_REUSE_SCOPE_STATEMENT: i32 = 1;
 
 /// Set what a statement may share (spec 23 §4). Read when a statement
-/// enters a scope and again whenever a scan asks to share.
+/// enters a scope, so a statement shares as the setting was at its start.
 ///
 /// # Safety
 /// No pointers; always safe.
@@ -2275,17 +2275,31 @@ pub extern "C" fn pg_datalake_core_reuse_scope_set_mode(code: i32) {
     });
 }
 
-/// Enter the scope of the statement identified by `statement`. Returns
-/// false when reuse is off, in which case nothing was entered.
+/// Enter the scope of the statement identified by `statement`, running.
+/// Always entered, whatever the setting: a live statement then always has
+/// a scope of its own.
 ///
 /// # Safety
 /// No pointers; always safe.
 #[no_mangle]
-pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64) -> bool {
-    crate::reuse::scope::enter(statement)
+pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64) {
+    crate::reuse::scope::enter(statement);
 }
 
-/// Leave the scope of `statement`, and anything entered after it.
+/// Whether the host is running statement `statement` now: true around its
+/// executor's run, false from the end of its start until then (a cursor's
+/// DECLARE) and after each run (between its fetches). Nothing shares a
+/// scope that is not running.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, running: bool) {
+    crate::reuse::scope::set_running(statement, running);
+}
+
+/// Leave the scope of `statement`, and no other: each ends with its own
+/// statement.
 ///
 /// # Safety
 /// No pointers; always safe.
@@ -5760,10 +5774,14 @@ mod tests {
     }
 
     /// `read_scopes` must let an operator see a scope that outlived its
-    /// statement. It does not count the statement reading it: that one's
-    /// scope is on top while it runs.
+    /// statement. It counts the live scopes whose statement is not running:
+    /// none while a statement runs on its own, one per cursor the
+    /// transaction holds open, and the same number whatever statement reads
+    /// it. A statement without an executor scope (a DO block) has none of
+    /// its own to leave out.
     #[test]
-    fn request_stats_reports_the_live_reader_scopes() {
+    fn request_stats_counts_the_scopes_whose_statement_is_not_running() {
+        use crate::reuse::scope;
         let scopes = |scopes: u64| {
             let mut stats = PgDatalakeRequestStats {
                 catalog_config_gets: 0,
@@ -5775,11 +5793,23 @@ mod tests {
             assert_eq!(stats.read_scopes, scopes);
         };
         scopes(0);
-        crate::reuse::scope::enter(11);
+        scope::enter(11);
         scopes(0);
-        crate::reuse::scope::enter(12);
+        // a cursor, paused between its fetches
+        scope::set_running(11, false);
         scopes(1);
-        crate::reuse::scope::leave(11);
+        // another statement reads the count: the cursor's scope is still there
+        scope::enter(12);
+        scopes(1);
+        scope::set_running(12, false);
+        scopes(2);
+        // the cursor is fetched
+        scope::set_running(11, true);
+        scopes(1);
+        scope::set_running(11, false);
+        scope::leave(12);
+        scopes(1);
+        scope::leave(11);
         scopes(0);
     }
 

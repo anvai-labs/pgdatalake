@@ -68,15 +68,12 @@ extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char
 extern void lakehouse_fdw_plan_guc_init(void);
 
 /*
- * reader_scope.c: the statement scope and its GUC, for both faces. A scan
- * opened outside the executor (ANALYZE, a planner estimate, a proof at
- * PRE_COMMIT) opens its session here, so it never joins a statement's scope.
+ * reader_scope.c: the statement scope and its GUC, for both faces. A caller
+ * opens its session with lakehouse_OpenSession wherever it runs: the core
+ * gives it the statement's scope only while that statement is running it,
+ * and a scope of its own otherwise.
  */
 extern void lakehouse_reader_scope_init(void);
-extern uint64_t lakehouse_reader_scope_private(void);
-extern void lakehouse_reader_scope_private_end(uint64_t id);
-extern ScanSession *lakehouse_OpenSessionOutsideExecutor(LakehouseOptions *opts,
-														 const char *selector);
 
 /* Detect read-only binding options on a foreign server. */
 extern bool lakehouse_IsBoundServerOption(const char *name);
@@ -92,6 +89,11 @@ extern char *lakehouse_BuildSelectorJson(const char *sel);
  * RTE pin > snapshot_id option > current). Errors out with
  * ERRCODE_CONNECTION_EXCEPTION on failure — the FDW and the AM share the
  * same fail-fast contract (doc 03 §5).
+ *
+ * The session shares the scope of the statement running it, if that
+ * statement shares (spec 23 §4); opened anywhere else it shares with itself
+ * alone. Callers need not tell which: lakehouse_OpenSessionWithProbe does
+ * the same.
  */
 extern ScanSession *lakehouse_OpenSession(LakehouseOptions *opts,
 										  const char *rte_selector);

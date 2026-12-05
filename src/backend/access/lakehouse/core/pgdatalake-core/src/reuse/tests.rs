@@ -104,6 +104,111 @@ fn scopes_nest_and_restore_the_outer_statement() {
     scope::leave(1);
 }
 
+/// A cursor keeps its scope from DECLARE to CLOSE, but between its fetches
+/// nothing that runs is the cursor's. A scan opened then, ANALYZE or a
+/// planner estimate, observes the table itself: it must not answer from what
+/// the cursor saw, least of all after another engine committed. What it
+/// observes stays out of the cursor's scope.
+#[test]
+fn a_paused_statement_shares_nothing_with_what_runs_meanwhile() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter(1);
+    assert_eq!(origin.scan("", "secret-a", None).0, 42);
+    scope::set_running(1, false);
+
+    let mark = origin.mark();
+    let same = {
+        let _outside = scope::implicit();
+        origin.scan("", "secret-a", None)
+    };
+    assert_eq!(same.2, catalog(1, 1), "it walks the catalog itself");
+    assert_eq!(
+        origin.since(mark).len(),
+        WALK,
+        "and reads every object itself, none through the cursor's handle"
+    );
+
+    // Another engine commits: the catalog's pointer names a new metadata
+    // version whose current snapshot is 43.
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
+
+    let after = {
+        let _outside = scope::implicit();
+        origin.scan("", "secret-a", None)
+    };
+    assert_eq!(after.0, 43, "the scan sees the commit the cursor did not");
+    assert_eq!(after.2, catalog(1, 1), "it walks the catalog itself");
+
+    scope::set_running(1, true);
+    let fetched = origin.scan("", "secret-a", None);
+    scope::leave(1);
+
+    assert_eq!(fetched.0, 42, "the cursor stays on its own observation");
+    assert_eq!(fetched.2, catalog(0, 0));
+}
+
+/// A statement that started with the setting off shares nothing, not even
+/// what a statement around it observed: it joins the nearest running scope,
+/// which is its own, and never reaches below it.
+#[test]
+fn a_statement_started_with_sharing_off_reaches_no_scope_below_it() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(1, 1));
+
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(2);
+    let mark = origin.mark();
+    let nested = origin.scan("", "secret-a", None);
+    scope::leave(2);
+    assert_eq!(nested.0, 42);
+    assert_eq!(nested.2, catalog(1, 1), "the nested statement walks itself");
+    assert_eq!(
+        origin.since(mark).len(),
+        WALK,
+        "through handles of its own, not the outer statement's"
+    );
+
+    scope::set_mode(ReuseScope::Statement);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(0, 0),
+        "the outer statement keeps its observation"
+    );
+    scope::leave(1);
+}
+
+/// Each scope ends with its own statement: closing one cursor leaves the
+/// scopes of cursors opened above it and below it, with what they observed.
+#[test]
+fn leaving_one_scope_leaves_exactly_that_scope() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    scope::enter(2);
+    scope::enter(3);
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(1, 1));
+
+    scope::leave(1);
+    scope::leave(2);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(0, 0),
+        "the innermost statement keeps its observation"
+    );
+    scope::leave(3);
+    scope::enter(4);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(1, 1),
+        "and it ends with its own statement"
+    );
+    scope::leave(4);
+}
+
 /// A scope ends with its statement: a commit by another engine between two
 /// statements is visible to the second one.
 #[test]

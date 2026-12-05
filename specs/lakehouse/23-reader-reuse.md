@@ -124,10 +124,11 @@ Three rules make the reuse tiers satisfy them:
   read in the handle's context is always a cache miss and always reaches the
   provider. Sharing one handle inside a statement removes no provider
   decision for an object that statement has not read.
-- **R2 — a scope ends with its statement.** It is pushed before the previous
-  `ExecutorStart` hook and popped after the previous `ExecutorEnd` hook, with
-  pop-on-error and an abort callback. A scan opened outside the executor gets
-  an implicit per-call scope.
+- **R2 — a scope serves only its statement, and only while that statement
+  runs.** It is entered before the previous `ExecutorStart` hook and left
+  after the previous `ExecutorEnd` hook, with pop-on-error and an abort
+  callback. The core joins only a scope the host is running. A scan opened
+  at any other time gets an implicit per-call scope.
 - **R3 — cross-statement reuse validates before it serves.** The catalog
   pointer is re-read every statement. A conditional GET decides whether cached
   bytes may be reused. A refusal fails closed.
@@ -151,24 +152,34 @@ the observation.
 With the setting off nothing is shared: every scan walks, and every object
 opens a handle of its own, as before.
 
-**How long.** The host enters the scope before the executor starts and
-leaves it when the executor ends (`reader_scope.c`, compiled into both
-faces). PostgreSQL skips a failed statement's executor shutdown, so a
-statement that failed inside a savepoint would never reach that end: the host
-remembers each scope with its subtransaction, and the subtransaction abort
-callback ends every scope entered in the aborted part. An abort, a commit
-and a prepare end every scope.
+**How long, and who may use it.** The host enters the scope before the
+executor starts, marks it running while it runs the executor (its start and
+each `ExecutorRun`), and leaves it when the executor ends (`reader_scope.c`,
+compiled into both faces). The core joins only a running scope. Every scan a
+statement opens while it runs is its own. A cursor's scope stays from DECLARE
+to CLOSE, but between its fetches the cursor is not running: a scan opened
+then, by ANALYZE, a planner estimate, the truncate proof at `PRE_COMMIT` or
+another statement, joins nothing it did not read. The core gives it a scope
+of its own, which ends with the call that opened it, and what it observes
+stays out of the cursor's scope. A caller does not say where it runs, so a
+new one is held by the same rule.
+
+PostgreSQL skips a failed statement's executor shutdown, so a statement that
+failed inside a savepoint would never reach that end: the host remembers each
+scope with its subtransaction, and the subtransaction abort callback ends
+every scope entered in the aborted part. An abort, a commit and a prepare end
+every scope. Each ends with its own statement and no other: closing one
+cursor leaves the scopes of the cursors opened above it and below it.
 
 Every executor statement has a scope of its own while it runs, sharing or
-not, so a live statement never finds another statement's scope on top. A
-cursor's scope stays from DECLARE to CLOSE. A scan opened outside the
-executor (ANALYZE, a planner estimate, the truncate proof at `PRE_COMMIT`)
-does not join it: such a scan opens through
-`lakehouse_OpenSessionOutsideExecutor` and shares nothing it did not read.
+not, so a live statement never finds another statement's scope on top, and a
+statement that started with the setting off reaches no scope below its own.
 
-`lakehouse.request_stats()` reports `read_scopes`, the scopes live besides
-the statement reading it. Between statements it is the number of cursors the
-transaction holds open, and nothing else.
+`lakehouse.request_stats()` reports `read_scopes`, the live scopes whose
+statement is not running. Between statements it is the number of cursors the
+transaction holds open; anything else is a scope that outlived its statement.
+Whatever reads it sees the same number. The reading statement's own scope is
+running, and a `DO` block, which is no executor statement, has none.
 
 **What is bound.** An observation belongs to one catalog endpoint, warehouse
 and bearer token, one set of storage credentials (endpoint, region, access
@@ -190,7 +201,8 @@ with scopes of its own; nothing crosses from the leader.
 observes one snapshot. Before, a commit by another engine between two scans
 of one statement could be seen by the later scan and not by the earlier one.
 Across statements nothing changes: the first scan of each statement observes
-the catalog afresh.
+the catalog afresh, and nothing that runs between a cursor's fetches changes
+what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
 difference. The two settings were measured in pairs in one backend, which
@@ -213,17 +225,22 @@ What this establishes:
 1. **A statement reads each object once.** In W2 the second and third scan
    stay off the catalog and read their file through the statement's handle:
    16 fewer requests, and the three scans' identical ranges are fetched once.
-2. **Latency follows requests.** W2 drops 60% of its median and W8
-   30%. W1 and W3, which share nothing, moved by between -1.2% and 0.7% with identical
-   requests: that is this fixture's noise band.
+2. **Latency follows requests.** W2 drops about 60% of its median and W8
+   about 30%. W1, W3 and W9, which share nothing, moved by at most NOISE
+   with identical requests: that is this fixture's noise band.
 3. **Two warehouses stay apart.** W9 reads one table in each of two
    warehouses behind one catalog endpoint and token, and each is asked.
-4. **Nothing leaks past a statement.** After another engine's commit, a
-   statement returns the committed rows and makes a full walk. A statement
-   that failed inside a savepoint leaves no scope behind, checked before the
-   commit. A cursor returns the rows of the snapshot it was declared on, and
-   while it is open ANALYZE and a planner estimate each walk the catalog
-   instead of joining it.
+4. **Nothing leaks past a statement, and nothing joins a cursor.** After
+   another engine's commit, a statement returns the committed rows and makes
+   a full walk. A statement that failed inside a savepoint, and a planner
+   estimate that failed on an unreachable catalog or an unknown table, leave
+   no scope behind, checked inside the transaction. With a cursor open on
+   either face, ANALYZE of either face walks the catalog and reads the
+   committed rows, and a planner estimate walks. A foreign-table cursor
+   returns the rows of the snapshot it was declared on; a managed cursor,
+   which opens its scan at its first fetch, keeps the snapshot of that fetch.
+   The count reads one from a `DO` block, and seventy open cursors keep
+   seventy scopes until each is closed.
 5. **A nested statement is separate.** In W8 the function's query makes its
    own walk.
 6. **A single-scan statement is unchanged.** There is nothing for it to

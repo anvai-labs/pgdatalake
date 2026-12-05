@@ -157,10 +157,12 @@ shares nothing. The provider still decides every first read of a key or range
 (spec 21 I1, spec 23 R1), and every file open still sends its length probe.
 With the setting off nothing is shared.
 
-The scope lives exactly as long as the statement that opened it, including a
-statement that failed inside a savepoint, so no observation reaches a later
-statement or another transaction. A scan opened outside the executor (ANALYZE,
-a planner estimate, the truncate proof) never joins another statement's
-scope. `lakehouse.request_stats()` exposes the count of live scopes, so a
-scope that outlived its statement is visible: it must be zero between
-statements.
+The scope serves only its statement, and only while that statement runs: it
+ends with the statement, including one that failed inside a savepoint, so no
+observation reaches a later statement or another transaction, nor anything
+that runs between the fetches of a cursor. A scan opened outside the executor
+(ANALYZE, a planner estimate, the truncate proof) shares nothing it did not
+read. `lakehouse.request_stats()` exposes `read_scopes`, the live scopes whose
+statement is not running, so a scope that outlived its statement is visible:
+between statements it is the number of cursors the transaction holds open, and
+nothing more.
