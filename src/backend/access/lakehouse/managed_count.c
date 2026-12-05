@@ -103,8 +103,20 @@ managed_lakehouse_rel(Oid relid)
 	Relation	rel;
 	bool		is_lh;
 
+	/*
+	 * The lookup must not throw: the library is preloaded backend-wide, so
+	 * this hook sees every trivial COUNT of every database, extension or not;
+	 * there the access method does not exist and the relation is simply not
+	 * ours (lakehouse_am_oid() would ereport and break unrelated queries). An
+	 * invalid result is not cached, so CREATE EXTENSION in this database is
+	 * picked up by the next statement.
+	 */
 	if (lh_am_oid_cache == InvalidOid)
-		lh_am_oid_cache = lakehouse_am_oid();
+	{
+		lh_am_oid_cache = lakehouse_am_oid_if_exists();
+		if (lh_am_oid_cache == InvalidOid)
+			return false;
+	}
 
 	rel = table_open(relid, AccessShareLock);
 	is_lh = RelationGetForm(rel)->relam == lh_am_oid_cache;
