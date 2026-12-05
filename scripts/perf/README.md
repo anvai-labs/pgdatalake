@@ -110,6 +110,40 @@ the cache state is uncontrolled. Measure a genuine cold run with a separate
 reset of the relevant caches. Provider request counts, CPU/RSS and proof of
 the cited artifact identity come from the surrounding test deployment.
 
+### Compare the two q35 plans
+
+Use a v1 oracle for the shipped `tpcds/queries99/query35.sql` and exactly
+three bound tables (`catalog_sales`, `date_dim`, `item`). Capture the
+numeric result on independently pinned inputs. Use the fork or stock PG19
+build that includes #141. Use the same session settings in both arms. The
+runner changes only `lakehouse.agg_pullup` and records the plans, verified
+results, effective settings, and local statistics coverage for the join
+and filter columns. A column records whether statistics are visible to the
+benchmark role. The receipt omits histogram and most-common-value data.
+On builds with file-open admission, it records both the session request
+and the instance limit. Keep those settings fixed within a pair.
+
+```sh
+python3 scripts/perf/lakehouse_perf.py --suite tpcds \
+    --qualification-set q35-pullup --fixture-schema pinned_bench \
+    --oracle q35-oracle.json --receipt q35-pair.json \
+    --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
+    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+```
+
+The runner checks that the off arm retains its correlated SubPlan and the
+on arm uses the grouped aggregate. It alternates order between pairs. Each
+arm executes one extra `EXPLAIN ANALYZE` after all timed attempts pass to
+record actual loops. The sample count excludes these executions and any
+warmup runs. Where the server exposes `lakehouse.origin_stats()`, the
+receipt includes the logical operations and consumed bytes for each
+successful attempt. Stock PG19 reports the counters as unavailable.
+Wire-attempt counts require an independent recorder. For profile
+qualification, attach a server hardware and deployment record linked by
+the pair receipt SHA-256. The q35 pair verifies the plans and results
+before the full-sweep cost-model fit. [Profile requirements](../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#64-measurement-matrix-multi-hardware-multi-scale)
+
 ## Scan microbench (fast, no full TPC-DS fixture needed)
 
 ```bash

@@ -18,9 +18,16 @@ TPCDS_TABLES = {
 TPCDS_IO_TABLES = (TPCDS_TABLES - {"item"}) | {
     "customer_address", "customer_demographics", "reason",
 }
+TPCDS_PULLUP_SET = ("query35",)
+TPCDS_PULLUP_COLUMNS = {
+    "catalog_sales": ("cs_ext_discount_amt", "cs_item_sk", "cs_sold_date_sk"),
+    "date_dim": ("d_date", "d_date_sk"),
+    "item": ("i_item_sk", "i_manufact_id"),
+}
 TPCDS_PINNED_SETS = {
     "q1-q3": ("query1", "query2", "query3"),
     "q1-q9-q10": ("query1", "query9", "query10"),
+    "q35-pullup": TPCDS_PULLUP_SET,
 }
 SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uuid",
                   "storage_root", "s3_endpoint", "s3_region"}
@@ -85,8 +92,12 @@ def load_oracle(path, query_names, query_dir):
                        for key in ("reference_engine", "dataset"))):
         raise ValueError("Expected v1 with a reference engine and dataset")
     selected_queries = set(query_names)
-    expected_tables = (TPCDS_IO_TABLES if selected_queries == set(TPCDS_PINNED_SETS["q1-q9-q10"])
-                       else TPCDS_TABLES)
+    if selected_queries == set(TPCDS_PULLUP_SET):
+        expected_tables = set(TPCDS_PULLUP_COLUMNS)
+    elif selected_queries == set(TPCDS_PINNED_SETS["q1-q9-q10"]):
+        expected_tables = TPCDS_IO_TABLES
+    else:
+        expected_tables = TPCDS_TABLES
     actual_tables = set(data["tables"])
     if actual_tables != expected_tables:
         missing = sorted(expected_tables - actual_tables)
@@ -190,6 +201,130 @@ def attempt(cur, query, expected):
     return result
 
 
+
+def collect_pullup_statistics(cur, schema):
+    """Record the local estimates and statistics available to this role."""
+    cur.execute("""
+        SELECT c.relname, c.reltuples, c.relpages, a.attname, s.attname IS NOT NULL,
+               s.n_distinct, s.null_frac, s.avg_width
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+                           AND s.attname = a.attname AND NOT s.inherited
+        WHERE n.nspname = %s AND c.relname = ANY(%s)
+        ORDER BY c.relname, a.attname
+    """, (schema, list(TPCDS_PULLUP_COLUMNS)))
+    tables = {}
+    for table, reltuples, relpages, column, present, ndistinct, null_frac, avg_width in cur.fetchall():
+        if column in TPCDS_PULLUP_COLUMNS[table]:
+            stats = tables.setdefault(table, {"reltuples": reltuples, "relpages": relpages, "columns": {}})
+            stats["columns"][column] = {"visible": present, "n_distinct": ndistinct,
+                                        "null_frac": null_frac, "avg_width": avg_width}
+    for table, columns in TPCDS_PULLUP_COLUMNS.items():
+        if tables.get(table, {}).get("columns", {}).keys() != set(columns):
+            raise ValueError(f"{table}: missing columns required for q35 qualification")
+    return tables
+
+
+def plan_nodes(node, *, row_inputs_only=False):
+    yield node
+    for child in node.get("Plans", ()):
+        if not row_inputs_only or child.get("Parent Relationship") not in ("InitPlan", "SubPlan"):
+            yield from plan_nodes(child, row_inputs_only=row_inputs_only)
+
+
+def q35_inner_average(node):
+    def expression(text):
+        # The fixture uses plain identifiers. EXPLAIN may quote them.
+        return "".join(text.replace('"', "").split())
+
+    if node.get("Node Type") != "Aggregate":
+        return False
+    # InitPlans and SubPlans may scan either table without feeding rows to AVG.
+    inputs = list(plan_nodes(node, row_inputs_only=True))
+    scans = [child for child in inputs if child.get("Node Type") == "Foreign Scan"]
+    if sorted(scan.get("Relation Name", "") for scan in scans) != ["catalog_sales", "date_dim"]:
+        return False
+    sales, date = sorted(scans, key=lambda scan: scan["Relation Name"])
+    sales_alias = sales.get("Alias", "catalog_sales")
+    date_alias = date.get("Alias", "date_dim")
+    sales_key, date_key = f"{sales_alias}.cs_sold_date_sk", f"{date_alias}.d_date_sk"
+    equalities = {f"{sales_key}={date_key}", f"{date_key}={sales_key}"}
+    for join in inputs:
+        if join.get("Join Type") != "Inner":
+            continue
+        sides = {child["Parent Relationship"]: list(plan_nodes(child, row_inputs_only=True))
+                 for child in join.get("Plans", ()) if child.get("Parent Relationship") in ("Outer", "Inner")}
+        outer, inner = sides.get("Outer", ()), sides.get("Inner", ())
+        if (sales in outer and date in inner) or (sales in inner and date in outer):
+            if any(expression(join.get(key, "")).strip("()") in equalities
+                   for key in ("Hash Cond", "Merge Cond", "Join Filter")):
+                break
+    else:
+        return False
+    # VERBOSE prints the alias of the actual sales scan, even when the wrapper is pruned.
+    grouped_keys = [expression(key) for key in node.get("Group Key", ())]
+    return (grouped_keys in ([], [f"{sales_alias}.cs_item_sk"])
+            and any(f"avg({sales_alias}.cs_ext_discount_amt)" in expression(value)
+                    for value in node.get("Output", ())))
+
+
+def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin):
+    """Collect paired q35 observations. The caller holds the preflight transaction."""
+    def set_mode(mode):
+        cur.execute("SET LOCAL lakehouse.agg_pullup = %s", (mode,))
+        cur.execute("SELECT pg_backend_pid(), current_setting('lakehouse.agg_pullup')")
+        pid, observed_mode = cur.fetchone()
+        if observed_mode != mode or pid != record.setdefault("backend_pid", pid):
+            raise ValueError("backend or effective pullup mode changed during q35 qualification")
+
+    def record_plan(mode, arm, analyze=False):
+        options = "ANALYZE, TIMING OFF, " if analyze else ""
+        cur.execute(f"EXPLAIN ({options}COSTS, SETTINGS, VERBOSE, FORMAT JSON) " + query)
+        (plan,) = cur.fetchone()
+        arm["analyzed_plan" if analyze else "plan"] = plan
+        root = plan[0]["Plan"]
+        subplans = [node for node in plan_nodes(root) if node.get("Parent Relationship") == "SubPlan"]
+        grouped = [node for node in plan_nodes(root, row_inputs_only=True) if node.get("Group Key")
+                   and node.get("Partial Mode") != "Partial" and q35_inner_average(node)]
+        if mode == "on" and (len(grouped) != 1 or subplans):
+            raise ValueError("q35 pullup on: expected the grouped aggregate over both inputs without a SubPlan")
+        if mode == "off" and (grouped or len(subplans) != 1 or not q35_inner_average(subplans[0])):
+            raise ValueError("q35 pullup off: expected the correlated SubPlan over both inputs")
+
+    record.update(status="FAIL", arms={mode: {"samples": []} for mode in ("off", "on")},
+                  origin_counters="storage_operations" if capture_origin else "unavailable")
+    arms = record["arms"]
+    for mode, arm in arms.items():
+        set_mode(mode)
+        record_plan(mode, arm)
+
+    for index in range(-int(warmup), samples):
+        for mode in (("on", "off") if index % 2 else ("off", "on")):
+            arm = arms[mode]
+            set_mode(mode)
+            if capture_origin:
+                cur.execute("SELECT lakehouse.origin_stats_reset()")
+            sample = attempt(cur, query, expected)
+            if index < 0:
+                arm["warmup"] = sample
+            else:
+                arm["samples"].append(sample)
+            if sample["status"] != "PASS":
+                return
+            if capture_origin:
+                cur.execute("SELECT to_jsonb(s) FROM lakehouse.origin_stats() AS s")
+                (sample["origin"],) = cur.fetchone()
+
+    for mode, arm in arms.items():
+        set_mode(mode)
+        record_plan(mode, arm, analyze=True)
+    for arm in arms.values():
+        arm["summary"] = summarize_samples(arm["samples"])
+    record["status"] = "PASS"
+
+
 def run_pinned(connect, args, query_names, database_error):
     # Reserve a fresh destination even if loading the oracle or connecting fails.
     with Path(args.receipt).open("x") as output:
@@ -217,8 +352,33 @@ def write_receipt(connect, args, query_names, database_error, output):
                         "current_setting('max_parallel_workers_per_gather'), current_setting('jit')")
             keys = ["postgres", "lakehouse", "work_mem", "max_parallel_workers_per_gather", "jit"]
             receipt["observed_settings"] = dict(zip(keys, cur.fetchone()))
+            paired_pullup = tuple(query_names) == TPCDS_PULLUP_SET
+            if paired_pullup:
+                receipt["foreign_table_statistics"] = collect_pullup_statistics(cur, args.fixture_schema)
+                settings = ["lakehouse.cache_enabled", "lakehouse.cache_max_bytes",
+                            "lakehouse.read_window_growth", "lakehouse.read_coalescing",
+                            "lakehouse.parallel_small_ranges", "lakehouse.transport_pool",
+                            "lakehouse.file_open_concurrency", "lakehouse.file_open_server_limit",
+                            "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale",
+                            "lakehouse.plan_rows_max", "lakehouse.rowgroup_pruning",
+                            "lakehouse.read_profile", "lakehouse.telemetry",
+                            "lakehouse.cte_stats_hook", "lakehouse.q4_pivot",
+                            "from_collapse_limit", "join_collapse_limit", "plan_cache_mode",
+                            "hash_mem_multiplier", "effective_cache_size", "quote_all_identifiers"]
+                cur.execute("SELECT name, current_setting(name) FROM pg_settings "
+                            "WHERE name = ANY(%s) OR starts_with(name, 'enable_') "
+                            "OR starts_with(name, 'geqo')", (settings,))
+                receipt["observed_settings"].update(cur.fetchall())
+                cur.execute("SELECT to_regprocedure('lakehouse.origin_stats()') IS NOT NULL "
+                            "AND to_regprocedure('lakehouse.origin_stats_reset()') IS NOT NULL")
+                (capture_origin,) = cur.fetchone()
             for name in query_names:
                 record = receipt["queries"][name]
+                if paired_pullup:
+                    collect_pullup_samples(cur, queries[name], oracle["queries"][name],
+                                           args.samples, args.warmup, record,
+                                           capture_origin=capture_origin)
+                    continue
                 record["status"] = "FAIL"
                 if args.warmup:
                     record["warmup"] = attempt(cur, queries[name], oracle["queries"][name])
