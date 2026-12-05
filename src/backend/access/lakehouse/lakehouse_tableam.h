@@ -75,6 +75,14 @@ typedef struct LakehouseWriteEntry
 	 * code must not touch it.
 	 */
 	Oid			relid;
+
+	/*
+	 * The relation's name as it was when the transaction first wrote to it.
+	 * Messages raised at PRE_COMMIT name the relation with it: the catalog
+	 * cannot be read there for the name, and a number tells a user nothing.
+	 * Set on a fresh entry (dynahash does not zero HASH_ENTER memory).
+	 */
+	char	   *relname;
 	int			write_mode;		/* resolved: reloption wins over GUC (R2) */
 	WriteSession *ws;			/* FFI write session; NULL until 1st insert */
 	MemoryContext mcxt;			/* all entry allocations live here */

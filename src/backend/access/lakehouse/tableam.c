@@ -1896,6 +1896,9 @@ get_write_entry(Relation rel)
 			entry->tupdesc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 			entry->natts = entry->tupdesc->natts;
 
+			/* read at PRE_COMMIT, when the catalog cannot be */
+			entry->relname = pstrdup(RelationGetRelationName(rel));
+
 			/*
 			 * re-copy the identity strings into the txn mcxt (decode helpers
 			 * pstrdup into the caller's context)
@@ -5579,8 +5582,8 @@ lakehouse_remote_table_exists(LakehouseWriteEntry *entry)
 	if (rc < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_EXCEPTION),
-				 errmsg("lakehouse: could not reach the catalog to check the table of relation %u: %s",
-						(unsigned) entry->relid,
+				 errmsg("lakehouse: could not reach the catalog to check the table of relation \"%s\": %s",
+						entry->relname,
 						errbuf[0] ? errbuf : "unknown error")));
 	return rc == 1;
 }
