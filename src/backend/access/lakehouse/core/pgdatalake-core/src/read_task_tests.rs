@@ -561,6 +561,18 @@ fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
     objects
 }
 
+/// Footer slots are admitted from a pool the whole process shares, eight of
+/// them, and a wave takes one per file ahead. Two wave tests running at once
+/// can starve each other, and a starved wave reads its footer again, so the
+/// tests that count a wave's requests take turns.
+static WAVE_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn wave_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    WAVE_TEST_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> VisibleBatchStream {
     let plan = fixture
         .published_table()
@@ -583,6 +595,7 @@ fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> Visible
 /// with its two footer ranges and, unless the manifest's length is trusted
 /// (spec 23 §5), one HEAD before them. The rows are the same either way.
 fn check_file_open_wave(skip_file_head: bool) {
+    let _turn = wave_test_turn();
     let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
@@ -649,6 +662,7 @@ fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
 
 #[test]
 fn file_open_wave_defers_denial_and_releases_cancelled_lookahead() {
+    let _turn = wave_test_turn();
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::DenyRange(LOOKAHEAD));
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
     assert!(stream.next_batch().unwrap().is_some());
@@ -830,6 +844,7 @@ fn overstated_last_objects() -> BTreeMap<&'static str, Vec<u8>> {
 /// HEAD, no row of it is returned, and the files before it returned theirs.
 #[test]
 fn a_wave_leaves_a_mismatched_file_to_the_open_that_raises() {
+    let _turn = wave_test_turn();
     let _forced = crate::read_parallel::test_skip_file_head(true);
     let fixture = SignedFixture::new(overstated_last_objects(), ProviderResponse::Available);
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
@@ -2070,6 +2085,7 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
 #[test]
 fn shared_scan_handle_serves_the_footer_lookahead_wave() {
     use crate::reuse::scope::{self, ReuseScope};
+    let _turn = wave_test_turn();
     // The statement scope is the subject and the counts include the length
     // probe, so the manifest-length open, the default (spec 23 §5), is off.
     let _head = crate::read_parallel::test_skip_file_head(false);
