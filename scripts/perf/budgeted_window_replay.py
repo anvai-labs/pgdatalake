@@ -22,6 +22,7 @@ from signed_scan_fixture import (
     admission,
     catalog,
     col_type,
+    disable_group_ranges,
     options,
     set_guc,
     wire,
@@ -233,6 +234,7 @@ def run(args, origins, evidence):
           SET lakehouse.cache_enabled=off; SET lakehouse.read_coalescing=off;
           SET lakehouse.file_open_concurrency=1; SET lakehouse.join_key_pruning=off;
           SET lakehouse.parallel_small_ranges=off; SET statement_timeout='480s'""")
+        result["group_range_settings"] = disable_group_ranges(cur)
         setup_table(cur, args, origins, catalog_url, object_url, evidence)
         for mode in ("auto", "budgeted"):
             result["first"].append(measure(cur, origins, mode, first))

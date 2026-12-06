@@ -62,11 +62,15 @@ class CheckQ9RangesTest(unittest.TestCase):
         _, oracle["queries"]["query9"]["sha256"] = result_digest(rows)
         conn = MagicMock(closed=False)
         cur = conn.cursor.return_value.__enter__.return_value
-        cur.fetchone.side_effect = [(42, "20devel", "reader")] + [(9, 100)] * 6
+        cur.fetchone.side_effect = [(42, "20devel", "reader"), ("0",), ("10000",)] + [(9, 100)] * 6
         cur.fetchall.side_effect = [[(name,) for name in GATES], list(COLUMN_TYPES.items())] + [rows] * 6
         connect = MagicMock(return_value=conn)
         database, samples = run_samples(connect, "q9_fixture", oracle, QUERY.read_text(), 10)
         self.assertEqual(database["backend_pid"], 42)
+        self.assertEqual(database["group_range_settings"], {
+            "lakehouse.parquet_range_gap_bytes": "0",
+            "lakehouse.parquet_whole_group_threshold_bps": "10000",
+        })
         self.assertEqual([(s["cache"], s["arm"]) for s in samples],
                          [(cache, arm) for cache in ("off", "on") for arm in ARMS])
         self.assertTrue(all(s["range_gets"] == 9 for s in samples))
@@ -95,13 +99,25 @@ class CheckQ9RangesTest(unittest.TestCase):
             with self.subTest(error=error):
                 conn = MagicMock(closed=False)
                 cur = conn.cursor.return_value.__enter__.return_value
-                cur.fetchone.side_effect = [(42, "20devel", "reader")]
+                cur.fetchone.side_effect = [(42, "20devel", "reader"), (None,), (None,)]
                 cur.fetchall.side_effect = [[(name,) for name in GATES], types, rows]
                 with self.assertRaisesRegex(ValueError, error):
                     run_samples(lambda: conn, "q9_fixture", fixture_oracle(), QUERY.read_text(), 10)
                 self.assertLessEqual(sum(c.args == (QUERY.read_text(),)
                                          for c in cur.execute.call_args_list), 1)
                 conn.rollback.assert_called_once_with()
+
+    @patch("check_q9_ranges.preflight")
+    def test_active_gap_refuses_legacy_geometry_before_any_query(self, preflight):
+        conn = MagicMock(closed=False)
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [(42, "20devel", "reader"), ("16384",)]
+        cur.fetchall.side_effect = [[(name,) for name in GATES], list(COLUMN_TYPES.items())]
+        query = QUERY.read_text()
+        with self.assertRaisesRegex(ValueError, "parquet_range_gap_bytes=0"):
+            run_samples(lambda: conn, "q9_fixture", fixture_oracle(), query, 10)
+        self.assertNotIn((query,), [call.args for call in cur.execute.call_args_list])
+        conn.rollback.assert_called_once_with()
 
     def test_banked_checks_use_logical_range_counts_and_bytes(self):
         banked = json.loads(BANKED_RECEIPT.read_text())

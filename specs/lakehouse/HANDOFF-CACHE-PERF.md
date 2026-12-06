@@ -20,7 +20,7 @@ the decoder and one row group after projection and pruning. A footer
 extent by itself cannot justify reading a page a LIMIT or predicate
 would skip. If the existing synchronous decoder exposes only one
 request, keep exact reads and test an internal demand-set adapter.
-The owner confirmed a default-off GUC and internal Rust byte planning.
+The initial experiment used a default-off GUC and internal Rust byte planning.
 
 Work through three cases in the design note and test them in order.
 
@@ -191,9 +191,10 @@ A remote or TLS profile needs a separate performance receipt.
 - Red tests cover half-open interval merging, true adjacency, limits and
   budget, separate scopes/groups, LIMIT, same-window consumers and a held
   body. Then run stock and fork exact-pin smokes.
-- `lakehouse.read_coalescing` defaults off. The first FDW adapter admits
-  one group of at most 1,024 rows and a zero-gap compressed union of at
-  most 64 KiB. Positive gap and larger-window tests use separate budgets.
+- The initial FDW adapter defaulted `lakehouse.read_coalescing` off and
+  admitted one group of at most 1,024 rows with a zero-gap compressed union
+  of at most 64 KiB. See the [current reader defaults](modules/02e-read-window-policy.md#deterministic-auto-mode)
+  for later changes to coalescing and gap admission.
 - Local stock and fork compared identical pinned two-column SQL with
   both cache settings. Four range GETs became three at 392 bytes with
   unchanged exact row pairs and byte coverage. The gate still needs

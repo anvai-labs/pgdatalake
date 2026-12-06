@@ -24,6 +24,10 @@ COLUMN_TYPES = {
 ARMS = {"baseline": ("off", "off"), "coalescing": ("on", "off"), "growth": ("off", "on")}
 CACHE_MODES = ("off", "on")
 GATES = {"lakehouse.cache_enabled", "lakehouse.read_coalescing", "lakehouse.read_window_growth"}
+REQUIRED_GROUP_RANGE_SETTINGS = {
+    "lakehouse.parquet_range_gap_bytes": "0",
+    "lakehouse.parquet_whole_group_threshold_bps": "10000",
+}
 
 
 def load_oracle(path):
@@ -94,6 +98,14 @@ def run_samples(connect, schema, oracle, query, timeout):
             if {name for (name,) in cur.fetchall()} != GATES:
                 raise ValueError("installed package does not expose all three reader settings")
             verify_column_types(cur, schema)
+            group_range_settings = {}
+            for name, expected in REQUIRED_GROUP_RANGE_SETTINGS.items():
+                cur.execute("SELECT current_setting(%s, true)", (name,))
+                value, = cur.fetchone()
+                if value is not None and value != expected:
+                    raise ValueError(f"q9 baseline requires {name}={expected}. Observed {value}. "
+                                     "Configure the fixture before connecting.")
+                group_range_settings[name] = value
             cur.execute("""
                 SET LOCAL work_mem = '4MB';
                 SET LOCAL jit = off;
@@ -124,7 +136,8 @@ def run_samples(connect, schema, oracle, query, timeout):
         finally:
             if not conn.closed:
                 conn.rollback()
-    return {"backend_pid": pid, "postgres": postgres, "lakehouse": lakehouse}, samples
+    return {"backend_pid": pid, "postgres": postgres, "lakehouse": lakehouse,
+            "group_range_settings": group_range_settings}, samples
 
 
 def banked_counts(oracle):
@@ -162,7 +175,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Connect using libpq environment settings. The v1 pinned_receipt oracle must cover only "
         "query9, reason and store_sales. Use an independent numeric reference and omit credentials. "
-        "The fork must expose lakehouse.origin_stats and lakehouse.origin_stats_reset."))
+        "The fork must expose lakehouse.origin_stats and lakehouse.origin_stats_reset. "
+        "When supported, configure the fixture for gap zero and whole-group threshold 10000."))
     parser.add_argument("--fixture-schema", required=True, help="schema of the pre-enrolled foreign tables")
     parser.add_argument("--oracle", required=True, type=Path, help="q9-only pinned oracle JSON")
     parser.add_argument("--package-sha256", required=True, help="64-digit digest of the package under test")
@@ -180,6 +194,7 @@ def main():
 
     receipt = {"status": "FAIL", "package_sha256": args.package_sha256, "configuration": args.configuration,
                "fixture_schema": args.fixture_schema, "timeout_seconds": args.timeout,
+               "required_group_range_settings": REQUIRED_GROUP_RANGE_SETTINGS,
                "metric": "successful logical origin range reads and payload bytes, including metadata"}
     try:
         oracle, query = load_oracle(args.oracle)

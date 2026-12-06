@@ -4,7 +4,7 @@ import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from read_window_rollout import (
     MODES,
@@ -14,10 +14,26 @@ from read_window_rollout import (
     planned_catalog_routes,
     summarize,
 )
-from signed_scan_fixture import RecordedOrigins
+from signed_scan_fixture import RecordedOrigins, disable_group_ranges
 
 
 class ReadWindowRolloutTest(unittest.TestCase):
+    def test_group_controls_only_sets_registered_gucs(self):
+        gap = "lakehouse.parquet_range_gap_bytes"
+        threshold = "lakehouse.parquet_whole_group_threshold_bps"
+        settings = {gap: "0", threshold: "10000"}
+        for names in ((), (gap,), (gap, threshold)):
+            with self.subTest(names=names):
+                cursor = Mock()
+                cursor.fetchall.return_value = [(name,) for name in names]
+                with patch("signed_scan_fixture.set_guc") as set_control:
+                    result = disable_group_ranges(cursor)
+                self.assertEqual(cursor.execute.call_args_list[0], call("SELECT lakehouse.version()"))
+                self.assertEqual(set_control.call_args_list,
+                                 [call(cursor, name, settings[name]) for name in names])
+                self.assertEqual(result, {name: value if name in names else None
+                                          for name, value in settings.items()})
+
     def test_drain_finishes_inflight_body_before_counting_and_fences_late_work(self):
         entered, release = Event(), Event()
 
