@@ -1133,6 +1133,43 @@ def probe_byte_cap(backend, origin, objects, relation, tag, store):
     return found
 
 
+def probe_cache_off(backend, origin, objects, relation, store):
+    """The store does not depend on `lakehouse.cache_enabled` (spec 23 §6).
+    With the statement scope on, a statement's three scans of one table
+    share one observation and one handle. With the cache on the first scan's
+    validated reads are kept under that handle, and the scans after it plan
+    from them without a request: three probes, one per object. With the
+    cache off nothing is kept under the handle, so the second and the third
+    scan ask about the manifest list and the manifest again, each answered
+    304: seven probes. Every read still reaches the provider, and the rows
+    and the catalog walk are the statement's either way."""
+    statement = ("SELECT count(*) FROM {t} a JOIN {t} b ON a.id = b.id "
+                 "JOIN {t} c ON b.id = c.id").format(t=relation)
+
+    def run(cache, probes):
+        backend.must(f"SET lakehouse.cache_enabled = '{cache}';")
+        sample = measure_in(backend, origin, objects, store, statement, VALIDATES)
+        assert sample["output"] == "200", sample["output"]
+        check_ledgers(sample)
+        requests = sample["requests"]
+        asked = {kind: requests[VALIDATE[kind]] for kind in METADATA}
+        assert asked == probes, (cache, asked, probes)
+        assert sum(requests[kind] for kind in METADATA) == 0, (cache, "nothing fetched whole")
+        stats = sample["product"]["request_stats"]
+        assert (stats["catalog_config_gets"], stats["catalog_load_table_gets"]) == (1, 1), stats
+        assert (stats["validate_gets"], stats["validated_reuses"], stats["invalidated_discards"],
+                stats["auth_failures"]) == (sum(probes.values()), sum(probes.values()), 0, 0), stats
+        print(json.dumps({"case": "store-cache-off", "cache": cache, "requests": requests}),
+              flush=True)
+        return requests
+
+    three = {"metadata_whole": 1, "manifest_list": 1, "manifest": 1}
+    found = {"cache_on": run("on", three)}
+    found["cache_off"] = run("off", {"metadata_whole": 1, "manifest_list": 3, "manifest": 3})
+    found["cache_on_again"] = run("on", three)
+    return found
+
+
 def probe_validation(backend, origin, objects, relation, tag, store):
     """The validator's contract on one table's manifest list (spec 23 §6; the
     denial tests of spec 21 §6.3), one statement each, all in validate mode.
@@ -1429,6 +1466,8 @@ def run_probes(backend, origin, objects, tag, samples, arm, store):
     if arm != "paired":
         found.update(probe_way_back(backend, origin, objects, f"{tag}_fdw_small", arm, store))
     if arm == VALIDATES:
+        found["w14_the_store_without_the_block_cache"] = probe_cache_off(
+            backend, origin, objects, f"{tag}_fdw_small", store)
         found["w13_the_byte_cap_reaches_the_store"] = probe_byte_cap(
             backend, origin, objects, f"{tag}_fdw_small", tag, store)
         found["w12_the_validators_contract"] = probe_validation(

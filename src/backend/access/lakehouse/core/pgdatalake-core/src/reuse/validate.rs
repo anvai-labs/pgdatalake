@@ -52,6 +52,9 @@ pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, 
 }
 
 fn validated(io: &StorageIo, authority: &Authority, key: &str) -> Result<Vec<u8>, StorageError> {
+    // The store does not depend on the cache: with the cache off nothing is
+    // kept under the handle, and every read of a stored object is its own
+    // probe.
     if !cache::enabled() {
         return fetch(io, authority, key).map(|(bytes, _)| bytes);
     }

@@ -506,6 +506,17 @@ handle, and sees the first walk's snapshot. The next statement's first read
 asks again. With the setting off the same second walk fetches, and sees
 what the provider serves now.
 
+**The store is independent of `lakehouse.cache_enabled`.** With the cache
+off nothing is kept under the handle, so every read of a stored object is
+its own probe. Under the statement scope the scans after the first of one
+table plan from the shared observation and read its manifest list and
+manifest again: three scans of a one-manifest table make seven probes where
+the cache on makes three (one per object, and two more per later scan),
+each answered 304 and each still reaching the provider. The rows and the
+catalog walk are the statement's either way. The block cache's own reads
+answer to spec 15 §6.2: with the cache off each scan reads its file's
+footer and data itself.
+
 **Every answer to the probe.**
 
 | The probe's answer | The read | The entry | Counted as |
@@ -591,6 +602,9 @@ against a model of the store (a held object is probed, an unheld one
 fetched whole, an unqualified one fetched whole and never probed, the cap
 applied as the store applies it):
 
+- `w14_the_store_without_the_block_cache`: with `lakehouse.cache_enabled`
+  off a statement's three scans of one table make seven probes and with it
+  on three, the rows and the catalog walk the same.
 - `w13_the_byte_cap_reaches_the_store`: `lakehouse.reuse_max_bytes` set to
   0 makes the next statement three whole fetches and no probe; `RESET`
   makes the statement after the next probe again; the same setting inside
