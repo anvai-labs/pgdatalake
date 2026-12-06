@@ -39,7 +39,7 @@ fn column_bounds(
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     use arrow::array::{
         Array as _, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
-        Time64MicrosecondArray,
+        Time64MicrosecondArray, TimestampMicrosecondArray,
     };
     use std::cmp::Ordering;
     macro_rules! prim_minmax {
@@ -106,8 +106,17 @@ fn column_bounds(
     }
     match ty {
         IcebergType::Int => prim_minmax!(Int32Array, i32, |v: i32| v.to_le_bytes().to_vec()),
-        IcebergType::Long | IcebergType::Timestamp | IcebergType::Timestamptz => {
-            prim_minmax!(Int64Array, i64, |v: i64| v.to_le_bytes().to_vec())
+        IcebergType::Long => prim_minmax!(Int64Array, i64, |v: i64| v.to_le_bytes().to_vec()),
+        // Timestamps are their own arrow primitive (TimestampMicrosecondArray,
+        // tz-aware or not), NOT an Int64Array: the arm this replaced lumped
+        // all three types into one Int64Array downcast, which returned None
+        // for every timestamp column, so neither type ever got bounds and
+        // was never file-pruned (#153). The Iceberg bound is the same LE i64
+        // micros the reader's decode_bound already expects for both.
+        IcebergType::Timestamp | IcebergType::Timestamptz => {
+            prim_minmax!(TimestampMicrosecondArray, i64, |v: i64| v
+                .to_le_bytes()
+                .to_vec())
         }
         IcebergType::Date => prim_minmax!(Date32Array, i32, |v: i32| v.to_le_bytes().to_vec()),
         IcebergType::Time => prim_minmax!(Time64MicrosecondArray, i64, |v: i64| v
@@ -1489,24 +1498,44 @@ mod tests {
                 ty: IT::String,
                 field_id: Some(3),
             },
+            // #153: both timestamp types used to leave this map without bounds
+            WriteColumn {
+                name: "ts".into(),
+                ty: IT::Timestamp,
+                field_id: Some(4),
+            },
+            WriteColumn {
+                name: "tstz".into(),
+                ty: IT::Timestamptz,
+                field_id: Some(5),
+            },
         ])
         .unwrap();
+        let t0 = 1_700_000_000_000_000i64;
+        let t1 = 1_600_000_000_000_000i64;
+        let t2 = 1_800_000_000_000_000i64;
         w.push(&[
             CellValue::Int64(10),
             CellValue::Null,
             CellValue::Str("zebra".into()),
+            CellValue::TimestampMicros(t0),
+            CellValue::TimestampMicros(t0),
         ])
         .unwrap();
         w.push(&[
             CellValue::Int64(2),
             CellValue::Float64(1.5),
             CellValue::Str("apple".into()),
+            CellValue::TimestampMicros(t1),
+            CellValue::Null,
         ])
         .unwrap();
         w.push(&[
             CellValue::Int64(7),
             CellValue::Float64(9.25),
             CellValue::Str("mango".into()),
+            CellValue::TimestampMicros(t2),
+            CellValue::TimestampMicros(t2),
         ])
         .unwrap();
 
@@ -1530,10 +1559,54 @@ mod tests {
         assert_eq!(wf.lower_bounds[&3], b"apple".to_vec());
         assert_eq!(wf.upper_bounds[&3], b"zebra".to_vec());
 
+        // #153: LE i64 unix micros for both timestamp types; the timestamptz
+        // NULL (row 1) is excluded from the bounds and counted
+        assert_eq!(wf.lower_bounds[&4], t1.to_le_bytes().to_vec());
+        assert_eq!(wf.upper_bounds[&4], t2.to_le_bytes().to_vec());
+        assert_eq!(wf.null_value_counts[&4], 0);
+        assert_eq!(wf.lower_bounds[&5], t0.to_le_bytes().to_vec());
+        assert_eq!(wf.upper_bounds[&5], t2.to_le_bytes().to_vec());
+        assert_eq!(wf.null_value_counts[&5], 1);
+
         // column_sizes present for every field and positive (footer-derived)
-        for id in [1i64, 2, 3] {
+        for id in [1i64, 2, 3, 4, 5] {
             assert!(*wf.column_sizes.get(&id).unwrap_or(&0) > 0, "col {id} size");
         }
+    }
+
+    /// #153: `column_bounds` must read a timestamp array whatever its arrow
+    /// timezone — tz-aware (timestamptz) and tz-less (timestamp) are the same
+    /// primitive — and must keep returning None for an all-null column.
+    #[test]
+    fn column_bounds_read_both_timestamp_zones() {
+        use crate::catalog::metadata::IcebergType as IT;
+        let aware: Arc<dyn arrow::array::Array> = Arc::new(
+            arrow::array::TimestampMicrosecondArray::from(vec![Some(5i64), None, Some(-3)])
+                .with_timezone_utc(),
+        );
+        let naive: Arc<dyn arrow::array::Array> =
+            Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                Some(9i64),
+                Some(1),
+            ]));
+        let all_null: Arc<dyn arrow::array::Array> =
+            Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                None, None,
+            ]));
+        let le = |v: i64| v.to_le_bytes().to_vec();
+        assert_eq!(
+            column_bounds(&IT::Timestamptz, &aware),
+            Some((le(-3), le(5)))
+        );
+        assert_eq!(column_bounds(&IT::Timestamp, &naive), Some((le(1), le(9))));
+        // a tz-less array under a timestamptz type still bounds (the type
+        // decides the encoding, the array only carries the values)
+        assert_eq!(
+            column_bounds(&IT::Timestamptz, &naive),
+            Some((le(1), le(9)))
+        );
+        assert_eq!(column_bounds(&IT::Timestamp, &all_null), None);
+        assert_eq!(column_bounds(&IT::Timestamptz, &all_null), None);
     }
 
     /// Nulls excluded from bounds, all-null columns omit bounds entirely,
