@@ -168,7 +168,8 @@ carries its decision. A scan trusts only a length the catalog's manifest
 declares and the store's response confirms; a differing length is an error,
 no HEAD follows it, and the mismatched file has cost at most two footer
 reads (spec 23 §5).
-With the reuse setting off nothing is shared.
+The reuse setting is on by default since 2026-12-06 (spec 23 §9); with it
+off nothing is shared.
 
 The scope serves only its statement, and only while that statement runs: it
 ends with the statement, including one that failed inside a savepoint, so no

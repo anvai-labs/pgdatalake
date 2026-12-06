@@ -72,7 +72,10 @@ def measure(bindir, module, directory, engine_revision):
                 OPTIONS (table 'ns.events', snapshot_id '{table["snapshot_id"]}');
         """)
         def run(width, query):
-            return sql(f"SET lakehouse.cache_enabled=off; SET lakehouse.file_open_concurrency={width}; {query}")
+            # A HEAD per data file is this benchmark's request observable, so
+            # the manifest-length open (on by default, spec 23 §5) is set off.
+            return sql(f"SET lakehouse.cache_enabled=off; SET lakehouse.skip_file_head=off; "
+                       f"SET lakehouse.file_open_concurrency={width}; {query}")
 
         aggregate = "SELECT json_agg(score ORDER BY score) FROM events"
         for width in (1, 4):

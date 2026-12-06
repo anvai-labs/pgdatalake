@@ -1,10 +1,11 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
 Status: PROPOSED v1 (2026-12-05). Slices 0 (§2, measure), 1 (§4, statement
-scope) and 2 (§5, manifest-length open) are implemented. Slice 3 (§6) is
-planned and lands behind a GUC that defaults to today's behavior. Slices 1
-and 2 amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3
-amends spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
+scope) and 2 (§5, manifest-length open) are implemented, and their two
+settings are on by default since 2026-12-06 (§9). Slice 3 (§6) is planned
+and lands behind a GUC that defaults to today's behavior. Slices 1 and 2
+amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
+spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
 RULES §10; every claim below names where it was observed.
 
 ## 1. Problem
@@ -126,6 +127,8 @@ reaches the provider and receives its access decision), I2 (reuse never
 alters plans, rows or results; digests are identical across settings), I3
 (every performance claim carries the counters and the paired protocol) and
 I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
+The two settings of slices 1 and 2 left that default by the owner's decision
+(§9); I4 binds every later setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -144,8 +147,8 @@ Three rules make the reuse tiers satisfy them:
 
 ## 4. Slice 1 — statement scope (implemented)
 
-GUC `lakehouse.reuse_scope`: `off` (default) or `statement`. It is read
-when a statement starts; a statement that started with it off never shares,
+GUC `lakehouse.reuse_scope`: `off` or `statement`, `statement` by default
+since 2026-12-06 (§9). It is read when a statement starts; a statement that started with it off never shares,
 whatever a function does to the setting meanwhile.
 
 **What a statement shares.** With the setting on, all scans of one table
@@ -278,8 +281,8 @@ What this establishes:
 
 ## 5. Slice 2 — manifest-length open (implemented)
 
-GUC `lakehouse.skip_file_head`, bool, default `off`, `PGC_USERSET`. It is
-read once per scan, when the scan's plan is prepared, so every file that
+GUC `lakehouse.skip_file_head`, bool, `PGC_USERSET`, `on` by default since
+2026-12-06 (§9). It is read once per scan, when the scan's plan is prepared, so every file that
 scan opens, its delete files included, is opened the same way. With the
 setting off every request sequence is exactly what it was.
 
@@ -454,3 +457,77 @@ observation under REPEATABLE READ.
 - Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
   measured on the commit of an identical patch before the branch's last rebase
 - Slice 3: pending.
+- The defaults (§9): [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
+  the off arm set explicitly against the defaults
+
+## 9. The defaults (2026-12-06)
+
+`lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
+in a session that sets neither. The owner decided this on the evidence
+below. A session that wants the earlier behavior sets one or both off, and
+`RESET` returns to the default.
+
+The Rust core starts in the same defaults, because the host's assign hooks
+run only when a session sets a setting: a backend that never runs `SET`
+shares and sends no HEAD. Two Rust tests pin that on a thread that never ran
+a setting, and the smoke's `default` arm, which sets nothing, is held to the
+`on` arm's shape.
+
+What the decision rests on:
+
+1. **Every request costs.** A GET or a HEAD is a billed request, and the
+   measured pipeline latency was 14 to 26 ms per request on loopback and on
+   the LAN alike, wall time following request count in every placement (spec
+   21 §14.4).
+2. **Repeated scans are common and expensive.** The q9 execution opened its
+   fact table ten times in one statement and issued 16 catalog GETs, 16
+   metadata ranges, 47 whole-object GETs and 81 HEADs (spec 21 §5.2): 160
+   metadata requests against 513 data ranges once window growth is on. The
+   SF10 guarded q9 has 56 files and 112 footer reads, two opens per file
+   (spec 21 §3).
+3. **Neither setting adds a request**, unlike window growth, which stayed
+   opt-in after a q4-class regression (spec 21 §16.3). A statement that
+   shares nothing issues what it did.
+4. **The receipts.** Paired in one backend, 7 pairs, 10 ms emulated per
+   request, FDW face (the managed face within a few milliseconds):
+   [statement scope](modules/fixtures/reader-reuse-scope-paired.json),
+   [manifest-length open](modules/fixtures/reader-reuse-length-paired.json)
+   and the table in §5. Against both settings off, the defaults issue
+   9 → 8, 27 → 8, 54 → 42, 27 → 16 and 18 → 16 requests on the five
+   workloads: 31% fewer on average, unweighted.
+
+[Paired receipt](modules/fixtures/reader-reuse-defaults-paired.json) on the
+commit that changed the defaults, 2026-12-06: the off arm with both
+settings set off, the on arm with the shape the defaults produce, as the
+`default` arm asserts. FDW face; the managed face's medians are within
+8 ms.
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 117.7 (107.4–123.5) | 103.6 (96.8–112.0) |
+| W2 three scans of one table | 27 | 8 | 348.7 (330.1–355.5) | 106.9 (98.7–112.3) |
+| W3 twelve-file scan, one scan | 54 | 42 | 693.8 (676.9–705.5) | 535.1 (519.1–546.3) |
+| W8 function and two subqueries | 27 | 16 | 347.0 (339.2–364.0) | 205.7 (197.3–210.6) |
+| W9 two warehouses, two scans | 18 | 16 | 225.8 (220.6–237.3) | 206.0 (197.9–221.2) |
+
+An unweighted average of the five: 31% fewer requests, 31% less time at
+10 ms per request. Latency under an emulated delay is fixture class and
+is not a provider claim.
+
+What it does not rest on: a paired run of the new defaults on the SF10
+data. That server was out of reach when the decision was taken. A local run
+on an SF10-guarded-q9 shape, 56 small files read twice in one statement,
+gave 462 → 175 requests; it is fixture class, since small files make
+metadata a large share. On a scan whose data ranges dominate, the saving is
+bounded by the metadata share of its requests: 24% of q9's GETs with window
+growth on, 3% with it off. The SF10 paired run remains to be taken.
+
+What changes for a session that sets neither: every scan of a table inside
+one statement observes one snapshot (§4), and a file whose stored length
+differs from its manifest's is an error where it was read after a HEAD (§5).
+
+Tests whose subject is not the reuse settings set them off where they
+assert the earlier request sequence, so that each keeps testing what it was
+written for; `origin-stats-check.py` also has a block for the defaults,
+against the fixture servers. The smoke sets every reuse setting explicitly
+in every arm but `default`.
