@@ -19,8 +19,11 @@ const LOOKAHEAD_GRACE: Duration = Duration::from_millis(25);
 
 /// Whether a scan trusts the manifest's `file_size_in_bytes` (spec 23 §5):
 /// its Parquet opens then send no HEAD. Set by `lakehouse.skip_file_head`
-/// and read once, when a scan's plan is prepared.
-static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(false);
+/// and read once, when a scan's plan is prepared. The initial value is the
+/// GUC's default, `on` (spec 23 §9): the host's assign hook runs when a
+/// session sets the setting, so a reader of the core that ran none must
+/// start in the default all the same.
+static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn set_skip_file_head(enabled: bool) {
     SKIP_FILE_HEAD.store(enabled, Relaxed);

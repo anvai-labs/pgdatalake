@@ -496,10 +496,10 @@ read-ahead window in either mode.
 
 Reuse a client within an authorized execution when the provider and object
 scope match. The unbound read path does so behind `lakehouse.reuse_scope`
-(2026-12-05, [spec 23](23-reader-reuse.md)): scans of one table inside one
-statement share one observation and one storage handle. Behind
-`lakehouse.skip_file_head` ([spec 23](23-reader-reuse.md) §5) a Parquet open
-sends no HEAD: the manifest's length places the footer and the first range's
+(2026-12-05, on by default since 2026-12-06, [spec 23](23-reader-reuse.md)
+§4 and §9): scans of one table inside one statement share one observation and
+one storage handle. Behind `lakehouse.skip_file_head`, also on by default
+([spec 23](23-reader-reuse.md) §5 and §9), a Parquet open sends no HEAD: the manifest's length places the footer and the first range's
 response must confirm it. Cross-execution or disk reuse requires an independently
 approved authorization epoch, invalidation on provider policy changes,
 object identity or version, and a verified retention window. Measure live

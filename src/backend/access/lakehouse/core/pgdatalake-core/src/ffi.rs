@@ -3378,6 +3378,10 @@ mod tests {
     fn ffi_scan_roundtrip_with_mock_catalog() {
         use apache_avro::types::{Record, Value};
         use apache_avro::{Schema as AvroSchema, Writer};
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let dir = tempfile::tempdir().unwrap();
         crate::storage::test_allow_local_stores();
@@ -4847,6 +4851,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         // One group spans two decoder batches. Its bounds include 20, but
         // the predicate matches only the two values in the second batch.
@@ -4918,6 +4926,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let fields = r#"
             {"id": 1, "name": "b", "required": false, "type": "boolean"},
@@ -5067,6 +5079,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let fields = r#"{"id": 1, "name": "id", "required": false, "type": "long"}"#;
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -5157,6 +5173,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let fields = r#"{"id": 1, "name": "s", "required": false, "type": "string"}"#;
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -5840,6 +5860,10 @@ mod tests {
         use crate::reuse::scope::{self, ReuseScope};
         use crate::reuse::test_origin::{table_objects, Origin, DATA, METADATA, WALK};
         use tiny_http::Method;
+        // The statement scope is the subject and the counts include the length
+        // probe, so the manifest-length open, the default (spec 23 §5), is off.
+        let _head = crate::read_parallel::test_skip_file_head(false);
+
         let origin = Origin::start(table_objects(), METADATA);
         let text = |value: &str| CString::new(value).unwrap();
         let (endpoint, warehouse, namespace, table) = (
