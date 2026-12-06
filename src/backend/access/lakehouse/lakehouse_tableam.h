@@ -75,6 +75,22 @@ typedef struct LakehouseWriteEntry
 	 * code must not touch it.
 	 */
 	Oid			relid;
+
+	/*
+	 * The relation's name as it was in the statement that created this entry,
+	 * whichever statement that was: a write, a TRUNCATE,
+	 * lakehouse.create_remote, or a publish (lakehouse.publish_staged,
+	 * lakehouse.publish_table or the publisher). The truncate guard's message
+	 * names the relation with it, since a number tells a user nothing. The
+	 * guard raises its message at PRE_COMMIT and keeps this name instead of
+	 * looking it up in pg_class there, so that naming the relation reads no
+	 * catalog: a lookup that missed the cache would take a fresh catalog
+	 * snapshot, under REPEATABLE READ a later one than the transaction's own.
+	 * Set when the entry is created (dynahash does not zero HASH_ENTER
+	 * memory) and never refreshed, so a rename inside the transaction shows
+	 * in the message as the earlier name.
+	 */
+	char	   *relname;
 	int			write_mode;		/* resolved: reloption wins over GUC (R2) */
 	WriteSession *ws;			/* FFI write session; NULL until 1st insert */
 	MemoryContext mcxt;			/* all entry allocations live here */
