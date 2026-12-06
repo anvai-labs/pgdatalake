@@ -166,27 +166,30 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   2026-11-21: an earlier text said the repository had pull requests
   disabled and merged by a local squash.)*
 - **A CLEAN verdict outlives a rebase that changes no patch (amended
-  2026-12-06, by the owner's decision).** A verdict is given to a change,
-  not to a commit hash. When a reviewed branch is rebased onto
-  `lakehouse-dev`, run `git range-diff <old-base>..<old-head>
-  <new-base>..<new-head>`, with `<old-head>` the head the CLEAN verdict
-  named, however many rebases have followed. The verdict carries only when
-  both sides list the same number of patches and every pair is marked `=`:
-  no `!`, no `<` (a commit dropped or squashed away) and no `>` (a commit
-  added or split out). A `=` pair prints nothing beneath its line. A `!`
-  whose only differences sit under `## Commit message ##` changes no patch
-  and carries as well. Anything else gets a review, under this gate, of
-  every patch not marked `=`, and the verdict then covers the `=` patches
-  and nothing else. A NOT CLEAN verdict never carries: its findings stay
-  open, and once they are addressed the gate above applies again in full.
-  **CI does not carry.** `datalake-ci` must be green on the rebased head
-  (the `pull_request` run, or a dispatch when there is no PR), because that
-  is the first tree holding the change and the new base together, and a
-  clean apply proves only that git could re-drop the same lines onto the
-  new text: one change can alter a default, a function's signature or a
-  spec passage that another change relies on without touching the same
-  lines (on 2026-12-06 two merges, #169 and #184, each changed the defaults
-  of two settings under branches that were open on the same base).
+  2026-12-06, by the owner's decision: a rebase that changes nothing gives
+  a reviewer nothing to exercise).** A verdict is given to a change, not
+  to a commit hash. When the head a CLEAN verdict named is no longer the
+  branch's head, compare the two before the merge. With `<old-base>` and
+  `<new-base>` the `lakehouse-dev` commits the two heads sit on,
+  `<old-head>` the head the latest CLEAN verdict named and `<new-head>`
+  the branch's head, `git merge-tree --write-tree --merge-base=<old-base>
+  <new-base> <old-head>` must report no conflict and name `<new-head>`'s
+  tree (git 2.40 or later). The new head is then exactly what git makes of
+  the reviewed change on the new base, and the verdict carries. Anything
+  else gets a review, under this gate, of what differs;
+  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` shows
+  it. When a reviewed patch is gone and nothing stands in its place, that
+  review covers the whole diff the merge will produce. A NOT CLEAN verdict
+  never carries: its findings stay open, and once they are addressed the
+  gate above applies again in full. **CI does not carry.** Every
+  `datalake-ci` run on the new head (the `pull_request` run, or a dispatch
+  when there is no PR) must be green, because that is the first tree
+  holding the change and the new base together, and that git could apply
+  the change says only that no two edits met: one change can alter a
+  default, a function's signature or a spec passage that another change
+  relies on without touching the same lines (on 2026-12-06 two merges,
+  #169 and #184, each changed the defaults of two settings under branches
+  that were open on the same base).
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ## 6. Secrets & data
