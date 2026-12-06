@@ -496,6 +496,24 @@ What the decision rests on:
    9 → 8, 27 → 8, 54 → 42, 27 → 16 and 18 → 16 requests on the five
    workloads: 31% fewer on average, unweighted.
 
+[Paired receipt](modules/fixtures/reader-reuse-defaults-paired.json) on the
+commit that changed the defaults, 2026-12-06: the off arm with both
+settings set off, the on arm with the shape the defaults produce, as the
+`default` arm asserts. FDW face; the managed face's medians are within
+8 ms.
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 117.7 (107.4–123.5) | 103.6 (96.8–112.0) |
+| W2 three scans of one table | 27 | 8 | 348.7 (330.1–355.5) | 106.9 (98.7–112.3) |
+| W3 twelve-file scan, one scan | 54 | 42 | 693.8 (676.9–705.5) | 535.1 (519.1–546.3) |
+| W8 function and two subqueries | 27 | 16 | 347.0 (339.2–364.0) | 205.7 (197.3–210.6) |
+| W9 two warehouses, two scans | 18 | 16 | 225.8 (220.6–237.3) | 206.0 (197.9–221.2) |
+
+An unweighted average of the five: 31% fewer requests, 31% less time at
+10 ms per request. Latency under an emulated delay is fixture class and
+is not a provider claim.
+
 What it does not rest on: a paired run of the new defaults on the SF10
 data. That server was out of reach when the decision was taken. A local run
 on an SF10-guarded-q9 shape, 56 small files read twice in one statement,
