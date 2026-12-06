@@ -2306,9 +2306,10 @@ pub unsafe extern "C" fn pg_datalake_core_origin_stats_reset() {
 }
 
 /// Reader request counters (spec 23 §2): the catalog requests that
-/// completed, by purpose. Object-store operations are in
-/// `PgDatalakeOriginStats`.
-#[derive(Debug)]
+/// completed, by purpose, the live reader scopes, and the metadata
+/// validator's storage-operation counters (spec 21 §6.4). The other
+/// object-store operations are in `PgDatalakeOriginStats`.
+#[derive(Debug, Default)]
 #[repr(C)]
 pub struct PgDatalakeRequestStats {
     pub catalog_config_gets: u64,
@@ -2319,16 +2320,34 @@ pub struct PgDatalakeRequestStats {
     /// transaction holds open; anything else is a scope that outlived its
     /// statement.
     pub read_scopes: u64,
+    /// One-byte conditional GETs the validator sent for stored metadata
+    /// (spec 23 §6), once each completed, whatever its status.
+    pub validate_gets: u64,
+    /// Probes answered 304, whose stored bytes were then served.
+    pub validated_reuses: u64,
+    /// Stored entries dropped because the provider showed them changed,
+    /// gone, replaced after validation or unqualified.
+    pub invalidated_discards: u64,
+    /// Probes answered 401 or 403.
+    pub auth_failures: u64,
 }
 
-impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
-    fn from(s: crate::reuse::meter::RequestCounters) -> Self {
+impl PgDatalakeRequestStats {
+    fn assembled(
+        catalog: crate::reuse::meter::RequestCounters,
+        reuse: crate::reuse::store::Counters,
+        read_scopes: u64,
+    ) -> Self {
         Self {
-            catalog_config_gets: s.config,
-            catalog_load_table_gets: s.load_table,
+            catalog_config_gets: catalog.config,
+            catalog_load_table_gets: catalog.load_table,
+            catalog_list_gets: catalog.list_tables,
             // The live scopes are not a counter; the export fills this in.
-            read_scopes: 0,
-            catalog_list_gets: s.list_tables,
+            read_scopes,
+            validate_gets: reuse.validate_gets,
+            validated_reuses: reuse.validated_reuses,
+            invalidated_discards: reuse.invalidated_discards,
+            auth_failures: reuse.auth_failures,
         }
     }
 }
@@ -2340,10 +2359,11 @@ impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequestStats) {
     if let Some(out) = out.as_mut() {
-        *out = PgDatalakeRequestStats {
-            read_scopes: crate::reuse::scope::paused() as u64,
-            ..crate::reuse::meter::snapshot().into()
-        };
+        *out = PgDatalakeRequestStats::assembled(
+            crate::reuse::meter::snapshot(),
+            crate::reuse::store::snapshot(),
+            crate::reuse::scope::paused() as u64,
+        );
     }
 }
 
@@ -2354,6 +2374,7 @@ pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequ
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_request_stats_reset() {
     crate::reuse::meter::reset();
+    crate::reuse::store::reset();
 }
 
 /// Statement reuse policy codes (spec 23 §4).
@@ -2414,6 +2435,39 @@ pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_clear() {
     crate::reuse::scope::clear();
+}
+
+/// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
+/// objects a validated metadata names without a request of their own, has
+/// no code: it amends invariant I1 and is not implemented.
+pub const PG_DATALAKE_REUSE_METADATA_OFF: i32 = 0;
+pub const PG_DATALAKE_REUSE_METADATA_VALIDATE: i32 = 1;
+
+/// The default of `lakehouse.reuse_max_bytes`, in bytes: 64 MB.
+pub const PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT: i32 = 64 * 1024 * 1024;
+
+/// Set what a statement may reuse from earlier statements (spec 23 §6).
+/// Read at each read of a metadata object, so the setting applies as it is.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
+    crate::reuse::store::set_mode(if code == PG_DATALAKE_REUSE_METADATA_VALIDATE {
+        crate::reuse::store::ReuseMetadata::Validate
+    } else {
+        crate::reuse::store::ReuseMetadata::Off
+    });
+}
+
+/// Set the metadata store's byte cap (spec 23 §6). Lowering it evicts what
+/// no longer fits, longest unused first.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_reuse_max_bytes_set(bytes: i32) {
+    crate::reuse::store::global().set_max_bytes(u64::try_from(bytes).unwrap_or(0));
 }
 
 /// Toggle phase timing on this backend thread.
@@ -5731,12 +5785,7 @@ mod tests {
             crate::reuse::meter::end_capture()
         };
 
-        let mut stats = PgDatalakeRequestStats {
-            catalog_config_gets: 0,
-            catalog_load_table_gets: 0,
-            catalog_list_gets: 0,
-            read_scopes: 0,
-        };
+        let mut stats = PgDatalakeRequestStats::default();
         unsafe { pg_datalake_core_request_stats_reset() };
         assert_eq!(
             walk(&mut err),
@@ -5757,6 +5806,7 @@ mod tests {
             catalog_load_table_gets: u64::MAX,
             catalog_list_gets: u64::MAX,
             read_scopes: u64::MAX,
+            ..Default::default()
         };
         unsafe { pg_datalake_core_request_stats(&raw mut base) };
         assert_eq!(
@@ -5857,7 +5907,7 @@ mod tests {
         assert_eq!(
             requests
                 .iter()
-                .filter(|(method, path, _, _)| *method == Method::Head && path == DATA)
+                .filter(|served| served.method == Method::Head && served.path == DATA)
                 .count(),
             2,
             "the length probe is never cached"
@@ -5865,7 +5915,7 @@ mod tests {
         assert_eq!(
             requests
                 .iter()
-                .filter(|(method, path, _, _)| *method == Method::Get && path == DATA)
+                .filter(|served| served.method == Method::Get && served.path == DATA)
                 .count(),
             2,
             "one footer: two ranges, read once"
@@ -5882,12 +5932,7 @@ mod tests {
     fn request_stats_counts_the_scopes_whose_statement_is_not_running() {
         use crate::reuse::scope;
         let scopes = |scopes: u64| {
-            let mut stats = PgDatalakeRequestStats {
-                catalog_config_gets: 0,
-                catalog_load_table_gets: 0,
-                catalog_list_gets: 0,
-                read_scopes: 0,
-            };
+            let mut stats = PgDatalakeRequestStats::default();
             unsafe { pg_datalake_core_request_stats(&raw mut stats) };
             assert_eq!(stats.read_scopes, scopes);
         };
@@ -5913,23 +5958,59 @@ mod tests {
     }
 
     /// The C struct's fields are read by name on the SQL side. Every walk
-    /// issues one config and one loadTable request, so a swap of the two
-    /// would pass any walk-based test; pin the mapping with distinct values.
+    /// issues one config and one loadTable request, and a probe answered
+    /// 304 is one `validate_gets` and one `validated_reuses`, so a swap of
+    /// either pair would pass any walk-based test; pin the mapping with
+    /// distinct values.
     #[test]
     fn request_stats_export_keeps_each_counter_in_its_field() {
-        let stats = PgDatalakeRequestStats::from(crate::reuse::meter::RequestCounters {
-            config: 1,
-            load_table: 2,
-            list_tables: 3,
-        });
+        let stats = PgDatalakeRequestStats::assembled(
+            crate::reuse::meter::RequestCounters {
+                config: 1,
+                load_table: 2,
+                list_tables: 3,
+            },
+            crate::reuse::store::Counters {
+                validate_gets: 4,
+                validated_reuses: 5,
+                invalidated_discards: 6,
+                auth_failures: 7,
+            },
+            8,
+        );
         assert_eq!(
             (
                 stats.catalog_config_gets,
                 stats.catalog_load_table_gets,
-                stats.catalog_list_gets
+                stats.catalog_list_gets,
+                stats.read_scopes,
+                stats.validate_gets,
+                stats.validated_reuses,
+                stats.invalidated_discards,
+                stats.auth_failures
             ),
-            (1, 2, 3)
+            (1, 2, 3, 8, 4, 5, 6, 7)
         );
+    }
+
+    /// The validator's counters reach the ledger the export reads, and the
+    /// reset moves their baseline with the catalog's.
+    #[test]
+    fn request_stats_counts_the_validators_events() {
+        let mut stats = PgDatalakeRequestStats::default();
+        unsafe { pg_datalake_core_request_stats_reset() };
+        crate::reuse::store::record(crate::reuse::store::Event::Probe);
+        crate::reuse::store::record(crate::reuse::store::Event::Reuse);
+        unsafe { pg_datalake_core_request_stats(&raw mut stats) };
+        // process-global: other threads may record meanwhile; ours are a floor
+        assert!(
+            stats.validate_gets >= 1 && stats.validated_reuses >= 1,
+            "{stats:?}"
+        );
+        let before = stats.validate_gets;
+        unsafe { pg_datalake_core_request_stats_reset() };
+        unsafe { pg_datalake_core_request_stats(&raw mut stats) };
+        assert!(stats.validate_gets < before, "{stats:?} after the reset");
     }
 
     /// P3 core: delta payload round-trip — rows written in the typed

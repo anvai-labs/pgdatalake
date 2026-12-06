@@ -284,6 +284,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm on
+          python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm validate
           python3 src/test/lakehouse/fixtures/q4-cte-stats-check.py
           python3 src/test/lakehouse/fixtures/q4-pivot-check.py
           python3 src/test/lakehouse/fixtures/telemetry-stats-check.py

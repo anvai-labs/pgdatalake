@@ -8,12 +8,20 @@ faces: a foreign table and an attached managed table.
 
     python3 reader-reuse-smoke.py                      # CI: exact assertions, reuse off
     python3 reader-reuse-smoke.py --arm on             # CI: exact assertions, reuse on
+    python3 reader-reuse-smoke.py --arm default        # CI: the defaults, set by nothing
+    python3 reader-reuse-smoke.py --arm validate       # CI: exact assertions, validated reuse
     python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
 
 `--arm off` asserts the request shape before reuse and `--arm on` the shape
 the reuse settings are specified to produce: no HEAD on a file open (spec 23
-§5) besides the sharing of §4. `--arm paired` runs both, one pair at a time
-in one backend, and is the receipt the spec quotes.
+§5) besides the sharing of §4. `--arm default` sets neither of those two
+settings and asserts the same shape as `on`: `statement` and `on` are the
+defaults (spec 23 §9). `--arm validate` adds the validated reuse of stored
+metadata (§6) on top: every metadata read is a one-byte conditional GET of
+bytes an earlier statement stored, answered 304, and the walk is otherwise
+the on arm's. `--arm paired` runs the on and validate arms, one pair at a
+time in one backend, and is the receipt the spec quotes. Every reuse setting
+is set explicitly in every arm but `default`, which sets nothing anywhere.
 """
 
 import argparse
@@ -39,7 +47,14 @@ from publication_fixture import PSQL
 FIELDS = [{"id": 1, "name": "id", "type": "long", "required": True},
           {"id": 2, "name": "v", "type": "long", "required": False}]
 KINDS = ("catalog_config", "catalog_load_table", "metadata_whole", "manifest_list", "manifest",
-         "data_head", "footer_range", "data_range", "data_whole")
+         "data_head", "footer_range", "data_range", "data_whole",
+         # the validator's one-byte conditional GET of a stored metadata
+         # object (spec 23 §6); with its whole kind it is the object's reads
+         "metadata_validate", "manifest_list_validate", "manifest_validate")
+# The metadata kinds, and the kind of each one's probe.
+METADATA = ("metadata_whole", "manifest_list", "manifest")
+VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_list_validate",
+            "manifest": "manifest_validate"}
 # Read-path policy is pinned so the request shape does not move with a default.
 SETTINGS = {
     "lakehouse.cache_enabled": "on",
@@ -47,13 +62,27 @@ SETTINGS = {
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
 }
-# The reuse settings under test (spec 23), by arm. `paired` measures the
-# other two alternately in one backend, so drift affects both equally. With
-# the manifest-length open on (§5), a file open sends no HEAD.
+# The reuse settings under test (spec 23), by arm: what the session sets.
+# With the statement scope on (§4) the scans of one statement share a walk;
+# with the manifest-length open on (§5) a file open sends no HEAD; with
+# validated reuse on (§6) a stored metadata object is asked about with one
+# byte before it is served, which cuts bytes and parse time and no request.
+# `off` and `on` each set all three explicitly; `default` sets neither of
+# the first two and must produce the on arm's shape, because `statement` and
+# `on` are the defaults (spec 23 §9); `validate` sets all three, the first
+# two as `on` does. `paired` measures the on and validate arms alternately
+# in one backend, so drift affects both equally.
 ARMS = {
-    "off": {},
-    "on": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"},
+    "off": {"lakehouse.reuse_scope": "off", "lakehouse.skip_file_head": "off",
+            "lakehouse.reuse_metadata": "off"},
+    "on": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on",
+           "lakehouse.reuse_metadata": "off"},
+    "default": {},
+    "validate": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on",
+                 "lakehouse.reuse_metadata": "validate"},
 }
+PAIRED = ("on", "validate")
+VALIDATES = "validate"
 RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_reset();"
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
@@ -83,6 +112,37 @@ WORKLOADS = {
 
 def ids(first, last):
     return [(value, value * 10) for value in range(first, last + 1)]
+
+
+def etag(data):
+    """The origin's ETag of an object: derived from its content, so it names
+    the bytes and nothing else."""
+    return '"' + hashlib.sha256(data).hexdigest()[:24] + '"'
+
+
+def metadata_kind(path):
+    """The metadata kind of an object's path, or None for a data file."""
+    if path.endswith(".metadata.json"):
+        return "metadata"
+    if "/snap-" in path:
+        return "manifest_list"
+    if "-manifest-" in path:
+        return "manifest"
+    return None
+
+
+def set_arm(backend, arm):
+    """Set every reuse setting as `arm` means it, explicitly; the default
+    arm sets nothing anywhere."""
+    backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS[arm].items()))
+
+
+def reuses(arm):
+    """The shape an arm is specified to produce: every arm's but `off`
+    shares a walk between the scans of one statement and sends no HEAD on a
+    file open. The `default` arm sets nothing and is held to the same shape:
+    `statement` and `on` are the defaults (spec 23 §9)."""
+    return arm != "off"
 
 
 def iceberg_table(directory, location, table_uuid, groups, files_per_manifest, commit=()):
@@ -162,7 +222,9 @@ def iceberg_table(directory, location, table_uuid, groups, files_per_manifest, c
 
 
 class Origin:
-    """The REST catalog and the object store in one process, on loopback."""
+    """The REST catalog and the object store in one process, on loopback. Its
+    object store answers like an S3 provider that is a validator: `Range`,
+    `If-None-Match` (the precondition before the range) and `If-Match`."""
 
     def __init__(self, objects, namespace, catalog, prefixes, latency):
         self.objects, self.latency = objects, latency
@@ -175,12 +237,26 @@ class Origin:
         # each warehouse's table-route prefix, as its config response names it
         self.prefixes = prefixes
         self.routes = {}
-        self.requests = []  # (method, path, Range header or None, status, body bytes)
+        # (method, path, Range or None, status, body bytes, If-None-Match or
+        # None, If-Match or None)
+        self.requests = []
+        # the scripted behaviors of the validation probe (spec 23 §6): objects
+        # whose every read is refused, and objects a ranged conditional GET of
+        # which is answered with the full body
+        self.refused = set()
+        self.unqualified = set()
 
     def point(self, table, version):
         """Make the catalog name one version of `table`: another engine's commit."""
         route = next(route for route in self.versions if route.endswith(f"/tables/{table}"))
         self.routes[route] = self.versions[route][version]
+
+    def replace(self, path, data):
+        """Replace an object in place, under the name it had."""
+        self.objects[path] = data
+
+    def remove(self, path):
+        del self.objects[path]
 
     @contextmanager
     def serve(self):
@@ -189,9 +265,12 @@ class Origin:
         class Handler(BaseHTTPRequestHandler):
             def respond(self):
                 byte_range = self.headers.get("Range")
+                if_none_match = self.headers.get("If-None-Match")
+                if_match = self.headers.get("If-Match")
                 if origin.latency:
                     time.sleep(origin.latency)
                 data, status, headers = b"", 404, []
+                tag = None
                 if self.command not in ("GET", "HEAD"):
                     status = 405
                 elif self.path.startswith("/v1/config?"):
@@ -205,8 +284,18 @@ class Origin:
                     status = 200
                 elif self.path in origin.objects:
                     data = origin.objects[self.path]
+                    tag = etag(data)
                     status = 200
-                    if byte_range:
+                    if self.path in origin.refused:
+                        status = 403
+                    elif self.path in origin.unqualified and if_none_match is not None:
+                        # the full body to a ranged conditional GET
+                        status = 200
+                    elif if_match is not None and if_match != tag:
+                        status = 412
+                    elif if_none_match is not None and if_none_match == tag:
+                        status = 304
+                    elif byte_range:
                         match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
                         start = int(match[1]) if match else len(data)
                         if start >= len(data):
@@ -215,10 +304,14 @@ class Origin:
                             end = min(int(match[2]) + 1, len(data)) if match[2] else len(data)
                             headers.append(("Content-Range", f"bytes {start}-{end - 1}/{len(data)}"))
                             data, status = data[start:end], 206
-                if status in (200, 206) and self.path in origin.objects:
-                    headers.append(("ETag", '"' + os.path.basename(self.path) + '"'))
+                if tag is not None and status in (200, 206, 304, 403, 412):
+                    headers.append(("ETag", tag))
+                if status in (304, 403, 412, 416):
+                    # as S3 does: a refusal carries no body but an error's
+                    data = b""
                 sent = len(data) if self.command == "GET" else 0
-                origin.requests.append((self.command, self.path, byte_range, status, sent))
+                origin.requests.append((self.command, self.path, byte_range, status, sent,
+                                        if_none_match, if_match))
                 if status == 404:
                     self.send_error(404)
                     return
@@ -246,11 +339,13 @@ class Origin:
 
 def classify(requests, objects, failures=0):
     """Count and size the requests a statement issued, by what they asked for.
-    The origin refuses none of them unless `failures` says so."""
+    A metadata read the validator makes is a kind of its own, `<kind>_validate`;
+    with its whole kind it is the object's reads. The origin refuses none of
+    them unless `failures` says so."""
     counts, sizes = Counter(), Counter()
     refused = 0
-    for method, path, byte_range, status, size in requests:
-        if status not in (200, 206):
+    for method, path, byte_range, status, size, if_none_match, if_match in requests:
+        if status not in (200, 206, 304):
             refused += 1
             assert refused <= failures, (method, path, status)
         data = objects.get(path)
@@ -276,9 +371,74 @@ def classify(requests, objects, failures=0):
             else:
                 kind = "data_whole"
         assert kind is not None, ("a request the classifier does not know", method, path)
+        if if_none_match is not None:
+            # the validator's probe of a stored metadata object (spec 23 §6)
+            kind = VALIDATE.get(kind)
+            assert kind is not None, ("a data file is never asked about", method, path)
+            assert byte_range == "bytes=0-0", ("the probe asks for one byte", method, path)
         counts[kind] += 1
         sizes[kind] += size
     return ({kind: counts[kind] for kind in KINDS}, {kind: sizes[kind] for kind in KINDS})
+
+
+def reads(requests, kind):
+    """The reads of a metadata kind, however made: whole, or validated. A
+    kind that is never validated is its own count."""
+    return requests[kind] + (requests[VALIDATE[kind]] if kind in VALIDATE else 0)
+
+
+class Store:
+    """What the validator's store holds, as the drill's statements leave it.
+    In validate mode every metadata read follows one rule (spec 23 §6): an
+    object the store holds is asked about first with one byte, an object it
+    does not hold is fetched whole and then held, and an object the provider
+    showed unqualified is fetched whole and never filled. The rule is checked
+    against the wire record of each validate-arm statement, which the model
+    then learns from. It starts empty: nothing before the first statement of
+    an arm is measured."""
+
+    def __init__(self, objects):
+        self.objects, self.held, self.unqualified = objects, set(), set()
+
+    def check(self, requests):
+        pinned = {}  # path -> the validator a 206 named: its next read carries If-Match
+        for method, path, byte_range, status, size, if_none_match, if_match in requests:
+            kind = metadata_kind(path)
+            if kind is None:
+                assert if_none_match is None and if_match is None, \
+                    ("a data file is never asked about", method, path)
+                continue
+            assert method == "GET", (method, path)
+            if path in pinned:
+                assert (byte_range, status, if_none_match, if_match) == \
+                    (None, 200, None, pinned.pop(path)), \
+                    ("the read behind a 206 is bound to the generation its probe named", path)
+                continue
+            if if_none_match is not None:
+                assert path in self.held, ("an object the store does not hold is not probed", path)
+                assert byte_range == "bytes=0-0" and if_match is None, ("the probe's shape", path)
+                assert status in (304, 206, 403, 404, 200), (path, status)
+                if status == 206:
+                    # replaced under its name: the entry is fetched again and replaced
+                    assert if_none_match != etag(self.objects[path]), (path, "unchanged, yet 206")
+                    pinned[path] = etag(self.objects[path])
+                else:
+                    if status == 404:
+                        assert path not in self.objects, (path, "404 for an object that is there")
+                    else:
+                        assert if_none_match == etag(self.objects[path]), (path, status)
+                    if status != 304:
+                        # refused, gone, or answered with a full body: the entry is dropped
+                        self.held.discard(path)
+                        if status == 200:
+                            self.unqualified.add(path)
+                continue
+            # a plain read: never of a held object, which is asked about first
+            assert path not in self.held, ("a stored object is fetched whole without its probe", path)
+            assert (byte_range, status, if_match) == (None, 200, None), (path, byte_range, status)
+            if path not in self.unqualified:
+                self.held.add(path)
+        assert not pinned, ("a 206's read behind If-Match never came", pinned)
 
 
 class Backend:
@@ -315,10 +475,12 @@ class Backend:
         self.psql.wait(timeout=10)
 
 
-def measure(backend, origin, objects, statement, scopes=0, failures=0):
+def measure(backend, origin, objects, statement, scopes=0, failures=0, store=None):
     """Run one statement in the backend and reconcile wire and ledgers.
     `scopes` is how many reader scopes may be live once it has completed,
-    `failures` how many requests the origin may refuse."""
+    `failures` how many requests the origin may refuse, `store` the model of
+    the validator's store when the statement runs in validate mode: the
+    store's rule is checked on every metadata read of the statement."""
     mark = len(origin.requests)
     backend.must(RESET)
     started = time.perf_counter()
@@ -326,9 +488,13 @@ def measure(backend, origin, objects, statement, scopes=0, failures=0):
     wall = time.perf_counter() - started
     ledger, origin_counts = backend.must(LEDGERS).splitlines()
     head, whole, ranges, whole_bytes, range_bytes = map(int, origin_counts.split("|"))
-    requests, sizes = classify(origin.requests[mark:], objects, failures)
+    served = origin.requests[mark:]
+    requests, sizes = classify(served, objects, failures)
+    if store is not None:
+        store.check(served)
     stats = json.loads(ledger)
     assert stats["read_scopes"] == scopes, (stats, "live reader scopes after the statement")
+    probes = [request for request in served if request[5] is not None]
     return {
         "statement": statement,
         "output": output,
@@ -336,6 +502,9 @@ def measure(backend, origin, objects, statement, scopes=0, failures=0):
         "wall_s": wall,
         "requests": requests,
         "bytes": sizes,
+        "probes": {"sent": len(probes),
+                   # the answers under which a probe counts as a ranged read
+                   "ranged": sum(request[3] in (304, 206) for request in probes)},
         "product": {
             "request_stats": stats,
             "head_gets": head, "whole_gets": whole, "range_gets": ranges,
@@ -344,11 +513,35 @@ def measure(backend, origin, objects, statement, scopes=0, failures=0):
     }
 
 
+def check_ledgers(sample):
+    """The product ledgers equal the wire record, by kind. A metadata object
+    read whole is a whole GET; a probe is one `validate_get`, and counts as a
+    ranged read of its body's length when answered 304 or 206; each probe
+    came to exactly one outcome."""
+    requests = sample["requests"]
+    stats = sample["product"]["request_stats"]
+    assert stats["catalog_config_gets"] == requests["catalog_config"], (stats, requests)
+    assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (stats, requests)
+    assert stats["catalog_list_gets"] == 0, stats
+    assert stats["read_scopes"] == sample["scopes"], (stats, "a scope outlived its statement")
+    product = sample["product"]
+    assert product["whole_gets"] == sum(requests[kind] for kind in METADATA), product
+    assert product["head_gets"] == requests["data_head"], product
+    assert product["range_gets"] == (requests["footer_range"] + requests["data_range"]
+                                     + sample["probes"]["ranged"]), product
+    probes = sum(requests[kind] for kind in VALIDATE.values())
+    assert stats["validate_gets"] == probes == sample["probes"]["sent"], (stats, requests)
+    assert (stats["validated_reuses"] + stats["invalidated_discards"] + stats["auth_failures"]
+            == probes), stats
+
+
 def check(sample, scans, walks, manifests, files, skip_head):
     """The request shape of one statement: `scans` of tables with `manifests`
     manifests that open `files` data files per scan, making `walks`
     independent observations. Each scan sends a HEAD per file it opens,
-    unless it trusts the manifest's lengths (spec 23 §5): then none."""
+    unless it trusts the manifest's lengths (spec 23 §5): then none. Each
+    metadata object is read once per walk: whole, or with validated reuse on
+    (spec 23 §6) by a one-byte probe; the two together are its reads."""
     requests = sample["requests"]
     expected = {
         "catalog_config": walks, "catalog_load_table": walks, "metadata_whole": walks,
@@ -357,17 +550,9 @@ def check(sample, scans, walks, manifests, files, skip_head):
         "footer_range": 2 * walks * files, "data_range": walks * files, "data_whole": 0,
     }
     for kind, count in expected.items():
-        assert requests[kind] == count, (kind, requests, expected)
-    stats = sample["product"]["request_stats"]
-    assert stats["catalog_config_gets"] == requests["catalog_config"], (stats, requests)
-    assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (stats, requests)
-    assert stats["catalog_list_gets"] == 0, stats
-    assert stats["read_scopes"] == sample["scopes"], (stats, "a scope outlived its statement")
-    product = sample["product"]
-    assert product["whole_gets"] == sum(requests[k] for k in
-                                        ("metadata_whole", "manifest_list", "manifest")), product
-    assert product["head_gets"] == requests["data_head"], product
-    assert product["range_gets"] == requests["footer_range"] + requests["data_range"], product
+        # in the off and on arms no probe is made, and the two counts are one
+        assert reads(requests, kind) == count, (kind, requests, expected)
+    check_ledgers(sample)
 
 
 def report(name, relation, runs):
@@ -382,48 +567,80 @@ def report(name, relation, runs):
         "output": runs[0]["output"],
         "requests": runs[0]["requests"],
         "bytes": runs[0]["bytes"],
+        "probes": runs[0]["probes"],
         "product": runs[0]["product"],
         "wall_s": [sample["wall_s"] for sample in runs],
     }
 
 
-def run_workload(backend, origin, objects, name, relation, function, arm, samples):
+def measure_in(backend, origin, objects, store, statement, arm, **expectations):
+    """`measure` under `arm`'s settings; in a validating arm the store's rule
+    is checked on the statement's reads."""
+    return measure(backend, origin, objects, statement,
+                   store=store if arm == VALIDATES else None, **expectations)
+
+
+def warm(backend, origin, objects, store, statement, arm):
+    """Run `statement` once, unrecorded, before a validating arm's samples.
+    The first statement through a cold store is the on arm's walk, whole
+    fetches that fill the store; from then on every sample shows the
+    validated shape. Other arms have no store to warm."""
+    if arm != VALIDATES:
+        return None
+    set_arm(backend, arm)
+    first = measure_in(backend, origin, objects, store, statement, arm)
+    check_ledgers(first)
+    return first
+
+
+def run_workload(backend, origin, objects, store, name, relation, function, arm, samples):
     """Run one workload `samples` times; every run must return the expected
     value and have the request shape its arm is specified to produce."""
     table, template, value, scans, shared_walks, other = WORKLOADS[name]
     statement = template.format(t=relation, fn=function,
                                 u=relation.replace("_small", "_beta_small"))
-    runs = [measure(backend, origin, objects, statement) for _ in range(samples)]
+    set_arm(backend, arm)
+    first = warm(backend, origin, objects, store, statement, arm)
+    runs = [measure_in(backend, origin, objects, store, statement, arm) for _ in range(samples)]
     files, manifests = TABLE_SHAPE[table]
-    walks = scans if arm == "off" else shared_walks
+    walks = shared_walks if reuses(arm) else scans
     for sample in runs:
         assert sample["output"] == str(value), (name, sample["output"], value)
         check(sample, scans=scans, walks=walks, manifests=manifests, files=files,
-              skip_head=arm == "on")
-    return report(name, relation, runs)
+              skip_head=reuses(arm))
+    if arm == VALIDATES:
+        # the validated shape: every metadata read a probe, none a whole fetch
+        for sample in runs:
+            assert sum(sample["requests"][kind] for kind in VALIDATE.values()) == \
+                walks * (2 + manifests), sample["requests"]
+            assert sum(sample["requests"][kind] for kind in METADATA) == 0, sample["requests"]
+    found = report(name, relation, runs)
+    found["first_statement"] = first["requests"] if first else None
+    return found
 
 
-def run_paired(backend, origin, objects, name, relation, function, pairs):
-    """`pairs` samples of each arm, taken alternately in one backend."""
+def run_paired(backend, origin, objects, store, name, relation, function, pairs):
+    """`pairs` samples of each paired arm, taken alternately in one backend."""
     table, template, value, scans, shared_walks, other = WORKLOADS[name]
     statement = template.format(t=relation, fn=function,
                                 u=relation.replace("_small", "_beta_small"))
     files, manifests = TABLE_SHAPE[table]
-    runs = {"off": [], "on": []}
+    runs = {arm: [] for arm in PAIRED}
+    firsts = {arm: warm(backend, origin, objects, store, statement, arm) for arm in PAIRED}
     for pair in range(pairs):
         # which arm goes first alternates too
-        order = ("off", "on") if pair % 2 == 0 else ("on", "off")
+        order = PAIRED if pair % 2 == 0 else PAIRED[::-1]
         for arm in order:
-            # each setting under test: this arm's value, or the default
-            backend.must("\n".join(
-                f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS[arm] else f"RESET {name};"
-                for name in ARMS["on"]))
-            sample = measure(backend, origin, objects, statement)
+            set_arm(backend, arm)
+            sample = measure_in(backend, origin, objects, store, statement, arm)
             assert sample["output"] == str(value), (name, arm, sample["output"], value)
-            check(sample, scans=scans, walks=scans if arm == "off" else shared_walks,
-                  manifests=manifests, files=files, skip_head=arm == "on")
+            check(sample, scans=scans, walks=shared_walks if reuses(arm) else scans,
+                  manifests=manifests, files=files, skip_head=reuses(arm))
             runs[arm].append(sample)
-    return {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
+    found = {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
+    for arm in PAIRED:
+        found[arm]["first_statement"] = firsts[arm]["requests"] if firsts[arm] else None
+    return found
 
 
 # count(*) check. table: (rows at the head, rows at snapshot 1 or None,
@@ -507,8 +724,8 @@ def iceberg_history(directory, location, table_uuid, snapshots, files_per_manife
             f"{location}/{metadata.name}")
 
 
-def run_count_star(backend, origin, objects, relation, face, value, manifests, files, pin=None,
-                   skip_head=False):
+def run_count_star(backend, origin, objects, store, relation, face, value, manifests, files,
+                   arm, pin=None):
     """One `SELECT count(*)` must return the table's row count at the head or
     at `pin`. The foreign table answers from the manifests and opens no data
     file. The managed table runs the ordinary aggregate, which opens every
@@ -522,7 +739,7 @@ def run_count_star(backend, origin, objects, relation, face, value, manifests, f
         else:
             backend.must("UPDATE lakehouse.managed_tables "
                          f"SET snapshot_id = '{pin}' WHERE relid = '{relation}'::regclass")
-    sample = measure(backend, origin, objects, statement)
+    sample = measure_in(backend, origin, objects, store, statement, arm)
     key = f"{relation} ({face}{'' if pin is None else f', pin {pin}'})"
     requests = sample["requests"]
     assert sample["output"] == str(value), (key, sample["output"], value, requests)
@@ -532,19 +749,12 @@ def run_count_star(backend, origin, objects, relation, face, value, manifests, f
         expected.update(data_head=0, footer_range=0, data_range=0)
     else:
         # a HEAD each unless the manifest-length open is on (spec 23 §5)
-        expected.update(data_head=0 if skip_head else files, footer_range=2 * files)
+        expected.update(data_head=0 if reuses(arm) else files, footer_range=2 * files)
     for kind, count in expected.items():
-        assert requests[kind] == count, (key, kind, requests, expected)
+        # each metadata object is read once, whole or by a probe (spec 23 §6)
+        assert reads(requests, kind) == count, (key, kind, requests, expected)
     assert requests["data_range"] >= (0 if face == "fdw" else 1), (key, requests)
-    stats = sample["product"]["request_stats"]
-    assert stats["catalog_config_gets"] == requests["catalog_config"], (key, stats, requests)
-    assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (key, stats, requests)
-    assert stats["catalog_list_gets"] == 0, (key, stats)
-    product = sample["product"]
-    assert product["whole_gets"] == sum(requests[k] for k in
-                                        ("metadata_whole", "manifest_list", "manifest")), (key, product)
-    assert product["head_gets"] == requests["data_head"], (key, product)
-    assert product["range_gets"] == requests["footer_range"] + requests["data_range"], (key, product)
+    check_ledgers(sample)
     print(json.dumps({"case": "count-star", "relation": relation, "face": face, "pin": pin,
                       "requests": requests}), flush=True)
     if face == "managed" and pin is not None:
@@ -559,7 +769,7 @@ def run_count_star(backend, origin, objects, relation, face, value, manifests, f
     }
 
 
-def run_count_stars(backend, origin, objects, tag, skip_head):
+def run_count_stars(backend, origin, objects, tag, arm, store):
     """count(*) on both faces at the head of every table, then at snapshot 1
     of the two-snapshot table: a count must agree with a scan of the same
     table, whatever face it is read through."""
@@ -568,63 +778,83 @@ def run_count_stars(backend, origin, objects, tag, skip_head):
         for face in ("fdw", "managed"):
             relation = f"{tag}_{face}_{name}"
             samples = counts.setdefault(name, {})
-            samples[face] = run_count_star(backend, origin, objects, relation, face, head,
-                                           manifests, files, skip_head=skip_head)
+            samples[face] = run_count_star(backend, origin, objects, store, relation, face, head,
+                                           manifests, files, arm)
             if snapshot is not None:
-                samples[f"{face}@1"] = run_count_star(backend, origin, objects, relation, face,
-                                                      snapshot, 1, 1, pin=1, skip_head=skip_head)
+                samples[f"{face}@1"] = run_count_star(backend, origin, objects, store, relation,
+                                                      face, snapshot, 1, 1, arm, pin=1)
     return counts
 
 
-def scans_outside_executor(backend, origin, objects, relations, unanalyzed, scopes):
+def scans_outside_executor(backend, origin, objects, relations, unanalyzed, scopes, arm, store):
     """ANALYZE and a planner estimate open their scans outside the executor.
     They walk the catalog even with a cursor open, and walk no less for it:
     between a cursor's fetches its scope is not running, and nothing that is
-    not the cursor's statement may use it. Both run with the settings on
-    (spec 23 §5: a file open sends no HEAD). That holds for ANALYZE of either
-    face, the table the cursor reads included. ANALYZE of a foreign table
-    asks the catalog twice (the planner's size estimate and the sample), of a
-    managed table once (the sample). The planner asks the catalog only for a
-    table without local statistics, so its check, `unanalyzed`, reads a
-    table ANALYZE has not touched. `scopes` is how many scopes are live."""
+    not the cursor's statement may use it. Both run with the probe arm's
+    settings, so a file open sends no HEAD when it skips them (spec 23 §5).
+    That holds for ANALYZE of either face, the table the cursor reads
+    included. ANALYZE of a foreign table asks the catalog twice (the
+    planner's size estimate and the sample), of a managed table once (the
+    sample). The planner asks the catalog only for a table without local
+    statistics, so its check, `unanalyzed`, reads a table ANALYZE has not
+    touched. `scopes` is how many scopes are live."""
     analyzed = {}
     for relation, walks in relations.items():
-        sample = measure(backend, origin, objects, f"ANALYZE {relation}", scopes)
+        sample = measure_in(backend, origin, objects, store, f"ANALYZE {relation}", arm,
+                            scopes=scopes)
         assert "ERROR" not in sample["output"], sample["output"]
         for kind in ("catalog_config", "catalog_load_table", "metadata_whole"):
-            assert sample["requests"][kind] == walks, (relation, sample["requests"])
+            assert reads(sample["requests"], kind) == walks, (relation, kind, sample["requests"])
         analyzed[relation] = sample["requests"]
     planned = None
     if unanalyzed:
-        planned = measure(backend, origin, objects,
-                          "SET lakehouse.plan_rows_mode = 'metadata'; "
-                          f"EXPLAIN SELECT * FROM {unanalyzed}; RESET lakehouse.plan_rows_mode;",
-                          scopes)
+        planned = measure_in(backend, origin, objects, store,
+                             "SET lakehouse.plan_rows_mode = 'metadata'; "
+                             f"EXPLAIN SELECT * FROM {unanalyzed}; RESET lakehouse.plan_rows_mode;",
+                             arm, scopes=scopes)
         assert planned["requests"]["catalog_config"] == 1, planned["requests"]
         assert planned["requests"]["catalog_load_table"] == 1, planned["requests"]
     return {"analyze": analyzed, "plan": planned["requests"] if planned else None}
 
 
-def probe_next_statement(backend, origin, objects, relation, arm, samples):
+def probe_next_statement(backend, origin, objects, relation, arm, samples, store, first):
     """A scope ends with its statement. Another engine commits between two
-    statements; the second one must observe the commit, under either arm."""
+    statements; the second one must observe the commit, under either arm.
+    With validated reuse on, the first statement after the commit (`first`:
+    the two faces read one table, and the first face meets the commit for
+    both) finds a new metadata.json, manifest list and manifest, fetched
+    whole, and asks about the one manifest the commit carried forward: the
+    refetch after a blind commit, and the catalog walk unchanged. The other
+    face's statement asks about all four."""
+    statement = f"SELECT sum(id) FROM {relation}"
     origin.point("small", 0)
-    before = measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
+    before = measure_in(backend, origin, objects, store, statement, arm)
     origin.point("small", 1)
-    runs = [measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
-            for _ in range(samples)]
+    if arm == VALIDATES:
+        # unrecorded: the walk that meets the commit
+        refetch = measure_in(backend, origin, objects, store, statement, arm)
+        assert refetch["output"] == "45150", refetch["output"]
+        check(refetch, scans=1, walks=1, manifests=2, files=2, skip_head=reuses(arm))
+        # fetched whole, then asked about: metadata, list, manifests
+        whole, probed = ((1, 1, 1), (0, 0, 1)) if first else ((0, 0, 0), (1, 1, 2))
+        assert (refetch["requests"]["metadata_whole"], refetch["requests"]["manifest_list"],
+                refetch["requests"]["manifest"]) == whole, refetch["requests"]
+        assert (refetch["requests"]["metadata_validate"],
+                refetch["requests"]["manifest_list_validate"],
+                refetch["requests"]["manifest_validate"]) == probed, refetch["requests"]
+    runs = [measure_in(backend, origin, objects, store, statement, arm) for _ in range(samples)]
     origin.point("small", 0)
     assert before["output"] == "20100", before["output"]
-    check(before, scans=1, walks=1, manifests=1, files=1, skip_head=True)
+    check(before, scans=1, walks=1, manifests=1, files=1, skip_head=reuses(arm))
     for sample in runs:
         assert sample["output"] == "45150", "a statement observed an earlier statement's table"
         # the commit carried the first manifest forward and added one file
-        check(sample, scans=1, walks=1, manifests=2, files=2, skip_head=True)
+        check(sample, scans=1, walks=1, manifests=2, files=2, skip_head=reuses(arm))
     return {"before_commit": before["output"], "after_commit": report(
         "w6_statement_after_a_blind_commit", relation, runs)}
 
 
-def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
+def probe_cursor(backend, origin, objects, relation, tag, arm, store, unanalyzed=()):
     """A cursor holds the session it opened with, from DECLARE to CLOSE, and
     its scope stays as long. Between its fetches that scope is not running,
     so nothing else may use it: a scan outside the executor on either face,
@@ -644,31 +874,30 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     # gets its executor's end. Checked before the COMMIT: a commit would end
     # the scope whatever removed it. The ledger statement that reads the
     # count runs inside the same transaction.
-    failed = measure(backend, origin, objects,
-                     f"BEGIN; SAVEPOINT {tag}_s; SELECT {tag}_{face}_broken(); "
-                     f"ROLLBACK TO SAVEPOINT {tag}_s;")
+    failed = measure_in(backend, origin, objects, store,
+                        f"BEGIN; SAVEPOINT {tag}_s; SELECT {tag}_{face}_broken(); "
+                        f"ROLLBACK TO SAVEPOINT {tag}_s;", arm)
     assert "raised after a scan" in failed["output"], failed["output"]
     outside_after_failure = scans_outside_executor(backend, origin, objects, analyzed,
-                                                   next(iter(unanalyzed), None), 0)
-    # The probes run with the settings on, so a file open sends no HEAD
-    # (spec 23 §5). ANALYZE opened each table's file once, itself: two footer
-    # ranges that reached the origin.
+                                                   next(iter(unanalyzed), None), 0, arm, store)
+    # The probes run with the probe arm's settings, so a file open sends no
+    # HEAD when it skips them (spec 23 §5). ANALYZE opened each table's file
+    # once, itself: two footer ranges that reached the origin.
     for table, requests in outside_after_failure["analyze"].items():
         assert requests["data_head"] == 0 and requests["footer_range"] == 2, (
             "ANALYZE did not open the file itself", table, requests)
     backend.must("COMMIT;")
 
     opened = 0 if face == "managed" else 1
-    declared = measure(backend, origin, objects,
-                       f"BEGIN; DECLARE {tag}_cur CURSOR FOR SELECT sum(id) FROM {relation}",
-                       scopes=1)
-    check(declared, scans=opened, walks=opened, manifests=1, files=0,
-              skip_head=True)
+    declared = measure_in(backend, origin, objects, store,
+                          f"BEGIN; DECLARE {tag}_cur CURSOR FOR SELECT sum(id) FROM {relation}",
+                          arm, scopes=1)
+    check(declared, scans=opened, walks=opened, manifests=1, files=0, skip_head=reuses(arm))
     # A DO block is not an executor statement: it has no scope of its own,
     # so from it the count is the cursors the transaction holds open.
-    from_do = measure(backend, origin, objects,
-                      "DO $$ BEGIN RAISE NOTICE 'live=%', "
-                      "lakehouse.request_stats()->>'read_scopes'; END $$;", scopes=1)
+    from_do = measure_in(backend, origin, objects, store,
+                         "DO $$ BEGIN RAISE NOTICE 'live=%', "
+                         "lakehouse.request_stats()->>'read_scopes'; END $$;", arm, scopes=1)
     assert "live=1" in from_do["output"], from_do["output"]
     first = None
     nested = None
@@ -677,32 +906,33 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
         # again, and the open is its own. Also when a later statement does the
         # fetching: that statement's scan and the cursor's are two.
         # (in the transaction already open: the first cursor is declared)
-        nested = measure(backend, origin, objects,
-                         f"DECLARE {tag}_n CURSOR FOR SELECT sum(id) FROM {relation}; "
-                         f"SELECT (SELECT sum(id) FROM {relation}) + {tag}_fetch('{tag}_n'); "
-                         f"CLOSE {tag}_n;", scopes=1)
+        nested = measure_in(backend, origin, objects, store,
+                            f"DECLARE {tag}_n CURSOR FOR SELECT sum(id) FROM {relation}; "
+                            f"SELECT (SELECT sum(id) FROM {relation}) + {tag}_fetch('{tag}_n'); "
+                            f"CLOSE {tag}_n;", arm, scopes=1)
         assert nested["output"] == "20101", nested["output"]
         for kind in ("catalog_config", "catalog_load_table", "metadata_whole"):
-            assert nested["requests"][kind] == 2, (kind, nested["requests"])
-        first = measure(backend, origin, objects, f"FETCH 1 IN {tag}_cur;", scopes=1)
-        check(first, scans=1, walks=1, manifests=1, files=1, skip_head=True)
+            assert reads(nested["requests"], kind) == 2, (kind, nested["requests"])
+        first = measure_in(backend, origin, objects, store, f"FETCH 1 IN {tag}_cur;", arm,
+                           scopes=1)
+        check(first, scans=1, walks=1, manifests=1, files=1, skip_head=reuses(arm))
         assert first["output"] == "20100", first["output"]
     origin.point("small", 1)
     # The cursor's scope stays, and only the cursor's statement uses it:
     # another engine has committed, and ANALYZE reads what it finds itself.
     outside_while_open = scans_outside_executor(backend, origin, objects, analyzed,
-                                                next(iter(unanalyzed[1:]), None), 1)
+                                                next(iter(unanalyzed[1:]), None), 1, arm, store)
     # ANALYZE opened each table's file twice, itself: two opens are four
     # footer ranges that reached the origin, and no HEAD, the probes running
-    # with the settings on (spec 23 §5). The managed cursor's fetch cached
-    # those very ranges under its own handle; a scan that joined it would
-    # have sent none.
+    # with the settings that skip it (spec 23 §5). The managed cursor's fetch
+    # cached those very ranges under its own handle; a scan that joined it
+    # would have sent none.
     for table, requests in outside_while_open["analyze"].items():
         assert requests["data_head"] == 0 and requests["footer_range"] == 4, (
             "ANALYZE read the cursor's old snapshot", table, requests)
-    fetched = measure(backend, origin, objects,
-                      f"FETCH 1 IN {tag}_cur; CLOSE {tag}_cur; COMMIT;")
-    after = measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
+    fetched = measure_in(backend, origin, objects, store,
+                         f"FETCH 1 IN {tag}_cur; CLOSE {tag}_cur; COMMIT;", arm)
+    after = measure_in(backend, origin, objects, store, f"SELECT sum(id) FROM {relation}", arm)
     origin.point("small", 0)
     expected = "" if face == "managed" else "20100"
     assert fetched["output"] == expected, ("the cursor left the snapshot it opened with",
@@ -710,7 +940,7 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     assert fetched["requests"]["catalog_config"] == 0, fetched["requests"]
     assert after["output"] == "45150", ("a statement reused the closed cursor's scope",
                                         after["output"])
-    check(after, scans=1, walks=1, manifests=2, files=2, skip_head=True)
+    check(after, scans=1, walks=1, manifests=2, files=2, skip_head=reuses(arm))
     return {"failed_statement": failed["output"].strip(),
             "scopes_seen_from_a_do_block": "live=1",
             "scans_outside_executor_after_failure": outside_after_failure,
@@ -722,20 +952,21 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
             "after": after["output"]}
 
 
-def probe_many_cursors(backend, origin, objects, relation, tag, count=70):
+def probe_many_cursors(backend, origin, objects, relation, tag, arm, store, count=70):
     """However many cursors a transaction holds open, each keeps its scope
     until it is closed, a statement in between ends exactly its own, and
     closing one cursor ends that cursor's scope and no other's."""
     origin.point("small", 0)
     declares = " ".join(f"DECLARE {tag}_c{i} CURSOR FOR SELECT sum(id) FROM {relation};"
                         for i in range(count))
-    opened = measure(backend, origin, objects, f"BEGIN; {declares}", scopes=count)
+    opened = measure_in(backend, origin, objects, store, f"BEGIN; {declares}", arm, scopes=count)
     assert opened["requests"]["catalog_config"] == count, opened["requests"]
-    between = [measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}", scopes=count)
-               for _ in range(3)]
-    one_closed = measure(backend, origin, objects, f"CLOSE {tag}_c0;", scopes=count - 1)
+    between = [measure_in(backend, origin, objects, store, f"SELECT sum(id) FROM {relation}", arm,
+                          scopes=count) for _ in range(3)]
+    one_closed = measure_in(backend, origin, objects, store, f"CLOSE {tag}_c0;", arm,
+                            scopes=count - 1)
     rest = " ".join(f"CLOSE {tag}_c{i};" for i in range(1, count))
-    closed = measure(backend, origin, objects, f"{rest} COMMIT;")
+    closed = measure_in(backend, origin, objects, store, f"{rest} COMMIT;", arm)
     origin.point("small", 0)
     return {"cursors": count, "opened": opened["requests"]["catalog_config"],
             "statements_between": len(between), "after_closing_one": one_closed["scopes"],
@@ -770,6 +1001,95 @@ def probe_failed_planner_estimate(backend, origin, objects, gone, missing):
             "unknown_table": unknown["requests"], "scopes_after": 0}
 
 
+def probe_validation(backend, origin, objects, relation, tag, store):
+    """The validator's contract on one table's manifest list (spec 23 §6; the
+    denial tests of spec 21 §6.3), one statement each, all in validate mode.
+    The catalog is walked by every statement alike. In order: the object
+    replaced in place under its name is asked about (206), read again behind
+    `If-Match`, and the statement sees the new content; the provider's
+    refusal of a stored object's probe fails the statement and drops the
+    entry, and the next statement fetches it again; an object the provider
+    no longer has is not found and dropped; a full body to the ranged probe
+    makes the object unqualified: a plain fetch follows, and the object is
+    never asked about again."""
+    listing = f"/warehouse/{tag}/small/snap-1.avro"
+    original = origin.objects[listing]
+    statement = f"SELECT sum(id) FROM {relation}"
+    found = {}
+    metadata_kinds = ("metadata_whole", "metadata_validate", "manifest_list",
+                      "manifest_list_validate", "manifest", "manifest_validate")
+
+    def run(exact=None, error=None, failures=0, **counters):
+        """One statement: `exact` is its whole output (a value, or "" for
+        NULL), `error` a text its ERROR line carries."""
+        sample = measure_in(backend, origin, objects, store, statement, VALIDATES,
+                            failures=failures)
+        if error is None:
+            assert sample["output"] == exact, (sample["output"], exact)
+        else:
+            assert "ERROR" in sample["output"] and error in sample["output"], sample["output"]
+        assert (sample["requests"]["catalog_config"], sample["requests"]["catalog_load_table"]) == \
+            (1, 1), "the catalog is walked alike"
+        check_ledgers(sample)
+        stats = sample["product"]["request_stats"]
+        for counter, value in counters.items():
+            assert stats[counter] == value, (counter, stats, counters)
+        return {kind: sample["requests"][kind] for kind in metadata_kinds}
+
+    # warm: each of the three objects asked about, each answered 304
+    found["warm"] = run(exact="20100", validate_gets=3, validated_reuses=3,
+                        invalidated_discards=0, auth_failures=0)
+    assert found["warm"] == {"metadata_whole": 0, "metadata_validate": 1, "manifest_list": 0,
+                             "manifest_list_validate": 1, "manifest": 0, "manifest_validate": 1}
+    # replaced in place: an empty manifest list, so the table has no rows
+    empty = Path(tempfile.mkdtemp(prefix="reader-reuse-empty-")) / "snap-1.avro"
+    write_avro(empty, MANIFEST_LIST_SCHEMA, {
+        "snapshot-id": "1", "parent-snapshot-id": "null",
+        "sequence-number": "1", "format-version": "2",
+    }, [])
+    origin.replace(listing, empty.read_bytes())
+    found["replaced"] = run(exact="", validate_gets=2, validated_reuses=1, invalidated_discards=1)
+    assert found["replaced"] == {"metadata_whole": 0, "metadata_validate": 1, "manifest_list": 1,
+                                 "manifest_list_validate": 1, "manifest": 0, "manifest_validate": 0}
+    origin.replace(listing, original)
+    found["restored"] = run(exact="20100", validate_gets=3, validated_reuses=2,
+                           invalidated_discards=1)
+    assert found["restored"] == {"metadata_whole": 0, "metadata_validate": 1, "manifest_list": 1,
+                                 "manifest_list_validate": 1, "manifest": 0, "manifest_validate": 1}
+    # the provider revokes the object between statements, credentials unchanged
+    origin.refused.add(listing)
+    found["revoked"] = run(error="read denied", failures=1, validate_gets=2, validated_reuses=1,
+                           invalidated_discards=0, auth_failures=1)
+    origin.refused.discard(listing)
+    found["after_revocation"] = run(exact="20100", validate_gets=2, validated_reuses=2,
+                                    invalidated_discards=0, auth_failures=0)
+    assert found["after_revocation"] == {"metadata_whole": 0, "metadata_validate": 1,
+                                         "manifest_list": 1, "manifest_list_validate": 0,
+                                         "manifest": 0, "manifest_validate": 1}
+    # gone
+    origin.remove(listing)
+    found["gone"] = run(error="not found", failures=1, validate_gets=2, validated_reuses=1,
+                        invalidated_discards=1, auth_failures=0)
+    origin.replace(listing, original)
+    found["after_gone"] = run(exact="20100", validate_gets=2, validated_reuses=2,
+                              invalidated_discards=0, auth_failures=0)
+    # a full body to the ranged probe: unqualified
+    origin.unqualified.add(listing)
+    found["full_body"] = run(exact="20100", validate_gets=3, validated_reuses=2,
+                             invalidated_discards=1)
+    assert found["full_body"] == {"metadata_whole": 0, "metadata_validate": 1, "manifest_list": 1,
+                                  "manifest_list_validate": 1, "manifest": 0, "manifest_validate": 1}
+    origin.unqualified.discard(listing)
+    found["after_full_body"] = run(exact="20100", validate_gets=2, validated_reuses=2,
+                                   invalidated_discards=0, auth_failures=0)
+    assert found["after_full_body"] == {"metadata_whole": 0, "metadata_validate": 1,
+                                        "manifest_list": 1, "manifest_list_validate": 0,
+                                        "manifest": 0, "manifest_validate": 1}, \
+        "an unqualified object is fetched plainly and never asked about again"
+    assert listing in store.unqualified, "the model agrees"
+    return found
+
+
 def environment(backend):
     """Where the behavior was observed (RULES §10): the source, the loaded
     module, the server and the pinned read-path settings."""
@@ -795,6 +1115,7 @@ def environment(backend):
         "server_version": backend.must("SELECT version()"),
         "debug_assertions": backend.must("SHOW debug_assertions"),
         "settings": SETTINGS,
+        "arms": ARMS,
         "origin": "in-process loopback REST catalog and object store",
         "evidence": "Emulator or fixture for request behavior; Local runtime for SQL results",
     }
@@ -894,23 +1215,34 @@ def drop_objects(backend, tag):
                 f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
 
 
-def run_probes(backend, origin, objects, tag, samples):
-    """The probes run with the settings on, so that they can catch reuse and a HEAD."""
-    backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS["on"].items()))
+def run_probes(backend, origin, objects, tag, samples, arm, store):
+    """The probes run with the settings on, set explicitly, so that they can
+    catch reuse, a HEAD and an unvalidated read; in the validate arm they
+    run with validation too. The default arm sets neither and must see the
+    same shape as on."""
+    # the settings the probes run under: on, or validate in that arm; the
+    # default arm sets nothing and is held to the on shape
+    probe_arm = "default" if arm == "default" else VALIDATES if arm == VALIDATES else "on"
+    if arm != "default":
+        set_arm(backend, probe_arm)
     found = {}
     for face in ("fdw", "managed"):
         found[f"w6_after_blind_commit/{face}"] = probe_next_statement(
-            backend, origin, objects, f"{tag}_{face}_small", "on", samples)
+            backend, origin, objects, f"{tag}_{face}_small", probe_arm, samples, store,
+            face == "fdw")
     for face in ("fdw", "managed"):
         # the planner's checks read tables without local statistics: one per
         # check, so the second cursor's probe has none left to give
         fresh = (f"{tag}_fdw_wide", f"{tag}_fdw_beta_small") if face == "fdw" else ()
         found[f"w5_cursor_and_scans_outside_the_executor/{face}"] = probe_cursor(
-            backend, origin, objects, f"{tag}_{face}_small", tag, fresh)
+            backend, origin, objects, f"{tag}_{face}_small", tag, probe_arm, store, fresh)
     found["w10_many_cursors"] = probe_many_cursors(backend, origin, objects,
-                                                   f"{tag}_fdw_small", tag)
+                                                   f"{tag}_fdw_small", tag, probe_arm, store)
     found["w11_failed_planner_estimate"] = probe_failed_planner_estimate(
         backend, origin, objects, f"{tag}_fdw_gone", f"{tag}_fdw_missing")
+    if arm == VALIDATES:
+        found["w12_the_validators_contract"] = probe_validation(
+            backend, origin, objects, f"{tag}_fdw_small", tag, store)
     return found
 
 
@@ -928,12 +1260,19 @@ def main():
     args = parser.parse_args()
     paired = args.arm == "paired"
     arm = args.arm
-    settings = {**SETTINGS, **ARMS.get(args.arm, {})}
+    # a fresh session starts from the defaults; the read-path policy is pinned
+    # and, in a single arm, so is that arm (the default arm sets nothing)
+    settings = dict(SETTINGS)
+    if not paired and arm != "default":
+        settings.update(ARMS[arm])
+    # the model of the validator's store, for the arms that validate
+    store = Store(None)
 
     tag = "rr_" + uuid4().hex[:8]
     scratch = Path(tempfile.mkdtemp(prefix="reader-reuse-"))
     try:
         objects, origin = build_world(tag, scratch, args.latency_ms / 1000)
+        store.objects = objects
         with origin.serve() as endpoint:
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
@@ -954,20 +1293,22 @@ def main():
                         function = f"{tag}_{face}_fn"
                         if paired:
                             workloads[f"{name}/{face}"] = run_paired(
-                                backend, origin, objects, name, relation, function, args.pairs)
+                                backend, origin, objects, store, name, relation, function,
+                                args.pairs)
                         else:
                             workloads[f"{name}/{face}"] = run_workload(
-                                backend, origin, objects, name, relation, function,
+                                backend, origin, objects, store, name, relation, function,
                                 args.arm, args.samples)
-                workloads.update(run_probes(backend, origin, objects, tag, args.samples))
-                # the probes ran with the setting on: count(*) runs with this
-                # arm's setting, and in the paired arm, which selects none,
-                # with the setting off
-                backend.must("\n".join(
-                    f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS.get(arm, {})
-                    else f"RESET {name};" for name in ARMS["on"]))
-                receipt["count_star"] = run_count_stars(
-                    backend, origin, objects, tag, "lakehouse.skip_file_head" in ARMS.get(arm, {}))
+                workloads.update(run_probes(backend, origin, objects, tag, args.samples, arm,
+                                            store))
+                # count(*) runs with this arm's settings again, set
+                # explicitly; the paired arm, which selects none, sets all
+                # off. The default arm sets neither, here as anywhere.
+                count_arm = "off" if paired else arm
+                if count_arm != "default":
+                    set_arm(backend, count_arm)
+                receipt["count_star"] = run_count_stars(backend, origin, objects, tag,
+                                                        count_arm, store)
             finally:
                 # A failed run must not hide behind its own cleanup, and a
                 # failed cleanup must not pass for a clean one.

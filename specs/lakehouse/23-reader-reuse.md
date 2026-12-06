@@ -1,11 +1,12 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
 Status: PROPOSED v1 (2026-12-05). Slices 0 (§2, measure), 1 (§4, statement
-scope) and 2 (§5, manifest-length open) are implemented. Slice 3 (§6) is
-planned and lands behind a GUC that defaults to today's behavior. Slices 1
-and 2 amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3
-amends spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
-RULES §10; every claim below names where it was observed.
+scope) and 2 (§5, manifest-length open) are implemented. Slice 3 (§6) has
+its `validate` mode implemented, behind a GUC that defaults to today's
+behavior; its `root` mode is planned. Slices 1 and 2 amend spec 15 §6.2 and
+spec 09 (reader statement scope); slice 3 amends spec 15 §6.3, spec 09 and
+spec 21 §6. Evidence classes follow RULES §10; every claim below names where
+it was observed.
 
 ## 1. Problem
 
@@ -418,27 +419,154 @@ What this establishes:
    other request kind is identical, and exactly one HEAD per file open is
    gone.
 
-## 6. Slice 3 — cross-statement reuse (planned)
+## 6. Slice 3 — cross-statement reuse: `validate` (implemented), `root` (planned)
 
-**Not implemented.** GUC `lakehouse.reuse_metadata`, `off` (default),
-`validate` or `root`; `lakehouse.reuse_max_bytes`.
+GUC `lakehouse.reuse_metadata`, enum: `off` (default) or `validate`.
+`lakehouse.reuse_max_bytes`, integer bytes, default 67108864 (64 MB). Both
+`PGC_USERSET`; the first is read at each read of a metadata object, the
+second when it is set. `root` is not offered: it would serve the objects a
+validated `metadata.json` names without a request of their own, which
+amends invariant I1 and needs the owner's sign-off as such. With the setting
+off, every request sequence is exactly what it was.
 
-A bounded per-backend store keeps metadata bytes with their ETag, keyed by
-storage-authority fingerprint, bucket and key.
+**What it does.** A handle's first read of a metadata object it reads
+through an unbound S3 location (`metadata.json`, a manifest list, a
+manifest) is, when an earlier statement through the same principal stored
+that object, a one-byte conditional GET: `GET` with `Range: bytes=0-0` and
+`If-None-Match: <etag>`, signed with the handle's credentials. A 304 serves
+the stored bytes; a 206 fetches the whole object again and replaces the
+entry; 401 and 403 fail closed and drop the entry; 404 drops it and raises
+not-found; a full body (200) answering the ranged probe means the provider
+is unqualified for conditional requests: the plain fetch follows and the
+object is never filled again. No other answer serves stored bytes.
 
-- `validate`: each statement's first read of a cached object is a one-byte
-  conditional GET. 304 reuses, 206 refetches and replaces, 403 and 401 fail
-  closed and discard, 404 discards and raises not-found. A full body to a
-  ranged probe means the provider is unqualified: plain fetch, never fill.
-  This cuts bytes and parse time, not request count.
-- `root` (opt-in, needs a sign-off as an I1 amendment): one probe per table per
-  statement on `metadata.json`; the content-unique objects it names are then
-  served without requests. This is the mode that cuts request count for a
-  repeated single-scan statement.
+The mode cuts bytes and parse time, not request count. Each stored object
+still costs one request per handle that reads it, a one-byte probe where it
+was a whole GET; the catalog walk is unchanged, and the catalog pointer is
+re-read by every statement (R3), so another engine's commit is a plain walk
+of the objects it names.
 
-The ordered qualification of spec 21 §6.3 is written first in `validate` mode:
-revocation between statements, single-object denial, sibling root, replacement
-after validation.
+**The store** (`reuse/store.rs`). A bounded per-backend map of an object's
+bytes and the ETag they were served with, keyed by the storage authority a
+handle was opened for (endpoint, region, access key and secret, as one
+SHA-256 digest), its bucket and its key: the statement scope's handle key,
+with the bucket beside it. Only the digest is kept; no credential is. Only
+an unbound S3 handle carries an authority (`StorageIo::open`); a bound
+read's handles, and local and `http` stores, carry none, so nothing of a
+bound read reaches the store and nothing of the store reaches a bound read.
+A parallel worker is a process of its own. `lakehouse.reuse_max_bytes` caps
+the payload bytes held; past it the entry used longest ago is dropped, and
+an object larger than the cap is never kept.
+
+Only a completed, authorized plain fetch fills the store, and only from a
+strong `ETag` (not `W/`): a weak validator compares representations that are
+merely equivalent, and no validator leaves nothing to ask by. An object
+served without one is fetched and never kept.
+
+**How a validated entry meets the block cache** (`reuse/validate.rs`). The
+validator sits where the metadata reads were: `metadata.json` in the
+statement's observation (`CatalogClient::observe`) and the manifest list
+and each manifest in `plan_snapshot`, each through
+`reuse::validate::read`. With the setting off, or through a handle without
+an authority, that is the read of spec 15 §6.2 as it was. With it on, the
+handle's block cache is asked first: a hit is no request, the entry having
+been fetched by this handle or kept after its validation in this statement.
+On a miss the validator runs, and what it returns is kept under the handle
+as a fetched entry is, so the handle's next read of the object is again no
+request (I1: the probe was that handle's first read, and it reached the
+provider). Under the statement scope the statement's one handle reads each
+object once, as before; with the scope off, each object's handle of its own
+asks for itself, once per scan.
+
+**Every answer to the probe.**
+
+| The probe's answer | The read | The entry | Counted as |
+|---|---|---|---|
+| 304 | the stored bytes | kept | `validated_reuses` |
+| 206, strong `ETag` | the object fetched again, behind `If-Match` of the `ETag` the 206 named | replaced | `invalidated_discards` |
+| 206, weak or no `ETag` | the object fetched again | dropped; never filled | `invalidated_discards` |
+| 401, 403 | denied: an error, no bytes | dropped | `auth_failures` |
+| 404 | not found: an error | dropped | `invalidated_discards` |
+| 412 on the refetch, or a body that is not the length the 206 named | an error: replaced after its validation, or not what its validator said; two generations of one object are never read | dropped | `invalidated_discards` |
+| anything else, then a plain fetch that succeeds | the plain fetch | dropped; the object is remembered as unqualified, in a bounded set of 1024, and is never probed or filled again | `invalidated_discards` |
+| anything else, then a plain fetch that fails | that error | kept: nothing was learned | nothing |
+| the client's retries exhausted (5xx, 408, 429) | by the plain fetch's outcome, as one of the two rows above | | |
+
+`validate_gets` counts each probe once its exchange completes, whatever its
+status; a probe the client retries internally is one probe in the ledger and
+more on the wire. The three outcome counters sum to it unless a provider
+failed a probe's plain fetch too. In `lakehouse.origin_stats()` a probe
+answered 304 or 206 counts as a ranged read of its body's length, 0 or 1
+byte; no other probe counts there.
+
+**Why the refetch is pinned.** The 206 names the object's new `ETag` and
+its length. The read behind it carries `If-Match` of that `ETag` and must
+return a body of that length under it (spec 21 §6.2: later misses of a
+pinned object carry its version, and a replacement of a pinned object is an
+error, never a silent refresh). A metadata object is read whole, so the
+refetch is the only read that follows a validation in the same statement.
+
+**What the client can and cannot tell.** `object_store` reports 304, 401,
+403, 404 and 412 as errors of their own kinds. Every other answer is one
+generic error: a full body to a ranged request, a `Content-Range` for
+another range, 416, a redirect, a 400, a 5xx or a 408 once the client's
+retries run out, a transport failure, and a refusal whose body is not text.
+The validator does not tell among them by their message: it makes the plain
+fetch that a read is always allowed, and the fetch's outcome decides (the
+two "anything else" rows). A provider that fails the probe and the plain
+read alike costs the statement one more round of the client's retries before
+the error it would have raised, and teaches the store nothing.
+
+**Not changed.** The managed cut's authorization flow: a bound read admits
+its objects through its root and never consults the store. The write path's
+`metadata.json` reads (`write_table_open`, `commit_append`) are plain
+fetches: a write session asks the catalog afresh and reads what it names.
+Rows, plans and digests do not depend on the setting (I2): the stored bytes
+are the provider's, or the provider's 304 says so.
+
+**Pinned by.** In the Rust core (`reuse/validate_tests.rs`, in the order
+spec 21 §6.3 sets, then the rest):
+`validated_reuse_fails_closed_when_the_provider_revokes_between_statements`,
+`validated_reuse_denies_a_single_object`,
+`validated_reuse_never_crosses_sibling_roots_or_credentials`,
+`validated_reuse_errors_when_an_object_is_replaced_after_validation`,
+`full_body_answer_to_a_ranged_probe_is_unqualified_not_reused`,
+`reuse_store_evicts_by_byte_cap` (`reuse/store_tests.rs`) and
+`reuse_off_reproduces_the_baseline_request_counts`; then
+`a_stored_object_is_served_only_after_its_one_byte_validation` (spec 21
+§6.1's probe: a signed GET, `bytes=0-0`, `If-None-Match`, never a HEAD),
+`a_replaced_object_is_fetched_again_and_replaces_its_entry`,
+`an_object_the_provider_no_longer_has_is_not_found_and_dropped`,
+`a_range_the_object_cannot_satisfy_drops_the_entry_and_refetches`,
+`a_probe_answered_with_another_range_is_unqualified`,
+`a_failed_provider_raises_and_the_entry_stays`,
+`a_probe_the_client_retries_is_one_probe_to_the_ledger`,
+`an_object_without_a_strong_etag_is_fetched_and_never_stored`,
+`a_replacement_without_a_strong_etag_ends_the_objects_reuse`,
+`a_body_that_is_not_the_length_the_probe_named_is_an_error`,
+`a_failed_refetch_drops_the_entry_the_probe_showed_stale`,
+`a_validated_read_is_kept_in_the_handles_block_cache`,
+`under_the_statement_scope_only_the_first_scan_asks`,
+`only_an_unbound_s3_handle_carries_a_store_authority`; the ledger's export
+in `ffi.rs` (`request_stats_export_keeps_each_counter_in_its_field`,
+`request_stats_counts_the_validators_events`); the settings and the
+jsonb's fields in `gucs.sql` and `request_stats.sql`; and the smoke's
+`validate` arm: every metadata read of every validate-arm statement is
+checked against a model of the store (a held object is probed, an unheld
+one fetched whole, an unqualified one fetched whole and never probed), and
+`w12_the_validators_contract` runs the scripted provider: an object replaced
+in place, refused, gone, and answered with a full body.
+
+**Not exercised.** No parallel plan ran under the setting: the smoke's
+statements are serial and the Rust tests are one thread. A worker is a
+process with a store of its own, so it fetches plainly and fills its own;
+that is read from the code, not measured.
+
+**`root` (planned, opt-in, needs a sign-off as an I1 amendment).** One probe
+per table per statement on `metadata.json`; the content-unique objects it
+names are then served without requests. This is the mode that cuts request
+count for a repeated single-scan statement. The store and the validator
+above are its base.
 
 ## 7. Not in this spec
 

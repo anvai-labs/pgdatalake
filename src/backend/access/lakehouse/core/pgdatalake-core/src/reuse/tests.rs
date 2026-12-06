@@ -426,11 +426,11 @@ fn other_storage_keys_never_read_through_the_statement_handle() {
     let object_reads: Vec<_> = origin
         .since(mark)
         .into_iter()
-        .filter(|(_, path, _, _)| !path.starts_with("/v1/"))
+        .filter(|served| !served.path.starts_with("/v1/"))
         .collect();
     assert_eq!(object_reads.len(), WALK - 2, "its metadata and manifests");
-    for (_, path, _, access_key) in &object_reads {
-        assert_eq!(access_key, "key-b", "read of {path}");
+    for served in &object_reads {
+        assert_eq!(served.access_key, "key-b", "read of {}", served.path);
     }
 }
 

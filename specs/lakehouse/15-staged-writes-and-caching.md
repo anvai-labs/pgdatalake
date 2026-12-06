@@ -515,6 +515,19 @@ access before reuse. Local planning and explain-only initialization keep
 plain EXPLAIN free of origin I/O in the serving configuration. Upper
 COUNT delays origin access until the first row is demanded.
 
+Across statements (2026-12-06, [spec 23](23-reader-reuse.md) §6), behind
+`lakehouse.reuse_metadata = validate` (default `off`): a per-backend store
+keeps a metadata object's bytes with the `ETag` the provider served them
+with, keyed by the storage authority of the handle that fetched them (a
+digest), its bucket and its key, and capped by `lakehouse.reuse_max_bytes`.
+"A new remote handle establishes provider access before reuse" is kept as
+it was: the handle's first read of a stored object is a one-byte
+conditional GET, and the stored bytes are served only on its 304; a 401,
+403 or 404 fails closed and drops the entry. The validated bytes are then
+kept under the handle in the block cache of §6.2, so the handle's later
+reads of the object are hits. With the setting off nothing crosses a
+statement. Bound reads do not use the store.
+
 ### 6.3a Layer 2a: parquet page indexes + bloom filters through the same cache (parquet ≥ 60)
 
 **Scope decision (2026-11-21, after the parquet/arrow 60.1.0 bump).**

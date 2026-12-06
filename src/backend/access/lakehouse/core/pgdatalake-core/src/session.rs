@@ -18,7 +18,7 @@ use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
 use crate::reuse::scope;
 use crate::scan::{ScanPlan, ScanPredicate};
-use crate::storage::{fetch_metadata, S3Options};
+use crate::storage::S3Options;
 
 /// Client-side storage credentials/overrides (from secure Postgres settings;
 /// catalog-served `s3.*` config keys are merged under these, doc 03 §2).
@@ -667,7 +667,11 @@ impl CatalogClient {
         // deferred-but-inert (they affect writers, not read correctness).
         let s3 = self.s3_client.merged(&config);
         let (io, location, authority) = scope::storage_handle(&lt.metadata_location, &s3)?;
-        let md = fetch_metadata(&io, &location)?;
+        // metadata.json through the validator (spec 23 §6): with
+        // `lakehouse.reuse_metadata = validate` the provider is asked, for
+        // one byte, before bytes an earlier statement stored are served.
+        let bytes = crate::reuse::validate::read(&io, &location)?;
+        let md = crate::storage::parse_metadata(bytes)?;
         let observation = Arc::new(scope::TableObservation::new(md, s3, authority));
         if let Some(key) = key {
             scope::remember_observation(key, Arc::clone(&observation));
