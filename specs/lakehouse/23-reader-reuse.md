@@ -467,6 +467,8 @@ observation under REPEATABLE READ.
   an identical patch before the branch's later rebases
 - The way back to the defaults and the `default` arm's premise (§9): the
   smoke's w13 and its `default` arm, both in CI
+- A table of 56 small files, scanned once and twice (§9):
+  [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json)
 
 ## 9. The defaults (2026-12-06)
 
@@ -602,5 +604,24 @@ can go. Another scans it twice, so that the second scan's walk, HEADs,
 footer ranges and data ranges can go too. Each file holds one group of ten
 rows, so both are fixture class: on a table whose data ranges dominate,
 metadata is a much smaller share of the requests, and so is the saving. CI
-holds both arms of both statements to their exact counts. The receipt
-follows.
+holds both arms of both statements to their exact counts.
+
+[Receipt](modules/fixtures/reader-reuse-many-files-paired.json) on the
+commit that renamed the drill, 2026-12-06: the off arm with both settings
+set off against the defaults, 7 pairs in one backend, 10 ms emulated per
+request.
+
+| Statement | Arm | Requests, both faces | Median ms, foreign table (min–max) | Median ms, managed table (min–max) |
+|---|---|---:|---|---|
+| One scan | both settings off | 231 | 3272.5 (3205.9–3359.7) | 3314.2 (3272.6–3364.3) |
+| One scan | the defaults | 175 | 2476.6 (2436.4–2533.5) | 2480.8 (2404.3–2522.5) |
+| Two scans | both settings off | 462 | 6602.4 (6539.1–6690.3) | 6309.8 (5895.9–6656.6) |
+| Two scans | the defaults | 175 | 2491.0 (2411.1–2526.8) | 2448.0 (2184.9–2497.0) |
+
+Both faces issue the same requests. On the single scan the defaults remove
+the 56 HEADs and nothing else, 24%: the manifest-length open does all of
+it. On the two-scan statement they remove 287 of 462, 62%: the first scan's
+56 HEADs by the manifest-length open, and the second scan's walk of seven
+requests, 56 HEADs, 112 footer ranges and 56 data ranges by the scope. The
+time saved is the emulated latency of the requests removed and is not a
+provider claim.
