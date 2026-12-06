@@ -30,9 +30,12 @@ pub(crate) enum ReuseScope {
 }
 
 thread_local! {
-    /// The GUC's default, `statement` (spec 23 §9): the host's assign hook
-    /// runs when a session sets the setting, so a reader of the core that ran
-    /// none must start in the default all the same.
+    /// The GUC's default, `statement` (spec 23 §9). A host that defines the
+    /// setting runs its assign hook with the boot value as it does, so under
+    /// PostgreSQL this value is replaced before the first statement, whatever
+    /// a session sets or never sets. It is what the crate starts from when no
+    /// host does: its own tests, and a reader that embeds it without
+    /// PostgreSQL.
     static MODE: Cell<ReuseScope> = const { Cell::new(ReuseScope::Statement) };
     static STACK: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
     /// The scopes whose statements the host is running, the one it took up

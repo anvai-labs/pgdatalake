@@ -452,26 +452,51 @@ observation under REPEATABLE READ.
 
 ## 8. Evidence index
 
-- Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
-- Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
+- Baseline, slice 0:
+  [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
+- Slice 1, statement scope:
+  [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
+- Slice 2, manifest-length open:
+  [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
   measured on the commit of an identical patch before the branch's last rebase
 - Slice 3: pending.
-- The defaults (§9): [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
-  the off arm set explicitly against the defaults
+- The defaults (§9):
+  [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
+  the off arm set explicitly against the defaults, measured on the commit of
+  an identical patch before the branch's later rebases
+- The way back to the defaults and the `default` arm's premise (§9): the
+  smoke's w13 and its `default` arm, both in CI
 
 ## 9. The defaults (2026-12-06)
 
 `lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
 in a session that sets neither. The owner decided this on the evidence
-below. A session that wants the earlier behavior sets one or both off, and
-`RESET` returns to the default.
+below. A session that wants the earlier behavior sets one or both off.
 
-The Rust core starts in the same defaults, because the host's assign hooks
-run only when a session sets a setting: a backend that never runs `SET`
-shares and sends no HEAD. Two Rust tests pin that on a thread that never ran
-a setting, and the smoke's `default` arm, which sets nothing, is held to the
-`on` arm's shape.
+Three ways back need no restart, and each must return to the defaults in the
+core as well as in the setting: `RESET`, `SET ... = DEFAULT`, and the end of
+a transaction that set them locally. The smoke sets both settings off, takes
+each way, checks that `pg_settings` shows both back at their default from
+the default source, and holds the statement that follows to the defaults'
+shape (w13). A hook that stopped short of the default would leave the
+setting reading `statement` and `on` while the core still shared nothing and
+sent a HEAD; nothing else in the repository would notice.
+
+A hosted backend takes the defaults from the C side. PostgreSQL runs a
+setting's assign hook with its boot value when the variable is defined
+(`InitializeOneGUCOption`, from `define_custom_variable`, inside the
+module's `_PG_init`), so the core holds the C default before the backend's
+first statement, whatever a session later sets or never sets. The core's own
+initial values are the same defaults for a reader that embeds the crate
+without a host, which today is its tests; for such a reader this decision
+changes behavior too. Two Rust tests pin those initial values on a thread
+that never ran a setting.
+
+The smoke's `default` arm sets nothing. It first checks its premise where
+PostgreSQL keeps it: `pg_settings` must show both settings at their default
+from the default source, so that neither a role's nor a database's setting
+nor the configuration file is supplying what the arm claims to leave alone.
+The arm is then held to the `on` arm's shape.
 
 What the decision rests on:
 
@@ -485,9 +510,9 @@ What the decision rests on:
    metadata requests against 513 data ranges once window growth is on. The
    SF10 guarded q9 has 56 files and 112 footer reads, two opens per file
    (spec 21 §3).
-3. **Neither setting adds a request**, unlike window growth, which stayed
-   opt-in after a q4-class regression (spec 21 §16.3). A statement that
-   shares nothing issues what it did.
+3. **Neither setting adds a request.** A statement that shares nothing
+   issues what it did, and a file opened at its manifest length issues one
+   request fewer, the HEAD.
 4. **The receipts.** Paired in one backend, 7 pairs, 10 ms emulated per
    request, FDW face (the managed face within a few milliseconds):
    [statement scope](modules/fixtures/reader-reuse-scope-paired.json),
@@ -497,7 +522,8 @@ What the decision rests on:
    workloads: 31% fewer on average, unweighted.
 
 [Paired receipt](modules/fixtures/reader-reuse-defaults-paired.json) on the
-commit that changed the defaults, 2026-12-06: the off arm with both
+commit that changed the defaults, 2026-12-06, measured on the commit of an
+identical patch before the branch's later rebases: the off arm with both
 settings set off, the on arm with the shape the defaults produce, as the
 `default` arm asserts. FDW face; the managed face's medians are within
 8 ms.
@@ -515,19 +541,51 @@ An unweighted average of the five: 31% fewer requests, 31% less time at
 is not a provider claim.
 
 What it does not rest on: a paired run of the new defaults on the SF10
-data. That server was out of reach when the decision was taken. A local run
-on an SF10-guarded-q9 shape, 56 small files read twice in one statement,
-gave 462 → 175 requests; it is fixture class, since small files make
-metadata a large share. On a scan whose data ranges dominate, the saving is
-bounded by the metadata share of its requests: 24% of q9's GETs with window
-growth on, 3% with it off. The SF10 paired run remains to be taken.
+data. That server was out of reach when the decision was taken, and the
+SF10 paired run remains to be taken. On a scan whose data ranges dominate,
+the saving is bounded by the metadata share of its requests: 24% of q9's
+GETs with window growth on, 3% with it off (spec 21 §5.2). What the two
+settings take away on the SF10 guarded q9's request shape is measured on a
+stand-in, below.
 
-What changes for a session that sets neither: every scan of a table inside
-one statement observes one snapshot (§4), and a file whose stored length
-differs from its manifest's is an error where it was read after a HEAD (§5).
+What changes for a session that sets neither:
+
+- Every scan of a table inside one statement observes one snapshot (§4).
+- **A file whose stored length differs from its manifest's
+  `file_size_in_bytes` is an error** on both faces, where it was read after
+  a HEAD (§5). The open fails when the file is opened, so at execution: a
+  scan, `EXPLAIN ANALYZE`, `ANALYZE`, a managed `DELETE` or `UPDATE` and a
+  cursor's fetch all fail, a plain `EXPLAIN` succeeds, and a cursor first
+  returns the rows that precede that file. The message names the file and
+  both sizes, `lakehouse: could not open task 2
+  (s3://warehouse/…/data-3.parquet): storage decode error: parquet: object
+  size 2262 differs from the manifest's 2263 (…/data-3.parquet)`, with
+  SQLSTATE 58030; `ANALYZE` of a foreign table raises 22000. A declared
+  length of zero fails as shorter than a footer, a negative one as not a
+  byte length. Tables whose writers record the exact size are not affected.
+- **A bare `count(*)` on a foreign table still answers from the manifest**
+  while a scan of that table fails, as it does for any file that cannot be
+  read: the count is true to the manifest.
+- **The way back:** `SET lakehouse.skip_file_head = off` reads the table
+  after a HEAD again; `SET lakehouse.reuse_scope = off` gives each scan its
+  own walk again.
 
 Tests whose subject is not the reuse settings set them off where they
 assert the earlier request sequence, so that each keeps testing what it was
 written for; `origin-stats-check.py` also has a block for the defaults,
 against the fixture servers. The smoke sets every reuse setting explicitly
-in every arm but `default`.
+in every arm but `default`. #172's parallel fixtures set neither where they
+check the defaults: a parallel statement's leader loads the table once and
+no process sends a HEAD, on both faces; with the scope off each scan loads;
+and with `skip_file_head` off in a leader that opted out of reading, the
+workers send one HEAD per file, on the leader's setting.
+
+### The SF10 guarded q9's shape, a stand-in
+
+`src/test/lakehouse/fixtures/reader-reuse-q9shape.py` builds the request
+shape spec 21 §3 gives the SF10 guarded q9, 56 data files opened twice in
+one statement, on files small enough for an in-process origin to hold, and
+reads it on both faces with both settings off and with the defaults. It is
+fixture class: on files that small, metadata is most of the requests, so
+what it shows is an upper bound for a table whose data ranges dominate. CI
+holds both arms to their exact shape.

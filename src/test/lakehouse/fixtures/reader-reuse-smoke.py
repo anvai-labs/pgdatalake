@@ -15,8 +15,13 @@ faces: a foreign table and an attached managed table.
 the reuse settings are specified to produce: no HEAD on a file open (spec 23
 §5) besides the sharing of §4. `--arm default` sets neither reuse setting
 and asserts the same shape as `on`: `statement` and `on` are the defaults
-(spec 23 §9). `--arm paired` runs the off and on arms, one pair at a time in
-one backend, and is the receipt the spec quotes.
+(spec 23 §9). It first checks that premise where PostgreSQL keeps it, in
+`pg_settings`: both settings at their default from the default source. Every
+arm but `paired` then takes the way back (w13): after setting both off,
+`RESET`, `SET ... = DEFAULT` and a rolled-back `SET LOCAL` must leave the
+defaults in force in the core as well as in the settings. `--arm paired` runs
+the off and on arms, one pair at a time in one backend, and is the receipt
+the spec quotes.
 """
 
 import argparse
@@ -61,6 +66,13 @@ ARMS = {
     "on": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"},
     "default": {},
 }
+# The defaults the `default` arm relies on (spec 23 §9), and where they must
+# come from: a role's or a database's setting or the configuration file would
+# give the arm its values without the arm saying so.
+DEFAULTS = {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"}
+SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
+                 "ANY(ARRAY['lakehouse.reuse_scope', 'lakehouse.skip_file_head']) "
+                 "ORDER BY name;")
 RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_reset();"
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
@@ -397,6 +409,18 @@ def report(name, relation, runs):
 def set_arm(backend, arm):
     """Set every reuse setting as `arm` means it, explicitly."""
     backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS[arm].items()))
+
+
+def check_defaults(backend):
+    """Both reuse settings are at their default, and the default is where they
+    got it (`pg_settings`' `source`): the premise of the `default` arm, and of
+    every way back to the defaults. Returns what `pg_settings` showed."""
+    rows = backend.must(SETTINGS_ROWS).splitlines()
+    seen = dict((name, (setting, source)) for name, setting, source in
+                (row.split("|") for row in rows))
+    assert seen == {name: (value, "default") for name, value in DEFAULTS.items()}, (
+        "the reuse settings are not at their defaults from the default source", seen)
+    return rows
 
 
 def reuses(arm):
@@ -913,10 +937,54 @@ def drop_objects(backend, tag):
                 f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
 
 
+def probe_way_back(backend, origin, objects, relation):
+    """The way back to the defaults (spec 23 §9) reaches the core as well as
+    the setting. After a session set both reuse settings off, three ways back
+    leave the defaults in force: `RESET`, `SET ... = DEFAULT`, and the end of
+    a transaction that set them locally. Each must show both settings at their
+    default from the default source, and the statement must then have the
+    defaults' shape. A hook that stopped short of the default would leave the
+    setting reading `statement` and `on` while the core still shares nothing
+    and sends a HEAD."""
+    table, template, value, scans, _, _ = WORKLOADS["w2_three_scans"]
+    statement = template.format(t=relation)
+    files, manifests = TABLE_SHAPE[table]
+    ways = (
+        ("reset", "RESET lakehouse.reuse_scope; RESET lakehouse.skip_file_head;"),
+        ("set_default", "SET lakehouse.reuse_scope = DEFAULT; "
+                        "SET lakehouse.skip_file_head = DEFAULT;"),
+        # ends where the transaction began: at the defaults. The SELECT shows
+        # both settings off inside the transaction, so the rollback has
+        # something to undo.
+        ("rolled_back_set_local", "BEGIN; SET LOCAL lakehouse.reuse_scope = off; "
+                                  "SET LOCAL lakehouse.skip_file_head = off; "
+                                  "SELECT current_setting('lakehouse.reuse_scope') || '|' || "
+                                  "current_setting('lakehouse.skip_file_head'); ROLLBACK;"),
+    )
+    found = {}
+    for name, way in ways:
+        if name == "rolled_back_set_local":
+            check_defaults(backend)
+        else:
+            set_arm(backend, "off")
+        shown = backend.must(way)
+        if name == "rolled_back_set_local":
+            assert "off|off" in shown, ("the transaction did not set both off", shown)
+        rows = check_defaults(backend)
+        sample = measure(backend, origin, objects, statement)
+        assert sample["output"] == str(value), (name, sample["output"], value)
+        # three scans of one table: one walk under the defaults, and no HEAD
+        check(sample, scans=scans, walks=1, manifests=manifests, files=files, skip_head=True)
+        found[f"w13_way_back/{name}"] = dict(report(f"w13_way_back/{name}", relation, [sample]),
+                                             settings=rows)
+    return found
+
+
 def run_probes(backend, origin, objects, tag, samples, arm):
     """The probes run with the settings on, so that they can catch reuse and a
     HEAD: set explicitly, except in the default arm, which sets neither and
-    must see the same shape."""
+    must see the same shape. The paired arm is a receipt: it takes no way
+    back."""
     if arm != "default":
         set_arm(backend, "on")
     found = {}
@@ -933,6 +1001,8 @@ def run_probes(backend, origin, objects, tag, samples, arm):
                                                    f"{tag}_fdw_small", tag)
     found["w11_failed_planner_estimate"] = probe_failed_planner_estimate(
         backend, origin, objects, f"{tag}_fdw_gone", f"{tag}_fdw_missing")
+    if arm != "paired":
+        found.update(probe_way_back(backend, origin, objects, f"{tag}_fdw_small"))
     return found
 
 
@@ -960,10 +1030,15 @@ def main():
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
                 create_objects(backend, endpoint, tag, settings)
+                # The default arm sets neither reuse setting, and nothing else
+                # may have: its premise is checked before anything runs.
+                if arm == "default":
+                    check_defaults(backend)
                 receipt = {
                     "environment": environment(backend),
                     "arm": args.arm,
                     "settings": settings,
+                    "settings_sources": backend.must(SETTINGS_ROWS).splitlines(),
                     "latency_ms": args.latency_ms,
                     "samples": args.samples,
                     "pairs": args.pairs if paired else 0,

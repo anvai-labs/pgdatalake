@@ -286,6 +286,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm on
           # the defaults, set by nothing, must produce the on arm's shape (spec 23 §9)
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm default
+          # the SF10 guarded q9's request shape, both settings off against the defaults (spec 23 §9)
+          python3 src/test/lakehouse/fixtures/reader-reuse-q9shape.py
           python3 src/test/lakehouse/fixtures/q4-cte-stats-check.py
           python3 src/test/lakehouse/fixtures/q4-pivot-check.py
           python3 src/test/lakehouse/fixtures/telemetry-stats-check.py

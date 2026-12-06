@@ -461,9 +461,10 @@ fn with_reuse_off_every_remote_object_opens_its_own_handle() {
 }
 
 /// The core's initial mode is the GUC's default, `statement` (2026-12-06,
-/// spec 23 §9). The assign hook runs when a session sets the setting, so a
-/// reader of the core that ran none starts in the default all the same: on
-/// a thread of its own, where no test called `set_mode`, a statement shares.
+/// spec 23 §9). PostgreSQL replaces it at once, since the server runs a
+/// setting's assign hook with its boot value when the variable is defined;
+/// the crate without a host keeps it. On a thread of its own, where no test
+/// called `set_mode`, a statement shares.
 #[test]
 fn a_thread_that_never_ran_set_shares() {
     let second = std::thread::spawn(|| {

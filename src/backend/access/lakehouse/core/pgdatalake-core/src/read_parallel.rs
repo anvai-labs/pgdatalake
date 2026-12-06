@@ -67,9 +67,11 @@ impl Drop for LookaheadWindows {
 /// Whether a scan trusts the manifest's `file_size_in_bytes` (spec 23 §5):
 /// its Parquet opens then send no HEAD. Set by `lakehouse.skip_file_head`
 /// and read once, when a scan's plan is prepared. The initial value is the
-/// GUC's default, `on` (spec 23 §9): the host's assign hook runs when a
-/// session sets the setting, so a reader of the core that ran none must
-/// start in the default all the same.
+/// GUC's default, `on` (spec 23 §9). A host that defines the setting runs
+/// its assign hook with the boot value as it does, so under PostgreSQL this
+/// value is replaced before the first scan, whatever a session sets or never
+/// sets. It is what the crate starts from when no host does: its own tests,
+/// and a reader that embeds it without PostgreSQL.
 static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn set_skip_file_head(enabled: bool) {

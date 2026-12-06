@@ -44,14 +44,16 @@ atomicity server-side.
 - Range GETs sized to row-group footer granularity: footers fetched first
   (last `footer_read_size` = 256KB, extend on miss), column chunks fetched per
   row-group group of parallel tasks.
-- *(2026-12-05, [spec 23](23-reader-reuse.md) §5)* A Parquet file open sent
-  one HEAD for the object's length before its two footer ranges. With
-  `lakehouse.skip_file_head = on` (default `off`) the reader takes the length
-  from the manifest's `file_size_in_bytes` and the first footer range's
-  `Content-Range` must name the same length; otherwise the open fails and no
-  HEAD follows. `StorageIo::get_range_with_meta` is the ranged read that
-  returns the length and the ETag a response carries. Position-delete and
-  equality-delete files are read whole and never sent a HEAD.
+- *(2026-12-05, [spec 23](23-reader-reuse.md) §5; on by default since
+  2026-12-06, §9)* A Parquet file open sent one HEAD for the object's length
+  before its two footer ranges. With `lakehouse.skip_file_head = on`, the
+  default, the reader takes the length from the manifest's
+  `file_size_in_bytes` and the first footer range's `Content-Range` must name
+  the same length; otherwise the open fails and no HEAD follows. With the
+  setting `off` it sends the HEAD again.
+  `StorageIo::get_range_with_meta` is the ranged read that returns the length
+  and the ETag a response carries. Position-delete and equality-delete files
+  are read whole and never sent a HEAD.
 - Prefetch depth: `lakehouse.io.prefetch = 4` concurrent chunk GETs per task; cancel
   (`CHECK_FOR_INTERRUPTS`) honored between chunk boundaries, never mid-request.
 - Retry policy: exponential backoff with jitter, honor `Retry-After` on 503,

@@ -120,30 +120,46 @@ def exercise(db, directory):
         assert file_gets and all(f"/warehouse/{db}/" + Path(p).name in
                                  {f"/warehouse/{db}/" + Path(x).name for x in planned} for p in file_gets), file_gets[:3]
 
-        # Spec 23's statement scope composes: with lakehouse.reuse_scope =
-        # statement the leader's session joins the statement's scope and each
-        # worker's imported plan opens per object; the answer is the serial one.
+        # Spec 23's statement scope composes: the leader's session joins the
+        # statement's scope and each worker's imported plan opens per object;
+        # the answer is the serial one. `statement` is the default (spec 23
+        # §9), so these statements set nothing; with the scope off it is the
+        # serial one too.
         sql(db, f"""
             CREATE FOREIGN TABLE fevents2 (score bigint, label text) SERVER catalog
                 OPTIONS (table '{db}.events');
             ANALYZE fevents2;
         """)
         scope_join = "SELECT count(*) FROM events a JOIN fevents2 b ON a.score = b.score"
-        assert sql(db, SERIAL + "SET lakehouse.reuse_scope = statement; " + scope_join) == str(total)
-        assert sql(db, PARALLEL + "SET lakehouse.reuse_scope = statement; " + scope_join) == str(total)
+        assert sql(db, SERIAL + scope_join) == str(total)
+        assert sql(db, PARALLEL + scope_join) == str(total)
         scope_agg = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
-        assert sql(db, SERIAL + "SET lakehouse.reuse_scope = statement; " + scope_agg) == serial
-        assert sql(db, PARALLEL + "SET lakehouse.reuse_scope = statement; " + scope_agg) == serial
+        assert sql(db, SERIAL + scope_agg) == serial
+        assert sql(db, PARALLEL + scope_agg) == serial
+        scope_off = "SET lakehouse.reuse_scope = off; "
+        assert sql(db, SERIAL + scope_off + scope_join) == str(total)
+        assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
+        assert sql(db, PARALLEL + scope_off + scope_agg) == serial
         sql(db, "DROP FOREIGN TABLE fevents2")
 
         # #177's plan-time lakehouse.skip_file_head travels with the exported
-        # plan: with it on in the leader, NO process sends a HEAD for a data
-        # file, and the answer is the serial one under the same setting.
-        n0 = len(calls)
+        # plan, both ways. On, the default (spec 23 §9), NO process sends a
+        # HEAD for a data file. Off in the leader, a HEAD is sent for each file
+        # the scan opens, and with the leader opted out of reading the workers
+        # alone read: those HEADs are the workers', sent on the leader's
+        # setting. Either way the answer is the serial one.
         skip_head = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
-        assert sql(db, PARALLEL + "SET lakehouse.skip_file_head = on; " + skip_head) == serial
+        n0 = len(calls)
+        assert sql(db, PARALLEL + skip_head) == serial
         assert [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p] == []
-        assert sql(db, SERIAL + "SET lakehouse.skip_file_head = on; " + skip_head) == serial
+        assert sql(db, SERIAL + skip_head) == serial
+        n0 = len(calls)
+        heads_off = ("SET lakehouse.skip_file_head = off; "
+                     "SET parallel_leader_participation = off; ")
+        assert sql(db, PARALLEL + heads_off + skip_head) == serial
+        heads = [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p]
+        assert len(heads) == 6, ("one HEAD per data file, all from workers: the leader's "
+                                 "setting travels with its exported plan", heads)
 
         # Leader opt-out: the workers alone read every task.  Two foreign scans
         # of the same remote in one statement are two parallel foreign scans
@@ -232,11 +248,13 @@ def exercise(db, directory):
                           "plan": [l.strip() for l in plan.splitlines() if "Gather" in l or "Foreign Scan" in l],
                           "workers_launched": "Workers Launched" in analyze_plan,
                           "result_matches_serial": actual == serial,
-                          "leader_opt_out_exact": True, "two_scans_one_load_each": True,
+                          "leader_opt_out_exact": True,
+                          "two_scans_one_load_under_defaults": True,
+                          "two_scans_two_loads_scope_off": True,
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
-                          "reuse_scope_statement_composes": True,
-                          "defaults_share_two_scans_one_load": True,
-                          "skip_file_head_travels_with_plan": True}))
+                          "reuse_scope_composes_on_and_off": True,
+                          "skip_file_head_travels_with_plan_both_ways": True,
+                          "workers_head_each_file_when_the_leader_sets_it_off": len(heads)}))
 
 
 if __name__ == "__main__":

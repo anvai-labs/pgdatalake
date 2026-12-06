@@ -66,6 +66,12 @@ def main():
                     OPTIONS (table '{ns}.events');
             """)
 
+            # Spec 23 §9 turned lakehouse.reuse_scope and lakehouse.skip_file_head
+            # on by default; neither changes what these two statements show, so
+            # this drill has no OFF arm. They are two statements, and a scope
+            # ends with its statement (spec 23 §4): the second scan observes
+            # and fetches again. A file opened at its manifest length (§5)
+            # still fetches its footer and its ranges; only the HEAD goes.
             a, b, c = statement_cache_receipts(name, "SELECT sum(id) FROM events")
             assert b["fetched"] > a["fetched"], (a, b)
             assert c["fetched"] > b["fetched"], (b, c)

@@ -224,13 +224,25 @@ def exercise(db, directory):
                         "pushed_result_matches_serial": pushed == serial_pushed})
 
         # 1e. #177's plan-time lakehouse.skip_file_head travels with the
-        #     exported plan: with it on in the leader, no worker sends a HEAD
-        #     for a data file, and the answer is the serial one.
+        #     exported plan, both ways. On, the default (spec 23 §9), no
+        #     process sends a HEAD for a data file. Off in the leader, a HEAD
+        #     is sent for each file the scan opens; with the leader opted out
+        #     of reading the workers alone read, so those HEADs are theirs,
+        #     sent on the leader's setting. Either way the answer is the
+        #     serial one.
         n0 = len(calls)
-        assert sql(db, PARALLEL + "SET lakehouse.skip_file_head = on; " + SCAN) == serial
+        assert sql(db, PARALLEL + SCAN) == serial
         assert [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p] == []
-        assert sql(db, SERIAL + "SET lakehouse.skip_file_head = on; " + SCAN) == serial
-        receipt["skip_file_head_travels_with_plan"] = True
+        assert sql(db, SERIAL + SCAN) == serial
+        n0 = len(calls)
+        heads_off = (PARALLEL + "SET lakehouse.skip_file_head = off; "
+                     "SET parallel_leader_participation = off; ")
+        assert sql(db, heads_off + SCAN) == serial
+        heads = [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p]
+        assert len(heads) == files, ("one HEAD per data file, all from workers: the "
+                                     "leader's setting travels with its exported plan", heads)
+        receipt["skip_file_head_travels_with_plan_both_ways"] = True
+        receipt["workers_head_each_file_when_the_leader_sets_it_off"] = len(heads)
 
         # 1b. Without leader participation the workers alone read every task;
         #     two managed scans of the same remote in one statement are two
@@ -288,17 +300,20 @@ def exercise(db, directory):
         assert "Parallel Seq Scan" not in union_plan and "Parallel Append" not in union_plan, union_plan
         receipt.update({"plain_scan_keeps_statement_serial": True, "union_all_members_confined": True})
 
-        # 1d. Spec 23's statement scope composes: with
-        #     lakehouse.reuse_scope = statement the leader opens its scan
+        # 1d. Spec 23's statement scope composes: the leader opens its scan
         #     during ExecutorStart, inside the statement's scope, and every
-        #     worker reads from the leader's plan opening per object — the
+        #     worker reads from the leader's plan opening per object. With
+        #     the scope off each scan opens its own. `statement` is the
+        #     default (spec 23 §9), so the first statements set nothing; the
         #     answer is the serial one either way.
         scope_join = "SELECT count(*) FROM events a JOIN events2 b ON a.score = b.score"
-        assert sql(db, SERIAL + "SET lakehouse.reuse_scope = statement; " + SCAN) == serial
-        assert sql(db, SERIAL + "SET lakehouse.reuse_scope = statement; " + scope_join) == str(total)
-        assert sql(db, PARALLEL + "SET lakehouse.reuse_scope = statement; " + SCAN) == serial
-        assert sql(db, PARALLEL + "SET lakehouse.reuse_scope = statement; " + scope_join) == str(total)
-        receipt["reuse_scope_statement_composes"] = True
+        assert sql(db, SERIAL + SCAN) == serial
+        assert sql(db, SERIAL + scope_join) == str(total)
+        assert sql(db, PARALLEL + SCAN) == serial
+        assert sql(db, PARALLEL + scope_join) == str(total)
+        scope_off = "SET lakehouse.reuse_scope = off; "
+        assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
+        receipt["reuse_scope_composes_on_and_off"] = True
 
         # 2. Staged tables and declined shapes stay serial under the same
         #    settings — and run.  (Before this slice core's partial SeqScan

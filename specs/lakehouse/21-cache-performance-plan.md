@@ -252,6 +252,11 @@ timeline
   from overlapping per-scan EXPLAIN deltas.
 - **I4 (gates)**: every reuse behavior is behind a GUC, default
   matching current behavior, so A/B is restart-free.
+  *(2026-12-06)* Two gates left that default by the owner's decision on
+  measured evidence: `lakehouse.reuse_scope` and `lakehouse.skip_file_head`
+  are on by default ([spec 23](23-reader-reuse.md) §9). A/B stays
+  restart-free, since a session sets either off. The invariant binds every
+  later setting.
 
 ## 3. Slice A (LANDED): provider-origin attribution
 

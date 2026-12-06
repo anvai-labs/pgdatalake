@@ -571,9 +571,21 @@ fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
 /// intervals while they hold the turn, since both are the process's too.
 static WAVE_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// What a test holds while it counts a wave's requests: the turn, and the
+/// stretched intervals for as long as it holds it.
 struct WaveTestTurn {
-    _turn: std::sync::MutexGuard<'static, ()>,
-    _windows: crate::read_parallel::LookaheadWindows,
+    turn: Option<std::sync::MutexGuard<'static, ()>>,
+    windows: Option<crate::read_parallel::LookaheadWindows>,
+}
+
+impl Drop for WaveTestTurn {
+    fn drop(&mut self) {
+        // The intervals go back while the turn is still held. Released
+        // first, a waiter could take the turn, find them still stretched,
+        // keep that as the value to restore to, and run under the defaults.
+        drop(self.windows.take());
+        drop(self.turn.take());
+    }
 }
 
 fn wave_test_turn() -> WaveTestTurn {
@@ -582,8 +594,8 @@ fn wave_test_turn() -> WaveTestTurn {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let windows = crate::read_parallel::test_lookahead_timeout(60_000, 1_000);
     WaveTestTurn {
-        _turn: turn,
-        _windows: windows,
+        turn: Some(turn),
+        windows: Some(windows),
     }
 }
 
@@ -932,9 +944,10 @@ fn a_scan_keeps_the_setting_its_plan_was_prepared_with() {
 }
 
 /// The core's initial value is the GUC's default, `on` (2026-12-06, spec 23
-/// §9). The assign hook runs when a session sets the setting, so a reader of
-/// the core that ran none starts in the default all the same: on a thread of
-/// its own, where no test forced the setting, a file open sends no HEAD.
+/// §9). PostgreSQL replaces it at once, since the server runs a setting's
+/// assign hook with its boot value when the variable is defined; the crate
+/// without a host keeps it. On a thread of its own, where no test forced the
+/// setting, a file open sends no HEAD.
 #[test]
 fn a_thread_that_never_ran_set_opens_without_a_head() {
     let heads = std::thread::spawn(|| {
