@@ -218,6 +218,11 @@ Growth-only comparison scripts pin both group settings. The existing
 read-only q9 receipt tool checks the effective fixture settings and
 refuses a positive gap or enabled whole-group mode before measuring.
 
+A separate [same-binary comparison](fixtures/parquet-gap-0-vs-16-kib.md)
+ran 0 and 16 KiB on the banked 2 MiB module. It records three SF1 pairs
+and one SF10 run per arm. Each comparison matched exact signed object
+traces, Parquet byte coverage and result digests.
+
 ## Shared decision and ownership
 
 The [kernel tile selector](02d-embedded-published-reader.md#physical-tile-selection)

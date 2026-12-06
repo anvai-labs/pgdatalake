@@ -44,6 +44,9 @@ pinned SF10 wide scan it preserved all 1,401 object calls, 231,800,705
 response bytes, and 97,031,917 bytes from the 2 MiB touching pairs.
 Whole-group fetch remains an explicit option. Growth-only controls pin
 zero gap. [Gap default qualification](modules/02e-read-window-policy.md#16-kib-default-on-top-of-2-mib-prefetch)
+The [same-binary replay](modules/fixtures/parquet-gap-0-vs-16-kib.md)
+confirms signed request and byte parity for 0 versus 16 KiB on the pinned
+wide scans. SF1 uses three paired samples. SF10 uses one per arm.
 
 Later-file zero-gap coalescing ran at width one. It saved 62 of 226 SF1
 object requests and 8 of 2,045 SF10 requests with identical result and
