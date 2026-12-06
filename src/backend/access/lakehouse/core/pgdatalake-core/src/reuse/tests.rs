@@ -149,6 +149,82 @@ fn a_paused_statement_shares_nothing_with_what_runs_meanwhile() {
     assert_eq!(fetched.2, catalog(0, 0));
 }
 
+/// A cursor may be fetched for the first time from inside a later statement
+/// (a function that runs FETCH). Its scope then sits below that statement's,
+/// but the cursor is what runs now: its scan opens in the cursor's scope and
+/// takes nothing from the statement around it, nor leaves anything there.
+#[test]
+fn a_cursor_fetched_from_inside_a_later_statement_opens_in_its_own_scope() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+
+    scope::enter(1);
+    scope::set_running(1, false);
+    scope::enter(2);
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(1, 1));
+
+    scope::set_running(1, true);
+    let fetched = origin.scan("", "secret-a", None);
+    assert_eq!(
+        fetched.2,
+        catalog(1, 1),
+        "the cursor's open is the cursor's own"
+    );
+    scope::set_running(1, false);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(0, 0),
+        "the statement around it keeps its observation"
+    );
+    scope::leave(2);
+
+    assert_eq!(scope::paused(), 1);
+    scope::set_running(1, true);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(0, 0),
+        "and the cursor keeps its own"
+    );
+    scope::leave(1);
+    assert_eq!(scope::paused(), 0);
+}
+
+/// A cursor declared inside a running statement sits above that statement's
+/// scope without running. What the statement opens afterwards is still its
+/// own, and nothing of it lands in the cursor's scope.
+#[test]
+fn a_paused_scope_on_top_gives_nothing_to_the_statement_below_it() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(1, 1));
+
+    scope::enter(2);
+    scope::set_running(2, false);
+    let mark = origin.mark();
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(0, 0),
+        "the statement below still shares with itself"
+    );
+    assert_eq!(
+        origin.since(mark).len(),
+        0,
+        "served from the statement's own observation"
+    );
+
+    scope::set_running(2, true);
+    assert_eq!(
+        origin.scan("", "secret-a", None).2,
+        catalog(1, 1),
+        "the cursor's first open walks: nothing reached its scope"
+    );
+    scope::set_running(2, false);
+    scope::leave(2);
+    assert_eq!(origin.scan("", "secret-a", None).2, catalog(0, 0));
+    scope::leave(1);
+}
+
 /// A statement that started with the setting off shares nothing, not even
 /// what a statement around it observed: it joins the nearest running scope,
 /// which is its own, and never reaches below it.

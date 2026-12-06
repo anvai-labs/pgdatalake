@@ -32,6 +32,9 @@ pub(crate) enum ReuseScope {
 thread_local! {
     static MODE: Cell<ReuseScope> = const { Cell::new(ReuseScope::Off) };
     static STACK: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
+    /// The scopes whose statements the host is running, the one it took up
+    /// last on top: that is the statement executing now.
+    static RUNNING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
@@ -46,10 +49,6 @@ struct Scope {
     /// that started with it off never shares, whatever a function does to
     /// the setting meanwhile.
     enabled: bool,
-    /// Whether the host is running the statement now. A cursor's scope
-    /// stays on the stack from DECLARE to CLOSE, but between its fetches
-    /// nothing that runs is the cursor's.
-    running: bool,
     configs: BTreeMap<[u8; 32], Arc<CatalogBootstrap>>,
     observations: BTreeMap<[u8; 32], Arc<TableObservation>>,
     handles: BTreeMap<[u8; 32], StorageIo>,
@@ -141,32 +140,40 @@ pub(crate) fn enter(id: u64) {
         stack.borrow_mut().push(Scope {
             id,
             enabled,
-            running: true,
             configs: BTreeMap::new(),
             observations: BTreeMap::new(),
             handles: BTreeMap::new(),
         });
     });
+    set_running(id, true);
 }
 
 /// Whether the host is running statement `id` now. Between a cursor's
-/// fetches it is not, and nothing may share what the cursor observed.
+/// fetches it is not, and nothing may share what the cursor observed. Taken
+/// up again, a cursor becomes the statement executing, though its scope
+/// sits below the statement that fetched it.
 pub(crate) fn set_running(id: u64, running: bool) {
-    STACK.with(|stack| {
-        if let Some(scope) = stack
-            .borrow_mut()
-            .iter_mut()
-            .rev()
-            .find(|scope| scope.id == id)
-        {
-            scope.running = running;
+    if running == is_running(id) {
+        return;
+    }
+    RUNNING.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if running {
+            stack.push(id);
+        } else if let Some(at) = stack.iter().rposition(|scope| *scope == id) {
+            stack.remove(at);
         }
     });
+}
+
+fn is_running(id: u64) -> bool {
+    RUNNING.with(|stack| stack.borrow().contains(&id))
 }
 
 /// Leave the scope of statement `id`, and no other: each ends with its own
 /// statement, a cursor's with its CLOSE, below or above the others.
 pub(crate) fn leave(id: u64) {
+    set_running(id, false);
     STACK.with(|stack| {
         let at = stack.borrow().iter().rposition(|scope| scope.id == id);
         if let Some(at) = at {
@@ -179,11 +186,18 @@ pub(crate) fn leave(id: u64) {
 /// statements this is the number of cursors the transaction holds open, and
 /// nothing else; whatever statement reads it sees the same number.
 pub(crate) fn paused() -> usize {
-    STACK.with(|stack| stack.borrow().iter().filter(|scope| !scope.running).count())
+    STACK.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .filter(|scope| !is_running(scope.id))
+            .count()
+    })
 }
 
 /// Leave every scope: the host's transaction aborted.
 pub(crate) fn clear() {
+    RUNNING.with(|stack| stack.borrow_mut().clear());
     STACK.with(|stack| stack.borrow_mut().clear());
 }
 
@@ -201,25 +215,22 @@ impl Drop for ImplicitScope {
 }
 
 pub(crate) fn implicit() -> ImplicitScope {
-    let running = STACK.with(|stack| {
-        let stack = stack.borrow();
-        stack.iter().rev().any(|scope| scope.running)
-    });
-    if running {
+    if RUNNING.with(|stack| !stack.borrow().is_empty()) {
         return ImplicitScope(None);
     }
     enter(IMPLICIT);
     ImplicitScope(Some(IMPLICIT))
 }
 
-/// The scope of the statement being run, when it shares: the innermost
-/// running one. A statement that does not share is still the statement being
-/// run, so nothing reaches a sharing statement below it.
+/// The scope of the statement being run, when it shares: the one taken up
+/// last. A statement that does not share is still the statement being run,
+/// so nothing reaches a sharing statement below it.
 fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
+    let running = RUNNING.with(|stack| stack.borrow().last().copied())?;
     STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        let running = stack.iter_mut().rev().find(|scope| scope.running)?;
-        running.enabled.then(|| f(running))
+        let scope = stack.iter_mut().rev().find(|scope| scope.id == running)?;
+        scope.enabled.then(|| f(scope))
     })
 }
 

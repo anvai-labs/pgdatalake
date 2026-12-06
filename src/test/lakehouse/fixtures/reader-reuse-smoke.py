@@ -475,7 +475,8 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     or a statement that failed inside a savepoint (which never gets its
     executor's end). A foreign-table cursor opens its scan when it is
     declared and keeps that snapshot across another engine's commit; a
-    managed one opens at its first fetch. `unanalyzed` names, in order, a
+    managed one opens at its first fetch, in the cursor's own scope even
+    when a later statement does the fetching. `unanalyzed` names, in order, a
     table without local statistics for each of the planner's checks. Each
     statement here is its own psql round trip, so the cursor needs an
     explicit transaction."""
@@ -507,9 +508,19 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
                       "lakehouse.request_stats()->>'read_scopes'; END $$;", scopes=1)
     assert "live=1" in from_do["output"], from_do["output"]
     first = None
+    nested = None
     if face == "managed":
-        # the cursor's first fetch opens its scan: the statement is running
-        # again, and the open is its own
+        # The cursor's first fetch opens its scan: the statement is running
+        # again, and the open is its own. Also when a later statement does the
+        # fetching: that statement's scan and the cursor's are two.
+        # (in the transaction already open: the first cursor is declared)
+        nested = measure(backend, origin, objects,
+                         f"DECLARE {tag}_n CURSOR FOR SELECT sum(id) FROM {relation}; "
+                         f"SELECT (SELECT sum(id) FROM {relation}) + {tag}_fetch('{tag}_n'); "
+                         f"CLOSE {tag}_n;", scopes=1)
+        assert nested["output"] == "20101", nested["output"]
+        for kind in ("catalog_config", "catalog_load_table", "metadata_whole"):
+            assert nested["requests"][kind] == 2, (kind, nested["requests"])
         first = measure(backend, origin, objects, f"FETCH 1 IN {tag}_cur;", scopes=1)
         check(first, scans=1, walks=1, manifests=1, files=1)
         assert first["output"] == "20100", first["output"]
@@ -536,6 +547,7 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
             "scopes_seen_from_a_do_block": "live=1",
             "scans_outside_executor_after_failure": outside_after_failure,
             "declared": declared["requests"],
+            "fetched_from_inside_a_later_statement": nested["requests"] if nested else None,
             "first_fetch": first["requests"] if first else None,
             "scans_outside_executor_while_open": outside_while_open,
             "fetched": fetched["output"], "fetched_requests": fetched["requests"],
@@ -689,6 +701,9 @@ def create_objects(backend, endpoint, tag, settings):
           f"DECLARE n bigint; BEGIN SELECT sum(id) INTO n FROM {tag}_{face}_small; "
           f"RAISE EXCEPTION 'raised after a scan'; END $$;"
           for face in ("fdw", "managed")),
+        # fetches a cursor by name from inside the statement that calls it
+        f"CREATE FUNCTION {tag}_fetch(name text) RETURNS bigint LANGUAGE plpgsql AS $$ "
+        f"BEGIN EXECUTE format('FETCH 1 IN %I', name); RETURN 1; END $$;",
     ]))
 
 
@@ -698,7 +713,7 @@ def drop_objects(backend, tag):
                 f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide, "
                 f"{tag}_managed_beta_small CASCADE;"
                 f"DROP FUNCTION IF EXISTS {tag}_fdw_fn, {tag}_managed_fn, "
-                f"{tag}_fdw_broken, {tag}_managed_broken;"
+                f"{tag}_fdw_broken, {tag}_managed_broken, {tag}_fetch(text);"
                 f"DROP SERVER {tag}_alpha_server, {tag}_beta_server, {tag}_dead_server CASCADE; "
                 f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
 

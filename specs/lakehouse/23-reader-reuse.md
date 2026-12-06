@@ -164,6 +164,12 @@ of its own, which ends with the call that opened it, and what it observes
 stays out of the cursor's scope. A caller does not say where it runs, so a
 new one is held by the same rule.
 
+Running is an order, not a place on the stack: the statement the host took
+up last is the one executing, wherever its scope sits. A cursor can be
+fetched for the first time from inside a later statement, by a function that
+runs `FETCH`; the cursor's scan then opens in the cursor's own scope, and the
+statement around it keeps its observation.
+
 PostgreSQL skips a failed statement's executor shutdown, so a statement that
 failed inside a savepoint would never reach that end: the host remembers each
 scope with its subtransaction, and the subtransaction abort callback ends
@@ -172,8 +178,8 @@ every scope. Each ends with its own statement and no other: closing one
 cursor leaves the scopes of the cursors opened above it and below it.
 
 Every executor statement has a scope of its own while it runs, sharing or
-not, so a live statement never finds another statement's scope on top, and a
-statement that started with the setting off reaches no scope below its own.
+not, so a scan always joins the statement that opens it, and a statement
+that started with the setting off reaches no scope below its own.
 
 `lakehouse.request_stats()` reports `read_scopes`, the live scopes whose
 statement is not running. Between statements it is the number of cursors the
@@ -247,7 +253,8 @@ What this establishes:
    The count reads one from a `DO` block, and seventy open cursors keep
    seventy scopes until each is closed.
 5. **A nested statement is separate.** In W8 the function's query makes its
-   own walk.
+   own walk. A managed cursor fetched for the first time from inside a later
+   statement makes its own walk as well: two scans of one table, two walks.
 6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
 
