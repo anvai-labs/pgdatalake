@@ -68,6 +68,22 @@ known upstream quirk, not a reader bug.
   294247-01-10 04:00:54.775807 UTC, so a FINITE PG timestamp past that instant
   would overflow into the same unreadable rows and is refused with `22008`
   too. Finite dates cannot overflow. Pinned by `regress/lakehouse/staged_insert`.
+- Years before 1 CE are stored as the correct day/microsecond counts, and
+  every text path that hands them to PostgreSQL's input functions spells
+  them PostgreSQL's way: `1 − astronomical_year` with a ` BC` suffix and no
+  year 0. Those paths are the staged delta rows, the per-row parquet
+  renderer (`cell_from_arrow` — the UPDATE row-version fetch and the COW
+  rewrite read through it), the parquet batch fallback, and the write-side
+  `{"d": days}` cell that the batch writer parses back at publish. The
+  renderers used to print astronomical years (`-0099`, `0000`), which
+  PostgreSQL rejects, so a BC row made the table unreadable — and, on the
+  per-row path, un-UPDATE-able (#183). One function
+  (`pg_year_month_day`) decides the spelling for all of them; dates go
+  through `format_pg_date_days`, timestamps through
+  `format_timestamp_micros` (` BC` kept last). Pinned by the
+  `bc_year_tests` unit tests, `format_date_roundtrips_bc`, the BC row in
+  `write_read_type_matrix_roundtrip` (per-row renderer), and
+  `regress/lakehouse/staged_insert`.
 - `numeric`: PG numeric has no fixed precision internally; Iceberg requires
   `(P,S)`. Unconstrained `numeric` columns are rejected on CREATE with hint
   `numeric(38,S)`; a computed scale from existing data is suggested by

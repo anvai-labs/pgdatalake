@@ -145,5 +145,14 @@ INSERT INTO stg_inf VALUES (8, '2026-12-04'::date, '294247-01-10 04:00:54.775807
 INSERT INTO stg_inf VALUES (9, '2026-12-04'::date, '294247-01-10 04:00:54.775808'::timestamp, '2026-12-04'::timestamptz);
 INSERT INTO stg_inf VALUES (10, '2026-12-04'::date, '2026-12-04'::timestamp, '294247-01-10 04:00:54.775808+00'::timestamptz);
 SELECT id, d FROM stg_inf ORDER BY id;
+-- #183: years before 1 CE are stored as the right day counts; the staged
+-- read-back renders them to text for PostgreSQL's input functions, which
+-- want ` BC` and have no year 0 (the old renderer printed astronomical years
+-- like -0099 / 0000 and every read of the table failed)
+INSERT INTO stg_inf VALUES (11, '0100-01-01 BC'::date, '0100-01-01 00:00:00 BC'::timestamp, '0100-01-01 00:00:00+00 BC'::timestamptz);
+INSERT INTO stg_inf VALUES (12, '0001-01-01 BC'::date, '0001-01-01 00:00:00 BC'::timestamp, '0001-01-01 00:00:00+00 BC'::timestamptz);
+INSERT INTO stg_inf VALUES (13, '0001-01-01'::date, '0001-01-01 00:00:00'::timestamp, '0001-01-01 00:00:00+00'::timestamptz);
+INSERT INTO stg_inf VALUES (14, '0002-01-01 BC'::date, '0002-01-01 00:00:00 BC'::timestamp, '0002-01-01 00:00:00+00 BC'::timestamptz);
+SELECT id, d, ts, tstz AT TIME ZONE 'UTC' FROM stg_inf WHERE id >= 11 ORDER BY id;
 RESET lakehouse.write_mode;
 DROP TABLE stg_inf;

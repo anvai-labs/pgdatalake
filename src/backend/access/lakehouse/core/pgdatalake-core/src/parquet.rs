@@ -545,22 +545,60 @@ pub fn format_timestamp_micros(micros: i64) -> String {
     let days = secs.div_euclid(86_400);
     let secs_of_day = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}.{f:06}+00",
+    let (ymd, bc) = pg_year_month_day(y, m, d);
+    let text = format!(
+        "{ymd} {h:02}:{mi:02}:{s:02}.{f:06}+00",
         h = secs_of_day / 3600,
         mi = (secs_of_day % 3600) / 60,
         s = secs_of_day % 60,
         f = sub
-    )
+    );
+    // PostgreSQL's parser takes `BC` as its own field, wherever it stands;
+    // keep it last so the time and offset stay contiguous
+    if bc {
+        format!("{text} BC")
+    } else {
+        text
+    }
 }
 
-/// Format days-since-1970 as `YYYY-MM-DD` (identical bytes to
-/// `cell_from_arrow`'s Date32 branch — the batch fallback renders through
-/// this and the input function, exactly as the per-row path did).
+/// The ONE place that decides how a year before 1 CE is spelled (#183):
+/// `civil_from_days` yields astronomical years (year 0 = 1 BC, negative =
+/// earlier), which PostgreSQL rejects — it has no year 0 and wants `1 - y`
+/// with a ` BC` suffix instead of a minus sign. Returns the `YYYY-MM-DD`
+/// part and whether ` BC` applies; callers append the suffix where their
+/// grammar takes it (dates: right after the day; timestamps: last).
+#[must_use]
+pub(crate) fn pg_year_month_day(y: i64, m: u32, d: u32) -> (String, bool) {
+    if y >= 1 {
+        (format!("{y:04}-{m:02}-{d:02}"), false)
+    } else {
+        (format!("{:04}-{m:02}-{d:02}", 1 - y), true)
+    }
+}
+
+/// Days since 1970-01-01 as PostgreSQL date text, `YYYY-MM-DD` or
+/// `YYYY-MM-DD BC` — the shared date renderer for the per-row path
+/// (`cell_from_arrow`), the parquet batch fallback (`format_date32`) and
+/// the staged-delta / write-side renderer (`writer::format_date_days`).
+#[must_use]
+pub fn format_pg_date_days(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    let (ymd, bc) = pg_year_month_day(y, m, d);
+    if bc {
+        format!("{ymd} BC")
+    } else {
+        ymd
+    }
+}
+
+/// Format days-since-1970 as PostgreSQL date text (identical bytes to
+/// `cell_from_arrow`'s Date32 branch — both go through
+/// `format_pg_date_days`, so the batch fallback and the per-row path spell
+/// BC the same way, #183).
 #[must_use]
 pub fn format_date32(days: i32) -> String {
-    let (y, m, d) = civil_from_days(i64::from(days));
-    format!("{y:04}-{m:02}-{d:02}")
+    format_pg_date_days(i64::from(days))
 }
 
 /// Format an f64 exactly as the per-row renderer does (shortest repr).
@@ -2377,8 +2415,10 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             .as_any()
             .downcast_ref::<Date32Array>()
             .map_or(CellValue::Null, |a| {
-                let (y, m, d) = civil_from_days(i64::from(a.value(row)));
-                CellValue::Str(format!("{y:04}-{m:02}-{d:02}"))
+                // same renderer as the batch fallback: PostgreSQL's
+                // spelling for years before 1 CE (#183) — the row-version
+                // fetch and the COW rewrite read cells through here
+                CellValue::Str(format_pg_date_days(i64::from(a.value(row))))
             }),
         DT::Time32(unit) => match unit {
             arrow::datatypes::TimeUnit::Second => col
@@ -5730,6 +5770,45 @@ mod pos_delete_applicability_tests {
                 0..file_end,
                 file_end - 2..file_end,
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod bc_year_tests {
+    use super::{format_date32, format_pg_date_days, format_timestamp_micros};
+
+    const DAY: i64 = 86_400 * 1_000_000;
+
+    #[test]
+    fn dates_before_1_ce_are_spelled_the_postgresql_way() {
+        // civil_from_days yields astronomical years; PostgreSQL has no year 0
+        // and wants ` BC`, so every BC date rendered the old way failed at
+        // the input function (#183)
+        assert_eq!(format_pg_date_days(-2_440_550), "4713-01-01 BC");
+        assert_eq!(format_pg_date_days(-755_687), "0100-01-01 BC");
+        assert_eq!(format_pg_date_days(-719_528), "0001-01-01 BC");
+        assert_eq!(format_date32(-719_528), "0001-01-01 BC");
+        // AD is unchanged, including the first AD day
+        assert_eq!(format_pg_date_days(-719_162), "0001-01-01");
+        assert_eq!(format_pg_date_days(0), "1970-01-01");
+        assert_eq!(format_date32(19_723), "2024-01-01");
+    }
+
+    #[test]
+    fn timestamps_before_1_ce_carry_bc_last() {
+        assert_eq!(
+            format_timestamp_micros(-2_440_550 * DAY + 3661 * 1_000_000 + 500_000),
+            "4713-01-01 01:01:01.500000+00 BC"
+        );
+        assert_eq!(
+            format_timestamp_micros(-719_528 * DAY),
+            "0001-01-01 00:00:00.000000+00 BC"
+        );
+        assert_eq!(format_timestamp_micros(0), "1970-01-01 00:00:00.000000+00");
+        assert_eq!(
+            format_timestamp_micros(1_700_000_000_000_000),
+            "2023-11-14 22:13:20.000000+00"
         );
     }
 }
