@@ -567,6 +567,71 @@ statements are serial and the Rust tests are one thread. A worker is a
 process with a store of its own, so it fetches plainly and fills its own;
 that is read from the code, not measured.
 
+**Measured.** Same drill, same origin, `lakehouse.reuse_metadata` the only
+difference: arm on has `lakehouse.reuse_scope = statement` and
+`lakehouse.skip_file_head = on` with it off, arm validate the same two with
+`validate`. The arms were measured in pairs in one backend, which arm goes
+first alternating, 7 pairs, 10 ms emulated per request, FDW face (the
+managed face's counts and bytes are identical, and its medians are within
+12 ms of these, except the validate arm of W3, 31 ms lower). Every reuse
+setting is set explicitly in both arms. Requests are identical on both faces and
+across pairs, and so are the results. Latency is client wall time in
+milliseconds. Evidence: emulator or fixture for request behavior; local
+runtime for SQL results. The machine was shared, its load average 8 to 13
+during the run; the pairing shares that between the arms, and the request
+counts and bytes are the oracle here.
+[Paired receipt](modules/fixtures/reader-reuse-validate-paired.json)
+
+| Workload | Requests on | Requests validate | Metadata bytes on | Metadata bytes validate | Median on, ms (min–max) | Median validate, ms (min–max) |
+|---|---:|---:|---:|---:|---|---|
+| W1 short read, one scan | 8 | 8 | 3,364 | 0 | 122.5 (103.7–126.2) | 120.4 (117.9–124.6) |
+| W2 three scans of one table | 8 | 8 | 3,364 | 0 | 123.4 (104.8–127.0) | 114.2 (99.0–126.5) |
+| W3 twelve-file scan, one scan | 42 | 42 | 5,463 | 0 | 641.5 (602.7–661.4) | 643.0 (587.8–663.6) |
+| W8 function and two subqueries | 16 | 16 | 6,728 | 0 | 197.6 (190.8–205.6) | 202.0 (192.1–210.1) |
+| W9 two warehouses, two scans | 16 | 16 | 6,748 | 0 | 202.5 (199.1–208.4) | 205.1 (196.7–212.6) |
+
+"Metadata bytes" are the bodies of the `metadata.json`, manifest-list and
+manifest responses a statement received, whole or by a probe. Catalog
+requests (112 to 245 bytes a statement) and data bytes are identical in the
+two arms.
+
+What this establishes:
+
+1. **No stored object is fetched whole.** In the validate arm every metadata
+   read is a probe answered 304: 3, 3, 4, 6 and 6 per statement, one per
+   object per walk, and the metadata bodies a statement received fell from
+   3,364 to 6,748 bytes to none. The product ledger agrees on every
+   workload: `validate_gets` equals the probes, `validated_reuses` the
+   same, `whole_gets` 0, and `range_gets` counts each probe as a ranged
+   read.
+2. **No request is saved.** Every workload issues the same count in both
+   arms, 8, 8, 42, 16 and 16, and the medians differ by at most 9.2 ms,
+   inside the spread of the samples (16 to 76 ms between each arm's least
+   and greatest): at 10 ms per request there is no round trip to remove,
+   and the bytes removed are a few kilobytes on loopback. The saving this
+   mode claims is in bytes transferred and in parsing, neither of which
+   this fixture prices: the parse time is not measured here, and this
+   receipt makes no latency claim.
+3. **The walk is unchanged**, in the receipt and in the drill's `validate`
+   arm, which CI runs and whose probes run with validation on: the catalog
+   is asked once per walk in both arms. After another engine's commit the
+   first statement fetched the new `metadata.json`, manifest list and
+   manifest whole and asked about the one manifest the commit carried
+   forward; the cursor, ANALYZE, planner-estimate and seventy-cursor probes
+   hold as in the on arm, every metadata read among them a probe answered
+   304, and every read checked against the drill's model of the store.
+4. **The validator's contract holds through PostgreSQL** (the `validate`
+   arm's `w12`, one statement each, its counters asserted). With the
+   provider replacing the manifest list in place, the statement read the
+   new content (no rows) after a 206 and a read behind `If-Match`; with
+   the provider refusing the object, the statement failed with the read
+   denied and the next one fetched the object again; with the object gone,
+   the statement failed not-found; with a full body answering the probe,
+   the statement read the plain fetch and the object was never probed
+   again.
+5. **A cold store is the on arm's walk.** The first statement through the
+   store fetched every object whole, as the on arm does, and filled it.
+
 **`root` (planned, opt-in, needs a sign-off as an I1 amendment).** One probe
 per table per statement on `metadata.json`; the content-unique objects it
 names are then served without requests. This is the mode that cuts request
@@ -589,7 +654,9 @@ observation under REPEATABLE READ.
 - Slice 2, manifest-length open:
   [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
   measured on the commit of an identical patch before the branch's last rebase
-- Slice 3: pending.
+- Slice 3, the `validate` mode: [paired receipt](modules/fixtures/reader-reuse-validate-paired.json),
+  the on arm against the validate arm, taken on the code commit
+  `b9b7fabd00`; the `root` mode is pending.
 - The defaults (§9):
   [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
   the off arm set explicitly against the defaults, measured on the commit of
