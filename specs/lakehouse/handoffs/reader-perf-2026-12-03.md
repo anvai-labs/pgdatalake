@@ -280,3 +280,32 @@ Open-queue status after reconciliation:
 New: 6. r5 run on 7a3a6ca31fd checking #158's pruning change for GET
    movement on date-range queries (q35/q8/q21 class) — digest-invariant
    must hold.
+
+---
+
+## 12. Reconciliation #3 (2026-12-06, dev @ 3a96b89fa90)
+
+Two-day delta while this rig was parked (a competing measurement from the
+`anvai-pr139-reconcile` tree saturated shared ds3 and invalidated our first
+full-suite attempt; conditions re-verified clean: competitor exited, ds3
+back to ~1.5 ms responses):
+
+- **spec 23 (`23-reader-reuse.md`) exists — slices 0–1 implemented** (#173
+  measure reader requests before reuse, #176 statement-scoped observation
+  sharing). This is the systematic answer to this handoff's C5/P0: the spec
+  names the root cause ("every scan open is a full cold walk and nothing is
+  reused, not even between two scans of the same table inside one SQL
+  statement") and ladders the fix behind default-off GUCs. C5 status:
+  **designed + partially landed**; our §5 falsification ladder is now
+  subordinate to spec 23's slice plan.
+- #167 spec-22 follow-ups, #171 upstream PG sync (catalog version likely
+  bumped — rig re-init performed), #174/#175 portability/guard fixes.
+- The competing measurement itself was Codex reconciling THIS handoff
+  (PR #139) against the same commit — the protocol worked, just
+  collision-prone on shared infra. Future runs: coordinate via the PR
+  thread before launching same-commit measurements.
+
+First full-suite attempt (invalidated at 24/103) still yielded one durable
+lead: **q14 and q15 completed green (~97s/~93s) for the first time on any
+rig** — likely #157 shadow join estimates. Re-verification pending in the
+clean rerun.
