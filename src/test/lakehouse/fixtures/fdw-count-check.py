@@ -760,6 +760,16 @@ def check_ref_advance_during_fallback(db, table, history, child):
     print(f"head {child} → {latest} during LOAD; one LOAD and COUNT {result}", flush=True)
 
 
+
+def plan_scan(plan):
+    """The foreign scan node of a plan that may now be a Gather over a
+    parallel foreign scan (spec 22 follow-up Slice 2: workers import the
+    leader's plan); the serial plan is the plain scan itself."""
+    if plan["Node Type"] == "Gather":
+        assert plan["Parallel Aware"] is False and plan["Plans"][0]["Parallel Aware"], plan
+        return plan["Plans"][0]
+    return plan
+
 def check_serial_ref_movement(db, name, foreign_name, before, append, expected):
     query = f"SELECT id FROM {foreign_name}"
     with advance_ref_after_load(db, name, append) as (endpoint, loads):
@@ -776,7 +786,15 @@ def check_serial_ref_movement(db, name, foreign_name, before, append, expected):
         assert loads == [], loads
         rows = sorted(int(row) for row in sql(db, setup + query + "; ROLLBACK;").splitlines())
         assert rows == expected and loads == [before], (name, before, loads, rows, expected)
-        assert plan["Node Type"] == "Foreign Scan" and not plan["Parallel Aware"], plan
+        # The plan may be parallel (fork build, spec 22 follow-up Slice 2):
+        # workers import the leader's exported plan and never ask the catalog,
+        # so the leader's captured pin is what every process reads.  The stock
+        # package keeps the serial Foreign Scan.
+        scan = plan
+        if plan["Node Type"] == "Gather":
+            scan = plan["Plans"][0]
+            assert scan["Parallel Aware"], plan
+        assert scan["Node Type"] == "Foreign Scan", scan
     relation = f"iceberg.{db}.{name}"
     latest = int(trino(f'SELECT snapshot_id FROM iceberg.{db}."{name}$history" '
                        "ORDER BY made_current_at DESC LIMIT 1"))
@@ -911,8 +929,7 @@ def main():
                     SET parallel_tuple_cost = 0;
                     EXPLAIN (FORMAT JSON) SELECT id FROM live_rows
                 """))
-                assert plan[0]["Plan"]["Node Type"] == "Foreign Scan", plan
-                assert not plan[0]["Plan"]["Parallel Aware"], plan
+                assert plan_scan(plan[0]["Plan"])["Node Type"] == "Foreign Scan", plan
             dump = subprocess.check_output(["pg_dump", "--schema-only", db], text=True)
             sql(restored, dump)
             snapshots = []

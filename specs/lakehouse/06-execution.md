@@ -237,12 +237,26 @@ snapshot and one awaiting its first snapshot. Each scan keeps the exact
 original result with one catalog LOAD, even when the planner is configured
 to favor workers.
 
-To restore FDW parallel paths, publish the leader's authorized task list
-and an explicit no-snapshot result in per-node DSM state before workers
-open data. Qualification requires exact serial/parallel multiplicities
-with leader participation both on and off, including ref movement, two
-foreign scans in one statement, and rescan. Bound the work description,
-worker storage access, and requests per task. See the
+FDW parallel paths are restored (2026-12-05, spec 22 follow-up Slice 2) on
+the terms they were gated on: the leader publishes its authorized task list
+and an explicit no-snapshot result in per-node DSM state before workers open
+data. Qualification holds — exact serial/parallel multiplicities with leader
+participation both on and off, including ref movement, two foreign scans in
+one statement, and rescan. The work description is the exported plan, bounded
+by the manifest inventory and sized by `EstimateDSMForeignScan`; worker
+storage access uses each process's own `USER MAPPING` credentials, because the
+export carries none; and every task is opened by exactly one process through
+the shared task counter. The serial foreign path is parallel-unsafe, so a
+worker never loads a foreign table on its own: one snapshot per foreign scan
+per statement. Partial execution never runs in parallel: core
+forces a plan that was already executed or is asked to stop early to run
+without parallelism. On the managed face an `ExecutorRun` hook applies the
+same lever — a statement that holds a plain managed scan, or a managed table
+with state only the leader can see (staged rows, tombstones, a truncate
+intent) or a non-base read shape at execution time (staged mode, a bound
+cut), runs without parallelism for that execution; inside a parallel-aware
+parent the leader is merely one participant, so no "workers idle, leader
+serial" fallback exists. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 - Skew handling: repartition pass re-enqueues tasks when a worker finishes 80% of

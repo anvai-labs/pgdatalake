@@ -25,12 +25,24 @@ typedef struct LakehouseShared
 	pg_atomic_uint64 next_task;
 
 	/*
-	 * The LEADER's pinned snapshot id, written before workers launch
-	 * (13-review #7 stable-task-mapping contract): workers plan THIS
-	 * snapshot, so a concurrent commit can never make task index N mean
-	 * different files in different processes. 0 = not pinned (serial).
+	 * The LEADER's pinned snapshot id (13-review #7 stable-task-mapping
+	 * contract; 0 = no snapshot, carried explicitly).  Workers do NOT plan
+	 * from it: they import the leader's exported plan below, which already
+	 * encodes this snapshot's task inventory and delete membership.
 	 */
 	uint64		snapshot_id;
+
+	/*
+	 * The leader's authorized immutable task list (spec 02-iceberg-reader): a
+	 * JSON document produced by pg_datalake_scan_export_plan, stored inline
+	 * after this struct.  A worker rebuilds its scan session from it with
+	 * pg_datalake_scan_import_plan and makes NO catalog request, so a
+	 * concurrent commit can never make task index N mean different files in
+	 * different processes, and an explicit no-snapshot plan (snapshot_id 0)
+	 * yields zero rows instead of re-resolving to whatever is current.
+	 */
+	Size		plan_len;
+	char		plan[FLEXIBLE_ARRAY_MEMBER];
 } LakehouseShared;
 
 /*
@@ -85,6 +97,14 @@ typedef struct LakehouseExecState
 	 * claim from or clear each other's queues.
 	 */
 	LakehouseShared *shared;
+
+	/*
+	 * The leader's exported plan (spec 02-iceberg-reader), serialized ONCE at
+	 * BeginForeignScan.  Estimate and InitializeDSM both size and copy this
+	 * same string, so the shared-memory chunk can never be measured from one
+	 * serialization and filled from another.
+	 */
+	char	   *plan_json;
 	int			natts;
 	FmgrInfo   *in_funcs;		/* per visible attribute */
 	Oid		   *typioparams;

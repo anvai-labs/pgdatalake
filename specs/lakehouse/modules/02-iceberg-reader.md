@@ -105,13 +105,34 @@ catalog reads, remote planner estimates, ANALYZE and managed TableAM retain
 separate lifecycle gates. Keep publication sends under their existing
 one-shot authorization and reconciliation rules.
 
-Both FDW packages use a serial task list while parallel pinning is gated.
-The fork smoke advances the catalog ref after capturing a LOAD response.
-A scan that captured no snapshot returns zero rows. A scan that captured
-an existing pin returns its original multiset. Both execute with one LOAD
-even when PostgreSQL is configured to favor workers. Reopening parallel
-admission requires the leader's immutable task list and an explicit
-no-snapshot state at the worker boundary.
+Parallel pinning was gated on the leader's immutable task list and an
+explicit no-snapshot state at the worker boundary; both landed 2026-12-05
+(spec 22 follow-up Slice 2). The leader plans once and exports its planned
+read — task inventory, delete membership, schema, storage options and
+predicate — into per-node DSM state; a worker rebuilds its session from it
+(`pg_datalake_scan_import_plan`) and makes no catalog request, so task index
+N means the same file in every process whatever another writer commits
+meanwhile, and an explicit no-snapshot plan is carried as snapshot id 0 and
+yields zero rows instead of re-resolving. Object-store credentials are not
+part of the export (it lives in shared memory): each process supplies its own
+from the checked role's `USER MAPPING`. The fork smoke still advances the
+catalog ref after capturing a LOAD response: a scan that captured no snapshot
+returns zero rows, a scan that captured an existing pin returns its original
+multiset, and both execute with one LOAD however many workers run.
+Qualification: exact serial/parallel multiplicities with leader
+participation on and off, two scans in one statement, a Gather restarted as a
+nested loop's inner side, ref movement under a parallel plan, and a small
+foreign table as a nested loop's inner side staying out of the workers
+([fdw-parallel-check.py](../../../src/test/lakehouse/fixtures/fdw-parallel-check.py),
+`fdw-count-check.py`). A foreign scan executes in a worker only as that
+parallel-aware node: the serial foreign path is parallel-unsafe. A non-aware
+scan running in each worker would load the table once per worker, so one
+statement could read a foreign table at more than one snapshot — a commit
+landing between two workers' loads gives a result that is neither the pre-
+nor the post-commit one. (An intermediate version started every worker's
+scan session-less and silently dropped that side of a join — half the rows;
+the fixture pins that no foreign scan other than the plan-importing node
+runs in a worker, and one `loadTable` per scan per statement.)
 
 Ordinary FDW nodes open their sessions at executor initialization. The
 shared fixture opens a two-arm cursor on one floating attachment, fetches

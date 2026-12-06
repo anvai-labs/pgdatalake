@@ -147,6 +147,8 @@ lakehouse_create_foreign_scan_state(ForeignScanState *node)
 	return state;
 }
 
+static char *lakehouse_export_plan_json(LakehouseExecState *state);
+
 void
 lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 {
@@ -292,6 +294,29 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
 	if (state->predicate_json != NULL)
 		state->opts.predicate_json = state->predicate_json;
+
+	/*
+	 * A PARALLEL-AWARE foreign scan makes no catalog request in a worker: its
+	 * session is the LEADER's exported plan, imported in
+	 * InitializeWorkerForeignScan right after this hook (spec
+	 * 02-iceberg-reader). Opening one here would be the per-worker LOAD that
+	 * made task index N ambiguous under a concurrent commit.  No other
+	 * foreign scan runs in a worker: the serial path is parallel-unsafe
+	 * (fdw_plan.c), so a non-aware scan never sits inside another relation's
+	 * parallel section — which would otherwise need its own session per
+	 * worker, one loadTable and one snapshot each.  The parallel_aware
+	 * condition keeps this a no-op for such a node should that ever change,
+	 * rather than silently reading it as empty.
+	 */
+	if (IsParallelWorker() && fscan->scan.plan.parallel_aware)
+	{
+		state->session = NULL;
+		state->task_count = 0;
+		state->rows = NULL;
+		state->current_task = 0;
+		return;
+	}
+
 	CHECK_FOR_INTERRUPTS();
 	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
 													lakehouse_read_interrupted);
@@ -299,6 +324,13 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	state->task_count = pg_datalake_scan_task_count(state->session);
 	pg_datalake_scan_file_open_configure(state->session,
 										 state->file_open.requested);
+
+	/*
+	 * Parallel admission ships this node's authorized task list to its
+	 * workers.  Export it here, where the session is complete, so the DSM
+	 * estimate and its initialization cannot disagree.
+	 */
+	state->plan_json = lakehouse_export_plan_json(state);
 }
 
 /*
@@ -755,6 +787,32 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 						es);
 }
 
+/*
+ * Serialize the leader's planned read for its parallel workers, once per
+ * session.  The Rust string is copied into executor memory so the exec state
+ * owns it for the statement and Estimate/InitializeDSM read the same bytes.
+ */
+static char *
+lakehouse_export_plan_json(LakehouseExecState *state)
+{
+	char		errbuf[256] = {0};
+	char	   *plan;
+	char	   *owned;
+
+	if (state->session == NULL)
+		return NULL;
+
+	plan = pg_datalake_scan_export_plan(state->session, errbuf, sizeof(errbuf));
+	if (plan == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not export the scan plan for parallel workers: %s",
+						errbuf[0] ? errbuf : "unknown error")));
+	owned = pstrdup(plan);
+	pg_datalake_import_result_free(plan);
+	return owned;
+}
+
 void
 lakehouse_ReScanForeignScan(ForeignScanState *node)
 {
@@ -790,6 +848,7 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 		state->task_count = pg_datalake_scan_task_count(state->session);
 		pg_datalake_scan_file_open_configure(state->session,
 											 state->file_open.requested);
+		state->plan_json = lakehouse_export_plan_json(state);
 	}
 	pg_datalake_scan_file_open_rewind(state->session);
 	state->current_task = 0;
@@ -800,73 +859,65 @@ lakehouse_IsForeignScanParallelSafe(PlannerInfo *root, RelOptInfo *baserel,
 									RangeTblEntry *rte)
 {
 	/*
-	 * Serve one execution-time pin until workers consume the leader's
-	 * authorized task list, including an explicit no-snapshot result.
+	 * Parallel admission (spec 02-iceberg-reader "Reopening parallel
+	 * admission requires the leader's immutable task list and an explicit
+	 * no-snapshot state at the worker boundary"): the leader exports its
+	 * planned read once and workers import it — no catalog request per
+	 * worker, the same delete membership everywhere, and a no-snapshot plan
+	 * carried as snapshot_id 0.  Captured-count upper paths never reach a
+	 * worker.
 	 */
-	return false;
+	return true;
 }
 
 Size
 lakehouse_EstimateDSMForeignScan(ForeignScanState *node, ParallelContext *pcxt)
 {
-	return sizeof(LakehouseShared);
+	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+	Size		len = 0;
+
+	/* Sized from the plan Begin already exported: no second serialization. */
+	if (state != NULL && state->plan_json != NULL)
+		len = strlen(state->plan_json);
+	return offsetof(LakehouseShared, plan) + len + 1;
 }
 
-/*
- * Re-open THIS node's session pinned to the leader's concrete snapshot
- * (13-review #7): every process must plan the SAME immutable snapshot,
- * or task index N can mean different files under a concurrent commit.
- * Cheap when ids already match (no commit raced us).
- */
-static void
-lakehouse_repin_session(LakehouseExecState *state, uint64 snapshot_id)
-{
-	char		sel[64];
-
-	Assert(state != NULL);
-	if (state->session != NULL &&
-		(uint64) pg_datalake_scan_snapshot_id(state->session) == snapshot_id)
-		return;
-	snprintf(sel, sizeof(sel), "{\"kind\":\"id\",\"value\":%llu}",
-			 (unsigned long long) snapshot_id);
-	if (state->session != NULL)
-	{
-		pg_datalake_scan_free(state->session);
-		state->session = NULL;
-	}
-	state->rte_selector = pstrdup(sel);
-	state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
-	state->task_count = pg_datalake_scan_task_count(state->session);
-	state->rows = NULL;
-	state->current_task = 0;
-}
 
 void
 lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
 								   ParallelContext *pcxt, void *coordinate)
 {
 	LakehouseShared *shared = (LakehouseShared *) coordinate;
+	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
 
 	pg_atomic_init_u64(&shared->next_task, 0);
 
 	/*
-	 * Begin (per-execution pin — the plancache-fresh boundary) ran before
-	 * this hook everywhere: children initialize before the Gather parent. The
-	 * leader's session therefore holds the just-resolved snapshot; record it
-	 * for the workers, who re-pin in their own Initialize hook (13-review
-	 * #7).
+	 * Begin ran before this hook (children initialize before the Gather
+	 * parent), so the leader's session holds the execution's resolved
+	 * snapshot: record it, and ship the leader's authorized task list — its
+	 * exported plan — for the workers to import (spec 02-iceberg-reader).
+	 * This hook also serves as ReInitializeDSMForeignScan: a rescan is a new
+	 * pass for everyone, so the counter restarts and the plan is re-shipped.
 	 */
-	{
-		LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+	shared->snapshot_id = (state != NULL && state->session != NULL)
+		? (uint64) pg_datalake_scan_snapshot_id(state->session)
+		: 0;
 
-		shared->snapshot_id = (state != NULL && state->session != NULL)
-			? (uint64) pg_datalake_scan_snapshot_id(state->session)
-			: 0;
-		if (state != NULL)
-		{
-			state->shared = shared;
-			/* ids already match by construction on the leader */
-		}
+	if (state == NULL)
+		return;
+
+	state->shared = shared;
+
+	if (state->plan_json != NULL)
+	{
+		shared->plan_len = strlen(state->plan_json);
+		memcpy(shared->plan, state->plan_json, shared->plan_len + 1);
+	}
+	else
+	{
+		shared->plan_len = 0;
+		shared->plan[0] = '\0';
 	}
 }
 
@@ -879,15 +930,53 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 
 	/*
 	 * Begin already ran here (children init before the Gather parent in
-	 * workers too), so fdw_state carries this node's real state: attach the
-	 * node's queue and re-pin the session to the leader's snapshot. (An early
-	 * state is only a defensive fallback.)
+	 * workers too), so fdw_state carries this node's options and storage
+	 * credentials. (An early state is only a defensive fallback.)
 	 */
 	if (state == NULL)
 		state = lakehouse_create_foreign_scan_state(node);
 	state->shared = shared;
-	if (shared->snapshot_id != 0)
-		lakehouse_repin_session(state, shared->snapshot_id);
+
+	/*
+	 * Import the leader's plan: zero catalog requests, the same task
+	 * inventory and delete membership as the leader.  An empty plan (the
+	 * leader had no session) leaves this worker with no session, so it serves
+	 * nothing — matching a leader that serves nothing.
+	 */
+	if (shared->plan_len > 0)
+	{
+		char		errbuf[512] = {0};
+		ScanSession *session;
+
+		/*
+		 * The plan carries no credentials (it lives in shared memory): this
+		 * process supplies its own, resolved above from the checked role's
+		 * USER MAPPING exactly as the leader resolved its own.
+		 */
+		session = pg_datalake_scan_import_plan(shared->plan,
+											   state->opts.s3_access_key,
+											   state->opts.s3_secret_key,
+											   errbuf, sizeof(errbuf));
+
+		if (session == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
+							errbuf[0] ? errbuf : "unknown error")));
+		if (state->session != NULL)
+			pg_datalake_scan_free(state->session);
+		state->session = session;
+		state->task_count = pg_datalake_scan_task_count(session);
+		pg_datalake_scan_file_open_configure(session, state->file_open.requested);
+		state->rows = NULL;
+		state->current_task = 0;
+	}
+	else if (state->session != NULL)
+	{
+		pg_datalake_scan_free(state->session);
+		state->session = NULL;
+		state->task_count = 0;
+	}
 }
 
 void

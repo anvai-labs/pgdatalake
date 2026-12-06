@@ -238,7 +238,7 @@ pub const MANIFEST_ENTRY_SCHEMA_V2: &str = r#"{
 }"#;
 
 /// Entry status (spec § manifests).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ManifestEntryStatus {
     Existing = 0,
     Added = 1,
@@ -247,7 +247,7 @@ pub enum ManifestEntryStatus {
 
 /// File content type: data, position deletes (including v3 deletion vectors),
 /// or equality deletes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DataContent {
     Data = 0,
     PositionDeletes = 1,
@@ -256,7 +256,7 @@ pub enum DataContent {
 
 /// One row of a manifest: a data/delete file with the column-level stats
 /// the scan planner prunes with (doc 06 §2).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestEntry {
     pub status: ManifestEntryStatus,
     pub snapshot_id: i64,
@@ -265,7 +265,7 @@ pub struct ManifestEntry {
     pub data_file: DataFile,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DataFile {
     pub content: DataContent,
     pub file_path: String,

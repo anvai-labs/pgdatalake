@@ -471,7 +471,16 @@ that role as the `admit_managed_read` reader and resolves the
 `purpose=read` mapping as the same identity the FDW face would use; the
 fresh-frame recheck continues to reject mapping rotation, revocation,
 prefix, region and option changes mid-scan. The staged ledger SPI runs
-as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. Receipt:
+as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. No managed
+scan begins inside a parallel section (spec 22 follow-up Slice 2): an
+`ExecutorRun` hook runs a statement without parallelism when it holds a
+plain managed scan, or a managed table with state only the leader can see,
+so the capture-binding lookup always reads current policy under a latest
+snapshot — core forbids taking one once the executor is in parallel mode —
+and a bound cut is always admitted outside parallel mode. The parallel-aware
+CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
+where the identity lookup answers from the statement being started.
+Receipt:
 `managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object lease or equivalent provider proof across portal lifetime still needs qualification, along with separate telemetry for compatibility refusal, origin timeout and oversized proof (unchanged by this slice).
 
 Use a v2 Lakekeeper table with parent pin `P` containing `[10]`. Hold one

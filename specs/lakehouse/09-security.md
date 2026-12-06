@@ -105,7 +105,13 @@ schema dumps, and plain catalog reads. Therefore:
   is read as the LEDGER table's owner (the extension owner, not the user
   table's owner) under a local user switch with restricted operations, so
   a grantee without privileges on the `lakehouse` schema can still select
-  through a view. Both faces now resolve identity identically.
+  through a view. Both faces now resolve identity identically. In a
+  parallel scan (spec 22 follow-up Slice 2) the leader's exported plan
+  deliberately carries no object-store credentials — it lives in shared
+  memory — so a worker resolves the checked role's `USER MAPPING` itself
+  (the managed face re-reads the attach row under a copied snapshot; the FDW
+  face runs `ExtractOptions` with `checkAsUser`) and reads only the tasks
+  the leader planned.
 - Tracked as the doc 09 workstream; blocks M2's production-readiness
   claim, not the M2 gate itself (fixture credentials are fake per
   RULES §6).

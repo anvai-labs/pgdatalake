@@ -521,15 +521,29 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 								   10.0 * baserel->pages +
 								   10.0 * baserel->rows * cpu_operator_cost,
 								   NIL, NULL, NULL, NIL, NIL);
+
+	/*
+	 * The serial scan never runs inside a parallel section (spec 22 follow-up
+	 * Slice 2).  create_foreignscan_path marks it parallel-safe like any
+	 * relation of a parallel-safe query, which would let the planner place it
+	 * under another relation's Gather as a plain node; every worker would
+	 * then open its own session — one loadTable and one snapshot per worker
+	 * for one scan, so a commit landing between two workers' loads yields a
+	 * result that is neither the pre- nor the post-commit one.  A foreign
+	 * scan executes in a worker only as the parallel-aware node below, which
+	 * reads the leader's exported plan.
+	 */
+	path->path.parallel_safe = false;
 	add_path(baserel, &path->path);
 
 	/*
-	 * Partial path for parallel scans (slice 17, doc 06 §3): tasks are
-	 * claimed atomically from THIS node's shared queue, and every worker
-	 * plans the leader's PINNED snapshot (13-review #7), so the task mapping
-	 * is stable. Gated on consider_parallel per the path invariant
-	 * (PostgreSQL asserts partial paths only on parallel-safe rels —
-	 * 13-review #7).
+	 * Partial path for parallel scans (spec 22 follow-up Slice 2, doc 06
+	 * §3): the leader exports its planned read once and each worker imports
+	 * it, so every process opens the same task inventory under the same
+	 * snapshot and the same delete membership, and tasks are claimed
+	 * atomically from this node's shared counter.  Gated on consider_parallel
+	 * per the path invariant (PostgreSQL asserts partial paths only on
+	 * parallel-safe rels — 13-review #7).
 	 */
 	if (!baserel->consider_parallel)
 		return;

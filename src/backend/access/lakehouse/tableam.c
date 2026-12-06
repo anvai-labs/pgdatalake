@@ -70,6 +70,7 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
+#include "port/atomics.h"
 #include "lakehouse.h"
 
 #include "utils/json.h"
@@ -134,6 +135,23 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 		return false;
 
 	GetUserIdAndSecContext(&user, &sec_context);
+
+	/*
+	 * The policy is read as of NOW, never as of the statement snapshot: a
+	 * transition that committed before this backend took the relation lock
+	 * must be seen even under REPEATABLE READ.  Core forbids taking a latest
+	 * snapshot once the executor is in parallel mode, so no managed scan may
+	 * BEGIN there — the ExecutorRun hook runs such a statement without
+	 * parallelism (managed_scan.c), and the leader of a parallel-aware
+	 * CustomScan opens its scan at executor start.  A caller that still gets
+	 * here in parallel mode (a write through a volatile function inside a
+	 * parallel SELECT) is refused rather than answered from a stale snapshot.
+	 */
+	if (IsInParallelMode())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: capture binding policy cannot be read during a parallel statement"),
+				 errhint("Run the statement with max_parallel_workers_per_gather = 0.")));
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
@@ -314,7 +332,17 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	PushCopiedSnapshot(ActiveSnapshotSet()
 					   ? GetActiveSnapshot()
 					   : GetTransactionSnapshot());
-	UpdateActiveSnapshotCommandId();
+
+	/*
+	 * A parallel worker has no writes of its own and may not touch the active
+	 * snapshot's command id (core: "cannot modify commandid in active
+	 * snapshot during a parallel operation"); the ids differ there for a CTAS
+	 * or SELECT INTO, whose statement snapshot predates the target table's
+	 * creation.  The leader's serialized snapshot already carries this
+	 * statement's visibility.
+	 */
+	if (!IsInParallelMode())
+		UpdateActiveSnapshotCommandId();
 	ledger_snap = GetActiveSnapshot();
 	owned_snap = true;
 	scan = table_beginscan(mt, ledger_snap, 0, NULL, 0);
@@ -2113,6 +2141,14 @@ typedef struct LakehouseTableScanDescData
 	dlist_node	origin_node;
 	uint64		current_task;
 	uint64		task_count;
+
+	/*
+	 * Parallel scan (spec 22 follow-up Slice 2): the DSM counter that tasks
+	 * are claimed from, or NULL for a serial scan, which reads every task in
+	 * order.  A parallel scan claims the next unclaimed task index each time
+	 * it needs a file, so every task is read by exactly one process.
+	 */
+	pg_atomic_uint32 *claim_next;
 	char	   *projection_csv;
 	int			natts;
 	FmgrInfo   *in_funcs;
@@ -2308,7 +2344,7 @@ static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
 static void
 lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
-							const char *rte_selector)
+							const char *rte_selector, bool worker)
 {
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	StringInfoData proj;
@@ -2359,6 +2395,19 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 				scan->slot_index[i] = proj_col++;
 	}
 	scan->projection_csv = proj.data;
+
+	/*
+	 * A parallel worker owns no session here: the leader's exported plan is
+	 * imported by the caller (lakehouse_begin_managed_worker_scan).  The
+	 * column map above is all relation-derived, so it is safe to build.
+	 */
+	if (worker)
+	{
+		scan->session = NULL;
+		scan->task_count = 0;
+		scan->rows = NULL;
+		return;
+	}
 
 	/*
 	 * Staged write mode (a table-level WITH (write_mode='staged') or the
@@ -2473,11 +2522,25 @@ static TableScanDesc
 lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 							ScanKey key, ParallelTableScanDesc pscan,
 							uint32 flags, const char *pred_json,
-							List *projection_attrs)
+							List *projection_attrs, bool plan_importer)
 {
 	LakehouseTableScanDesc scan;
 	ListCell   *lc;
+	bool		worker = plan_importer;
 
+	/*
+	 * Parallel execution of a managed table exists only as the parallel-aware
+	 * CustomScan (managed_scan.c), whose workers are built by
+	 * lakehouse_begin_managed_worker_scan from the leader's exported plan.
+	 * The planner hook keeps every other managed path out of parallel
+	 * sections; should one ever reach a worker anyway, refuse — a worker
+	 * cannot see this transaction's staged rows, tombstones or truncate
+	 * intent, so a plain scan here would silently disagree with the leader.
+	 */
+	if (IsParallelWorker() && !plan_importer)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: a managed scan can only run in a parallel worker from the leader's scan plan")));
 	if (pscan != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2524,6 +2587,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 												  lfirst_int(lc));
 	}
 
+	if (!worker)
 	{
 		pg_uuid_t	binding;
 
@@ -2535,9 +2599,26 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		 * also skips the attached-identity decode below: its route and
 		 * credentials come from the admitted purpose=read mapping, never from
 		 * the read server of the querying user.
+		 *
+		 * A parallel worker never comes here (spec 22 follow-up Slice 2):
+		 * capture-bound relations are not parallel-safe, and SPI plus
+		 * GetLatestSnapshot are illegal in a worker.  Its session is the
+		 * leader's exported plan, imported by the caller.
 		 */
 		if (lookup_capture_binding(RelationGetRelid(rel), &binding))
 		{
+			/*
+			 * The cut's admission reads policy and proofs under snapshots
+			 * fresher than the statement's; a leader in parallel mode cannot
+			 * take them.  The ExecutorRun hook keeps such statements out of
+			 * parallel mode, so this is a guard: refuse with a remedy rather
+			 * than fail deeper down on the snapshot rule.
+			 */
+			if (IsInParallelMode())
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("lakehouse: a capture-bound managed scan cannot start inside a parallel statement"),
+						 errhint("Run the statement without parallelism: SET max_parallel_workers_per_gather = 0.")));
 			if (has_subclass(RelationGetRelid(rel)))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2584,7 +2665,23 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	if (pred_json != NULL && pred_json[0] != '\0')
 		scan->opts.predicate_json = pstrdup(pred_json);
 
-	lakehouse_scan_common_setup(scan, rel, NULL);
+	/*
+	 * Column map (relation-derived, SPI-free); a worker then returns with no
+	 * session so the caller can import the leader's plan.  The identity
+	 * decode above runs in a worker too (reloptions and the attach ledger
+	 * under a copied snapshot — no SPI): the worker needs the checked
+	 * role's storage credentials for the import, because the plan carries
+	 * none.  No staged overlay in a worker: a staged table is never
+	 * parallel-safe.
+	 */
+	lakehouse_scan_common_setup(scan, rel, NULL, worker);
+	if (worker)
+	{
+		/* claim_next is set by lakehouse_begin_managed_worker_scan */
+		scan->delta_loaded = true;
+		return (TableScanDesc) scan;
+	}
+
 	scan->row_in_task = 0;
 	scan->cur_task_path = NULL;
 	/* A bound cursor must never acquire rows staged after its admission. */
@@ -2600,7 +2697,7 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 					 ParallelTableScanDesc pscan, uint32 flags)
 {
 	return lakehouse_scan_begin_common(rel, snapshot, nkeys, key, pscan, flags,
-									   NULL, NIL);
+									   NULL, NIL, false);
 }
 
 /*
@@ -2615,7 +2712,152 @@ lakehouse_begin_managed_custom_scan(Relation rel, Snapshot snapshot,
 {
 	return lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs);
+									   projection_attrs, false);
+}
+
+/*
+ * Build a managed scan in a PARALLEL WORKER for the CustomScan provider
+ * (spec 22 follow-up Slice 2).  No catalog request and no SPI: the caller
+ * hands the leader's exported plan, which becomes this worker's session.
+ */
+TableScanDesc
+lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
+									const char *pred_json,
+									List *projection_attrs,
+									const char *plan_json,
+									pg_atomic_uint32 *claim_next)
+{
+	LakehouseTableScanDesc scan;
+	TableScanDesc base;
+	char		errbuf[512] = {0};
+	ScanSession *session;
+
+	if (!IsParallelWorker())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: the leader's scan plan can only be imported by a parallel worker")));
+	base = lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
+									   SO_TYPE_SEQSCAN, pred_json,
+									   projection_attrs, true);
+	if (plan_json == NULL || plan_json[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: parallel worker started without the leader's scan plan")));
+	scan = (LakehouseTableScanDesc) base;
+
+	/*
+	 * The plan carries no credentials — it lives in shared memory — so
+	 * this process supplies its own.  scan_begin_common resolved them for a
+	 * worker exactly as for the leader: the attach row's server, the checked
+	 * role's USER MAPPING.  (The capture-binding lookup is the one step a
+	 * worker skips; it is SPI, and a capture-bound read is never parallel.)
+	 */
+	session = pg_datalake_scan_import_plan(plan_json,
+										   scan->opts.s3_access_key,
+										   scan->opts.s3_secret_key,
+										   errbuf, sizeof(errbuf));
+	if (session == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
+						errbuf[0] ? errbuf : "unknown error")));
+	scan->session = session;
+	scan->task_count = pg_datalake_scan_task_count(session);
+	pg_datalake_scan_file_open_configure(session, scan->file_open.requested);
+	scan->claim_next = claim_next;
+	/* The batch map/in_funcs are built lazily by the first batch. */
+	return base;
+}
+
+/*
+ * Must a scan of this table stay out of a parallel section RIGHT NOW (spec 22
+ * follow-up Slice 2)?  The ExecutorRun hook in managed_scan.c asks this
+ * before the executor enters parallel mode.  True when this transaction
+ * holds rows only the leader can see — staged rows, tombstones, a truncate
+ * intent — or when the read is not a plain base read at execution time: a
+ * staged-mode read adds the unpublished ledger delta through SPI, and a
+ * capture-bound read plans its cut through admission under fresh snapshots.
+ */
+bool
+lakehouse_table_needs_serial_read(Oid relid)
+{
+	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
+	Relation	rel;
+	bool		staged;
+
+	if (entry != NULL &&
+		(entry->staged_rows > 0 || entry->n_tomb_files > 0 ||
+		 entry->truncate_pending))
+		return true;
+	if (lakehouse_rel_is_capture_bound(relid))
+		return true;
+	rel = relation_open(relid, AccessShareLock);
+	staged = lakehouse_rel_is_staged_write_mode(rel);
+	relation_close(rel, AccessShareLock);
+	return staged;
+}
+
+/*
+ * Can this scan be served by several processes right now (spec 22 follow-up
+ * Slice 2)?  Only a plain session-backed read qualifies: every process
+ * claims whole tasks of the leader's exported plan.  A staged-mode read adds
+ * the unpublished ledger delta through SPI (leader-only state), a
+ * capture-bound read plans its cut through admission, and this transaction's
+ * own staged rows, tombstones or truncate intent live only in the leader —
+ * so any of those keeps the statement out of parallel mode altogether (the
+ * ExecutorRun hook decides that before the run).  This predicate is the
+ * guard at DSM initialization and at every rescan: a parallel pass is
+ * started only for a plain base read, and anything else arriving here would
+ * be read two different ways.
+ */
+bool
+lakehouse_scan_parallel_capable(TableScanDesc bscan)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+	LakehouseWriteEntry *entry = scan->entry;
+
+	if (scan->session == NULL || scan->staged_lazy || scan->capture_bound)
+		return false;
+	if (entry != NULL &&
+		(entry->staged_rows > 0 || entry->n_tomb_files > 0 ||
+		 entry->truncate_pending))
+		return false;
+	return true;
+}
+
+void
+lakehouse_scan_set_claim(TableScanDesc bscan, pg_atomic_uint32 *claim_next)
+{
+	((LakehouseTableScanDesc) bscan)->claim_next = claim_next;
+}
+
+/*
+ * The leader's planned read as a JSON document for its parallel workers
+ * (spec 22 follow-up Slice 2): task inventory, delete membership, schema,
+ * storage options and the pushed predicate — the authorized immutable task
+ * list of spec 02-iceberg-reader.  A worker imports it with
+ * lakehouse_begin_managed_worker_scan and makes no catalog request, so task
+ * index N means the same file in every process whatever another writer
+ * commits meanwhile.  Returns a palloc'd string; NULL with *has_session
+ * false when the scan has no session, NULL with errbuf filled on failure.
+ */
+char *
+lakehouse_export_scan_plan(TableScanDesc bscan, bool *has_session,
+						   char *errbuf, size_t errlen)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+	char	   *plan;
+	char	   *copy;
+
+	*has_session = scan->session != NULL;
+	if (scan->session == NULL)
+		return NULL;
+	plan = pg_datalake_scan_export_plan(scan->session, errbuf, errlen);
+	if (plan == NULL)
+		return NULL;
+	copy = pstrdup(plan);
+	pg_datalake_import_result_free(plan);
+	return copy;
 }
 
 void
@@ -2762,6 +3004,15 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			const char *file;
 
 			/*
+			 * Parallel scan: claim the next task before testing for
+			 * exhaustion.  A claimed index past the last task means this
+			 * process is done; the leader resets the counter before any
+			 * process starts a new pass (rescan).
+			 */
+			if (scan->claim_next != NULL)
+				scan->current_task = pg_atomic_fetch_add_u32(scan->claim_next, 1);
+
+			/*
 			 * own-writes overlay (doc 07 §2): after the snapshot's files
 			 * drain, yield the rows this transaction staged but has not
 			 * committed yet. This runs on EVERY exhausted call (not once): a
@@ -2893,7 +3144,13 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					pg_datalake_rows_close(scan->rows);
 					scan->rows = NULL;
 					scan->batch_valid = false;
-					scan->current_task++;
+
+					/*
+					 * a parallel scan takes its next index from the shared
+					 * counter at the top of the loop
+					 */
+					if (scan->claim_next == NULL)
+						scan->current_task++;
 					continue;
 				}
 				scan->batch_valid = true;
