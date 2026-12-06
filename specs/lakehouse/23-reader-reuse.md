@@ -616,10 +616,34 @@ applied as the store applies it):
 - `w12_the_validators_contract`: the scripted provider, with an object
   replaced in place, refused, gone, and answered with a full body.
 
-**Not exercised.** No parallel plan ran under the setting: the smoke's
-statements are serial and the Rust tests are one thread. A worker is a
-process with a store of its own, so it fetches plainly and fills its own;
-that is read from the code, not measured.
+**Parallel plans.** Observed (2026-12-06) on both faces with
+`lakehouse.reuse_metadata = validate` and the store warm: on the
+twelve-file table of the smoke's world against the smoke's origin, which
+answers a probe with 304, and on the six-file table of the parallel
+fixtures against theirs, which does not honor `If-None-Match`. Evidence:
+emulator or fixture for request behavior (in-process loopback origin);
+local runtime for the plan shape and the workers launched (PostgreSQL
+20devel, release build with assertions, arm64 Darwin). The request counts
+are the record; no timing is claimed.
+
+With 2 workers launched, and with 4 allowed (2 launched on the foreign
+face, 3 on the managed one), the parallel statement's metadata traffic
+was the leader's one walk and nothing more: two catalog requests, and one
+probe per object (four on the twelve-file table: its `metadata.json`,
+manifest list and two manifests), the same as a serial statement's. The
+workers read data files from the leader's exported plan
+([spec 22](22-managed-vs-fdw-shapes.md)): with the leader opted out of
+reading, that statement's 36 data ranges were the workers' and no metadata
+read accompanied them. So no worker reads a metadata object. A worker
+never plans: it imports the leader's plan and opens the data files it
+names, so the store of its own process is neither asked nor filled; there
+is no plain fetch to make. Pinned by one assertion in each parallel
+fixture (`fdw-parallel-check.py`, `managed-parallel-check.py`): in one
+session a serial statement fills the store, then a parallel statement with
+workers launched makes exactly the leader's two GETs per object (a probe
+answered 206, then the read behind `If-Match`), and nothing more. Still
+not exercised: a worker's own handle meeting a stored metadata object,
+which no plan asks of it.
 
 **Measured.** Same drill, same origin, `lakehouse.reuse_metadata` the only
 difference: arm on has `lakehouse.reuse_scope = statement` and
