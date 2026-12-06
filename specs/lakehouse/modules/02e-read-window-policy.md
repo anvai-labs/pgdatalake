@@ -49,7 +49,8 @@ windows inside individual projected chunks. Whole-group fetch is a
 separately gated action in the shared Rust reader, with the same authorization,
 continuation and cancellation contract. After the consumer requests another
 physical batch in the same file, evaluate each later group as execution
-reaches it and before fetching any of its column data. Fetch only the admitted
+reaches it and before fetching any of its column data. A file whose first
+row group cannot hold a full ordinary batch keeps the ordinary reader. Fetch only the admitted
 group. Suffix reads in a group already in progress need their own evidence for
 resident bytes and duplicate fetches.
 
@@ -214,8 +215,9 @@ $0.0048 per 1,000 for the three gaps. Apply transfer charges separately.
 [Measured request and byte receipt](fixtures/parquet-gap-default.json) ·
 [AWS S3 pricing](https://aws.amazon.com/s3/pricing/)
 
-Growth-only comparison scripts pin both group settings. The existing
-read-only q9 receipt tool checks the effective fixture settings and
+Growth-only comparison scripts pin both group settings where the server
+registers them and record absent settings on older builds. The read-only
+q9 receipt tool records required and observed settings separately. It
 refuses a positive gap or enabled whole-group mode before measuring.
 
 A separate [same-binary comparison](fixtures/parquet-gap-0-vs-16-kib.md)

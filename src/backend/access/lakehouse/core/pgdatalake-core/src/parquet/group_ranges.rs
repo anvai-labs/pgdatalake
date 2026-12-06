@@ -3,7 +3,9 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, DEFAULT_BATCH_SIZE,
+};
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::ParquetMetaData;
@@ -67,7 +69,13 @@ fn group_plan(
     policy: GroupReadPolicy,
     allow_unions: bool,
 ) -> Option<Vec<Option<GroupRead>>> {
-    if metadata.num_row_groups() < 2 || metadata.page_index().is_some() {
+    // The ordinary reader can cross row groups to fill its first batch.
+    // Retain that first-pull behavior when it cannot fit in group zero.
+    let first_rows = usize::try_from(metadata.row_groups().first()?.num_rows()).ok()?;
+    if metadata.num_row_groups() < 2
+        || metadata.page_index().is_some()
+        || first_rows < DEFAULT_BATCH_SIZE
+    {
         return None;
     }
     let mut previous_end = 4;
@@ -264,14 +272,15 @@ mod tests {
         use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
         use std::sync::Arc;
 
-        let col = Arc::new(Int64Array::from_iter_values(0..32));
+        let rows = i64::try_from(DEFAULT_BATCH_SIZE * 2).unwrap();
+        let col = Arc::new(Int64Array::from_iter_values(0..rows));
         let batch = RecordBatch::try_from_iter([
             ("a", col.clone() as arrow::array::ArrayRef),
             ("b", col as arrow::array::ArrayRef),
         ])
         .unwrap();
         let options = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(16))
+            .set_max_row_group_row_count(Some(DEFAULT_BATCH_SIZE))
             .build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(options)).unwrap();
         writer.write(&batch).unwrap();

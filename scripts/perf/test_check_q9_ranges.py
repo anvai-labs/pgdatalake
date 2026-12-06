@@ -67,6 +67,10 @@ class CheckQ9RangesTest(unittest.TestCase):
         connect = MagicMock(return_value=conn)
         database, samples = run_samples(connect, "q9_fixture", oracle, QUERY.read_text(), 10)
         self.assertEqual(database["backend_pid"], 42)
+        self.assertEqual(database["group_range_settings"], {
+            "lakehouse.parquet_range_gap_bytes": "0",
+            "lakehouse.parquet_whole_group_threshold_bps": "10000",
+        })
         self.assertEqual([(s["cache"], s["arm"]) for s in samples],
                          [(cache, arm) for cache in ("off", "on") for arm in ARMS])
         self.assertTrue(all(s["range_gets"] == 9 for s in samples))

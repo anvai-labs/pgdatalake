@@ -79,9 +79,11 @@ limit. [Coverage and eligibility](02e-read-window-policy.md#dense-row-group-read
    unprojected interior chunk, and cases just below, exactly at, and just
    above 95%. The first failing assertion is one GET with the exact second
    group's byte span for the above-threshold case after a qualifying pull.
-   Track the first group's ordinary prefix. Assert zero later-group requests
-   when consumption ends within the first physical batch. A contiguous
-   projection supplies the zero-gap control.
+   Track the first group's ordinary prefix. For admitted files, assert zero
+   later-group requests when consumption ends within the first physical
+   batch. Require the first row group to hold a complete ordinary batch.
+   The short-group control compares the exact ordinary first-pull trace.
+   A contiguous projection supplies the zero-gap control.
 2. Check decline cases for a span over budget, ambiguous offsets, chunks
    overlapping the validated footer boundary, selective predicates or
    page-index reads, and a delete-bearing group. The pruned-intermediate

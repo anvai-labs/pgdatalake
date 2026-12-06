@@ -109,3 +109,18 @@ def wire(cur):
 
 def set_guc(cur, name, value):
     cur.execute("select set_config(%s,%s,false)", (name, str(value)))
+
+
+def disable_group_ranges(cur):
+    """Pin group delivery off on builds that expose these controls."""
+    settings = {
+        "lakehouse.parquet_range_gap_bytes": "0",
+        "lakehouse.parquet_whole_group_threshold_bps": "10000",
+    }
+    cur.execute("SELECT lakehouse.version()")
+    cur.execute("SELECT name FROM pg_catalog.pg_settings WHERE name = ANY(%s)", (list(settings),))
+    registered = {name for (name,) in cur.fetchall()}
+    for name, value in settings.items():
+        if name in registered:
+            set_guc(cur, name, value)
+    return {name: value if name in registered else None for name, value in settings.items()}

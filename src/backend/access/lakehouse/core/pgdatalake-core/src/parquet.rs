@@ -5079,6 +5079,48 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn continued_groups_preserve_the_first_pull_with_a_short_first_group() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let id = Arc::new(Int64Array::from_iter_values(0..1056)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", id.clone()), ("score", id)]).unwrap();
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch.slice(0, 32)).unwrap();
+        writer.flush().unwrap();
+        writer.write(&batch.slice(32, 1024)).unwrap();
+        let fixture = RangeFixture::new(writer.into_inner().unwrap());
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let first_pull = |io: &StorageIo| {
+            let before = fixture.ranges().len();
+            let mut rows = ParquetRows::open_internal(
+                io,
+                "data",
+                &["id", "score"],
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap();
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(0));
+            assert_eq!(rows.value(1), CellValue::Int64(0));
+            fixture.ranges()[before..].to_vec()
+        };
+        let mut io = fixture.io.clone();
+        let ordinary = first_pull(&io);
+        io.read_coalescing = true;
+        assert_eq!(first_pull(&io), ordinary);
+    }
+
+    #[test]
     fn experimental_ranges_keep_the_pruned_middle_group_unread() {
         use crate::scan::ScanPredicate;
         use arrow::array::Int64Array;

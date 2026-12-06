@@ -24,7 +24,7 @@ from botocore.exceptions import BotoCoreError
 from budgeted_window_replay import READ_OPERATIONS, ScanOrigins
 from pinned_receipt import result_digest
 from psycopg import sql
-from signed_scan_fixture import ROOT, admission, catalog, col_type, set_guc
+from signed_scan_fixture import ROOT, admission, catalog, col_type, disable_group_ranges, set_guc
 
 MODES = ("off", "auto", "budgeted")
 FIXTURES = ROOT / "specs/lakehouse/modules/fixtures"
@@ -38,8 +38,6 @@ SESSION_SETTINGS = {
     "lakehouse.telemetry_storage_attempts": "on",
     "lakehouse.cache_enabled": "off",
     "lakehouse.read_coalescing": "off",
-    "lakehouse.parquet_range_gap_bytes": 0,
-    "lakehouse.parquet_whole_group_threshold_bps": 10000,
     "lakehouse.file_open_concurrency": 1,
     "lakehouse.parallel_small_ranges": "off",
     "lakehouse.join_key_pruning": "off",
@@ -404,6 +402,7 @@ def measure(args, connect, admin, client, tables, mode, statement, explain=False
             )
         with connect() as db, db.cursor() as cur:
             cur.execute("SET search_path = pg_catalog, bench")
+            group_range_settings = disable_group_ranges(cur)
             for key, value in (
                 SESSION_SETTINGS | {"lakehouse.read_window_growth": mode}
             ).items():
@@ -417,6 +416,7 @@ def measure(args, connect, admin, client, tables, mode, statement, explain=False
                     result = {"status": "error", "sqlstate": exc.sqlstate}
             else:
                 result = collect(cur, statement, args.timeout, db.info.backend_pid)
+    result["group_range_settings"] = group_range_settings
     result.update(origins.finish())
     if not result["recorder_drained"]:
         result["status"] = "recorder_drain_timeout"
