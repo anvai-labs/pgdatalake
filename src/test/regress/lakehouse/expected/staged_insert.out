@@ -229,5 +229,22 @@ SELECT id, d FROM stg_inf ORDER BY id;
   8 | 12-04-2026
 (2 rows)
 
+-- #183: years before 1 CE are stored as the right day counts; the staged
+-- read-back renders them to text for PostgreSQL's input functions, which
+-- want ` BC` and have no year 0 (the old renderer printed astronomical years
+-- like -0099 / 0000 and every read of the table failed)
+INSERT INTO stg_inf VALUES (11, '0100-01-01 BC'::date, '0100-01-01 00:00:00 BC'::timestamp, '0100-01-01 00:00:00+00 BC'::timestamptz);
+INSERT INTO stg_inf VALUES (12, '0001-01-01 BC'::date, '0001-01-01 00:00:00 BC'::timestamp, '0001-01-01 00:00:00+00 BC'::timestamptz);
+INSERT INTO stg_inf VALUES (13, '0001-01-01'::date, '0001-01-01 00:00:00'::timestamp, '0001-01-01 00:00:00+00'::timestamptz);
+INSERT INTO stg_inf VALUES (14, '0002-01-01 BC'::date, '0002-01-01 00:00:00 BC'::timestamp, '0002-01-01 00:00:00+00 BC'::timestamptz);
+SELECT id, d, ts, tstz AT TIME ZONE 'UTC' FROM stg_inf WHERE id >= 11 ORDER BY id;
+ id |       d       |             ts              |          timezone           
+----+---------------+-----------------------------+-----------------------------
+ 11 | 01-01-0100 BC | Tue Jan 01 00:00:00 0100 BC | Tue Jan 01 00:00:00 0100 BC
+ 12 | 01-01-0001 BC | Sat Jan 01 00:00:00 0001 BC | Sat Jan 01 00:00:00 0001 BC
+ 13 | 01-01-0001    | Mon Jan 01 00:00:00 0001    | Mon Jan 01 00:00:00 0001
+ 14 | 01-01-0002 BC | Fri Jan 01 00:00:00 0002 BC | Fri Jan 01 00:00:00 0002 BC
+(4 rows)
+
 RESET lakehouse.write_mode;
 DROP TABLE stg_inf;

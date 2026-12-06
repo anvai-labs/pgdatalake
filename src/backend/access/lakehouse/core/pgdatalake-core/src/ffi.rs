@@ -1450,8 +1450,9 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
 /// Text form of one cell of the CURRENT batch (M3-R1 fallback path): the
 /// C consumers use this for (kind, type) combinations without an exact
 /// fast mapping, feeding `InputFunctionCall` exactly as the old per-row
-/// path did. The bytes are identical to the per-row renderer. The
-/// returned pointer is valid until the next call on this handle.
+/// path did. The bytes are identical to the per-row renderer — both go
+/// through the shared date/timestamp renderers (#183). The returned
+/// pointer is valid until the next call on this handle.
 ///
 /// # Safety
 /// Same pointer rules as `pg_datalake_rows_batch_next`.

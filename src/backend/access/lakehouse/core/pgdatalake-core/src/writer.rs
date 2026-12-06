@@ -238,30 +238,35 @@ pub(crate) fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
     })
 }
 
-/// Days since 1970-01-01 from a civil `YYYY-MM-DD` string.
+/// Days since 1970-01-01 from civil date text — `YYYY-MM-DD`, or
+/// `YYYY-MM-DD BC` the way PostgreSQL spells years before 1 CE (#183). The
+/// result uses astronomical numbering (year 0 = 1 BC), which
+/// `days_from_civil` expects.
 fn parse_date_days(s: &str) -> Option<i32> {
-    let mut it = s.split('-');
-    let y: i64 = it.next()?.parse().ok()?;
+    let (date, bc) = match s.strip_suffix(" BC") {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    };
+    let mut it = date.split('-');
+    let mut y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
     let d: u32 = it.next()?.parse().ok()?;
+    if it.next().is_some() || (bc && y < 1) {
+        return None;
+    }
+    if bc {
+        y = 1 - y;
+    }
     Some(days_from_civil(y, m, d) as i32)
 }
 
-/// Howard Hinnant's `civil_from_days`: canonical `YYYY-MM-DD` text from
-/// days since epoch — the write-side inverse of `parse_date_days` (used by
-/// the row-JSON parser for typed {"d": days} date cells).
+/// Canonical date text from days since epoch — the write-side inverse of
+/// `parse_date_days` (the row-JSON parser turns typed `{"d": days}` cells
+/// into text and the batch writer parses it back). Delegates to the parquet
+/// renderer so BC dates are spelled the way PostgreSQL expects (#183).
 #[must_use]
 pub fn format_date_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+    crate::parquet::format_pg_date_days(days)
 }
 
 /// Canonical `HH:MM:SS.ffffff` from microseconds since midnight (the
@@ -1172,6 +1177,41 @@ mod tests {
             CellValue::TimestampMicros(1_700_000_000_000_000)
         );
         assert!(!rows.next().unwrap());
+
+        // #183: a second row at the BC/AD boundary, read back through the
+        // PER-ROW renderer (cell_from_arrow) — the path the UPDATE
+        // row-version fetch and the COW rewrite use. The date text must be
+        // PostgreSQL's spelling; the timestamp cells stay numeric here and
+        // are spelled by format_timestamp_micros (pinned in bc_year_tests).
+        let bc_instant = -755_687 * 86_400 * 1_000_000; // 0100-01-01 BC 00:00:00 UTC
+        w.push(&[
+            CellValue::Bool(false),
+            CellValue::Int64(-43),
+            CellValue::Float64(0.5),
+            CellValue::Float64(2.25),
+            CellValue::Str("0100-01-01 BC".into()),
+            CellValue::Str("10:10:10.123456".into()),
+            CellValue::Str("1234567890.12".into()),
+            CellValue::Str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into()),
+            CellValue::Bytes(vec![0xde, 0xad]),
+            CellValue::TimestampMicros(bc_instant),
+            CellValue::TimestampMicros(bc_instant),
+        ])
+        .unwrap();
+        let wf2 = w.write_file(&io, "t/data", 1).unwrap();
+        let mut rows = crate::parquet::ParquetRows::open(
+            &io,
+            &wf2.key,
+            &[
+                "b", "i", "f", "d", "day", "t", "dec", "u", "bin", "ts", "tstz",
+            ],
+        )
+        .unwrap();
+        assert!(rows.next().unwrap());
+        assert_eq!(rows.value(4), CellValue::Str("0100-01-01 BC".into()));
+        assert_eq!(rows.value(9), CellValue::TimestampMicros(bc_instant));
+        assert_eq!(rows.value(10), CellValue::TimestampMicros(bc_instant));
+        assert!(!rows.next().unwrap());
     }
 
     /// Regression (pilot, 2026-12): a `timestamptz` column could never
@@ -1362,6 +1402,32 @@ mod tests {
             assert_eq!(text, format!("{y:04}-{m:02}-{d:02}"), "{y}-{m}-{d}");
             assert_eq!(parse_date_days(&text), Some(days as i32));
         }
+    }
+
+    /// Years before 1 CE round-trip through PostgreSQL's spelling: the
+    /// civil year is astronomical (0 = 1 BC), the text is `1 - y` with a
+    /// ` BC` suffix, and the parser maps it back (#183).
+    #[test]
+    fn format_date_roundtrips_bc() {
+        for (astronomical, spelled) in [
+            (-4712, "4713-01-01 BC"),
+            (-99, "0100-01-01 BC"),
+            (0, "0001-01-01 BC"),
+        ] {
+            let days = days_from_civil(astronomical, 1, 1);
+            assert_eq!(format_date_days(days), spelled);
+            assert_eq!(parse_date_days(spelled), Some(days as i32), "{spelled}");
+        }
+        assert_eq!(parse_date_days("0001-01-01"), Some(-719_162));
+        // no year 0 in PostgreSQL's spelling, and nothing else trailing
+        assert_eq!(parse_date_days("0000-01-01 BC"), None);
+        assert_eq!(parse_date_days("0001-01-01 BC extra"), None);
+        // the same digits without ` BC` are a different, AD day
+        assert_eq!(
+            parse_date_days("4713-01-01"),
+            Some(days_from_civil(4713, 1, 1) as i32)
+        );
+        assert_ne!(parse_date_days("4713-01-01"), Some(-2_440_550));
     }
 
     /// The accumulator accepts many rows before one flush (insert batching).
