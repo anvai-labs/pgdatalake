@@ -329,7 +329,7 @@ HEAD used to.
 
 **Which opens skip the HEAD.** Every row but two is pinned by a signed wire
 test in the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
-`read_parallel.rs`, `scan.rs`). The format 2 deletion-vector path and the
+`scan.rs`). The format 2 deletion-vector path and the
 last row, the COW rewrite and the write path's deletion-vector read, are
 read from the code: no test counts their requests. The smoke, through
 PostgreSQL on both faces, establishes the data file's per-task open and the
