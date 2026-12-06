@@ -145,19 +145,41 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   change that contradicts a spec must update the spec in the same commit.
 - CI must be green before merge into `lakehouse-dev` (fast tier, doc 10 §1) —
   verified via `gh run list --workflow datalake-ci` (§1a CI validity rule).
-- **Adversarial review gate (binding, amended 2026-11-23).** Every PR or
-  merge candidate into `lakehouse-dev` gets an **adversarial review by a
-  clean-context subagent at xhigh effort** before it can merge. The
-  reviewer must attempt to falsify the diff's claims against the code,
-  run the affected fixtures/suites empirically, and report a verdict
-  ("CLEAN — merge approved" / "NOT CLEAN — findings") with numbered,
-  file:line findings. **Merge only when the verdict is CLEAN and CI is
-  green on the head. Otherwise address EVERY identified item — code,
-  spec, or doc — rerun the affected verification, and repeat review
+- **Adversarial review gate (binding, amended 2026-11-23 and 2026-12-06).**
+  Every PR or merge candidate into `lakehouse-dev` gets an **adversarial
+  review by a clean-context subagent at xhigh effort** before it can
+  merge. The reviewer must attempt to falsify the diff's claims against
+  the code, run the affected fixtures/suites empirically, and report a
+  verdict ("CLEAN — merge approved" / "NOT CLEAN — findings") with
+  numbered, file:line findings. **Merge only when the verdict is CLEAN
+  and CI is green on the head. Otherwise address EVERY identified item —
+  code, spec, or doc — rerun the affected verification, and repeat review
   until both gates hold.** The author does not review their own diff;
   review context must not include the author's reasoning. Merge
   mechanics: the repo has PRs disabled — merge = local squash onto
   `lakehouse-dev` with the `(#NN)` title convention, after the gates.
+- **A CLEAN verdict outlives a rebase that changes no patch (amended
+  2026-12-06, by the owner's decision).** A verdict is given to a change,
+  not to a commit hash. When a reviewed branch is rebased onto
+  `lakehouse-dev`, run `git range-diff <old-base>..<old-head>
+  <new-base>..<new-head>`, with `<old-head>` the head the CLEAN verdict
+  named, however many rebases have followed. The verdict carries only when
+  both sides list the same number of patches and every pair is marked `=`:
+  no `!`, no `<` (a commit dropped or squashed away) and no `>` (a commit
+  added or split out). A `=` pair prints nothing beneath its line. A `!`
+  whose only differences sit under `## Commit message ##` changes no patch
+  and carries as well. Anything else gets a review, under this gate, of
+  every patch not marked `=`, and the verdict then covers the `=` patches
+  and nothing else. A NOT CLEAN verdict never carries: its findings stay
+  open, and once they are addressed the gate above applies again in full.
+  **CI does not carry.** `datalake-ci` must be green on the rebased head
+  (the `pull_request` run, or a dispatch when there is no PR), because that
+  is the first tree holding the change and the new base together, and a
+  clean apply proves only that git could re-drop the same lines onto the
+  new text: one change can alter a default, a function's signature or a
+  spec passage that another change relies on without touching the same
+  lines (on 2026-12-06 two merges, #169 and #184, each changed the defaults
+  of two settings under branches that were open on the same base).
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ## 6. Secrets & data
