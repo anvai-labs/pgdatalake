@@ -285,3 +285,28 @@ BEGIN
 END $$;
 SELECT lakehouse.attach_table('cnt_elide'::regclass, 'analytics.cnt_elide', 'ce_srv');
 SELECT count(*) AS reattached FROM cnt_elide;
+
+-- ONLY keeps the parent alone. The rewrite matched this statement as well,
+-- and its fallback, SELECT count(*) FROM the parent, dropped the qualifier:
+-- a parent with eight rows and an attached child with two answered 10.
+CREATE TABLE cnt_child () INHERITS (cnt_elide) USING lakehouse;
+SELECT lakehouse.attach_table('cnt_child'::regclass, 'analytics.cnt_child', 'ce_srv');
+INSERT INTO cnt_child VALUES (900, 'c'), (901, 'c');
+SELECT count(*) AS with_children FROM cnt_elide;
+SELECT count(*) AS only_star FROM ONLY cnt_elide;
+SELECT count(id) AS only_scan FROM ONLY cnt_elide;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ONLY cnt_elide;
+DROP TABLE cnt_child;
+
+-- A count(*) cursor answers at FETCH with the snapshot its DECLARE took, as
+-- a scan cursor does. The ledger used to be read under a fresh snapshot:
+-- FETCH returned 10 here while the scan cursor returned 8. The second
+-- session is this file's own, started by psql's \!, on the suite's database.
+BEGIN;
+DECLARE cnt_c CURSOR FOR SELECT count(*) FROM cnt_elide;
+DECLARE cnt_s CURSOR FOR SELECT count(id) FROM cnt_elide;
+\! psql -XqAt -d regression_lakehouse -c "SET lakehouse.write_mode = 'staged'; INSERT INTO cnt_elide VALUES (500, 'a'), (501, 'b'); SELECT 'other_session_rows=' || count(*) FROM cnt_elide;"
+FETCH 1 IN cnt_c;
+FETCH 1 IN cnt_s;
+COMMIT;
+SELECT count(*) AS after_fetch FROM cnt_elide;

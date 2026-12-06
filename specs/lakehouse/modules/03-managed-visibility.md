@@ -62,6 +62,21 @@ Every other `count(*)` runs the ordinary aggregate through the same scan and
 answers what the scan answers. Counting a cow table from the manifests, as
 the FDW does, is not done here; it is a follow-up that needs its own proof.
 
+Two more ways a rewritten count could leave its scan (2026-12-06):
+
+- `FROM ONLY parent` is never rewritten. `managed_count()`'s fallback counts
+  the relation by name, children included, so it cannot carry the `ONLY`: a
+  staged parent with eight rows and an attached managed child with two
+  answered 10 for `count(*) FROM ONLY parent`, where `count(id)` answered 8.
+  The planner hook now declines a relation with children, as the executor's
+  gate already did.
+- The ledger and the fallback are read under the statement's active
+  snapshot, the one its scan reads under. A `count(*)` cursor had read the
+  ledger under a fresh snapshot at FETCH: with another session committing
+  two staged rows between the DECLARE and the FETCH, the count cursor
+  answered 10 while a scan cursor declared beside it answered 8. Both answer
+  8 now.
+
 **Second red case (2026-12-05).** An attached managed table over a 200-row
 Iceberg table, `CREATE TABLE ... USING lakehouse WITH (write_mode='cow')`, no
 ledger rows: `SELECT count(*)` answered **0** from the empty ledger with no

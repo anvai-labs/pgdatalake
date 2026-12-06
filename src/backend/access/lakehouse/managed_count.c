@@ -23,7 +23,10 @@
  *      nothing published. A cow table keeps every row in the remote table;
  *      a pinned scan serves exactly that snapshot and no delta; without the
  *      attach row the scan refuses, and so does the count. A NULL row_count
- *      also declines.
+ *      also declines. A relation with children is not rewritten at all
+ *      (its fallback cannot carry ONLY), and the ledger and the fallback are
+ *      read under the statement's active snapshot, so a cursor's count is
+ *      answered with the snapshot its DECLARE took, as a scan cursor is.
  *   3. otherwise return SUM(row_count) over UNPUBLISHED segments on the
  *     current statement snapshot (MVCC-exact)
  * Declining means executing the ordinary aggregate — never fabricate.
@@ -37,6 +40,7 @@
 #include "catalog/pg_type.h"
 #include "parser/parse_func.h"
 #include "executor/spi.h"
+#include "utils/snapmgr.h"
 #include "storage/lmgr.h"
 #include "utils/memutils.h"
 #include "fmgr.h"
@@ -139,6 +143,15 @@ managed_count_wanted(Query *parse, Oid *relid_out, bool *bound_out)
 		rte->relid == InvalidOid || rte->securityQuals != NIL)
 		return false;
 	if (!managed_lakehouse_rel(rte->relid))
+		return false;
+
+	/*
+	 * A relation with children keeps its ordinary aggregate. The rewrite
+	 * cannot carry the statement's ONLY: managed_count()'s fallback counts
+	 * the relation by name, children included, and the executor's own gate
+	 * declines such a relation anyway.
+	 */
+	if (find_inheritance_children(rte->relid, NoLock) != NIL)
 		return false;
 
 	/*
@@ -2026,6 +2039,19 @@ lakehouse_q4_pivot_guc_init(void)
 }
 
 /*
+ * The snapshot a scan of this statement reads under: the active one, which
+ * at a cursor's FETCH is the one its DECLARE took (load_delta_segments reads
+ * the scan's snapshot for the same reason). A fresh transaction snapshot here
+ * let a count cursor see rows another session committed after its DECLARE,
+ * which a scan cursor declared beside it does not.
+ */
+static Snapshot
+count_exec_snapshot(void)
+{
+	return ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+}
+
+/*
  * lakehouse.managed_count(oid) returns bigint — the execution-time COUNT
  * described in the file header. VOLATILE (declared in the extension
  * script): re-evaluated per execution, so prepared plans stay fresh.
@@ -2149,7 +2175,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		bool		pinned = false;
 
 		SPI_connect();
-		PushActiveSnapshot(GetTransactionSnapshot());
+		PushActiveSnapshot(count_exec_snapshot());
 
 		/*
 		 * A managed scan's time-travel pin is its attach row's snapshot_id
@@ -2271,7 +2297,7 @@ count_exec_run_ordinary(Oid relid, int64 *result)
 	int			ret;
 
 	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
+	PushActiveSnapshot(count_exec_snapshot());
 	{
 		char	   *nsp = get_namespace_name(get_rel_namespace(relid));
 		char	   *nm = get_rel_name(relid);
