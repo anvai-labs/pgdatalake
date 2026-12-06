@@ -149,8 +149,9 @@ Three rules make the reuse tiers satisfy them:
 ## 4. Slice 1 — statement scope (implemented)
 
 GUC `lakehouse.reuse_scope`: `off` or `statement`, `statement` by default
-since 2026-12-06 (§9). It is read when a statement starts; a statement that started with it off never shares,
-whatever a function does to the setting meanwhile.
+since 2026-12-06 (§9). It is read when a statement starts; a statement that
+started with it off never shares, whatever a function does to the setting
+meanwhile.
 
 **What a statement shares.** With the setting on, all scans of one table
 inside one statement share one observation: one `loadTable`, one metadata and
@@ -283,9 +284,9 @@ What this establishes:
 ## 5. Slice 2 — manifest-length open (implemented)
 
 GUC `lakehouse.skip_file_head`, bool, `PGC_USERSET`, `on` by default since
-2026-12-06 (§9). It is read once per scan, when the scan's plan is prepared, so every file that
-scan opens, its delete files included, is opened the same way. With the
-setting off every request sequence is exactly what it was.
+2026-12-06 (§9). It is read once per scan, when the scan's plan is prepared,
+so every file that scan opens, its delete files included, is opened the same
+way. With the setting off every request sequence is exactly what it was.
 
 **What it does.** Every Parquet file open sent one HEAD to learn the
 object's length, then two ranged GETs for the footer. The manifest already
@@ -551,10 +552,11 @@ SF10 paired run remains to be taken. What the receipts of spec 21 do say is
 where the saving is, and where it is not:
 
 - **A statement that scans a table once** has nothing repeated for the scope
-  to remove. The SF10 guarded q9 scans its 56 fact files once, with one HEAD
-  and two footer ranges per file (spec 21 §3), so the defaults remove its
-  56 HEADs and nothing else: 56 of its 1,057 requests with window growth on,
-  about 5%; 56 of 9,515 with it off, under 1%.
+  to remove. The SF10 guarded q9 opens each of its files once, with one HEAD
+  and two footer ranges: 56 HEADs and 112 footer ranges (spec 21 §3). The
+  defaults remove those HEADs and nothing else: 56 of its 1,057 requests
+  with window growth on, about 5%; 56 of 9,515 with it off, under 1%
+  ([receipt](modules/fixtures/parquet-window-receipt.json)).
 - **A statement that scans a table more than once** also loses the repeated
   walks, HEADs, footer ranges and data ranges. In the q9 plan of item 2,
   metadata is 24% of the requests with window growth on and 3% with it off
@@ -620,8 +622,7 @@ request.
 
 Both faces issue the same requests. On the single scan the defaults remove
 the 56 HEADs and nothing else, 24%: the manifest-length open does all of
-it. On the two-scan statement they remove 287 of 462, 62%: the first scan's
-56 HEADs by the manifest-length open, and the second scan's walk of seven
-requests, 56 HEADs, 112 footer ranges and 56 data ranges by the scope. The
-time saved is the emulated latency of the requests removed and is not a
-provider claim.
+it. On the two-scan statement they remove 287 of 462, 62%: the 112 HEADs
+by the manifest-length open, and the second scan's walk of seven requests,
+112 footer ranges and 56 data ranges by the scope. The time saved is the
+emulated latency of the requests removed and is not a provider claim.

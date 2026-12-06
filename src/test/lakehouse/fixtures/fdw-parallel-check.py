@@ -153,17 +153,18 @@ def exercise(db, directory):
         assert sql(db, PARALLEL + skip_head) == serial
         assert [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p] == []
         assert sql(db, SERIAL + skip_head) == serial
-        n0 = len(calls)
         heads_off = ("SET lakehouse.skip_file_head = off; "
                      "SET parallel_leader_participation = off; ")
         assert sql(db, PARALLEL + heads_off + skip_head) == serial
+        n0 = len(calls)
+        # The execution whose HEADs are counted is analyzed, so that same
+        # execution shows workers ran: with the leader opted out, its scan
+        # node runs only when none did, and then it would send the six.
+        launched = sql(db, PARALLEL + heads_off + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, "
+                        "SUMMARY OFF) " + skip_head)
         heads = [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p]
         assert len(heads) == 6, ("one HEAD per data file, all from workers: the leader's "
                                  "setting travels with its exported plan", heads)
-        # The six can only be the workers' if workers ran: with the leader
-        # opted out, its scan node runs only when none did.
-        launched = sql(db, PARALLEL + heads_off + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, "
-                        "SUMMARY OFF) " + skip_head)
         assert "Workers Launched" in launched and "Workers Launched: 0" not in launched, launched
 
         # Leader opt-out: the workers alone read every task.  Two foreign scans
