@@ -59,6 +59,7 @@ impl CoalescedRead {
         // The footer-wide index validates signed offsets, overlap and object
         // boundaries. The selected group retains its original file index.
         let validated = reader.ahead.projected_chunks.get()?;
+        let footer_start = *reader.ahead.footer_start.get()?;
         let mut ranges = Vec::new();
         for (leaf, column) in group.columns().iter().enumerate() {
             if projection.leaf_included(leaf) {
@@ -68,6 +69,9 @@ impl CoalescedRead {
                 }
                 let (start, size) = column.byte_range();
                 let range = start..start.checked_add(size)?;
+                if range.start < 4 || range.end > footer_start {
+                    return None;
+                }
                 let index = validated
                     .binary_search_by_key(&start, |entry| entry.start)
                     .ok()?;

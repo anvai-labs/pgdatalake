@@ -1,0 +1,840 @@
+{
+  "version": 1,
+  "source": "4d901e64ed84f429d5759c0a613235a0d1265557",
+  "module_sha256": "5abbfa779e146bdee9674a2a851f3073eb41594a2c7a54b6b24fbe38808b6ecf",
+  "provider": "ds3 Lakekeeper and Garage",
+  "rank_definition": "Highest combined impact among complete historical ds3-auto SF1 executions, frozen before SF10 matrix. This is not a full SF10 rank. Average descending latency rank and descending GET+HEAD rank, equal weights. Ties by latency rank then query ID.",
+  "statement_cap_seconds": 45,
+  "status_counts": {
+    "censored": 18,
+    "ok": 2
+  },
+  "files_reread_for_footer_census": 180,
+  "tables": {
+    "call_center": {
+      "snapshot_id": "4083824742173127210",
+      "uuid": "01a1f6c8-8d26-77d6-a9de-bdb7155318c5",
+      "rows": 24,
+      "data_files": 1,
+      "table": "tpcds.call_center"
+    },
+    "catalog_page": {
+      "snapshot_id": "370344863866477970",
+      "uuid": "01a1f6c8-8f0d-7011-9377-b6d446aa936c",
+      "rows": 12000,
+      "data_files": 1,
+      "table": "tpcds.catalog_page"
+    },
+    "catalog_returns": {
+      "snapshot_id": "78187580099251117",
+      "uuid": "01a1f6c8-8f63-7689-abd0-38d8c046fe0f",
+      "rows": 1439749,
+      "data_files": 4,
+      "table": "tpcds.catalog_returns"
+    },
+    "catalog_sales": {
+      "snapshot_id": "1016580327535227548",
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+      "rows": 14401261,
+      "data_files": 55,
+      "table": "tpcds.catalog_sales"
+    },
+    "customer": {
+      "snapshot_id": "4729625969012059599",
+      "uuid": "01a1f6c8-aba8-72fc-8ebc-d6531a708138",
+      "rows": 500000,
+      "data_files": 1,
+      "table": "tpcds.customer"
+    },
+    "customer_address": {
+      "snapshot_id": "2302188698582503303",
+      "uuid": "01a1f6c8-ad5c-749b-b3ec-353dfb341fa5",
+      "rows": 250000,
+      "data_files": 1,
+      "table": "tpcds.customer_address"
+    },
+    "customer_demographics": {
+      "snapshot_id": "7804384206197382274",
+      "uuid": "01a1f6c8-ae0c-72f2-ae67-cb17927e626d",
+      "rows": 1920800,
+      "data_files": 2,
+      "table": "tpcds.customer_demographics"
+    },
+    "date_dim": {
+      "snapshot_id": "4331476042592330844",
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+      "rows": 73049,
+      "data_files": 1,
+      "table": "tpcds.date_dim"
+    },
+    "household_demographics": {
+      "snapshot_id": "7174936470916228749",
+      "uuid": "01a1f6c8-af7e-72f1-8d9d-3756c09043f3",
+      "rows": 7200,
+      "data_files": 1,
+      "table": "tpcds.household_demographics"
+    },
+    "income_band": {
+      "snapshot_id": "7134245223515424962",
+      "uuid": "01a1f6c8-afba-723f-9b93-b08579d8d25b",
+      "rows": 20,
+      "data_files": 1,
+      "table": "tpcds.income_band"
+    },
+    "item": {
+      "snapshot_id": "3689458578731196815",
+      "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+      "rows": 102000,
+      "data_files": 1,
+      "table": "tpcds.item"
+    },
+    "promotion": {
+      "snapshot_id": "1331939337897206289",
+      "uuid": "01a1f6c8-b0b3-73c6-b1d0-6ebd25ebd318",
+      "rows": 500,
+      "data_files": 1,
+      "table": "tpcds.promotion"
+    },
+    "store": {
+      "snapshot_id": "2947563152956253264",
+      "uuid": "01a1f6c8-b123-764a-82cb-0e2b9b5541a2",
+      "rows": 102,
+      "data_files": 1,
+      "table": "tpcds.store"
+    },
+    "store_returns": {
+      "snapshot_id": "6174734757306391082",
+      "uuid": "01a1f6c8-b15f-7799-9d52-73f57c309323",
+      "rows": 2875432,
+      "data_files": 6,
+      "table": "tpcds.store_returns"
+    },
+    "store_sales": {
+      "snapshot_id": "4463670873295696396",
+      "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7",
+      "rows": 28800991,
+      "data_files": 73,
+      "table": "tpcds.store_sales"
+    },
+    "web_returns": {
+      "snapshot_id": "8898703620189360826",
+      "uuid": "01a1f6c8-d3d5-77a9-890a-d65219671b60",
+      "rows": 719217,
+      "data_files": 2,
+      "table": "tpcds.web_returns"
+    },
+    "web_sales": {
+      "snapshot_id": "9170420233320273276",
+      "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd",
+      "rows": 7197566,
+      "data_files": 27,
+      "table": "tpcds.web_sales"
+    },
+    "web_site": {
+      "snapshot_id": "5470357211137517483",
+      "uuid": "01a1f6c8-e0b6-7089-83ca-3116911eb1ad",
+      "rows": 42,
+      "data_files": 1,
+      "table": "tpcds.web_site"
+    }
+  },
+  "ranked": [
+    {
+      "query": 98,
+      "combined_score": 1.5,
+      "executed_sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 1718,
+        "recorded_body_bytes": 32092394,
+        "head": 39,
+        "range_get": 1661,
+        "whole_get": 18,
+        "estimate_usd_per_million_executions": 687.2,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 28,
+      "combined_score": 2.0,
+      "executed_sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2391,
+        "recorded_body_bytes": 50599648,
+        "head": 19,
+        "range_get": 2349,
+        "whole_get": 23,
+        "estimate_usd_per_million_executions": 956.4,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 95,
+      "combined_score": 4.0,
+      "executed_sql_sha256": "884be07b6e6626952f8c03d5d4d59685098f199e3adb76a333592f9a022a4423",
+      "runtime": {
+        "status": "ok",
+        "seconds": 10.04798424616456,
+        "recorded_object_calls": 224,
+        "recorded_body_bytes": 24458114,
+        "head": 11,
+        "range_get": 199,
+        "whole_get": 14,
+        "estimate_usd_per_million_executions": 89.6,
+        "coalesced_reads": 0,
+        "digest": "c4db04ef8a0c92df7a357ab7e1a54018b796f933f3fbccf8d38ec8cb39f3e027",
+        "row_count": 16,
+        "is_censored_lower_bound": false
+      },
+      "eligibility": "matching-table census and required join projection exceed the candidate window"
+    },
+    {
+      "query": 68,
+      "combined_score": 4.0,
+      "executed_sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 1270,
+        "recorded_body_bytes": 94768137,
+        "head": 56,
+        "range_get": 1169,
+        "whole_get": 45,
+        "estimate_usd_per_million_executions": 508.0,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "matching-table census and required join projection exceed the candidate window"
+    },
+    {
+      "query": 58,
+      "combined_score": 5.5,
+      "executed_sql_sha256": "33b7fe6cde2a7a3a872b63f4ba16f2bac7674c6326d6adb15b9c4cc91e995c05",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 1334,
+        "recorded_body_bytes": 72353408,
+        "head": 76,
+        "range_get": 1227,
+        "whole_get": 31,
+        "estimate_usd_per_million_executions": 533.6,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 18,
+      "combined_score": 5.5,
+      "executed_sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2664,
+        "recorded_body_bytes": 39319080,
+        "head": 21,
+        "range_get": 2620,
+        "whole_get": 23,
+        "estimate_usd_per_million_executions": 1065.6,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 4,
+      "combined_score": 6.5,
+      "executed_sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2077,
+        "recorded_body_bytes": 51628608,
+        "head": 10,
+        "range_get": 2040,
+        "whole_get": 27,
+        "estimate_usd_per_million_executions": 830.8,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 82,
+      "combined_score": 9.0,
+      "executed_sql_sha256": "42a2eab479d0b986834b4f762412cff399cfa631052e389fe4a7859bb04906bc",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2247,
+        "recorded_body_bytes": 47593571,
+        "head": 16,
+        "range_get": 2203,
+        "whole_get": 28,
+        "estimate_usd_per_million_executions": 898.8,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 84,
+      "combined_score": 9.0,
+      "executed_sql_sha256": "3210c7b9423fe26cb7ca2a57c5c0ddf8ac3f6612fb115aec2e372ba0d71f95fb",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2367,
+        "recorded_body_bytes": 49609778,
+        "head": 12,
+        "range_get": 2309,
+        "whole_get": 46,
+        "estimate_usd_per_million_executions": 946.8,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 35,
+      "combined_score": 12.0,
+      "executed_sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 1106,
+        "recorded_body_bytes": 95562177,
+        "head": 58,
+        "range_get": 1026,
+        "whole_get": 22,
+        "estimate_usd_per_million_executions": 442.4,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 13,
+      "combined_score": 12.0,
+      "executed_sql_sha256": "79d2d7bc0d44d38da6f8fb8c843dd28cf3e0a960520ad919f124a6d10d6cf8a5",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2274,
+        "recorded_body_bytes": 46915596,
+        "head": 11,
+        "range_get": 2251,
+        "whole_get": 12,
+        "estimate_usd_per_million_executions": 909.6,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "matching-table census and required join projection exceed the candidate window"
+    },
+    {
+      "query": 45,
+      "combined_score": 13.0,
+      "executed_sql_sha256": "6a631cd4b3355678dbfad1f5ddccd491e5af2eb5a400e9e3ab2ed80c4085e07e",
+      "runtime": {
+        "status": "ok",
+        "seconds": 1.6468913070857525,
+        "recorded_object_calls": 76,
+        "recorded_body_bytes": 1063898,
+        "head": 2,
+        "range_get": 70,
+        "whole_get": 4,
+        "estimate_usd_per_million_executions": 30.4,
+        "coalesced_reads": 0,
+        "digest": "337f475d0cde358a2d7f69daa6cf082d38bc4debf0fc89351855469709a1989c",
+        "row_count": 9,
+        "is_censored_lower_bound": false
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 7,
+      "combined_score": 15.0,
+      "executed_sql_sha256": "31f782ae0d0754ee6bc8bf8abe2d40c0b9433b60bd6d7a67cf0f9d10270991b6",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2396,
+        "recorded_body_bytes": 35436027,
+        "head": 10,
+        "range_get": 2376,
+        "whole_get": 10,
+        "estimate_usd_per_million_executions": 958.4,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "matching-table census and required join projection exceed the candidate window"
+    },
+    {
+      "query": 79,
+      "combined_score": 15.0,
+      "executed_sql_sha256": "fe34dbec2f465ba39c4fbb981e69811ed388f1e30b2478f8229bce93ac7e9c13",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2569,
+        "recorded_body_bytes": 43222461,
+        "head": 21,
+        "range_get": 2514,
+        "whole_get": 34,
+        "estimate_usd_per_million_executions": 1027.6,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 25,
+      "combined_score": 16.0,
+      "executed_sql_sha256": "25e8abe1533ac231e1a7aec04fd135c96c43e7a0def446cb4bdc81ac4dba856a",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 1082,
+        "recorded_body_bytes": 93400036,
+        "head": 74,
+        "range_get": 971,
+        "whole_get": 37,
+        "estimate_usd_per_million_executions": 432.8,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 30,
+      "combined_score": 16.0,
+      "executed_sql_sha256": "d7f84d4dabbe3e479892f4428c5d2b7e6fd856874c67c64cd81378f500db85d0",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2312,
+        "recorded_body_bytes": 34375017,
+        "head": 11,
+        "range_get": 2291,
+        "whole_get": 10,
+        "estimate_usd_per_million_executions": 924.8,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "matching-table census and required join projection exceed the candidate window"
+    },
+    {
+      "query": 24,
+      "combined_score": 18.0,
+      "executed_sql_sha256": "e4f673594d5bb9f9a460a50a81f87c856d846d1c1e62c2dfac51538cb0957e95",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 855,
+        "recorded_body_bytes": 54703426,
+        "head": 41,
+        "range_get": 781,
+        "whole_get": 33,
+        "estimate_usd_per_million_executions": 342.0,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 72,
+      "combined_score": 18.0,
+      "executed_sql_sha256": "ebf6db5c187aac37c60776bffbe1dba99e2d0fd12625d834160d8ed64694542b",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2208,
+        "recorded_body_bytes": 48004386,
+        "head": 12,
+        "range_get": 2182,
+        "whole_get": 14,
+        "estimate_usd_per_million_executions": 883.2,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 31,
+      "combined_score": 18.5,
+      "executed_sql_sha256": "174903f0c58697e80691f5361810e6e5c8b11a9cd0c34e91abf5e014fc8755f4",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 803,
+        "recorded_body_bytes": 65026539,
+        "head": 28,
+        "range_get": 763,
+        "whole_get": 12,
+        "estimate_usd_per_million_executions": 321.2,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "every input data file has one row group"
+    },
+    {
+      "query": 52,
+      "combined_score": 21.0,
+      "executed_sql_sha256": "8a930f6572320a7a0d9012016bbbefddac031b258c0787a55694005dfcfa46e9",
+      "runtime": {
+        "status": "censored",
+        "seconds": null,
+        "recorded_object_calls": 2341,
+        "recorded_body_bytes": 39109096,
+        "head": 14,
+        "range_get": 2317,
+        "whole_get": 10,
+        "estimate_usd_per_million_executions": 936.4,
+        "coalesced_reads": null,
+        "digest": null,
+        "row_count": null,
+        "is_censored_lower_bound": true
+      },
+      "eligibility": "matching-table census and required join projection exceed the candidate window"
+    }
+  ],
+  "completed_only_combined_order": [
+    95,
+    45
+  ],
+  "positive_layout": {
+    "demographics": {
+      "arms": {
+        "baseline": {
+          "recorded_object_calls": 17,
+          "recorded_body_bytes": 42865,
+          "head": 2,
+          "range_get": 13,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 6.8,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 1.5749534228816628,
+          "observed_range": [
+            1.523213343694806,
+            1.6972348541021347
+          ],
+          "digest": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193",
+          "rows": 1
+        },
+        "gap0": {
+          "recorded_object_calls": 17,
+          "recorded_body_bytes": 42865,
+          "head": 2,
+          "range_get": 13,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 6.8,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 1.5868107536807656,
+          "observed_range": [
+            1.5509641952812672,
+            1.7347706472501159
+          ],
+          "digest": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193",
+          "rows": 1
+        },
+        "16k-95": {
+          "recorded_object_calls": 17,
+          "recorded_body_bytes": 42865,
+          "head": 2,
+          "range_get": 13,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 6.8,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 1.5583190703764558,
+          "observed_range": [
+            1.5229540755972266,
+            1.6311978539451957
+          ],
+          "digest": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193",
+          "rows": 1
+        },
+        "16k-90": {
+          "recorded_object_calls": 17,
+          "recorded_body_bytes": 42865,
+          "head": 2,
+          "range_get": 13,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 6.8,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 1.5509020183235407,
+          "observed_range": [
+            1.5230989856645465,
+            1.58646725025028
+          ],
+          "digest": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193",
+          "rows": 1
+        },
+        "32k-95": {
+          "recorded_object_calls": 16,
+          "recorded_body_bytes": 65821,
+          "head": 2,
+          "range_get": 12,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 6.4,
+          "coalesced_reads": 1,
+          "n": 3,
+          "median_seconds": 1.530432908795774,
+          "observed_range": [
+            1.5110984668135643,
+            1.562956528738141
+          ],
+          "digest": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193",
+          "rows": 1
+        },
+        "32k-90": {
+          "recorded_object_calls": 16,
+          "recorded_body_bytes": 65821,
+          "head": 2,
+          "range_get": 12,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 6.4,
+          "coalesced_reads": 1,
+          "n": 3,
+          "median_seconds": 1.5110124489292502,
+          "observed_range": [
+            1.5108928233385086,
+            1.5349905136972666
+          ],
+          "digest": "100b21b8109e5aebe4598808a6dfd3b5df62a08470592606f4ded126b411f193",
+          "rows": 1
+        }
+      },
+      "failed": []
+    },
+    "demographics_early": {
+      "arms": {
+        "baseline": {
+          "recorded_object_calls": 8,
+          "recorded_body_bytes": 22597,
+          "head": 1,
+          "range_get": 5,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 3.2,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 0.1579287387430668,
+          "observed_range": [
+            0.157898954115808,
+            0.15798745397478342
+          ],
+          "digest": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+          "rows": 1
+        },
+        "gap0": {
+          "recorded_object_calls": 8,
+          "recorded_body_bytes": 22597,
+          "head": 1,
+          "range_get": 5,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 3.2,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 0.1573755331337452,
+          "observed_range": [
+            0.15415295399725437,
+            0.15743881557136774
+          ],
+          "digest": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+          "rows": 1
+        },
+        "16k-95": {
+          "recorded_object_calls": 8,
+          "recorded_body_bytes": 22597,
+          "head": 1,
+          "range_get": 5,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 3.2,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 0.1580099370330572,
+          "observed_range": [
+            0.15795141272246838,
+            0.16618696320801973
+          ],
+          "digest": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+          "rows": 1
+        },
+        "16k-90": {
+          "recorded_object_calls": 8,
+          "recorded_body_bytes": 22597,
+          "head": 1,
+          "range_get": 5,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 3.2,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 0.15735088009387255,
+          "observed_range": [
+            0.1540531748905778,
+            0.15860178135335445
+          ],
+          "digest": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+          "rows": 1
+        },
+        "32k-95": {
+          "recorded_object_calls": 8,
+          "recorded_body_bytes": 22597,
+          "head": 1,
+          "range_get": 5,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 3.2,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 0.15740127582103014,
+          "observed_range": [
+            0.15411256719380617,
+            0.15789143182337284
+          ],
+          "digest": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+          "rows": 1
+        },
+        "32k-90": {
+          "recorded_object_calls": 8,
+          "recorded_body_bytes": 22597,
+          "head": 1,
+          "range_get": 5,
+          "whole_get": 2,
+          "estimate_usd_per_million_executions": 3.2,
+          "coalesced_reads": 0,
+          "n": 3,
+          "median_seconds": 0.15791601687669754,
+          "observed_range": [
+            0.1539067393168807,
+            0.15794178750365973
+          ],
+          "digest": "5bb6b702199a33463770ffb85baf12cc910165715f88387a8a3f6dd42c637381",
+          "rows": 1
+        }
+      },
+      "failed": []
+    }
+  },
+  "pilot": {
+    "limit6": {
+      "arm_count": 6,
+      "baseline": {
+        "recorded_object_calls": 23,
+        "recorded_body_bytes": 1346224,
+        "head": 1,
+        "range_get": 20,
+        "whole_get": 2,
+        "estimate_usd_per_million_executions": 9.2,
+        "coalesced_reads": null,
+        "n": 1,
+        "median_seconds": 0.436492420732975,
+        "observed_range": [
+          0.436492420732975,
+          0.436492420732975
+        ],
+        "digest": "e4756f849bfdd4c86da3eeb888678c341fbf1c8e09c41e5d5e1c61d59e9c1f57",
+        "rows": 1
+      },
+      "request_and_byte_parity": true
+    },
+    "q1": {
+      "arm_count": 6,
+      "baseline": {
+        "recorded_object_calls": 207,
+        "recorded_body_bytes": 24902937,
+        "head": 9,
+        "range_get": 189,
+        "whole_get": 9,
+        "estimate_usd_per_million_executions": 82.8,
+        "coalesced_reads": null,
+        "n": 1,
+        "median_seconds": 10.809899782761931,
+        "observed_range": [
+          10.809899782761931,
+          10.809899782761931
+        ],
+        "digest": "f4a9761a0f099dc742543bde25e2de13912777992d4801beadbd5cb718b80948",
+        "rows": 100
+      },
+      "request_and_byte_parity": true
+    },
+    "q85": {
+      "arm_count": 6,
+      "baseline": {
+        "recorded_object_calls": 724,
+        "recorded_body_bytes": 29133064,
+        "head": 8,
+        "range_get": 706,
+        "whole_get": 10,
+        "estimate_usd_per_million_executions": 289.6,
+        "coalesced_reads": null,
+        "n": 1,
+        "median_seconds": 16.655145840719342,
+        "observed_range": [
+          16.655145840719342,
+          16.655145840719342
+        ],
+        "digest": "2314a30a63bab49bde89067417d8400821c122974024a82680cdcb5dd56291f9",
+        "rows": 100
+      },
+      "request_and_byte_parity": true
+    }
+  },
+  "unfetched_fdw_cursor_control": [
+    {
+      "declare_bps": 10000,
+      "pre_first_fetch_bps": 9000,
+      "whole_group_get": false
+    },
+    {
+      "declare_bps": 9000,
+      "pre_first_fetch_bps": 10000,
+      "whole_group_get": true
+    }
+  ]
+}

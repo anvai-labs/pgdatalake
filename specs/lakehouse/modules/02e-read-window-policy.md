@@ -4,7 +4,7 @@
 
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The release default is `off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers set a policy explicitly. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count
@@ -14,10 +14,19 @@ projections or ambiguous chunk extents and caps retained growth-window
 payloads at 4 MiB per open file. Projected chunks bound every grown read.
 Legacy header buffers, exact page reads, temporary decode buffers, retained
 output batches and simultaneous readers have separate resource requirements.
-The adapter records the requested mode for qualification. [Wide projection
+In a single-group scan without a reader predicate or deletes, the wide
+`budgeted` path can fill an existing slot in one request on a header miss
+after the second physical pull begins. The request stays inside its own
+projected chunk. The header stream sees only its ordinary small prefix,
+and an obsolete window is released before a refill. The first pull and
+byte validation follow the ordinary path. The adapter records the requested
+mode for qualification. A later requested file can also merge two validated
+touching projected chunks into one retained read. PostgreSQL admits this
+only after a file that supplied live rows to the PostgreSQL adapter reaches EOF. The pair is at most 2 MiB and shares the existing per-file budget with ordinary windows.
+[Later-file merge](02c-parquet-range-delivery.md#touching-columns-in-a-later-file) [Wide projection
 and cost evidence](08e-iceberg-join-tiles.md#opt-in-budgeted-read-windows)
 
-A consumer satisfied by the first physical batch gets the ordinary read prefix. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
+Growth and later-file pairing preserve the ordinary first-pull prefix for the eligible wide scan. Small-batch coalescing has its own admission rule. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
 
 | Contract boundary | State and operation | Independent qualification |
 |---|---|---|
@@ -33,6 +42,189 @@ The guarded-q9 read experiment holds `work_mem=4MB` with zero parallel workers a
 
 For a memory qualification, vary only the session setting at fixed growth mode, SQL, pins, layout and hardware. Record the actual plan shape, root temporary blocks read/written (per-node totals include children), disk sort method and hash batches when present, signed calls and bytes, result digest, and client latency. At service concurrency, also measure completions per node-hour and peak resident memory against the admission limit. A request-count improvement and a total cost improvement have different evidence requirements. Use paid node-hours per successful completion, chargeable temporary I/O where applicable and applicable object charges, without double-counting temporary I/O already included in the instance price. The service uses measured concurrency before raising tenant defaults. [PostgreSQL resource consumption](https://www.postgresql.org/docs/19/runtime-config-resource.html#GUC-WORK-MEM)
 
+### Dense row-group reads
+
+**Opt-in candidate.** Today's AUTO and `budgeted` modes grow
+windows inside individual projected chunks. Whole-group fetch is a
+separately gated action in the shared Rust reader, with the same authorization,
+continuation and cancellation contract. After the consumer requests another
+physical batch in the same file, evaluate each later group as execution
+reaches it and before fetching any of its column data. A file whose first
+row group cannot hold a full ordinary batch keeps the ordinary reader. Fetch only the admitted
+group. Suffix reads in a group already in progress need their own evidence for
+resident bytes and duplicate fetches.
+
+#### Deployment threshold
+
+**Setting** `lakehouse.parquet_whole_group_threshold_bps`, a
+reloadable PostgreSQL integer (`PGC_SUSET`) in `[0, 10000]`. The built-in
+default `10000` disables the action. `9500` admits coverage strictly above
+95% and is the first qualification arm. `0` admits positive coverage to
+the same eligibility checks and cost comparison. The threshold controls
+whether the action can compete. Authorization, in-flight and retained
+memory, extra-byte limits, and the cost–latency choice apply at every value.
+
+Configure each PostgreSQL instance through `postgresql.conf` (or its
+deployment-managed include) and reload. For a fleet, distribute the same
+profile through deployment configuration and verify the effective value on
+each reader. PostgreSQL may also accept a privileged session or transaction
+override for qualification. Each read session samples the effective
+threshold at its creation. Ordinary FDW creates that session at executor
+start, including `DECLARE` before the first `FETCH`. The managed published cut
+and FDW COUNT fallback can create the session at first demand. Once created,
+the same session retains the sampled settings across later pulls and
+same-session rescans. A new prepared execution samples the current value.
+Embedded hosts set the equivalent profile on the admitted read plan before
+opening a stream. Its default uses gap 0 and threshold 10000. Record the
+effective threshold alongside pinned
+scan geometry and the chosen action in qualification receipts.
+[PostgreSQL setting scope](https://www.postgresql.org/docs/19/config-setting.html)
+
+The `lakehouse.parquet_range_gap_bytes` setting applies to decoder-demanded
+range unions, from 0 to 65,536 bytes. The PostgreSQL default is 16,384
+bytes. A positive value enables continued-group unions for eligible files.
+The continued-group reader allows at most 64 KiB of extra bytes per group
+and a 1 MiB retained delivery budget. The separate 2 MiB later-file
+touching-pair action admits a zero-byte gap. With a zero
+value, `lakehouse.read_coalescing` can opt into adjacent range unions. Both
+settings follow the same capture and override rules as the coverage
+threshold.
+The whole-group action accounts for skipped bytes across the entire span.
+A zero pairwise gap still allows a separately enabled whole-group action
+to read interior gaps when the coverage, extra-byte and cost checks pass.
+
+Compute coverage as the sum of distinct required compressed column-chunk
+bytes divided by the span
+from the first to the last chunk across all columns of the row group. Use
+validated footer offsets, include the dictionary in its chunk, and count
+interior gaps in the span. Use the effective physical projection, including
+any required hidden fields. Compare `required_bytes * 10000` with
+`span_bytes * threshold_bps` using widened integer arithmetic and require
+the former to be larger. Admission also requires a surviving group, exact
+same-object extents, established authorization for every fetched byte and a simultaneous
+fetch and retention reservation within existing reader limits. A zero or
+ambiguous span, overlap with another group or footer metadata, or unproved
+extent selects the ordinary path. Start with unfiltered, delete-free groups
+and ordinary full-chunk decoding. Filtered, delete-bearing, and page-index
+selective scans use their existing paths. [DuckDB coverage rule](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1240-L1258) · [DuckDB threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43)
+
+For each eligible group, compare one range GET for the entire span with
+the currently feasible decoder-demanded ranges. Charge extra bytes against
+both the provider cost model and the in-flight and retained memory budgets.
+The serial candidate selects whole-group read only when it saves an
+additional call over feasible unions. A single union wins a request-count
+tie because it covers the required bytes with the smallest span. The current
+candidate caps added bytes at 64 KiB and the fetched data for one group at
+1 MiB. It uses the footer bytes already observed by a serial open or an
+admitted footer lookahead to validate the data boundary. Keep a single buffer owner and the
+existing byte validation. Return the ordinary projection and preserve row
+order, multiplicity and file-absolute positions. Authorization denial and
+cancellation after dispatch follow the reader's normal error contract.
+[Implementation and qualification](02c-parquet-range-delivery.md#dense-row-group-experiment)
+
+#### Initial ds3 qualification
+
+The four gap and coverage combinations kept the same exact results and
+object traffic for the live Garage/Lakekeeper q35, q85, and six-column
+`LIMIT 1` queries. There were three matched samples per arm. A separate
+three-group signed fixture on ds3 exposed the intended layout. On that
+fixture, 32 KiB / 95% used 12 requests and 2,261,632 bytes versus 18
+requests and 2,224,720 bytes at the disabled baseline. At the same
+request count, 16 KiB / 90% fetched 24,600 additional bytes. The 32 KiB /
+90% arm had the same traffic as 32 KiB / 95%.
+
+Use 16 KiB / 95% as the starting opt-in canary. Set
+`lakehouse.parquet_range_gap_bytes` to `16384`,
+`lakehouse.parquet_whole_group_threshold_bps` to `9500`, and
+`lakehouse.read_coalescing` to `on` for the canary session.
+DuckDB v1.4.4 uses a 16 KiB merge gap and prefetches a whole row group
+above 95% projected compressed-byte coverage on its unfiltered prefetch
+path. These values align the comparison. Anvai Lake also requires
+observed continuation, range admission, and its memory and extra-byte
+limits. [DuckDB merge gap](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/thrift_tools.hpp#L36-L48) ·
+[DuckDB coverage threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43) ·
+[DuckDB prefetch decision](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1239-L1258)
+
+This experiment used gap zero and threshold 10000 as its control. The
+32 KiB / 95% arm is the historical wider-gap comparison. The live workload did not establish
+request or latency gains. Stock PG19 passed the same object geometry,
+cancellation, held cursor, prepared execution, and reload checks. The local managed
+published arm kept the additional staged row and cut 27 range GETs to 13
+with identical body bytes on the controlled fixture. Workload coverage for
+choosing a deployment default remains open.
+[Qualification receipt](fixtures/parquet-group-policy-qualification.json)
+
+#### SF10 ranked workload and eligible projection
+
+The ds3 pass measured the twenty completed historical SF1 baseline
+statements with the highest equal-weight combined latency and GET/HEAD
+rank, using the repository TPC-DS SQL on the pinned SF10 inputs with the
+32 KiB / 95% arm. This frozen cohort is separate from a fresh full-SF10
+ranking. Two statements completed under a 45-second per-query cap and
+18 were censored. Censored request and byte counts are lower bounds.
+Fourteen statements had only single-group files in their input
+inventories. The sole multi-group file serves six queries that require
+a 1,351,107-byte compressed demographics key in its later row group.
+The continued action is ineligible for all twenty statements on these
+pins, independent of the configured density cutoff.
+
+A separate projection over the same SF10 demographics table omitted that
+key and had a 22,956-byte gap between two required chunks of the later
+group. Across three rotated samples per configuration, both 32 KiB arms
+used 16 object GET/HEAD calls and 65,821 bytes. The two 16 KiB arms used
+17 calls and 42,865 bytes, matching the disabled baseline. The exact
+aggregate result and early-stop I/O matched across all arms. The latency
+ranges overlapped. This establishes the gap boundary on a real SF10
+object. This experiment preceded the 16 KiB default. Whole-group reads
+remain opt-in.
+[SF10 evidence and pin inventory](fixtures/parquet-group-policy-sf10.json)
+
+### 16 KiB default on top of 2 MiB prefetch
+
+The rebuilt fork compared the new PostgreSQL default with the exact
+`e3004cdf57f` zero-gap build on the same pins. Both used budgeted growth,
+2 MiB touching-pair prefetch, cache off and a whole-group threshold of
+10000. Synthetic and SF10 demographics have three samples per gap. The
+wide scans have one sample per build and scale. The 32 KiB setting was
+an explicit override in the two multi-group cases.
+
+| Workload | Gap | GET + HEAD | Object response bytes | Coalesced body bytes | Extra Parquet byte coverage vs zero | Seconds |
+|---|---:|---:|---:|---:|---:|---:|
+| Controlled multi-group | 0 | 18 | 2,224,720 | 0 | 0 | 0.074 |
+| Controlled multi-group | 16 KiB | 15 | 2,237,032 | 888,904 | 12,312 | 0.074 |
+| Controlled multi-group | 32 KiB | 12 | 2,261,632 | 1,380,496 | 36,912 | 0.070 |
+| SF10 demographics | 0 | 17 | 42,865 | 0 | 0 | 1.543 |
+| SF10 demographics | 16 KiB | 17 | 42,865 | 0 | 0 | 1.583 |
+| SF10 demographics | 32 KiB | 16 | 65,821 | 31,022 | 22,956 | 1.579 |
+| SF10 wide | 0 → 16 KiB | 1,401 | 231,800,705 | 97,031,917 | 0 | 138.860 → 139.231 |
+| SF1 wide | 0 → 16 KiB | 164 | 20,539,905 | 6,168,324 | 0 | 14.447 → 12.927 |
+
+The signed recorder confirmed equal typed results, identical first-row
+request sequences and zero whole Parquet GETs. The SF10 wide scan kept
+its exact byte coverage and all 72 touching-pair GETs. The 16 KiB default
+bridged one 12,312-byte gap in the controlled layout. The 32 KiB arm also
+bridged the 24,600-byte gap there and the 22,956-byte gap in SF10
+demographics. Coalesced body bytes include requested columns. Extra byte
+coverage counts only offsets outside the zero-gap union. The timing
+samples are descriptive.
+
+The rate of $0.0004 per 1,000 S3 Standard GETs and HEADs projects the
+wide SF10 scan at $0.5604 per 1,000 executions for either gap. On the
+controlled layout, the request-only estimate is $0.0072, $0.0060 and
+$0.0048 per 1,000 for the three gaps. Apply transfer charges separately.
+[Measured request and byte receipt](fixtures/parquet-gap-default.json) ·
+[AWS S3 pricing](https://aws.amazon.com/s3/pricing/)
+
+Growth-only comparison scripts pin both group settings where the server
+registers them and record absent settings on older builds. The read-only
+q9 receipt tool records required and observed settings separately. It
+refuses a positive gap or enabled whole-group mode before measuring.
+
+A separate [same-binary comparison](fixtures/parquet-gap-0-vs-16-kib.md)
+ran 0 and 16 KiB on the banked 2 MiB module. It records three SF1 pairs
+and one SF10 run per arm. Each comparison matched exact signed object
+traces, Parquet byte coverage and result digests.
+
 ## Shared decision and ownership
 
 The [kernel tile selector](02d-embedded-published-reader.md#physical-tile-selection)
@@ -45,7 +237,7 @@ resources at execution.
 |---|---|---|
 | Plan or construct a scan | FDW 06, or a host adapter, supplies projected fields, predicate dependencies, expected consumption and whether latency means first visible batch or completion. Optional hints include estimated rows, a stop hint and scoped historical aggregates with their age. PostgreSQL uses local statistics. Plain EXPLAIN and default planning issue zero origin requests. | Carry a versioned preference and resource limits with the scan. A planner estimate or SQL LIMIT is a hint about demand. Filters, joins and the managed overlay can change how many physical rows a consumer must pull. |
 | Open the authorized file | Module 01 admits the task. Module 02 reads its required footer, reconciles field IDs, includes hidden delete keys, and applies existing row-group pruning rules. Record selected compressed bytes, extents and gaps, group rows, physical types, encodings and available indexes. NDV, row counts and predicate density can refine estimates when their scope and provenance are known. Missing statistics stay unknown. | Build the eligible action set for the file or surviving group. In managed PostgreSQL this applies to the pinned published arm. Module 03 owns overlay visibility. A governed scan can use only the provider-approved output and scope. |
-| Pull a batch or continue a page | The decoder supplies currently due intervals, resident bytes and same-chunk continuation. The reader checks range bounds, scope, cancellation, projected leaves, retained memory and allowed speculative bytes. | Rank exact or existing conservative reads, a proved zero-gap union, and qualified bounded within-chunk growth. The existing coalescer requires one group of at most 1,024 rows, touching projected chunks, matching decoder demand and a union of at most 64 KiB, among its admission checks. A later decoder pull makes its own demand decision. |
+| Pull a batch or continue a page | The decoder supplies currently due intervals, resident bytes and same-chunk continuation. The reader checks range bounds, scope, cancellation, projected leaves, retained memory and allowed speculative bytes. | Rank ordinary reads and bounded within-chunk growth, the small first-batch zero-gap action, and the continued-group actions when their preconditions hold. For a later group compare bounded unions of currently demanded ranges and one dense whole span. Prefer the smaller span at equal request count. The first-batch coalescer requires a selected group of at most 1,024 rows, matching demand and at most 64 KiB of compressed data. |
 
 The proposed Rust API is `choose(eligible_actions, predicted_outcomes, preference, remaining_budgets) -> (action_id, reason)`. The result refers to a reader-constructed candidate. The reader owns byte ranges, the current grant, retry and terminal errors. Unknown profiles, insufficient evidence and invalid scores select the conservative feasible action. For equally ranked feasible actions prefer the conservative baseline, then stable action ID. Exhausted hard limits follow the reader's resource or cancellation contract. Host adapters can omit unknown inputs. Future Rust, Python and ProximaDB consumers need per-stream options and host-specific qualification. Python early close and native engine backpressure are observable demand signals. [Embedded reader contract](02d-embedded-published-reader.md) · [PostgreSQL and scoped handoff](06b-scoped-read-handoff.md)
 
@@ -203,9 +395,8 @@ sample. Full AUTO latency, requests and bytes remain unknown.
 
 Every completed arm's scoped request telemetry matched the signed recorder.
 All completed SF1 runs matched native PostgreSQL. SF10 q1 matched across
-modes and its independent heap oracle reached the 180-second cap. Cover
-the full ranked cohort and shared resource limits before a
-default change. The tested SF10 namespace also needs `inventory` and
+modes and its independent heap oracle reached the 180-second cap. The ranked runs characterize the prior default-off build. Service-wide
+resource limits and the remaining cohort still need qualification. The tested SF10 namespace also needs `inventory` and
 `ship_mode` for queries that reference those tables.
 
 The q9 plan contains 15 aggregate InitPlans over one fact relation. The
@@ -276,5 +467,15 @@ under file-open contention. A service default still needs lifetime window
 memory and in-flight-byte coverage over repeated workloads.
 
 Across the two batches, 12 of the 22 ranked IDs were screened. Ten had
-executable arms at both scales. The current release setting defaults to
-`off`.
+executable arms at both scales. These runs hold the historical
+`off` setting as their matched baseline.
+
+## Superseded
+
+On 2026-12-04, the PostgreSQL packages changed their built-in growth
+default from `off` to `budgeted` and enabled zero-gap coalescing. The
+[bounded range contract](02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
+owns the 2 MiB later-file cap and exact retained payload charge. The
+whole-group action still requires a threshold below 10000. This first
+rollout used zero as the default gap. The follow-up sets PostgreSQL to a
+16 KiB continued-group gap with 32 KiB reserved for comparison.

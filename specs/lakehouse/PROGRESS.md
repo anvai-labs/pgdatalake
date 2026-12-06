@@ -16,6 +16,46 @@ their own receipts. The plan selector is a separate dependency chain.
 It starts with validated rewrites and existing telemetry, then adds L1,
 with L2 conditional on its residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
 
+The initial opt-in continued row-group campaign passed the ds3 fixture
+matrix and kept exact results on the Garage/Lakekeeper SF1 canaries. The
+pinned live queries used the same requests and bytes across the matrix.
+That campaign compared 16 KiB / 95% and 32 KiB / 95%. PostgreSQL now defaults
+to a 16 KiB gap for eligible continued groups. Whole-group reads require an
+explicit coverage setting. [Coverage policy and receipts](modules/02e-read-window-policy.md#initial-ds3-qualification)
+
+The opt-in wide continuation refill passed the single-group wire fixture
+and three pinned pairs each on SF1 and SF10. It reduced full-scan object
+calls by 22% at both scales with identical response bytes, exact results
+and the same LIMIT request sequence. The stock PG19 install and setting
+rollback passed. Broader workload coverage and hosted CI remain open.
+[Wide continuation qualification](modules/02c-parquet-range-delivery.md#r2-reduce-the-request-floor-within-the-byte-budget)
+
+Later-file zero-gap coalescing ran at width one. It saved 62 of 226 SF1
+object requests and 8 of 2,045 SF10 requests with identical result and
+unique Parquet coverage. Only one of 73 pinned SF10 pairs fit the single
+GET cap. The later-file early-close control transferred 766,464 extra
+bytes. That campaign used the earlier 1 MiB opt-in build.
+[Touching-column coalescing](modules/02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
+
+The first default-on PostgreSQL build used budgeted growth and zero-gap
+coalescing. Its 2 MiB later-file pair cut SF10 full-scan object calls
+from 2,037 to 1,401 with slightly fewer response bytes and the same
+Parquet coverage. SF1 held 164 calls. First-row traces matched and no
+whole Parquet GET was used. An SF10 early stop saved six calls at the
+expense of 985,411 extra projected bytes. Broader workloads and service
+memory limits remain qualification work.
+[Matched default qualification](modules/02c-parquet-range-delivery.md#built-in-2-mib-default-qualification)
+
+The 16 KiB PostgreSQL gap default merged a 12,312-byte gap in a
+controlled continued-group fixture and saved three requests. On the
+pinned SF10 wide scan it preserved all 1,401 object calls, 231,800,705
+response bytes, and 97,031,917 bytes from the 2 MiB touching pairs.
+Whole-group fetch remains an explicit option. Growth-only controls pin
+zero gap. [Gap default qualification](modules/02e-read-window-policy.md#16-kib-default-on-top-of-2-mib-prefetch)
+The [same-binary replay](modules/fixtures/parquet-gap-0-vs-16-kib.md)
+confirms signed request and byte parity for 0 versus 16 KiB on the pinned
+wide scans. SF1 uses three paired samples. SF10 uses one per arm.
+
 ### Reader performance and host qualification status
 
 Three of eight tracked gates have landed (37.5%). This is a milestone count
