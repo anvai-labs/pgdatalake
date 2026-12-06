@@ -55,6 +55,19 @@ known upstream quirk, not a reader bug.
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =
   truncate` (default), truncate with a DEBUG log; `= error` raises
   `iceberg_precision_loss`. Never round.
+- Infinite values (`infinity` / `-infinity` for `date`, `timestamp`,
+  `timestamptz`) have no Iceberg representation. PG carries them as integer
+  sentinels, and the write path's epoch shift turned those sentinels into a
+  wrong FINITE value — a `date` infinity into year −5877611, a timestamp
+  infinity into year −290278 — after which every read of the staged rows
+  errored out. Managed writes therefore reject them at the row emitter with
+  `22008` (datetime value out of range), naming the column, before anything is
+  staged (#154). The emitter runs in the pre-commit capture: an autocommit
+  `INSERT` fails; inside a transaction block the error surfaces at `COMMIT`.
+- The epoch shift is bounded as well: int64 unix micros end at
+  294247-01-10 04:00:54.775807 UTC, so a FINITE PG timestamp past that instant
+  would overflow into the same unreadable rows and is refused with `22008`
+  too. Finite dates cannot overflow. Pinned by `regress/lakehouse/staged_insert`.
 - `numeric`: PG numeric has no fixed precision internally; Iceberg requires
   `(P,S)`. Unconstrained `numeric` columns are rejected on CREATE with hint
   `numeric(38,S)`; a computed scale from existing data is suggested by

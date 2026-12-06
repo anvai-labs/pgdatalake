@@ -66,6 +66,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/rel.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/fmgrprotos.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -1320,6 +1321,22 @@ append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 			escape_json(buf, DatumGetCString(DirectFunctionCall1(bpcharout, v)));
 			break;
 		case DATEOID:
+
+			/*
+			 * PG's infinite dates are sentinel integers (DATEVAL_NOBEGIN /
+			 * DATE_NOEND = INT32_MIN/MAX); the days shift wraps them into a
+			 * far-past finite day (DATEVAL_NOEND lands in year -5877611), and
+			 * every later read of the staged rows errors out. Iceberg dates
+			 * are finite: refuse instead (#154). The days shift cannot
+			 * overflow for a finite date (PG's maximum plus the epoch days
+			 * stays inside int32).
+			 */
+			if (DATE_NOT_FINITE(DatumGetInt32(v)))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+						 errmsg("lakehouse: column \"%s\" is an infinite date; "
+								"managed tables store finite dates only",
+								NameStr(attr->attname))));
 			/* PG date = days since 2000-01-01; Iceberg = days since epoch */
 			appendStringInfo(buf, "{\"d\": %d}",
 							 DatumGetInt32(v) +
@@ -1331,10 +1348,44 @@ append_cell_json(StringInfoData *buf, Form_pg_attribute attr, Datum v,
 			break;
 		case TIMESTAMPOID:
 		case TIMESTAMPTZOID:
-			/* PG micros since 2000-01-01 -> unix micros */
-			appendStringInfo(buf, "{\"ts\": %lld}",
-							 (long long) (DatumGetInt64(v) + 946684800000000LL));
-			break;
+			{
+				int64		pg_us = DatumGetInt64(v);
+
+				/*
+				 * PG's infinite timestamps are the int64 sentinels DT_NOBEGIN
+				 * / DT_NOEND; the micros shift wraps them into a far-past
+				 * FINITE instant (year -290278), and every later read of the
+				 * staged rows errors out. Iceberg timestamps are finite:
+				 * refuse (#154).
+				 */
+				if (TIMESTAMP_NOT_FINITE(pg_us))
+					ereport(ERROR,
+							(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+							 errmsg("lakehouse: column \"%s\" is an infinite timestamp; "
+									"managed tables store finite timestamps only",
+									NameStr(attr->attname))));
+
+				/*
+				 * The shift itself must be checked, not just the sentinel: a
+				 * FINITE PG timestamp in the top ~30 years of PG's range is
+				 * past the last instant int64 unix micros can hold
+				 * (294247-01-10 04:00:54.775807 UTC), and adding the epoch
+				 * offset overflows into the same unreadable rows. The read
+				 * side already checks its own shift (batch_fill.c); mirror it
+				 * here. The low end cannot overflow (PG's minimum plus a
+				 * positive constant stays in range).
+				 */
+				if (pg_us > PG_INT64_MAX - 946684800000000LL)
+					ereport(ERROR,
+							(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+							 errmsg("lakehouse: column \"%s\" is past 294247-01-10 04:00:54.775807 UTC, "
+									"the latest instant managed tables can store",
+									NameStr(attr->attname))));
+				/* PG micros since 2000-01-01 -> unix micros */
+				appendStringInfo(buf, "{\"ts\": %lld}",
+								 (long long) (pg_us + 946684800000000LL));
+				break;
+			}
 		case NUMERICOID:
 			appendStringInfoString(buf, "{\"dec\": ");
 			escape_json(buf, DatumGetCString(DirectFunctionCall1(numeric_out, v)));
