@@ -100,6 +100,38 @@ lakehouse_trivial_count_shape(Query *parse)
 	return true;
 }
 
+static bool input_rel_is_unqualified(RelOptInfo *input_rel, Query *parse);
+
+/*
+ * Is this statement exactly `SELECT count(*) FROM <this one table>` — the
+ * shape whose upper path answers from the manifests?  Stricter than
+ * fdw_count_wanted on purpose: at path time the join has not been planned,
+ * and a join qual that core absorbed into an equivalence class is invisible
+ * in joininfo, so the relation alone cannot tell.  Requires the whole FROM
+ * to be this one range-table entry.
+ */
+static bool
+fdw_trivial_count_of(PlannerInfo *root, RelOptInfo *baserel)
+{
+	Query	   *parse = root->parse;
+	RangeTblEntry *rte;
+
+	if (!lakehouse_trivial_count_shape(parse))
+		return false;
+	if (baserel->reloptkind != RELOPT_BASEREL ||
+		list_length(parse->rtable) != 1 ||
+		parse->jointree == NULL ||
+		list_length(parse->jointree->fromlist) != 1 ||
+		!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		return false;
+	if (linitial_node(RangeTblRef, parse->jointree->fromlist)->rtindex != baserel->relid)
+		return false;
+	rte = root->simple_rte_array[baserel->relid];
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_FOREIGN_TABLE)
+		return false;
+	return input_rel_is_unqualified(baserel, parse);
+}
+
 static bool
 fdw_count_wanted(PlannerInfo *root, RelOptInfo *input_rel,
 				 RangeTblEntry **rte_out)
@@ -115,12 +147,23 @@ fdw_count_wanted(PlannerInfo *root, RelOptInfo *input_rel,
 	if (rte->rtekind != RTE_RELATION ||
 		rte->relkind != RELKIND_FOREIGN_TABLE)
 		return false;
+	if (!input_rel_is_unqualified(input_rel, parse))
+		return false;
+	if (rte_out != NULL)
+		*rte_out = rte;
+	return true;
+}
+
+/*
+ * No restriction and no join clause on the relation, and no statement qual.
+ */
+static bool
+input_rel_is_unqualified(RelOptInfo *input_rel, Query *parse)
+{
 	if (input_rel->baserestrictinfo != NIL || input_rel->joininfo != NIL)
 		return false;
 	if (parse->jointree && parse->jointree->quals != NULL)
 		return false;
-	if (rte_out != NULL)
-		*rte_out = rte;
 	return true;
 }
 
@@ -138,13 +181,42 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 	RangeTblEntry *rte;
 	const char *selector;
 	PathTarget *target;
+	ListCell   *lc;
 
 	if (stage != UPPERREL_GROUP_AGG)
 		return;
 	if (!fdw_count_wanted(root, input_rel, &rte))
 		return;
-	best = (ForeignPath *) input_rel->cheapest_total_path;
-	if (best == NULL || !IsA(best, ForeignPath))
+
+	/*
+	 * The descriptor-only count needs any ForeignPath of the relation, and
+	 * must not depend on which path is cheapest.  With a parallel twin
+	 * present and parallel costs tuned low, the Gather over the twin is the
+	 * cheapest total path, and add_path has then already dropped the serial
+	 * scan from pathlist (a base relation compares paths on total cost alone) —
+	 * the only ForeignPaths left are the twin in partial_pathlist and, when
+	 * the serial scan survived, that one.  Bailing on "cheapest path is not a
+	 * foreign scan" withdrew the count path entirely, and a trivial count(*) —
+	 * through a view, a pulled-up subquery, OFFSET 0 — read every file.  So
+	 * search both lists; which one wins is immaterial, nothing of the chosen
+	 * path is used beyond its existence.  add_path still decides between the
+	 * count and core's aggregate over the scan, on cost.
+	 */
+	best = NULL;
+	for (int which = 0; which < 2; which++)
+	{
+		List	   *paths = which == 0 ? input_rel->pathlist : input_rel->partial_pathlist;
+
+		foreach(lc, paths)
+		{
+			Path	   *p = (Path *) lfirst(lc);
+
+			if (IsA(p, ForeignPath) &&
+				(best == NULL || p->total_cost < best->path.total_cost))
+				best = (ForeignPath *) p;
+		}
+	}
+	if (best == NULL)
 		return;
 
 	target = output_rel->reltarget;
@@ -547,6 +619,23 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 	if (!baserel->consider_parallel)
 		return;
+
+	/*
+	 * A trivial count(*) over this table is answered by the upper path
+	 * (lakehouse_GetForeignUpperPaths): from the manifests for a delete-free
+	 * snapshot, with no data read at all; for a snapshot that carries
+	 * position or equality deletes its fallback reads the data files serially
+	 * in the leader, as it did before parallel scans existed.  No parallel
+	 * twin is offered for it: with parallel costs tuned low the Gather would
+	 * otherwise be planned even for the delete-free case, reading every file
+	 * to answer what the manifests already say.  (The trade-off is
+	 * deliberate: a delete-bearing snapshot's count(*) stays serial where a
+	 * parallel plan would read the same files; aggregates that need the data —
+	 * count(col), sum — keep their parallel plan.)
+	 */
+	if (fdw_trivial_count_of(root, baserel))
+		return;
+
 	{
 		ForeignPath *partial;
 
