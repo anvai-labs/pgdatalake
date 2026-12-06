@@ -426,6 +426,156 @@ def run_paired(backend, origin, objects, name, relation, function, pairs):
     return {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
 
 
+# count(*) check. table: (rows at the head, rows at snapshot 1 or None,
+# data files at the head, manifests at the head). The pinned table's second
+# snapshot appended 100 rows to snapshot 1's 200.
+COUNT_TABLES = {"small": (200, None, 1, 1), "wide": (1200, None, 12, 2), "pinned": (300, 200, 2, 2)}
+
+
+def iceberg_history(directory, location, table_uuid, snapshots, files_per_manifest):
+    """Like iceberg_table, with one append snapshot per member of `snapshots`
+    (each a list of row groups): a snapshot's manifest list names every data
+    manifest of the table at that snapshot. Returns the origin's objects and
+    the pointer to the latest metadata."""
+    directory.mkdir()
+    schema = {"type": "struct", "schema-id": 0, "fields": FIELDS}
+    manifests = []
+    snapshots_meta = []
+    files = 0
+    for snapshot, groups in enumerate(snapshots, start=1):
+        added = []
+        for rows in groups:
+            files += 1
+            data = directory / f"data-{files}.parquet"
+            write_parquet(data, FIELDS, rows)
+            added.append((data, len(rows)))
+        first_manifest = len(manifests)
+        for first in range(0, len(added), files_per_manifest):
+            named = added[first:first + files_per_manifest]
+            number = first_manifest + first // files_per_manifest + 1
+            manifest = directory / f"s{snapshot}-manifest-{number}.avro"
+            write_avro(manifest, MANIFEST_SCHEMA, {
+                "schema": json.dumps(schema), "schema-id": "0", "partition-spec": "[]",
+                "partition-spec-id": "0", "format-version": "2", "content": "data",
+            }, [{
+                "status": 1, "snapshot_id": snapshot,
+                "data_file": {"content": 0, "file_path": f"{location}/{data.name}",
+                              "file_format": "PARQUET", "record_count": rows, "partition": {},
+                              "file_size_in_bytes": data.stat().st_size},
+            } for data, rows in named])
+            manifests.append({
+                "manifest_path": f"{location}/{manifest.name}",
+                "manifest_length": manifest.stat().st_size,
+                "partition_spec_id": 0, "content": 0, "sequence_number": number,
+                "min_sequence_number": number, "added_snapshot_id": snapshot,
+                "added_files_count": len(named), "existing_files_count": 0,
+                "deleted_files_count": 0, "added_rows_count": sum(rows for _, rows in named),
+                "existing_rows_count": 0, "deleted_rows_count": 0,
+            })
+        listing = directory / f"snap-{snapshot}.avro"
+        write_avro(listing, MANIFEST_LIST_SCHEMA, {
+            "snapshot-id": str(snapshot),
+            "parent-snapshot-id": str(snapshot - 1) if snapshot > 1 else "null",
+            "sequence-number": str(snapshot),
+            "format-version": "2",
+        }, manifests)
+        entry = {
+            "snapshot-id": snapshot, "sequence-number": snapshot, "schema-id": 0,
+            "timestamp-ms": snapshot, "manifest-list": f"{location}/{listing.name}",
+            "summary": {"operation": "append"},
+        }
+        if snapshot > 1:
+            entry["parent-snapshot-id"] = snapshot - 1
+        snapshots_meta.append(entry)
+    current = len(snapshots)
+    metadata = directory / f"{current:05d}-{current}.metadata.json"
+    metadata.write_text(json.dumps({
+        "format-version": 2, "table-uuid": str(table_uuid), "location": location,
+        "last-sequence-number": len(manifests), "last-updated-ms": current, "last-column-id": 2,
+        "schemas": [schema], "current-schema-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
+        "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
+        "default-sort-order-id": 0, "current-snapshot-id": current,
+        "refs": {"main": {"type": "branch", "snapshot-id": current}},
+        "snapshots": snapshots_meta,
+        "snapshot-log": [{"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]}
+                         for s in snapshots_meta],
+    }))
+    prefix = location.removeprefix("s3://")
+    return ({f"/{prefix}/{path.name}": path.read_bytes()
+             for path in directory.iterdir()},
+            f"{location}/{metadata.name}")
+
+
+def run_count_star(backend, origin, objects, relation, face, value, manifests, files, pin=None,
+                   skip_head=False):
+    """One `SELECT count(*)` must return the table's row count at the head or
+    at `pin`. The foreign table answers from the manifests and opens no data
+    file. The managed table runs the ordinary aggregate, which opens every
+    file a scan of the table opens: a count must agree with a scan, so it can
+    never cost fewer requests than that answer needs. The product ledgers
+    must equal the wire record, as for the workloads."""
+    statement = f"SELECT count(*) FROM {relation}"
+    if pin is not None:
+        if face == "fdw":
+            statement += f" FOR VERSION AS OF {pin}"
+        else:
+            backend.must("UPDATE lakehouse.managed_tables "
+                         f"SET snapshot_id = '{pin}' WHERE relid = '{relation}'::regclass")
+    sample = measure(backend, origin, objects, statement)
+    key = f"{relation} ({face}{'' if pin is None else f', pin {pin}'})"
+    requests = sample["requests"]
+    assert sample["output"] == str(value), (key, sample["output"], value, requests)
+    expected = {"catalog_config": 1, "catalog_load_table": 1, "metadata_whole": 1,
+                "manifest_list": 1, "manifest": manifests, "data_whole": 0}
+    if face == "fdw":
+        expected.update(data_head=0, footer_range=0, data_range=0)
+    else:
+        # a HEAD each unless the manifest-length open is on (spec 23 §5)
+        expected.update(data_head=0 if skip_head else files, footer_range=2 * files)
+    for kind, count in expected.items():
+        assert requests[kind] == count, (key, kind, requests, expected)
+    assert requests["data_range"] >= (0 if face == "fdw" else 1), (key, requests)
+    stats = sample["product"]["request_stats"]
+    assert stats["catalog_config_gets"] == requests["catalog_config"], (key, stats, requests)
+    assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (key, stats, requests)
+    assert stats["catalog_list_gets"] == 0, (key, stats)
+    product = sample["product"]
+    assert product["whole_gets"] == sum(requests[k] for k in
+                                        ("metadata_whole", "manifest_list", "manifest")), (key, product)
+    assert product["head_gets"] == requests["data_head"], (key, product)
+    assert product["range_gets"] == requests["footer_range"] + requests["data_range"], (key, product)
+    print(json.dumps({"case": "count-star", "relation": relation, "face": face, "pin": pin,
+                      "requests": requests}), flush=True)
+    if face == "managed" and pin is not None:
+        backend.must("UPDATE lakehouse.managed_tables "
+                     f"SET snapshot_id = NULL WHERE relid = '{relation}'::regclass")
+    return {
+        "statement": statement,
+        "expected": value,
+        "requests": requests,
+        "bytes": sample["bytes"],
+        "product": sample["product"],
+    }
+
+
+def run_count_stars(backend, origin, objects, tag, skip_head):
+    """count(*) on both faces at the head of every table, then at snapshot 1
+    of the two-snapshot table: a count must agree with a scan of the same
+    table, whatever face it is read through."""
+    counts = {}
+    for name, (head, snapshot, files, manifests) in COUNT_TABLES.items():
+        for face in ("fdw", "managed"):
+            relation = f"{tag}_{face}_{name}"
+            samples = counts.setdefault(name, {})
+            samples[face] = run_count_star(backend, origin, objects, relation, face, head,
+                                           manifests, files, skip_head=skip_head)
+            if snapshot is not None:
+                samples[f"{face}@1"] = run_count_star(backend, origin, objects, relation, face,
+                                                      snapshot, 1, 1, pin=1, skip_head=skip_head)
+    return counts
+
+
 def scans_outside_executor(backend, origin, objects, relations, unanalyzed, scopes):
     """ANALYZE and a planner estimate open their scans outside the executor.
     They walk the catalog even with a cursor open, and walk no less for it:
@@ -652,7 +802,8 @@ def environment(backend):
 
 def build_world(tag, scratch, latency):
     """The tables and the origin: one table that gets a second version, a
-    twelve-file table, and a second warehouse's table with its own data."""
+    twelve-file table, a table with two snapshots, and a second warehouse's
+    table with its own data."""
     tables = {
         "small": iceberg_table(scratch / "small", f"s3://warehouse/{tag}/small", uuid4(),
                               [ids(1, 200)], files_per_manifest=1, commit=[[ids(201, 300)]]),
@@ -660,6 +811,11 @@ def build_world(tag, scratch, latency):
                              [ids(step * 100 + 1, step * 100 + 100) for step in range(12)],
                              files_per_manifest=6),
     }
+    # two snapshots: 200 rows, then 100 more; count(*) is checked at both.
+    # The origin names one pointer per version; this table has one.
+    history = iceberg_history(scratch / "pinned", f"s3://warehouse/{tag}/pinned", uuid4(),
+                              [[ids(1, 200)], [ids(201, 300)]], files_per_manifest=1)
+    tables["pinned"] = (history[0], [history[1]])
     beta = iceberg_table(scratch / "beta_small", f"s3://warehouse/{tag}/beta_small", uuid4(),
                         [ids(401, 500)], files_per_manifest=1)
     catalog = {"smoke": {name: pointers for name, (_, pointers) in tables.items()},
@@ -671,7 +827,7 @@ def build_world(tag, scratch, latency):
     objects.update(beta[0])
     origin = Origin(objects, namespace=tag, catalog=catalog, prefixes={"beta": "beta"},
                     latency=latency)
-    for name in ("small", "wide", "beta_small"):
+    for name in ("small", "wide", "beta_small", "pinned"):
         origin.point(name, 0)
     return objects, origin
 
@@ -703,15 +859,16 @@ def create_objects(backend, endpoint, tag, settings):
                                       # a catalog nobody answers, and a table the catalog
                                       # does not know: a planner estimate against either
                                       # is skipped
+                                      ("pinned", "alpha", "pinned"),
                                       ("gone", "dead", "gone"),
                                       ("missing", "alpha", "missing"))),
         *(f"CREATE TABLE {tag}_managed_{name} (id bigint, v bigint) "
           f"USING lakehouse WITH (write_mode='cow');" for name in
-          ("small", "wide", "beta_small")),
+          ("small", "wide", "beta_small", "pinned")),
         *(f"SELECT lakehouse.attach_table('{tag}_managed_{name}', "
           f"'{tag}.{name}', '{tag}_{server}_server');"
           for name, server in (("small", "alpha"), ("wide", "alpha"),
-                               ("beta_small", "beta"))),
+                               ("beta_small", "beta"), ("pinned", "alpha"))),
         *(f"CREATE FUNCTION {tag}_{face}_fn() RETURNS bigint LANGUAGE plpgsql AS $$ "
           f"BEGIN RETURN (SELECT sum(id) FROM {tag}_{face}_small); END $$;"
           for face in ("fdw", "managed")),
@@ -727,9 +884,10 @@ def create_objects(backend, endpoint, tag, settings):
 
 def drop_objects(backend, tag):
     backend.run(f"DROP FOREIGN TABLE IF EXISTS {tag}_fdw_small, {tag}_fdw_wide, "
-                f"{tag}_fdw_beta_small, {tag}_fdw_gone, {tag}_fdw_missing CASCADE;"
+                f"{tag}_fdw_beta_small, {tag}_fdw_gone, {tag}_fdw_missing, "
+                f"{tag}_fdw_pinned CASCADE;"
                 f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide, "
-                f"{tag}_managed_beta_small CASCADE;"
+                f"{tag}_managed_beta_small, {tag}_managed_pinned CASCADE;"
                 f"DROP FUNCTION IF EXISTS {tag}_fdw_fn, {tag}_managed_fn, "
                 f"{tag}_fdw_broken, {tag}_managed_broken, {tag}_fetch(text);"
                 f"DROP SERVER {tag}_alpha_server, {tag}_beta_server, {tag}_dead_server CASCADE; "
@@ -769,6 +927,7 @@ def main():
                         help="emulated origin latency per request")
     args = parser.parse_args()
     paired = args.arm == "paired"
+    arm = args.arm
     settings = {**SETTINGS, **ARMS.get(args.arm, {})}
 
     tag = "rr_" + uuid4().hex[:8]
@@ -801,6 +960,12 @@ def main():
                                 backend, origin, objects, name, relation, function,
                                 args.arm, args.samples)
                 workloads.update(run_probes(backend, origin, objects, tag, args.samples))
+                # the probes ran with the setting on; count(*) runs in this arm
+                backend.must("\n".join(
+                    f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS.get(arm, {})
+                    else f"RESET {name};" for name in ARMS["on"]))
+                receipt["count_star"] = run_count_stars(
+                    backend, origin, objects, tag, "lakehouse.skip_file_head" in ARMS.get(arm, {}))
             finally:
                 # A failed run must not hide behind its own cleanup, and a
                 # failed cleanup must not pass for a clean one.

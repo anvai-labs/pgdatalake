@@ -16,7 +16,12 @@
  *   2. decline (to the SPI ordinary aggregate, which runs with full
  *      executor semantics) when anything could make the ledger sum wrong:
  *      RLS in effect, inheritance children, quals (never reach us — the
- *      hook declines), published segments, NULL row_counts
+ *      hook declines), and any scan that is not the delta alone. The ledger
+ *      is the whole table only where a scan reads nothing else (the rule of
+ *      lakehouse_scan_common_setup and install_staged_read): the staged
+ *      write mode, no time-travel pin, and nothing published. A cow table
+ *      keeps every row in the remote table; a pinned scan serves exactly
+ *      that snapshot and no delta. A NULL row_count also declines.
  *   3. otherwise return SUM(row_count) over UNPUBLISHED segments on the
  *     current statement snapshot (MVCC-exact)
  * Declining means executing the ordinary aggregate — never fabricate.
@@ -2096,6 +2101,26 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		goto ordinary_fallback;
 
 	/*
+	 * The ledger is the whole table only where a scan reads nothing else
+	 * (lakehouse_scan_common_setup, install_staged_read): the staged write
+	 * mode, no time-travel pin, and nothing published (the ledger read below
+	 * proves the last). A cow table keeps every row in the remote table and
+	 * its ledger is empty; a pinned scan serves exactly that snapshot and no
+	 * delta. Decided here, at execution, as the scan decides it: the write
+	 * mode follows the session GUC unless the reloption sets it, and the pin
+	 * lives in the attach row, so no plan can carry the answer.
+	 */
+	{
+		Relation	rel = RelationIdGetRelation(relid);
+		bool		staged = rel != NULL && lakehouse_rel_is_staged_write_mode(rel);
+
+		if (rel != NULL)
+			RelationClose(rel);
+		if (!staged)
+			goto ordinary_fallback;
+	}
+
+	/*
 	 * The ledger is internal table state: read it as the table owner (local
 	 * user switch, restricted operations), exactly like the scan path, so a
 	 * definer's-rights view counts for its grantee.
@@ -2114,19 +2139,43 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
 	{
+		bool		pinned = false;
+
 		SPI_connect();
 		PushActiveSnapshot(GetTransactionSnapshot());
-		ret = SPI_execute(psprintf("SELECT"
-								   " count(*) FILTER (WHERE published) AS p,"
-								   " count(*) FILTER (WHERE NOT published AND"
-								   " row_count IS NULL) AS n,"
-								   " COALESCE(sum(row_count) FILTER (WHERE NOT"
-								   " published), 0) AS s"
-								   " FROM lakehouse.lakehouse_delta_segments"
-								   " WHERE relid = %u AND authority_id IS NULL",
+
+		/*
+		 * A managed scan's time-travel pin is its attach row's snapshot_id
+		 * (ExtractManagedIdentity): pinned, the scan serves exactly that
+		 * snapshot and no delta, so the ledger is not the table. The attach
+		 * row is read under the snapshot the sum below is read under; an
+		 * unreadable one leaves the ledger unused.
+		 */
+		ret = SPI_execute(psprintf("SELECT snapshot_id IS NOT NULL"
+								   " FROM lakehouse.managed_tables"
+								   " WHERE relid = %u",
 								   (unsigned) relid),
 						  true, 0);
 		if (ret == SPI_OK_SELECT && SPI_processed == 1)
+		{
+			bool		isnull;
+
+			pinned = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+												SPI_tuptable->tupdesc,
+												1, &isnull));
+		}
+		if (ret == SPI_OK_SELECT && !pinned)
+			ret = SPI_execute(psprintf("SELECT"
+									   " count(*) FILTER (WHERE published) AS p,"
+									   " count(*) FILTER (WHERE NOT published AND"
+									   " row_count IS NULL) AS n,"
+									   " COALESCE(sum(row_count) FILTER (WHERE NOT"
+									   " published), 0) AS s"
+									   " FROM lakehouse.lakehouse_delta_segments"
+									   " WHERE relid = %u AND authority_id IS NULL",
+									   (unsigned) relid),
+							  true, 0);
+		if (ret == SPI_OK_SELECT && !pinned && SPI_processed == 1)
 		{
 			bool		dummy;
 			int64		published = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],

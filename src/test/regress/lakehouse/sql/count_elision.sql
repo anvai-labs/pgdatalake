@@ -82,3 +82,108 @@ RESET ROLE;
 -- negative control: a WHERE clause forces the normal scan path
 -- (dead endpoint -> loud failure; no metadata shortcut may answer it)
 SELECT count(*) AS filtered FROM cnt_elide WHERE id = 1;
+
+-- The ledger is the whole table only where a scan reads nothing else: the
+-- staged write mode, no time-travel pin, nothing published, no NULL row
+-- count. Everywhere else count(*) takes the scan path and answers what the
+-- scan answers. These create no catalog object: another file of this group
+-- prints a relation OID.
+--
+-- A cow table keeps every row in the remote table, so here it fails like
+-- the ordinary aggregate against the dead endpoint (08000): the ledger's
+-- rows must not answer. The write mode resolves as the scan resolves it:
+-- the reloption first, else the session GUC.
+ALTER TABLE cnt_elide SET (write_mode = 'cow');
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        PERFORM count(*) FROM cnt_elide;
+        RAISE EXCEPTION 'count(*) on a cow table answered from the ledger';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM sum(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cow_reloption_count=% cow_reloption_scan=%', count_state, scan_state;
+END $$;
+ALTER TABLE cnt_elide RESET (write_mode);
+
+RESET lakehouse.write_mode;
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        PERFORM count(*) FROM cnt_elide;
+        RAISE EXCEPTION 'count(*) under the cow GUC answered from the ledger';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM sum(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cow_guc_count=% cow_guc_scan=%', count_state, scan_state;
+END $$;
+SET lakehouse.write_mode = 'staged';
+
+-- A time-travel pin (lakehouse.managed_tables.snapshot_id) makes a scan
+-- serve exactly that snapshot and no delta: the ledger is not the table.
+-- Pinned, count(*) fails like the scan; unpinned, the ledger count is back.
+UPDATE lakehouse.managed_tables SET snapshot_id = '1' WHERE relid = 'cnt_elide'::regclass;
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        PERFORM count(*) FROM cnt_elide;
+        RAISE EXCEPTION 'count(*) on a pinned table answered from the ledger';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM count(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'pinned_count=% pinned_scan=%', count_state, scan_state;
+END $$;
+UPDATE lakehouse.managed_tables SET snapshot_id = NULL WHERE relid = 'cnt_elide'::regclass;
+SELECT count(*) AS unpinned FROM cnt_elide;
+
+-- A published base is read from the remote table, with the delta on top of
+-- it: the ledger alone is not the table here either. (A published segment is
+-- staged by hand: the scan reads only its snapshot id.)
+INSERT INTO lakehouse.lakehouse_delta_segments
+    (relid, payload, row_count, published, published_snapshot_id)
+VALUES ('cnt_elide'::regclass, '\x00'::bytea, 5, true, 1);
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        PERFORM count(*) FROM cnt_elide;
+        RAISE EXCEPTION 'count(*) on a published base answered from the ledger';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM count(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'published_count=% published_scan=%', count_state, scan_state;
+END $$;
+DELETE FROM lakehouse.lakehouse_delta_segments
+WHERE relid = 'cnt_elide'::regclass AND published;
+SELECT count(*) AS unpublished_again FROM cnt_elide;

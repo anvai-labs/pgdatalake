@@ -39,6 +39,52 @@ The executor now falls back to the ordinary aggregate while this backend has wri
 
 An FDW successor can share a proof for the published pin. The managed caller must also account for this backend's writes and for the PostgreSQL-visible segments already included in the selected pin.
 
+### The ledger is the table only for a delta-only scan
+
+**Rule (binding).** `lakehouse.managed_count` may answer from the ledger only
+where a scan of the same relation reads nothing but the unpublished delta. The
+rule is the scan's own (`lakehouse_scan_common_setup` and
+`install_staged_read` in `tableam.c`), and it is decided at execution, where
+the write-state, RLS and inheritance gates already are:
+
+- the relation resolves to the staged write mode (`lakehouse_rel_write_mode`:
+  the `write_mode` reloption, else the session GUC). A cow table keeps every
+  row in the remote table and its ledger is empty;
+- the relation carries no time-travel pin (`lakehouse.managed_tables.snapshot_id`
+  — the only pin a managed scan honors; a pinned scan serves exactly that
+  snapshot and no delta);
+- no segment is published (the published base is read from the remote table)
+  and no unpublished segment has a NULL `row_count`.
+
+Every other `count(*)` runs the ordinary aggregate through the same scan and
+answers what the scan answers. Counting a cow table from the manifests, as
+the FDW does, is not done here; it is a follow-up that needs its own proof.
+
+**Second red case (2026-12-05).** An attached managed table over a 200-row
+Iceberg table, `CREATE TABLE ... USING lakehouse WITH (write_mode='cow')`, no
+ledger rows: `SELECT count(*)` answered **0** from the empty ledger with no
+request at all (the plan is a bare `Result`), while `count(id)`, `sum(id)`
+and `count(*) ... WHERE id > 0` read the table and answered 200, 20100 and
+200. A foreign table over the same Iceberg table answered 200 from the
+manifests. The same table pinned to snapshot 1 answered 0 while `count(id)`
+answered 200. A staged table with unpublished rows also answered the
+ledger's rows under a pin, where its scan serves the pinned snapshot and no
+delta, and under the default cow GUC, where its scan reads the remote table
+(offline, the scan failed against the dead endpoint and the count answered
+8). Every managed table under the default `write_mode='cow'` was affected.
+
+Verified by the reader-reuse smoke (`reader-reuse-smoke.py`): `count(*)`
+returns the row count on both faces, at the head of the one-file, the
+twelve-file and a two-snapshot table and at a pin of the last, with the wire
+record reconciled with the product ledgers. The managed count costs the
+ordinary aggregate's requests: 10 for the one-file table and 66 for the
+twelve-file table, against 5 and 6 for the FDW's manifest count.
+[Regression SQL](../../../src/test/regress/lakehouse/sql/count_elision.sql)
+pins the refusals offline against a dead endpoint, creating no catalog
+object: a cow reloption, the cow GUC on a table without one, a pin and a
+published base each fail `count(*)` with the scan's `08000`, and the ledger
+count returns for the staged-only table once the pin is removed.
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged
