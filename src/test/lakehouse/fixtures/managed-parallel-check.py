@@ -241,6 +241,11 @@ def exercise(db, directory):
         heads = [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p]
         assert len(heads) == files, ("one HEAD per data file, all from workers: the "
                                      "leader's setting travels with its exported plan", heads)
+        # The HEADs can only be the workers' if workers ran: with the leader
+        # opted out, its scan node runs only when none did.
+        launched = sql(db, heads_off + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+                        + SCAN)
+        assert "Workers Launched" in launched and "Workers Launched: 0" not in launched, launched
         receipt["skip_file_head_travels_with_plan_both_ways"] = True
         receipt["workers_head_each_file_when_the_leader_sets_it_off"] = len(heads)
 

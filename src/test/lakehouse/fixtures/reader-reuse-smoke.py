@@ -18,10 +18,11 @@ and asserts the same shape as `on`: `statement` and `on` are the defaults
 (spec 23 §9). It first checks that premise where PostgreSQL keeps it, in
 `pg_settings`: both settings at their default from the default source. Every
 arm but `paired` then takes the way back (w13): after setting both off,
-`RESET`, `SET ... = DEFAULT` and a rolled-back `SET LOCAL` must leave the
-defaults in force in the core as well as in the settings. `--arm paired` runs
-the off and on arms, one pair at a time in one backend, and is the receipt
-the spec quotes.
+`RESET` and `SET ... = DEFAULT` must leave the defaults in force in the core
+as well as in the settings, and so must the end of a transaction that set
+them locally, by a rollback or by a commit.
+`--arm paired` runs the off and on arms, one pair at a time in one backend,
+and is the receipt the spec quotes.
 """
 
 import argparse
@@ -55,12 +56,13 @@ SETTINGS = {
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
 }
-# The reuse settings under test (spec 23), by arm: what the session sets.
-# No arm leaves a setting to a default or to RESET. `off` and `on` each set
-# both; `default` sets neither and must produce the on arm's shape, because
-# `statement` and `on` are the defaults (spec 23 §9). `paired` measures the
-# other two alternately in one backend, so drift affects both equally. With
-# the manifest-length open on (§5), a file open sends no HEAD.
+# The reuse settings under test (spec 23), by arm: what the session sets for
+# its workloads. `off` and `on` each set both; `default` sets neither and must
+# produce the on arm's shape, because `statement` and `on` are the defaults
+# (spec 23 §9). `paired` measures the other two alternately in one backend, so
+# drift affects both equally. With the manifest-length open on (§5), a file
+# open sends no HEAD. The way back (w13) is the one place that sets both off
+# in the default arm too, only to return to the defaults.
 ARMS = {
     "off": {"lakehouse.reuse_scope": "off", "lakehouse.skip_file_head": "off"},
     "on": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"},
@@ -939,44 +941,52 @@ def drop_objects(backend, tag):
 
 def probe_way_back(backend, origin, objects, relation):
     """The way back to the defaults (spec 23 §9) reaches the core as well as
-    the setting. After a session set both reuse settings off, three ways back
-    leave the defaults in force: `RESET`, `SET ... = DEFAULT`, and the end of
-    a transaction that set them locally. Each must show both settings at their
-    default from the default source, and the statement must then have the
-    defaults' shape. A hook that stopped short of the default would leave the
-    setting reading `statement` and `on` while the core still shares nothing
-    and sends a HEAD."""
+    the setting. After a session set both reuse settings off, `RESET` and
+    `SET ... = DEFAULT` must leave the defaults in force, and so must the end
+    of a transaction that set them locally, whether it rolls back or commits.
+    After each, `pg_settings` must show both settings at their default from
+    the default source, and a statement must then have the defaults' shape.
+    Inside the transaction the same statement has the shape with both off, so
+    the local settings are known to have reached the core before the
+    transaction ended. A hook that stopped short of the default would leave
+    the setting reading `statement` and `on` while the core still shares
+    nothing and sends a HEAD."""
     table, template, value, scans, _, _ = WORKLOADS["w2_three_scans"]
     statement = template.format(t=relation)
     files, manifests = TABLE_SHAPE[table]
-    ways = (
-        ("reset", "RESET lakehouse.reuse_scope; RESET lakehouse.skip_file_head;"),
-        ("set_default", "SET lakehouse.reuse_scope = DEFAULT; "
-                        "SET lakehouse.skip_file_head = DEFAULT;"),
-        # ends where the transaction began: at the defaults. The SELECT shows
-        # both settings off inside the transaction, so the rollback has
-        # something to undo.
-        ("rolled_back_set_local", "BEGIN; SET LOCAL lakehouse.reuse_scope = off; "
-                                  "SET LOCAL lakehouse.skip_file_head = off; "
-                                  "SELECT current_setting('lakehouse.reuse_scope') || '|' || "
-                                  "current_setting('lakehouse.skip_file_head'); ROLLBACK;"),
-    )
-    found = {}
-    for name, way in ways:
-        if name == "rolled_back_set_local":
-            check_defaults(backend)
-        else:
-            set_arm(backend, "off")
-        shown = backend.must(way)
-        if name == "rolled_back_set_local":
-            assert "off|off" in shown, ("the transaction did not set both off", shown)
+    local = ("SET LOCAL lakehouse.reuse_scope = off; "
+             "SET LOCAL lakehouse.skip_file_head = off; ")
+
+    def defaults_again(name, found, **extra):
+        """Both settings back at their default from the default source, and
+        the statement with the defaults' shape: three scans of one table, one
+        walk and no HEAD."""
         rows = check_defaults(backend)
         sample = measure(backend, origin, objects, statement)
         assert sample["output"] == str(value), (name, sample["output"], value)
-        # three scans of one table: one walk under the defaults, and no HEAD
         check(sample, scans=scans, walks=1, manifests=manifests, files=files, skip_head=True)
-        found[f"w13_way_back/{name}"] = dict(report(f"w13_way_back/{name}", relation, [sample]),
-                                             settings=rows)
+        found[f"w13_way_back/{name}"] = dict(
+            report(f"w13_way_back/{name}", relation, [sample]), settings=rows, **extra)
+
+    found = {}
+    for name, way in (
+        ("reset", "RESET lakehouse.reuse_scope; RESET lakehouse.skip_file_head;"),
+        ("set_default", "SET lakehouse.reuse_scope = DEFAULT; "
+                        "SET lakehouse.skip_file_head = DEFAULT;"),
+    ):
+        set_arm(backend, "off")
+        backend.must(way)
+        defaults_again(name, found)
+    for name, end in (("rolled_back_set_local", "ROLLBACK;"),
+                      ("committed_set_local", "COMMIT;")):
+        check_defaults(backend)
+        inside = measure(backend, origin, objects, f"BEGIN; {local}{statement}")
+        assert inside["output"] == str(value), (name, inside["output"], value)
+        # three scans, three walks and a HEAD per file: both settings are off
+        check(inside, scans=scans, walks=scans, manifests=manifests, files=files,
+              skip_head=False)
+        backend.must(end)
+        defaults_again(name, found, inside=inside["requests"])
     return found
 
 

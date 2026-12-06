@@ -5962,8 +5962,7 @@ mod tests {
     #[test]
     fn a_file_reopened_in_a_statement_reaches_the_provider_zero_times() {
         use crate::reuse::scope;
-        use crate::reuse::test_origin::{table_objects, Origin, DATA, METADATA, WALK};
-        use tiny_http::Method;
+        use crate::reuse::test_origin::{table_objects, Origin, METADATA, WALK};
         // Neither setting is forced: the defaults are the subject.
 
         let origin = Origin::start(table_objects(), METADATA);
@@ -5984,22 +5983,8 @@ mod tests {
         open_fixture_file(&origin);
         scope::leave(2);
         let two = origin.since(mark);
-        assert_eq!(
-            two.len(),
-            one.len(),
-            "the second open reaches the provider zero times: {two:?}"
-        );
-        assert!(
-            two.iter().all(|(method, ..)| *method != Method::Head),
-            "no open sends a HEAD: {two:?}"
-        );
-        assert_eq!(
-            two.iter()
-                .filter(|(method, path, ..)| *method == Method::Get && path == DATA)
-                .count(),
-            2,
-            "one footer: two ranges, read once: {two:?}"
-        );
+        // The same requests, one for one: the second open sent none.
+        assert_eq!(two, one, "the second open reaches the provider zero times");
     }
 
     /// `read_scopes` must let an operator see a scope that outlived its

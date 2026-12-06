@@ -1506,6 +1506,16 @@ coalescing for the request-heavy suite. The pinned SF1 q9 census and
 large-group first-pull controls in §5.2.4 disqualify that forecast for
 the shipped q9 canary. Other sweep queries have no qualifying receipt.
 
+**I4's default, for two gates (2026-12-06).** I4 says every reuse behavior
+is behind a GUC whose default matches the behavior before it. The decision
+that `lakehouse.reuse_scope` ([spec 23](23-reader-reuse.md) §4) and
+`lakehouse.skip_file_head` ([spec 23](23-reader-reuse.md) §5) stay at that
+default is superseded: both are on by default since 2026-12-06, by the
+owner's decision on measured evidence ([spec 23](23-reader-reuse.md) §9).
+Neither adds a request, and against both off the defaults issued 31% fewer
+requests on average over five workloads. The decision covers those two
+gates only: I4 binds every later setting, and a session sets either off.
+
 
 ## 16. Growth-mode paired suite receipts (read_window_growth=auto vs off, 2026-12-03)
 

@@ -160,6 +160,11 @@ def exercise(db, directory):
         heads = [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p]
         assert len(heads) == 6, ("one HEAD per data file, all from workers: the leader's "
                                  "setting travels with its exported plan", heads)
+        # The six can only be the workers' if workers ran: with the leader
+        # opted out, its scan node runs only when none did.
+        launched = sql(db, PARALLEL + heads_off + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, "
+                        "SUMMARY OFF) " + skip_head)
+        assert "Workers Launched" in launched and "Workers Launched: 0" not in launched, launched
 
         # Leader opt-out: the workers alone read every task.  Two foreign scans
         # of the same remote in one statement are two parallel foreign scans

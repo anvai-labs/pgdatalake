@@ -128,7 +128,8 @@ alters plans, rows or results; digests are identical across settings), I3
 (every performance claim carries the counters and the paired protocol) and
 I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
-(§9); I4 binds every later setting.
+(§9; spec 21's Superseded section has the entry); I4 binds every later
+setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -466,8 +467,6 @@ observation under REPEATABLE READ.
   an identical patch before the branch's later rebases
 - The way back to the defaults and the `default` arm's premise (§9): the
   smoke's w13 and its `default` arm, both in CI
-- The SF10 guarded q9's shape, a stand-in (§9):
-  [paired receipt](modules/fixtures/reader-reuse-q9shape-paired.json)
 
 ## 9. The defaults (2026-12-06)
 
@@ -476,13 +475,16 @@ in a session that sets neither. The owner decided this on the evidence
 below. A session that wants the earlier behavior sets one or both off.
 
 Three ways back need no restart, and each must return to the defaults in the
-core as well as in the setting: `RESET`, `SET ... = DEFAULT`, and the end of
-a transaction that set them locally. The smoke sets both settings off, takes
-each way, checks that `pg_settings` shows both back at their default from
-the default source, and holds the statement that follows to the defaults'
-shape (w13). A hook that stopped short of the default would leave the
-setting reading `statement` and `on` while the core still shared nothing and
-sent a HEAD; nothing else in the repository would notice.
+core as well as in the setting: `RESET`, `SET ... = DEFAULT` (one path in
+the server), and the end of a transaction that set them locally, by a
+rollback or by a commit. The smoke sets both settings off, takes each way,
+checks that `pg_settings` shows both back at their default from the default
+source, and holds the statement that follows to the defaults' shape (w13).
+Inside each transaction it also runs a statement and holds it to the shape
+with both off, so the local settings are known to have reached the core. A
+hook that stopped short of the default would leave the setting reading
+`statement` and `on` while the core still shared nothing and sent a HEAD;
+nothing else in the repository would notice.
 
 A hosted backend takes the defaults from the C side. PostgreSQL runs a
 setting's assign hook with its boot value when the variable is defined
@@ -506,12 +508,11 @@ What the decision rests on:
    measured pipeline latency was 14 to 26 ms per request on loopback and on
    the LAN alike, wall time following request count in every placement (spec
    21 §14.4).
-2. **Repeated scans are common and expensive.** The q9 execution opened its
-   fact table ten times in one statement and issued 16 catalog GETs, 16
-   metadata ranges, 47 whole-object GETs and 81 HEADs (spec 21 §5.2): 160
-   metadata requests against 513 data ranges once window growth is on. The
-   SF10 guarded q9 has 56 files and 112 footer reads, two opens per file
-   (spec 21 §3).
+2. **Repeated scans are expensive.** One q9 plan opened its eight
+   fact-table objects ten times in one statement (spec 21 §4) and issued
+   16 catalog GETs, 16 metadata ranges, 47 whole-object GETs and 81 HEADs:
+   160 metadata requests against 513 data ranges once window growth is on
+   (spec 21 §5.2).
 3. **Neither setting adds a request.** A statement that shares nothing
    issues what it did, and a file opened at its manifest length issues one
    request fewer, the HEAD.
@@ -544,11 +545,18 @@ is not a provider claim.
 
 What it does not rest on: a paired run of the new defaults on the SF10
 data. That server was out of reach when the decision was taken, and the
-SF10 paired run remains to be taken. On a scan whose data ranges dominate,
-the saving is bounded by the metadata share of its requests: 24% of q9's
-GETs with window growth on, 3% with it off (spec 21 §5.2). What the two
-settings take away on the SF10 guarded q9's request shape is measured on a
-stand-in, below.
+SF10 paired run remains to be taken. What the receipts of spec 21 do say is
+where the saving is, and where it is not:
+
+- **A statement that scans a table once** has nothing repeated for the scope
+  to remove. The SF10 guarded q9 scans its 56 fact files once, with one HEAD
+  and two footer ranges per file (spec 21 §3), so the defaults remove its
+  56 HEADs and nothing else: 56 of its 1,057 requests with window growth on,
+  about 5%; 56 of 9,515 with it off, under 1%.
+- **A statement that scans a table more than once** also loses the repeated
+  walks, HEADs, footer ranges and data ranges. In the q9 plan of item 2,
+  metadata is 24% of the requests with window growth on and 3% with it off
+  (spec 21 §5.2).
 
 What changes for a session that sets neither:
 
@@ -567,7 +575,8 @@ What changes for a session that sets neither:
   byte length. Tables whose writers record the exact size are not affected.
 - **A bare `count(*)` on a foreign table still answers from the manifest**
   while a scan of that table fails, as it does for any file that cannot be
-  read: the count is true to the manifest.
+  read: the count is true to the manifest. On a managed table `count(*)`
+  scans, and fails the same way.
 - **The way back:** `SET lakehouse.skip_file_head = off` reads the table
   after a HEAD again; `SET lakehouse.reuse_scope = off` gives each scan its
   own walk again.
@@ -575,39 +584,23 @@ What changes for a session that sets neither:
 Tests whose subject is not the reuse settings set them off where they
 assert the earlier request sequence, so that each keeps testing what it was
 written for; `origin-stats-check.py` also has a block for the defaults,
-against the fixture servers. The smoke sets every reuse setting explicitly
-in every arm but `default`. #172's parallel fixtures set neither where they
-check the defaults: a parallel statement's leader loads the table once and
-no process sends a HEAD, on both faces; with the scope off each scan loads;
-and with `skip_file_head` off in a leader that opted out of reading, the
-workers send one HEAD per file, on the leader's setting.
+against the fixture servers. The smoke sets both reuse settings explicitly
+for the workloads of every arm but `default`; on the way back it sets them
+off only to return to the defaults. #172's parallel fixtures set neither
+where they check the defaults: a parallel statement's leader loads the
+table once and no process sends a HEAD, on both faces; with the scope off
+each scan loads; and with `skip_file_head` off in a leader that opted out
+of reading, the workers send one HEAD per file, on the leader's setting.
 
-### The SF10 guarded q9's shape, a stand-in
+### A table of 56 small files, scanned once and twice
 
-`src/test/lakehouse/fixtures/reader-reuse-q9shape.py` builds the request
-shape spec 21 §3 gives the SF10 guarded q9, 56 data files opened twice in
-one statement, on files small enough for an in-process origin to hold, and
-reads it on both faces with both settings off and with the defaults. It is
-fixture class: on files that small, metadata is most of the requests, so
-what it shows is an upper bound for a table whose data ranges dominate. CI
-holds both arms to their exact shape.
-
-[Stand-in receipt](modules/fixtures/reader-reuse-q9shape-paired.json) on the
-commit that added the drill, 2026-12-06: the off arm with both settings set
-off against the defaults, 7 pairs in one backend, 10 ms emulated per
-request. Each file holds one group of ten rows, and three manifests list
-the table.
-
-| Face | Arm | Requests | Median ms (min–max) |
-|---|---|---:|---|
-| Foreign table | both settings off | 462 | 6578.6 (6509.2–6614.6) |
-| Foreign table | the defaults | 175 | 2508.1 (2404.1–2590.6) |
-| Managed table | both settings off | 462 | 6586.5 (6479.9–6640.8) |
-| Managed table | the defaults | 175 | 2519.1 (2383.7–2568.8) |
-
-On this shape the defaults remove 287 of 462 requests, 62%: the 112 HEADs,
-112 footer ranges and 56 data ranges the second scan no longer repeats, and
-one walk of seven requests. Both faces issue the same requests. The time
-saved is the emulated latency of the requests removed and is not a provider
-claim. On the SF10 q9 itself the data ranges are many more, so the share is
-smaller: its paired run remains the evidence this decision lacks.
+`src/test/lakehouse/fixtures/reader-reuse-many-files.py` reads one table of
+56 small files, on both faces, with both settings off and with the
+defaults. One statement scans it once: the guarded q9's shape in how often
+it opens a file, once, and in nothing else, so only the HEAD of each open
+can go. Another scans it twice, so that the second scan's walk, HEADs,
+footer ranges and data ranges can go too. Each file holds one group of ten
+rows, so both are fixture class: on a table whose data ranges dominate,
+metadata is a much smaller share of the requests, and so is the saving. CI
+holds both arms of both statements to their exact counts. The receipt
+follows.
