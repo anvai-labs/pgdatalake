@@ -563,14 +563,28 @@ fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
 
 /// Footer slots are admitted from a pool the whole process shares, eight of
 /// them, and a wave takes one per file ahead. Two wave tests running at once
-/// can starve each other, and a starved wave reads its footer again, so the
-/// tests that count a wave's requests take turns.
+/// can starve each other, and a starved wave reads its footer again. A
+/// read-ahead is dropped, by design, when it is slow: past its timeout, or
+/// still running shortly after the demanded file's footer. On a machine that
+/// shares its time with other tests, that would read as a failed accounting.
+/// So the tests that count a wave's requests take turns, and stretch both
+/// intervals while they hold the turn, since both are the process's too.
 static WAVE_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn wave_test_turn() -> std::sync::MutexGuard<'static, ()> {
-    WAVE_TEST_TURN
+struct WaveTestTurn {
+    _turn: std::sync::MutexGuard<'static, ()>,
+    _windows: crate::read_parallel::LookaheadWindows,
+}
+
+fn wave_test_turn() -> WaveTestTurn {
+    let turn = WAVE_TEST_TURN
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let windows = crate::read_parallel::test_lookahead_timeout(60_000, 1_000);
+    WaveTestTurn {
+        _turn: turn,
+        _windows: windows,
+    }
 }
 
 fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> VisibleBatchStream {
@@ -875,7 +889,7 @@ fn a_wave_leaves_a_mismatched_file_to_the_open_that_raises() {
     // them the wave cannot read ahead into the last file. It was read ahead
     // when it was started and then deferred with its error.
     let read_ahead = stats.lookahead_started == 2;
-    assert_eq!(stats.lookahead_deferred, u64::from(read_ahead));
+    assert_eq!(stats.lookahead_deferred, u64::from(read_ahead), "{stats:?}");
     assert_eq!(asked.len(), 1 + usize::from(read_ahead), "{asked:?}");
     assert!(asked
         .iter()
