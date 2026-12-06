@@ -19,7 +19,9 @@ Binding rules for all work in this repository.
   `main`).
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
   (e.g. `feature/m1-rest-catalog`). Rebase onto `lakehouse-dev` before merge;
-  merge with `--no-ff` so integration commits are visible.
+  land it through a pull request, squash-merged (§1a).
+  *(Superseded 2026-11-21: the merge was `--no-ff`, so integration commits
+  were visible; pull requests are now the only way in, §1a.)*
 - Tags of upstream releases: keep `REL_19_RC2` etc. as fetched from upstream —
   never re-tag.
 
@@ -41,7 +43,7 @@ gitGraph
     commit id: "slice work"
     commit id: "slice work"
     checkout lakehouse-dev
-    merge feature/x tag: "--no-ff + datalake-ci GREEN"
+    merge feature/x tag: "pull request, squash, datalake-ci GREEN"
     checkout main
     merge lakehouse-dev tag: "milestone boundary"
     checkout main
@@ -52,19 +54,22 @@ gitGraph
 |---|---|
 | B1 | `upstream/master` merges ONLY into `main`. Never into feature branches. |
 | B2 | `main` merges into `lakehouse-dev` at milestone boundaries (and for urgent upstream fixes). |
-| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev` (`--no-ff`). **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
+| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
 | B4 | A feature branch lives until its slice lands in `lakehouse-dev`, then it is deleted. Long-lived parallel work streams are forbidden — they are how the CI gap (below) and merge rot happen. |
 | B5 | Promotion = merge, never rebase, across branch tiers. Rebase is only for a feature branch onto `lakehouse-dev` before ITS OWN merge. |
 | B6 | Upstream sync (`git fetch upstream && git merge upstream/master` into `main`) is blocked while `datalake-ci` is red on `lakehouse-dev`. |
 
-**GitHub enforcement (2026-11-21):** branch protection is set via the API
-on `lakehouse-dev` and `main` — direct pushes are REJECTED; all landings go
-through PRs with **squash or rebase (fast-forward-style) merge** allowed and
-merge commits disabled (`allow_merge_commit: false`). 0 required approvals
-(single-dev repo — the PR is the audit trail and the CI trigger, not a review
-gate); force pushes and deletions denied. Docs-only PRs skip CI by path
-filter, so required-status-check enforcement is deliberately OFF until the
-CI strategy gains a docs-only sentinel check (doc 10 §1a).
+**GitHub enforcement (2026-11-21; state re-read on 2026-12-06):** branch
+protection is set via the API on `lakehouse-dev` and `main`: direct pushes
+are REJECTED and all landings go through PRs. The **squash merge** is the
+only one allowed (`allow_merge_commit: false`,
+`allow_rebase_merge: false`; the rebase merge was allowed when this was
+first written). 0 required approvals (single-dev repo — the PR is the audit
+trail and the CI trigger, not a review gate); force pushes and deletions
+denied; `lakehouse-dev` requires a linear history. Required status checks
+are enforced: `build-and-test` and `sentinel` on `lakehouse-dev`,
+`sentinel` on `main`. A docs-only PR skips the build by the path filter,
+and the docs sentinel (doc 10 §1a) is its required check.
 
 **CI validity rule (closes the incident):** the ONLY signal that counts is the
 `datalake-ci` workflow, verified as
@@ -156,8 +161,10 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   code, spec, or doc — rerun the affected verification, and repeat review
   until both gates hold.** The author does not review their own diff;
   review context must not include the author's reasoning. Merge
-  mechanics: the repo has PRs disabled — merge = local squash onto
-  `lakehouse-dev` with the `(#NN)` title convention, after the gates.
+  mechanics: a pull request into `lakehouse-dev`, squash-merged with the
+  `(#NN)` title convention once both gates hold (§1a). *(Superseded
+  2026-11-21: an earlier text said the repository had pull requests
+  disabled and merged by a local squash.)*
 - **A CLEAN verdict outlives a rebase that changes no patch (amended
   2026-12-06, by the owner's decision).** A verdict is given to a change,
   not to a commit hash. When a reviewed branch is rebased onto
