@@ -110,9 +110,12 @@ def self_test():
                "         _palloc  [weak-import]  (from <main-executable>)\n"
                "         _lakehouse_own  (from /opt/my lib/libdyld.dylib)\n"
                "         _hash_search  (from libSystem)\n")
-    # an image linked with chained fixups prints the ordinal column first
-    chained = (f"      0x{number:04X}  {line}\n"
-               for number, line in enumerate(classic.splitlines()))
+    # An image linked with chained fixups prints the ordinal column first,
+    # and a bind at an offset into a symbol carries its addend.
+    chained = ("      0x0000  _hash_create  (from libSystem)\n"
+               "      0x0001  _palloc  [weak-import]  (from <main-executable>)\n"
+               "      0x0002  _lakehouse_own  (from /opt/my lib/libdyld.dylib)\n"
+               "      0x0003  _hash_search+0x100  (from libSystem)\n")
     listings = {
         "classic": "        -imports:\n" + classic,
         "chained fixups": "        -imports:\n" + "".join(chained),
@@ -173,8 +176,7 @@ def main():
               "function, as src/backend/access/lakehouse/server_symbols.c does.",
               file=sys.stderr)
         return 1
-    resolved = sum(1 for images in bound.values() for image in images
-                   if image in LOAD_TIME)
+    resolved = sum(1 for images in bound.values() if images & set(LOAD_TIME))
     print(f"{args.module.name}: {resolved} symbol(s) left to the loader, "
           "none of the server's bound to a library")
     return 0
