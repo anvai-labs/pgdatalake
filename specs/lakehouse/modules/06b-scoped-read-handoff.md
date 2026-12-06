@@ -203,10 +203,13 @@ a real endpoint the handshake each new client costs (with
 construction is saved). On a single pass over the files the request counts do
 not change, and neither do rows.
 
-A file the same scan reads again, after a rescan or a rewind, is served from
-the block cache, as from any handle that read it before: with the setting on
-the later pass sends the length probe only, one request per file instead of
-five (the probe, two footer ranges and two data ranges).
+A file the same scan reads again, after a rescan or a rewind, with file opens
+one at a time, is served from the block cache, as from any handle that read
+it before: with the setting on the later pass sends the length probe only,
+one request per file instead of five (the probe, two footer ranges and two
+data ranges). A look-ahead wave reads its footers through the handle and
+never caches them, and a rewind drops the footers it kept, so its files ask
+for the probe and both footer ranges again on the later pass.
 
 The evidence is the Rust tests of `read_task_tests.rs` and `read_binding.rs`:
 the signed loopback provider, which records every request, and the
