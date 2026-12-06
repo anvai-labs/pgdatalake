@@ -207,3 +207,47 @@ fn local_range_returns_an_error_if_the_open_file_shrinks() {
         assert!(result.is_err(), "{result:?}");
     });
 }
+
+/// What a ranged read's response carries about the whole object (spec 23
+/// §5): an S3 answer names the full length in `Content-Range` and sends its
+/// `ETag`; a `file://` answer is the opened file's stat, with an `ETag` the
+/// store builds from inode, mtime and length.
+#[test]
+fn ranged_read_returns_the_object_length_and_etag() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let io = open_bound_fixture(format!("http://{}", server.server_addr()));
+    let responder = std::thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .expect("one signed range GET");
+        request
+            .respond(range_response(206, Some("bytes 4-7/16"), "wxyz"))
+            .unwrap();
+    });
+    let (bytes, meta) = io.get_range_with_meta("table/data.parquet", 4, 4).unwrap();
+    assert_eq!(bytes, b"wxyz");
+    assert_eq!(
+        meta,
+        super::ObjectMetadata {
+            size: 16,
+            e_tag: Some("\"current\"".into())
+        }
+    );
+    responder.join().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.parquet"), b"0123456789abcdef").unwrap();
+    let local = super::StorageIo::test_handle(
+        Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+        "test-local-meta",
+    );
+    let (bytes, meta) = local.get_range_with_meta("data.parquet", 4, 4).unwrap();
+    assert_eq!(bytes, b"4567");
+    assert_eq!(meta.size, 16);
+    let etag = meta.e_tag.expect("the local store builds an ETag");
+    // `"<inode>-<mtime>-<length>"`: the length is the object's, in hex
+    let parts: Vec<&str> = etag.trim_matches('"').split('-').collect();
+    assert_eq!(parts.len(), 3, "{etag}");
+    assert_eq!(parts[2], "10", "{etag}");
+}

@@ -1,10 +1,11 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
-Status: PROPOSED v1 (2026-12-05). Slice 0 (§2, measure) and slice 1 (§4,
-statement scope) are implemented. Slices 2 and 3 (§5–§6) are planned and
-land one PR each, behind a GUC that defaults to today's behavior. Amends spec 15 §6.2/§6.3 and spec 21 §6 when
-those slices land. Evidence classes follow RULES §10; every claim below names
-where it was observed.
+Status: PROPOSED v1 (2026-12-05). Slices 0 (§2, measure), 1 (§4, statement
+scope) and 2 (§5, manifest-length open) are implemented. Slice 3 (§6) is
+planned and lands behind a GUC that defaults to today's behavior. Slices 1
+and 2 amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3
+amends spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
+RULES §10; every claim below names where it was observed.
 
 ## 1. Problem
 
@@ -198,10 +199,11 @@ from a token provider shares nothing.
 **Seam.** A `ReadAuthority` travels with the prepared plan and is passed
 explicitly: per-open or the statement's handle. With the setting on, objects
 in the statement's bucket are read through clones of that handle; anything
-else opens as before. The length probe (HEAD) is still sent on every file
-open. Bound and scoped reads keep per-open handles, and the managed cut's
-authorization flow is not touched. A parallel worker is a process of its own
-with scopes of its own; nothing crosses from the leader.
+else opens as before. The length probe (HEAD) is sent on every file open
+unless the manifest-length open is on too (§5). Bound and scoped reads keep
+per-open handles, and the managed cut's authorization flow is not touched.
+A parallel worker is a process of its own with scopes of its own; nothing
+crosses from the leader.
 
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans
@@ -257,14 +259,144 @@ What this establishes:
 6. **A single-scan statement is unchanged.** There is nothing for it to
    share, and every HEAD remains: that is slice 2.
 
-## 5. Slice 2 — manifest-length open (planned)
+## 5. Slice 2 — manifest-length open (implemented)
 
-**Not implemented.** GUC `lakehouse.skip_file_head`, default `off`.
+GUC `lakehouse.skip_file_head`, bool, default `off`, `PGC_USERSET`. It is
+read once per scan, when the scan's plan is prepared, so every file that
+scan opens, its delete files included, is opened the same way. With the
+setting off every request sequence is exactly what it was.
 
-The opener takes `file_size_in_bytes` from the manifest and skips the HEAD.
-The first ranged read returns the true object length; a length that differs
-from the manifest is a loud error, the law the deletion-vector reader already
-applies, never a fallback. Expected: W3 drops from 54 requests to 42.
+**What it does.** Every Parquet file open sent one HEAD to learn the
+object's length, then two ranged GETs for the footer. The manifest already
+declares that length (`file_size_in_bytes` on every data and delete file
+entry) and the first footer range's response names it again
+(`Content-Range`). With the setting on the opener takes the declared
+length, places the footer from it, and sends no HEAD. The ranged read
+behind it, `StorageIo::get_range_with_meta`, returns what the response
+carries besides its bytes, the full object length and the ETag, with the
+same request, accounting (`range_gets`, `range_bytes`, the header and body
+timers) and body validation as `get_range`. The ETag is returned for slice
+3's conditional GET; nothing reads it yet. A `file://` store answers the
+same call from the file it opened: its length as stat'ed on that handle,
+and an ETag the store builds from inode, mtime and length. A local stat is
+not a provider request, and the setting applies there unchanged.
+
+**One footer read for both open paths.** `read_parallel::read_footer` reads
+the footer for the per-task open (`ParquetRows::open_internal`, through the
+block cache, as the builder's own footer reads were) and for the lookahead
+wave (`load_footer`, through the handle and never the cache, as before). It
+takes an optional declared length. Without one it sends the HEAD, as before.
+With one it reads the last 8 bytes at once, and a response the store gave
+must name the declared length. A range the block cache served made no
+request and is not checked again: that entry was fetched under the same
+handle, which saw the response. The wave keeps its footer-slot admission,
+its timeout and its cancellation; only its HEAD is gone.
+
+**The loud-mismatch rule.** A length in a response that differs from the
+manifest's is `StorageError::Decode`: "object size N differs from the
+manifest's M". The open raises it before that file yields a row, and no
+HEAD follows. The file has then received at most two requests: the range
+that revealed the mismatch, and at most one before it. That earlier request
+is the tail of a footer whose metadata response then named another length,
+or the tail a lookahead wave had already read for that file; the wave keeps
+no failed footer, so the open the file then gets reads its tail once more
+before raising. Earlier files of the same scan may have returned rows by
+then. A shorter and a longer declared length both fail this
+way (the store clips a longer one, and the `Content-Range` still names the
+true length). A declared length too short to hold a footer, or a negative
+manifest size, is refused without a request. A declared length whose footer
+would begin past the object's end is refused by the store itself (416 on
+S3), before the reader has a length to compare. The deletion-vector reader
+applies the same law: its trailer's range response supplies the length the
+HEAD used to.
+
+**Which opens skip the HEAD.** Every row is pinned by a signed wire test in
+the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
+`read_parallel.rs`, `scan.rs`). The smoke, through PostgreSQL on both
+faces, establishes the data file's per-task open and the scans opened
+outside the executor. Its tables carry no deletion vector and no bound
+read, so the wave row and the deletion-vector and Parquet delete rows are
+Rust-only; the format 2 deletion-vector path and the write path's read are
+read from the code.
+
+| Open | Setting off | Setting on |
+|---|---|---|
+| Data file, per-task open (both faces) | HEAD, then 2 footer ranges | 2 footer ranges |
+| Data file, lookahead wave (bound reads) | HEAD, then 2 footer ranges per file | 2 footer ranges per file |
+| Deletion-vector (Puffin) file, format 2 | one whole-object GET | unchanged: no HEAD to skip |
+| Deletion-vector (Puffin) file, format 3 | HEAD, trailer, magic, footer, blob ranges | the same without the HEAD; the trailer's response must name the manifest's size |
+| Parquet position-delete file | one whole-object GET | unchanged: no HEAD to skip |
+| Parquet equality-delete file | one whole-object GET | unchanged: no HEAD to skip |
+| COW rewrite (`pg_datalake_rows_open_path`), the write path's deletion-vector read | HEAD | unchanged: no manifest entry to trust |
+
+**What is unchanged.** With the setting off, every request sequence is
+exactly what it was, pinned by the same tests. The setting is a per-scan
+snapshot like `lakehouse.read_coalescing`: a parallel worker prepares its
+own plan and reads it there, and a scan opened outside the executor reads
+it too. Rows, plans and digests do not depend on it (I2). A first read of
+any object still reaches the provider (I1, R1): the footer's tail range
+stands where the HEAD stood. Bound and scoped reads keep per-open handles.
+The format 2 deletion-vector path and the Parquet delete files, read whole,
+make the same requests under both settings.
+
+**Measured.** Same drill, same origin, the two reuse settings the only
+difference: arm off has both off; arm on has `lakehouse.reuse_scope =
+statement` and `lakehouse.skip_file_head = on`. The arms were measured in
+pairs in one backend, which arm goes first alternating, 7 pairs, 10 ms
+emulated per request, FDW face (the managed face's medians are within 4 ms
+of these). Requests are identical on both faces and across pairs, and so
+are the results. Latency is client wall time in milliseconds. Evidence:
+emulator or fixture for request behavior; local runtime for SQL results.
+The machine carried an unrelated build's load during the run, which the
+pairing shares between the arms; the request counts are the oracle here.
+[Paired receipt](modules/fixtures/reader-reuse-length-paired.json)
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 112.1 (105.3–115.5) | 98.9 (96.3–101.5) |
+| W2 three scans of one table | 27 | 8 | 328.9 (318.9–332.5) | 96.9 (91.8–102.5) |
+| W3 twelve-file scan, one scan | 54 | 42 | 655.6 (643.7–658.6) | 508.5 (504.2–531.8) |
+| W8 function and two subqueries | 27 | 16 | 328.4 (321.3–331.6) | 195.0 (188.8–200.4) |
+| W9 two warehouses, two scans | 18 | 16 | 217.7 (215.3–219.0) | 193.8 (191.6–195.0) |
+
+What this establishes:
+
+1. **No file open sends a HEAD.** The on arm records `data_head` 0 on every
+   workload and the product ledger agrees (`head_gets` 0). Against slice 1
+   alone (statement scope on, this setting off) each workload lost exactly
+   one request per file open: W1 9 → 8, W2 11 → 8, W3 54 → 42, W8 19 → 16,
+   W9 18 → 16. A scan opened outside the executor honors the setting too:
+   in the cursor probe, ANALYZE of either face, before a cursor is opened
+   and while one is open, sent no HEAD and the same footer and data ranges
+   as with HEADs (one open, then two: two and four footer ranges). The
+   drill asserts both counts.
+2. **Latency follows requests.** On the FDW face each arm's median divided
+   by its request count is 12.1–12.5 ms on all five workloads: a removed
+   request removes its round trip, about 12 ms here as in §4. W2 keeps 29%
+   of the off arm's median, W8 59% and W3 78%. W1 and W9 differ by one and
+   two requests, 13 ms and 24 ms less: the expected direction. This run's
+   ranges lie within 12 ms of the median, except the on arm of W3, which
+   reaches 23 ms above it.
+3. **The managed face issues the same requests**, and its medians track the
+   FDW face's within 4 ms on every workload and arm (108.8 → 97.9,
+   328.7 → 100.0, 653.7 → 509.5, 332.2 → 194.5, 219.2 → 196.3).
+4. **Rows do not depend on the setting** (I2). Every workload returned its
+   expected value under both arms. With both settings on, a foreign-table
+   cursor returned the rows of the snapshot it was declared on and a
+   managed cursor those of its first fetch; a statement after another
+   engine's commit made a full walk (12 requests instead of 14, the two
+   HEADs gone) and returned the committed rows; seventy open cursors kept
+   seventy scopes, and the failed planner estimates left none, as on the
+   base.
+5. **Nothing else moved.** This slice's two arms differ in more than the
+   HEADs, since the on arm also turns the statement scope on: W2 goes from
+   3 catalog walks to 1, from 6 footer ranges to 2 and from 3 data ranges
+   to 1, and W8 from 3 to 2, 6 to 4 and 3 to 2. Against slice 1 alone (the
+   statement scope on, this setting off) the on arm of this receipt differs
+   from the on arm of slice 1's in `data_head` alone, on every workload and
+   both faces (W1 1 → 0, W2 3 → 0, W3 12 → 0, W8 3 → 0, W9 2 → 0): every
+   other request kind is identical, and exactly one HEAD per file open is
+   gone.
 
 ## 6. Slice 3 — cross-statement reuse (planned)
 
@@ -299,5 +431,5 @@ observation under REPEATABLE READ.
 
 - Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
 - Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2: pending.
+- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json)
 - Slice 3: pending.

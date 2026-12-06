@@ -18,22 +18,46 @@ pub(crate) struct PuffinDvReader {
 }
 
 impl PuffinDvReader {
+    /// `skip_file_head`: open at the declared length without a HEAD (spec 23
+    /// §5). The trailer's own range response names the object's length, which
+    /// must be the declared one; a HEAD answers the same question otherwise.
     pub(crate) fn open(
         io: StorageIo,
         key: String,
         declared_file_size: u64,
+        skip_file_head: bool,
     ) -> Result<Self, StorageError> {
-        let file_size = io.stat_len(&key)?;
-        if file_size != declared_file_size {
-            return Err(decode_error(
-                "puffin: object size differs from the manifest",
-            ));
-        }
-        if file_size < 2 * MAGIC_BYTES + FOOTER_TRAILER_BYTES {
-            return Err(decode_error("puffin: object is too short"));
+        let too_short = || decode_error("puffin: object is too short");
+        let differs = || decode_error("puffin: object size differs from the manifest");
+        let (file_size, trailer) = if skip_file_head {
+            if declared_file_size < 2 * MAGIC_BYTES + FOOTER_TRAILER_BYTES {
+                return Err(too_short());
+            }
+            let trailer_start = declared_file_size - FOOTER_TRAILER_BYTES;
+            let (trailer, meta) =
+                io.get_range_with_meta(&key, trailer_start, FOOTER_TRAILER_BYTES)?;
+            if meta.size != declared_file_size {
+                return Err(differs());
+            }
+            (meta.size, trailer)
+        } else {
+            let file_size = io.stat_len(&key)?;
+            if file_size != declared_file_size {
+                return Err(differs());
+            }
+            if file_size < 2 * MAGIC_BYTES + FOOTER_TRAILER_BYTES {
+                return Err(too_short());
+            }
+            let trailer_start = file_size - FOOTER_TRAILER_BYTES;
+            (
+                file_size,
+                read_exact_range(&io, &key, trailer_start, FOOTER_TRAILER_BYTES)?,
+            )
+        };
+        if trailer.len() as u64 != FOOTER_TRAILER_BYTES {
+            return Err(decode_error("puffin: short object range"));
         }
         let trailer_start = file_size - FOOTER_TRAILER_BYTES;
-        let trailer = read_exact_range(&io, &key, trailer_start, FOOTER_TRAILER_BYTES)?;
         if &trailer[8..] != MAGIC {
             return Err(decode_error("puffin: invalid trailer magic"));
         }
@@ -465,7 +489,7 @@ mod tests {
         let (_dir, io) = local_fixture();
         let file_size = encoded.bytes.len() as u64;
         io.put_bytes(KEY, encoded.bytes).unwrap();
-        let reader = PuffinDvReader::open(io, KEY.into(), file_size).unwrap();
+        let reader = PuffinDvReader::open(io, KEY.into(), file_size, false).unwrap();
         let decoded = reader
             .read_dv(
                 target,
@@ -513,12 +537,12 @@ mod tests {
         let size = TRINO.len() as u64;
         io.put_bytes(KEY, TRINO.to_vec()).unwrap();
         assert!(matches!(
-            PuffinDvReader::open(io.clone(), KEY.into(), size + 1),
+            PuffinDvReader::open(io.clone(), KEY.into(), size + 1, false),
             Err(StorageError::Decode(_))
         ));
         let token = ReadCancellation::default();
         let io = io.with_cancellation(token.clone());
-        let reader = PuffinDvReader::open(io.clone(), KEY.into(), size).unwrap();
+        let reader = PuffinDvReader::open(io.clone(), KEY.into(), size, false).unwrap();
         assert_eq!(
             reader.read_dv(TRINO_TARGET, 4, 44, 2).unwrap(),
             [2, 4].into()
@@ -541,7 +565,7 @@ mod tests {
             Err(StorageError::ReadInterrupted)
         ));
         assert!(matches!(
-            PuffinDvReader::open(io, KEY.into(), size),
+            PuffinDvReader::open(io, KEY.into(), size, false),
             Err(StorageError::ReadInterrupted)
         ));
     }
@@ -578,7 +602,7 @@ mod tests {
             let size = malformed.len() as u64;
             io.put_bytes(KEY, malformed).unwrap();
             assert!(matches!(
-                PuffinDvReader::open(io.clone(), KEY.into(), size),
+                PuffinDvReader::open(io.clone(), KEY.into(), size, false),
                 Err(StorageError::Decode(_))
             ));
         }
@@ -587,7 +611,7 @@ mod tests {
             .copy_from_slice(&((MAX_FOOTER_PAYLOAD_BYTES + 1) as u32).to_le_bytes());
         io.put_bytes(KEY, oversized).unwrap();
         assert!(matches!(
-            PuffinDvReader::open(io.clone(), KEY.into(), TRINO.len() as u64),
+            PuffinDvReader::open(io.clone(), KEY.into(), TRINO.len() as u64, false),
             Err(StorageError::Decode(_))
         ));
 
@@ -600,7 +624,7 @@ mod tests {
             let size = bytes.len() as u64;
             io.put_bytes(KEY, bytes).unwrap();
             assert!(matches!(
-                PuffinDvReader::open(io.clone(), KEY.into(), size),
+                PuffinDvReader::open(io.clone(), KEY.into(), size, false),
                 Err(StorageError::Decode(_))
             ));
         }
@@ -610,7 +634,7 @@ mod tests {
         let size = duplicate.len() as u64;
         io.put_bytes(KEY, duplicate).unwrap();
         assert!(matches!(
-            PuffinDvReader::open(io.clone(), KEY.into(), size),
+            PuffinDvReader::open(io.clone(), KEY.into(), size, false),
             Err(StorageError::Decode(_))
         ));
 
@@ -630,7 +654,7 @@ mod tests {
             append_footer(&mut bytes, &[blob]);
             let size = bytes.len() as u64;
             io.put_bytes(KEY, bytes).unwrap();
-            let reader = PuffinDvReader::open(io.clone(), KEY.into(), size).unwrap();
+            let reader = PuffinDvReader::open(io.clone(), KEY.into(), size, false).unwrap();
             assert!(matches!(
                 reader.read_dv(TRINO_TARGET, 4, 44, declared_cardinality),
                 Err(StorageError::Decode(_))
@@ -638,83 +662,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn enrolled_reader_fetches_only_selected_puffin_ranges() {
-        use crate::storage::{Location, S3Options};
-        use std::time::Duration;
-        use tiny_http::{Header, Method, Response, Server};
+    /// The object and its origin for the wire tests: a Puffin file with two
+    /// selectable vectors, served range by range on loopback.
+    struct EnrolledFixture {
+        server: std::sync::Arc<tiny_http::Server>,
+        io: StorageIo,
+        bytes: Vec<u8>,
+        footer_start: usize,
+    }
 
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&[0; 44]); // unrelated deletion vector with invalid bytes
-        bytes.extend_from_slice(&TRINO[4..48]);
-        bytes.extend_from_slice(&TRINO[4..48]);
-        let footer_start = bytes.len();
-        append_footer(
-            &mut bytes,
-            &[
-                blob("s3://bucket/table/unselected.parquet", 4, 44, "2"),
-                blob(TRINO_TARGET, 48, 44, "2"),
-                blob(OTHER_TARGET, 92, 44, "2"),
-            ],
-        );
-        let size = bytes.len();
-        let trailer_start = size - FOOTER_TRAILER_BYTES as usize;
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let io = StorageIo::open_bound_s3(
-            &Location::S3 {
-                bucket: "bucket".into(),
-                key: KEY.into(),
-            },
-            &S3Options {
-                endpoint: Some(format!("http://{}", server.server_addr())),
-                region: Some("us-east-1".into()),
-                access_key_id: Some("test-key".into()),
-                secret_access_key: Some("test-secret".into()),
-                path_style: true,
-            },
-        )
-        .unwrap();
-        let responder = std::thread::spawn(move || {
-            for expected_range in [
-                None,
-                Some(trailer_start..size),
-                Some(0..4),
-                Some(footer_start..trailer_start),
-                Some(48..92),
-                Some(92..136),
-            ] {
-                let req = server
-                    .recv_timeout(Duration::from_secs(4))
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(req.url(), "/bucket/table/delete.puffin");
-                let range = req
-                    .headers()
-                    .iter()
-                    .find(|header| header.field.equiv("Range"));
-                let reply = if let Some(expected_range) = expected_range {
-                    assert_eq!(req.method(), &Method::Get);
-                    let start = expected_range.start;
-                    let end = expected_range.end - 1;
-                    assert_eq!(
-                        range.unwrap().value.as_str(),
-                        format!("bytes={start}-{end}")
-                    );
-                    Response::from_data(bytes[expected_range].to_vec())
-                        .with_status_code(206)
-                        .with_header(
-                            Header::from_bytes(
-                                "Content-Range",
-                                format!("bytes {start}-{end}/{size}"),
-                            )
-                            .unwrap(),
+    impl EnrolledFixture {
+        fn new() -> Self {
+            use crate::storage::{Location, S3Options};
+            use tiny_http::Server;
+
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&[0; 44]); // unrelated deletion vector with invalid bytes
+            bytes.extend_from_slice(&TRINO[4..48]);
+            bytes.extend_from_slice(&TRINO[4..48]);
+            let footer_start = bytes.len();
+            append_footer(
+                &mut bytes,
+                &[
+                    blob("s3://bucket/table/unselected.parquet", 4, 44, "2"),
+                    blob(TRINO_TARGET, 48, 44, "2"),
+                    blob(OTHER_TARGET, 92, 44, "2"),
+                ],
+            );
+            let server = std::sync::Arc::new(Server::http("127.0.0.1:0").unwrap());
+            let io = StorageIo::open_bound_s3(
+                &Location::S3 {
+                    bucket: "bucket".into(),
+                    key: KEY.into(),
+                },
+                &S3Options {
+                    endpoint: Some(format!("http://{}", server.server_addr())),
+                    region: Some("us-east-1".into()),
+                    access_key_id: Some("test-key".into()),
+                    secret_access_key: Some("test-secret".into()),
+                    path_style: true,
+                },
+            )
+            .unwrap();
+            Self {
+                server,
+                io,
+                bytes,
+                footer_start,
+            }
+        }
+
+        fn size(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn trailer_start(&self) -> usize {
+            self.size() - FOOTER_TRAILER_BYTES as usize
+        }
+
+        /// Answer `expected`: a HEAD (None) or the range `bytes=start-end`
+        /// the request asked for. A range past the object is clipped, as a
+        /// store clips it. Every reply names the object's true length.
+        fn respond(
+            request: tiny_http::Request,
+            expected: Option<std::ops::Range<usize>>,
+            object: &[u8],
+        ) {
+            use tiny_http::{Header, Method, Response};
+
+            let url = request.url();
+            assert_eq!(url, "/bucket/table/delete.puffin");
+            let range = request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("Range"));
+            let reply = if let Some(expected) = expected {
+                assert_eq!(request.method(), &Method::Get);
+                let (start, end) = (expected.start, expected.end - 1);
+                assert_eq!(
+                    range.unwrap().value.as_str(),
+                    format!("bytes={start}-{end}")
+                );
+                let clipped = expected.end.min(object.len());
+                Response::from_data(object[expected.start..clipped].to_vec())
+                    .with_status_code(206)
+                    .with_header(
+                        Header::from_bytes(
+                            "Content-Range",
+                            format!("bytes {start}-{}/{}", clipped - 1, object.len()),
                         )
-                } else {
-                    assert_eq!(req.method(), &Method::Head);
-                    assert!(range.is_none());
-                    Response::from_data(bytes.clone())
-                };
-                req.respond(
+                        .unwrap(),
+                    )
+            } else {
+                assert_eq!(request.method(), &Method::Head);
+                assert!(range.is_none());
+                Response::from_data(object.to_vec())
+            };
+            request
+                .respond(
                     reply
                         .with_header(Header::from_bytes("ETag", "\"fixture\"").unwrap())
                         .with_header(
@@ -723,16 +768,93 @@ mod tests {
                         ),
                 )
                 .unwrap();
-            }
+        }
+    }
+
+    /// With a HEAD the sequence is HEAD, trailer, magic, footer, two vectors.
+    /// Without one (spec 23 §5) it is the same minus the HEAD: the trailer's
+    /// range stands in for it.
+    #[test]
+    fn enrolled_reader_fetches_only_selected_puffin_ranges() {
+        use std::time::Duration;
+
+        for skip_file_head in [false, true] {
+            let fixture = EnrolledFixture::new();
+            let (size, footer_start, trailer_start) = (
+                fixture.size(),
+                fixture.footer_start,
+                fixture.trailer_start(),
+            );
+            let server = fixture.server.clone();
+            let bytes = fixture.bytes.clone();
+            let responder = std::thread::spawn(move || {
+                let mut expected = vec![
+                    Some(trailer_start..size),
+                    Some(0..4),
+                    Some(footer_start..trailer_start),
+                    Some(48..92),
+                    Some(92..136),
+                ];
+                if !skip_file_head {
+                    expected.insert(0, None);
+                }
+                for expected in expected {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(4))
+                        .unwrap()
+                        .unwrap();
+                    EnrolledFixture::respond(request, expected, &bytes);
+                }
+                assert!(server
+                    .recv_timeout(Duration::from_millis(100))
+                    .unwrap()
+                    .is_none());
+            });
+            let reader =
+                PuffinDvReader::open(fixture.io.clone(), KEY.into(), size as u64, skip_file_head)
+                    .unwrap();
+            assert_eq!(
+                reader.read_dv(TRINO_TARGET, 48, 44, 2).unwrap(),
+                [2, 4].into()
+            );
+            assert_eq!(
+                reader.read_dv(OTHER_TARGET, 92, 44, 2).unwrap(),
+                [2, 4].into()
+            );
+            responder.join().unwrap();
+        }
+    }
+
+    /// Without a HEAD the declared size is checked against the length the
+    /// trailer's own response names. A different length is the manifest
+    /// error, after that one request and before any other.
+    #[test]
+    fn trailer_range_supplies_the_declared_size_check_without_a_head() {
+        use std::time::Duration;
+
+        let fixture = EnrolledFixture::new();
+        let size = fixture.size();
+        let server = fixture.server.clone();
+        let bytes = fixture.bytes.clone();
+        let responder = std::thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            // the trailer where the manifest misplaces it: past the object
+            let misplaced = size + 1 - FOOTER_TRAILER_BYTES as usize;
+            EnrolledFixture::respond(request, Some(misplaced..size + 1), &bytes);
+            assert!(server
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none());
         });
-        let reader = PuffinDvReader::open(io, KEY.into(), size as u64).unwrap();
-        assert_eq!(
-            reader.read_dv(TRINO_TARGET, 48, 44, 2).unwrap(),
-            [2, 4].into()
-        );
-        assert_eq!(
-            reader.read_dv(OTHER_TARGET, 92, 44, 2).unwrap(),
-            [2, 4].into()
+        let error = PuffinDvReader::open(fixture.io.clone(), KEY.into(), size as u64 + 1, true)
+            .err()
+            .expect("a declared size that differs from the object is refused");
+        assert!(
+            matches!(&error, StorageError::Decode(message) if message.contains("differs from the manifest")),
+            "{error}"
         );
         responder.join().unwrap();
     }

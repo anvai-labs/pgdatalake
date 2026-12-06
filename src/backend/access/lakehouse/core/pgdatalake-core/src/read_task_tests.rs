@@ -36,6 +36,7 @@ const LATER: &str = "later.parquet";
 const LOOKAHEAD: &str = "lookahead.parquet";
 const LAST: &str = "last.parquet";
 const DELETE: &str = "equality.parquet";
+const POSITION: &str = "position.parquet";
 const CATALOG: &str = "/v1/site/namespaces/ns/tables/events";
 const BYTE_BUDGET: usize = 1 << 20;
 
@@ -577,8 +578,11 @@ fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> Visible
     tile.open(token).unwrap()
 }
 
-#[test]
-fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
+/// One file-open wave over the lookahead fixture. Each file ahead is read
+/// with its two footer ranges and, unless the manifest's length is trusted
+/// (spec 23 §5), one HEAD before them. The rows are the same either way.
+fn check_file_open_wave(skip_file_head: bool) {
+    let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
     let first = stream.next_batch().unwrap().unwrap();
@@ -598,13 +602,20 @@ fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
             [Some(99), Some(20), None]
         );
         if stream.file_open_stats().lookahead_reused == 0 {
+            // the demanded file has read its data range by now; the two
+            // ahead have only their footer ranges
             let staged = fixture.requests();
-            for name in [LOOKAHEAD, LAST] {
+            for name in [LATER, LOOKAHEAD, LAST] {
                 let requests: Vec<_> = staged.iter().filter(|r| r.name == name).collect();
                 assert_eq!(
                     requests.iter().filter(|r| r.method == Method::Head).count(),
-                    1
+                    usize::from(!skip_file_head),
+                    "{name}: {} requests",
+                    requests.len()
                 );
+            }
+            for name in [LOOKAHEAD, LAST] {
+                let requests: Vec<_> = staged.iter().filter(|r| r.name == name).collect();
                 assert_eq!(requests.iter().filter(|r| r.range.is_some()).count(), 2);
             }
         }
@@ -616,6 +627,23 @@ fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
     assert_eq!(stats.lookahead_started, 2);
     assert_eq!(stats.lookahead_reused, 2);
     assert_eq!(stats.lookahead_buffered, 0);
+    let heads = fixture
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Head)
+        .count();
+    // four data files, one HEAD each, or none at all
+    assert_eq!(heads, if skip_file_head { 0 } else { 4 });
+}
+
+/// One wave at a time: footers are admitted from a pool the process shares,
+/// so a concurrent wave would starve this one.
+#[test]
+fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
+    check_file_open_wave(false);
+    // spec 23 §5: a wave that trusts the manifest's lengths opens every
+    // file with its two footer ranges and no HEAD, and reuses the footers
+    check_file_open_wave(true);
 }
 
 #[test]
@@ -653,6 +681,278 @@ fn file_open_wave_defers_denial_and_releases_cancelled_lookahead() {
     let after = stream.file_open_stats();
     assert!(stream.next_batch().is_err());
     assert_eq!(after, stream.file_open_stats());
+}
+
+/// The requests one object received after `from`.
+fn object_requests(fixture: &SignedFixture, from: usize, name: &'static str) -> Vec<SignedRequest> {
+    fixture.requests()[from..]
+        .iter()
+        .filter(|request| request.name == name)
+        .cloned()
+        .collect()
+}
+
+/// The two ranges of a Parquet footer at the end of `bytes`: the tail, then
+/// the metadata it names.
+fn footer_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let metadata_len =
+        u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+    let file_len = bytes.len();
+    vec![
+        (file_len - 8, file_len - 1),
+        (file_len - 8 - metadata_len as usize, file_len - 9),
+    ]
+}
+
+fn scores(rows: &mut crate::parquet::ParquetRows) -> Vec<i64> {
+    let mut seen = Vec::new();
+    while rows.next().unwrap() {
+        match rows.value(0) {
+            crate::parquet::CellValue::Int64(value) => seen.push(value),
+            other => panic!("score is {other:?}"),
+        }
+    }
+    seen
+}
+
+/// The fixture with the first data file's manifest size changed by `delta`.
+fn misdeclared_objects(delta: i64) -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(Some(7));
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    entries[0].data_file.file_size_in_bytes += delta;
+    let bytes = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].manifest_length = bytes.len() as i64;
+    objects.insert("data.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    objects
+}
+
+/// Spec 23 §5: a data file whose length the manifest declares opens with
+/// exactly its two footer ranges and no HEAD, and reads the same rows. With
+/// the setting off the same open sends the HEAD first.
+#[test]
+fn declared_length_open_sends_no_head_and_exactly_two_ranges() {
+    for skip_file_head in [false, true] {
+        let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
+        let objects = fixture_objects(Some(7));
+        let expected = footer_ranges(&objects[FIRST]);
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare().unwrap();
+        let before = fixture.requests().len();
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        let opened = object_requests(&fixture, before, FIRST);
+        assert_eq!(
+            opened.iter().filter(|r| r.method == Method::Head).count(),
+            usize::from(!skip_file_head)
+        );
+        assert_eq!(
+            opened.iter().filter_map(|r| r.range).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(scores(&mut rows), [20, 20]);
+        let heads = object_requests(&fixture, before, FIRST)
+            .iter()
+            .filter(|r| r.method == Method::Head)
+            .count();
+        assert_eq!(heads, usize::from(!skip_file_head));
+    }
+}
+
+/// Spec 23 §5: a declared length that differs from the object, shorter or
+/// longer, is the manifest error. It is raised by the open, before there is
+/// a row reader, after the one range that revealed it, and no HEAD follows.
+/// The same manifest reads normally with the setting off.
+#[test]
+fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
+    for delta in [-1, 1] {
+        let objects = misdeclared_objects(delta);
+        let file_len = objects[FIRST].len();
+        let tail_start = (file_len as i64 + delta - 8) as usize;
+
+        let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare().unwrap();
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        assert_eq!(
+            scores(&mut rows),
+            [20, 20],
+            "the setting off ignores the size"
+        );
+
+        let _forced = crate::read_parallel::test_skip_file_head(true);
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare().unwrap();
+        let before = fixture.requests().len();
+        let result = prepared.open_task(0, &["score"], ReadTaskOptions::default());
+        let Err(TaskOpenError::Storage(StorageError::Decode(message))) = &result else {
+            panic!("a declared length {delta} bytes off must be refused: {result:?}")
+        };
+        assert!(
+            message.contains(&format!(
+                "object size {file_len} differs from the manifest's {}",
+                file_len as i64 + delta
+            )),
+            "{message}"
+        );
+        let asked = object_requests(&fixture, before, FIRST);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].method, Method::Get);
+        // clipped to the object when the manifest overstates it
+        let tail_end = (file_len as i64 + delta - 1).clamp(0, file_len as i64 - 1) as usize;
+        assert_eq!(asked[0].range, Some((tail_start, tail_end)));
+    }
+}
+
+/// The lookahead fixture with the last file's manifest size one byte past
+/// the object.
+fn overstated_last_objects() -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = lookahead_objects();
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    entries[3].data_file.file_size_in_bytes += 1;
+    let bytes = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].manifest_length = bytes.len() as i64;
+    objects.insert("data.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    objects
+}
+
+/// Spec 23 §5, for a file a wave has read ahead into: the wave keeps no
+/// failed footer, and the open that file then gets reads its tail once more
+/// and raises the manifest error. The file costs two ranged GETs and no
+/// HEAD, no row of it is returned, and the files before it returned theirs.
+#[test]
+fn a_wave_leaves_a_mismatched_file_to_the_open_that_raises() {
+    let _forced = crate::read_parallel::test_skip_file_head(true);
+    let fixture = SignedFixture::new(overstated_last_objects(), ProviderResponse::Available);
+    let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
+    let first = stream.next_batch().unwrap().unwrap();
+    assert_eq!(long_column(first.record_batch(), 0).values(), &[20, 20]);
+    drop(first);
+    for _ in 0..2 {
+        let batch = stream.next_batch().unwrap().unwrap();
+        assert_eq!(
+            long_column(batch.record_batch(), 0)
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(99), Some(20), None]
+        );
+    }
+    let result = stream.next_batch();
+    assert!(
+        matches!(
+            &result,
+            Err(VisibleReadError::Storage(StorageError::Decode(message)))
+                if message.contains("differs from the manifest")
+        ),
+        "{result:?}"
+    );
+    let stats = stream.file_open_stats();
+    let asked = object_requests(&fixture, 0, LAST);
+    // Footer slots are a pool the process shares: when another test holds
+    // them the wave cannot read ahead into the last file. It was read ahead
+    // when it was started and then deferred with its error.
+    let read_ahead = stats.lookahead_started == 2;
+    assert_eq!(stats.lookahead_deferred, u64::from(read_ahead));
+    assert_eq!(asked.len(), 1 + usize::from(read_ahead), "{asked:?}");
+    assert!(asked
+        .iter()
+        .all(|r| r.method == Method::Get && r.range.is_some()));
+    // the wave's read and the open's read asked for the same tail
+    assert!(asked.windows(2).all(|pair| pair[0].range == pair[1].range));
+}
+
+/// Spec 23 §5: the setting is read once, when the scan's plan is prepared.
+/// A plan prepared with it on opens its data file without a HEAD after the
+/// setting has been turned off; a plan prepared with it off still sends
+/// one after the setting has been turned on. The rows are the same.
+#[test]
+fn a_scan_keeps_the_setting_its_plan_was_prepared_with() {
+    let fixture = SignedFixture::ordinary();
+    let (prepared_on, prepared_off) = {
+        let _on = crate::read_parallel::test_skip_file_head(true);
+        let prepared_on = fixture.plan(None).prepare().unwrap();
+        let _off = crate::read_parallel::test_skip_file_head(false);
+        let prepared_off = fixture.plan(None).prepare().unwrap();
+        (prepared_on, prepared_off)
+    };
+    for (prepared, skip_file_head, heads) in [(prepared_on, true, 0), (prepared_off, false, 1)] {
+        // the setting now says the opposite of what the plan was prepared with
+        let _flipped = crate::read_parallel::test_skip_file_head(!skip_file_head);
+        let before = fixture.requests().len();
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        // the open alone: its two footer ranges, and a HEAD or none
+        let opened = object_requests(&fixture, before, FIRST);
+        assert_eq!(
+            opened.iter().filter(|r| r.method == Method::Head).count(),
+            heads,
+            "prepared with skip_file_head={skip_file_head}: {opened:?}"
+        );
+        assert_eq!(opened.iter().filter(|r| r.range.is_some()).count(), 2);
+        assert_eq!(scores(&mut rows), [20, 20]);
+    }
+}
+
+/// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
+/// position-delete and equality-delete files are read whole, one GET each,
+/// under either setting; a declared length removes the data file's HEAD.
+#[test]
+fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
+    let position = parquet(vec![
+        (
+            "file_path",
+            Some(2_147_483_546),
+            Arc::new(StringArray::from(vec![format!("{ROOT}/{FIRST}")])),
+        ),
+        (
+            "pos",
+            Some(2_147_483_545),
+            Arc::new(Int64Array::from(vec![0])),
+        ),
+    ]);
+    for skip_file_head in [false, true] {
+        let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
+        let mut objects = fixture_objects(Some(7));
+        objects.insert(POSITION, position.clone());
+        let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
+        let mut delete = entries[0].clone();
+        delete.data_file.file_path = format!("{ROOT}/{POSITION}");
+        delete.data_file.content = DataContent::PositionDeletes;
+        delete.data_file.file_size_in_bytes = position.len() as i64;
+        delete.data_file.equality_ids = None;
+        entries.push(delete);
+        let bytes = build_manifest_bytes_entries(&entries).unwrap();
+        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+        list[1].manifest_length = bytes.len() as i64;
+        list[1].added_files_count = Some(2);
+        objects.insert("deletes.avro", bytes);
+        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare().unwrap();
+        let logged = fixture.requests();
+        for name in [DELETE, POSITION] {
+            let requests: Vec<_> = logged.iter().filter(|r| r.name == name).collect();
+            assert_eq!(requests.len(), 1, "{name}: {requests:?}");
+            assert_eq!(requests[0].method, Method::Get);
+            assert_eq!(requests[0].range, None);
+        }
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        assert_eq!(scores(&mut rows), [20, 20]);
+        let heads = object_requests(&fixture, 0, FIRST)
+            .iter()
+            .filter(|r| r.method == Method::Head)
+            .count();
+        assert_eq!(heads, usize::from(!skip_file_head));
+    }
 }
 
 fn fixture_credentials() -> StorageCredentials {

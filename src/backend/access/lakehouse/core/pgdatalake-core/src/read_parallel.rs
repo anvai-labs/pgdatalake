@@ -1,7 +1,8 @@
-//! Bounded Parquet file-open waves over a cursor's already-admitted inventory.
+//! Bounded Parquet file-open waves over a cursor's already-admitted inventory,
+//! and the footer read every Parquet open shares.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,19 +10,67 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use parquet::file::{metadata::FooterTail, FOOTER_SIZE};
 
 use crate::read_profile::{self, ParquetRangePath};
-use crate::storage::{StorageError, StorageIo};
+use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 
 pub const PG_DATALAKE_FILE_OPEN_MAX: usize = 32;
 const MAX_FOOTER_BYTES: usize = 256 * 1024;
 const LOOKAHEAD_TIMEOUT: Duration = Duration::from_millis(150);
 const LOOKAHEAD_GRACE: Duration = Duration::from_millis(25);
 
+/// Whether a scan trusts the manifest's `file_size_in_bytes` (spec 23 §5):
+/// its Parquet opens then send no HEAD. Set by `lakehouse.skip_file_head`
+/// and read once, when a scan's plan is prepared.
+static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_skip_file_head(enabled: bool) {
+    SKIP_FILE_HEAD.store(enabled, Relaxed);
+}
+
+pub(crate) fn skip_file_head() -> bool {
+    forced_skip_file_head().unwrap_or_else(|| SKIP_FILE_HEAD.load(Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SKIP_FILE_HEAD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests share one process and run in parallel, so a test forces the setting
+/// on its own thread and never writes the process-wide value.
+#[cfg(test)]
+pub(crate) fn test_skip_file_head(enabled: bool) -> SkipFileHeadOverride {
+    let previous = TEST_SKIP_FILE_HEAD.with(|forced| forced.replace(Some(enabled)));
+    SkipFileHeadOverride(previous)
+}
+
+/// Restores the forcing that `test_skip_file_head` replaced.
+#[cfg(test)]
+pub(crate) struct SkipFileHeadOverride(Option<bool>);
+
+#[cfg(test)]
+impl Drop for SkipFileHeadOverride {
+    fn drop(&mut self) {
+        TEST_SKIP_FILE_HEAD.with(|forced| forced.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn forced_skip_file_head() -> Option<bool> {
+    TEST_SKIP_FILE_HEAD.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn forced_skip_file_head() -> Option<bool> {
+    None
+}
+
 // Retained encoded metadata and in-flight reservations share one process
 // limit. A cursor never waits for a lease held by another cursor.
 static FOOTER_SLOTS: AtomicUsize = AtomicUsize::new(0);
 const BASE_PROCESS_FOOTER_SLOTS: usize = 8;
 
-struct FooterSlot;
+pub(crate) struct FooterSlot;
 
 impl FooterSlot {
     fn claim(wave_width: usize) -> Option<Self> {
@@ -40,12 +89,20 @@ impl Drop for FooterSlot {
     }
 }
 
+/// One Parquet footer: the length its object was read at and the bytes the
+/// metadata parser consumes, the metadata followed by the tail.
+#[derive(Clone)]
+pub(crate) struct ParquetFooter {
+    pub(crate) file_len: u64,
+    pub(crate) bytes: Bytes,
+}
+
+/// The footer of one file a wave read ahead, with the handle that read it.
 pub(crate) struct PreparedFooter {
     pub(crate) io: StorageIo,
     pub(crate) key: String,
-    pub(crate) file_len: u64,
-    pub(crate) bytes: Bytes,
-    _slot: FooterSlot,
+    pub(crate) footer: ParquetFooter,
+    pub(crate) slot: FooterSlot,
 }
 
 /// File-open observations for one cursor, including work done on rescans.
@@ -197,46 +254,451 @@ async fn load_footer(
     io: StorageIo,
     key: String,
 ) -> Result<Option<PreparedFooter>, StorageError> {
-    let file_len = io.stat_len_async(&key).await?;
-    let Some(tail_offset) = file_len.checked_sub(FOOTER_SIZE as u64) else {
-        return Ok(None);
+    // These ranges use a fresh authorized handle. They are kept by the
+    // cursor for its own opener and never inserted into the block cache.
+    let footer = read_footer(
+        &io,
+        &key,
+        io.declared_len(),
+        Some(MAX_FOOTER_BYTES as u64),
+        FooterFetch::Direct,
+    )
+    .await?;
+    Ok(footer.map(|footer| PreparedFooter {
+        io,
+        key,
+        footer,
+        slot,
+    }))
+}
+
+/// How a footer's ranges reach the store.
+#[derive(Clone, Copy)]
+pub(crate) enum FooterFetch<'a> {
+    /// Through the handle and never the block cache: a wave keeps what it
+    /// reads for its own opener.
+    Direct,
+    /// Through the block cache, as the builder's own footer reads are, so a
+    /// statement that opens the file again is served what it already read.
+    Cached(&'a crate::cache::BlockCache),
+}
+
+/// Read the Parquet footer of `key`.
+///
+/// The object's length is the manifest's `declared_len` (spec 23 §5) or,
+/// without one, a HEAD's. With a declared length the tail is read at once
+/// and every response the store gives must name that length: a different
+/// object size is an error that names the manifest, and no HEAD follows. A
+/// range the cache served made no request, so there is nothing to check.
+///
+/// `Ok(None)` leaves the footer to the demanding open: the object carries
+/// no footer this reader opens, or the metadata exceeds `max_metadata_len`.
+pub(crate) async fn read_footer(
+    io: &StorageIo,
+    key: &str,
+    declared_len: Option<u64>,
+    max_metadata_len: Option<u64>,
+    fetch: FooterFetch<'_>,
+) -> Result<Option<ParquetFooter>, StorageError> {
+    let range = move |start: u64, len: u64| async move {
+        match fetch {
+            FooterFetch::Direct => io
+                .get_range_with_meta_async(key, start, len)
+                .await
+                .map(|(bytes, meta)| (bytes, Some(meta))),
+            FooterFetch::Cached(cache) => {
+                cache
+                    .get_range_with_meta_async(io, "", key, start, len)
+                    .await
+            }
+        }
     };
-    let tail = footer_range(&io, &key, tail_offset, FOOTER_SIZE as u64).await?;
+    let tail_len = FOOTER_SIZE as u64;
+    let (file_len, tail) = if let Some(len) = declared_len {
+        let tail_offset = len.checked_sub(tail_len).ok_or_else(|| {
+            StorageError::Decode(format!(
+                "parquet: manifest length {len} for {key} is shorter than a footer"
+            ))
+        })?;
+        let (tail, object) = range(tail_offset, tail_len).await?;
+        let tail = confirm_len(tail, object, Some(len), key)?;
+        (len, footer_range(tail, tail_len)?)
+    } else {
+        let file_len = io.stat_len_async(key).await?;
+        let Some(tail_offset) = file_len.checked_sub(tail_len) else {
+            return Ok(None);
+        };
+        let (tail, _) = range(tail_offset, tail_len).await?;
+        (file_len, footer_range(tail, tail_len)?)
+    };
+    let tail_offset = file_len - tail_len;
     let Ok(header) = FooterTail::try_from(tail.as_slice()) else {
         return Ok(None);
     };
     let metadata_len = header.metadata_length();
-    if metadata_len == 0 || metadata_len > MAX_FOOTER_BYTES || header.is_encrypted_footer() {
+    if metadata_len == 0
+        || header.is_encrypted_footer()
+        || max_metadata_len.is_some_and(|max| metadata_len as u64 > max)
+    {
         return Ok(None);
     }
     let Some(offset) = tail_offset.checked_sub(metadata_len as u64) else {
         return Ok(None);
     };
-    let metadata = footer_range(&io, &key, offset, metadata_len as u64).await?;
+    let (metadata, object) = range(offset, metadata_len as u64).await?;
+    let metadata = footer_range(
+        confirm_len(metadata, object, declared_len, key)?,
+        metadata_len as u64,
+    )?;
     let mut footer = Vec::with_capacity(metadata_len + FOOTER_SIZE);
     footer.extend_from_slice(&metadata);
     footer.extend_from_slice(&tail);
-    Ok(Some(PreparedFooter {
-        io,
-        key,
+    Ok(Some(ParquetFooter {
         file_len,
         bytes: Bytes::from(footer),
-        _slot: slot,
     }))
 }
 
-async fn footer_range(
-    io: &StorageIo,
+/// A range the store answered must name the declared length when there is
+/// one (spec 23 §5): a different object size names the manifest. A range no
+/// store answered passes as it is.
+fn confirm_len(
+    bytes: Vec<u8>,
+    object: Option<ObjectMetadata>,
+    declared_len: Option<u64>,
     key: &str,
-    start: u64,
-    len: u64,
 ) -> Result<Vec<u8>, StorageError> {
-    // These ranges use a fresh authorized handle. They are kept by the
-    // cursor for its own opener and never inserted into the block cache.
-    let bytes = io.get_range_async(key, start, len).await?;
+    if let (Some(len), Some(object)) = (declared_len, object) {
+        if object.size != len {
+            return Err(StorageError::Decode(format!(
+                "parquet: object size {} differs from the manifest's {len} ({key})",
+                object.size
+            )));
+        }
+    }
+    Ok(bytes)
+}
+
+/// A footer range as the store delivered it must be the range that was
+/// asked for.
+fn footer_range(bytes: Vec<u8>, len: u64) -> Result<Vec<u8>, StorageError> {
     if bytes.len() as u64 != len {
         return Err(StorageError::Decode("short Parquet object range".into()));
     }
     read_profile::add_parquet_range(ParquetRangePath::Footer, len);
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::BlockCache;
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::record_batch::RecordBatch;
+    use object_store::local::LocalFileSystem;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// A `file://` store that counts its HEADs. In `object_store` 0.14 a
+    /// HEAD is `get_opts` asking for the headers only.
+    #[derive(Debug)]
+    struct HeadCounting(LocalFileSystem, Arc<AtomicU64>);
+
+    impl std::fmt::Display for HeadCounting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HeadCounting({})", self.0)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HeadCounting {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.0.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if options.head {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.0.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.0.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    struct LocalParquet {
+        _dir: tempfile::TempDir,
+        io: StorageIo,
+        heads: Arc<AtomicU64>,
+        len: u64,
+    }
+
+    fn parquet_bytes(rows: usize) -> Vec<u8> {
+        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    /// One Parquet object under a `file://` root whose HEADs are counted.
+    fn local_parquet(rows: usize) -> LocalParquet {
+        let bytes = parquet_bytes(rows);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data.parquet"), &bytes).unwrap();
+        let heads = Arc::new(AtomicU64::new(0));
+        let store = HeadCounting(
+            LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            heads.clone(),
+        );
+        let io = StorageIo::test_handle(Box::new(store), "test-declared");
+        LocalParquet {
+            _dir: dir,
+            io,
+            heads,
+            len: bytes.len() as u64,
+        }
+    }
+
+    fn rows_of(footer: &ParquetFooter) -> i64 {
+        let mut reader = parquet::file::metadata::ParquetMetaDataReader::new();
+        reader
+            .try_parse_sized(&footer.bytes, footer.file_len)
+            .unwrap();
+        reader.finish().unwrap().file_metadata().num_rows()
+    }
+
+    /// Spec 23 §5 on a `file://` store: a declared length opens the footer
+    /// with its two ranges and no HEAD, through the cache or around it, and a
+    /// range the cache serves brings no second request. Without a declared
+    /// length the HEAD is sent. A declared length that is not the object's is
+    /// refused after the one range that revealed it.
+    #[test]
+    fn declared_footer_read_sends_no_head_on_a_file_store() {
+        let file = local_parquet(64);
+        let cache = Box::leak(Box::new(BlockCache::new(1 << 20)));
+        let io = file.io.clone().with_declared_len(file.len);
+        for fetch in [
+            FooterFetch::Cached(cache),
+            FooterFetch::Direct,
+            FooterFetch::Cached(cache),
+        ] {
+            let footer = file
+                .io
+                .read(read_footer(
+                    &io,
+                    "data.parquet",
+                    Some(file.len),
+                    None,
+                    fetch,
+                ))
+                .unwrap()
+                .expect("a Parquet footer");
+            assert_eq!(footer.file_len, file.len);
+            assert_eq!(rows_of(&footer), 64);
+        }
+        // two misses for the cached open, then two hits for its repeat
+        assert_eq!(cache.counters(), (2, 2));
+        assert_eq!(file.heads.load(Ordering::Relaxed), 0);
+
+        let plain = file.io.clone();
+        let footer = file
+            .io
+            .read(read_footer(
+                &plain,
+                "data.parquet",
+                None,
+                None,
+                FooterFetch::Direct,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(footer.file_len, file.len);
+        assert_eq!(file.heads.load(Ordering::Relaxed), 1);
+
+        for (declared, message) in [
+            (file.len - 1, "differs from the manifest"),
+            (file.len + 1, "differs from the manifest"),
+            (4, "shorter than a footer"),
+        ] {
+            let io = file.io.clone().with_declared_len(declared);
+            let error = file
+                .io
+                .read(read_footer(
+                    &io,
+                    "data.parquet",
+                    Some(declared),
+                    None,
+                    FooterFetch::Direct,
+                ))
+                .err()
+                .expect("a wrong declared length is refused");
+            assert!(
+                matches!(&error, StorageError::Decode(reason) if reason.contains(message)),
+                "{declared}: {error}"
+            );
+        }
+        assert_eq!(
+            file.heads.load(Ordering::Relaxed),
+            1,
+            "no HEAD follows a refusal"
+        );
+    }
+
+    /// Spec 23 §5: every response the store gives must name the declared
+    /// length, the metadata range's too. A tail that names it and a
+    /// metadata range that names another length is the manifest error,
+    /// on the second response.
+    #[test]
+    fn a_metadata_response_naming_another_length_is_the_manifest_error() {
+        use crate::storage::{Location, S3Options};
+        use std::time::Duration;
+        use tiny_http::{Header, Method, Response, Server};
+
+        let object = parquet_bytes(64);
+        let len = object.len() as u64;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let io = StorageIo::open_bound_s3(
+            &Location::S3 {
+                bucket: "fixture".into(),
+                key: "data.parquet".into(),
+            },
+            &S3Options {
+                endpoint: Some(format!("http://{}", server.server_addr())),
+                region: Some("us-east-1".into()),
+                access_key_id: Some("test-key".into()),
+                secret_access_key: Some("test-secret".into()),
+                path_style: true,
+            },
+        )
+        .unwrap();
+        let responder = std::thread::spawn(move || {
+            // the tail names the object's true length, the metadata another
+            for named in [len, len + 5] {
+                let request = server
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &Method::Get);
+                let range = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Range"))
+                    .unwrap()
+                    .value
+                    .as_str()
+                    .strip_prefix("bytes=")
+                    .unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let (start, end) = (
+                    start.parse::<usize>().unwrap(),
+                    end.parse::<usize>().unwrap(),
+                );
+                assert!(end < object.len());
+                let mut reply =
+                    Response::from_data(object[start..=end].to_vec()).with_status_code(206);
+                reply.add_header(
+                    Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{named}"))
+                        .unwrap(),
+                );
+                reply.add_header(Header::from_bytes("ETag", "\"fixture\"").unwrap());
+                reply.add_header(
+                    Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT").unwrap(),
+                );
+                request.respond(reply).unwrap();
+            }
+            assert!(server
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none());
+        });
+        let io = io.with_declared_len(len);
+        let result = io.read(read_footer(
+            &io,
+            "data.parquet",
+            Some(len),
+            None,
+            FooterFetch::Direct,
+        ));
+        let error = result.err().expect("a second length is refused");
+        assert!(
+            matches!(&error, StorageError::Decode(message) if message == &format!(
+                "parquet: object size {} differs from the manifest's {len} (data.parquet)",
+                len + 5
+            )),
+            "{error}"
+        );
+        responder.join().unwrap();
+    }
+
+    /// A wave's own read caps the metadata it retains; a demanded open has
+    /// no cap, as the builder's footer read had none.
+    #[test]
+    fn footer_read_caps_metadata_only_when_asked() {
+        let file = local_parquet(64);
+        let io = file.io.clone().with_declared_len(file.len);
+        let footer = file
+            .io
+            .read(read_footer(
+                &io,
+                "data.parquet",
+                Some(file.len),
+                Some(16),
+                FooterFetch::Direct,
+            ))
+            .unwrap();
+        assert!(footer.is_none());
+        assert_eq!(file.heads.load(Ordering::Relaxed), 0);
+    }
 }

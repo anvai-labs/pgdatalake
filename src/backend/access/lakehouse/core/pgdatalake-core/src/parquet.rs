@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
+use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
@@ -1344,6 +1345,27 @@ impl ParquetRows {
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
+        use crate::read_parallel::PreparedFooter;
+
+        let PreparedFooter {
+            io,
+            key,
+            footer,
+            slot,
+        } = footer;
+        let ranged = RangedReader::new(&io, crate::cache::global(), &key, footer.file_len);
+        let metadata = Self::parse_footer(&footer, binding)?;
+        // The slot guards the retained footer bytes: released once parsed.
+        drop(footer);
+        drop(slot);
+        Self::open_with_metadata(ranged, metadata, projection, deletes, predicate, binding)
+    }
+
+    /// Parse a footer already read at `footer.file_len`.
+    fn parse_footer(
+        footer: &crate::read_parallel::ParquetFooter,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<ArrowReaderMetadata, StorageError> {
         let mut reader = ParquetMetaDataReader::new();
         reader
             .try_parse_sized(&footer.bytes, footer.file_len)
@@ -1351,16 +1373,21 @@ impl ParquetRows {
         let metadata = reader
             .finish()
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        // An embedded Arrow schema is a hint, so read scoped types from the
+        // physical Parquet schema instead of accepting reinterpretations.
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), options)
-            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
-        let ranged = RangedReader::new(
-            &footer.io,
-            crate::cache::global(),
-            &footer.key,
-            footer.file_len,
-        );
-        drop(footer);
+        ArrowReaderMetadata::try_new(Arc::new(metadata), options)
+            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))
+    }
+
+    fn open_with_metadata(
+        ranged: RangedReader,
+        metadata: ArrowReaderMetadata,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<Self, StorageError> {
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
         Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
     }
@@ -1379,16 +1406,37 @@ impl ParquetRows {
         // GETs); column chunks are fetched per projected column when the
         // reader materializes — the whole-file get_bytes this used to do
         // fetched every column of every row group regardless.
-        let file_len = io.stat_len(key)?;
-        let ranged = RangedReader::new(io, cache, key, file_len);
-        // An embedded Arrow schema is a hint, so read scoped types from the
-        // physical Parquet schema instead of accepting reinterpretations.
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let builder = ranged.finish_read(
-            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
-            "parquet open",
-        )?;
-        Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
+        let Some(file_len) = io.declared_len() else {
+            let file_len = io.stat_len(key)?;
+            let ranged = RangedReader::new(io, cache, key, file_len);
+            // An embedded Arrow schema is a hint, so read scoped types from the
+            // physical Parquet schema instead of accepting reinterpretations.
+            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+            let builder = ranged.finish_read(
+                ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
+                "parquet open",
+            )?;
+            return Self::open_projected(ranged, builder, projection, deletes, predicate, binding);
+        };
+        // The manifest declares the length (spec 23 §5): no HEAD. The footer
+        // ranges take the cache the builder's own reads would have, so a
+        // statement that opens the file again is served what it already read.
+        let footer = io
+            .read(read_footer(
+                io,
+                key,
+                Some(file_len),
+                None,
+                FooterFetch::Cached(cache),
+            ))?
+            .ok_or_else(|| {
+                StorageError::Decode(format!(
+                    "parquet open: {key} has no Parquet footer at the manifest's length"
+                ))
+            })?;
+        let ranged = RangedReader::new(io, cache, key, footer.file_len);
+        let metadata = Self::parse_footer(&footer, binding)?;
+        Self::open_with_metadata(ranged, metadata, projection, deletes, predicate, binding)
     }
 
     fn open_projected(

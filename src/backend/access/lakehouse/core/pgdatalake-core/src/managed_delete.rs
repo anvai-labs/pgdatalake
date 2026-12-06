@@ -180,7 +180,8 @@ pub(crate) fn prepare_from_plan(
             }
         }
         let (io, key) = open_object(puffin_file)?;
-        let reader = PuffinDvReader::open(io, key, old.file_size)?;
+        // Not a scan: the prior vector is opened with its HEAD, as before.
+        let reader = PuffinDvReader::open(io, key, old.file_size, false)?;
         let mut positions = reader.read_dv(old.target, old.offset, old.length, old.cardinality)?;
         if positions
             .max()

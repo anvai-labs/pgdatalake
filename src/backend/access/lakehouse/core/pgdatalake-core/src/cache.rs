@@ -2,7 +2,7 @@
 //! Network entries belong to one open storage handle and its clones. A
 //! new handle establishes access with the provider. Eviction is capacity-based.
 
-use crate::storage::{StorageError, StorageIo};
+use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -131,6 +131,32 @@ impl BlockCache {
         }
         let bytes = io.get_range_async(key, offset, len).await?;
         Ok(self.fill_read(sk, bytes))
+    }
+
+    /// `get_range_async` for a reader that also takes what the store said
+    /// about the whole object (spec 23 §5). A hit made no request, so it
+    /// carries no metadata: this handle's own earlier miss fetched the entry
+    /// and saw that response.
+    pub(crate) async fn get_range_with_meta_async(
+        &self,
+        io: &StorageIo,
+        scope: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Vec<u8>, Option<ObjectMetadata>), StorageError> {
+        if !enabled() {
+            return io
+                .get_range_with_meta_async(key, offset, len)
+                .await
+                .map(|(bytes, meta)| (bytes, Some(meta)));
+        }
+        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok((bytes, None));
+        }
+        let (bytes, meta) = io.get_range_with_meta_async(key, offset, len).await?;
+        Ok((self.fill_read(sk, bytes), Some(meta)))
     }
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —

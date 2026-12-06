@@ -63,3 +63,12 @@ RESET lakehouse.reuse_scope;
 SHOW lakehouse.reuse_scope;
 
 SET lakehouse.reuse_scope = 'bogus';
+
+-- manifest-length open (spec 23 §5): off unless the session opts in
+SHOW lakehouse.skip_file_head;
+SET lakehouse.skip_file_head = on;
+SHOW lakehouse.skip_file_head;
+SET lakehouse.skip_file_head = off;
+SHOW lakehouse.skip_file_head;
+RESET lakehouse.skip_file_head;
+SHOW lakehouse.skip_file_head;
