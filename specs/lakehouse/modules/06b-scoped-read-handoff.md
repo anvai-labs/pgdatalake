@@ -181,7 +181,8 @@ What stays per open, whichever handle serves it:
   own `ReadInterrupt` or `ReadCancellation` to its own clone, so one open's
   token never reaches another open of the same scan, and a cancelled read
   leaves a sibling read of the same scan alone;
-- the length probe: every file open still sends its HEAD;
+- the length probe: every file open still sends its HEAD, unless the
+  manifest-length open is on (spec 23 §5);
 - the read window, coalescing and parallel-range settings, which each open
   sets on its own clone.
 
@@ -197,8 +198,15 @@ object the same scan already read, which is what the block cache does within
 any handle.
 
 What this saves is one storage client construction per file per scan, and on
-a real endpoint the handshake each new client costs. Request counts do not
-change, and neither do rows.
+a real endpoint the handshake each new client costs (with
+`lakehouse.transport_pool = on` the pool already shares clients, and only the
+construction is saved). On a single pass over the files the request counts do
+not change, and neither do rows.
+
+A file the same scan reads again, after a rescan or a rewind, is served from
+the block cache, as from any handle that read it before: with the setting on
+the later pass sends the length probe only, one request per file instead of
+five (the probe, two footer ranges and two data ranges).
 
 The evidence is the Rust tests of `read_task_tests.rs` and `read_binding.rs`:
 the signed loopback provider, which records every request, and the
@@ -212,7 +220,14 @@ shared handle. The same tests pin that a token on one open does not cancel a
 sibling open, that the meter sees every request through the shared handle,
 that the setting is taken at preparation and not at a file open, and that a
 scan prepared while a paused cursor's scope is on top follows the setting
-and shares within itself only. The
+and shares within itself only; that a cursor fetched for the first time from
+inside a later statement keeps the decision of its own start; that the route
+a sharing scan's plan takes, `ReadAuthority::Scan`, keeps the per-open checks
+(an object outside the root is refused and a raised interrupt stops an in-root
+open, neither opening a handle) and that `prepare()` inside a sharing
+statement honors the root's interrupt probe before any file is requested;
+and that a file read again by the same scan costs its length probe only, and
+five requests with the setting off. The
 managed cut reads its manifest list and manifest through the same handle (3
 handles off, 2 on). Evidence class: emulator or fixture. What this is not:
 the loopback origin is plain HTTP, so no local fixture demonstrates a

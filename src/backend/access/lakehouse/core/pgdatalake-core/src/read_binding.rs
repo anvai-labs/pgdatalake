@@ -1138,4 +1138,48 @@ mod tests {
         assert_ne!(one.scope_id, handle.scope_id);
         assert_eq!(crate::storage::test_remote_opens() - before, 3);
     }
+
+    /// Spec 23 §4, seam: the route a sharing scan's plan uses,
+    /// `ReadAuthority::Scan`, is the checked one. An object outside the root
+    /// is refused before the handle is used, and the root's interrupt, when
+    /// raised, stops an in-root open; neither opens a handle nor reads.
+    #[test]
+    fn a_scans_authority_keeps_the_per_open_checks() {
+        use crate::reuse::authority::ReadAuthority;
+
+        const ROOT: &str = "s3://warehouse/ns/events";
+        let s3 = S3Options {
+            endpoint: Some("http://127.0.0.1:9".into()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some("test".into()),
+            path_style: true,
+        };
+        let manifest = format!("{ROOT}/metadata/manifest.avro");
+        let mut root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let authority = ReadAuthority::Scan {
+            handle: root.open_handle(&manifest, &s3).unwrap(),
+        };
+        let before = crate::storage::test_remote_opens();
+        assert!(matches!(
+            authority.open(
+                "s3://warehouse/ns/other/file.parquet",
+                Some(&s3),
+                Some(&root)
+            ),
+            Err(StorageError::ReadDenied(_))
+        ));
+        let token = ReadCancellation::default();
+        token.cancel();
+        root.interrupt = Some(ReadInterrupt::Token(token));
+        assert!(matches!(
+            authority.open(&manifest, Some(&s3), Some(&root)),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(
+            crate::storage::test_remote_opens() - before,
+            0,
+            "a refused open opens nothing"
+        );
+    }
 }

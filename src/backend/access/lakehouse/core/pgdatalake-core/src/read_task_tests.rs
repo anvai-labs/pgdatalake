@@ -1041,6 +1041,109 @@ fn scoped_prepare_preserves_postgresql_interrupt_probe() {
     assert_eq!(error.1, StorageError::ReadInterrupted.to_string());
 }
 
+/// Spec 23 §4, seam: inside a statement that shares, a bound scan's objects
+/// are read through clones of the scan's one handle, and every open is still
+/// checked against the root's interrupt before it reads. A raised probe stops
+/// the preparation before the delete file is requested, as it does with the
+/// setting off.
+#[test]
+fn a_sharing_scans_prepare_honors_the_interrupt_probe_through_its_one_handle() {
+    use crate::reuse::scope::{self, ReuseScope};
+    use std::cell::Cell;
+
+    thread_local! {
+        static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn pg_interrupt() -> bool {
+        INTERRUPTED.with(Cell::get)
+    }
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let fixture = SignedFixture::ordinary();
+    let plan = fixture.plan_with_interrupt(None, Some(pg_interrupt));
+    let planned = fixture.requests();
+    assert!(planned
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+
+    INTERRUPTED.with(|flag| flag.set(true));
+    let result = plan.prepare();
+    INTERRUPTED.with(|flag| flag.set(false));
+    scope::leave(1);
+    scope::set_mode(ReuseScope::Off);
+    assert_eq!(fixture.requests(), planned);
+    let error = result
+        .err()
+        .expect("the probe must stop the open through the scan's handle");
+    assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable);
+    assert_eq!(error.1, StorageError::ReadInterrupted.to_string());
+}
+
+/// Spec 23 §4, seam: a file the same scan reads again is served from the
+/// block cache. With the setting on the scan's one handle read the footer,
+/// so the second pass costs the length probe only; with it off every open
+/// has a handle of its own and reads the footer again.
+#[test]
+fn a_rescanned_file_re_reads_only_its_length_probe_through_the_scans_handle() {
+    use crate::reuse::scope::{self, ReuseScope};
+    use tiny_http::Method;
+
+    let passes = |sharing: bool| {
+        scope::set_mode(if sharing {
+            ReuseScope::Statement
+        } else {
+            ReuseScope::Off
+        });
+        scope::enter(1);
+        let fixture = SignedFixture::ordinary();
+        let read = fixture.plan(None).prepare().unwrap();
+        let first = open_and_read(&read);
+        let mark = fixture.requests().len();
+        let second = open_and_read(&read);
+        scope::leave(1);
+        scope::set_mode(ReuseScope::Off);
+        assert_eq!(second, first, "the rows do not depend on the setting");
+        fixture
+            .requests()
+            .split_off(mark)
+            .into_iter()
+            .filter(|request| request.name == FIRST)
+            .map(|request| (request.method, request.range.is_some()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        passes(false),
+        // the length probe, two footer ranges, two data ranges
+        vec![
+            (Method::Head, false),
+            (Method::Get, true),
+            (Method::Get, true),
+            (Method::Get, true),
+            (Method::Get, true)
+        ],
+        "a handle of its own reads the file again"
+    );
+    assert_eq!(
+        passes(true),
+        vec![(Method::Head, false)],
+        "the scan's handle still holds the footer: the length probe only"
+    );
+}
+
+/// Open the first task of a prepared scan and read it to the end.
+fn open_and_read(read: &PreparedReadPlan) -> Vec<crate::parquet::CellValue> {
+    let mut rows = read
+        .open_task(0, &["score"], ReadTaskOptions::default())
+        .unwrap();
+    let mut values = Vec::new();
+    while rows.next().unwrap() {
+        values.push(rows.value(0));
+    }
+    values
+}
+
 #[test]
 fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files() {
     extern "C" fn interrupted() -> bool {
