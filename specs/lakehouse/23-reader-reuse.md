@@ -304,12 +304,12 @@ its timeout and its cancellation; only its HEAD is gone.
 **The loud-mismatch rule.** A length in a response that differs from the
 manifest's is `StorageError::Decode`: "object size N differs from the
 manifest's M". The open raises it before that file yields a row, and no
-HEAD follows. The file has then received at most two requests: the range
-that revealed the mismatch, and at most one before it. That earlier request
-is the tail of a footer whose metadata response then named another length,
-or the tail a lookahead wave had already read for that file; the wave keeps
-no failed footer, so the open the file then gets reads its tail once more
-before raising. Earlier files of the same scan may have returned rows by
+HEAD follows. What the file has cost by then depends on how it was opened.
+A footer read costs up to two ranges. A file a look-ahead wave had read is
+read twice: the wave keeps no failed footer and caches nothing, so the open
+the file then gets reads its footer again before raising. The per-task open
+alone has cost the file at most two requests; with the wave before it, at
+most four. Earlier files of the same scan may have returned rows by
 then. A shorter and a longer declared length both fail this
 way (the store clips a longer one, and the `Content-Range` still names the
 true length). A declared length too short to hold a footer, or a negative
@@ -319,14 +319,15 @@ S3), before the reader has a length to compare. The deletion-vector reader
 applies the same law: its trailer's range response supplies the length the
 HEAD used to.
 
-**Which opens skip the HEAD.** Every row is pinned by a signed wire test in
-the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
-`read_parallel.rs`, `scan.rs`). The smoke, through PostgreSQL on both
-faces, establishes the data file's per-task open and the scans opened
-outside the executor. Its tables carry no deletion vector and no bound
-read, so the wave row and the deletion-vector and Parquet delete rows are
-Rust-only; the format 2 deletion-vector path and the write path's read are
-read from the code.
+**Which opens skip the HEAD.** Every row but two is pinned by a signed wire
+test in the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
+`read_parallel.rs`, `scan.rs`). The format 2 deletion-vector path and the
+last row, the COW rewrite and the write path's deletion-vector read, are
+read from the code: no test counts their requests. The smoke, through
+PostgreSQL on both faces, establishes the data file's per-task open and the
+scans opened outside the executor. Its tables carry no deletion vector and
+no bound read, so the wave row and the other deletion-vector and Parquet
+delete rows are Rust-only.
 
 | Open | Setting off | Setting on |
 |---|---|---|
@@ -441,5 +442,6 @@ observation under REPEATABLE READ.
 
 - Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
 - Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json)
+- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
+  measured on the commit of an identical patch before the branch's last rebase
 - Slice 3: pending.

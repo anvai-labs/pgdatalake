@@ -160,7 +160,8 @@ spec 23 §5) the probe is gone and the handle's first read is the footer's
 tail range, which still reaches the provider under the same credentials and
 carries its decision. A scan trusts only a length the catalog's manifest
 declares and the store's response confirms; a differing length is an error,
-no HEAD follows it, and the mismatched file has cost at most two requests.
+no HEAD follows it, and the mismatched file has cost at most two footer
+reads (spec 23 §5).
 With the reuse setting off nothing is shared.
 
 The scope serves only its statement, and only while that statement runs: it
