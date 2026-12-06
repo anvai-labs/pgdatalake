@@ -466,6 +466,8 @@ observation under REPEATABLE READ.
   an identical patch before the branch's later rebases
 - The way back to the defaults and the `default` arm's premise (§9): the
   smoke's w13 and its `default` arm, both in CI
+- The SF10 guarded q9's shape, a stand-in (§9):
+  [paired receipt](modules/fixtures/reader-reuse-q9shape-paired.json)
 
 ## 9. The defaults (2026-12-06)
 
@@ -589,3 +591,23 @@ reads it on both faces with both settings off and with the defaults. It is
 fixture class: on files that small, metadata is most of the requests, so
 what it shows is an upper bound for a table whose data ranges dominate. CI
 holds both arms to their exact shape.
+
+[Stand-in receipt](modules/fixtures/reader-reuse-q9shape-paired.json) on the
+commit that added the drill, 2026-12-06: the off arm with both settings set
+off against the defaults, 7 pairs in one backend, 10 ms emulated per
+request. Each file holds one group of ten rows, and three manifests list
+the table.
+
+| Face | Arm | Requests | Median ms (min–max) |
+|---|---|---:|---|
+| Foreign table | both settings off | 462 | 6578.6 (6509.2–6614.6) |
+| Foreign table | the defaults | 175 | 2508.1 (2404.1–2590.6) |
+| Managed table | both settings off | 462 | 6586.5 (6479.9–6640.8) |
+| Managed table | the defaults | 175 | 2519.1 (2383.7–2568.8) |
+
+On this shape the defaults remove 287 of 462 requests, 62%: the 112 HEADs,
+112 footer ranges and 56 data ranges the second scan no longer repeats, and
+one walk of seven requests. Both faces issue the same requests. The time
+saved is the emulated latency of the requests removed and is not a provider
+claim. On the SF10 q9 itself the data ranges are many more, so the share is
+smaller: its paired run remains the evidence this decision lacks.

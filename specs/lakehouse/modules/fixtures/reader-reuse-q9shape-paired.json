@@ -1,0 +1,241 @@
+{
+ "environment": {
+  "source_sha": "69d7dfc7ede6cf60b6b437d53f355da639960830",
+  "source_dirty": false,
+  "module_sha256": "3adf8f0b964ec59f1c5bc362e5f000e545e91ad2c6554b46abbdbaf60d3d3d43",
+  "server_version": "PostgreSQL 20devel on aarch64-darwin, compiled by clang-21.0.0, 64-bit",
+  "debug_assertions": "on",
+  "settings": {
+   "lakehouse.cache_enabled": "on",
+   "lakehouse.read_coalescing": "off",
+   "lakehouse.read_window_growth": "off",
+   "lakehouse.parallel_small_ranges": "off"
+  },
+  "origin": "in-process loopback REST catalog and object store",
+  "evidence": "Emulator or fixture for request behavior; Local runtime for SQL results"
+ },
+ "arm": "paired",
+ "shape": {
+  "files": 56,
+  "rows_per_file": 10,
+  "files_per_manifest": 24,
+  "manifests": 3,
+  "scans": 2
+ },
+ "latency_ms": 10.0,
+ "pairs": 7,
+ "workloads": {
+  "q9_shape/fdw": {
+   "off": {
+    "statement": "SELECT count(*) FROM q9_cb82524c_fdw_q9 a JOIN q9_cb82524c_fdw_q9 b ON a.id = b.id",
+    "output": "560",
+    "requests": {
+     "catalog_config": 2,
+     "catalog_load_table": 2,
+     "metadata_whole": 2,
+     "manifest_list": 2,
+     "manifest": 6,
+     "data_head": 112,
+     "footer_range": 224,
+     "data_range": 112,
+     "data_whole": 0
+    },
+    "bytes": {
+     "catalog_config": 66,
+     "catalog_load_table": 152,
+     "metadata_whole": 1794,
+     "manifest_list": 2416,
+     "manifest": 15004,
+     "data_head": 0,
+     "footer_range": 33376,
+     "data_range": 18704,
+     "data_whole": 0
+    },
+    "product": {
+     "request_stats": {
+      "read_scopes": 0,
+      "catalog_list_gets": 0,
+      "catalog_config_gets": 2,
+      "catalog_load_table_gets": 2
+     },
+     "head_gets": 112,
+     "whole_gets": 10,
+     "range_gets": 336,
+     "whole_bytes": 19214,
+     "range_bytes": 52080
+    },
+    "wall_s": [
+     6.509199541993439,
+     6.599097458878532,
+     6.57863820809871,
+     6.6081880000419915,
+     6.550851750187576,
+     6.569510292029008,
+     6.6145746659021825
+    ],
+    "settings": [
+     "lakehouse.reuse_scope|off|session",
+     "lakehouse.skip_file_head|off|session"
+    ]
+   },
+   "default": {
+    "statement": "SELECT count(*) FROM q9_cb82524c_fdw_q9 a JOIN q9_cb82524c_fdw_q9 b ON a.id = b.id",
+    "output": "560",
+    "requests": {
+     "catalog_config": 1,
+     "catalog_load_table": 1,
+     "metadata_whole": 1,
+     "manifest_list": 1,
+     "manifest": 3,
+     "data_head": 0,
+     "footer_range": 112,
+     "data_range": 56,
+     "data_whole": 0
+    },
+    "bytes": {
+     "catalog_config": 33,
+     "catalog_load_table": 76,
+     "metadata_whole": 897,
+     "manifest_list": 1208,
+     "manifest": 7502,
+     "data_head": 0,
+     "footer_range": 16688,
+     "data_range": 9352,
+     "data_whole": 0
+    },
+    "product": {
+     "request_stats": {
+      "read_scopes": 0,
+      "catalog_list_gets": 0,
+      "catalog_config_gets": 1,
+      "catalog_load_table_gets": 1
+     },
+     "head_gets": 0,
+     "whole_gets": 5,
+     "range_gets": 168,
+     "whole_bytes": 9607,
+     "range_bytes": 26040
+    },
+    "wall_s": [
+     2.5131047079339623,
+     2.5211054580286145,
+     2.5905706251505762,
+     2.4884255840443075,
+     2.4040879169479012,
+     2.507657916052267,
+     2.5080941249616444
+    ],
+    "settings": [
+     "lakehouse.reuse_scope|statement|default",
+     "lakehouse.skip_file_head|on|default"
+    ]
+   }
+  },
+  "q9_shape/managed": {
+   "off": {
+    "statement": "SELECT count(*) FROM q9_cb82524c_managed_q9 a JOIN q9_cb82524c_managed_q9 b ON a.id = b.id",
+    "output": "560",
+    "requests": {
+     "catalog_config": 2,
+     "catalog_load_table": 2,
+     "metadata_whole": 2,
+     "manifest_list": 2,
+     "manifest": 6,
+     "data_head": 112,
+     "footer_range": 224,
+     "data_range": 112,
+     "data_whole": 0
+    },
+    "bytes": {
+     "catalog_config": 66,
+     "catalog_load_table": 152,
+     "metadata_whole": 1794,
+     "manifest_list": 2416,
+     "manifest": 15004,
+     "data_head": 0,
+     "footer_range": 33376,
+     "data_range": 18704,
+     "data_whole": 0
+    },
+    "product": {
+     "request_stats": {
+      "read_scopes": 0,
+      "catalog_list_gets": 0,
+      "catalog_config_gets": 2,
+      "catalog_load_table_gets": 2
+     },
+     "head_gets": 112,
+     "whole_gets": 10,
+     "range_gets": 336,
+     "whole_bytes": 19214,
+     "range_bytes": 52080
+    },
+    "wall_s": [
+     6.57129245903343,
+     6.605288624996319,
+     6.586471167160198,
+     6.640757540939376,
+     6.558975749881938,
+     6.4799375829752535,
+     6.620588124962524
+    ],
+    "settings": [
+     "lakehouse.reuse_scope|off|session",
+     "lakehouse.skip_file_head|off|session"
+    ]
+   },
+   "default": {
+    "statement": "SELECT count(*) FROM q9_cb82524c_managed_q9 a JOIN q9_cb82524c_managed_q9 b ON a.id = b.id",
+    "output": "560",
+    "requests": {
+     "catalog_config": 1,
+     "catalog_load_table": 1,
+     "metadata_whole": 1,
+     "manifest_list": 1,
+     "manifest": 3,
+     "data_head": 0,
+     "footer_range": 112,
+     "data_range": 56,
+     "data_whole": 0
+    },
+    "bytes": {
+     "catalog_config": 33,
+     "catalog_load_table": 76,
+     "metadata_whole": 897,
+     "manifest_list": 1208,
+     "manifest": 7502,
+     "data_head": 0,
+     "footer_range": 16688,
+     "data_range": 9352,
+     "data_whole": 0
+    },
+    "product": {
+     "request_stats": {
+      "read_scopes": 0,
+      "catalog_list_gets": 0,
+      "catalog_config_gets": 1,
+      "catalog_load_table_gets": 1
+     },
+     "head_gets": 0,
+     "whole_gets": 5,
+     "range_gets": 168,
+     "whole_bytes": 9607,
+     "range_bytes": 26040
+    },
+    "wall_s": [
+     2.5687751250807196,
+     2.383703166851774,
+     2.512161666061729,
+     2.5371965419035405,
+     2.5229576660785824,
+     2.5190517499577254,
+     2.5115800839848816
+    ],
+    "settings": [
+     "lakehouse.reuse_scope|statement|default",
+     "lakehouse.skip_file_head|on|default"
+    ]
+   }
+  }
+ }
+}
