@@ -173,7 +173,14 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
  * client sends, once their exchange completes, whatever the status; a
  * request that got no response is not counted, and a same-origin redirect
  * the client follows is one request. Token-endpoint and commit requests are
- * not counted. Object-store operations are in lakehouse.origin_stats().
+ * not counted. The validator of stored metadata (spec 23 §6) counts here
+ * too: validate_gets is its one-byte conditional GETs, each counted as it
+ * is sent, and each ends in validated_reuses (a 304), invalidated_discards
+ * (the provider showed the entry changed, gone, replaced after validation
+ * or unqualified) or auth_failures (401, 403), unless it had no outcome:
+ * the read was interrupted, or the provider failed the probe and the plain
+ * fetch alike. The other object-store operations are in
+ * lakehouse.origin_stats().
  * Reset with lakehouse.request_stats_reset().
  * jsonb so a later counter needs no composite-type change.
  */
@@ -194,8 +201,16 @@ pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 					 stats.catalog_load_table_gets);
 	appendStringInfo(&json, ", \"catalog_list_gets\": " UINT64_FORMAT,
 					 stats.catalog_list_gets);
-	appendStringInfo(&json, ", \"read_scopes\": " UINT64_FORMAT "}",
+	appendStringInfo(&json, ", \"read_scopes\": " UINT64_FORMAT,
 					 stats.read_scopes);
+	appendStringInfo(&json, ", \"validate_gets\": " UINT64_FORMAT,
+					 stats.validate_gets);
+	appendStringInfo(&json, ", \"validated_reuses\": " UINT64_FORMAT,
+					 stats.validated_reuses);
+	appendStringInfo(&json, ", \"invalidated_discards\": " UINT64_FORMAT,
+					 stats.invalidated_discards);
+	appendStringInfo(&json, ", \"auth_failures\": " UINT64_FORMAT "}",
+					 stats.auth_failures);
 
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
 										CStringGetDatum(json.data)));

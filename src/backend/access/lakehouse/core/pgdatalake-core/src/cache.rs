@@ -178,6 +178,24 @@ impl BlockCache {
         Ok(self.fill_read(sk, bytes))
     }
 
+    /// The whole object `key` as this handle read it, when it did: what it
+    /// fetched itself, or kept after the provider validated it (spec 23
+    /// §6). A hit made no request. For a reader that fetches on a miss by
+    /// other means (`keep_bytes` follows); the cache must be enabled.
+    pub(crate) fn held_bytes(&self, io: &StorageIo, key: &str) -> Option<Vec<u8>> {
+        self.lookup(&Self::scoped_key(io, "", key, None))
+    }
+
+    /// Keep whole-object bytes a handle just obtained: `fetched` from the
+    /// provider, or served from the metadata store after its validation.
+    /// The cache must be enabled.
+    pub(crate) fn keep_bytes(&self, io: &StorageIo, key: &str, bytes: &[u8], fetched: bool) {
+        if fetched {
+            self.inner.lock().unwrap().fetched += bytes.len() as u64;
+        }
+        self.fill(Self::scoped_key(io, "", key, None), bytes);
+    }
+
     fn lookup(&self, key: &CacheKey) -> Option<Vec<u8>> {
         let mut inner = self.inner.lock().unwrap();
         inner.tick += 1;

@@ -247,6 +247,31 @@ def exercise(db, directory):
         assert sql(db, realistic + non_aware) == non_aware_serial
         sql(db, "DROP FOREIGN TABLE eventssmall")
 
+        # Spec 23 §6's validated reuse composes: with
+        # lakehouse.reuse_metadata = validate the leader's walk reads each
+        # stored metadata object, asked about first (this origin ignores
+        # If-None-Match, so each probe is answered 206 and followed by the
+        # read behind If-Match), and no worker reads a metadata object. The
+        # store is a backend's own, so the serial statement that fills it
+        # and the parallel statement share one session: three whole fetches,
+        # then, with workers launched, the leader's two GETs per object and
+        # nothing more. The workers read data files from the leader's
+        # exported plan.
+        metadata = tuple(f"/{location.removeprefix('s3://')}/{name}"
+                         for name in ("metadata.json", "snap.avro", "data.avro"))
+        validate = "SET lakehouse.reuse_metadata = 'validate'; "
+        n0 = len(calls)
+        analyzed_validate = sql(db, SERIAL + validate + skip_head + "; " + PARALLEL + validate +
+                                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + skip_head)
+        assert analyzed_validate.startswith(serial + "\n"), analyzed_validate[:200]
+        assert "Workers Launched" in analyzed_validate and \
+            "Workers Launched: 0" not in analyzed_validate, analyzed_validate[-600:]
+        walked = [p for (m, p) in calls[n0:] if m == "GET" and p in metadata]
+        assert walked == list(metadata) + [p for p in metadata for _ in range(2)], \
+            ("a worker read a metadata object, or the leader's walk is not one probe and one "
+             "refetch per stored object", walked)
+        assert sql(db, PARALLEL + validate + skip_head) == serial
+
         print(json.dumps({"case": "fdw-parallel-scan", "files": 6, "rows": total,
                           "serial_gets": n_serial_gets,
                           "parallel_catalog_gets": len(cat),

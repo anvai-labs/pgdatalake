@@ -199,3 +199,65 @@ SHOW lakehouse.skip_file_head;
  on
 (1 row)
 
+-- validated cross-statement reuse of metadata (spec 23 §6): off unless the
+-- session opts in; "root" is not offered, it would amend invariant I1
+SHOW lakehouse.reuse_metadata;
+ lakehouse.reuse_metadata 
+--------------------------
+ off
+(1 row)
+
+SET lakehouse.reuse_metadata = 'validate';
+SHOW lakehouse.reuse_metadata;
+ lakehouse.reuse_metadata 
+--------------------------
+ validate
+(1 row)
+
+SET lakehouse.reuse_metadata = 'root';
+ERROR:  invalid value for parameter "lakehouse.reuse_metadata": "root"
+HINT:  Available values: off, validate.
+RESET lakehouse.reuse_metadata;
+SHOW lakehouse.reuse_metadata;
+ lakehouse.reuse_metadata 
+--------------------------
+ off
+(1 row)
+
+-- the store's byte cap: bytes, shown in the largest unit that divides it
+SHOW lakehouse.reuse_max_bytes;
+ lakehouse.reuse_max_bytes 
+---------------------------
+ 64MB
+(1 row)
+
+SET lakehouse.reuse_max_bytes = '32MB';
+SHOW lakehouse.reuse_max_bytes;
+ lakehouse.reuse_max_bytes 
+---------------------------
+ 32MB
+(1 row)
+
+SET lakehouse.reuse_max_bytes = 1048576;
+SHOW lakehouse.reuse_max_bytes;
+ lakehouse.reuse_max_bytes 
+---------------------------
+ 1MB
+(1 row)
+
+SET lakehouse.reuse_max_bytes = 0;
+SHOW lakehouse.reuse_max_bytes;
+ lakehouse.reuse_max_bytes 
+---------------------------
+ 0
+(1 row)
+
+SET lakehouse.reuse_max_bytes = -1;
+ERROR:  -1 B is outside the valid range for parameter "lakehouse.reuse_max_bytes" (0 B .. 2147483647 B)
+RESET lakehouse.reuse_max_bytes;
+SHOW lakehouse.reuse_max_bytes;
+ lakehouse.reuse_max_bytes 
+---------------------------
+ 64MB
+(1 row)
+

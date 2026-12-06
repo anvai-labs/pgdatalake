@@ -1,10 +1,13 @@
 //! A loopback origin for reuse tests: the REST catalog and the object
 //! store in one server, recording every request it serves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tiny_http::{Header, Method, Response, Server};
+use std::fmt::Write as _;
+
+use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::catalog::metadata::SnapshotSelector;
 use crate::reuse::meter::RequestCounters;
@@ -14,9 +17,11 @@ pub(crate) const TABLE: &str = "s3://fixture/table";
 pub(crate) const METADATA: &str = "s3://fixture/table/metadata/00000-x.metadata.json";
 /// The version another engine commits during a test: current snapshot 43.
 pub(crate) const METADATA_V2: &str = "s3://fixture/table/metadata/00001-y.metadata.json";
-pub(crate) const DATA: &str = "/fixture/table/data/a.parquet";
-
-pub(crate) type Request = (Method, String, Option<(u64, Option<u64>)>, String);
+/// The first data file of the table's manifest.
+pub(crate) const DATA: &str = "/fixture/table/data/a1.parquet";
+/// The manifest list and the first manifest of snapshot 42.
+pub(crate) const LIST: &str = "s3://fixture/table/metadata/mn-list.avro";
+pub(crate) const MANIFEST: &str = "s3://fixture/table/metadata/mn1.avro";
 
 /// The table route of the single-warehouse origin.
 pub(crate) const DEFAULT_ROUTE: &str = "/v1/namespaces/analytics/tables/events";
@@ -26,18 +31,93 @@ pub(crate) const DEFAULT_KEY: &str = "fixture";
 /// config, loadTable, metadata.json, manifest list, manifest.
 pub(crate) const WALK: usize = 5;
 
+/// One request the origin served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Served {
+    pub(crate) method: Method,
+    pub(crate) path: String,
+    /// The `Range` header: (start, end or None).
+    pub(crate) byte_range: Option<(u64, Option<u64>)>,
+    /// The access key that signed the request.
+    pub(crate) access_key: String,
+    pub(crate) if_none_match: Option<String>,
+    pub(crate) if_match: Option<String>,
+    pub(crate) status: u16,
+    /// The `ETag` the answer carried.
+    pub(crate) e_tag: Option<String>,
+}
+
+impl Served {
+    /// Whether this was the validator's one-byte conditional GET.
+    pub(crate) fn is_probe(&self) -> bool {
+        self.method == Method::Get
+            && self.byte_range == Some((0, Some(0)))
+            && self.if_none_match.is_some()
+            && self.if_match.is_none()
+    }
+
+    /// A plain whole-object GET of the store: no range, no condition.
+    pub(crate) fn is_whole_get(&self) -> bool {
+        self.method == Method::Get
+            && !self.path.starts_with("/v1/")
+            && self.byte_range.is_none()
+            && self.if_none_match.is_none()
+            && self.if_match.is_none()
+    }
+}
+
+/// A scripted answer to an object's next request; the origin otherwise
+/// answers as an S3 provider that honors `Range`, `If-None-Match` and
+/// `If-Match`.
+#[derive(Clone, Debug)]
+pub(crate) enum Answer {
+    /// As the origin would answer: a placeholder that skips this request.
+    Natural,
+    /// This status and no body, with the object's `ETag`.
+    Status(u16),
+    /// 200 with the whole object, whatever the `Range`: a provider that
+    /// does not answer a ranged conditional GET as a validator does.
+    FullBody,
+    /// As the origin would answer, but with this `ETag` (`None`: none).
+    Tag(Option<&'static str>),
+    /// 200 with this body and the object's `ETag`, whatever the `Range`.
+    Body(Vec<u8>),
+    /// 206 with this `Content-Range` and body, and the object's `ETag`.
+    Partial(&'static str, Vec<u8>),
+}
+
 /// The REST catalog and the object store in one loopback server. Several
 /// warehouses can sit behind one endpoint, each with the table-route prefix
 /// its config response names. Every request is recorded with the access key
-/// that signed it.
+/// that signed it. Objects answer with an `ETag` derived from their content.
 pub(crate) struct Origin {
     pub(crate) endpoint: String,
     /// What the catalog's loadTable answers, by table route.
     routes: Arc<Mutex<BTreeMap<String, String>>>,
     /// Each warehouse's table-route prefix.
     prefixes: Arc<BTreeMap<String, String>>,
-    pub(crate) objects: Arc<BTreeMap<String, Vec<u8>>>,
-    pub(crate) requests: Arc<Mutex<Vec<Request>>>,
+    objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    scripts: Arc<Mutex<BTreeMap<String, VecDeque<Answer>>>>,
+    revoked: Arc<AtomicBool>,
+    pub(crate) requests: Arc<Mutex<Vec<Served>>>,
+}
+
+/// The `ETag` of an object's content: strong, and never another content's.
+pub(crate) fn etag(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut hex = String::with_capacity(24);
+    for byte in &digest.as_ref()[..12] {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    format!("\"{hex}\"")
+}
+
+fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
 }
 
 impl Origin {
@@ -60,13 +140,17 @@ impl Origin {
             endpoint,
             routes: Arc::new(Mutex::new(routes)),
             prefixes: Arc::new(prefixes),
-            objects: Arc::new(objects),
+            objects: Arc::new(Mutex::new(objects)),
+            scripts: Arc::new(Mutex::new(BTreeMap::new())),
+            revoked: Arc::new(AtomicBool::new(false)),
             requests: Arc::new(Mutex::new(Vec::new())),
         };
-        let (routes, prefixes, objects, requests) = (
+        let (routes, prefixes, objects, scripts, revoked, requests) = (
             Arc::clone(&origin.routes),
             Arc::clone(&origin.prefixes),
             Arc::clone(&origin.objects),
+            Arc::clone(&origin.scripts),
+            Arc::clone(&origin.revoked),
             Arc::clone(&origin.requests),
         );
         std::thread::spawn(move || {
@@ -74,79 +158,82 @@ impl Origin {
                 let url = request.url();
                 let (path, query) = url.split_once('?').unwrap_or((url, ""));
                 let path = path.to_string();
-                let byte_range = request
-                    .headers()
-                    .iter()
-                    .find(|header| header.field.equiv("Range"))
-                    .and_then(|header| {
-                        let (start, end) = header
-                            .value
-                            .as_str()
-                            .trim_start_matches("bytes=")
-                            .split_once('-')?;
-                        Some((start.parse().ok()?, end.parse().ok()))
-                    });
-                let access_key = request
-                    .headers()
-                    .iter()
-                    .find(|header| header.field.equiv("Authorization"))
-                    .and_then(|header| {
-                        header
-                            .value
-                            .as_str()
+                let byte_range = header(&request, "Range").and_then(|value| {
+                    let (start, end) = value.trim_start_matches("bytes=").split_once('-')?;
+                    Some((start.parse().ok()?, end.parse().ok()))
+                });
+                let access_key = header(&request, "Authorization")
+                    .and_then(|authorization| {
+                        authorization
                             .split("Credential=")
                             .nth(1)
                             .and_then(|rest| rest.split('/').next())
                             .map(str::to_string)
                     })
                     .unwrap_or_default();
-                requests.lock().unwrap().push((
-                    request.method().clone(),
-                    path.clone(),
+                let if_none_match = header(&request, "If-None-Match").map(str::to_string);
+                let if_match = header(&request, "If-Match").map(str::to_string);
+                let answer = scripts
+                    .lock()
+                    .unwrap()
+                    .get_mut(&path)
+                    .and_then(VecDeque::pop_front);
+                let (status, body, content_range, e_tag): (
+                    u16,
+                    Vec<u8>,
+                    Option<String>,
+                    Option<String>,
+                ) = if path == "/v1/config" {
+                    let warehouse = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("warehouse="))
+                        .unwrap_or_default();
+                    let body = match prefixes.get(warehouse) {
+                        Some(prefix) => {
+                            format!(
+                                r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
+                            )
+                        }
+                        None => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
+                    };
+                    (200, body.into_bytes(), None, None)
+                } else if let Some(pointer) = routes.lock().unwrap().get(&path).cloned() {
+                    (
+                        200,
+                        format!(r#"{{"metadata-location": "{pointer}", "config": {{}}}}"#)
+                            .into_bytes(),
+                        None,
+                        None,
+                    )
+                } else if let Some(object) = objects.lock().unwrap().get(&path).cloned() {
+                    serve_object(
+                        &object,
+                        byte_range,
+                        if_none_match.as_deref(),
+                        if_match.as_deref(),
+                        revoked.load(Ordering::SeqCst),
+                        answer,
+                    )
+                } else {
+                    (404, Vec::new(), None, None)
+                };
+                requests.lock().unwrap().push(Served {
+                    method: request.method().clone(),
+                    path,
                     byte_range,
                     access_key,
-                ));
-                let (status, body, content_range): (u16, Vec<u8>, Option<String>) =
-                    if path == "/v1/config" {
-                        let warehouse = query
-                            .split('&')
-                            .find_map(|pair| pair.strip_prefix("warehouse="))
-                            .unwrap_or_default();
-                        let body = match prefixes.get(warehouse) {
-                            Some(prefix) => format!(
-                                r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
-                            ),
-                            None => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
-                        };
-                        (200, body.into_bytes(), None)
-                    } else if let Some(pointer) = routes.lock().unwrap().get(&path).cloned() {
-                        (
-                            200,
-                            format!(r#"{{"metadata-location": "{pointer}", "config": {{}}}}"#)
-                                .into_bytes(),
-                            None,
-                        )
-                    } else if let Some(object) = objects.get(&path) {
-                        match byte_range {
-                            Some((start, end)) => {
-                                let end = end
-                                    .unwrap_or(object.len() as u64 - 1)
-                                    .min(object.len() as u64 - 1);
-                                (
-                                    206,
-                                    object[start as usize..=end as usize].to_vec(),
-                                    Some(format!("bytes {start}-{end}/{}", object.len())),
-                                )
-                            }
-                            None => (200, object.clone(), None),
-                        }
-                    } else {
-                        (404, Vec::new(), None)
-                    };
+                    if_none_match,
+                    if_match,
+                    status,
+                    e_tag: e_tag.clone(),
+                });
                 let mut response = Response::from_data(body).with_status_code(status);
                 if let Some(content_range) = content_range {
                     response
                         .add_header(Header::from_bytes("Content-Range", content_range).unwrap());
+                }
+                if let Some(e_tag) = e_tag {
+                    response.add_header(Header::from_bytes("ETag", e_tag).unwrap());
                 }
                 let _ = request.respond(response);
             }
@@ -161,6 +248,37 @@ impl Origin {
             .lock()
             .unwrap()
             .insert(route.to_string(), pointer.to_string());
+    }
+
+    /// Replace an object in place, under the name it had: what Iceberg
+    /// forbids and a provider does not.
+    pub(crate) fn replace(&self, path: &str, bytes: Vec<u8>) {
+        self.objects.lock().unwrap().insert(path.to_string(), bytes);
+    }
+
+    /// Remove an object.
+    pub(crate) fn remove(&self, path: &str) {
+        self.objects.lock().unwrap().remove(path);
+    }
+
+    pub(crate) fn object(&self, path: &str) -> Option<Vec<u8>> {
+        self.objects.lock().unwrap().get(path).cloned()
+    }
+
+    /// Answer the next request for `path` with `answer`, then as usual.
+    pub(crate) fn script(&self, path: &str, answer: Answer) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_default()
+            .push_back(answer);
+    }
+
+    /// Whether the provider refuses every object read, credentials
+    /// unchanged: revoked access.
+    pub(crate) fn revoke(&self, revoked: bool) {
+        self.revoked.store(revoked, Ordering::SeqCst);
     }
 
     fn client_in(
@@ -218,19 +336,90 @@ impl Origin {
         self.scan_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret, selector)
     }
 
+    /// One scan as `scan_in`, keeping the error when the walk fails.
+    pub(crate) fn try_scan_in(
+        &self,
+        access_key: &str,
+        secret: &str,
+    ) -> Result<(i64, usize), crate::storage::StorageError> {
+        self.client_in(DEFAULT_WAREHOUSE, access_key, "", secret)
+            .scan_table(&["analytics"], "events", None, None)
+            .map(|(plan, _, _)| (plan.snapshot_id, plan.tasks.len()))
+    }
+
     pub(crate) fn mark(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
 
-    pub(crate) fn since(&self, mark: usize) -> Vec<Request> {
+    pub(crate) fn since(&self, mark: usize) -> Vec<Served> {
         self.requests.lock().unwrap()[mark..].to_vec()
     }
 }
 
-pub(crate) fn counted(requests: &[Request], path: &str) -> usize {
+/// How an S3 provider that is a validator answers one object request.
+fn serve_object(
+    object: &[u8],
+    byte_range: Option<(u64, Option<u64>)>,
+    if_none_match: Option<&str>,
+    if_match: Option<&str>,
+    revoked: bool,
+    answer: Option<Answer>,
+) -> (u16, Vec<u8>, Option<String>, Option<String>) {
+    let e_tag = etag(object);
+    if let Some(answer) = answer {
+        return match answer {
+            Answer::Natural => ranged(object, byte_range, Some(e_tag)),
+            Answer::Status(status) => (status, Vec::new(), None, Some(e_tag)),
+            Answer::FullBody => (200, object.to_vec(), None, Some(e_tag)),
+            Answer::Tag(None) => ranged(object, byte_range, None),
+            Answer::Tag(Some(tag)) => ranged(object, byte_range, Some(tag.to_string())),
+            Answer::Body(body) => (200, body, None, Some(e_tag)),
+            Answer::Partial(content_range, body) => {
+                (206, body, Some(content_range.to_string()), Some(e_tag))
+            }
+        };
+    }
+    if revoked {
+        return (403, Vec::new(), None, Some(e_tag));
+    }
+    if if_match.is_some_and(|tag| tag != e_tag) {
+        return (412, Vec::new(), None, Some(e_tag));
+    }
+    // HTTP evaluates the precondition before the range: a matching
+    // `If-None-Match` is 304 for the object, ranged or not.
+    if if_none_match.is_some_and(|tag| tag == e_tag) {
+        return (304, Vec::new(), None, Some(e_tag));
+    }
+    ranged(object, byte_range, Some(e_tag))
+}
+
+fn ranged(
+    object: &[u8],
+    byte_range: Option<(u64, Option<u64>)>,
+    e_tag: Option<String>,
+) -> (u16, Vec<u8>, Option<String>, Option<String>) {
+    match byte_range {
+        Some((start, end)) => {
+            let last = object.len() as u64 - 1;
+            if start > last {
+                return (416, Vec::new(), None, e_tag);
+            }
+            let end = end.unwrap_or(last).min(last);
+            (
+                206,
+                object[start as usize..=end as usize].to_vec(),
+                Some(format!("bytes {start}-{end}/{}", object.len())),
+                e_tag,
+            )
+        }
+        None => (200, object.to_vec(), None, e_tag),
+    }
+}
+
+pub(crate) fn counted(requests: &[Served], path: &str) -> usize {
     requests
         .iter()
-        .filter(|(method, seen, _, _)| *method == Method::Get && seen == path)
+        .filter(|served| served.method == Method::Get && served.path == path)
         .count()
 }
 
@@ -241,6 +430,12 @@ pub(crate) fn object_path(uri: &str) -> String {
 /// A one-file table at snapshot 42 with an older, empty snapshot 41, and a
 /// second metadata version (not pointed at) whose current snapshot is 43.
 pub(crate) fn table_objects() -> BTreeMap<String, Vec<u8>> {
+    table_objects_with(1)
+}
+
+/// `table_objects`, with `manifests` manifests at snapshot 42, each naming
+/// one data file of three rows.
+pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> {
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
@@ -260,21 +455,23 @@ pub(crate) fn table_objects() -> BTreeMap<String, Vec<u8>> {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let manifest = crate::snapshot_write::build_manifest_bytes(
-        &[crate::snapshot_write::NewDataFile {
-            file_path: format!("{TABLE}/data/a.parquet"),
-            record_count: 3,
-            file_size_in_bytes: data.len() as i64,
-            ..Default::default()
-        }],
-        &[],
-        42,
-        1,
-    )
-    .unwrap();
-    let list =
-        crate::snapshot_write::build_manifest_list_bytes(&[crate::manifest::ManifestListEntry {
-            manifest_path: format!("{TABLE}/metadata/mn1.avro"),
+    let mut objects = BTreeMap::new();
+    let mut entries = Vec::new();
+    for number in 1..=manifests {
+        let manifest = crate::snapshot_write::build_manifest_bytes(
+            &[crate::snapshot_write::NewDataFile {
+                file_path: format!("{TABLE}/data/a{number}.parquet"),
+                record_count: 3,
+                file_size_in_bytes: data.len() as i64,
+                ..Default::default()
+            }],
+            &[],
+            42,
+            number as i64,
+        )
+        .unwrap();
+        entries.push(crate::manifest::ManifestListEntry {
+            manifest_path: format!("{TABLE}/metadata/mn{number}.avro"),
             manifest_length: manifest.len() as i64,
             partition_spec_id: 0,
             added_snapshot_id: 42,
@@ -285,10 +482,19 @@ pub(crate) fn table_objects() -> BTreeMap<String, Vec<u8>> {
             existing_rows_count: Some(0),
             deleted_rows_count: Some(0),
             content: Some(0),
-            sequence_number: Some(1),
-            min_sequence_number: Some(1),
-        }])
-        .unwrap();
+            sequence_number: Some(number as i64),
+            min_sequence_number: Some(number as i64),
+        });
+        objects.insert(
+            format!("{}/metadata/mn{number}.avro", object_path(TABLE)),
+            manifest,
+        );
+        objects.insert(
+            format!("{TABLE}/data/a{number}.parquet").replace("s3://", "/"),
+            data.clone(),
+        );
+    }
+    let list = crate::snapshot_write::build_manifest_list_bytes(&entries).unwrap();
     let empty = crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap();
     let snapshot = |id: i64, parent: Option<i64>, list: &str| {
         let mut snapshot = serde_json::json!({
@@ -314,40 +520,31 @@ pub(crate) fn table_objects() -> BTreeMap<String, Vec<u8>> {
         }))
         .unwrap()
     };
-    BTreeMap::from([
-        (
-            object_path(METADATA),
-            metadata(
-                42,
-                vec![
-                    snapshot(41, None, "empty-list.avro"),
-                    snapshot(42, Some(41), "mn-list.avro"),
-                ],
-            ),
+    objects.insert(
+        object_path(METADATA),
+        metadata(
+            42,
+            vec![
+                snapshot(41, None, "empty-list.avro"),
+                snapshot(42, Some(41), "mn-list.avro"),
+            ],
         ),
-        (
-            object_path(METADATA_V2),
-            metadata(
-                43,
-                vec![
-                    snapshot(41, None, "empty-list.avro"),
-                    snapshot(42, Some(41), "mn-list.avro"),
-                    snapshot(43, Some(42), "empty-list.avro"),
-                ],
-            ),
+    );
+    objects.insert(
+        object_path(METADATA_V2),
+        metadata(
+            43,
+            vec![
+                snapshot(41, None, "empty-list.avro"),
+                snapshot(42, Some(41), "mn-list.avro"),
+                snapshot(43, Some(42), "empty-list.avro"),
+            ],
         ),
-        (
-            format!("{}/metadata/mn-list.avro", object_path(TABLE)),
-            list,
-        ),
-        (
-            format!("{}/metadata/mn1.avro", object_path(TABLE)),
-            manifest,
-        ),
-        (
-            format!("{}/metadata/empty-list.avro", object_path(TABLE)),
-            empty,
-        ),
-        (DATA.to_string(), data),
-    ])
+    );
+    objects.insert(object_path(LIST), list);
+    objects.insert(
+        format!("{}/metadata/empty-list.avro", object_path(TABLE)),
+        empty,
+    );
+    objects
 }

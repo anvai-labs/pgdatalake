@@ -464,6 +464,33 @@ def exercise(db, directory):
         assert extra_loads == 2, ("one leader load per suspended statement", extra_loads)
         receipt.update({"cursor_rows": len(seen), "suspended_portal_exact": True})
 
+        # 5b. Spec 23 §6's validated reuse composes: with
+        #     lakehouse.reuse_metadata = validate the leader's scan open reads
+        #     each stored metadata object, asked about first (this origin
+        #     ignores If-None-Match, so each probe is answered 206 and followed
+        #     by the read behind If-Match), and no worker reads a metadata
+        #     object. The store is a backend's own, so the serial statement
+        #     that fills it and the parallel statement share one session:
+        #     three whole fetches, then, with workers launched, the leader's
+        #     two GETs per object and nothing more. The workers read data
+        #     files from the leader's exported plan, and the answer is the
+        #     serial one.
+        metadata = tuple(f"/{location.removeprefix('s3://')}/{name}"
+                         for name in ("metadata.json", "snap.avro", "data.avro"))
+        validate = "SET lakehouse.reuse_metadata = 'validate'; "
+        n0 = len(calls)
+        analyzed_validate = sql(db, SERIAL + validate + SCAN + "; " + PARALLEL + validate +
+                                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)
+        assert analyzed_validate.startswith(serial + "\n"), analyzed_validate[:200]
+        launched_validate = re.search(r"Workers Launched: (\d+)", analyzed_validate)
+        assert launched_validate and int(launched_validate.group(1)) >= 1, analyzed_validate[-600:]
+        walked = [p for (m, p) in calls[n0:] if m == "GET" and p in metadata]
+        assert walked == list(metadata) + [p for p in metadata for _ in range(2)], \
+            ("a worker read a metadata object, or the leader's walk is not one probe and one "
+             "refetch per stored object", walked)
+        assert sql(db, PARALLEL + validate + SCAN) == serial
+        receipt["validated_reuse_composes"] = 2 * len(metadata)
+
         sql(db, "DROP TABLE evst; DROP TABLE tiny; DROP TABLE events2; DROP TABLE eventssmall")
     # 6. The ExecutorRun hook runs for every parallel statement of every
     #    database the library is preloaded into.  In a database WITHOUT the

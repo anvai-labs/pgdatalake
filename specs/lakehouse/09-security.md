@@ -180,3 +180,22 @@ read. `lakehouse.request_stats()` exposes `read_scopes`, the live scopes whose
 statement is not running, so a scope that outlived its statement is visible:
 between statements it is the number of cursors the transaction holds open, and
 nothing more.
+
+## The metadata store (2026-12-06, spec 23 §6)
+
+With `lakehouse.reuse_metadata = validate` a per-backend store keeps the
+bytes of metadata objects (`metadata.json`, manifest lists, manifests) with
+the ETag the provider served them with, so that a later statement can ask
+the provider, for one byte, whether they are still the object's. An entry
+belongs to one principal: the storage authority of the handle that fetched
+it, a SHA-256 digest of the endpoint, region, access key and secret, its
+bucket and its key, as the statement scope's handle key is. No credential
+is kept. Nothing is shared across credentials, endpoints or buckets; a
+bound read's handles have no entry in it, and the managed cut's
+authorization flow is not changed. Stored bytes are never served without the
+provider's 304 on a one-byte conditional GET signed by the same credentials:
+the provider decides every handle's first read of a stored object as it
+decided every read before (spec 21 I1). A 401 or 403 on that probe fails the
+statement and drops the entry; a 404 does the same as not-found; an answer
+that is not a validator's never serves stored bytes. With the setting off
+(default) nothing crosses a statement.

@@ -9,7 +9,13 @@
 pub(crate) mod authority;
 pub(crate) mod meter;
 pub(crate) mod scope;
+pub(crate) mod store;
+#[cfg(test)]
+mod store_tests;
 #[cfg(test)]
 pub(crate) mod test_origin;
 #[cfg(test)]
 mod tests;
+pub(crate) mod validate;
+#[cfg(test)]
+mod validate_tests;

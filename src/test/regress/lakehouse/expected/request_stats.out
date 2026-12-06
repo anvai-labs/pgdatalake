@@ -1,9 +1,11 @@
 -- Reader request ledger (specs/lakehouse/23-reader-reuse.md §2): the catalog
 -- requests a reader issues, by purpose, as one jsonb object per backend.
 -- jsonb so a later counter needs no composite-type change. Object-store
--- operations stay in lakehouse.origin_stats(). This file pins the SQL
--- surface; counting itself is pinned by the Rust ledger test and by the
--- reader-reuse drill against a wire recorder.
+-- operations stay in lakehouse.origin_stats(), except the validator's
+-- counters of stored metadata (§6, spec 21 §6.4): validate_gets,
+-- validated_reuses, invalidated_discards and auth_failures, which live
+-- here. This file pins the SQL surface; counting itself is pinned by the
+-- Rust ledger test and by the reader-reuse drill against a wire recorder.
 -- another test may have created it; force a library load into THIS
 -- backend either way: extension GUCs register per backend at load time.
 CREATE EXTENSION IF NOT EXISTS lakehouse;
@@ -21,9 +23,9 @@ SELECT pg_typeof(lakehouse.request_stats());
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                           request_stats                                            
-----------------------------------------------------------------------------------------------------
- {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                                                                        request_stats                                                                                         
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- Only a completed exchange counts. An unreachable catalog never answers, so
@@ -39,9 +41,9 @@ BEGIN
 END $$;
 NOTICE:  caught sqlstate=08000
 SELECT lakehouse.request_stats();
-                                           request_stats                                            
-----------------------------------------------------------------------------------------------------
- {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                                                                        request_stats                                                                                         
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- The reset moves the baseline of a per-backend ledger.
@@ -52,9 +54,9 @@ SELECT lakehouse.request_stats_reset();
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                           request_stats                                            
-----------------------------------------------------------------------------------------------------
- {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                                                                        request_stats                                                                                         
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- An operator diagnostic. The check asks about PUBLIC, the role every other

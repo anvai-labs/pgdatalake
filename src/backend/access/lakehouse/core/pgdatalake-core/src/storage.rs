@@ -33,6 +33,9 @@ pub enum StorageError {
     /// by TYPE, never by searching error strings for "409" (13-review #6).
     Conflict(String),
     CommitStateUnknown(String),
+    /// The provider refused a conditional read (HTTP 412): the object is not
+    /// the one `If-Match` named. Distinct for the same reason as `Conflict`.
+    Precondition(String),
 }
 
 impl std::fmt::Display for StorageError {
@@ -46,6 +49,7 @@ impl std::fmt::Display for StorageError {
             StorageError::ReadInterrupted => write!(f, "storage read interrupted"),
             StorageError::Conflict(m) => write!(f, "storage conflict: {m}"),
             StorageError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
+            StorageError::Precondition(m) => write!(f, "storage precondition failed: {m}"),
         }
     }
 }
@@ -57,6 +61,9 @@ impl From<object_store::Error> for StorageError {
         match error {
             object_store::Error::NotFound { path, source } => {
                 Self::NotFound(format!("{path}: {source}"))
+            }
+            object_store::Error::Precondition { path, source } => {
+                Self::Precondition(format!("{path}: {source}"))
             }
             error => Self::Http(error.to_string()),
         }
@@ -72,6 +79,9 @@ impl StorageError {
             }
             object_store::Error::Unauthenticated { .. } => {
                 Self::ReadDenied("object provider rejected authentication".into())
+            }
+            object_store::Error::Precondition { .. } => {
+                Self::Precondition("object is not the one the condition named".into())
             }
             other => other.into(),
         }
@@ -304,6 +314,16 @@ pub struct ObjectMetadata {
     pub e_tag: Option<String>,
 }
 
+/// What the provider answered to a one-byte conditional GET (spec 23 §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Validation {
+    /// 304: the object is the one the `ETag` named.
+    NotModified,
+    /// 206: it is another object now. The response names its `ETag` and
+    /// its full length.
+    Changed(ObjectMetadata),
+}
+
 /// An open handle to one object-store location.
 ///
 /// Cheap to CLONE (the store is behind an Arc): P0b's `RangedReader` owns
@@ -323,6 +343,11 @@ pub struct StorageIo {
     /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
     /// without a HEAD, and a response to a footer range must name it.
     declared_len: Option<u64>,
+    /// The principal an unbound S3 handle was opened for (spec 23 §6): what
+    /// the metadata store's entries are keyed by. A bound read's handles
+    /// carry none: its objects are admitted by the read's root and never
+    /// reach the store. Neither do local and `http` handles.
+    authority: Option<crate::reuse::store::Authority>,
 }
 
 /// Process-local storage-operation counters for serial diagnostics.
@@ -516,6 +541,14 @@ impl StorageIo {
                 format!("remote:{scope}")
             }
         };
+        // Only an unbound S3 handle has a principal to keep entries under:
+        // the endpoint, region and keys it was opened with, and its bucket.
+        let authority = match (loc, scoped) {
+            (Location::S3 { bucket, .. }, false) => {
+                s3.map(|s3| crate::reuse::store::Authority::s3(bucket, s3))
+            }
+            _ => None,
+        };
         Ok(Self {
             scope_id: scope_id.into(),
             store: std::sync::Arc::from(store),
@@ -526,7 +559,14 @@ impl StorageIo {
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
+            authority,
         })
+    }
+
+    /// The principal this handle was opened for, when it is one the metadata
+    /// store keeps entries under (spec 23 §6).
+    pub(crate) fn reuse_authority(&self) -> Option<&crate::reuse::store::Authority> {
+        self.authority.as_ref()
     }
 
     /// Set the Parquet read-window policy for scans opened with this handle.
@@ -563,7 +603,16 @@ impl StorageIo {
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
+            authority: None,
         }
+    }
+
+    /// Give a test handle the principal an unbound handle opened with
+    /// `bucket` and `s3` would carry.
+    #[cfg(test)]
+    pub(crate) fn test_with_authority(mut self, bucket: &str, s3: &S3Options) -> Self {
+        self.authority = Some(crate::reuse::store::Authority::s3(bucket, s3));
+        self
     }
 
     pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
@@ -609,12 +658,32 @@ impl StorageIo {
 
     /// GET one object as bytes; 404s map to `StorageError::NotFound`.
     pub fn get_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
-        use object_store::ObjectStoreExt;
+        self.get_bytes_with_meta(key, None).map(|(bytes, _)| bytes)
+    }
+
+    /// `get_bytes`, also returning what the response carries about the
+    /// object: its `ETag`, when the store sent one. Same request and
+    /// accounting. With `if_match` the read is bound to that validator: a
+    /// 412 is `StorageError::Precondition` and counts nothing.
+    pub(crate) fn get_bytes_with_meta(
+        &self,
+        key: &str,
+        if_match: Option<&str>,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        use object_store::GetOptions;
         let path = Self::full_path(key);
+        let opts = GetOptions {
+            if_match: if_match.map(str::to_string),
+            ..Default::default()
+        };
         let response = measure(
             |p| &mut p.whole_headers_ns,
-            || self.read_object(self.store.get(&path)),
+            || self.read_object(self.store.get_opts(&path, opts)),
         )?;
+        let meta = ObjectMetadata {
+            size: response.meta.size,
+            e_tag: response.meta.e_tag.clone(),
+        };
         let bytes = measure(
             |p| &mut p.whole_body_ns,
             || self.read_object(response.bytes()),
@@ -623,7 +692,52 @@ impl StorageIo {
             o.whole_gets += 1;
             o.whole_bytes += bytes.len() as u64;
         });
-        Ok(bytes.to_vec())
+        Ok((bytes.to_vec(), meta))
+    }
+
+    /// The one-byte conditional GET of a stored object (spec 23 §6, spec 21
+    /// §6.1): `GET` with `Range: bytes=0-0` and `If-None-Match: <etag>`,
+    /// under this handle's credentials. A 304 is `NotModified`; a 206 whose
+    /// `Content-Range` is `bytes 0-0/<length>` is `Changed`. A 401, 403 and
+    /// 404 are the refusals of any read; anything else, a full body to the
+    /// ranged request included, is `Http` (or another provider error):
+    /// never an answer stored bytes may be served on. A probe answered 304
+    /// or 206 counts as a ranged read of its body's length; no other probe
+    /// counts.
+    pub(crate) fn validate(&self, key: &str, e_tag: &str) -> Result<Validation, StorageError> {
+        use object_store::{GetOptions, GetRange};
+        let path = Self::full_path(key);
+        let opts = GetOptions {
+            range: Some(GetRange::Bounded(0..1)),
+            if_none_match: Some(e_tag.to_string()),
+            ..Default::default()
+        };
+        let request = async {
+            let response = {
+                let _timer = Timer::new(|p| &mut p.range_headers_ns);
+                match self.store.get_opts(&path, opts).await {
+                    Err(object_store::Error::NotModified { .. }) => {
+                        origin_record(|o| o.range_gets += 1);
+                        return Ok(Validation::NotModified);
+                    }
+                    other => other.map_err(StorageError::from_provider_read)?,
+                }
+            };
+            let meta = ObjectMetadata {
+                size: response.meta.size,
+                e_tag: response.meta.e_tag.clone(),
+            };
+            let bytes = {
+                let _timer = Timer::new(|p| &mut p.range_body_ns);
+                collect_range_body(response).await?
+            };
+            origin_record(|o| {
+                o.range_gets += 1;
+                o.range_bytes += bytes.len() as u64;
+            });
+            Ok(Validation::Changed(meta))
+        };
+        self.read(request)
     }
 
     /// Object length via HEAD (P0b): the parquet `ChunkReader` needs the
@@ -902,7 +1016,15 @@ pub fn fetch_metadata(
     // content (fixtures, HadoopTables reuse names; a new commit keeps
     // its own name but the catalog can serve any metadata-location).
     // Manifests/manifest-lists/DV puffins are content-unique and cached.
-    let bytes = io.get_bytes(metadata_location_key)?;
+    // The scan path reads it through `reuse::validate::read_pointer_target`
+    // instead, which with `lakehouse.reuse_metadata` off is this same
+    // uncached GET, and with `validate` asks the provider before serving
+    // bytes it holds (spec 23 §6). The write path reads it here.
+    parse_metadata(io.get_bytes(metadata_location_key)?)
+}
+
+/// Parse the bytes of a metadata.json, gzip or not.
+pub(crate) fn parse_metadata(bytes: Vec<u8>) -> Result<TableMetadata, StorageError> {
     let bytes = maybe_gunzip(bytes)?;
     serde_json::from_slice(&bytes).map_err(|e| StorageError::Decode(e.to_string()))
 }
@@ -997,6 +1119,7 @@ mod tests {
             parallel_small_ranges: false,
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
+            authority: None,
         };
         std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
 
