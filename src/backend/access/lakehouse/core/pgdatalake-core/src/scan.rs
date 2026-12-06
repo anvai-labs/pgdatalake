@@ -1780,6 +1780,177 @@ mod scoped_v3_delete_tests {
             [2, 4]
         );
     }
+
+    /// Spec 23 §5: the setting a scan was prepared with decides how its
+    /// deletion-vector file opens, along the path a scan takes: the plan
+    /// hands it to delete loading, which hands it to the reader. Prepared
+    /// with it off, the container costs one HEAD before its four ranges;
+    /// prepared with it on, the same four ranges and no HEAD.
+    #[test]
+    fn prepared_scan_opens_its_deletion_vector_as_it_was_prepared() {
+        use crate::catalog::metadata::{IcebergTypeMarker, Schema};
+        use crate::read_binding::PreparedReadPlan;
+        use crate::reuse::authority::ReadAuthority;
+        use crate::storage::S3Options;
+        use std::sync::{Arc, Mutex};
+        use tiny_http::{Header, Method, Response, Server};
+
+        let entry = parse_manifest(include_bytes!(
+            "../tests/fixtures/v3_dv_trino/metadata/c8f3429c-a643-49d5-bb73-b60412927f83-m0.avro"
+        ))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+        let descriptor = DeletionVectorDescriptor::read(&entry.data_file).unwrap();
+        let target = descriptor.target.to_owned();
+        let table = target.split_once("/data/").unwrap().0;
+        let root = S3ReadRoot::parse(table.to_owned()).unwrap();
+        let name = entry
+            .data_file
+            .file_path
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut scan = plan(ScanTask {
+            entry,
+            sequence_number: 3,
+            partition_spec_id: 0,
+            partitioned: false,
+        });
+        scan.scoped_v3_data = Some(BTreeMap::from([(
+            target.clone(),
+            ScopedDataFile {
+                file_format: "PARQUET".into(),
+                record_count: 6,
+                sequence_number: 3,
+                partition_spec_id: 0,
+                partition: None,
+                selected: true,
+            },
+        )]));
+        scan.validate_scoped_content(FormatVersion::V3, &root)
+            .unwrap();
+        let puffin = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v3_dv_trino/data/",
+            "dv-20261120_214858_00026_ex4ny-9c4239f4-3360-4a90-8410-10f9ee652cde.puffin"
+        ))
+        .unwrap();
+
+        // the container on loopback: every range answered, every reply
+        // naming the object's true length
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let log = Arc::new(Mutex::new(Vec::<(Method, Option<String>)>::new()));
+        let listener = server.clone();
+        let recorded = log.clone();
+        let responder = std::thread::spawn(move || {
+            for request in listener.incoming_requests() {
+                assert!(request.url().ends_with(&name), "{}", request.url());
+                let range = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Range"))
+                    .map(|header| header.value.as_str().to_owned());
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((request.method().clone(), range.clone()));
+                let bounds = range
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix("bytes="))
+                    .and_then(|value| value.split_once('-'))
+                    .map(|(start, end)| {
+                        (
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap(),
+                        )
+                    });
+                let reply = match bounds {
+                    Some((start, end)) => {
+                        assert!(start <= end && end < puffin.len());
+                        Response::from_data(puffin[start..=end].to_vec())
+                            .with_status_code(206)
+                            .with_header(
+                                Header::from_bytes(
+                                    "Content-Range",
+                                    format!("bytes {start}-{end}/{}", puffin.len()),
+                                )
+                                .unwrap(),
+                            )
+                    }
+                    None => Response::from_data(puffin.clone()),
+                };
+                request
+                    .respond(
+                        reply
+                            .with_header(Header::from_bytes("ETag", "\"fixture\"").unwrap())
+                            .with_header(
+                                Header::from_bytes(
+                                    "Last-Modified",
+                                    "Sat, 21 Nov 2026 14:00:00 GMT",
+                                )
+                                .unwrap(),
+                            ),
+                    )
+                    .unwrap();
+            }
+        });
+        let schema = Schema {
+            struct_type: IcebergTypeMarker::Struct,
+            schema_id: 0,
+            fields: Vec::new(),
+        };
+        let s3 = S3Options {
+            endpoint: Some(format!("http://{}", server.server_addr())),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("test-key".into()),
+            secret_access_key: Some("test-secret".into()),
+            path_style: true,
+        };
+
+        let mut ranges_by_setting = BTreeMap::new();
+        for skip_file_head in [false, true] {
+            let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
+            let before = log.lock().unwrap().len();
+            PreparedReadPlan::legacy_under(
+                scan.clone(),
+                schema.clone(),
+                s3.clone(),
+                None,
+                ReadAuthority::PerOpen,
+            )
+            .unwrap();
+            let after = log.lock().unwrap()[before..].to_vec();
+            let heads = after
+                .iter()
+                .filter(|(method, _)| method == &Method::Head)
+                .count();
+            let ranges: Vec<_> = after
+                .iter()
+                .filter(|(method, _)| method == &Method::Get)
+                .map(|(_, range)| range.clone())
+                .collect();
+            // trailer, magic, footer, the selected blob, and a HEAD first
+            // only when the scan was prepared with the setting off
+            assert_eq!(heads, usize::from(!skip_file_head), "{after:?}");
+            assert_eq!(
+                ranges.len(),
+                4,
+                "skip_file_head={skip_file_head}: {after:?}"
+            );
+            assert!(ranges.iter().all(Option::is_some), "{after:?}");
+            assert_eq!(after.len(), ranges.len() + heads, "{after:?}");
+            if !skip_file_head {
+                assert_eq!(after[0].0, Method::Head, "the HEAD comes first: {after:?}");
+            }
+            ranges_by_setting.insert(skip_file_head, ranges);
+        }
+        assert_eq!(ranges_by_setting[&false], ranges_by_setting[&true]);
+        server.unblock();
+        responder.join().unwrap();
+    }
 }
 
 #[cfg(test)]

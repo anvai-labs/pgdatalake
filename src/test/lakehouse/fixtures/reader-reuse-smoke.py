@@ -500,6 +500,12 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     assert "raised after a scan" in failed["output"], failed["output"]
     outside_after_failure = scans_outside_executor(backend, origin, objects, analyzed,
                                                    next(iter(unanalyzed), None), 0)
+    # The probes run with the settings on, so a file open sends no HEAD
+    # (spec 23 §5). ANALYZE opened each table's file once, itself: two footer
+    # ranges that reached the origin.
+    for table, requests in outside_after_failure["analyze"].items():
+        assert requests["data_head"] == 0 and requests["footer_range"] == 2, (
+            "ANALYZE did not open the file itself", table, requests)
     backend.must("COMMIT;")
 
     opened = 0 if face == "managed" else 1
@@ -537,13 +543,12 @@ def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
     outside_while_open = scans_outside_executor(backend, origin, objects, analyzed,
                                                 next(iter(unanalyzed[1:]), None), 1)
     # ANALYZE opened each table's file twice, itself: two opens are four
-    # footer ranges that reached the origin, and a HEAD each unless the arm
-    # trusts the manifest's lengths (spec 23 §5). The managed cursor's fetch
-    # cached those very ranges under its own handle; a scan that joined it
-    # would have sent none.
-    heads = 0 if ARMS["on"].get("lakehouse.skip_file_head") == "on" else 2
+    # footer ranges that reached the origin, and no HEAD, the probes running
+    # with the settings on (spec 23 §5). The managed cursor's fetch cached
+    # those very ranges under its own handle; a scan that joined it would
+    # have sent none.
     for table, requests in outside_while_open["analyze"].items():
-        assert requests["data_head"] == heads and requests["footer_range"] == 4, (
+        assert requests["data_head"] == 0 and requests["footer_range"] == 4, (
             "ANALYZE read the cursor's old snapshot", table, requests)
     fetched = measure(backend, origin, objects,
                       f"FETCH 1 IN {tag}_cur; CLOSE {tag}_cur; COMMIT;")

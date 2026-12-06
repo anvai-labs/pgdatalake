@@ -483,14 +483,18 @@ mod tests {
         len: u64,
     }
 
-    /// One Parquet object under a `file://` root whose HEADs are counted.
-    fn local_parquet(rows: usize) -> LocalParquet {
+    fn parquet_bytes(rows: usize) -> Vec<u8> {
         let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
         let mut writer =
             parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
-        let bytes = writer.into_inner().unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    /// One Parquet object under a `file://` root whose HEADs are counted.
+    fn local_parquet(rows: usize) -> LocalParquet {
+        let bytes = parquet_bytes(rows);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("data.parquet"), &bytes).unwrap();
         let heads = Arc::new(AtomicU64::new(0));
@@ -590,6 +594,92 @@ mod tests {
             1,
             "no HEAD follows a refusal"
         );
+    }
+
+    /// Spec 23 §5: every response the store gives must name the declared
+    /// length, the metadata range's too. A tail that names it and a
+    /// metadata range that names another length is the manifest error,
+    /// on the second response.
+    #[test]
+    fn a_metadata_response_naming_another_length_is_the_manifest_error() {
+        use crate::storage::{Location, S3Options};
+        use std::time::Duration;
+        use tiny_http::{Header, Method, Response, Server};
+
+        let object = parquet_bytes(64);
+        let len = object.len() as u64;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let io = StorageIo::open_bound_s3(
+            &Location::S3 {
+                bucket: "fixture".into(),
+                key: "data.parquet".into(),
+            },
+            &S3Options {
+                endpoint: Some(format!("http://{}", server.server_addr())),
+                region: Some("us-east-1".into()),
+                access_key_id: Some("test-key".into()),
+                secret_access_key: Some("test-secret".into()),
+                path_style: true,
+            },
+        )
+        .unwrap();
+        let responder = std::thread::spawn(move || {
+            // the tail names the object's true length, the metadata another
+            for named in [len, len + 5] {
+                let request = server
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &Method::Get);
+                let range = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Range"))
+                    .unwrap()
+                    .value
+                    .as_str()
+                    .strip_prefix("bytes=")
+                    .unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let (start, end) = (
+                    start.parse::<usize>().unwrap(),
+                    end.parse::<usize>().unwrap(),
+                );
+                assert!(end < object.len());
+                let mut reply =
+                    Response::from_data(object[start..=end].to_vec()).with_status_code(206);
+                reply.add_header(
+                    Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{named}"))
+                        .unwrap(),
+                );
+                reply.add_header(Header::from_bytes("ETag", "\"fixture\"").unwrap());
+                reply.add_header(
+                    Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT").unwrap(),
+                );
+                request.respond(reply).unwrap();
+            }
+            assert!(server
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none());
+        });
+        let io = io.with_declared_len(len);
+        let result = io.read(read_footer(
+            &io,
+            "data.parquet",
+            Some(len),
+            None,
+            FooterFetch::Direct,
+        ));
+        let error = result.err().expect("a second length is refused");
+        assert!(
+            matches!(&error, StorageError::Decode(message) if message == &format!(
+                "parquet: object size {} differs from the manifest's {len} (data.parquet)",
+                len + 5
+            )),
+            "{error}"
+        );
+        responder.join().unwrap();
     }
 
     /// A wave's own read caps the metadata it retains; a demanded open has

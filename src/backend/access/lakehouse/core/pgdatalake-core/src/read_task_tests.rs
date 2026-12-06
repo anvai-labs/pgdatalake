@@ -807,6 +807,98 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
     }
 }
 
+/// The lookahead fixture with the last file's manifest size one byte past
+/// the object.
+fn overstated_last_objects() -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = lookahead_objects();
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    entries[3].data_file.file_size_in_bytes += 1;
+    let bytes = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0].manifest_length = bytes.len() as i64;
+    objects.insert("data.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    objects
+}
+
+/// Spec 23 §5, for a file a wave has read ahead into: the wave keeps no
+/// failed footer, and the open that file then gets reads its tail once more
+/// and raises the manifest error. The file costs two ranged GETs and no
+/// HEAD, no row of it is returned, and the files before it returned theirs.
+#[test]
+fn a_wave_leaves_a_mismatched_file_to_the_open_that_raises() {
+    let _forced = crate::read_parallel::test_skip_file_head(true);
+    let fixture = SignedFixture::new(overstated_last_objects(), ProviderResponse::Available);
+    let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
+    let first = stream.next_batch().unwrap().unwrap();
+    assert_eq!(long_column(first.record_batch(), 0).values(), &[20, 20]);
+    drop(first);
+    for _ in 0..2 {
+        let batch = stream.next_batch().unwrap().unwrap();
+        assert_eq!(
+            long_column(batch.record_batch(), 0)
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(99), Some(20), None]
+        );
+    }
+    let result = stream.next_batch();
+    assert!(
+        matches!(
+            &result,
+            Err(VisibleReadError::Storage(StorageError::Decode(message)))
+                if message.contains("differs from the manifest")
+        ),
+        "{result:?}"
+    );
+    let stats = stream.file_open_stats();
+    let asked = object_requests(&fixture, 0, LAST);
+    // Footer slots are a pool the process shares: when another test holds
+    // them the wave cannot read ahead into the last file. It was read ahead
+    // when it was started and then deferred with its error.
+    let read_ahead = stats.lookahead_started == 2;
+    assert_eq!(stats.lookahead_deferred, u64::from(read_ahead));
+    assert_eq!(asked.len(), 1 + usize::from(read_ahead), "{asked:?}");
+    assert!(asked
+        .iter()
+        .all(|r| r.method == Method::Get && r.range.is_some()));
+    // the wave's read and the open's read asked for the same tail
+    assert!(asked.windows(2).all(|pair| pair[0].range == pair[1].range));
+}
+
+/// Spec 23 §5: the setting is read once, when the scan's plan is prepared.
+/// A plan prepared with it on opens its data file without a HEAD after the
+/// setting has been turned off; a plan prepared with it off still sends
+/// one after the setting has been turned on. The rows are the same.
+#[test]
+fn a_scan_keeps_the_setting_its_plan_was_prepared_with() {
+    let fixture = SignedFixture::ordinary();
+    let (prepared_on, prepared_off) = {
+        let _on = crate::read_parallel::test_skip_file_head(true);
+        let prepared_on = fixture.plan(None).prepare().unwrap();
+        let _off = crate::read_parallel::test_skip_file_head(false);
+        let prepared_off = fixture.plan(None).prepare().unwrap();
+        (prepared_on, prepared_off)
+    };
+    for (prepared, skip_file_head, heads) in [(prepared_on, true, 0), (prepared_off, false, 1)] {
+        // the setting now says the opposite of what the plan was prepared with
+        let _flipped = crate::read_parallel::test_skip_file_head(!skip_file_head);
+        let before = fixture.requests().len();
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        // the open alone: its two footer ranges, and a HEAD or none
+        let opened = object_requests(&fixture, before, FIRST);
+        assert_eq!(
+            opened.iter().filter(|r| r.method == Method::Head).count(),
+            heads,
+            "prepared with skip_file_head={skip_file_head}: {opened:?}"
+        );
+        assert_eq!(opened.iter().filter(|r| r.range.is_some()).count(), 2);
+        assert_eq!(scores(&mut rows), [20, 20]);
+    }
+}
+
 /// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
 /// position-delete and equality-delete files are read whole, one GET each,
 /// under either setting; a declared length removes the data file's HEAD.
