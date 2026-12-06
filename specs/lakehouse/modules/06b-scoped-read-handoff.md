@@ -144,6 +144,99 @@ Both waits retain their separate phase timers. Local fixture reads use
 the SDK's direct range read. If a file shrinks after opening, that read
 returns an error without entering the SDK's file stream loop.
 
+## One handle per scoped scan under the statement scope (2026-12-05)
+
+The statement scope of [spec 23](../23-reader-reuse.md) §4 now reaches
+bound and scoped reads. Under `lakehouse.reuse_scope = statement` a bound
+scan opens one storage handle when it is prepared, and every object it opens
+from the manifest list on (manifest list, manifests, delete files, deletion
+vectors and data files) is read through a clone of that handle: one
+object-store client and one `scope_id` per scan. With the setting off nothing
+changes: every object opens a handle of its own, as before. There is no new
+GUC.
+
+The observation that admits the scan is not part of the scan. It still loads
+the catalog pointer and reads the metadata object through a handle of its
+own. A scan of N data files with M manifests and D delete files therefore
+opens 2 + M + D + N handles with the setting off and 2 with it on.
+
+The scan takes the setting when it is prepared, never when a file opens. Its
+files open later, and a published reader opens them outside any executor
+statement and possibly on another thread, where the setting cannot be read.
+While a statement is running the scan follows the setting as that statement
+started (R2: the statement running now decides, the one the host took up
+last); while none is, a published
+reader or anything between the fetches of a cursor, it follows the setting as
+it is then and shares within itself only. A paused cursor's scope is never
+asked, so a scan prepared under it takes no decision from the cursor and
+leaves nothing in its scope. The decision travels with the prepared plan as
+its `ReadAuthority`.
+
+What stays per open, whichever handle serves it:
+
+- the root-scoping check: an object outside the approved table root is
+  refused before the handle is used, with `42501` as before;
+- the admission check and the token: the scan's handle carries no interrupt.
+  Each open is checked against the root's interrupt and then attaches its
+  own `ReadInterrupt` or `ReadCancellation` to its own clone, so one open's
+  token never reaches another open of the same scan, and a cancelled read
+  leaves a sibling read of the same scan alone;
+- the length probe: every file open still sends its HEAD, unless the
+  manifest-length open is on (spec 23 §5);
+- the read window, coalescing and parallel-range settings, which each open
+  sets on its own clone.
+
+The handle carries the root's request meter, so the meter still sees every
+request.
+
+**R1 holds.** A key or range not yet read through the handle is a cache miss
+and reaches the provider. Two bound scans never share a handle, a scan and a
+sibling root never share one, and inside one scan every object is read for
+the first time through the handle, so the provider is asked about every
+object as before. The only requests one handle can remove are re-reads of an
+object the same scan already read, which is what the block cache does within
+any handle.
+
+What this saves is one storage client construction per file per scan, and on
+a real endpoint the handshake each new client costs (with
+`lakehouse.transport_pool = on` the pool already shares clients, and only the
+construction is saved). On a single pass over the files the request counts do
+not change, and neither do rows.
+
+A file the same scan reads again, after a rescan or a rewind, with file opens
+one at a time, is served from the block cache, as from any handle that read
+it before: with the setting on the later pass sends the length probe only,
+one request per file instead of five (the probe, two footer ranges and two
+data ranges). A look-ahead wave reads its footers through the handle and
+never caches them, and a rewind drops the footers it kept, so its files ask
+for the probe and both footer ranges again on the later pass.
+
+The evidence is the Rust tests of `read_task_tests.rs` and `read_binding.rs`:
+the signed loopback provider, which records every request, and the
+thread-local count of remote handles a test thread opens. For the test table
+(two data files, two manifests, one equality-delete file) a bound scan opens
+7 handles with the setting off and 2 with it on; for a four-file table read
+in a footer-lookahead wave, 9 and 2; the request records are identical, the
+rows are the same, the wave reuses its footers as before, and the length
+probe and both footer ranges of a second file reach the provider through the
+shared handle. The same tests pin that a token on one open does not cancel a
+sibling open, that the meter sees every request through the shared handle,
+that the setting is taken at preparation and not at a file open, and that a
+scan prepared while a paused cursor's scope is on top follows the setting
+and shares within itself only; that a cursor fetched for the first time from
+inside a later statement keeps the decision of its own start; that the route
+a sharing scan's plan takes, `ReadAuthority::Scan`, keeps the per-open checks
+(an object outside the root is refused and a raised interrupt stops an in-root
+open, neither opening a handle) and that `prepare()` inside a sharing
+statement honors the root's interrupt probe before any file is requested;
+and that a file read again by the same scan costs its length probe only, and
+five requests with the setting off. The
+managed cut reads its manifest list and manifest through the same handle (3
+handles off, 2 on). Evidence class: emulator or fixture. What this is not:
+the loopback origin is plain HTTP, so no local fixture demonstrates a
+handshake or a latency saving. That needs a TLS endpoint and a client-side
+connection count and remains a provider receipt to take.
+
 ## Superseded
 
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.

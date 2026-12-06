@@ -8,7 +8,8 @@ use crate::published_reader::{
     VisibleBatchStream, VisibleReadError, VisibleScanRequest,
 };
 use crate::read_binding::{
-    BoundSnapshotPlan, PgDatalakeReadStatus, ReadBinding, ReadTaskOptions, TaskOpenError,
+    BoundSnapshotPlan, PgDatalakeReadStatus, PreparedReadPlan, ReadBinding, ReadTaskOptions,
+    TaskOpenError,
 };
 use crate::scan::ScanPredicate;
 use crate::session::S3ClientOptions;
@@ -1040,6 +1041,109 @@ fn scoped_prepare_preserves_postgresql_interrupt_probe() {
     assert_eq!(error.1, StorageError::ReadInterrupted.to_string());
 }
 
+/// Spec 23 §4, seam: inside a statement that shares, a bound scan's objects
+/// are read through clones of the scan's one handle, and every open is still
+/// checked against the root's interrupt before it reads. A raised probe stops
+/// the preparation before the delete file is requested, as it does with the
+/// setting off.
+#[test]
+fn a_sharing_scans_prepare_honors_the_interrupt_probe_through_its_one_handle() {
+    use crate::reuse::scope::{self, ReuseScope};
+    use std::cell::Cell;
+
+    thread_local! {
+        static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn pg_interrupt() -> bool {
+        INTERRUPTED.with(Cell::get)
+    }
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let fixture = SignedFixture::ordinary();
+    let plan = fixture.plan_with_interrupt(None, Some(pg_interrupt));
+    let planned = fixture.requests();
+    assert!(planned
+        .iter()
+        .all(|request| !matches!(request.name, FIRST | LATER | DELETE)));
+
+    INTERRUPTED.with(|flag| flag.set(true));
+    let result = plan.prepare();
+    INTERRUPTED.with(|flag| flag.set(false));
+    scope::leave(1);
+    scope::set_mode(ReuseScope::Off);
+    assert_eq!(fixture.requests(), planned);
+    let error = result
+        .err()
+        .expect("the probe must stop the open through the scan's handle");
+    assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable);
+    assert_eq!(error.1, StorageError::ReadInterrupted.to_string());
+}
+
+/// Spec 23 §4, seam: a file the same scan reads again is served from the
+/// block cache. With the setting on the scan's one handle read the footer,
+/// so the second pass costs the length probe only; with it off every open
+/// has a handle of its own and reads the footer again.
+#[test]
+fn a_rescanned_file_re_reads_only_its_length_probe_through_the_scans_handle() {
+    use crate::reuse::scope::{self, ReuseScope};
+    use tiny_http::Method;
+
+    let passes = |sharing: bool| {
+        scope::set_mode(if sharing {
+            ReuseScope::Statement
+        } else {
+            ReuseScope::Off
+        });
+        scope::enter(1);
+        let fixture = SignedFixture::ordinary();
+        let read = fixture.plan(None).prepare().unwrap();
+        let first = open_and_read(&read);
+        let mark = fixture.requests().len();
+        let second = open_and_read(&read);
+        scope::leave(1);
+        scope::set_mode(ReuseScope::Off);
+        assert_eq!(second, first, "the rows do not depend on the setting");
+        fixture
+            .requests()
+            .split_off(mark)
+            .into_iter()
+            .filter(|request| request.name == FIRST)
+            .map(|request| (request.method, request.range.is_some()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        passes(false),
+        // the length probe, two footer ranges, two data ranges
+        vec![
+            (Method::Head, false),
+            (Method::Get, true),
+            (Method::Get, true),
+            (Method::Get, true),
+            (Method::Get, true)
+        ],
+        "a handle of its own reads the file again"
+    );
+    assert_eq!(
+        passes(true),
+        vec![(Method::Head, false)],
+        "the scan's handle still holds the footer: the length probe only"
+    );
+}
+
+/// Open the first task of a prepared scan and read it to the end.
+fn open_and_read(read: &PreparedReadPlan) -> Vec<crate::parquet::CellValue> {
+    let mut rows = read
+        .open_task(0, &["score"], ReadTaskOptions::default())
+        .unwrap();
+    let mut values = Vec::new();
+    while rows.next().unwrap() {
+        values.push(rows.value(0));
+    }
+    values
+}
+
 #[test]
 fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files() {
     extern "C" fn interrupted() -> bool {
@@ -1569,6 +1673,445 @@ fn tiled_read_cancels_held_data_without_cancelling_sibling() {
     let first = first.next_batch().unwrap().unwrap();
     assert_eq!(first.record_batch().num_rows(), 2);
     assert_eq!(first.record_batch().num_columns(), 0);
+}
+
+/// Spec 23 §4, seam: a bound scan inside a statement that shares reads every
+/// object it opens through clones of one handle. With the setting off every
+/// object has a handle of its own, as before. The requests and the rows do
+/// not depend on the setting (R1): a key or range not yet read through the
+/// shared handle is a miss, so the first read of each file reaches the
+/// provider. The observation that admits the scan keeps its own handle.
+#[test]
+fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    struct Run {
+        /// Remote handles opened on this thread after the observation, the
+        /// preparation and each data file.
+        handles: Vec<u64>,
+        /// The provider's record after the preparation and after each file.
+        requests: Vec<Vec<SignedRequest>>,
+        scores: Vec<Vec<CellValue>>,
+    }
+    let run = |mode: ReuseScope| {
+        scope::set_mode(mode);
+        scope::enter(1);
+        let fixture = SignedFixture::ordinary();
+        let before = crate::storage::test_remote_opens();
+        let binding = ReadBinding::new(
+            UUID,
+            ROOT.into(),
+            "site".into(),
+            "us-east-1".into(),
+            &fixture.endpoint,
+            "fixture".into(),
+        )
+        .unwrap();
+        let observed = binding
+            .observe(&["ns"], "events", fixture.client(), None)
+            .unwrap();
+        let mut handles = vec![crate::storage::test_remote_opens() - before];
+        let read = observed
+            .plan_snapshot(PIN, None)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        handles.push(crate::storage::test_remote_opens() - before);
+        let mut requests = vec![fixture.requests()];
+        let mut scores = Vec::new();
+        for task in 0..2 {
+            let mut rows = read
+                .open_task(task, &["score"], ReadTaskOptions::default())
+                .unwrap();
+            let mut file = Vec::new();
+            while rows.next().unwrap() {
+                file.push(rows.value(0));
+            }
+            scores.push(file);
+            handles.push(crate::storage::test_remote_opens() - before);
+            requests.push(fixture.requests());
+        }
+        scope::leave(1);
+        Run {
+            handles,
+            requests,
+            scores,
+        }
+    };
+    let off = run(ReuseScope::Off);
+    let on = run(ReuseScope::Statement);
+
+    // Off: the observation; then one handle each for the manifest list, the
+    // two manifests and the delete file; then one per data file.
+    assert_eq!(off.handles, [1, 5, 6, 7]);
+    // On: the observation's handle, then one for the whole scan.
+    assert_eq!(on.handles, [1, 2, 2, 2]);
+    assert_eq!(
+        on.requests, off.requests,
+        "the same requests reach the provider"
+    );
+    assert_eq!(on.scores, off.scores);
+    assert_eq!(on.scores[0], [CellValue::Int64(20), CellValue::Int64(20)]);
+    assert_eq!(
+        on.scores[1],
+        [CellValue::Int64(99), CellValue::Int64(20), CellValue::Null]
+    );
+
+    // R1: the later file was first read through the handle after the first
+    // file had filled the cache under the same scope. Its length probe, both
+    // footer ranges and its data ranges all reached the provider.
+    // (The snapshots are taken after the preparation and after each file.)
+    let after_first = on.requests[1].len();
+    let later: Vec<_> = on.requests[2][after_first..].iter().collect();
+    assert!(later.iter().all(|request| request.name == LATER));
+    let later_len = fixture_objects(Some(7))[LATER].len();
+    assert_eq!(later[0].method, Method::Head);
+    assert_eq!(
+        (later[1].method.clone(), later[1].range),
+        (Method::Get, Some((later_len - 8, later_len - 1))),
+        "the footer tail"
+    );
+    assert_eq!(later[2].method, Method::Get);
+    assert_eq!(
+        later[2].range.map(|(_, last)| last + 1),
+        Some(later_len - 8),
+        "the footer metadata ends where the tail starts"
+    );
+}
+
+/// Spec 23 §4, seam: under the statement scope the tiles of one plan read
+/// through clones of one handle, and the token a tile attaches to its opens
+/// stays with that tile. A held read of the later tile cancels that tile's
+/// token and only that token: the first tile reads its file to the end
+/// through the same handle. The handle carries the root's request meter, so
+/// the meter still sees every object request.
+#[test]
+fn shared_scan_handle_keeps_each_opens_cancellation_to_its_own_open() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let cancellation = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        fixture_objects(Some(7)),
+        ProviderResponse::Held {
+            object: LATER,
+            cancellation: cancellation.clone(),
+            release: Some(held),
+        },
+    );
+    let meter = crate::storage::S3RequestMeter::default();
+    let before = crate::storage::test_remote_opens();
+    let plan = fixture
+        .published_table()
+        .with_request_meter(meter.clone())
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[], 1, 0),
+        )
+        .unwrap();
+    let mut tiles = plan.tiles(ReadTileLimits {
+        max_files: NonZeroUsize::MIN,
+        ..ReadTileLimits::default()
+    });
+    let mut first = tiles
+        .next()
+        .unwrap()
+        .open(ReadCancellation::default())
+        .unwrap();
+    let mut later = tiles.next().unwrap().open(cancellation).unwrap();
+    scope::leave(1);
+    assert!(matches!(
+        later.next_batch(),
+        Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+    ));
+    assert_eq!(meter.snapshot().range_get.unknown, 1);
+    assert_eq!(meter.snapshot().range_get.in_flight, 0);
+    release.send(()).unwrap();
+    assert!(matches!(
+        later.next_batch(),
+        Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+    ));
+    let first_batch = first.next_batch().unwrap().unwrap();
+    assert_eq!(first_batch.record_batch().num_rows(), 2);
+    assert_eq!(first_batch.record_batch().num_columns(), 0);
+    assert_eq!(
+        crate::storage::test_remote_opens() - before,
+        2,
+        "the observation's handle and the scan's, for both tiles"
+    );
+
+    let wire = fixture.requests();
+    let count = |method, ranged| {
+        u64::try_from(
+            wire.iter()
+                .filter(|r| r.name != CATALOG && r.method == method && r.range.is_some() == ranged)
+                .count(),
+        )
+        .unwrap()
+    };
+    let requests = meter.snapshot();
+    assert_eq!(requests.range_get.attempts(), count(Method::Get, true));
+    assert_eq!(requests.whole_get.http_2xx, count(Method::Get, false));
+    assert_eq!(requests.head.http_2xx, count(Method::Head, false));
+    scope::set_mode(ReuseScope::Off);
+}
+
+/// Spec 23 §4, seam: a scan takes the setting when it is prepared, not when
+/// a file opens. A scan prepared in a sharing statement keeps its one handle
+/// after the statement ends, where a published reader opens its files; a
+/// scan prepared with the setting off opens a handle per file even if the
+/// setting is on by then. The rows are the same either way.
+#[test]
+fn scoped_scan_decides_its_handle_when_prepared_not_when_a_file_opens() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let open_all = |read: &PreparedReadPlan| {
+        let before = crate::storage::test_remote_opens();
+        let mut scores = Vec::new();
+        for task in 0..2 {
+            let mut rows = read
+                .open_task(task, &["score"], ReadTaskOptions::default())
+                .unwrap();
+            let mut file = Vec::new();
+            while rows.next().unwrap() {
+                file.push(rows.value(0));
+            }
+            scores.push(file);
+        }
+        (crate::storage::test_remote_opens() - before, scores)
+    };
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let shared_fixture = SignedFixture::ordinary();
+    let shared = shared_fixture.plan(None).prepare().unwrap();
+    scope::leave(1);
+    scope::set_mode(ReuseScope::Off);
+    let (handles, shared_scores) = open_all(&shared);
+    assert_eq!(
+        handles, 0,
+        "the prepared scan opens its files through its one handle"
+    );
+
+    scope::enter(2);
+    let alone_fixture = SignedFixture::ordinary();
+    let alone = alone_fixture.plan(None).prepare().unwrap();
+    scope::leave(2);
+    scope::set_mode(ReuseScope::Statement);
+    let (handles, alone_scores) = open_all(&alone);
+    assert_eq!(
+        handles, 2,
+        "a scan prepared with the setting off opens one handle per file"
+    );
+    assert_eq!(shared_scores, alone_scores);
+    scope::set_mode(ReuseScope::Off);
+}
+
+/// Spec 23 §4 (R2, seam): a bound scan prepared while a paused cursor's scope
+/// is on top is not the cursor's and takes no decision from it. The cursor
+/// started with sharing on; with the setting off by now the scan opens a
+/// handle per object, and with it on again, no statement running, it shares
+/// within itself only. Either way the cursor's scope is left as it was: the
+/// one live paused scope, which goes on running and ends alone.
+#[test]
+fn a_bound_scan_prepared_under_a_paused_cursor_shares_within_itself_only() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let fixture = SignedFixture::ordinary();
+    let prepare = || {
+        let before = crate::storage::test_remote_opens();
+        let read = fixture.plan(None).prepare().unwrap();
+        (crate::storage::test_remote_opens() - before, read)
+    };
+    let open_all = |read: &PreparedReadPlan| {
+        let before = crate::storage::test_remote_opens();
+        let mut scores = Vec::new();
+        for task in 0..2 {
+            let mut rows = read
+                .open_task(task, &["score"], ReadTaskOptions::default())
+                .unwrap();
+            let mut file = Vec::new();
+            while rows.next().unwrap() {
+                file.push(rows.value(0));
+            }
+            scores.push(file);
+        }
+        (crate::storage::test_remote_opens() - before, scores)
+    };
+
+    // The cursor's statement started with sharing on. Between its fetches it
+    // is on top of the stack and not running.
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    scope::set_running(1, false);
+    assert_eq!(scope::paused(), 1);
+
+    // The setting is off by now: the scan follows it, not the paused cursor.
+    scope::set_mode(ReuseScope::Off);
+    let (prepared, alone) = prepare();
+    let (opened, alone_scores) = open_all(&alone);
+    // the observation, then one handle each for the manifest list, the two
+    // manifests and the delete file; then one per data file
+    assert_eq!(
+        (prepared, opened),
+        (5, 2),
+        "the scan follows the setting, not the paused cursor"
+    );
+
+    // The setting is on again and no statement runs: the scan shares within
+    // itself only.
+    scope::set_mode(ReuseScope::Statement);
+    let (prepared, shared) = prepare();
+    let (opened, shared_scores) = open_all(&shared);
+    assert_eq!(
+        (prepared, opened),
+        (2, 0),
+        "one handle for the scan, and none per file"
+    );
+    assert_eq!(shared_scores, alone_scores);
+
+    // The cursor's scope is as it was: the one live paused scope.
+    assert_eq!(scope::paused(), 1);
+    scope::set_running(1, true);
+    assert_eq!(scope::paused(), 0);
+    scope::leave(1);
+    scope::set_mode(ReuseScope::Off);
+}
+
+/// Spec 23 §4 (R2, running order): a cursor fetched for the first time from
+/// inside a later statement is the statement running then. Its scan takes
+/// the decision of the cursor's own start, not the later statement's, and
+/// the later statement shares again when the fetch has returned.
+#[test]
+fn a_bound_scan_follows_the_statement_taken_up_last() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let fixture = SignedFixture::ordinary();
+    let handles = || {
+        let before = crate::storage::test_remote_opens();
+        let read = fixture.plan(None).prepare().unwrap();
+        let mut rows_seen = 0;
+        for task in 0..2 {
+            let mut rows = read
+                .open_task(task, &["score"], ReadTaskOptions::default())
+                .unwrap();
+            while rows.next().unwrap() {
+                rows_seen += 1;
+            }
+        }
+        (crate::storage::test_remote_opens() - before, rows_seen)
+    };
+
+    // A cursor that started with sharing off, declared and not running.
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(1);
+    scope::set_running(1, false);
+    // A later statement, started with sharing on, is running.
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(2);
+    let sharing = handles();
+    assert_eq!(sharing.0, 2, "the later statement's scan shares");
+
+    // The cursor is fetched from inside the later statement.
+    scope::set_running(1, true);
+    assert_eq!(
+        handles(),
+        (7, sharing.1),
+        "the cursor's scan follows the cursor's start, not the later statement's"
+    );
+    scope::set_running(1, false);
+    assert_eq!(handles(), sharing, "the later statement shares again");
+
+    scope::leave(2);
+    scope::leave(1);
+}
+
+/// Spec 23 §4, seam: a published reader's footer lookahead opens its wave of
+/// files through clones of the scan's one handle. Each file still costs its
+/// length probe and two footer ranges at the provider before its data, the
+/// wave reuses the footers exactly as with the setting off, and the rows are
+/// the same.
+#[test]
+fn shared_scan_handle_serves_the_footer_lookahead_wave() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let run = |mode: ReuseScope| {
+        scope::set_mode(mode);
+        scope::enter(1);
+        let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
+        let before = crate::storage::test_remote_opens();
+        let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
+        scope::leave(1);
+        let mut scores = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            scores.extend(long_column(batch.record_batch(), 0).iter());
+        }
+        let requests = fixture.requests();
+        let per_file = [FIRST, LATER, LOOKAHEAD, LAST].map(|name| {
+            (
+                requests
+                    .iter()
+                    .filter(|r| r.name == name && r.method == Method::Head)
+                    .count(),
+                requests
+                    .iter()
+                    .filter(|r| r.name == name && r.method == Method::Get && r.range.is_some())
+                    .count(),
+            )
+        });
+        (
+            crate::storage::test_remote_opens() - before,
+            stream.file_open_stats(),
+            per_file,
+            scores,
+        )
+    };
+    scope::set_mode(ReuseScope::Off);
+    let off = run(ReuseScope::Off);
+    let on = run(ReuseScope::Statement);
+
+    // Off: the observation, the manifest list, two manifests and the delete
+    // file, then one handle per data file. On: the observation's and the scan's.
+    assert_eq!((off.0, on.0), (9, 2));
+    assert_eq!(on.1, off.1);
+    assert_eq!(
+        (
+            on.1.waves,
+            on.1.peak_wave_files,
+            on.1.lookahead_started,
+            on.1.lookahead_reused
+        ),
+        (1, 3, 2, 2)
+    );
+    assert_eq!(on.2, off.2);
+    for (heads, ranged) in on.2 {
+        assert_eq!(heads, 1, "one length probe per file");
+        assert!(
+            ranged >= 2,
+            "both footer ranges reach the provider: {ranged}"
+        );
+    }
+    assert_eq!(
+        on.3,
+        [
+            Some(20),
+            Some(20),
+            Some(99),
+            Some(20),
+            None,
+            Some(99),
+            Some(20),
+            None,
+            Some(99),
+            Some(20),
+            None,
+        ]
+    );
+    assert_eq!(on.3, off.3);
 }
 
 #[test]
@@ -2346,4 +2889,49 @@ fn managed_file_delete_material_cancels_during_manifest_planning() {
         );
         assert_eq!(fixture.requests().last().unwrap().name, object);
     }
+}
+
+/// Spec 23 §4, seam: the managed cut plans through the same funnel. Under the
+/// statement scope its manifest list and manifest are read through clones of
+/// one handle. The catalog load and the metadata observation that admit it
+/// are untouched, and so are its requests and its result.
+#[test]
+fn managed_cut_reads_its_manifests_through_the_scans_one_handle() {
+    use crate::managed_delete::prepare_file_deletion;
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let run = |mode: ReuseScope| {
+        scope::set_mode(mode);
+        scope::enter(1);
+        let fixture = SignedFixture::new(file_delete_input(3, false), ProviderResponse::Available);
+        let before = crate::storage::test_remote_opens();
+        let target = format!("{ROOT}/{FIRST}");
+        let packet = prepare_file_deletion(
+            &fixture.published_table(),
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            &file_delete_request(&target, &[1]),
+            &ReadCancellation::default(),
+        )
+        .unwrap();
+        scope::leave(1);
+        (
+            crate::storage::test_remote_opens() - before,
+            fixture.requests(),
+            packet.vector.cardinality,
+        )
+    };
+    let off = run(ReuseScope::Off);
+    let on = run(ReuseScope::Statement);
+    assert_eq!(
+        off.0, 3,
+        "with the setting off: the metadata, the manifest list and the manifest"
+    );
+    assert_eq!(
+        on.0, 2,
+        "with it on: the observation's handle and the scan's"
+    );
+    assert_eq!(on.1, off.1);
+    assert_eq!((on.2, off.2), (1, 1));
 }

@@ -26,8 +26,9 @@ pub(crate) struct PreparedReadPlan {
     s3: S3Options,
     predicate: Option<ScanPredicate>,
     deletes: LoadedDeletes,
-    /// What the plan's files open under: per-open, or the statement's handle
-    /// for scans planned inside a scope (spec 23 §4).
+    /// What the plan's files open under: a handle per object, the statement's
+    /// handle for a legacy scan planned inside a scope, or the bound scan's
+    /// own handle (spec 23 §4).
     authority: ReadAuthority,
     /// Whether this scan's opens trust the manifest's file sizes and send no
     /// HEAD (spec 23 §5). Read from `lakehouse.skip_file_head` once, here,
@@ -53,6 +54,7 @@ impl PreparedReadPlan {
             s3,
             predicate,
             root,
+            authority,
             field_mode,
             format_version: _,
         } = bound;
@@ -71,7 +73,7 @@ impl PreparedReadPlan {
                 field_mode,
                 fields,
             }),
-            ReadAuthority::PerOpen,
+            authority,
         )
     }
 

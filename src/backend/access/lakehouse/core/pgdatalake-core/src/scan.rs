@@ -553,10 +553,23 @@ pub(crate) fn open_read_object(
     s3: Option<&S3Options>,
     root: Option<&crate::read_binding::S3ReadRoot>,
 ) -> Result<(StorageIo, String), StorageError> {
+    open_read_object_through(uri, s3, root, None)
+}
+
+/// `open_read_object`, reading a bound object through a clone of `shared`, the
+/// scan's one handle (spec 23 §4), when the scan has one. An unbound object
+/// has no scan handle and opens as before.
+pub(crate) fn open_read_object_through(
+    uri: &str,
+    s3: Option<&S3Options>,
+    root: Option<&crate::read_binding::S3ReadRoot>,
+    shared: Option<&StorageIo>,
+) -> Result<(StorageIo, String), StorageError> {
     match root {
-        Some(root) => root.open(
+        Some(root) => root.open_through(
             uri,
             s3.ok_or_else(|| StorageError::Config("bound scan has no S3 options".into()))?,
+            shared,
         ),
         None => open_for_location(&parse_location(uri)?, s3, StorageIo::open),
     }

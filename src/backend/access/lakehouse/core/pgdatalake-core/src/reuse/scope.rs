@@ -170,6 +170,37 @@ fn is_running(id: u64) -> bool {
     RUNNING.with(|stack| stack.borrow().contains(&id))
 }
 
+/// The scope of the statement being run, whether or not it shares: the one
+/// the host took up last.
+fn running_scope<R>(f: impl FnOnce(&Scope) -> R) -> Option<R> {
+    let running = RUNNING.with(|stack| stack.borrow().last().copied())?;
+    STACK.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|scope| scope.id == running)
+            .map(f)
+    })
+}
+
+/// Whether a scan prepared now may share its files through one handle (spec
+/// 23 §4, R2): as the statement running now was started, or, with no
+/// statement running, as the setting is now. A paused cursor's scope is
+/// never asked: what runs between its fetches is not the cursor's.
+pub(crate) fn sharing_now() -> bool {
+    running_scope(|scope| scope.enabled)
+        .unwrap_or_else(|| MODE.with(Cell::get) == ReuseScope::Statement)
+}
+
+/// Whether a scan being prepared shares its files through one handle (spec
+/// 23 §4). Decided here, when the scan is prepared, and never when a file
+/// opens: a scan prepared while no statement runs, where a published reader
+/// prepares its scans, shares within itself only.
+pub(crate) fn scan_shares() -> bool {
+    sharing_now()
+}
+
 /// Leave the scope of statement `id`, and no other: each ends with its own
 /// statement, a cursor's with its CLOSE, below or above the others.
 pub(crate) fn leave(id: u64) {

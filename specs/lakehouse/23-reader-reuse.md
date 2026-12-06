@@ -197,13 +197,22 @@ principal, whichever PostgreSQL logins present it. A client whose token comes
 from a token provider shares nothing.
 
 **Seam.** A `ReadAuthority` travels with the prepared plan and is passed
-explicitly: per-open or the statement's handle. With the setting on, objects
-in the statement's bucket are read through clones of that handle; anything
-else opens as before. The length probe (HEAD) is sent on every file open
-unless the manifest-length open is on too (§5). Bound and scoped reads keep
-per-open handles, and the managed cut's authorization flow is not touched.
-A parallel worker is a process of its own with scopes of its own; nothing
-crosses from the leader.
+explicitly: per-open, the statement's handle, or a bound scan's own handle.
+With the setting on, objects in the statement's bucket are read through
+clones of that handle; anything else opens as before. The length probe (HEAD)
+is sent on every file open unless the manifest-length open is on too (§5).
+Bound and scoped reads share per scan:
+under the setting a bound scan opens one handle when it is prepared, and
+every object it opens from the manifest list on is read through a clone of
+it, each open keeping its own token and root-scoping check, while the
+metadata observation that admits the scan keeps a handle of its own
+([06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)).
+The scan takes the setting when it is prepared from the statement running
+now (R2), or, with no statement running, as the setting is then: a scan
+prepared between a cursor's fetches shares within itself only and takes
+nothing from the cursor. The managed cut's authorization flow is not
+touched. A parallel worker is a process of its own with scopes of its own;
+nothing crosses from the leader.
 
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans
@@ -295,12 +304,12 @@ its timeout and its cancellation; only its HEAD is gone.
 **The loud-mismatch rule.** A length in a response that differs from the
 manifest's is `StorageError::Decode`: "object size N differs from the
 manifest's M". The open raises it before that file yields a row, and no
-HEAD follows. The file has then received at most two requests: the range
-that revealed the mismatch, and at most one before it. That earlier request
-is the tail of a footer whose metadata response then named another length,
-or the tail a lookahead wave had already read for that file; the wave keeps
-no failed footer, so the open the file then gets reads its tail once more
-before raising. Earlier files of the same scan may have returned rows by
+HEAD follows. What the file has cost by then depends on how it was opened.
+A footer read costs up to two ranges. A file a look-ahead wave had read is
+read twice: the wave keeps no failed footer and caches nothing, so the open
+the file then gets reads its footer again before raising. The per-task open
+alone has cost the file at most two requests; with the wave before it, at
+most four. Earlier files of the same scan may have returned rows by
 then. A shorter and a longer declared length both fail this
 way (the store clips a longer one, and the `Content-Range` still names the
 true length). A declared length too short to hold a footer, or a negative
@@ -310,14 +319,15 @@ S3), before the reader has a length to compare. The deletion-vector reader
 applies the same law: its trailer's range response supplies the length the
 HEAD used to.
 
-**Which opens skip the HEAD.** Every row is pinned by a signed wire test in
-the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
-`read_parallel.rs`, `scan.rs`). The smoke, through PostgreSQL on both
-faces, establishes the data file's per-task open and the scans opened
-outside the executor. Its tables carry no deletion vector and no bound
-read, so the wave row and the deletion-vector and Parquet delete rows are
-Rust-only; the format 2 deletion-vector path and the write path's read are
-read from the code.
+**Which opens skip the HEAD.** Every row but two is pinned by a signed wire
+test in the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
+`read_parallel.rs`, `scan.rs`). The format 2 deletion-vector path and the
+last row, the COW rewrite and the write path's deletion-vector read, are
+read from the code: no test counts their requests. The smoke, through
+PostgreSQL on both faces, establishes the data file's per-task open and the
+scans opened outside the executor. Its tables carry no deletion vector and
+no bound read, so the wave row and the other deletion-vector and Parquet
+delete rows are Rust-only.
 
 | Open | Setting off | Setting on |
 |---|---|---|
@@ -335,7 +345,8 @@ snapshot like `lakehouse.read_coalescing`: a parallel worker prepares its
 own plan and reads it there, and a scan opened outside the executor reads
 it too. Rows, plans and digests do not depend on it (I2). A first read of
 any object still reaches the provider (I1, R1): the footer's tail range
-stands where the HEAD stood. Bound and scoped reads keep per-open handles.
+stands where the HEAD stood. Bound and scoped reads open their objects as
+the seam in §4 says.
 The format 2 deletion-vector path and the Parquet delete files, read whole,
 make the same requests under both settings.
 
@@ -431,5 +442,6 @@ observation under REPEATABLE READ.
 
 - Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
 - Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json)
+- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
+  measured on the commit of an identical patch before the branch's last rebase
 - Slice 3: pending.

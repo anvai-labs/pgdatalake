@@ -254,8 +254,10 @@ async fn load_footer(
     io: StorageIo,
     key: String,
 ) -> Result<Option<PreparedFooter>, StorageError> {
-    // These ranges use a fresh authorized handle. They are kept by the
-    // cursor for its own opener and never inserted into the block cache.
+    // These ranges use the handle this open was given: its own, or a clone
+    // of the scan's one handle inside a statement that shares. They are kept
+    // by the cursor for its own opener and never inserted into the block
+    // cache.
     let footer = read_footer(
         &io,
         &key,
