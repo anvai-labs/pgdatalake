@@ -6,6 +6,8 @@
 //! capture. The store is process-global too: every origin listens on a
 //! port of its own, so no test's entries reach another's principal.
 
+use std::sync::Arc;
+
 use crate::reuse::meter::RequestCounters;
 use crate::reuse::scope::{self, ReuseScope};
 use crate::reuse::store::{self, Authority, Counters, Held, ReuseMetadata};
@@ -737,6 +739,71 @@ fn a_failed_provider_raises_and_the_entry_stays() {
     let served = origin.since(mark);
     assert_eq!(served.len(), 1, "{served:?}");
     assert_eq!((served[0].status, served[0].is_probe()), (304, true));
+}
+
+/// A probe counts when it is sent, not once its exchange completes: to a
+/// provider that cannot be reached it counts with no exchange at all, and
+/// has no outcome, because the plain fetch that follows fails the same
+/// way. Nothing was learned, so the entry stays. (A store that does not
+/// retry, so the failure is immediate.)
+#[test]
+fn a_probe_to_an_unreachable_provider_counts_with_no_exchange() {
+    let s3 = S3Options {
+        endpoint: Some("http://127.0.0.1:9".into()),
+        region: Some("us-east-1".into()),
+        access_key_id: Some(DEFAULT_KEY.into()),
+        secret_access_key: Some("secret-a".into()),
+        path_style: true,
+    };
+    let authority = Authority::s3("fixture", &s3);
+    let bytes = test_origin::table_objects()
+        .remove(&test_origin::object_path(MANIFEST))
+        .unwrap();
+    let e_tag = test_origin::etag(&bytes);
+    store::global().insert(
+        &authority,
+        &key(MANIFEST),
+        Arc::from(bytes.as_slice()),
+        Arc::from(e_tag.as_str()),
+    );
+    let store = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name("fixture")
+        .with_endpoint("http://127.0.0.1:9")
+        .with_region("us-east-1")
+        .with_access_key_id(DEFAULT_KEY)
+        .with_secret_access_key("secret-a")
+        .with_allow_http(true)
+        .with_virtual_hosted_style_request(false)
+        .with_retry(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let io = StorageIo::test_handle(Box::new(store), "test-unreachable-provider")
+        .test_with_authority("fixture", &s3);
+    let _validated = validated();
+    store::begin_capture();
+    let error = validate::read(&io, &key(MANIFEST)).unwrap_err();
+    assert!(
+        !matches!(
+            error,
+            StorageError::ReadDenied(_) | StorageError::NotFound(_)
+        ),
+        "no answer came back: {error:?}"
+    );
+    assert_eq!(
+        store::end_capture(),
+        ledger(1, 0, 0, 0),
+        "one probe, sent; no exchange, no outcome"
+    );
+    assert!(
+        matches!(
+            store::global().held(&authority, &key(MANIFEST)),
+            Held::Stored { .. }
+        ),
+        "nothing was learned: the entry stays"
+    );
 }
 
 /// A 5xx the client retries is one probe to the ledger, and the stored

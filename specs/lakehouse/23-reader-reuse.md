@@ -531,12 +531,25 @@ footer and data itself.
 | anything else, then a plain fetch that fails | that error | kept: nothing was learned | nothing |
 | the client's retries exhausted (5xx, 408, 429) | by the plain fetch's outcome, as one of the two rows above | | |
 
-`validate_gets` counts each probe once its exchange completes, whatever its
-status; a probe the client retries internally is one probe in the ledger and
-more on the wire. The three outcome counters sum to it unless a provider
-failed a probe's plain fetch too. In `lakehouse.origin_stats()` a probe
-answered 304 or 206 counts as a ranged read of its body's length, 0 or 1
-byte; no other probe counts there.
+`validate_gets` counts each probe when it is sent, whatever comes back: a
+probe the client retries internally is one probe in the ledger and more on
+the wire, and a probe to a provider that cannot be reached counts with no
+exchange at all (the catalog ledger of §2 counts no request that got no
+response). Each probe then ends in exactly one of the other three counters,
+unless it had no outcome: the read was interrupted, or the provider failed
+the probe and the plain fetch alike
+(`a_probe_to_an_unreachable_provider_counts_with_no_exchange` and
+`a_failed_provider_raises_and_the_entry_stays` show probes with none).
+In `lakehouse.origin_stats()` a probe answered 304 or 206 counts as a ranged
+read of its body's length, 0 or 1 byte; no other probe counts there.
+
+**What a 304 proves.** What the server that answers it says: `If-None-Match`
+is compared by weak comparison and the client follows redirects, so the
+decider is whoever answers the probe. That is why a deployment is qualified
+before its 304s are trusted, by the protocol of spec 21 §6.1 (the provider
+build, encryption mode and credential path pinned under test, and a full
+body to a ranged conditional GET disqualifying), which no fixture receipt
+stands in for.
 
 **Why the refetch is pinned.** The 206 names the object's new `ETag` and
 its length. The read behind it carries `If-Match` of that `ETag` and must
@@ -552,7 +565,7 @@ follows a validation in the same statement.
 403, 404 and 412 as errors of their own kinds. Every other answer is one
 generic error: a full body to a ranged request, a `Content-Range` for
 another range, 416, a redirect, a 400, a 5xx or a 408 once the client's
-retries run out, a transport failure, and a refusal whose body is not text.
+retries run out, and a transport failure.
 The validator does not tell among them by their message: it makes the plain
 fetch that a read is always allowed, and the fetch's outcome decides (the
 two "anything else" rows). A provider that fails the probe and the plain
@@ -584,6 +597,7 @@ mate for the pointer's target; then
 `a_range_the_object_cannot_satisfy_drops_the_entry_and_refetches`,
 `a_probe_answered_with_another_range_is_unqualified`,
 `a_failed_provider_raises_and_the_entry_stays`,
+`a_probe_to_an_unreachable_provider_counts_with_no_exchange`,
 `a_probe_the_client_retries_is_one_probe_to_the_ledger`,
 `an_object_without_a_strong_etag_is_fetched_and_never_stored`,
 `a_replacement_without_a_strong_etag_ends_the_objects_reuse`,
@@ -658,7 +672,9 @@ milliseconds. Evidence: emulator or fixture for request behavior; local
 runtime for SQL results. The machine was shared, its load average 8 to 13
 during the run; the pairing shares that between the arms, and the request
 counts and bytes are the oracle here.
-[Paired receipt](modules/fixtures/reader-reuse-validate-paired.json)
+[Paired receipt](modules/fixtures/reader-reuse-validate-paired.json),
+measured on the commit of an identical patch before the branch's rebase
+(§8).
 
 | Workload | Requests on | Requests validate | Metadata bytes on | Metadata bytes validate | Median on, ms (min–max) | Median validate, ms (min–max) |
 |---|---:|---:|---:|---:|---|---|
@@ -684,8 +700,9 @@ What this establishes:
    read.
 2. **No request is saved.** Every workload issues the same count in both
    arms, 8, 8, 42, 16 and 16, and the medians differ by at most 9.2 ms,
-   inside the spread of the samples (16 to 76 ms between each arm's least
-   and greatest): at 10 ms per request there is no round trip to remove,
+   inside the spread of the samples: on the FDW face each arm's least and
+   greatest sample lie 6.8 to 75.8 ms apart (on the managed face 13.1 to
+   86.8 ms). At 10 ms per request there is no round trip to remove,
    and the bytes removed are a few kilobytes on loopback. The saving this
    mode claims is in bytes transferred and in parsing, neither of which
    this fixture prices: the parse time is not measured here, and this
@@ -733,8 +750,11 @@ observation under REPEATABLE READ.
   [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
   measured on the commit of an identical patch before the branch's last rebase
 - Slice 3, the `validate` mode: [paired receipt](modules/fixtures/reader-reuse-validate-paired.json),
-  the on arm against the validate arm, taken on the code commit
-  `b9b7fabd00`; the `root` mode is pending.
+  the on arm against the validate arm, measured on the commit of an
+  identical patch before the branch's rebase (the `source_sha` the receipt
+  records names that commit, which is not in the delivered history); its
+  request and byte counts reproduce on the rebased branch; the `root` mode
+  is pending.
 - The defaults (§9):
   [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
   the off arm set explicitly against the defaults, measured on the commit of

@@ -302,8 +302,10 @@ pub(crate) fn global() -> &'static Store {
 }
 
 /// The validator's storage-operation counters (spec 21 §6.4). Every probe
-/// counts once its exchange completes, whatever the status; each then ends
-/// in exactly one of the other three, unless the provider failed it.
+/// counts when it is sent, whatever comes back, a probe with no exchange
+/// included; each then ends in exactly one of the other three, unless it
+/// had no outcome: the read was interrupted, or the provider failed the
+/// probe and the plain fetch alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     /// One-byte conditional GETs sent to validate a stored object.

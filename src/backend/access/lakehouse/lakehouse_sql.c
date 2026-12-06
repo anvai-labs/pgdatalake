@@ -174,11 +174,13 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
  * request that got no response is not counted, and a same-origin redirect
  * the client follows is one request. Token-endpoint and commit requests are
  * not counted. The validator of stored metadata (spec 23 §6) counts here
- * too: validate_gets is its one-byte conditional GETs, and each ends in
- * validated_reuses (a 304), invalidated_discards (the provider showed the
- * entry changed, gone, replaced after validation or unqualified) or
- * auth_failures (401, 403), unless the provider failed it. The other
- * object-store operations are in lakehouse.origin_stats().
+ * too: validate_gets is its one-byte conditional GETs, each counted as it
+ * is sent, and each ends in validated_reuses (a 304), invalidated_discards
+ * (the provider showed the entry changed, gone, replaced after validation
+ * or unqualified) or auth_failures (401, 403), unless it had no outcome:
+ * the read was interrupted, or the provider failed the probe and the plain
+ * fetch alike. The other object-store operations are in
+ * lakehouse.origin_stats().
  * Reset with lakehouse.request_stats_reset().
  * jsonb so a later counter needs no composite-type change.
  */
