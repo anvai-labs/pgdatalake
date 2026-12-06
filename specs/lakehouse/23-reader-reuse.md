@@ -434,6 +434,13 @@ validated `metadata.json` names without a request of their own, which
 amends invariant I1 and needs the owner's sign-off as such. With the setting
 off, every request sequence is exactly what it was.
 
+The smoke's `default` arm sets none of the three reuse settings, and checks
+all three at their default from the default source before anything runs.
+The check matters for this one: the arm's shape cannot tell a probe from a
+whole fetch, so a role's, a database's or the configuration file's
+`lakehouse.reuse_metadata` would pass it unnoticed. The workloads of every
+arm but `validate` also assert that no probe is sent.
+
 **What it does.** A handle's first read of a metadata object it reads
 through an unbound S3 location (`metadata.json`, a manifest list, a
 manifest) is, when an earlier statement through the same principal stored
@@ -540,8 +547,10 @@ unless it had no outcome: the read was interrupted, or the provider failed
 the probe and the plain fetch alike
 (`a_probe_to_an_unreachable_provider_counts_with_no_exchange` and
 `a_failed_provider_raises_and_the_entry_stays` show probes with none).
-In `lakehouse.origin_stats()` a probe answered 304 or 206 counts as a ranged
-read of its body's length, 0 or 1 byte; no other probe counts there.
+In `lakehouse.origin_stats()` a probe answered 304 counts as a ranged read
+of no bytes, and one answered 206 with the one byte it asked for as a
+ranged read of one byte; no other probe counts there (a 206 with another
+body is an error before it is counted).
 
 **What a 304 proves.** What the server that answers it says: `If-None-Match`
 is compared by weak comparison and the client follows redirects, so the
@@ -689,7 +698,7 @@ measured on the commit of an identical patch before the branch's rebase
 
 "Metadata bytes" are the bodies of the `metadata.json`, manifest-list and
 manifest responses a statement received, whole or by a probe. Catalog
-requests (112 to 245 bytes a statement) and data bytes are identical in the
+requests (111 to 245 bytes a statement) and data bytes are identical in the
 two arms.
 
 What this establishes:
@@ -702,10 +711,11 @@ What this establishes:
    same, `whole_gets` 0, and `range_gets` counts each probe as a ranged
    read.
 2. **No request is saved.** Every workload issues the same count in both
-   arms, 8, 8, 42, 16 and 16, and the medians differ by at most 9.2 ms,
-   inside the spread of the samples: on the FDW face each arm's least and
-   greatest sample lie 6.8 to 75.8 ms apart (on the managed face 13.1 to
-   86.8 ms). At 10 ms per request there is no round trip to remove,
+   arms, 8, 8, 42, 16 and 16, and the medians differ by at most 9.3 ms on
+   the FDW face and 23.1 ms on the managed face, inside the spread of the
+   samples: on the FDW face each arm's least and greatest sample lie 6.8 to
+   75.8 ms apart (on the managed face 13.1 to 86.8 ms). At 10 ms per
+   request there is no round trip to remove,
    and the bytes removed are a few kilobytes on loopback. The saving this
    mode claims is in bytes transferred and in parsing, neither of which
    this fixture prices: the parse time is not measured here, and this
@@ -796,10 +806,11 @@ changes behavior too. Two Rust tests pin those initial values on a thread
 that never ran a setting.
 
 The smoke's `default` arm sets nothing. It first checks its premise where
-PostgreSQL keeps it: `pg_settings` must show both settings at their default
-from the default source, so that neither a role's nor a database's setting
-nor the configuration file is supplying what the arm claims to leave alone.
-The arm is then held to the `on` arm's shape.
+PostgreSQL keeps it: `pg_settings` must show both settings, and
+`lakehouse.reuse_metadata` beside them (§6), at their default from the
+default source, so that neither a role's nor a database's setting nor the
+configuration file is supplying what the arm claims to leave alone. The arm
+is then held to the `on` arm's shape.
 
 What the decision rests on:
 
@@ -899,8 +910,9 @@ the leader's setting.
 56 small files, on both faces, with both settings off and with the
 defaults. One statement scans it once: the guarded q9's shape in how often
 it opens a file, once, and in nothing else, so only the HEAD of each open
-can go. Another scans it twice, so that the second scan's walk, HEADs,
-footer ranges and data ranges can go too. Each file holds one group of ten
+can go. Another scans it twice, so that the second scan's walk, footer
+ranges and data ranges can go too, and the HEAD of every open in both
+scans. Each file holds one group of ten
 rows, so both are fixture class: on a table whose data ranges dominate,
 metadata is a much smaller share of the requests, and so is the saving. CI
 holds both arms of both statements to their exact counts.

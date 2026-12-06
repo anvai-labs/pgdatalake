@@ -2369,7 +2369,7 @@ pub struct PgDatalakeRequestStats {
     /// statement.
     pub read_scopes: u64,
     /// One-byte conditional GETs the validator sent for stored metadata
-    /// (spec 23 §6), once each completed, whatever its status.
+    /// (spec 23 §6), counted when each is sent, whatever comes back.
     pub validate_gets: u64,
     /// Probes answered 304, whose stored bytes were then served.
     pub validated_reuses: u64,
