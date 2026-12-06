@@ -68,8 +68,14 @@ Two more ways a rewritten count could leave its scan (2026-12-06):
   the relation by name, children included, so it cannot carry the `ONLY`: a
   staged parent with eight rows and an attached managed child with two
   answered 10 for `count(*) FROM ONLY parent`, where `count(id)` answered 8.
-  The planner hook now declines a relation with children, as the executor's
-  gate already did.
+  The planner hook now declines every relation with children, plain counts
+  included, as the executor's gate already did; the planner's own aggregate
+  answers them, children included or excluded as the statement says. That
+  comes before the rewrite chooses the cut's count for a capture-bound
+  relation, so a bound parent with children answers `count(*)` as its scan
+  does, with the refusal (`0A000`, "bound managed capture does not support
+  inheritance scans"), and not with a count of the parent alone. This last
+  sentence is read from the code, not probed with the binding fixture.
 - The ledger and the fallback are read under the statement's active
   snapshot, the one its scan reads under. A `count(*)` cursor had read the
   ledger under a fresh snapshot at FETCH: with another session committing
