@@ -178,6 +178,8 @@ bool		lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = true;
 static bool lakehouse_skip_file_head = true;
+static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_OFF;
+static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
 bool		lakehouse_read_profile_enabled = false;
@@ -233,6 +235,18 @@ assign_skip_file_head(bool enabled, void *extra)
 }
 
 static void
+assign_reuse_metadata(int mode, void *extra)
+{
+	pg_datalake_core_reuse_metadata_set_mode(mode);
+}
+
+static void
+assign_reuse_max_bytes(int bytes, void *extra)
+{
+	pg_datalake_core_reuse_max_bytes_set(bytes);
+}
+
+static void
 assign_read_window_growth(int mode, void *extra)
 {
 	pg_datalake_core_read_window_growth_set_mode(mode);
@@ -250,6 +264,17 @@ lakehouse_fdw_plan_guc_init(void)
 	static const struct config_enum_entry plan_rows_modes[] = {
 		{"default", PLAN_ROWS_DEFAULT, false},
 		{"metadata", PLAN_ROWS_METADATA, false},
+		{NULL, 0, false}
+	};
+
+	/*
+	 * The validated reuse of stored metadata (spec 23 §6). "root", which
+	 * would serve the objects a validated metadata.json names without a
+	 * request of their own, is not offered: it amends invariant I1.
+	 */
+	static const struct config_enum_entry reuse_metadata_options[] = {
+		{"off", PG_DATALAKE_REUSE_METADATA_OFF, false},
+		{"validate", PG_DATALAKE_REUSE_METADATA_VALIDATE, false},
 		{NULL, 0, false}
 	};
 
@@ -340,6 +365,27 @@ lakehouse_fdw_plan_guc_init(void)
 							"Allow whole row-group reads above this compressed-byte coverage in basis points.",
 							NULL, &parquet_whole_group_threshold_bps, 10000, 0, 10000,
 							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
+	DefineCustomEnumVariable("lakehouse.reuse_metadata",
+							 "What a statement reuses of the metadata objects earlier statements fetched: \"off\" fetches every metadata.json, manifest list and manifest whole; \"validate\" asks the provider with a one-byte conditional GET before serving the bytes it holds, and never serves them without the provider's 304 (spec 23 §6).",
+							 NULL,
+							 &lakehouse_reuse_metadata,
+							 PG_DATALAKE_REUSE_METADATA_OFF,
+							 reuse_metadata_options,
+							 PGC_USERSET, 0,
+							 NULL, assign_reuse_metadata, NULL);
+	DefineCustomIntVariable("lakehouse.reuse_max_bytes",
+							"The byte cap of the per-backend store of metadata objects that lakehouse.reuse_metadata = validate serves from; past it the entry used longest ago is dropped.",
+							NULL,
+							&lakehouse_reuse_max_bytes,
+							PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT, 0, INT_MAX,
+							PGC_USERSET, GUC_UNIT_BYTE,
+							NULL, assign_reuse_max_bytes, NULL);
+
+	/*
+	 * The core starts at the boot value; a value the configuration file set
+	 * is applied by the hook. Either way the cap is the setting's now.
+	 */
+	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
 	lakehouse_file_open_guc_init();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
 							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",

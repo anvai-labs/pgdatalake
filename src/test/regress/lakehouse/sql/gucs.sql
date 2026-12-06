@@ -78,3 +78,24 @@ SET lakehouse.skip_file_head = on;
 SHOW lakehouse.skip_file_head;
 RESET lakehouse.skip_file_head;
 SHOW lakehouse.skip_file_head;
+
+-- validated cross-statement reuse of metadata (spec 23 §6): off unless the
+-- session opts in; "root" is not offered, it would amend invariant I1
+SHOW lakehouse.reuse_metadata;
+SET lakehouse.reuse_metadata = 'validate';
+SHOW lakehouse.reuse_metadata;
+SET lakehouse.reuse_metadata = 'root';
+RESET lakehouse.reuse_metadata;
+SHOW lakehouse.reuse_metadata;
+
+-- the store's byte cap: bytes, shown in the largest unit that divides it
+SHOW lakehouse.reuse_max_bytes;
+SET lakehouse.reuse_max_bytes = '32MB';
+SHOW lakehouse.reuse_max_bytes;
+SET lakehouse.reuse_max_bytes = 1048576;
+SHOW lakehouse.reuse_max_bytes;
+SET lakehouse.reuse_max_bytes = 0;
+SHOW lakehouse.reuse_max_bytes;
+SET lakehouse.reuse_max_bytes = -1;
+RESET lakehouse.reuse_max_bytes;
+SHOW lakehouse.reuse_max_bytes;

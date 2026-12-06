@@ -665,7 +665,12 @@ pub(crate) fn plan_snapshot(
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = authority.open(&snapshot.manifest_list, s3, bound_root)?;
-    let list_bytes = crate::cache::cached_get_bytes(&list_io, &list_key)?;
+    // The validator's read (spec 23 §6): the block cache of an earlier
+    // read, else a whole-object GET, or with `lakehouse.reuse_metadata =
+    // validate` a one-byte conditional GET of bytes an earlier statement
+    // stored. A bound read's handles carry no storage authority and always
+    // fetch.
+    let list_bytes = crate::reuse::validate::read(&list_io, &list_key)?;
     let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
     let list_entries = if scoped_v3 {
         parse_manifest_list_without_encryption(&list_bytes)?
@@ -730,7 +735,7 @@ pub(crate) fn plan_snapshot(
         };
         check_read_object(&mle.manifest_path, &md.location, bound_root)?;
         let (io, key) = authority.open(&mle.manifest_path, s3, bound_root)?;
-        let bytes = crate::cache::cached_get_bytes(&io, &key)?;
+        let bytes = crate::reuse::validate::read(&io, &key)?;
         let (entries, can_prune_by_partition) = if bound_root.is_some() {
             parse_manifest_with_list_entry(&bytes, mle, spec, md.format_version)?
         } else {

@@ -284,6 +284,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm on
+          # validated cross-statement reuse of stored metadata (spec 23 §6)
+          python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm validate
           # the defaults, set by nothing, must produce the on arm's shape (spec 23 §9)
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm default
           # a table of 56 small files, scanned once and twice: both settings off against the defaults (spec 23 §9)

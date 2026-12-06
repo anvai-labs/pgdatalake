@@ -1011,6 +1011,19 @@ gates in §6.
 Two concerns that the v1 design conflated are now SEPARATE, and the
 feature stays OFF until every P0 test is green.
 
+*Implemented in part (2026-12-06, [spec 23](23-reader-reuse.md) §6).*
+The validator of this slice is implemented for metadata objects
+(`metadata.json`, manifest lists, manifests), behind
+`lakehouse.reuse_metadata = validate` (default `off`,
+`lakehouse.reuse_max_bytes` the store's cap): the one-byte conditional
+GET of §6.1, the entry lifecycle of §6.2.2 and the four ordered tests of
+§6.3, with the counters of §6.4 in `lakehouse.request_stats()`. It cuts
+bytes and parse time and no request. Not implemented: the Parquet
+data-file index of §6.2 (`lakehouse.cross_execution_cache`), its
+execution-permission binding, and `If-Match` on later range misses; a
+metadata object is read whole, so its only read behind a validation is
+the refetch a 206 names, which carries the `If-Match`.
+
 ### 6.1 P0-a: qualify what a conditional read proves
 
 If-None-Match compares the SELECTED object representation; HTTP
