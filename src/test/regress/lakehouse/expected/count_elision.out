@@ -258,3 +258,133 @@ SELECT count(*) AS unpublished_again FROM cnt_elide;
                  8
 (1 row)
 
+-- The decision is taken at execution, so a cached plan follows the write
+-- mode and the pin as they are when it runs, exactly as its scan does.
+-- (Inside a DO block the prepared statement runs through SQL's EXECUTE;
+-- plpgsql's own EXECUTE is the dynamic one.)
+SET plan_cache_mode = force_generic_plan;
+PREPARE cnt_cached AS SELECT count(*) FROM cnt_elide;
+EXECUTE cnt_cached;
+ count 
+-------
+     8
+(1 row)
+
+SET lakehouse.write_mode = 'cow';
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        EXECUTE 'EXECUTE cnt_cached';
+        RAISE EXCEPTION 'a cached count answered from the ledger under the cow GUC';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM count(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cached_guc_count=% cached_guc_scan=%', count_state, scan_state;
+END $$;
+NOTICE:  cached_guc_count=08000 cached_guc_scan=08000
+SET lakehouse.write_mode = 'staged';
+EXECUTE cnt_cached;
+ count 
+-------
+     8
+(1 row)
+
+ALTER TABLE cnt_elide SET (write_mode = 'cow');
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        EXECUTE 'EXECUTE cnt_cached';
+        RAISE EXCEPTION 'a cached count answered from the ledger under a cow reloption';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM count(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cached_reloption_count=% cached_reloption_scan=%', count_state, scan_state;
+END $$;
+NOTICE:  cached_reloption_count=08000 cached_reloption_scan=08000
+ALTER TABLE cnt_elide RESET (write_mode);
+EXECUTE cnt_cached;
+ count 
+-------
+     8
+(1 row)
+
+UPDATE lakehouse.managed_tables SET snapshot_id = '1' WHERE relid = 'cnt_elide'::regclass;
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        EXECUTE 'EXECUTE cnt_cached';
+        RAISE EXCEPTION 'a cached count answered from the ledger under a pin';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM count(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cached_pin_count=% cached_pin_scan=%', count_state, scan_state;
+END $$;
+NOTICE:  cached_pin_count=08000 cached_pin_scan=08000
+UPDATE lakehouse.managed_tables SET snapshot_id = NULL WHERE relid = 'cnt_elide'::regclass;
+EXECUTE cnt_cached;
+ count 
+-------
+     8
+(1 row)
+
+DEALLOCATE cnt_cached;
+RESET plan_cache_mode;
+-- The ledger belongs to an attached table. Without its attach row a scan
+-- refuses (0A000), so the count must refuse the same way: the ledger's rows
+-- are not the table.
+DELETE FROM lakehouse.managed_tables WHERE relid = 'cnt_elide'::regclass;
+DO $$
+DECLARE
+    count_state text;
+    scan_state text;
+BEGIN
+    BEGIN
+        PERFORM count(*) FROM cnt_elide;
+        RAISE EXCEPTION 'a detached table was counted from the ledger';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        PERFORM count(id) FROM cnt_elide;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'detached_count=% detached_scan=%', count_state, scan_state;
+END $$;
+NOTICE:  detached_count=0A000 detached_scan=0A000
+SELECT lakehouse.attach_table('cnt_elide'::regclass, 'analytics.cnt_elide', 'ce_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+SELECT count(*) AS reattached FROM cnt_elide;
+ reattached 
+------------
+          8
+(1 row)
+

@@ -49,10 +49,12 @@ the write-state, RLS and inheritance gates already are:
 
 - the relation resolves to the staged write mode (`lakehouse_rel_write_mode`:
   the `write_mode` reloption, else the session GUC). A cow table keeps every
-  row in the remote table and its ledger is empty;
-- the relation carries no time-travel pin (`lakehouse.managed_tables.snapshot_id`
-  — the only pin a managed scan honors; a pinned scan serves exactly that
-  snapshot and no delta);
+  row in the remote table. A table switched from staged to cow keeps its
+  ledger rows, and neither a scan nor the count reads them;
+- the relation has exactly one attach row, and it carries no time-travel pin
+  (`lakehouse.managed_tables.snapshot_id` — the only pin a managed scan
+  honors; a pinned scan serves exactly that snapshot and no delta). Without
+  the attach row the scan refuses (`0A000`), and so does the count;
 - no segment is published (the published base is read from the remote table)
   and no unpublished segment has a NULL `row_count`.
 
@@ -83,7 +85,11 @@ twelve-file table, against 5 and 6 for the FDW's manifest count.
 pins the refusals offline against a dead endpoint, creating no catalog
 object: a cow reloption, the cow GUC on a table without one, a pin and a
 published base each fail `count(*)` with the scan's `08000`, and the ledger
-count returns for the staged-only table once the pin is removed.
+count returns for the staged-only table once the pin is removed. A cached
+plan follows the GUC and the pin as they are when it runs (prepared under
+the staged GUC, it answers the scan's `08000` after the GUC or a pin
+changes, and the ledger count again once restored), and a table whose attach
+row was deleted refuses with its scan's `0A000` instead of the ledger's rows.
 
 ### Rescanning staged rows
 

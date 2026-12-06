@@ -67,8 +67,8 @@ foreign table and an attached managed table. Read-path settings are pinned in
 the session so the shape does not move with a default.
 
 Besides the workloads, a trivial `SELECT count(*)` runs on both faces at the
-head of every table and at a pin of a two-snapshot table (200 rows, then 100
-more). The foreign table answers from the manifests and opens no data file;
+head of three tables (the one-file, the twelve-file and a two-snapshot table)
+and at a pin of the last (200 rows at snapshot 1, 100 more at the head). The foreign table answers from the manifests and opens no data file;
 the managed table runs the ordinary aggregate, so it must return the rows a
 scan returns with a scan's requests. An answer with no request behind it
 cannot be reconciled, and was the defect this check was written for

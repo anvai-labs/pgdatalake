@@ -19,9 +19,11 @@
  *      hook declines), and any scan that is not the delta alone. The ledger
  *      is the whole table only where a scan reads nothing else (the rule of
  *      lakehouse_scan_common_setup and install_staged_read): the staged
- *      write mode, no time-travel pin, and nothing published. A cow table
- *      keeps every row in the remote table; a pinned scan serves exactly
- *      that snapshot and no delta. A NULL row_count also declines.
+ *      write mode, an attach row that carries no time-travel pin, and
+ *      nothing published. A cow table keeps every row in the remote table;
+ *      a pinned scan serves exactly that snapshot and no delta; without the
+ *      attach row the scan refuses, and so does the count. A NULL row_count
+ *      also declines.
  *   3. otherwise return SUM(row_count) over UNPUBLISHED segments on the
  *     current statement snapshot (MVCC-exact)
  * Declining means executing the ordinary aggregate — never fabricate.
@@ -2069,6 +2071,8 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	bool		from_ledger = false;
 	Oid			save_userid;
 	int			save_sec_context;
+	Oid			attach_owner;
+	Oid			ledger_owner;
 
 	/*
 	 * PERMISSION (the plan carries no rtable, so the executor's
@@ -2104,11 +2108,11 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	 * The ledger is the whole table only where a scan reads nothing else
 	 * (lakehouse_scan_common_setup, install_staged_read): the staged write
 	 * mode, no time-travel pin, and nothing published (the ledger read below
-	 * proves the last). A cow table keeps every row in the remote table and
-	 * its ledger is empty; a pinned scan serves exactly that snapshot and no
-	 * delta. Decided here, at execution, as the scan decides it: the write
-	 * mode follows the session GUC unless the reloption sets it, and the pin
-	 * lives in the attach row, so no plan can carry the answer.
+	 * proves the last). A cow table keeps every row in the remote table,
+	 * whatever its ledger holds; a pinned scan serves exactly that snapshot
+	 * and no delta. Decided here, at execution, as the scan decides it: the
+	 * write mode follows the session GUC unless the reloption sets it, and
+	 * the pin lives in the attach row, so no plan can carry the answer.
 	 */
 	{
 		Relation	rel = RelationIdGetRelation(relid);
@@ -2121,24 +2125,27 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	}
 
 	/*
-	 * The ledger is internal table state: read it as the table owner (local
-	 * user switch, restricted operations), exactly like the scan path, so a
-	 * definer's-rights view counts for its grantee.
+	 * The attach row and the ledger are internal table state: each is read as
+	 * its own owner (local user switch, restricted operations), exactly like
+	 * the scan path, so a definer's-rights view counts for its grantee.
 	 */
+	attach_owner = capture_table_owner("managed_tables", false);
+	ledger_owner = capture_table_owner("lakehouse_delta_segments", false);
 	save_userid = InvalidOid;
 	save_sec_context = 0;
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
 
 	/*
-	 * The ledger is internal table state owned by the extension owner (the
+	 * Both are internal table state owned by the extension owner (the
 	 * discipline lakehouse_admit_managed_cut uses), not by the user table's
-	 * owner: a non-superuser table owner has no privileges on it.
+	 * owner: a non-superuser table owner has no privileges on them.
 	 */
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(attach_owner,
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
 	{
+		bool		attached = false;
 		bool		pinned = false;
 
 		SPI_connect();
@@ -2147,9 +2154,11 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		/*
 		 * A managed scan's time-travel pin is its attach row's snapshot_id
 		 * (ExtractManagedIdentity): pinned, the scan serves exactly that
-		 * snapshot and no delta, so the ledger is not the table. The attach
-		 * row is read under the snapshot the sum below is read under; an
-		 * unreadable one leaves the ledger unused.
+		 * snapshot and no delta, so the ledger is not the table. And the
+		 * ledger belongs to an attached table: without its attach row the
+		 * scan refuses (0A000), so the count takes the scan path and refuses
+		 * the same way. The attach row is read under the snapshot the sum
+		 * below is read under; a read that fails leaves the ledger unused.
 		 */
 		ret = SPI_execute(psprintf("SELECT snapshot_id IS NOT NULL"
 								   " FROM lakehouse.managed_tables"
@@ -2160,11 +2169,16 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		{
 			bool		isnull;
 
+			attached = true;
 			pinned = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
 												SPI_tuptable->tupdesc,
 												1, &isnull));
 		}
-		if (ret == SPI_OK_SELECT && !pinned)
+		if (attached && !pinned)
+		{
+			SetUserIdAndSecContext(ledger_owner,
+								   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+								   SECURITY_RESTRICTED_OPERATION);
 			ret = SPI_execute(psprintf("SELECT"
 									   " count(*) FILTER (WHERE published) AS p,"
 									   " count(*) FILTER (WHERE NOT published AND"
@@ -2175,28 +2189,30 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 									   " WHERE relid = %u AND authority_id IS NULL",
 									   (unsigned) relid),
 							  true, 0);
-		if (ret == SPI_OK_SELECT && !pinned && SPI_processed == 1)
-		{
-			bool		dummy;
-			int64		published = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-																SPI_tuptable->tupdesc,
-																1, &dummy));
-			int64		null_counts = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-																  SPI_tuptable->tupdesc,
-																  2, &dummy));
-
-			/*
-			 * decode counts as INT8 (the gated-off predecessor read the NULL
-			 * counter with DatumGetBool — wrong for any count whose low
-			 * byte is 0). Any published segment or NULL row_count: the ledger
-			 * does not cover the whole table -> ordinary aggregate.
-			 */
-			if (published == 0 && null_counts == 0)
+			if (ret == SPI_OK_SELECT && SPI_processed == 1)
 			{
-				result = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-													 SPI_tuptable->tupdesc,
-													 3, &dummy));
-				from_ledger = true;
+				bool		dummy;
+				int64		published = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+																	SPI_tuptable->tupdesc,
+																	1, &dummy));
+				int64		null_counts = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+																	  SPI_tuptable->tupdesc,
+																	  2, &dummy));
+
+				/*
+				 * decode counts as INT8 (the gated-off predecessor read the
+				 * NULL counter with DatumGetBool — wrong for any count
+				 * whose low byte is 0). Any published segment or NULL
+				 * row_count: the ledger does not cover the whole table ->
+				 * ordinary aggregate.
+				 */
+				if (published == 0 && null_counts == 0)
+				{
+					result = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+														 SPI_tuptable->tupdesc,
+														 3, &dummy));
+					from_ledger = true;
+				}
 			}
 		}
 		PopActiveSnapshot();

@@ -856,10 +856,10 @@ def create_objects(backend, endpoint, tag, settings):
           f"SERVER {tag}_{server}_server OPTIONS (table '{tag}.{table}');"
           for name, server, table in (("small", "alpha", "small"), ("wide", "alpha", "wide"),
                                       ("beta_small", "beta", "beta_small"),
+                                      ("pinned", "alpha", "pinned"),
                                       # a catalog nobody answers, and a table the catalog
                                       # does not know: a planner estimate against either
                                       # is skipped
-                                      ("pinned", "alpha", "pinned"),
                                       ("gone", "dead", "gone"),
                                       ("missing", "alpha", "missing"))),
         *(f"CREATE TABLE {tag}_managed_{name} (id bigint, v bigint) "
@@ -960,7 +960,9 @@ def main():
                                 backend, origin, objects, name, relation, function,
                                 args.arm, args.samples)
                 workloads.update(run_probes(backend, origin, objects, tag, args.samples))
-                # the probes ran with the setting on; count(*) runs in this arm
+                # the probes ran with the setting on: count(*) runs with this
+                # arm's setting, and in the paired arm, which selects none,
+                # with the setting off
                 backend.must("\n".join(
                     f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS.get(arm, {})
                     else f"RESET {name};" for name in ARMS["on"]))
