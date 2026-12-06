@@ -39,6 +39,73 @@ The executor now falls back to the ordinary aggregate while this backend has wri
 
 An FDW successor can share a proof for the published pin. The managed caller must also account for this backend's writes and for the PostgreSQL-visible segments already included in the selected pin.
 
+### The ledger is the table only for a delta-only scan
+
+**Rule (binding).** `lakehouse.managed_count` may answer from the ledger only
+where a scan of the same relation reads nothing but the unpublished delta. The
+rule is the scan's own (`lakehouse_scan_common_setup` and
+`install_staged_read` in `tableam.c`), and it is decided at execution, where
+the write-state, RLS and inheritance gates already are:
+
+- the relation resolves to the staged write mode (`lakehouse_rel_write_mode`:
+  the `write_mode` reloption, else the session GUC). A cow table keeps every
+  row in the remote table. A table switched from staged to cow keeps its
+  ledger rows, and neither a scan nor the count reads them;
+- the relation has exactly one attach row, and it carries no time-travel pin
+  (`lakehouse.managed_tables.snapshot_id` — the only pin a managed scan
+  honors; a pinned scan serves exactly that snapshot and no delta). Without
+  the attach row the scan refuses (`0A000`), and so does the count;
+- no segment is published (the published base is read from the remote table)
+  and no unpublished segment has a NULL `row_count`.
+
+Every other `count(*)` runs the ordinary aggregate through the same scan and
+answers what the scan answers. Counting a cow table from the manifests, as
+the FDW does, is not done here; it is a follow-up that needs its own proof.
+
+Two more ways a rewritten count could leave its scan (2026-12-06):
+
+- `FROM ONLY parent` is never rewritten. `managed_count()`'s fallback counts
+  the relation by name, children included, so it cannot carry the `ONLY`: a
+  staged parent with eight rows and an attached managed child with two
+  answered 10 for `count(*) FROM ONLY parent`, where `count(id)` answered 8.
+  The planner hook now declines a relation with children, as the executor's
+  gate already did.
+- The ledger and the fallback are read under the statement's active
+  snapshot, the one its scan reads under. A `count(*)` cursor had read the
+  ledger under a fresh snapshot at FETCH: with another session committing
+  two staged rows between the DECLARE and the FETCH, the count cursor
+  answered 10 while a scan cursor declared beside it answered 8. Both answer
+  8 now.
+
+**Second red case (2026-12-05).** An attached managed table over a 200-row
+Iceberg table, `CREATE TABLE ... USING lakehouse WITH (write_mode='cow')`, no
+ledger rows: `SELECT count(*)` answered **0** from the empty ledger with no
+request at all (the plan is a bare `Result`), while `count(id)`, `sum(id)`
+and `count(*) ... WHERE id > 0` read the table and answered 200, 20100 and
+200. A foreign table over the same Iceberg table answered 200 from the
+manifests. The same table pinned to snapshot 1 answered 0 while `count(id)`
+answered 200. A staged table with unpublished rows also answered the
+ledger's rows under a pin, where its scan serves the pinned snapshot and no
+delta, and under the default cow GUC, where its scan reads the remote table
+(offline, the scan failed against the dead endpoint and the count answered
+8). Every managed table under the default `write_mode='cow'` was affected.
+
+Verified by the reader-reuse smoke (`reader-reuse-smoke.py`): `count(*)`
+returns the row count on both faces, at the head of the one-file, the
+twelve-file and a two-snapshot table and at a pin of the last, with the wire
+record reconciled with the product ledgers. The managed count costs the
+ordinary aggregate's requests: 10 for the one-file table and 66 for the
+twelve-file table, against 5 and 6 for the FDW's manifest count.
+[Regression SQL](../../../src/test/regress/lakehouse/sql/count_elision.sql)
+pins the refusals offline against a dead endpoint, creating no catalog
+object: a cow reloption, the cow GUC on a table without one, a pin and a
+published base each fail `count(*)` with the scan's `08000`, and the ledger
+count returns for the staged-only table once the pin is removed. A cached
+plan follows the GUC and the pin as they are when it runs (prepared under
+the staged GUC, it answers the scan's `08000` after the GUC or a pin
+changes, and the ledger count again once restored), and a table whose attach
+row was deleted refuses with its scan's `0A000` instead of the ledger's rows.
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged
