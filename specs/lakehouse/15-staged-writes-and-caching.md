@@ -526,7 +526,12 @@ it was: the handle's first read of a stored object is a one-byte
 conditional GET, and the stored bytes are served only on its 304; a 401,
 403 or 404 fails closed and drops the entry. The validated bytes are then
 kept under the handle in the block cache of §6.2, so the handle's later
-reads of the object are hits. With the setting off nothing crosses a
+reads of the object are hits. `metadata.json` is the pointer's target and
+may be served under its name with new content: with the setting off it is
+never read from the block cache but fetched on every read, as the scan path
+always read it; with `validate` a statement's handle may serve it to a
+later scan of the same statement, which observes one snapshot
+([spec 23](23-reader-reuse.md) §6). With the setting off nothing crosses a
 statement. Bound reads do not use the store.
 
 ### 6.3a Layer 2a: parquet page indexes + bloom filters through the same cache (parquet ≥ 60)

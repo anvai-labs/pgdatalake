@@ -470,18 +470,33 @@ served without one is fetched and never kept.
 
 **How a validated entry meets the block cache** (`reuse/validate.rs`). The
 validator sits where the metadata reads were: `metadata.json` in the
-statement's observation (`CatalogClient::observe`) and the manifest list
-and each manifest in `plan_snapshot`, each through
-`reuse::validate::read`. With the setting off, or through a handle without
-an authority, that is the read of spec 15 §6.2 as it was. With it on, the
-handle's block cache is asked first: a hit is no request, the entry having
-been fetched by this handle or kept after its validation in this statement.
-On a miss the validator runs, and what it returns is kept under the handle
-as a fetched entry is, so the handle's next read of the object is again no
-request (I1: the probe was that handle's first read, and it reached the
-provider). Under the statement scope the statement's one handle reads each
-object once, as before; with the scope off, each object's handle of its own
-asks for itself, once per scan.
+statement's observation (`CatalogClient::observe`), through
+`reuse::validate::read_pointer_target`, and the manifest list and each
+manifest in `plan_snapshot`, through `reuse::validate::read`. With the
+setting off, or through a handle without an authority, each is the read it
+was: a manifest list and a manifest the cached read of spec 15 §6.2;
+`metadata.json` the uncached read of spec 15 §2a's correction, a GET on
+every read, because its path may be served with new content. With the
+setting on, the handle's block cache is asked first: a hit is no request,
+the entry having been fetched by this handle or kept after its validation
+in this statement. On a miss the validator runs, and what it returns is
+kept under the handle as a fetched entry is, so the handle's next read of
+the object is again no request (I1: the probe was that handle's first read,
+and it reached the provider). Under the statement scope the statement's one
+handle reads each object once, as before; with the scope off, each object's
+handle of its own asks for itself, once per scan.
+
+`metadata.json` under `validate` is served from the handle's block cache
+to a later read of the same statement, as the other two kinds are. That is
+one snapshot per statement (§4, "What changes for rows"): every scan of a
+statement observes the table as its first scan did, and the statement's
+first read of the pointer's target reached the provider, by its fetch or by
+its probe. A client that binds no statement (a token provider's) leaves no
+observation in the scope and walks again inside the statement, through the
+statement's handle: its second walk reads the pointer's target from that
+handle, and sees the first walk's snapshot. The next statement's first read
+asks again. With the setting off the same second walk fetches, and sees
+what the provider serves now.
 
 **Every answer to the probe.**
 
@@ -537,7 +552,9 @@ spec 21 §6.3 sets, then the rest):
 `validated_reuse_errors_when_an_object_is_replaced_after_validation`,
 `full_body_answer_to_a_ranged_probe_is_unqualified_not_reused`,
 `reuse_store_evicts_by_byte_cap` (`reuse/store_tests.rs`) and
-`reuse_off_reproduces_the_baseline_request_counts`; then
+`reuse_off_reproduces_the_baseline_request_counts`, with
+`reuse_off_reads_metadata_json_by_a_get_never_from_the_block_cache` as its
+mate for the pointer's target; then
 `a_stored_object_is_served_only_after_its_one_byte_validation` (spec 21
 §6.1's probe: a signed GET, `bytes=0-0`, `If-None-Match`, never a HEAD),
 `a_replaced_object_is_fetched_again_and_replaces_its_entry`,
@@ -551,6 +568,7 @@ spec 21 §6.3 sets, then the rest):
 `a_body_that_is_not_the_length_the_probe_named_is_an_error`,
 `a_failed_refetch_drops_the_entry_the_probe_showed_stale`,
 `a_validated_read_is_kept_in_the_handles_block_cache`,
+`under_validate_a_statement_handle_serves_metadata_json_to_its_second_walk`,
 `under_the_statement_scope_only_the_first_scan_asks`,
 `only_an_unbound_s3_handle_carries_a_store_authority`; the ledger's export
 in `ffi.rs` (`request_stats_export_keeps_each_counter_in_its_field`,

@@ -25,13 +25,29 @@ use super::store::{self, Authority, Event, Held};
 use crate::cache;
 use crate::storage::{StorageError, StorageIo, Validation};
 
-/// Read the whole metadata object `key` through `io`. With the setting off,
-/// or through a handle that carries no storage authority, this is the read
-/// of spec 15 §6.2: the handle's block cache, then a whole-object GET.
+/// Read the whole metadata object `key` through `io`: a manifest list or a
+/// manifest, whose names are content-unique. With the setting off, or
+/// through a handle that carries no storage authority, this is the read of
+/// spec 15 §6.2: the handle's block cache, then a whole-object GET.
 pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
     match io.reuse_authority().filter(|_| store::enabled()) {
         Some(authority) => validated(io, authority, key),
         None => cache::cached_get_bytes(io, key),
+    }
+}
+
+/// `read` for the object the catalog's pointer names, `metadata.json`. Its
+/// path may be served with new content (spec 15 §2a), so with the setting
+/// off, or through a handle that carries no storage authority, it is never
+/// taken from the block cache: a GET on every read, as `fetch_metadata`
+/// always read it. With `validate` it is the validator's read, block cache
+/// included: inside one statement the handle may serve what it fetched or
+/// validated earlier in that statement, a statement observing one snapshot
+/// (spec 23 §4).
+pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
+    match io.reuse_authority().filter(|_| store::enabled()) {
+        Some(authority) => validated(io, authority, key),
+        None => io.get_bytes(key),
     }
 }
 

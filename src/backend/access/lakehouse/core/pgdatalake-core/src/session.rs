@@ -667,10 +667,11 @@ impl CatalogClient {
         // deferred-but-inert (they affect writers, not read correctness).
         let s3 = self.s3_client.merged(&config);
         let (io, location, authority) = scope::storage_handle(&lt.metadata_location, &s3)?;
-        // metadata.json through the validator (spec 23 §6): with
+        // metadata.json, the pointer's target (spec 23 §6): with the setting
+        // off a GET on every read, as `fetch_metadata` reads it; with
         // `lakehouse.reuse_metadata = validate` the provider is asked, for
         // one byte, before bytes an earlier statement stored are served.
-        let bytes = crate::reuse::validate::read(&io, &location)?;
+        let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
         let md = crate::storage::parse_metadata(bytes)?;
         let observation = Arc::new(scope::TableObservation::new(md, s3, authority));
         if let Some(key) = key {

@@ -1016,8 +1016,10 @@ pub fn fetch_metadata(
     // content (fixtures, HadoopTables reuse names; a new commit keeps
     // its own name but the catalog can serve any metadata-location).
     // Manifests/manifest-lists/DV puffins are content-unique and cached.
-    // The read path reads it through `reuse::validate::read` instead, which
-    // asks the provider before serving bytes it holds (spec 23 §6).
+    // The scan path reads it through `reuse::validate::read_pointer_target`
+    // instead, which with `lakehouse.reuse_metadata` off is this same
+    // uncached GET, and with `validate` asks the provider before serving
+    // bytes it holds (spec 23 §6). The write path reads it here.
     parse_metadata(io.get_bytes(metadata_location_key)?)
 }
 

@@ -14,6 +14,7 @@ use crate::reuse::test_origin::{
     METADATA_V2, WALK,
 };
 use crate::reuse::validate;
+use crate::session::{CatalogClient, S3ClientOptions};
 use crate::storage::{Location, S3Options, StorageError, StorageIo};
 
 /// A valid manifest other than the table's own: the second of a two-manifest
@@ -868,6 +869,141 @@ fn a_validated_read_is_kept_in_the_handles_block_cache() {
     let served = origin.since(mark);
     assert_eq!(served.len(), 2, "another handle asks for itself");
     assert_eq!(served[1], served[0], "the same probe, answered the same");
+}
+
+/// A client that binds no statement (a token provider's) cannot leave its
+/// observation in the statement's scope, so its second scan of a table
+/// inside one statement walks again, through the statement's one handle.
+fn unbound_client(origin: &Origin) -> CatalogClient {
+    CatalogClient::with_provider(
+        &origin.endpoint,
+        DEFAULT_WAREHOUSE,
+        Box::new(crate::catalog::rest::StaticToken(String::new())),
+        &S3ClientOptions {
+            endpoint: Some(origin.endpoint.clone()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some(DEFAULT_KEY.into()),
+            secret_access_key: Some("secret-a".into()),
+            path_style: true,
+        },
+    )
+    .unwrap()
+}
+
+/// With the setting off `metadata.json` is read as it always was: a GET on
+/// every read, never from the block cache. Its path may be served with new
+/// content (spec 15 §2a), and the statement's handle would otherwise serve
+/// the first walk's bytes to the second. The provider replaces the object
+/// in place between two scans of one statement: the second must see it.
+#[test]
+fn reuse_off_reads_metadata_json_by_a_get_never_from_the_block_cache() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    let _off = store::test_mode(ReuseMetadata::Off);
+    let client = unbound_client(&origin);
+    scope::enter(1);
+    let mark = origin.mark();
+    let first = client
+        .scan_table(&["analytics"], "events", None, None)
+        .unwrap()
+        .0;
+    assert_eq!((first.snapshot_id, first.tasks.len()), (42, 1));
+    assert_eq!(origin.since(mark).len(), WALK, "a plain walk");
+
+    // in place, under the name it had: the version whose snapshot is 43
+    origin.replace(
+        &test_origin::object_path(METADATA),
+        origin
+            .object(&test_origin::object_path(METADATA_V2))
+            .unwrap(),
+    );
+    let mark = origin.mark();
+    let second = client
+        .scan_table(&["analytics"], "events", None, None)
+        .unwrap()
+        .0;
+    let served = origin.since(mark);
+    assert_eq!(
+        (second.snapshot_id, second.tasks.len()),
+        (43, 0),
+        "the second scan reads the pointer's target as it is now"
+    );
+    assert!(
+        served.iter().any(
+            |served| served.path == test_origin::object_path(METADATA) && served.is_whole_get()
+        ),
+        "metadata.json is fetched, not served from the statement's handle: {served:?}"
+    );
+    assert_eq!(
+        served.iter().filter(|served| served.is_whole_get()).count(),
+        2,
+        "metadata.json and the list it names, fetched whole: {served:?}"
+    );
+    scope::leave(1);
+    scope::set_mode(ReuseScope::Off);
+}
+
+/// With `validate`, `metadata.json` is the validator's read, block cache
+/// included: inside one statement the statement's handle serves what it
+/// fetched or validated earlier in that statement, so a client that binds
+/// no statement observes one snapshot in both its walks. The next
+/// statement's walk asks the provider and sees the replacement.
+#[test]
+fn under_validate_a_statement_handle_serves_metadata_json_to_its_second_walk() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let _validated = validated();
+    scope::set_mode(ReuseScope::Statement);
+    let client = unbound_client(&origin);
+    scope::enter(1);
+    let first = client
+        .scan_table(&["analytics"], "events", None, None)
+        .unwrap()
+        .0;
+    assert_eq!((first.snapshot_id, first.tasks.len()), (42, 1));
+    origin.replace(
+        &test_origin::object_path(METADATA),
+        origin
+            .object(&test_origin::object_path(METADATA_V2))
+            .unwrap(),
+    );
+    let mark = origin.mark();
+    let second = client
+        .scan_table(&["analytics"], "events", None, None)
+        .unwrap()
+        .0;
+    let served = origin.since(mark);
+    assert_eq!(
+        (second.snapshot_id, second.tasks.len()),
+        (42, 1),
+        "one statement, one snapshot"
+    );
+    assert_eq!(
+        served
+            .iter()
+            .filter(|served| !served.path.starts_with("/v1/"))
+            .count(),
+        0,
+        "the handle serves what it read: {served:?}"
+    );
+    scope::leave(1);
+
+    scope::enter(2);
+    store::begin_capture();
+    let mark = origin.mark();
+    let next = client
+        .scan_table(&["analytics"], "events", None, None)
+        .unwrap()
+        .0;
+    assert_eq!(
+        (next.snapshot_id, next.tasks.len()),
+        (43, 0),
+        "the next statement asks"
+    );
+    let served = origin.since(mark);
+    assert_eq!(served.iter().filter(|served| served.is_probe()).count(), 1);
+    assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+    scope::leave(2);
+    scope::set_mode(ReuseScope::Off);
 }
 
 /// Under the statement scope the second scan of a table shares the first's
