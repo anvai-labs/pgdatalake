@@ -410,10 +410,26 @@ class Store:
     showed unqualified is fetched whole and never filled. The rule is checked
     against the wire record of each validate-arm statement, which the model
     then learns from. It starts empty: nothing before the first statement of
-    an arm is measured."""
+    an arm is measured. The cap is modeled too (`byte_cap`): the store holds
+    payload bytes up to `lakehouse.reuse_max_bytes`, an object larger than
+    the cap is never kept, and past the cap the entry used longest ago goes."""
 
     def __init__(self, objects):
         self.objects, self.held, self.unqualified = objects, set(), set()
+        # the cap in bytes (None: unbounded), and each object's last use
+        self.cap, self.clock, self.last_used = None, 0, {}
+
+    def byte_cap(self, cap):
+        """`lakehouse.reuse_max_bytes` set to `cap` bytes (None: unbounded):
+        the entry used longest ago goes until what is held fits the cap."""
+        self.cap = cap
+        self.evict()
+
+    def evict(self):
+        if self.cap is None:
+            return
+        while self.held and sum(len(self.objects[path]) for path in self.held) > self.cap:
+            self.held.discard(min(self.held, key=lambda path: self.last_used[path]))
 
     def check(self, requests):
         pinned = {}  # path -> the validator a 206 named: its next read carries If-Match
@@ -424,15 +440,21 @@ class Store:
                     ("a data file is never asked about", method, path)
                 continue
             assert method == "GET", (method, path)
+            self.clock += 1
             if path in pinned:
                 assert (byte_range, status, if_none_match, if_match) == \
                     (None, 200, None, pinned.pop(path)), \
                     ("the read behind a 206 is bound to the generation its probe named", path)
+                # the entry is replaced by what the read behind If-Match brought
+                self.held.add(path)
+                self.last_used[path] = self.clock
+                self.evict()
                 continue
             if if_none_match is not None:
                 assert path in self.held, ("an object the store does not hold is not probed", path)
                 assert byte_range == "bytes=0-0" and if_match is None, ("the probe's shape", path)
                 assert status in (304, 206, 403, 404, 200), (path, status)
+                self.last_used[path] = self.clock
                 if status == 206:
                     # replaced under its name: the entry is fetched again and replaced
                     assert if_none_match != etag(self.objects[path]), (path, "unchanged, yet 206")
@@ -453,6 +475,8 @@ class Store:
             assert (byte_range, status, if_match) == (None, 200, None), (path, byte_range, status)
             if path not in self.unqualified:
                 self.held.add(path)
+                self.last_used[path] = self.clock
+                self.evict()
         assert not pinned, ("a 206's read behind If-Match never came", pinned)
 
 
@@ -1032,6 +1056,83 @@ def probe_failed_planner_estimate(backend, origin, objects, gone, missing):
             "unknown_table": unknown["requests"], "scopes_after": 0}
 
 
+def probe_byte_cap(backend, origin, objects, relation, tag, store):
+    """`lakehouse.reuse_max_bytes` reaches the store (spec 23 §6): in validate
+    mode, the store warm, one statement each, the table's three objects read
+    in the order metadata.json, manifest list, manifest. With the cap at 0
+    the next statement fetches every object whole and sends no probe: the
+    cap emptied the store, and keeps nothing. RESET fills the store again,
+    whole, and the statement after that probes. The same setting inside a
+    transaction reaches the store at once, and its ROLLBACK restores the
+    cap: the store stays as the setting left it until a statement fills it
+    again. A cap that fits the manifest list and the manifest but not all
+    three objects holds only those two. Under it every statement is three
+    whole fetches: a fetch of the object that does not fit evicts the entry
+    used longest ago, so nothing a statement reads is still held when the
+    next statement reads it. With the cap raised again, the two that fit are
+    asked about and metadata.json is fetched; the statement after that asks
+    about all three. Every read is checked against the model of the store,
+    which applies the same cap."""
+    prefix = f"/warehouse/{tag}/small"
+    listing, manifest = f"{prefix}/snap-1.avro", f"{prefix}/s1-manifest-1.avro"
+    statement = f"SELECT sum(id) FROM {relation}"
+
+    def run(whole, asked, cap=None):
+        """One statement, with the cap set to `cap` bytes first when it is
+        not None: `whole` and `asked` are the metadata.json, manifest-list
+        and manifest fetches and probes it must make, and the counters the
+        ledger must show."""
+        if cap is not None:
+            backend.must(f"SET lakehouse.reuse_max_bytes = {cap};")
+            store.byte_cap(cap)
+        sample = measure_in(backend, origin, objects, store, statement, VALIDATES)
+        assert sample["output"] == "20100", sample["output"]
+        check_ledgers(sample)
+        requests = sample["requests"]
+        assert (requests["metadata_whole"], requests["manifest_list"],
+                requests["manifest"]) == whole, ("fetched whole", cap, requests)
+        assert (requests["metadata_validate"], requests["manifest_list_validate"],
+                requests["manifest_validate"]) == asked, ("asked about", cap, requests)
+        stats, probes = sample["product"]["request_stats"], sum(asked)
+        assert (stats["validate_gets"], stats["validated_reuses"], stats["invalidated_discards"],
+                stats["auth_failures"]) == (probes, probes, 0, 0), (cap, stats)
+        assert sample["product"]["whole_gets"] == sum(whole), (cap, sample["product"])
+        return requests
+
+    def reset():
+        backend.must("RESET lakehouse.reuse_max_bytes;")
+        store.byte_cap(None)
+
+    fetched, nothing, asked = (1, 1, 1), (0, 0, 0), (1, 1, 1)
+    found = {"warm": run(nothing, asked)}
+    # the cap empties the store and keeps nothing: whole fetches, no probe
+    found["cap_zero"] = run(fetched, nothing, cap=0)
+    # RESET: the store fills again, whole; the statement after that asks
+    reset()
+    found["after_reset"] = run(fetched, nothing)
+    found["warm_again"] = run(nothing, asked)
+    # a setting inside a transaction reaches the store at once and leaves
+    # with the transaction: the rollback restores the cap, the store stays
+    # as the setting left it until a statement fills it again
+    backend.must("BEGIN; SET lakehouse.reuse_max_bytes = 0;")
+    store.byte_cap(0)
+    found["cap_zero_in_transaction"] = run(fetched, nothing)
+    backend.must("ROLLBACK;")
+    store.byte_cap(None)
+    found["after_rollback"] = run(fetched, nothing)
+    found["warm_after_rollback"] = run(nothing, asked)
+    # a cap below the working set holds only what fits: the list and the manifest
+    two_fit = len(objects[listing]) + len(objects[manifest])
+    assert two_fit < sum(len(objects[path]) for path in
+                         (f"{prefix}/00001-1.metadata.json", listing, manifest))
+    found["cap_two_fit"] = run(fetched, nothing, cap=two_fit)
+    # raised again: the two that fit are asked about, metadata.json is fetched
+    reset()
+    found["after_raise"] = run((1, 0, 0), (0, 1, 1))
+    found["warm_after_raise"] = run(nothing, asked)
+    return found
+
+
 def probe_validation(backend, origin, objects, relation, tag, store):
     """The validator's contract on one table's manifest list (spec 23 §6; the
     denial tests of spec 21 §6.3), one statement each, all in validate mode.
@@ -1328,6 +1429,8 @@ def run_probes(backend, origin, objects, tag, samples, arm, store):
     if arm != "paired":
         found.update(probe_way_back(backend, origin, objects, f"{tag}_fdw_small", arm, store))
     if arm == VALIDATES:
+        found["w13_the_byte_cap_reaches_the_store"] = probe_byte_cap(
+            backend, origin, objects, f"{tag}_fdw_small", tag, store)
         found["w12_the_validators_contract"] = probe_validation(
             backend, origin, objects, f"{tag}_fdw_small", tag, store)
     return found

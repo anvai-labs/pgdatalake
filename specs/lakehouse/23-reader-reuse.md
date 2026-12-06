@@ -461,7 +461,13 @@ read's handles, and local and `http` stores, carry none, so nothing of a
 bound read reaches the store and nothing of the store reaches a bound read.
 A parallel worker is a process of its own. `lakehouse.reuse_max_bytes` caps
 the payload bytes held; past it the entry used longest ago is dropped, and
-an object larger than the cap is never kept.
+an object larger than the cap is never kept. The setting reaches the store
+when it is set, reset or rolled back: the cap is applied at once, and what
+no longer fits is dropped the same way; a cap of 0 holds nothing. The cap
+counts payload bytes only. Per entry a 32-byte digest, the key and bucket
+strings and the map slot are outside it, as is the set of up to 1024
+unqualified objects; eviction scans the map once per victim. That is the
+accounting of the block cache in spec 15 §6.2.
 
 Only a completed, authorized plain fetch fills the store, and only from a
 strong `ETag` (not `W/`): a weak validator compares representations that are
@@ -580,11 +586,21 @@ mate for the pointer's target; then
 in `ffi.rs` (`request_stats_export_keeps_each_counter_in_its_field`,
 `request_stats_counts_the_validators_events`); the settings and the
 jsonb's fields in `gucs.sql` and `request_stats.sql`; and the smoke's
-`validate` arm: every metadata read of every validate-arm statement is
-checked against a model of the store (a held object is probed, an unheld
-one fetched whole, an unqualified one fetched whole and never probed), and
-`w12_the_validators_contract` runs the scripted provider: an object replaced
-in place, refused, gone, and answered with a full body.
+`validate` arm, where every metadata read of every statement is checked
+against a model of the store (a held object is probed, an unheld one
+fetched whole, an unqualified one fetched whole and never probed, the cap
+applied as the store applies it):
+
+- `w13_the_byte_cap_reaches_the_store`: `lakehouse.reuse_max_bytes` set to
+  0 makes the next statement three whole fetches and no probe; `RESET`
+  makes the statement after the next probe again; the same setting inside
+  a transaction acts at once, and its `ROLLBACK` restores the cap; and a
+  cap that fits the manifest list and the manifest but not all three
+  objects holds those two alone: under it every statement is three whole
+  fetches, and the first statement after the cap is raised asks about the
+  two and fetches `metadata.json`.
+- `w12_the_validators_contract`: the scripted provider, with an object
+  replaced in place, refused, gone, and answered with a full body.
 
 **Not exercised.** No parallel plan ran under the setting: the smoke's
 statements are serial and the Rust tests are one thread. A worker is a
