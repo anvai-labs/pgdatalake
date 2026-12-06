@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | 304 | the stored bytes | kept |
 //! | 206, strong `ETag` | the object fetched again under `If-Match` | replaced |
-//! | 206, weak or no `ETag` | the object fetched again | dropped; never filled |
+//! | 206, weak or no `ETag` | the object fetched again | dropped; that read does not fill |
 //! | 401, 403 | denied | dropped |
 //! | 404 | not found | dropped |
 //! | 412 on the refetch, or a body that is not the one the probe named | an error | dropped |
@@ -128,7 +128,9 @@ fn probe(
                 refetch(io, authority, key, tag, meta.size)
             } else {
                 // Nothing to validate the new bytes by: what was held is
-                // stale all the same, and the new bytes are never stored.
+                // stale all the same, and this read stores nothing. A later
+                // plain fetch that comes with a strong tag stores the object
+                // again.
                 drop_entry(authority, key);
                 store::record(Event::Discard);
                 plain(io, key).map(|bytes| (bytes, true))

@@ -43,6 +43,8 @@ pub(crate) struct Served {
     pub(crate) if_none_match: Option<String>,
     pub(crate) if_match: Option<String>,
     pub(crate) status: u16,
+    /// The `ETag` the answer carried.
+    pub(crate) e_tag: Option<String>,
 }
 
 impl Served {
@@ -223,6 +225,7 @@ impl Origin {
                     if_none_match,
                     if_match,
                     status,
+                    e_tag: e_tag.clone(),
                 });
                 let mut response = Response::from_data(body).with_status_code(status);
                 if let Some(content_range) = content_range {

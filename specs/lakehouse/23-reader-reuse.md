@@ -466,7 +466,9 @@ an object larger than the cap is never kept.
 Only a completed, authorized plain fetch fills the store, and only from a
 strong `ETag` (not `W/`): a weak validator compares representations that are
 merely equivalent, and no validator leaves nothing to ask by. An object
-served without one is fetched and never kept.
+served without one is fetched, and that read does not keep it; a later
+plain fetch that comes with a strong `ETag` stores it, and the reads after
+that probe again.
 
 **How a validated entry meets the block cache** (`reuse/validate.rs`). The
 validator sits where the metadata reads were: `metadata.json` in the
@@ -504,7 +506,7 @@ what the provider serves now.
 |---|---|---|---|
 | 304 | the stored bytes | kept | `validated_reuses` |
 | 206, strong `ETag` | the object fetched again, behind `If-Match` of the `ETag` the 206 named | replaced | `invalidated_discards` |
-| 206, weak or no `ETag` | the object fetched again | dropped; never filled | `invalidated_discards` |
+| 206, weak or no `ETag` | the object fetched again | dropped; this read does not fill, and a later plain fetch under a strong `ETag` stores the object again | `invalidated_discards` |
 | 401, 403 | denied: an error, no bytes | dropped | `auth_failures` |
 | 404 | not found: an error | dropped | `invalidated_discards` |
 | 412 on the refetch, or a body that is not the length the 206 named | an error: replaced after its validation, or not what its validator said; two generations of one object are never read | dropped | `invalidated_discards` |
@@ -521,10 +523,13 @@ byte; no other probe counts there.
 
 **Why the refetch is pinned.** The 206 names the object's new `ETag` and
 its length. The read behind it carries `If-Match` of that `ETag` and must
-return a body of that length under it (spec 21 §6.2: later misses of a
-pinned object carry its version, and a replacement of a pinned object is an
-error, never a silent refresh). A metadata object is read whole, so the
-refetch is the only read that follows a validation in the same statement.
+return a body of that length under that same `ETag` (spec 21 §6.2: later
+misses of a pinned object carry its version, and a replacement of a pinned
+object is an error, never a silent refresh). A body under another tag is
+not the generation the probe named, its length notwithstanding: the read
+raises `object … is not the bytes its validation named` and the entry drops.
+A metadata object is read whole, so the refetch is the only read that
+follows a validation in the same statement.
 
 **What the client can and cannot tell.** `object_store` reports 304, 401,
 403, 404 and 412 as errors of their own kinds. Every other answer is one
@@ -566,6 +571,7 @@ mate for the pointer's target; then
 `an_object_without_a_strong_etag_is_fetched_and_never_stored`,
 `a_replacement_without_a_strong_etag_ends_the_objects_reuse`,
 `a_body_that_is_not_the_length_the_probe_named_is_an_error`,
+`a_refetch_answered_under_another_etag_is_an_error`,
 `a_failed_refetch_drops_the_entry_the_probe_showed_stale`,
 `a_validated_read_is_kept_in_the_handles_block_cache`,
 `under_validate_a_statement_handle_serves_metadata_json_to_its_second_walk`,

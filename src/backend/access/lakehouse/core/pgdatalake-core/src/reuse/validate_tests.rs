@@ -807,6 +807,11 @@ fn a_replacement_without_a_strong_etag_ends_the_objects_reuse() {
     scan(&origin);
     assert_eq!(whole_gets(&origin.since(mark)).len(), 1);
     assert!(matches!(held(&origin, MANIFEST), Held::Stored { .. }));
+    // and the walk after that asks about it again: only the 206's read
+    // declined to fill, not the object for good
+    store::begin_capture();
+    assert_eq!(scan(&origin).1, 1);
+    assert_eq!(store::end_capture(), ledger(3, 3, 0, 0), "probed again");
 }
 
 /// A read behind `If-Match` whose body is not the length the probe named is
@@ -831,6 +836,45 @@ fn a_body_that_is_not_the_length_the_probe_named_is_an_error() {
     assert!(
         matches!(&error, Err(StorageError::Decode(message)) if message.contains("not the bytes its validation named")),
         "{error:?}"
+    );
+    assert_eq!(store::end_capture(), ledger(3, 2, 1, 0));
+    assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+}
+
+/// A read behind `If-Match` that is answered 200 under another strong
+/// `ETag` is not the generation the probe named, its length notwithstanding:
+/// an error, and the entry drops. Only a body of the named length under the
+/// named validator replaces the entry (spec 21 §6.2: a replacement of a
+/// pinned object is an error, never a silent refresh).
+#[test]
+fn a_refetch_answered_under_another_etag_is_an_error() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    warm(&origin);
+    let _validated = validated();
+    let path = test_origin::object_path(MANIFEST);
+    origin.replace(&path, other_manifest());
+    // the probe is answered as usual (206, the replacement's validator and
+    // length); the read behind If-Match returns those bytes at that length,
+    // under another strong tag
+    origin.script(&path, Answer::Natural);
+    origin.script(&path, Answer::Tag(Some("\"another-generation\"")));
+
+    store::begin_capture();
+    let mark = origin.mark();
+    let error = try_scan(&origin);
+    assert!(
+        matches!(&error, Err(StorageError::Decode(message)) if message.contains("not the bytes its validation named")),
+        "{error:?}"
+    );
+    let served = origin.since(mark);
+    let pinned = served
+        .iter()
+        .find(|served| served.if_match.is_some())
+        .expect("the pinned read");
+    assert_eq!(
+        (pinned.status, pinned.e_tag.as_deref()),
+        (200, Some("\"another-generation\"")),
+        "the answer is 200 at the right length, under another tag"
     );
     assert_eq!(store::end_capture(), ledger(3, 2, 1, 0));
     assert!(matches!(held(&origin, MANIFEST), Held::Absent));
