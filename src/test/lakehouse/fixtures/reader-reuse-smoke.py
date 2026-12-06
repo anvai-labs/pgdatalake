@@ -76,7 +76,8 @@ SETTINGS = {
 # with one byte before it is served, which cuts bytes and parse time and no
 # request. `off`, `on` and `validate` each set all three explicitly;
 # `default` sets none and must produce the on arm's shape, because
-# `statement` and `on` are the defaults (spec 23 §9). `paired` measures the
+# `statement`, `on` and `off` are the three defaults (spec 23 §6, §9).
+# `paired` measures the
 # on and validate arms alternately in one backend, so drift affects both
 # equally. The way back (w13) is the one place that sets the two settings of
 # §9 off in the default arm too, only to return to the defaults.
@@ -91,9 +92,9 @@ ARMS = {
 }
 PAIRED = ("on", "validate")
 VALIDATES = "validate"
-# The defaults the `default` arm relies on (spec 23 §9), and where they must
-# come from: a role's or a database's setting or the configuration file would
-# give the arm its values without the arm saying so.
+# The two defaults of spec 23 §9, and where they must come from when a way
+# back returns to them: a role's or a database's setting or the configuration
+# file would give the values without the arm saying so.
 DEFAULTS = {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"}
 SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
                  "ANY(ARRAY['lakehouse.reuse_scope', 'lakehouse.skip_file_head']) "
@@ -164,7 +165,8 @@ def reuses(arm):
     """The shape an arm is specified to produce: every arm's but `off`
     shares a walk between the scans of one statement and sends no HEAD on a
     file open. The `default` arm sets nothing and is held to the same shape:
-    `statement` and `on` are the defaults (spec 23 §9)."""
+    `statement` and `on` are the defaults (spec 23 §9), and the third
+    setting's default changes no shape (§6)."""
     return arm != "off"
 
 

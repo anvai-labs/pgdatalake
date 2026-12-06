@@ -680,6 +680,35 @@ fn a_probe_answered_with_another_range_is_unqualified() {
     assert!(matches!(held(&origin, MANIFEST), Held::Unqualified));
 }
 
+/// A 206 that names the byte the probe asked for but carries another body
+/// is not the validator's answer either: nothing is read behind `If-Match`,
+/// a plain fetch follows, and the object is unqualified from there on (spec
+/// 23 §6, which also says such a probe is not a ranged read).
+#[test]
+fn a_206_with_another_body_than_the_byte_it_asked_for_is_unqualified() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    warm(&origin);
+    let _validated = validated();
+    let path = test_origin::object_path(MANIFEST);
+    let length = origin.object(&path).expect("the manifest is served").len();
+    let content_range = Box::leak(format!("bytes 0-0/{length}").into_boxed_str());
+    origin.script(&path, Answer::Partial(content_range, vec![0; 2]));
+
+    store::begin_capture();
+    let mark = origin.mark();
+    assert_eq!(scan(&origin).1, 1);
+    let served = origin.since(mark);
+    assert_eq!(probes(&served).last().unwrap().status, 206);
+    // not a replaced object: nothing is read behind `If-Match`
+    assert!(
+        served.iter().all(|served| served.if_match.is_none()),
+        "{served:?}"
+    );
+    assert_eq!(whole_gets(&served).len(), 1, "the plain fetch follows");
+    assert_eq!(store::end_capture(), ledger(3, 2, 1, 0));
+    assert!(matches!(held(&origin, MANIFEST), Held::Unqualified));
+}
+
 /// A provider that fails the probe and the plain read alike taught nothing:
 /// the statement fails with the provider's error, and the entry stays for a
 /// later probe. (A store that does not retry, so the failure is immediate.)

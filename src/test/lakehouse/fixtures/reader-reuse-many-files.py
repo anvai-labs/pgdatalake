@@ -23,7 +23,8 @@ share of the requests, and so is the saving.
 The table is read on both faces, a foreign table and an attached managed
 table, in one backend. The `off` arm sets both reuse settings off; the
 `default` arm sets neither, returns to the defaults first, and checks, as
-the smoke does, that both come from the default source. Without `--pairs`
+the smoke does, that all three come from the default source at the start,
+and the two it returns to before each sample. Without `--pairs`
 each arm runs once for each statement on each face; with it the two alternate,
 `pairs` times, and the receipt records every sample.
 """
@@ -129,7 +130,9 @@ def main():
             try:
                 smoke.create_objects(backend, endpoint, tag, smoke.SETTINGS)
                 create_table(backend, tag)
-                smoke.check_defaults(backend)
+                # Before any arm sets anything: all three reuse settings at
+                # their default, from the default source.
+                premise = smoke.check_arm_premise(backend)
                 receipt = {
                     "environment": smoke.environment(backend),
                     "arm": "paired" if paired else "exact",
@@ -138,6 +141,7 @@ def main():
                               "manifests": MANIFESTS},
                     "latency_ms": args.latency_ms,
                     "pairs": args.pairs,
+                    "default_arm_premise": premise,
                     "workloads": {},
                 }
                 workloads = receipt["workloads"]
