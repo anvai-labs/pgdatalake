@@ -147,7 +147,9 @@ def exercise(db, directory):
 
         # Leader opt-out: the workers alone read every task.  Two foreign scans
         # of the same remote in one statement are two parallel foreign scans
-        # under one Gather, and each loads the catalog exactly once.
+        # under one Gather.  With the statement scope, the default (spec 23 §4,
+        # §9), the leader's two scans share one observation and load the
+        # catalog once; with the scope off each scan loads it once.
         no_leader = PARALLEL + "SET parallel_leader_participation = off; "
         assert sql(db, no_leader + "SELECT count(*), sum(score), count(DISTINCT label) FROM events") == serial
         sql(db, f"""
@@ -162,8 +164,14 @@ def exercise(db, directory):
         assert two_plan.count("Foreign Scan") == 2 and "Gather" in two_plan, two_plan
         n_before = len(calls)
         assert sql(db, PARALLEL + hash_only + two) == str(total)
+        one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
+        assert len(one_load) == 1, ("one leader loadTable for two scans of one table"
+                                    " under the defaults", one_load)
+        n_before = len(calls)
+        assert sql(db, PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; " + two) == str(total)
         two_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(two_loads) == 2, ("one leader loadTable per foreign scan", two_loads)
+        assert len(two_loads) == 2, ("one leader loadTable per foreign scan with the scope off",
+                                     two_loads)
         # Rescan: the Gather over the foreign scan is the INNER side of a
         # nested loop, restarted once per outer row; each pass reads the whole
         # table again.  (With statistics the planner makes the 3-row table the
@@ -227,6 +235,7 @@ def exercise(db, directory):
                           "leader_opt_out_exact": True, "two_scans_one_load_each": True,
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
                           "reuse_scope_statement_composes": True,
+                          "defaults_share_two_scans_one_load": True,
                           "skip_file_head_travels_with_plan": True}))
 
 
