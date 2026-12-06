@@ -118,3 +118,32 @@ BEGIN
 END
 $rewind$;
 ROLLBACK;
+
+-- #154: infinite date/timestamp values must be refused at the row emitter
+-- (the pre-commit capture), not epoch-shifted into a wrong FINITE value: the
+-- date sentinel wraps into year -5877611 and the timestamp sentinel into year
+-- -290278, and every later read of the staged rows then errors out. Iceberg has
+-- no infinity. In autocommit the INSERT fails; inside a transaction block the
+-- error surfaces at COMMIT.
+SET lakehouse.write_mode = 'staged';
+CREATE TABLE stg_inf (id bigint, d date, ts timestamp, tstz timestamptz) USING lakehouse;
+SELECT lakehouse.attach_table('stg_inf'::regclass, 'analytics.staged_inf', 'unreachable_srv');
+INSERT INTO stg_inf VALUES (1, '2026-12-04'::date, '2026-12-04 01:02:03'::timestamp, '2026-12-04 01:02:03+00'::timestamptz);
+INSERT INTO stg_inf VALUES (2, 'infinity'::date, '2026-12-04'::timestamp, '2026-12-04'::timestamptz);
+INSERT INTO stg_inf VALUES (3, '-infinity'::date, '2026-12-04'::timestamp, '2026-12-04'::timestamptz);
+INSERT INTO stg_inf VALUES (4, '2026-12-04'::date, 'infinity'::timestamp, '2026-12-04'::timestamptz);
+INSERT INTO stg_inf VALUES (5, '2026-12-04'::date, '-infinity'::timestamp, '2026-12-04'::timestamptz);
+INSERT INTO stg_inf VALUES (6, '2026-12-04'::date, '2026-12-04'::timestamp, 'infinity'::timestamptz);
+INSERT INTO stg_inf VALUES (7, '2026-12-04'::date, '2026-12-04'::timestamp, '-infinity'::timestamptz);
+-- every refused INSERT aborted whole: only the finite row is staged
+SELECT id, d, ts, tstz FROM stg_inf ORDER BY id;
+-- the epoch SHIFT is bounded too: int64 unix micros end at
+-- 294247-01-10 04:00:54.775807 UTC. The last representable instant is stored;
+-- one microsecond past it overflows into the same unreadable rows, so it is
+-- refused with the column named
+INSERT INTO stg_inf VALUES (8, '2026-12-04'::date, '294247-01-10 04:00:54.775807'::timestamp, '294247-01-10 04:00:54.775807+00'::timestamptz);
+INSERT INTO stg_inf VALUES (9, '2026-12-04'::date, '294247-01-10 04:00:54.775808'::timestamp, '2026-12-04'::timestamptz);
+INSERT INTO stg_inf VALUES (10, '2026-12-04'::date, '2026-12-04'::timestamp, '294247-01-10 04:00:54.775808+00'::timestamptz);
+SELECT id, d FROM stg_inf ORDER BY id;
+RESET lakehouse.write_mode;
+DROP TABLE stg_inf;
