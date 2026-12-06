@@ -9,8 +9,9 @@ takes away.
   repeats, so the scope has nothing to remove. Only the HEAD of each open
   goes.
 - A statement that scans the table twice repeats a walk, a HEAD, two footer
-  ranges and a data range per file. The scope removes the second scan's, and
-  the manifest-length open the first scan's HEADs.
+  ranges and a data range per file. The scope removes the second scan's
+  walk, footer ranges and data ranges; the manifest-length open removes the
+  HEADs of both scans.
 
 Each file holds one group of ten rows. Both statements are therefore fixture
 class: on a table whose data ranges dominate, metadata is a much smaller

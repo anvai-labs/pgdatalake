@@ -234,17 +234,18 @@ def exercise(db, directory):
         assert sql(db, PARALLEL + SCAN) == serial
         assert [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p] == []
         assert sql(db, SERIAL + SCAN) == serial
-        n0 = len(calls)
         heads_off = (PARALLEL + "SET lakehouse.skip_file_head = off; "
                      "SET parallel_leader_participation = off; ")
         assert sql(db, heads_off + SCAN) == serial
+        n0 = len(calls)
+        # The execution whose HEADs are counted is analyzed, so that same
+        # execution shows workers ran: with the leader opted out, its scan
+        # node runs only when none did, and then it would send them all.
+        launched = sql(db, heads_off + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+                        + SCAN)
         heads = [p for (m, p) in calls[n0:] if m == "HEAD" and ".parquet" in p]
         assert len(heads) == files, ("one HEAD per data file, all from workers: the "
                                      "leader's setting travels with its exported plan", heads)
-        # The HEADs can only be the workers' if workers ran: with the leader
-        # opted out, its scan node runs only when none did.
-        launched = sql(db, heads_off + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
-                        + SCAN)
         assert "Workers Launched" in launched and "Workers Launched: 0" not in launched, launched
         receipt["skip_file_head_travels_with_plan_both_ways"] = True
         receipt["workers_head_each_file_when_the_leader_sets_it_off"] = len(heads)
@@ -317,7 +318,10 @@ def exercise(db, directory):
         assert sql(db, PARALLEL + SCAN) == serial
         assert sql(db, PARALLEL + scope_join) == str(total)
         scope_off = "SET lakehouse.reuse_scope = off; "
+        n_before = len(calls)
         assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
+        loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
+        assert len(loads) == 2, ("one leader loadTable per scan with the scope off", loads)
         receipt["reuse_scope_composes_on_and_off"] = True
 
         # 2. Staged tables and declined shapes stay serial under the same
