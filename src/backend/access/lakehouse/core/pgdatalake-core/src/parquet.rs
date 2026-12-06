@@ -459,12 +459,12 @@ fn prepend_range(mut suffix: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
     suffix
 }
 
-/// Use column chunk extents from the existing footer. Keep exact reads if
-/// the extents cannot prove that a speculative read stays in one chunk.
+/// Index physical chunks inside the data section. Keep the ordinary reader
+/// if a speculative read cannot stay inside a proved column chunk.
 fn projected_chunks(
     metadata: &ParquetMetaData,
     projection: &ProjectionMask,
-    file_len: u64,
+    data_end: u64,
 ) -> Vec<Range<u64>> {
     let mut chunks = Vec::new();
     for group in metadata.row_groups() {
@@ -481,9 +481,12 @@ fn projected_chunks(
             ) else {
                 return Vec::new();
             };
-            let Some(end) = start.checked_add(size).filter(|end| *end <= file_len) else {
+            let Some(end) = start.checked_add(size) else {
                 return Vec::new();
             };
+            if start < 4 || end > data_end {
+                return Vec::new();
+            }
             if start < end {
                 chunks.push((start..end, projection.leaf_included(index)));
             }
@@ -1598,7 +1601,6 @@ impl ParquetRows {
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
-        let file_len = ranged.len;
         let io = &ranged.io;
         let last_position = deletes
             .deletion_vector
@@ -1677,7 +1679,13 @@ impl ParquetRows {
         physical_indices.dedup();
         let proj_mask =
             ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
-        let chunks = projected_chunks(builder.metadata(), &proj_mask, file_len);
+        let chunks = ranged
+            .ahead
+            .footer_start
+            .get()
+            .map_or_else(Vec::new, |&end| {
+                projected_chunks(builder.metadata(), &proj_mask, end)
+            });
         let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
             None
         } else {
@@ -5293,6 +5301,24 @@ mod pos_delete_applicability_tests {
         assert!(
             coalescing::CoalescedRead::prepare(&ranged, &overlong, mask, false, false, 0).is_none()
         );
+        let io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        let ranged = RangedReader::new(&io, cache, "data", file_len);
+        ranged.observe_footer(file_len, &data);
+        let metadata = ArrowReaderMetadata::try_new(overlong, ArrowReaderOptions::new()).unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
+        let _rows = ParquetRows::open_projected(
+            ranged.clone(),
+            builder,
+            &["id", "score"],
+            RowDeletes::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ranged.ahead.projected_chunks.get().unwrap().len(), 0);
         assert_eq!(fixture.ranges().len(), 0);
     }
 
