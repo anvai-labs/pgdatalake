@@ -92,22 +92,54 @@ def exercise(db, directory):
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             CREATE FOREIGN TABLE events (score bigint, label text) SERVER catalog
                 OPTIONS (table '{db}.events');
+            ANALYZE events;
         """)
         # Serial reference.
         serial = sql(db, "SET max_parallel_workers_per_gather = 0; "
                          "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
         n_serial_gets = len(calls)
 
-        plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*) FROM events")
+        scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
+        plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + scan)
         assert "Gather" in plan and "Foreign Scan on events" in plan, plan
         assert "Workers Launched" not in plan  # plain EXPLAIN; ANALYZE below proves launch
         n_before = len(calls)
-        actual = sql(db, PARALLEL + "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
+        actual = sql(db, PARALLEL + scan)
         assert actual == serial, (actual, serial)
         parallel_calls = calls[n_before:]
-        analyze_plan = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
-                                          "SELECT count(*) FROM events")
+        analyze_plan = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
         assert "Workers Launched" in analyze_plan and "Foreign Scan on events" in analyze_plan, analyze_plan
+
+        # A trivial count(*) is answered from the manifests and stays so
+        # whatever the parallel costs say.  With a parallel twin present and
+        # cheaper than the serial scan, the cheapest total path is the
+        # Gather over it; the count path used to be offered only when the
+        # cheapest total path was a foreign scan, so it was withdrawn and
+        # count(*) read every file — and a one-page table's twin undercuts
+        # the count path's flat cost outright.  Now the count path is
+        # offered from any foreign path of the relation, and no twin is
+        # offered at all when the statement's FROM is exactly this table —
+        # directly or through a pulled-up view or subquery.  Each assertion
+        # below is RED on the base (the twin wins or the count path is
+        # withdrawn) and needs at least one of the two rules.
+        def count_stays_on_metadata(stmt, settings, want):
+            n0 = len(calls)
+            cnt_plan = sql(db, settings + "EXPLAIN (COSTS OFF) " + stmt)
+            assert "Gather" not in cnt_plan and "Lakehouse count" in cnt_plan, (stmt, cnt_plan)
+            assert sql(db, settings + stmt) == str(want), stmt
+            assert [p for (m, p) in calls[n0:] if m == "GET" and ".parquet" in p] == [], stmt
+
+        # With statistics the window opens under merely TUNED costs (the
+        # Gather beats the serial scan long before the costs are zeroed).
+        tuned = "SET max_parallel_workers_per_gather = 2; SET parallel_tuple_cost = 0.01; "
+        sql(db, "CREATE VIEW events_v AS SELECT * FROM events")
+        count_stays_on_metadata("SELECT count(*) FROM events", PARALLEL, total)
+        count_stays_on_metadata("SELECT count(*) FROM events", tuned, total)
+        count_stays_on_metadata("SELECT count(*) FROM events_v", tuned, total)
+        count_stays_on_metadata("SELECT count(*) FROM events_v", PARALLEL, total)
+        count_stays_on_metadata("SELECT count(*) FROM (SELECT * FROM events) x", tuned, total)
+        count_stays_on_metadata("SELECT count(*) FROM (SELECT * FROM events) x", PARALLEL, total)
+        sql(db, "DROP VIEW events_v")
 
         # The catalog contract: the parallel execution made NO catalog request
         # beyond what the leader does per statement (one loadTable + config),
@@ -178,8 +210,23 @@ def exercise(db, directory):
             CREATE FOREIGN TABLE events2 (score bigint, label text) SERVER catalog
                 OPTIONS (table '{db}.events');
         """)
-        # (no stats on the foreign tables: keep the planner on the hash join)
+        # (events2 has no statistics: keep the planner on the hash join)
         hash_only = "SET enable_nestloop = off; "
+        # A trivial count never takes part in a parallel plan: a UNION ALL of
+        # two counts is a plain Append of two manifest counts in the leader.
+        # The count path is parallel-unsafe like the serial scan — it is not
+        # the plan-importing node, so a worker running it would issue its
+        # own catalog load, and a delete-bearing snapshot's fallback read of
+        # the data files belongs in the leader.  (Under ZEROED parallel costs
+        # this otherwise planned a Parallel Append over two count nodes,
+        # launched workers, and ran a count in a worker; with the default
+        # setup cost two cost-10 counts are a plain Append anyway.)
+        union_counts = "SELECT count(*) FROM events UNION ALL SELECT count(*) FROM events2"
+        n0 = len(calls)
+        uc_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + union_counts)
+        assert uc_plan.count("Lakehouse count") == 2 and "Gather" not in uc_plan, uc_plan
+        assert sql(db, PARALLEL + union_counts).split() == [str(total)] * 2
+        assert [p for (m, p) in calls[n0:] if m == "GET" and ".parquet" in p] == []
         two = "SELECT count(*) FROM events a JOIN events2 b ON a.score = b.score"
         assert sql(db, SERIAL + hash_only + two) == str(total)
         two_plan = sql(db, PARALLEL + hash_only + "EXPLAIN (COSTS OFF) " + two)
@@ -198,7 +245,6 @@ def exercise(db, directory):
         # nested loop, restarted once per outer row; each pass reads the whole
         # table again.  (With statistics the planner makes the 3-row table the
         # outer side; without them it would relaunch workers per event row.)
-        sql(db, "ANALYZE events")
         sql(db, "CREATE TABLE tiny AS SELECT unnest(ARRAY[5, 120000, 239999]) k")
         # keep the 3-row table itself out of parallel mode, so the nested loop
         # probes with it and restarts the Gather over the lakehouse table
@@ -230,6 +276,33 @@ def exercise(db, directory):
                 OPTIONS (table '{db}.eventssmall');
             ANALYZE eventssmall;
         """)
+        # ...and a small table, where the Gather undercut the SERIAL scan and
+        # the count path was withdrawn outright.
+        count_stays_on_metadata("SELECT count(*) FROM eventssmall", PARALLEL, 300)
+        # A one-page table is where a twin undercuts the count path's flat
+        # cost of 10 by itself (Aggregate -> Gather at 6.51), so there the
+        # twin must be withheld: for the direct shape, and through a view —
+        # whose dead subquery entry in the range table must not defeat the
+        # path-time predicate (it keys on the FROM, not the range table).
+        # Without that rule this reads the file.
+        (directory / "tiny").mkdir()
+        analyze.materialize(directory / "tiny", f"s3://warehouse/{db}tiny", uuid4(), 1, 100)
+        for extra in (directory / "tiny").iterdir():
+            objects[f"/warehouse/{db}tiny/{extra.name}"] = extra.read_bytes()
+        objects[f"{ns}/tables/eventstiny"] = json.dumps({
+            "metadata-location": f"s3://warehouse/{db}tiny/metadata.json",
+            "metadata": json.loads((directory / "tiny" / "metadata.json").read_bytes())}).encode()
+        sql(db, f"""
+            CREATE FOREIGN TABLE eventstiny (score bigint, label text) SERVER catalog
+                OPTIONS (table '{db}.eventstiny');
+            ANALYZE eventstiny;
+            CREATE VIEW eventstiny_v AS SELECT * FROM eventstiny;
+        """)
+        assert sql(db, "SELECT relpages FROM pg_class WHERE relname = 'eventstiny'") == "1"
+        count_stays_on_metadata("SELECT count(*) FROM eventstiny", PARALLEL, 100)
+        count_stays_on_metadata("SELECT count(*) FROM eventstiny_v", PARALLEL, 100)
+        sql(db, "DROP VIEW eventstiny_v; DROP FOREIGN TABLE eventstiny")
+
         non_aware = ("SET enable_hashjoin = off; SET enable_mergejoin = off; "
                      "SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label")
         realistic = ("SET max_parallel_workers_per_gather = 2; SET parallel_tuple_cost = 0.001; "
@@ -285,7 +358,8 @@ def exercise(db, directory):
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
                           "reuse_scope_composes_on_and_off": True,
                           "skip_file_head_travels_with_plan_both_ways": True,
-                          "workers_head_each_file_when_the_leader_sets_it_off": len(heads)}))
+                          "workers_head_each_file_when_the_leader_sets_it_off": len(heads),
+                          "trivial_count_stays_on_count_path": True}))
 
 
 if __name__ == "__main__":
