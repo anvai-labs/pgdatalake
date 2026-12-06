@@ -141,3 +141,28 @@ credentials that were never mapped:
   the GC only touches rows for relations the drop actually removed;
   ordinary owners drop their own heap tables unaffected (regress:
   fdw_auth).
+
+## Reader statement scope (2026-12-05, spec 23 §4)
+
+With `lakehouse.reuse_scope = statement` the scans of one table inside one
+SQL statement share what the first of them observed: the catalog's answer,
+the metadata, and one object-store handle the provider already admitted for
+that statement's credentials. The sharing is bound by a digest of the catalog
+endpoint, warehouse and bearer token, the storage endpoint, region, access
+key and secret, and the `namespace.table`. Only the digest is kept. Two scans
+share only if they present the same catalog token and the same storage
+credentials; to the catalog and the store that is one principal, whichever
+PostgreSQL logins present it. A client whose token comes from a token provider
+shares nothing. The provider still decides every first read of a key or range
+(spec 21 I1, spec 23 R1), and every file open still sends its length probe.
+With the setting off nothing is shared.
+
+The scope serves only its statement, and only while that statement runs: it
+ends with the statement, including one that failed inside a savepoint, so no
+observation reaches a later statement or another transaction, nor anything
+that runs between the fetches of a cursor. A scan opened outside the executor
+(ANALYZE, a planner estimate, the truncate proof) shares nothing it did not
+read. `lakehouse.request_stats()` exposes `read_scopes`, the live scopes whose
+statement is not running, so a scope that outlived its statement is visible:
+between statements it is the number of cursors the transaction holds open, and
+nothing more.

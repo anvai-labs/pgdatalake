@@ -6,4 +6,10 @@
 //! the reuse slices build on. Each slice lands behind a GUC that defaults to
 //! today's behavior, and each file here arrives with the slice that needs it.
 
+pub(crate) mod authority;
 pub(crate) mod meter;
+pub(crate) mod scope;
+#[cfg(test)]
+pub(crate) mod test_origin;
+#[cfg(test)]
+mod tests;

@@ -192,8 +192,10 @@ pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 					 stats.catalog_config_gets);
 	appendStringInfo(&json, ", \"catalog_load_table_gets\": " UINT64_FORMAT,
 					 stats.catalog_load_table_gets);
-	appendStringInfo(&json, ", \"catalog_list_gets\": " UINT64_FORMAT "}",
+	appendStringInfo(&json, ", \"catalog_list_gets\": " UINT64_FORMAT,
 					 stats.catalog_list_gets);
+	appendStringInfo(&json, ", \"read_scopes\": " UINT64_FORMAT "}",
+					 stats.read_scopes);
 
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
 										CStringGetDatum(json.data)));

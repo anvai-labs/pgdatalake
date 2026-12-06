@@ -1,0 +1,314 @@
+/*-------------------------------------------------------------------------
+ *
+ * reader_scope.c
+ *		The statement scope of reader request reuse
+ *		(specs/lakehouse/23-reader-reuse.md §4).
+ *
+ * The scans inside one SQL statement may share what the statement already
+ * observed: the catalog's answer for a table, its metadata, and one storage
+ * handle the provider already admitted. The core keeps that in a scope. This
+ * file enters the scope before a statement's executor starts and leaves it
+ * when the executor ends (R2), and marks the scope running while it runs
+ * the executor. The core shares only a running scope, so a cursor's, which
+ * stays from DECLARE to CLOSE, gives nothing to what runs between its
+ * fetches: ANALYZE, a planner estimate and another statement each get a
+ * scope of their own from the core, which ends with the call that asked for
+ * it. Nothing outlives a statement, and nothing joins one it is not part of.
+ *
+ * The end hook is not enough on its own: PostgreSQL skips a failed portal's
+ * executor shutdown, so a statement that failed inside a savepoint never
+ * reaches ExecutorEnd. This file therefore remembers each scope with the
+ * subtransaction it was entered in, and the subtransaction callback ends
+ * every scope entered in an aborted subtransaction or below. An abort, a
+ * commit and a prepare end every scope.
+ *
+ * A scope is identified by a number of its own, not by its QueryDesc's
+ * address: the server reuses those addresses, and a later statement that
+ * happened to get the same one must not be mistaken for the statement that
+ * failed.
+ *
+ * Every executor statement gets a scope, whatever the setting says: a live
+ * statement then always has one of its own. The scope records the setting as
+ * it was when the statement started. Off by default (spec 21 I4). This file
+ * is compiled into the fork and into the stock FDW package.
+ *
+ * Portions Copyright (c) 2026, Anvai Labs
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/xact.h"
+#include "executor/executor.h"
+#include "utils/guc.h"
+
+#include "lakehouse.h"
+
+typedef struct ReaderScope
+{
+	QueryDesc  *query;
+	uint64		id;
+	SubTransactionId subxact;
+} ReaderScope;
+
+static int	lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_OFF;
+
+static ExecutorStart_hook_type prev_scope_start_hook = NULL;
+static ExecutorRun_hook_type prev_scope_run_hook = NULL;
+static ExecutorEnd_hook_type prev_scope_end_hook = NULL;
+
+/*
+ * Scopes this backend remembers, in the order they were entered. Each
+ * cursor a transaction holds open keeps one, so the list grows as needed.
+ */
+static ReaderScope *tracked_scopes = NULL;
+static int	n_tracked_scopes = 0;
+static int	tracked_scopes_size = 0;
+static uint64 next_statement_id = 0;
+
+static void
+assign_reuse_scope(int mode, void *extra)
+{
+	pg_datalake_core_reuse_scope_set_mode(mode);
+}
+
+static const struct config_enum_entry reuse_scope_options[] = {
+	{"off", PG_DATALAKE_REUSE_SCOPE_OFF, false},
+	{"statement", PG_DATALAKE_REUSE_SCOPE_STATEMENT, false},
+	{NULL, 0, false}
+};
+
+static void
+track_scope(QueryDesc *query, uint64 id)
+{
+	ReaderScope *scope;
+
+	if (n_tracked_scopes == tracked_scopes_size)
+	{
+		Size		bytes;
+
+		/* repalloc keeps the chunk in its context; the first is the top one's */
+		tracked_scopes_size = tracked_scopes_size * 2 + 16;
+		bytes = tracked_scopes_size * sizeof(ReaderScope);
+		tracked_scopes = tracked_scopes
+			? repalloc(tracked_scopes, bytes)
+			: MemoryContextAlloc(TopMemoryContext, bytes);
+	}
+	scope = &tracked_scopes[n_tracked_scopes++];
+	scope->query = query;
+	scope->id = id;
+	scope->subxact = GetCurrentSubTransactionId();
+}
+
+/* Forget the scope at `at`, the others keeping their order. */
+static void
+forget_scope(int at)
+{
+	memmove(&tracked_scopes[at], &tracked_scopes[at + 1],
+			(n_tracked_scopes - at - 1) * sizeof(ReaderScope));
+	n_tracked_scopes--;
+}
+
+/* The innermost scope remembered for `query`, or -1. */
+static int
+query_scope(QueryDesc *query)
+{
+	for (int i = n_tracked_scopes - 1; i >= 0; i--)
+	{
+		if (tracked_scopes[i].query == query)
+			return i;
+	}
+	return -1;
+}
+
+static int
+scope_index(uint64 id)
+{
+	for (int i = n_tracked_scopes - 1; i >= 0; i--)
+	{
+		if (tracked_scopes[i].id == id)
+			return i;
+	}
+	return -1;
+}
+
+/*
+ * End the scope `id`, here and in the core, and no other: each ends with
+ * its own statement.
+ */
+static void
+leave_scope(uint64 id)
+{
+	int			i = scope_index(id);
+
+	pg_datalake_core_read_scope_leave(id);
+	if (i >= 0)
+		forget_scope(i);
+}
+
+static void
+reader_scope_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+		case XACT_EVENT_PRE_COMMIT:
+		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+		case XACT_EVENT_PRE_PREPARE:
+
+			/*
+			 * No statement of this transaction continues past these. (A
+			 * procedure's COMMIT happens inside its CALL statement: what the
+			 * statement runs afterwards belongs to a new transaction and
+			 * observes afresh.)
+			 */
+			pg_datalake_core_read_scope_clear();
+			n_tracked_scopes = 0;
+			break;
+
+		default:
+			break;
+	}
+}
+
+/*
+ * A statement that failed inside a subtransaction never reaches ExecutorEnd
+ * (PostgreSQL skips a failed portal's executor shutdown). Subtransaction ids
+ * only grow: a scope entered in the aborted one, or in any started after it,
+ * belongs to the part of the transaction being undone. A scope of an outer
+ * statement has an earlier id and stays.
+ */
+static void
+reader_scope_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+							  SubTransactionId parentSubid, void *arg)
+{
+	if (event != SUBXACT_EVENT_ABORT_SUB)
+		return;
+	while (n_tracked_scopes > 0 &&
+		   tracked_scopes[n_tracked_scopes - 1].subxact >= mySubid)
+		leave_scope(tracked_scopes[n_tracked_scopes - 1].id);
+}
+
+static void
+reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
+{
+	uint64		statement = 0;
+
+	/*
+	 * Enter the statement's scope before the executor starts, running: a scan
+	 * that opens during ExecutorStart is the statement's own. EXPLAIN opens
+	 * no scan.
+	 */
+	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+	{
+		statement = ++next_statement_id;
+		pg_datalake_core_read_scope_enter(statement);
+		track_scope(queryDesc, statement);
+	}
+	PG_TRY();
+	{
+		if (prev_scope_start_hook)
+			prev_scope_start_hook(queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
+	PG_CATCH();
+	{
+		if (statement != 0)
+			leave_scope(statement);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	/*
+	 * From here until ExecutorRun nothing of the statement runs, however long
+	 * that lasts: a cursor is not run at its DECLARE, and its scope must not
+	 * be taken for one of the statements run before its first FETCH.
+	 * ExecutorRun marks it running again.
+	 */
+	if (statement != 0)
+		pg_datalake_core_read_scope_set_running(statement, false);
+}
+
+static void
+reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+{
+	ExecutorRun_hook_type run = prev_scope_run_hook
+		? prev_scope_run_hook
+		: standard_ExecutorRun;
+	uint64		statement = 0;
+	int			i = query_scope(queryDesc);
+
+	/* The scans the statement opens while it runs are its own. */
+	if (i >= 0)
+	{
+		statement = tracked_scopes[i].id;
+		pg_datalake_core_read_scope_set_running(statement, true);
+	}
+	PG_TRY();
+	{
+		run(queryDesc, direction, count);
+	}
+	PG_FINALLY();
+	{
+		/* Also after a failure, which skips the end hook. */
+		if (statement != 0)
+			pg_datalake_core_read_scope_set_running(statement, false);
+	}
+	PG_END_TRY();
+}
+
+static void
+reader_scope_exec_end(QueryDesc *queryDesc)
+{
+	/*
+	 * Find the statement's scope before anything runs: the executor ends
+	 * while the previous hook runs, and that frees the QueryDesc.
+	 */
+	uint64		statement = 0;
+	int			i = query_scope(queryDesc);
+
+	if (i >= 0)
+	{
+		statement = tracked_scopes[i].id;
+		forget_scope(i);
+	}
+
+	/* Leave after the executor ends: a scan is freed while it ends. */
+	PG_TRY();
+	{
+		if (prev_scope_end_hook)
+			prev_scope_end_hook(queryDesc);
+		else
+			standard_ExecutorEnd(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		if (statement != 0)
+			pg_datalake_core_read_scope_leave(statement);
+	}
+	PG_END_TRY();
+}
+
+void
+lakehouse_reader_scope_init(void)
+{
+	DefineCustomEnumVariable("lakehouse.reuse_scope",
+							 "What a statement's scans may share when reading: \"off\" reuses nothing; \"statement\" lets scans inside one statement share the catalog's answer, the metadata and one storage handle.",
+							 NULL,
+							 &lakehouse_reuse_scope,
+							 PG_DATALAKE_REUSE_SCOPE_OFF,
+							 reuse_scope_options,
+							 PGC_USERSET, 0,
+							 NULL, assign_reuse_scope, NULL);
+
+	prev_scope_start_hook = ExecutorStart_hook;
+	ExecutorStart_hook = reader_scope_exec_start;
+	prev_scope_run_hook = ExecutorRun_hook;
+	ExecutorRun_hook = reader_scope_exec_run;
+	prev_scope_end_hook = ExecutorEnd_hook;
+	ExecutorEnd_hook = reader_scope_exec_end;
+	RegisterXactCallback(reader_scope_xact_callback, NULL);
+	RegisterSubXactCallback(reader_scope_subxact_callback, NULL);
+}

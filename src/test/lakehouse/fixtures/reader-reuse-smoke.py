@@ -6,8 +6,13 @@ both ledgers reset before it, so the wire record, the product counters and the
 rows of one statement can be reconciled. The same statement runs on both
 faces: a foreign table and an attached managed table.
 
-    python3 reader-reuse-smoke.py                                   # CI: exact assertions
-    python3 reader-reuse-smoke.py --receipt out.json --samples 7 --latency-ms 10
+    python3 reader-reuse-smoke.py                      # CI: exact assertions, reuse off
+    python3 reader-reuse-smoke.py --arm on             # CI: exact assertions, reuse on
+    python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
+
+`--arm off` asserts the request shape before reuse and `--arm on` the shape
+the reuse settings are specified to produce. `--arm paired` runs both, one
+pair at a time in one backend, and is the receipt the spec quotes.
 """
 
 import argparse
@@ -20,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,18 +46,36 @@ SETTINGS = {
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
 }
+# The reuse settings under test (spec 23), by arm. `paired` measures the
+# other two alternately in one backend, so drift affects both equally.
+ARMS = {
+    "off": {},
+    "on": {"lakehouse.reuse_scope": "statement"},
+}
 RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_reset();"
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
            "FROM lakehouse.origin_stats();")
-# table: (data files, manifests)
-TABLE_SHAPE = {"small": (1, 1), "wide": (12, 2)}
-# name: (fixture table, statement, expected value)
+# table: (data files at the first version, manifests)
+TABLE_SHAPE = {"small": (1, 1), "beta_small": (1, 1), "wide": (12, 2)}
+# table: (sum of id at each version)
+TABLE_SUMS = {"small": (20100, 45150), "beta_small": (45050,), "wide": (720600,)}
+# name: (fixture table, statement, expected value, scans, walks with reuse on,
+#        the second table the statement reads, if any).
+# A walk is one observation of a table: with reuse off every scan walks, with
+# reuse on the scans of one statement share a walk. Every scan here opens the
+# table's files (a bare count(*) would be answered from the manifests).
 WORKLOADS = {
-    "w1_short_read": ("small", "SELECT sum(id) FROM {t}", 20100),
+    "w1_short_read": ("small", "SELECT sum(id) FROM {t}", 20100, 1, 1, None),
     "w2_three_scans": ("small", "SELECT count(*) FROM {t} a JOIN {t} b ON a.id = b.id "
-                                 "JOIN {t} c ON b.id = c.id", 200),
-    "w3_wide_scan": ("wide", "SELECT sum(id) FROM {t}", 720600),
+                                 "JOIN {t} c ON b.id = c.id", 200, 3, 1, None),
+    "w3_wide_scan": ("wide", "SELECT sum(id) FROM {t}", 720600, 1, 1, None),
+    "w8_nested_statement": ("small", "SELECT {fn}() + (SELECT sum(id) FROM {t}) "
+                                      "+ (SELECT sum(id) FROM {t})", 60300, 3, 2, None),
+    # one statement, two warehouses behind one catalog endpoint and token
+    "w9_two_warehouses": ("small", "SELECT (SELECT sum(id) FROM {t}) "
+                                        "+ (SELECT sum(id) FROM {u})", 65150, 2, 2,
+                          "beta_small"),
 }
 
 
@@ -59,69 +83,102 @@ def ids(first, last):
     return [(value, value * 10) for value in range(first, last + 1)]
 
 
-def iceberg_table(directory, location, table_uuid, groups, files_per_manifest):
-    """One snapshot; each manifest names up to `files_per_manifest` data files,
-    one file per group of rows. Returns the origin's objects and the pointer."""
+def iceberg_table(directory, location, table_uuid, groups, files_per_manifest, commit=()):
+    """One snapshot, then optionally the snapshot a second commit adds. Each
+    manifest names up to `files_per_manifest` data files, one file per group
+    of rows. Returns the origin's objects and the metadata location of each
+    version, oldest first, as the catalog hands them out."""
     directory.mkdir()
     schema = {"type": "struct", "schema-id": 0, "fields": FIELDS}
-    files = []
-    for number, rows in enumerate(groups, start=1):
-        data = directory / f"data-{number}.parquet"
-        write_parquet(data, FIELDS, rows)
-        files.append((data, len(rows)))
-    manifests = []
-    for number, first in enumerate(range(0, len(files), files_per_manifest), start=1):
-        named = files[first:first + files_per_manifest]
-        manifest = directory / f"manifest-{number}.avro"
-        write_avro(manifest, MANIFEST_SCHEMA, {
-            "schema": json.dumps(schema), "schema-id": "0", "partition-spec": "[]",
-            "partition-spec-id": "0", "format-version": "2", "content": "data",
-        }, [{
-            "status": 1, "snapshot_id": 1,
-            "data_file": {"content": 0, "file_path": f"{location}/{data.name}",
-                          "file_format": "PARQUET", "record_count": rows, "partition": {},
-                          "file_size_in_bytes": data.stat().st_size},
-        } for data, rows in named])
-        manifests.append({
-            "manifest_path": f"{location}/{manifest.name}",
-            "manifest_length": manifest.stat().st_size,
-            "partition_spec_id": 0, "content": 0, "sequence_number": number,
-            "min_sequence_number": number, "added_snapshot_id": 1,
-            "added_files_count": len(named), "existing_files_count": 0,
-            "deleted_files_count": 0, "added_rows_count": sum(rows for _, rows in named),
-            "existing_rows_count": 0, "deleted_rows_count": 0,
-        })
-    listing = directory / "snap-1.avro"
-    write_avro(listing, MANIFEST_LIST_SCHEMA, {
-        "snapshot-id": "1", "parent-snapshot-id": "null", "sequence-number": "1",
-        "format-version": "2",
-    }, manifests)
-    metadata = directory / "00001-1.metadata.json"
-    metadata.write_text(json.dumps({
-        "format-version": 2, "table-uuid": str(table_uuid), "location": location,
-        "last-sequence-number": len(manifests), "last-updated-ms": 1, "last-column-id": 2,
-        "schemas": [schema], "current-schema-id": 0,
-        "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
-        "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
-        "default-sort-order-id": 0, "current-snapshot-id": 1,
-        "refs": {"main": {"type": "branch", "snapshot-id": 1}},
-        "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "schema-id": 0, "timestamp-ms": 1,
-                       "manifest-list": f"{location}/{listing.name}",
-                       "summary": {"operation": "append"}}],
-        "snapshot-log": [{"snapshot-id": 1, "timestamp-ms": 1}],
-    }))
+    files, next_file = [], 1
+
+    def write_snapshot(snapshot, rows):
+        nonlocal next_file
+        written = []
+        for group in rows:
+            data = directory / f"data-{next_file}.parquet"
+            write_parquet(data, FIELDS, group)
+            written.append((data, len(group)))
+            next_file += 1
+        manifests = []
+        for number, first in enumerate(range(0, len(written), files_per_manifest), start=1):
+            named = written[first:first + files_per_manifest]
+            manifest = directory / f"s{snapshot}-manifest-{number}.avro"
+            write_avro(manifest, MANIFEST_SCHEMA, {
+                "schema": json.dumps(schema), "schema-id": "0", "partition-spec": "[]",
+                "partition-spec-id": "0", "format-version": "2", "content": "data",
+            }, [{
+                "status": 1, "snapshot_id": snapshot,
+                "data_file": {"content": 0, "file_path": f"{location}/{data.name}",
+                              "file_format": "PARQUET", "record_count": rows,
+                              "partition": {}, "file_size_in_bytes": data.stat().st_size},
+            } for data, rows in named])
+            manifests.append({
+                "manifest_path": f"{location}/{manifest.name}",
+                "manifest_length": manifest.stat().st_size,
+                "partition_spec_id": 0, "content": 0, "sequence_number": snapshot,
+                "min_sequence_number": snapshot, "added_snapshot_id": snapshot,
+                "added_files_count": len(named), "existing_files_count": 0,
+                "deleted_files_count": 0, "added_rows_count": sum(n for _, n in named),
+                "existing_rows_count": 0, "deleted_rows_count": 0,
+            })
+        # A commit carries the snapshots before it forward: its list names
+        # their live manifests too.
+        carried[:0] = manifests
+        listing = directory / f"snap-{snapshot}.avro"
+        write_avro(listing, MANIFEST_LIST_SCHEMA, {
+            "snapshot-id": str(snapshot), "parent-snapshot-id":
+            "null" if snapshot == 1 else str(snapshot - 1),
+            "sequence-number": str(snapshot), "format-version": "2",
+        }, carried)
+        return {
+            "snapshot-id": snapshot, "sequence-number": snapshot, "schema-id": 0,
+            "timestamp-ms": snapshot, "manifest-list": f"{location}/{listing.name}",
+            "summary": {"operation": "append"},
+        }
+
+    snapshots, pointers, carried = [], [], []
+    for version, rows in enumerate((groups, *commit), start=1):
+        snapshots.append(write_snapshot(version, rows))
+        metadata = directory / f"{version:05d}-{version}.metadata.json"
+        metadata.write_text(json.dumps({
+            "format-version": 2, "table-uuid": str(table_uuid), "location": location,
+            "last-sequence-number": version, "last-updated-ms": version, "last-column-id": 2,
+            "schemas": [schema], "current-schema-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
+            "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
+            "default-sort-order-id": 0, "current-snapshot-id": version,
+            "refs": {"main": {"type": "branch", "snapshot-id": version}},
+            "snapshots": snapshots,
+            "snapshot-log": [{"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]}
+                             for s in snapshots],
+        }))
+        pointers.append(f"{location}/{metadata.name}")
     prefix = location.removeprefix("s3://")
     return ({f"/{prefix}/{path.name}": path.read_bytes()
-             for path in directory.iterdir()},
-            f"{location}/{metadata.name}")
+             for path in directory.iterdir()}, pointers)
 
 
 class Origin:
     """The REST catalog and the object store in one process, on loopback."""
 
-    def __init__(self, objects, routes, latency):
-        self.objects, self.routes, self.latency = objects, routes, latency
+    def __init__(self, objects, namespace, catalog, prefixes, latency):
+        self.objects, self.latency = objects, latency
+        # what loadTable answers for each table, by version, by warehouse
+        self.versions = {}
+        for warehouse, tables in catalog.items():
+            prefix = prefixes.get(warehouse, "")
+            route = f"/v1/{prefix + '/' if prefix else ''}namespaces/{namespace}/tables/"
+            self.versions.update({route + name: pointers for name, pointers in tables.items()})
+        # each warehouse's table-route prefix, as its config response names it
+        self.prefixes = prefixes
+        self.routes = {}
         self.requests = []  # (method, path, Range header or None, status, body bytes)
+
+    def point(self, table, version):
+        """Make the catalog name one version of `table`: another engine's commit."""
+        route = next(route for route in self.versions if route.endswith(f"/tables/{table}"))
+        self.routes[route] = self.versions[route][version]
 
     @contextmanager
     def serve(self):
@@ -135,6 +192,12 @@ class Origin:
                 data, status, headers = b"", 404, []
                 if self.command not in ("GET", "HEAD"):
                     status = 405
+                elif self.path.startswith("/v1/config?"):
+                    warehouse = self.path.split("warehouse=", 1)[1].split("&", 1)[0]
+                    prefix = origin.prefixes.get(warehouse, "")
+                    overrides = {"prefix": prefix} if prefix else {}
+                    data = json.dumps({"defaults": {}, "overrides": overrides}).encode()
+                    status = 200
                 elif self.path in origin.routes:
                     data = json.dumps({"metadata-location": origin.routes[self.path]}).encode()
                     status = 200
@@ -179,11 +242,15 @@ class Origin:
             worker.join()
 
 
-def classify(requests, objects):
-    """Count and size the requests a statement issued, by what they asked for."""
+def classify(requests, objects, failures=0):
+    """Count and size the requests a statement issued, by what they asked for.
+    The origin refuses none of them unless `failures` says so."""
     counts, sizes = Counter(), Counter()
+    refused = 0
     for method, path, byte_range, status, size in requests:
-        assert status in (200, 206), (method, path, status)
+        if status not in (200, 206):
+            refused += 1
+            assert refused <= failures, (method, path, status)
         data = objects.get(path)
         kind = None
         if path.startswith("/v1/config"):
@@ -194,7 +261,7 @@ def classify(requests, objects):
             kind = "metadata_whole"
         elif "/snap-" in path:
             kind = "manifest_list"
-        elif "/manifest-" in path:
+        elif "-manifest-" in path:
             kind = "manifest"
         elif path.endswith(".parquet"):
             footer = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
@@ -246,8 +313,10 @@ class Backend:
         self.psql.wait(timeout=10)
 
 
-def measure(backend, origin, objects, statement):
-    """Run one statement in the backend and reconcile wire and ledgers."""
+def measure(backend, origin, objects, statement, scopes=0, failures=0):
+    """Run one statement in the backend and reconcile wire and ledgers.
+    `scopes` is how many reader scopes may be live once it has completed,
+    `failures` how many requests the origin may refuse."""
     mark = len(origin.requests)
     backend.must(RESET)
     started = time.perf_counter()
@@ -255,37 +324,41 @@ def measure(backend, origin, objects, statement):
     wall = time.perf_counter() - started
     ledger, origin_counts = backend.must(LEDGERS).splitlines()
     head, whole, ranges, whole_bytes, range_bytes = map(int, origin_counts.split("|"))
-    requests, sizes = classify(origin.requests[mark:], objects)
+    requests, sizes = classify(origin.requests[mark:], objects, failures)
+    stats = json.loads(ledger)
+    assert stats["read_scopes"] == scopes, (stats, "live reader scopes after the statement")
     return {
         "statement": statement,
         "output": output,
+        "scopes": scopes,
         "wall_s": wall,
         "requests": requests,
         "bytes": sizes,
         "product": {
-            "request_stats": json.loads(ledger),
+            "request_stats": stats,
             "head_gets": head, "whole_gets": whole, "range_gets": ranges,
             "whole_bytes": whole_bytes, "range_bytes": range_bytes,
         },
     }
 
 
-def check(sample, scans, manifests, files):
-    """The request shape of one statement: `scans` walks of one table with
-    `manifests` manifests that opens `files` data files per walk."""
+def check(sample, scans, walks, manifests, files):
+    """The request shape of one statement: `scans` of tables with `manifests`
+    manifests that open `files` data files per scan, making `walks`
+    independent observations."""
     requests = sample["requests"]
     expected = {
-        "catalog_config": scans, "catalog_load_table": scans, "metadata_whole": scans,
-        "manifest_list": scans, "manifest": scans * manifests, "data_head": scans * files,
-        "footer_range": 2 * scans * files, "data_whole": 0,
+        "catalog_config": walks, "catalog_load_table": walks, "metadata_whole": walks,
+        "manifest_list": walks, "manifest": walks * manifests, "data_head": scans * files,
+        "footer_range": 2 * walks * files, "data_range": walks * files, "data_whole": 0,
     }
     for kind, count in expected.items():
         assert requests[kind] == count, (kind, requests, expected)
-    assert requests["data_range"] >= scans, requests
     stats = sample["product"]["request_stats"]
     assert stats["catalog_config_gets"] == requests["catalog_config"], (stats, requests)
     assert stats["catalog_load_table_gets"] == requests["catalog_load_table"], (stats, requests)
     assert stats["catalog_list_gets"] == 0, stats
+    assert stats["read_scopes"] == sample["scopes"], (stats, "a scope outlived its statement")
     product = sample["product"]
     assert product["whole_gets"] == sum(requests[k] for k in
                                         ("metadata_whole", "manifest_list", "manifest")), product
@@ -293,17 +366,7 @@ def check(sample, scans, manifests, files):
     assert product["range_gets"] == requests["footer_range"] + requests["data_range"], product
 
 
-def run_workload(backend, origin, objects, name, relation, samples):
-    """Run one workload `samples` times in the backend; every run must return
-    the expected value and the expected request shape."""
-    table, template, value = WORKLOADS[name]
-    scans = 3 if name == "w2_three_scans" else 1
-    statement = template.format(t=relation)
-    runs = [measure(backend, origin, objects, statement) for _ in range(samples)]
-    for sample in runs:
-        assert sample["output"] == str(value), (name, sample["output"], value)
-        check(sample, scans=scans, manifests=TABLE_SHAPE[table][1],
-              files=TABLE_SHAPE[table][0])
+def report(name, relation, runs):
     walls = sorted(sample["wall_s"] for sample in runs)
     print(json.dumps({
         "case": "reader-reuse", "workload": name, "relation": relation,
@@ -311,13 +374,232 @@ def run_workload(backend, origin, objects, name, relation, samples):
         "wall_s_min": walls[0], "wall_s_max": walls[-1], "samples": len(runs),
     }), flush=True)
     return {
-        "statement": statement,
-        "expected": value,
+        "statement": runs[0]["statement"],
+        "output": runs[0]["output"],
         "requests": runs[0]["requests"],
         "bytes": runs[0]["bytes"],
         "product": runs[0]["product"],
         "wall_s": [sample["wall_s"] for sample in runs],
     }
+
+
+def run_workload(backend, origin, objects, name, relation, function, arm, samples):
+    """Run one workload `samples` times; every run must return the expected
+    value and have the request shape its arm is specified to produce."""
+    table, template, value, scans, shared_walks, other = WORKLOADS[name]
+    statement = template.format(t=relation, fn=function,
+                                u=relation.replace("_small", "_beta_small"))
+    runs = [measure(backend, origin, objects, statement) for _ in range(samples)]
+    files, manifests = TABLE_SHAPE[table]
+    walks = scans if arm == "off" else shared_walks
+    for sample in runs:
+        assert sample["output"] == str(value), (name, sample["output"], value)
+        check(sample, scans=scans, walks=walks, manifests=manifests, files=files)
+    return report(name, relation, runs)
+
+
+def run_paired(backend, origin, objects, name, relation, function, pairs):
+    """`pairs` samples of each arm, taken alternately in one backend."""
+    table, template, value, scans, shared_walks, other = WORKLOADS[name]
+    statement = template.format(t=relation, fn=function,
+                                u=relation.replace("_small", "_beta_small"))
+    files, manifests = TABLE_SHAPE[table]
+    runs = {"off": [], "on": []}
+    for pair in range(pairs):
+        # which arm goes first alternates too
+        order = ("off", "on") if pair % 2 == 0 else ("on", "off")
+        for arm in order:
+            # each setting under test: this arm's value, or the default
+            backend.must("\n".join(
+                f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS[arm] else f"RESET {name};"
+                for name in ARMS["on"]))
+            sample = measure(backend, origin, objects, statement)
+            assert sample["output"] == str(value), (name, arm, sample["output"], value)
+            check(sample, scans=scans, walks=scans if arm == "off" else shared_walks,
+                  manifests=manifests, files=files)
+            runs[arm].append(sample)
+    return {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
+
+
+def scans_outside_executor(backend, origin, objects, relations, unanalyzed, scopes):
+    """ANALYZE and a planner estimate open their scans outside the executor.
+    They walk the catalog even with a cursor open, and walk no less for it:
+    between a cursor's fetches its scope is not running, and nothing that is
+    not the cursor's statement may use it. That holds for ANALYZE of either
+    face, the table the cursor reads included. ANALYZE of a foreign table
+    asks the catalog twice (the planner's size estimate and the sample), of a
+    managed table once (the sample). The planner asks the catalog only for a
+    table without local statistics, so its check, `unanalyzed`, reads a
+    table ANALYZE has not touched. `scopes` is how many scopes are live."""
+    analyzed = {}
+    for relation, walks in relations.items():
+        sample = measure(backend, origin, objects, f"ANALYZE {relation}", scopes)
+        assert "ERROR" not in sample["output"], sample["output"]
+        for kind in ("catalog_config", "catalog_load_table", "metadata_whole"):
+            assert sample["requests"][kind] == walks, (relation, sample["requests"])
+        analyzed[relation] = sample["requests"]
+    planned = None
+    if unanalyzed:
+        planned = measure(backend, origin, objects,
+                          "SET lakehouse.plan_rows_mode = 'metadata'; "
+                          f"EXPLAIN SELECT * FROM {unanalyzed}; RESET lakehouse.plan_rows_mode;",
+                          scopes)
+        assert planned["requests"]["catalog_config"] == 1, planned["requests"]
+        assert planned["requests"]["catalog_load_table"] == 1, planned["requests"]
+    return {"analyze": analyzed, "plan": planned["requests"] if planned else None}
+
+
+def probe_next_statement(backend, origin, objects, relation, arm, samples):
+    """A scope ends with its statement. Another engine commits between two
+    statements; the second one must observe the commit, under either arm."""
+    origin.point("small", 0)
+    before = measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
+    origin.point("small", 1)
+    runs = [measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
+            for _ in range(samples)]
+    origin.point("small", 0)
+    assert before["output"] == "20100", before["output"]
+    check(before, scans=1, walks=1, manifests=1, files=1)
+    for sample in runs:
+        assert sample["output"] == "45150", "a statement observed an earlier statement's table"
+        # the commit carried the first manifest forward and added one file
+        check(sample, scans=1, walks=1, manifests=2, files=2)
+    return {"before_commit": before["output"], "after_commit": report(
+        "w6_statement_after_a_blind_commit", relation, runs)}
+
+
+def probe_cursor(backend, origin, objects, relation, tag, unanalyzed=()):
+    """A cursor holds the session it opened with, from DECLARE to CLOSE, and
+    its scope stays as long. Between its fetches that scope is not running,
+    so nothing else may use it: a scan outside the executor on either face,
+    or a statement that failed inside a savepoint (which never gets its
+    executor's end). A foreign-table cursor opens its scan when it is
+    declared and keeps that snapshot across another engine's commit; a
+    managed one opens at its first fetch, in the cursor's own scope even
+    when a later statement does the fetching. `unanalyzed` names, in order, a
+    table without local statistics for each of the planner's checks. Each
+    statement here is its own psql round trip, so the cursor needs an
+    explicit transaction."""
+    origin.point("small", 0)
+    face = "managed" if "_managed_" in relation else "fdw"
+    # the table the cursor reads, on both faces
+    analyzed = {f"{tag}_fdw_small": 2, f"{tag}_managed_small": 1}
+    # A statement that fails inside a savepoint, after its own scan, never
+    # gets its executor's end. Checked before the COMMIT: a commit would end
+    # the scope whatever removed it. The ledger statement that reads the
+    # count runs inside the same transaction.
+    failed = measure(backend, origin, objects,
+                     f"BEGIN; SAVEPOINT {tag}_s; SELECT {tag}_{face}_broken(); "
+                     f"ROLLBACK TO SAVEPOINT {tag}_s;")
+    assert "raised after a scan" in failed["output"], failed["output"]
+    outside_after_failure = scans_outside_executor(backend, origin, objects, analyzed,
+                                                   next(iter(unanalyzed), None), 0)
+    backend.must("COMMIT;")
+
+    opened = 0 if face == "managed" else 1
+    declared = measure(backend, origin, objects,
+                       f"BEGIN; DECLARE {tag}_cur CURSOR FOR SELECT sum(id) FROM {relation}",
+                       scopes=1)
+    check(declared, scans=opened, walks=opened, manifests=1, files=0)
+    # A DO block is not an executor statement: it has no scope of its own,
+    # so from it the count is the cursors the transaction holds open.
+    from_do = measure(backend, origin, objects,
+                      "DO $$ BEGIN RAISE NOTICE 'live=%', "
+                      "lakehouse.request_stats()->>'read_scopes'; END $$;", scopes=1)
+    assert "live=1" in from_do["output"], from_do["output"]
+    first = None
+    nested = None
+    if face == "managed":
+        # The cursor's first fetch opens its scan: the statement is running
+        # again, and the open is its own. Also when a later statement does the
+        # fetching: that statement's scan and the cursor's are two.
+        # (in the transaction already open: the first cursor is declared)
+        nested = measure(backend, origin, objects,
+                         f"DECLARE {tag}_n CURSOR FOR SELECT sum(id) FROM {relation}; "
+                         f"SELECT (SELECT sum(id) FROM {relation}) + {tag}_fetch('{tag}_n'); "
+                         f"CLOSE {tag}_n;", scopes=1)
+        assert nested["output"] == "20101", nested["output"]
+        for kind in ("catalog_config", "catalog_load_table", "metadata_whole"):
+            assert nested["requests"][kind] == 2, (kind, nested["requests"])
+        first = measure(backend, origin, objects, f"FETCH 1 IN {tag}_cur;", scopes=1)
+        check(first, scans=1, walks=1, manifests=1, files=1)
+        assert first["output"] == "20100", first["output"]
+    origin.point("small", 1)
+    # The cursor's scope stays, and only the cursor's statement uses it:
+    # another engine has committed, and ANALYZE reads what it finds itself.
+    outside_while_open = scans_outside_executor(backend, origin, objects, analyzed,
+                                                next(iter(unanalyzed[1:]), None), 1)
+    for table, requests in outside_while_open["analyze"].items():
+        assert requests["data_head"] == 2, ("ANALYZE read the cursor's old snapshot",
+                                            table, requests)
+    fetched = measure(backend, origin, objects,
+                      f"FETCH 1 IN {tag}_cur; CLOSE {tag}_cur; COMMIT;")
+    after = measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}")
+    origin.point("small", 0)
+    expected = "" if face == "managed" else "20100"
+    assert fetched["output"] == expected, ("the cursor left the snapshot it opened with",
+                                           fetched["output"])
+    assert fetched["requests"]["catalog_config"] == 0, fetched["requests"]
+    assert after["output"] == "45150", ("a statement reused the closed cursor's scope",
+                                        after["output"])
+    check(after, scans=1, walks=1, manifests=2, files=2)
+    return {"failed_statement": failed["output"].strip(),
+            "scopes_seen_from_a_do_block": "live=1",
+            "scans_outside_executor_after_failure": outside_after_failure,
+            "declared": declared["requests"],
+            "fetched_from_inside_a_later_statement": nested["requests"] if nested else None,
+            "first_fetch": first["requests"] if first else None,
+            "scans_outside_executor_while_open": outside_while_open,
+            "fetched": fetched["output"], "fetched_requests": fetched["requests"],
+            "after": after["output"]}
+
+
+def probe_many_cursors(backend, origin, objects, relation, tag, count=70):
+    """However many cursors a transaction holds open, each keeps its scope
+    until it is closed, a statement in between ends exactly its own, and
+    closing one cursor ends that cursor's scope and no other's."""
+    origin.point("small", 0)
+    declares = " ".join(f"DECLARE {tag}_c{i} CURSOR FOR SELECT sum(id) FROM {relation};"
+                        for i in range(count))
+    opened = measure(backend, origin, objects, f"BEGIN; {declares}", scopes=count)
+    assert opened["requests"]["catalog_config"] == count, opened["requests"]
+    between = [measure(backend, origin, objects, f"SELECT sum(id) FROM {relation}", scopes=count)
+               for _ in range(3)]
+    one_closed = measure(backend, origin, objects, f"CLOSE {tag}_c0;", scopes=count - 1)
+    rest = " ".join(f"CLOSE {tag}_c{i};" for i in range(1, count))
+    closed = measure(backend, origin, objects, f"{rest} COMMIT;")
+    origin.point("small", 0)
+    return {"cursors": count, "opened": opened["requests"]["catalog_config"],
+            "statements_between": len(between), "after_closing_one": one_closed["scopes"],
+            "after_closing_all": closed["scopes"]}
+
+
+def probe_failed_planner_estimate(backend, origin, objects, gone, missing):
+    """A planner estimate that fails is skipped, not raised: the statement goes
+    on with the default estimate. It leaves no scope behind, whether the
+    catalog cannot be reached or does not know the table. The count is read
+    inside the transaction: a commit would end a leaked scope whatever
+    removed it."""
+    def estimate(relation, failures):
+        planned = measure(backend, origin, objects,
+                          "BEGIN; SET lakehouse.plan_rows_mode = 'metadata'; "
+                          f"EXPLAIN SELECT * FROM {relation}; RESET lakehouse.plan_rows_mode;",
+                          failures=failures)
+        assert "Foreign Scan" in planned["output"], planned["output"][-300:]
+        assert "rows=1000" in planned["output"], ("a failed estimate was used",
+                                                  planned["output"][-300:])
+        return planned
+
+    try:
+        estimate(gone, 0)
+        unknown = estimate(missing, 1)
+        # the origin is the catalog asked here: the attempt reached it
+        assert unknown["requests"]["catalog_config"] == 1, unknown["requests"]
+        assert unknown["requests"]["catalog_load_table"] == 1, unknown["requests"]
+    finally:
+        backend.must("ROLLBACK;")
+    return {"unreachable_catalog": "skipped, rows=1000",
+            "unknown_table": unknown["requests"], "scopes_after": 0}
 
 
 def environment(backend):
@@ -350,67 +632,172 @@ def environment(backend):
     }
 
 
+def build_world(tag, scratch, latency):
+    """The tables and the origin: one table that gets a second version, a
+    twelve-file table, and a second warehouse's table with its own data."""
+    tables = {
+        "small": iceberg_table(scratch / "small", f"s3://warehouse/{tag}/small", uuid4(),
+                              [ids(1, 200)], files_per_manifest=1, commit=[[ids(201, 300)]]),
+        "wide": iceberg_table(scratch / "wide", f"s3://warehouse/{tag}/wide", uuid4(),
+                             [ids(step * 100 + 1, step * 100 + 100) for step in range(12)],
+                             files_per_manifest=6),
+    }
+    beta = iceberg_table(scratch / "beta_small", f"s3://warehouse/{tag}/beta_small", uuid4(),
+                        [ids(401, 500)], files_per_manifest=1)
+    catalog = {"smoke": {name: pointers for name, (_, pointers) in tables.items()},
+               "beta": {"beta_small": beta[1]}}
+    for name, sums in TABLE_SUMS.items():
+        pointers = beta[1] if name == "beta_small" else tables[name][1]
+        assert len(pointers) == len(sums), name
+    objects = {path: body for bodies, _ in tables.values() for path, body in bodies.items()}
+    objects.update(beta[0])
+    origin = Origin(objects, namespace=tag, catalog=catalog, prefixes={"beta": "beta"},
+                    latency=latency)
+    for name in ("small", "wide", "beta_small"):
+        origin.point(name, 0)
+    return objects, origin
+
+
+def create_objects(backend, endpoint, tag, settings):
+    """The wrapper, two servers (two warehouses behind one endpoint), the read
+    role's mappings, the tables of both faces, and the probe functions."""
+    backend.must("\n".join([
+        "CREATE EXTENSION IF NOT EXISTS lakehouse;",
+        "CREATE EXTENSION IF NOT EXISTS plpgsql;",
+        f"CREATE FOREIGN DATA WRAPPER {tag}_wrapper "
+        "HANDLER lakehouse.lakehouse_fdw_handler;",
+        *(f"CREATE SERVER {tag}_{name}_server FOREIGN DATA WRAPPER {tag}_wrapper "
+          f"OPTIONS (endpoint '{endpoint}', warehouse '{warehouse}', "
+          f"s3_endpoint '{endpoint}');" for name, warehouse in
+          (("alpha", "smoke"), ("beta", "beta"))),
+        # a catalog nobody answers: a planner estimate against it is skipped
+        f"CREATE SERVER {tag}_dead_server FOREIGN DATA WRAPPER {tag}_wrapper "
+        "OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'smoke', "
+        "s3_endpoint 'http://127.0.0.1:9');",
+        *(f"CREATE USER MAPPING FOR CURRENT_USER SERVER {tag}_{name}_server OPTIONS "
+          "(s3_access_key 'fixture', s3_secret_key 'fixture-secret');"
+          for name in ("alpha", "beta", "dead")),
+        *(f"SET {name} = '{value}';" for name, value in settings.items()),
+        *(f"CREATE FOREIGN TABLE {tag}_fdw_{name} (id bigint, v bigint) "
+          f"SERVER {tag}_{server}_server OPTIONS (table '{tag}.{table}');"
+          for name, server, table in (("small", "alpha", "small"), ("wide", "alpha", "wide"),
+                                      ("beta_small", "beta", "beta_small"),
+                                      # a catalog nobody answers, and a table the catalog
+                                      # does not know: a planner estimate against either
+                                      # is skipped
+                                      ("gone", "dead", "gone"),
+                                      ("missing", "alpha", "missing"))),
+        *(f"CREATE TABLE {tag}_managed_{name} (id bigint, v bigint) "
+          f"USING lakehouse WITH (write_mode='cow');" for name in
+          ("small", "wide", "beta_small")),
+        *(f"SELECT lakehouse.attach_table('{tag}_managed_{name}', "
+          f"'{tag}.{name}', '{tag}_{server}_server');"
+          for name, server in (("small", "alpha"), ("wide", "alpha"),
+                               ("beta_small", "beta"))),
+        *(f"CREATE FUNCTION {tag}_{face}_fn() RETURNS bigint LANGUAGE plpgsql AS $$ "
+          f"BEGIN RETURN (SELECT sum(id) FROM {tag}_{face}_small); END $$;"
+          for face in ("fdw", "managed")),
+        *(f"CREATE FUNCTION {tag}_{face}_broken() RETURNS bigint LANGUAGE plpgsql AS $$ "
+          f"DECLARE n bigint; BEGIN SELECT sum(id) INTO n FROM {tag}_{face}_small; "
+          f"RAISE EXCEPTION 'raised after a scan'; END $$;"
+          for face in ("fdw", "managed")),
+        # fetches a cursor by name from inside the statement that calls it
+        f"CREATE FUNCTION {tag}_fetch(name text) RETURNS bigint LANGUAGE plpgsql AS $$ "
+        f"BEGIN EXECUTE format('FETCH 1 IN %I', name); RETURN 1; END $$;",
+    ]))
+
+
+def drop_objects(backend, tag):
+    backend.run(f"DROP FOREIGN TABLE IF EXISTS {tag}_fdw_small, {tag}_fdw_wide, "
+                f"{tag}_fdw_beta_small, {tag}_fdw_gone, {tag}_fdw_missing CASCADE;"
+                f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide, "
+                f"{tag}_managed_beta_small CASCADE;"
+                f"DROP FUNCTION IF EXISTS {tag}_fdw_fn, {tag}_managed_fn, "
+                f"{tag}_fdw_broken, {tag}_managed_broken, {tag}_fetch(text);"
+                f"DROP SERVER {tag}_alpha_server, {tag}_beta_server, {tag}_dead_server CASCADE; "
+                f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
+
+
+def run_probes(backend, origin, objects, tag, samples):
+    """The probes run with the setting on, so that they can catch reuse."""
+    backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS["on"].items()))
+    found = {}
+    for face in ("fdw", "managed"):
+        found[f"w6_after_blind_commit/{face}"] = probe_next_statement(
+            backend, origin, objects, f"{tag}_{face}_small", "on", samples)
+    for face in ("fdw", "managed"):
+        # the planner's checks read tables without local statistics: one per
+        # check, so the second cursor's probe has none left to give
+        fresh = (f"{tag}_fdw_wide", f"{tag}_fdw_beta_small") if face == "fdw" else ()
+        found[f"w5_cursor_and_scans_outside_the_executor/{face}"] = probe_cursor(
+            backend, origin, objects, f"{tag}_{face}_small", tag, fresh)
+    found["w10_many_cursors"] = probe_many_cursors(backend, origin, objects,
+                                                   f"{tag}_fdw_small", tag)
+    found["w11_failed_planner_estimate"] = probe_failed_planner_estimate(
+        backend, origin, objects, f"{tag}_fdw_gone", f"{tag}_fdw_missing")
+    return found
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the reader-reuse smoke requires Python assertions")
     parser = argparse.ArgumentParser()
+    parser.add_argument("--arm", choices=sorted(ARMS) + ["paired"], default="off")
     parser.add_argument("--receipt", help="write every workload's samples to this JSON file")
-    parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--samples", type=int, default=1, help="samples per arm")
+    parser.add_argument("--pairs", type=int, default=5,
+                        help="pairs of samples in --arm paired (which arm goes first alternates)")
     parser.add_argument("--latency-ms", type=float, default=0.0,
                         help="emulated origin latency per request")
     args = parser.parse_args()
+    paired = args.arm == "paired"
+    settings = {**SETTINGS, **ARMS.get(args.arm, {})}
 
     tag = "rr_" + uuid4().hex[:8]
-    with tempfile.TemporaryDirectory() as scratch:
-        tables = {
-            "small": iceberg_table(Path(scratch) / "small", f"s3://warehouse/{tag}/small",
-                                   uuid4(), [ids(1, 200)], files_per_manifest=1),
-            "wide": iceberg_table(Path(scratch) / "wide", f"s3://warehouse/{tag}/wide",
-                                  uuid4(), [ids(step * 100 + 1, step * 100 + 100) for step in range(12)],
-                                  files_per_manifest=6),
-        }
-        objects = {path: body for bodies, _ in tables.values() for path, body in bodies.items()}
-        routes = {f"/v1/namespaces/{tag}/tables/{name}": pointer for name, (_, pointer) in tables.items()}
-        origin = Origin({"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {}}', **objects},
-                        routes, args.latency_ms / 1000)
+    scratch = Path(tempfile.mkdtemp(prefix="reader-reuse-"))
+    try:
+        objects, origin = build_world(tag, scratch, args.latency_ms / 1000)
         with origin.serve() as endpoint:
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
-                backend.must("\n".join([
-                    "CREATE EXTENSION IF NOT EXISTS lakehouse;",
-                    f"CREATE FOREIGN DATA WRAPPER {tag}_wrapper "
-                    "HANDLER lakehouse.lakehouse_fdw_handler;",
-                    f"CREATE SERVER {tag}_server FOREIGN DATA WRAPPER {tag}_wrapper OPTIONS "
-                    f"(endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');",
-                    f"CREATE USER MAPPING FOR CURRENT_USER SERVER {tag}_server OPTIONS "
-                    "(s3_access_key 'fixture', s3_secret_key 'fixture-secret');",
-                    *(f"SET {name} = {value};" for name, value in SETTINGS.items()),
-                    *(f"CREATE FOREIGN TABLE {tag}_fdw_{name} (id bigint, v bigint) "
-                      f"SERVER {tag}_server OPTIONS (table '{tag}.{name}');" for name in tables),
-                    *(f"CREATE TABLE {tag}_managed_{name} (id bigint, v bigint) "
-                      f"USING lakehouse WITH (write_mode='cow');" for name in tables),
-                    *(f"SELECT lakehouse.attach_table('{tag}_managed_{name}', "
-                      f"'{tag}.{name}', '{tag}_server');" for name in tables),
-                ]))
+                create_objects(backend, endpoint, tag, settings)
                 receipt = {
                     "environment": environment(backend),
+                    "arm": args.arm,
+                    "settings": settings,
                     "latency_ms": args.latency_ms,
                     "samples": args.samples,
+                    "pairs": args.pairs if paired else 0,
                     "workloads": {},
                 }
+                workloads = receipt["workloads"]
                 for name in WORKLOADS:
                     for face in ("fdw", "managed"):
                         relation = f"{tag}_{face}_{WORKLOADS[name][0]}"
-                        receipt["workloads"][f"{name}/{face}"] = run_workload(
-                            backend, origin, objects, name, relation, args.samples)
+                        function = f"{tag}_{face}_fn"
+                        if paired:
+                            workloads[f"{name}/{face}"] = run_paired(
+                                backend, origin, objects, name, relation, function, args.pairs)
+                        else:
+                            workloads[f"{name}/{face}"] = run_workload(
+                                backend, origin, objects, name, relation, function,
+                                args.arm, args.samples)
+                workloads.update(run_probes(backend, origin, objects, tag, args.samples))
             finally:
+                # A failed run must not hide behind its own cleanup, and a
+                # failed cleanup must not pass for a clean one.
                 try:
-                    backend.run(f"DROP FOREIGN TABLE IF EXISTS {tag}_fdw_small, {tag}_fdw_wide CASCADE;"
-                                f"DROP TABLE IF EXISTS {tag}_managed_small, {tag}_managed_wide CASCADE;"
-                                f"DROP SERVER {tag}_server CASCADE; "
-                                f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
-                finally:
+                    drop_objects(backend, tag)
+                except (OSError, ValueError, RuntimeError) as cleanup:
+                    print(f"reader-reuse: cleanup failed, objects named {tag}_* may remain: "
+                          f"{cleanup}", file=sys.stderr, flush=True)
+                try:
                     backend.close()
+                except (OSError, ValueError, RuntimeError) as close:
+                    print(f"reader-reuse: could not close the backend: {close}",
+                          file=sys.stderr, flush=True)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     if args.receipt:
         Path(args.receipt).write_text(json.dumps(receipt, indent=1) + "\n")
         print(json.dumps({"case": "reader-reuse", "receipt": args.receipt}), flush=True)

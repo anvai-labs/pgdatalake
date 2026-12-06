@@ -36,3 +36,22 @@ SELECT has_function_privilege('public', 'lakehouse.request_stats()', 'EXECUTE') 
 SELECT has_function_privilege('public', 'lakehouse.request_stats_reset()', 'EXECUTE') AS public_may_reset;
 SELECT has_function_privilege('public', 'lakehouse.version()', 'EXECUTE') AS public_may_read_version;
 SELECT has_function_privilege('lakehouse.request_stats()', 'EXECUTE') AS operator_may_read;
+
+-- A statement's scope ends with the statement. A cursor's stays from DECLARE
+-- to CLOSE: it is the one live scope other statements see, and a DO block,
+-- which is no executor statement, sees it too. A statement that failed inside
+-- a savepoint never reaches its executor's end and leaves no scope behind.
+SELECT lakehouse.request_stats()->>'read_scopes' AS between_statements;
+BEGIN;
+DECLARE rs_cur CURSOR FOR SELECT generate_series(1, 3);
+SELECT lakehouse.request_stats()->>'read_scopes' AS cursor_open;
+DO $$ BEGIN RAISE NOTICE 'from a DO block: %', lakehouse.request_stats()->>'read_scopes'; END $$;
+SAVEPOINT rs_s;
+SELECT 1 / 0;
+ROLLBACK TO SAVEPOINT rs_s;
+SELECT lakehouse.request_stats()->>'read_scopes' AS after_a_failed_statement;
+FETCH 1 IN rs_cur;
+SELECT lakehouse.request_stats()->>'read_scopes' AS after_a_fetch;
+CLOSE rs_cur;
+COMMIT;
+SELECT lakehouse.request_stats()->>'read_scopes' AS cursor_closed;

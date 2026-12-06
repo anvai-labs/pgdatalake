@@ -21,9 +21,9 @@ SELECT pg_typeof(lakehouse.request_stats());
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                  request_stats                                   
-----------------------------------------------------------------------------------
- {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                           request_stats                                            
+----------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- Only a completed exchange counts. An unreachable catalog never answers, so
@@ -39,9 +39,9 @@ BEGIN
 END $$;
 NOTICE:  caught sqlstate=08000
 SELECT lakehouse.request_stats();
-                                  request_stats                                   
-----------------------------------------------------------------------------------
- {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                           request_stats                                            
+----------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- The reset moves the baseline of a per-backend ledger.
@@ -52,9 +52,9 @@ SELECT lakehouse.request_stats_reset();
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                  request_stats                                   
-----------------------------------------------------------------------------------
- {"catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
+                                           request_stats                                            
+----------------------------------------------------------------------------------------------------
+ {"read_scopes": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- An operator diagnostic. The check asks about PUBLIC, the role every other
@@ -82,5 +82,55 @@ SELECT has_function_privilege('lakehouse.request_stats()', 'EXECUTE') AS operato
  operator_may_read 
 -------------------
  t
+(1 row)
+
+-- A statement's scope ends with the statement. A cursor's stays from DECLARE
+-- to CLOSE: it is the one live scope other statements see, and a DO block,
+-- which is no executor statement, sees it too. A statement that failed inside
+-- a savepoint never reaches its executor's end and leaves no scope behind.
+SELECT lakehouse.request_stats()->>'read_scopes' AS between_statements;
+ between_statements 
+--------------------
+ 0
+(1 row)
+
+BEGIN;
+DECLARE rs_cur CURSOR FOR SELECT generate_series(1, 3);
+SELECT lakehouse.request_stats()->>'read_scopes' AS cursor_open;
+ cursor_open 
+-------------
+ 1
+(1 row)
+
+DO $$ BEGIN RAISE NOTICE 'from a DO block: %', lakehouse.request_stats()->>'read_scopes'; END $$;
+NOTICE:  from a DO block: 1
+SAVEPOINT rs_s;
+SELECT 1 / 0;
+ERROR:  division by zero
+ROLLBACK TO SAVEPOINT rs_s;
+SELECT lakehouse.request_stats()->>'read_scopes' AS after_a_failed_statement;
+ after_a_failed_statement 
+--------------------------
+ 1
+(1 row)
+
+FETCH 1 IN rs_cur;
+ generate_series 
+-----------------
+               1
+(1 row)
+
+SELECT lakehouse.request_stats()->>'read_scopes' AS after_a_fetch;
+ after_a_fetch 
+---------------
+ 1
+(1 row)
+
+CLOSE rs_cur;
+COMMIT;
+SELECT lakehouse.request_stats()->>'read_scopes' AS cursor_closed;
+ cursor_closed 
+---------------
+ 0
 (1 row)
 

@@ -11,7 +11,12 @@
 //! (slice 2); the FFI face (ffi.rs) wraps this with panic-free boundaries.
 
 use crate::catalog::rest::{RestCatalog, StaticToken, TokenProvider};
+use std::fmt::Write as _;
+use std::sync::Arc;
+
 use crate::catalog::types::CatalogConfig;
+use crate::reuse::authority::ReadAuthority;
+use crate::reuse::scope;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{fetch_metadata, S3Options};
 
@@ -72,6 +77,10 @@ pub struct CatalogClient {
     rest: RestCatalog,
     warehouse: String,
     s3_client: S3ClientOptions,
+    /// Binds this client to one catalog and bearer token, so a statement can
+    /// tell which scans may share. `None` for a token provider, whose token
+    /// is not known here: such a client shares nothing.
+    statement_key: Option<[u8; 32]>,
 }
 
 impl CatalogClient {
@@ -81,12 +90,24 @@ impl CatalogClient {
         token: &str,
         s3_client: &S3ClientOptions,
     ) -> Result<Self, crate::storage::StorageError> {
-        Self::with_provider(
-            endpoint,
-            warehouse,
-            Box::new(StaticToken(token.to_string())),
-            s3_client,
-        )
+        // One catalog endpoint, warehouse and token. The config response and
+        // the table routes are the warehouse's: nothing is shared across
+        // warehouses.
+        let statement_key = Some(scope::fingerprint(&["catalog", endpoint, warehouse, token]));
+        // A statement's second scan through the same warehouse of this
+        // catalog takes the client the first one made: same route prefix,
+        // same HTTP pool.
+        let rest = match statement_key.and_then(|key| scope::catalog(&key)) {
+            Some(rest) => rest,
+            None => RestCatalog::new(endpoint, Box::new(StaticToken(token.to_string())))
+                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
+        };
+        Ok(Self {
+            rest,
+            warehouse: warehouse.to_string(),
+            s3_client: s3_client.clone(),
+            statement_key,
+        })
     }
 
     pub fn with_provider(
@@ -100,6 +121,7 @@ impl CatalogClient {
                 .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
             warehouse: warehouse.to_string(),
             s3_client: s3_client.clone(),
+            statement_key: None,
         })
     }
 
@@ -556,27 +578,101 @@ impl CatalogClient {
         selector: Option<&crate::catalog::metadata::SnapshotSelector>,
     ) -> Result<(ScanPlan, S3Options, crate::catalog::metadata::Schema), crate::storage::StorageError>
     {
-        let cfg = self
-            .rest
-            .fetch_config(Some(&self.warehouse))
-            .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+        let (plan, s3, schema, _authority) =
+            self.scan_table_observed(namespace, table, predicate, selector)?;
+        Ok((plan, s3, schema))
+    }
+
+    /// `scan_table`, and the storage authority the scan's files open under.
+    /// Inside a statement's scope (spec 23 §4) the second scan of a table
+    /// plans from the observation the first one left there.
+    pub(crate) fn scan_table_observed(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        predicate: Option<&ScanPredicate>,
+        selector: Option<&crate::catalog::metadata::SnapshotSelector>,
+    ) -> Result<
+        (
+            ScanPlan,
+            S3Options,
+            crate::catalog::metadata::Schema,
+            ReadAuthority,
+        ),
+        crate::storage::StorageError,
+    > {
+        // Outside the executor this scope ends with the call.
+        let _scope = scope::implicit();
+        let observation = self.observe(namespace, table)?;
+        let plan = observation.plan(selector, predicate)?;
+        let schema = observation.schema()?;
+        Ok((
+            plan,
+            observation.s3().clone(),
+            schema,
+            observation.authority().clone(),
+        ))
+    }
+
+    /// The table as this statement observed it: from the scope when an
+    /// earlier scan left it there, else from a walk that leaves it there.
+    fn observe(
+        &self,
+        namespace: &[&str],
+        table: &str,
+    ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
+        // An observation belongs to one catalog and token, one set of
+        // storage credentials, and one table.
+        let s3 = &self.s3_client;
+        let key = self.statement_key.map(|catalog| {
+            let mut hex = String::with_capacity(2 * catalog.len());
+            for byte in catalog {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            scope::fingerprint(&[
+                &hex,
+                s3.endpoint.as_deref().unwrap_or(""),
+                s3.region.as_deref().unwrap_or(""),
+                s3.access_key_id.as_deref().unwrap_or(""),
+                s3.secret_access_key.as_deref().unwrap_or(""),
+                &namespace.join("\x1f"),
+                table,
+            ])
+        });
+        if let Some(observation) = key.as_ref().and_then(scope::observation) {
+            return Ok(observation);
+        }
+
+        let config = match self
+            .statement_key
+            .and_then(|catalog| scope::config(&catalog))
+        {
+            Some(config) => config,
+            None => self
+                .rest
+                .fetch_config(Some(&self.warehouse))
+                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
+        };
+        if let Some(catalog) = self.statement_key {
+            scope::remember_config(catalog, config.clone(), self.rest.clone());
+        }
         let lt = self
             .rest
             .load_table(namespace, table)
             .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
 
-        let s3 = self.s3_client.merged(&cfg);
-        let (io, key) = crate::scan::open_for(&lt.metadata_location, Some(&s3))?;
-        let md = fetch_metadata(&io, &key)?;
         // v3 conformance (doc 14): the V0 loud gate is LIFTED (slice V1) —
         // deletion vectors are decoded and applied (puffin.rs), so v3
         // tables read correctly. Row lineage / schema defaults remain
         // deferred-but-inert (they affect writers, not read correctness).
-        let plan = crate::scan::plan_scan(&md, selector, Some(&s3), predicate)?;
-        let schema = md.current_schema().cloned().ok_or_else(|| {
-            crate::storage::StorageError::Config("scan: table has no current schema".to_string())
-        })?;
-        Ok((plan, s3, schema))
+        let s3 = self.s3_client.merged(&config);
+        let (io, location, authority) = scope::storage_handle(&lt.metadata_location, &s3)?;
+        let md = fetch_metadata(&io, &location)?;
+        let observation = Arc::new(scope::TableObservation::new(md, s3, authority));
+        if let Some(key) = key {
+            scope::remember_observation(key, Arc::clone(&observation));
+        }
+        Ok(observation)
     }
 }
 

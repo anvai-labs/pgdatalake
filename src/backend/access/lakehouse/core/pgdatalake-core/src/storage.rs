@@ -359,6 +359,25 @@ pub fn origin_reset() {
     meter.reset_at = meter.total;
 }
 
+#[cfg(test)]
+thread_local! {
+    static REMOTE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many storage handles a remote location has opened on this thread.
+#[cfg(test)]
+pub(crate) fn test_remote_opens() -> u64 {
+    REMOTE_OPENS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn count_remote_open() {
+    REMOTE_OPENS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn count_remote_open() {}
+
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
         Self::open_inner(loc, s3, false, None, false, None)
@@ -463,6 +482,9 @@ impl StorageIo {
         // bucket), or relative to the prefix for Local (which is why the
         // local store is opened rooted). No re-prefixing happens here.
         //
+        if matches!(loc, Location::S3 { .. }) {
+            count_remote_open();
+        }
         let scope_id = match loc {
             Location::Local { root } => format!("local:{root}"),
             Location::S3 { .. } | Location::Http { .. } => {
