@@ -329,6 +329,58 @@ stands where the HEAD stood. Bound and scoped reads keep per-open handles.
 The format 2 deletion-vector path and the Parquet delete files, read whole,
 make the same requests under both settings.
 
+**Measured.** Same drill, same origin, the two reuse settings the only
+difference: arm off has both off; arm on has `lakehouse.reuse_scope =
+statement` and `lakehouse.skip_file_head = on`. The arms were measured in
+pairs in one backend, which arm goes first alternating, 7 pairs, 10 ms
+emulated per request, FDW face (the managed face's medians are within 4 ms
+of these). Requests are identical on both faces and across pairs, and so
+are the results. Latency is client wall time in milliseconds. Evidence:
+emulator or fixture for request behavior; local runtime for SQL results.
+The machine carried an unrelated build's load during the run, which the
+pairing shares between the arms; the request counts are the oracle here.
+[Paired receipt](modules/fixtures/reader-reuse-length-paired.json)
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 112.1 (105.3–115.5) | 98.9 (96.3–101.5) |
+| W2 three scans of one table | 27 | 8 | 328.9 (318.9–332.5) | 96.9 (91.8–102.5) |
+| W3 twelve-file scan, one scan | 54 | 42 | 655.6 (643.7–658.6) | 508.5 (504.2–531.8) |
+| W8 function and two subqueries | 27 | 16 | 328.4 (321.3–331.6) | 195.0 (188.8–200.4) |
+| W9 two warehouses, two scans | 18 | 16 | 217.7 (215.3–219.0) | 193.8 (191.6–195.0) |
+
+What this establishes:
+
+1. **No file open sends a HEAD.** The on arm records `data_head` 0 on every
+   workload and the product ledger agrees (`head_gets` 0). Against slice 1
+   alone (statement scope on, this setting off) each workload lost exactly
+   one request per file open: W1 9 → 8, W2 11 → 8, W3 54 → 42, W8 19 → 16,
+   W9 18 → 16. A scan opened outside the executor honors the setting too:
+   in the cursor probe, ANALYZE of either face, before a cursor is opened
+   and while one is open, sent no HEAD and the same footer and data ranges
+   as with HEADs (one open, then two: two and four footer ranges). The
+   drill asserts both counts.
+2. **Latency follows requests.** On the FDW face each arm's median divided
+   by its request count is 12.1–12.5 ms on all five workloads: a removed
+   request removes its round trip, about 12 ms here as in §4. W2 keeps 29%
+   of the off arm's median, W8 59% and W3 78%. W1 and W9 differ by one and
+   two requests, 13 ms and 24 ms less: the expected direction. This run's
+   ranges lie within 12 ms of the median, except the on arm of W3, which
+   reaches 23 ms above it.
+3. **The managed face issues the same requests**, and its medians track the
+   FDW face's within 4 ms on every workload and arm (108.8 → 97.9,
+   328.7 → 100.0, 653.7 → 509.5, 332.2 → 194.5, 219.2 → 196.3).
+4. **Rows do not depend on the setting** (I2). Every workload returned its
+   expected value under both arms. With both settings on, a foreign-table
+   cursor returned the rows of the snapshot it was declared on and a
+   managed cursor those of its first fetch; a statement after another
+   engine's commit made a full walk (12 requests instead of 14, the two
+   HEADs gone) and returned the committed rows; seventy open cursors kept
+   seventy scopes, and the failed planner estimates left none, as on the
+   base.
+5. **Nothing else moved.** The catalog requests, whole-object GETs, footer
+   ranges and data ranges are identical between the arms on every workload.
+
 ## 6. Slice 3 — cross-statement reuse (planned)
 
 **Not implemented.** GUC `lakehouse.reuse_metadata`, `off` (default),
@@ -362,6 +414,5 @@ observation under REPEATABLE READ.
 
 - Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
 - Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2, manifest-length open: the paired receipt lands with its
-  measurement commit.
+- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json)
 - Slice 3: pending.
