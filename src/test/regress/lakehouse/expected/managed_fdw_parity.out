@@ -81,7 +81,7 @@ SELECT count(*) AS after_rollback FROM parity_trunc;
 (1 row)
 
 TRUNCATE parity_trunc;
-ERROR:  lakehouse: could not reach the catalog to check the table of relation 19693: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
+ERROR:  lakehouse: could not reach the catalog to check the table of relation 19707: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
 SELECT count(*) AS after_truncate FROM parity_trunc;
  after_truncate 
 ----------------
@@ -162,7 +162,7 @@ BEGIN;
 TRUNCATE parity_trunc;
 TRUNCATE parity_trunc;
 COMMIT;
-ERROR:  lakehouse: could not reach the catalog to check the table of relation 19693: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
+ERROR:  lakehouse: could not reach the catalog to check the table of relation 19707: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
 SELECT count(*) AS after_repeated_truncate FROM parity_trunc;
  after_repeated_truncate 
 -------------------------
@@ -175,7 +175,7 @@ TRUNCATE parity_trunc;
 SAVEPOINT s3;
 TRUNCATE parity_trunc;
 COMMIT;
-ERROR:  lakehouse: could not reach the catalog to check the table of relation 19693: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
+ERROR:  lakehouse: could not reach the catalog to check the table of relation 19707: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
 SELECT count(*) AS after_repeat_across_savepoint FROM parity_trunc;
  after_repeat_across_savepoint 
 -------------------------------
@@ -321,7 +321,7 @@ SELECT count(*) AS before_prune FROM parity_trunc WHERE id = 1;
 ROLLBACK TO s2;
 TRUNCATE parity_trunc;
 COMMIT;
-ERROR:  lakehouse: could not reach the catalog to check the table of relation 19693: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
+ERROR:  lakehouse: could not reach the catalog to check the table of relation 19707: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config: error sending request
 SELECT count(*) AS after_prune_then_truncate FROM parity_trunc;
  after_prune_then_truncate 
 ---------------------------

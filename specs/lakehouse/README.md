@@ -78,6 +78,7 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [19-query-shape-taxonomy-and-cost-model.md](19-query-shape-taxonomy-and-cost-model.md) | Query-shape evidence, deterministic rewrite registry, and prerequisites for a telemetry-backed selector |
 | [21-cache-performance-plan.md](21-cache-performance-plan.md) | Reader attribution, per-handle authorization, and performance measurement controls |
 | [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md) | Managed Cut (TableAM) vs FDW shapes, ecosystem best-practices alignment, and parity roadmap |
+| [23-reader-reuse.md](23-reader-reuse.md) | Reader request reuse: measured request baseline, statement scope, manifest-length open and validated cross-statement reuse |
 | [PROGRESS.md](PROGRESS.md) | **Live** progress tracker: dependency order, evidence, milestone status |
 | [Core release contracts](modules/06a-release-contract.md) | Self-hosting, versioned artifacts and downstream compatibility |
 | [Cloud profiles](modules/09-cloud-profiles.md) | AWS, Azure and Google Cloud data-plane contracts and independent qualification |

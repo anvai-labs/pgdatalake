@@ -2202,6 +2202,47 @@ pub unsafe extern "C" fn pg_datalake_core_origin_stats_reset() {
     crate::storage::origin_reset();
 }
 
+/// Reader request counters (spec 23 §2): the catalog requests that
+/// completed, by purpose. Object-store operations are in
+/// `PgDatalakeOriginStats`.
+#[derive(Debug)]
+#[repr(C)]
+pub struct PgDatalakeRequestStats {
+    pub catalog_config_gets: u64,
+    pub catalog_load_table_gets: u64,
+    pub catalog_list_gets: u64,
+}
+
+impl From<crate::reuse::meter::RequestCounters> for PgDatalakeRequestStats {
+    fn from(s: crate::reuse::meter::RequestCounters) -> Self {
+        Self {
+            catalog_config_gets: s.config,
+            catalog_load_table_gets: s.load_table,
+            catalog_list_gets: s.list_tables,
+        }
+    }
+}
+
+/// C signature: `void pg_datalake_core_request_stats(PgDatalakeRequestStats *out)`
+///
+/// # Safety
+/// `out` may be NULL (no-op); otherwise a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequestStats) {
+    if let Some(out) = out.as_mut() {
+        *out = crate::reuse::meter::snapshot().into();
+    }
+}
+
+/// C signature: `void pg_datalake_core_request_stats_reset(void)`
+///
+/// # Safety
+/// Always safe.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_request_stats_reset() {
+    crate::reuse::meter::reset();
+}
+
 /// Toggle phase timing on this backend thread.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_profile_set_enabled(on: bool) {
@@ -5430,6 +5471,134 @@ mod tests {
             1,
             "second scan plans from cache despite deletion"
         );
+    }
+
+    /// Spec 23 §2: the request ledger reaches SQL. A scan opened through
+    /// the FFI export walks config and loadTable once each, and the export
+    /// reports it. The ledger is process-global and tests run in parallel,
+    /// so the exact count comes from this thread's capture and the export is
+    /// asserted monotonically.
+    #[test]
+    fn request_stats_export_reports_the_catalog_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+        // An empty manifest list keeps the fixture to two catalog requests.
+        let schema =
+            apache_avro::Schema::parse_str(crate::manifest::MANIFEST_LIST_SCHEMA_V2).unwrap();
+        let writer = apache_avro::Writer::new(&schema, Vec::new());
+        std::fs::write(
+            dir.path().join("metadata").join("mn-list.avro"),
+            writer.into_inner().unwrap(),
+        )
+        .unwrap();
+        let metadata_json = format!(
+            r#"{{"format-version": 2,
+                "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
+                "location": "file://{}",
+                "schemas": [{{"type": "struct", "schema-id": 0, "fields": [
+                    {{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
+                "current-schema-id": 0,
+                "snapshots": [{{"snapshot-id": 42, "timestamp-ms": 1712345678000,
+                                "manifest-list": "file://{}/metadata/mn-list.avro",
+                                "summary": {{"operation": "append"}}}}],
+                "current-snapshot-id": 42}}"#,
+            dir.path().display(),
+            dir.path().display(),
+        );
+        let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
+        std::fs::write(&md_path, metadata_json).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        std::thread::spawn(move || {
+            // one config + loadTable pair for each of the two walks below
+            for _ in 0..2 {
+                let req = server.recv().unwrap();
+                let _ = req.respond(tiny_http::Response::from_string(
+                    r#"{"defaults": {}, "overrides": {}}"#,
+                ));
+                let req = server.recv().unwrap();
+                let _ = req.respond(tiny_http::Response::from_string(format!(
+                    r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
+                    md_path.display()
+                )));
+            }
+            assert!(server
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .unwrap()
+                .is_none());
+        });
+
+        let endpoint = CString::new(format!("http://{addr}")).unwrap();
+        let warehouse = CString::new("smoke").unwrap();
+        let namespace = CString::new("analytics").unwrap();
+        let table = CString::new("events").unwrap();
+        let mut err = [0 as c_char; 1024];
+        let walk = |err: &mut [c_char]| {
+            crate::reuse::meter::begin_capture();
+            let session = unsafe {
+                pg_datalake_scan_new(
+                    endpoint.as_ptr(),
+                    warehouse.as_ptr(),
+                    std::ptr::null(),
+                    namespace.as_ptr(),
+                    table.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert!(!session.is_null(), "scan_new failed: {err:?}");
+            unsafe { pg_datalake_scan_free(session) };
+            crate::reuse::meter::end_capture()
+        };
+
+        let mut stats = PgDatalakeRequestStats {
+            catalog_config_gets: 0,
+            catalog_load_table_gets: 0,
+            catalog_list_gets: 0,
+        };
+        unsafe { pg_datalake_core_request_stats_reset() };
+        assert_eq!(
+            walk(&mut err),
+            crate::reuse::meter::RequestCounters {
+                config: 1,
+                load_table: 1,
+                ..Default::default()
+            }
+        );
+        unsafe { pg_datalake_core_request_stats(&raw mut stats) };
+        assert!(stats.catalog_config_gets >= 1, "{stats:?}");
+        assert!(stats.catalog_load_table_gets >= 1, "{stats:?}");
+
+        // The reset moves the baseline; a walk after it counts from there.
+        unsafe { pg_datalake_core_request_stats_reset() };
+        let mut base = PgDatalakeRequestStats {
+            catalog_config_gets: u64::MAX,
+            catalog_load_table_gets: u64::MAX,
+            catalog_list_gets: u64::MAX,
+        };
+        unsafe { pg_datalake_core_request_stats(&raw mut base) };
+        assert_eq!(
+            walk(&mut err),
+            crate::reuse::meter::RequestCounters {
+                config: 1,
+                load_table: 1,
+                ..Default::default()
+            }
+        );
+        unsafe { pg_datalake_core_request_stats(&raw mut stats) };
+        assert!(
+            stats.catalog_config_gets > base.catalog_config_gets
+                && stats.catalog_load_table_gets > base.catalog_load_table_gets,
+            "{stats:?} after reset at {base:?}"
+        );
+        unsafe { pg_datalake_core_request_stats(std::ptr::null_mut()) };
     }
 
     /// P3 core: delta payload round-trip — rows written in the typed

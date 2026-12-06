@@ -1,0 +1,303 @@
+{
+ "environment": {
+  "source_sha": "153728afbd19eb926f3ca4c0da57db88edd236cc",
+  "source_dirty": false,
+  "module_sha256": "87dc656fd5ab08212f1873ae040e6c6810dbdff230138f98ddfdf47c67214915",
+  "server_version": "PostgreSQL 20devel on aarch64-darwin, compiled by clang-21.0.0, 64-bit",
+  "debug_assertions": "on",
+  "settings": {
+   "lakehouse.cache_enabled": "on",
+   "lakehouse.read_coalescing": "off",
+   "lakehouse.read_window_growth": "off",
+   "lakehouse.parallel_small_ranges": "off"
+  },
+  "origin": "in-process loopback REST catalog and object store",
+  "evidence": "Emulator or fixture for request behavior; Local runtime for SQL results"
+ },
+ "latency_ms": 10.0,
+ "samples": 7,
+ "workloads": {
+  "w1_short_read/fdw": {
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_fdw_small",
+   "expected": 20100,
+   "requests": {
+    "catalog_config": 1,
+    "catalog_load_table": 1,
+    "metadata_whole": 1,
+    "manifest_list": 1,
+    "manifest": 1,
+    "data_head": 1,
+    "footer_range": 2,
+    "data_range": 1,
+    "data_whole": 0
+   },
+   "bytes": {
+    "catalog_config": 33,
+    "catalog_load_table": 79,
+    "metadata_whole": 903,
+    "manifest_list": 1081,
+    "manifest": 1376,
+    "data_head": 0,
+    "footer_range": 303,
+    "data_range": 1883,
+    "data_whole": 0
+   },
+   "product": {
+    "request_stats": {
+     "catalog_list_gets": 0,
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 1
+    },
+    "head_gets": 1,
+    "whole_gets": 3,
+    "range_gets": 3,
+    "whole_bytes": 3360,
+    "range_bytes": 2186
+   },
+   "wall_s": [
+    0.12030216702260077,
+    0.11239499994553626,
+    0.10545616713352501,
+    0.10846916702575982,
+    0.11466399999335408,
+    0.10265724989585578,
+    0.11621845816262066
+   ]
+  },
+  "w1_short_read/managed": {
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_managed_small",
+   "expected": 20100,
+   "requests": {
+    "catalog_config": 1,
+    "catalog_load_table": 1,
+    "metadata_whole": 1,
+    "manifest_list": 1,
+    "manifest": 1,
+    "data_head": 1,
+    "footer_range": 2,
+    "data_range": 1,
+    "data_whole": 0
+   },
+   "bytes": {
+    "catalog_config": 33,
+    "catalog_load_table": 79,
+    "metadata_whole": 903,
+    "manifest_list": 1081,
+    "manifest": 1376,
+    "data_head": 0,
+    "footer_range": 303,
+    "data_range": 1883,
+    "data_whole": 0
+   },
+   "product": {
+    "request_stats": {
+     "catalog_list_gets": 0,
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 1
+    },
+    "head_gets": 1,
+    "whole_gets": 3,
+    "range_gets": 3,
+    "whole_bytes": 3360,
+    "range_bytes": 2186
+   },
+   "wall_s": [
+    0.10531841684132814,
+    0.10409800009801984,
+    0.1117278749588877,
+    0.11516120797023177,
+    0.11772099998779595,
+    0.11586074996739626,
+    0.10915704187937081
+   ]
+  },
+  "w2_three_scans/fdw": {
+   "statement": "SELECT count(*) FROM rr_abe3f2df_fdw_small a JOIN rr_abe3f2df_fdw_small b ON a.id = b.id JOIN rr_abe3f2df_fdw_small c ON b.id = c.id",
+   "expected": 200,
+   "requests": {
+    "catalog_config": 3,
+    "catalog_load_table": 3,
+    "metadata_whole": 3,
+    "manifest_list": 3,
+    "manifest": 3,
+    "data_head": 3,
+    "footer_range": 6,
+    "data_range": 3,
+    "data_whole": 0
+   },
+   "bytes": {
+    "catalog_config": 99,
+    "catalog_load_table": 237,
+    "metadata_whole": 2709,
+    "manifest_list": 3243,
+    "manifest": 4128,
+    "data_head": 0,
+    "footer_range": 909,
+    "data_range": 5649,
+    "data_whole": 0
+   },
+   "product": {
+    "request_stats": {
+     "catalog_list_gets": 0,
+     "catalog_config_gets": 3,
+     "catalog_load_table_gets": 3
+    },
+    "head_gets": 3,
+    "whole_gets": 9,
+    "range_gets": 9,
+    "whole_bytes": 10080,
+    "range_bytes": 6558
+   },
+   "wall_s": [
+    0.3380292500369251,
+    0.34455979196354747,
+    0.3393190000206232,
+    0.32269279193133116,
+    0.3464674998540431,
+    0.35383183299563825,
+    0.3375899998936802
+   ]
+  },
+  "w2_three_scans/managed": {
+   "statement": "SELECT count(*) FROM rr_abe3f2df_managed_small a JOIN rr_abe3f2df_managed_small b ON a.id = b.id JOIN rr_abe3f2df_managed_small c ON b.id = c.id",
+   "expected": 200,
+   "requests": {
+    "catalog_config": 3,
+    "catalog_load_table": 3,
+    "metadata_whole": 3,
+    "manifest_list": 3,
+    "manifest": 3,
+    "data_head": 3,
+    "footer_range": 6,
+    "data_range": 3,
+    "data_whole": 0
+   },
+   "bytes": {
+    "catalog_config": 99,
+    "catalog_load_table": 237,
+    "metadata_whole": 2709,
+    "manifest_list": 3243,
+    "manifest": 4128,
+    "data_head": 0,
+    "footer_range": 909,
+    "data_range": 5649,
+    "data_whole": 0
+   },
+   "product": {
+    "request_stats": {
+     "catalog_list_gets": 0,
+     "catalog_config_gets": 3,
+     "catalog_load_table_gets": 3
+    },
+    "head_gets": 3,
+    "whole_gets": 9,
+    "range_gets": 9,
+    "whole_bytes": 10080,
+    "range_bytes": 6558
+   },
+   "wall_s": [
+    0.3475432919804007,
+    0.3420572499744594,
+    0.3465853331144899,
+    0.3379780419636518,
+    0.34099995787255466,
+    0.3660656660795212,
+    0.3377242081332952
+   ]
+  },
+  "w3_wide_scan/fdw": {
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_fdw_wide",
+   "expected": 720600,
+   "requests": {
+    "catalog_config": 1,
+    "catalog_load_table": 1,
+    "metadata_whole": 1,
+    "manifest_list": 1,
+    "manifest": 2,
+    "data_head": 12,
+    "footer_range": 24,
+    "data_range": 12,
+    "data_whole": 0
+   },
+   "bytes": {
+    "catalog_config": 33,
+    "catalog_load_table": 78,
+    "metadata_whole": 901,
+    "manifest_list": 1143,
+    "manifest": 3413,
+    "data_head": 0,
+    "footer_range": 3636,
+    "data_range": 11688,
+    "data_whole": 0
+   },
+   "product": {
+    "request_stats": {
+     "catalog_list_gets": 0,
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 1
+    },
+    "head_gets": 12,
+    "whole_gets": 4,
+    "range_gets": 36,
+    "whole_bytes": 5457,
+    "range_bytes": 15324
+   },
+   "wall_s": [
+    0.689682750031352,
+    0.692519708070904,
+    0.6751070830505341,
+    0.6799218330997974,
+    0.6789948341902345,
+    0.6573527080472559,
+    0.6842403330374509
+   ]
+  },
+  "w3_wide_scan/managed": {
+   "statement": "SELECT sum(id) FROM rr_abe3f2df_managed_wide",
+   "expected": 720600,
+   "requests": {
+    "catalog_config": 1,
+    "catalog_load_table": 1,
+    "metadata_whole": 1,
+    "manifest_list": 1,
+    "manifest": 2,
+    "data_head": 12,
+    "footer_range": 24,
+    "data_range": 12,
+    "data_whole": 0
+   },
+   "bytes": {
+    "catalog_config": 33,
+    "catalog_load_table": 78,
+    "metadata_whole": 901,
+    "manifest_list": 1143,
+    "manifest": 3413,
+    "data_head": 0,
+    "footer_range": 3636,
+    "data_range": 11688,
+    "data_whole": 0
+   },
+   "product": {
+    "request_stats": {
+     "catalog_list_gets": 0,
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 1
+    },
+    "head_gets": 12,
+    "whole_gets": 4,
+    "range_gets": 36,
+    "whole_bytes": 5457,
+    "range_bytes": 15324
+   },
+   "wall_s": [
+    0.67329958290793,
+    0.6929701250046492,
+    0.6635524169541895,
+    0.6715931249782443,
+    0.6845482920762151,
+    0.6734071250539273,
+    0.7248522078152746
+   ]
+  }
+ }
+}

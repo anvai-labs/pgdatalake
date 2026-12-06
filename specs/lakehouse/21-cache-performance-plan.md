@@ -262,8 +262,10 @@ response bytes), `get_range` (ranged GETs + response bytes),
 `stream_bounded` (bounded open attempts and bytes consumed, including
 partial bodies). The first three buckets count completed operations.
 Counters are recorded above the block cache. REST catalog calls bypass
-these counters. Measure catalog requests, storage attempts, retries and
-billing with an independent recorder. FFI: `pg_datalake_core_origin_stats{,_reset}`.
+these counters. The catalog requests the client sends are counted by the
+reader request ledger, `lakehouse.request_stats()`
+([spec 23](23-reader-reuse.md)); storage attempts, retries and billing
+still need an independent recorder. FFI: `pg_datalake_core_origin_stats{,_reset}`.
 EXPLAIN per-scan cache lines relabeled "backend-wide since scan begin"
 with a scope-note property pointing at `origin_stats()`.
 
