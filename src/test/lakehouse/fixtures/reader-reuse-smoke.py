@@ -1387,16 +1387,17 @@ def drop_objects(backend, tag):
 def probe_way_back(backend, origin, objects, relation, arm, store):
     """The way back to the defaults (spec 23 §9) reaches the core as well as
     the setting. After a session set the two reuse settings of §9 off,
-    `RESET` and
-    `SET ... = DEFAULT` must leave the defaults in force, and so must the end
-    of a transaction that set them locally, whether it rolls back or commits.
-    After each, `pg_settings` must show both settings at their default from
-    the default source, and a statement must then have the defaults' shape.
-    Inside the transaction the same statement has the shape with both off, so
-    the local settings are known to have reached the core before the
-    transaction ended. A hook that stopped short of the default would leave
-    the setting reading `statement` and `on` while the core still shares
-    nothing and sends a HEAD."""
+    `RESET` and `SET ... = DEFAULT` must leave the defaults in force, and so
+    must the end of a transaction that set them locally, whether it rolls
+    back or commits. After each, `pg_settings` must show both settings at
+    their default from the default source, and a statement must then have
+    the defaults' shape. Inside the transaction the same statement has the
+    shape with both off, so the local settings are known to have reached the
+    core before the transaction ended. A hook that stopped short of the
+    default would leave the setting reading `statement` and `on` while the
+    core still shares nothing and sends a HEAD. The arm's other settings
+    stay as the arm set them: in the validate arm these statements validate
+    like every other, against the model of the store."""
     table, template, value, scans, _, _ = WORKLOADS["w2_three_scans"]
     statement = template.format(t=relation)
     files, manifests = TABLE_SHAPE[table]
