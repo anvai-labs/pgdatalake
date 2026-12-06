@@ -334,9 +334,9 @@ last row, the COW rewrite and the write path's deletion-vector read, are
 read from the code: no test counts their requests. The smoke, through
 PostgreSQL on both faces, establishes the data file's per-task open and the
 scans opened outside the executor. Its tables carry no deletion vector and
-it opens one file at a time (`lakehouse.file_open_concurrency` is 1), so the
-wave row and the other deletion-vector and Parquet delete rows are
-Rust-only.
+no Parquet delete file, and it opens one file at a time
+(`lakehouse.file_open_concurrency` is 1), so the wave row and the
+deletion-vector and Parquet delete rows are Rust-only.
 
 | Open | Setting off | Setting on |
 |---|---|---|
