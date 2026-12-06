@@ -149,7 +149,8 @@ def main():
     parser.add_argument("module", type=pathlib.Path, nargs="?")
     parser.add_argument("server", type=pathlib.Path, nargs="?", help="the postgres binary")
     parser.add_argument("--self-test", action="store_true",
-                        help="check the listing parser on both of its listings and exit")
+                        help="check the listing parser on every listing dyld_info "
+                             "prints and exit")
     args = parser.parse_args()
     if args.self_test:
         if args.module is not None or args.server is not None:
