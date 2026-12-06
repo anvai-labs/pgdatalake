@@ -765,7 +765,8 @@ fn declared_length_open_sends_no_head_and_exactly_two_ranges() {
 /// Spec 23 §5: a declared length that differs from the object, shorter or
 /// longer, is the manifest error. It is raised by the open, before there is
 /// a row reader, after the one range that revealed it, and no HEAD follows.
-/// The same manifest reads normally with the setting off.
+/// The same manifest reads normally with the setting off, set here because
+/// the default is on (spec 23 §9).
 #[test]
 fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
     for delta in [-1, 1] {
@@ -773,6 +774,7 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
         let file_len = objects[FIRST].len();
         let tail_start = (file_len as i64 + delta - 8) as usize;
 
+        let _off = crate::read_parallel::test_skip_file_head(false);
         let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
         let prepared = fixture.plan(None).prepare().unwrap();
         let mut rows = prepared
@@ -898,6 +900,30 @@ fn a_scan_keeps_the_setting_its_plan_was_prepared_with() {
         assert_eq!(opened.iter().filter(|r| r.range.is_some()).count(), 2);
         assert_eq!(scores(&mut rows), [20, 20]);
     }
+}
+
+/// The core's initial value is the GUC's default, `on` (2026-12-06, spec 23
+/// §9). The assign hook runs when a session sets the setting, so a reader of
+/// the core that ran none starts in the default all the same: on a thread of
+/// its own, where no test forced the setting, a file open sends no HEAD.
+#[test]
+fn a_thread_that_never_ran_set_opens_without_a_head() {
+    let heads = std::thread::spawn(|| {
+        let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare().unwrap();
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        assert_eq!(scores(&mut rows), [20, 20]);
+        fixture
+            .requests()
+            .iter()
+            .filter(|r| r.method == Method::Head)
+            .count()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(heads, 0, "the initial value must be the GUC's default");
 }
 
 /// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
@@ -1089,6 +1115,9 @@ fn a_sharing_scans_prepare_honors_the_interrupt_probe_through_its_one_handle() {
 fn a_rescanned_file_re_reads_only_its_length_probe_through_the_scans_handle() {
     use crate::reuse::scope::{self, ReuseScope};
     use tiny_http::Method;
+    // The statement scope is the subject and the counts include the length
+    // probe, so the manifest-length open, the default (spec 23 §5), is off.
+    let _head = crate::read_parallel::test_skip_file_head(false);
 
     let passes = |sharing: bool| {
         scope::set_mode(if sharing {
@@ -1683,8 +1712,6 @@ fn tiled_read_cancels_held_data_without_cancelling_sibling() {
 /// provider. The observation that admits the scan keeps its own handle.
 #[test]
 fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
-    use crate::reuse::scope::{self, ReuseScope};
-
     struct Run {
         /// Remote handles opened on this thread after the observation, the
         /// preparation and each data file.
@@ -1693,6 +1720,11 @@ fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
         requests: Vec<Vec<SignedRequest>>,
         scores: Vec<Vec<CellValue>>,
     }
+    use crate::reuse::scope::{self, ReuseScope};
+    // The statement scope is the subject and the counts include the length
+    // probe, so the manifest-length open, the default (spec 23 §5), is off.
+    let _head = crate::read_parallel::test_skip_file_head(false);
+
     let run = |mode: ReuseScope| {
         scope::set_mode(mode);
         scope::enter(1);
@@ -2038,6 +2070,9 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
 #[test]
 fn shared_scan_handle_serves_the_footer_lookahead_wave() {
     use crate::reuse::scope::{self, ReuseScope};
+    // The statement scope is the subject and the counts include the length
+    // probe, so the manifest-length open, the default (spec 23 §5), is off.
+    let _head = crate::read_parallel::test_skip_file_head(false);
 
     let run = |mode: ReuseScope| {
         scope::set_mode(mode);
@@ -2493,6 +2528,11 @@ fn owned_visible_stream_rejects_unknown_transport_ids_and_pruned_plans_before_da
 
 #[test]
 fn scoped_name_mapping_requires_physical_ids_for_data_and_equality_keys() {
+    // The mock's manifest declares a placeholder file size, which the HEAD
+    // used to correct. The manifest-length open, the default (spec 23 §5),
+    // refuses it, so the scans here send the HEAD.
+    let _head = crate::read_parallel::test_skip_file_head(false);
+
     for untagged in [Some(FIRST), Some(DELETE), None] {
         let mut objects = fixture_objects(Some(7));
         let mut metadata: serde_json::Value =

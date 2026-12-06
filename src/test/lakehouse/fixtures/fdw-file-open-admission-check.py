@@ -28,7 +28,11 @@ def cluster(bindir, module, limit):
                        check=True, stdout=subprocess.DEVNULL)
         with (data / "postgresql.conf").open("a") as config:
             config.write(f"\nport=5432\nlisten_addresses=''\nunix_socket_directories='{tmp}'\n"
-                         f"shared_preload_libraries='{module}'\nlakehouse.file_open_server_limit={limit}\n")
+                         f"shared_preload_libraries='{module}'\nlakehouse.file_open_server_limit={limit}\n"
+                         # The drill holds the HEAD a file open sends; the
+                         # manifest-length open, on by default (spec 23 §5),
+                         # would send none.
+                         "lakehouse.skip_file_head=off\n")
             if module.name == "lakehouse.so":
                 config.write("lakehouse.publisher_enabled=off\n")
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]

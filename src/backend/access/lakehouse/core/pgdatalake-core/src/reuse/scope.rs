@@ -30,7 +30,10 @@ pub(crate) enum ReuseScope {
 }
 
 thread_local! {
-    static MODE: Cell<ReuseScope> = const { Cell::new(ReuseScope::Off) };
+    /// The GUC's default, `statement` (spec 23 §9): the host's assign hook
+    /// runs when a session sets the setting, so a reader of the core that ran
+    /// none must start in the default all the same.
+    static MODE: Cell<ReuseScope> = const { Cell::new(ReuseScope::Statement) };
     static STACK: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
     /// The scopes whose statements the host is running, the one it took up
     /// last on top: that is the statement executing now.

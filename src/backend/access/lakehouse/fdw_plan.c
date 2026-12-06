@@ -177,7 +177,7 @@ static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = false;
-static bool lakehouse_skip_file_head = false;
+static bool lakehouse_skip_file_head = true;
 bool		lakehouse_parallel_small_ranges = false;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_OFF;
 bool		lakehouse_read_profile_enabled = false;
@@ -311,7 +311,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 "Open Parquet data and deletion-vector files at the length the manifest declares, without a HEAD (spec 23 §5). A length that differs is an error.",
 							 NULL,
 							 &lakehouse_skip_file_head,
-							 false,
+							 true,
 							 PGC_USERSET, 0,
 							 NULL, assign_skip_file_head, NULL);
 	lakehouse_file_open_guc_init();

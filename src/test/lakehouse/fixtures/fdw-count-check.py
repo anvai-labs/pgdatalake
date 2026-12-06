@@ -645,6 +645,8 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
                         {setup}
                         SET LOCAL lakehouse.transport_pool = {mode};
                         SET LOCAL lakehouse.cache_enabled = off;
+                        -- a file open sends the HEAD this drill holds (spec 23 §5's default sends none)
+                        SET LOCAL lakehouse.skip_file_head = off;
                         SHOW lakehouse.transport_pool;
                         SELECT pg_backend_pid();
                         SAVEPOINT before_read;
