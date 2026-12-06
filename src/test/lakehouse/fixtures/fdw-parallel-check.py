@@ -98,16 +98,44 @@ def exercise(db, directory):
                          "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
         n_serial_gets = len(calls)
 
-        plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*) FROM events")
+        scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
+        plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + scan)
         assert "Gather" in plan and "Foreign Scan on events" in plan, plan
         assert "Workers Launched" not in plan  # plain EXPLAIN; ANALYZE below proves launch
         n_before = len(calls)
-        actual = sql(db, PARALLEL + "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
+        actual = sql(db, PARALLEL + scan)
         assert actual == serial, (actual, serial)
         parallel_calls = calls[n_before:]
-        analyze_plan = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
-                                          "SELECT count(*) FROM events")
+        analyze_plan = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
         assert "Workers Launched" in analyze_plan and "Foreign Scan on events" in analyze_plan, analyze_plan
+
+        # A trivial count(*) is answered from the manifests and stays so
+        # whatever the parallel costs say.  Two things broke that once a
+        # parallel twin exists.  The count path was offered only when the
+        # cheapest total path was a foreign scan — but with the twin
+        # cheaper, add_path has already dropped the serial scan from
+        # pathlist, and the only foreign paths left are the twin (which
+        # lives in partial_pathlist) — so the count path was withdrawn and
+        # count(*) read every file.  And a small table's twin could undercut
+        # the count path's flat cost.  Now the count path is offered from
+        # any foreign path of the relation, and no twin is offered for the
+        # direct shape.  A view or a pulled-up subquery over the table hides
+        # the shape from the path-time predicate, so there the first fix
+        # alone must hold — under merely TUNED costs
+        # (parallel_tuple_cost = 0.01), where the window opens.
+        def count_stays_on_metadata(stmt, settings, want):
+            n0 = len(calls)
+            cnt_plan = sql(db, settings + "EXPLAIN (COSTS OFF) " + stmt)
+            assert "Gather" not in cnt_plan and "Lakehouse count" in cnt_plan, (stmt, cnt_plan)
+            assert sql(db, settings + stmt) == str(want), stmt
+            assert [p for (m, p) in calls[n0:] if m == "GET" and ".parquet" in p] == [], stmt
+
+        tuned = "SET max_parallel_workers_per_gather = 2; SET parallel_tuple_cost = 0.01; "
+        sql(db, "CREATE VIEW events_v AS SELECT * FROM events")
+        count_stays_on_metadata("SELECT count(*) FROM events", PARALLEL, total)
+        count_stays_on_metadata("SELECT count(*) FROM events_v", tuned, total)
+        count_stays_on_metadata("SELECT count(*) FROM (SELECT * FROM events) x", tuned, total)
+        sql(db, "DROP VIEW events_v")
 
         # The catalog contract: the parallel execution made NO catalog request
         # beyond what the leader does per statement (one loadTable + config),
@@ -200,6 +228,9 @@ def exercise(db, directory):
                 OPTIONS (table '{db}.eventssmall');
             ANALYZE eventssmall;
         """)
+        # ...and a small table, whose twin undercut the count path's flat cost.
+        count_stays_on_metadata("SELECT count(*) FROM eventssmall", PARALLEL, 300)
+
         non_aware = ("SET enable_hashjoin = off; SET enable_mergejoin = off; "
                      "SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label")
         realistic = ("SET max_parallel_workers_per_gather = 2; SET parallel_tuple_cost = 0.001; "
@@ -227,7 +258,8 @@ def exercise(db, directory):
                           "leader_opt_out_exact": True, "two_scans_one_load_each": True,
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
                           "reuse_scope_statement_composes": True,
-                          "skip_file_head_travels_with_plan": True}))
+                          "skip_file_head_travels_with_plan": True,
+                          "trivial_count_stays_on_metadata_path": True}))
 
 
 if __name__ == "__main__":
