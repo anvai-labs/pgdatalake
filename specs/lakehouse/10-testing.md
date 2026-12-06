@@ -278,6 +278,48 @@ root `Makefile` (`[core-allowlist]`, 2026-11-19) — it is only reachable in
 meson-only trees (no `GNUmakefile`), which is the supported build mode; see
 RULES.md §9 for the meson-vs-autoconf note.
 
+### Testing on a Mac (2026-12-05)
+
+The lakehouse suites run on macOS with two things the Linux hosts do not
+need.
+
+- **The module must bind the server's symbols to the server.** macOS's
+  linker binds a module's undefined reference to a library on the link line
+  before it leaves it for load-time lookup, and macOS 26's system library
+  exports `hash_create`, `hash_search` and `hash_destroy`. The managed write
+  state therefore reached the system's functions and the backend crashed on
+  its first INSERT into a managed table, in every write-path regress file.
+  PostgreSQL's own modules are linked against the server executable
+  (`-bundle_loader`), which needs the executable when the module links. The
+  lakehouse module is defined earlier in the build, so it assembles its own
+  link line and cannot. `src/backend/access/lakehouse/server_symbols.c`
+  defines the three names in the module as private forwards to the server's
+  functions. `scripts/check_core_symbol_bindings.py` reads the linker's
+  record of the linked module and fails when a server symbol is bound to a
+  library; the meson build runs it as the `lakehouse/core-symbol-bindings`
+  test on macOS, so a new collision fails the suite. Another name gets a
+  forward there. `dyld_info` lists an image linked with chained fixups with an
+  ordinal column first, and each slice of a universal image on its own; the
+  script reads all of these, and a symbol bound to a library in one slice
+  fails. Its `--self-test` of these listings runs as
+  `lakehouse/core-symbol-bindings-parser` on every host.
+- **`psql` must find the build tree's `libpq`.** macOS strips
+  `DYLD_LIBRARY_PATH` from the environment when the regress driver launches
+  `psql` through `/bin/sh`. Configure with
+  `-Dc_link_args=-Wl,-rpath,<build>/tmp_install/usr/local/pgsql/lib`, and
+  after each `meson install` rewrite the installed client tools so that
+  `libpq` is found through that path: `install_name_tool -change
+  /usr/local/pgsql/lib/libpq.5.dylib @rpath/libpq.5.dylib <binary>` followed
+  by `codesign -f -s - <binary>`.
+
+With both, `meson test --suite lakehouse` and `meson test --suite regress` run
+unchanged. The lakehouse suite loads the installed module, so after every
+rebuild run the install step again (and the `libpq` rewrite) before trusting
+a regress result: the binding check inspects the module in the build tree and
+can fail while the suite still passes against the previous install. Evidence
+produced on macOS is local-runtime evidence for the build that produced it;
+provider behavior still needs the Linux hosts' fixtures.
+
 ### Write-staging serialization decision (2026-11-20)
 
 Question raised in review follow-up: should the managed-write row
