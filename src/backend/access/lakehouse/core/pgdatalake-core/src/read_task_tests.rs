@@ -561,6 +561,44 @@ fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
     objects
 }
 
+/// Footer slots are admitted from a pool the whole process shares, eight of
+/// them, and a wave takes one per file ahead. Two wave tests running at once
+/// can starve each other, and a starved wave reads its footer again. A
+/// read-ahead is dropped, by design, when it is slow: past its timeout, or
+/// still running shortly after the demanded file's footer. On a machine that
+/// shares its time with other tests, that would read as a failed accounting.
+/// So the tests that count a wave's requests take turns, and stretch both
+/// intervals while they hold the turn, since both are the process's too.
+static WAVE_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What a test holds while it counts a wave's requests: the turn, and the
+/// stretched intervals for as long as it holds it.
+struct WaveTestTurn {
+    turn: Option<std::sync::MutexGuard<'static, ()>>,
+    windows: Option<crate::read_parallel::LookaheadWindows>,
+}
+
+impl Drop for WaveTestTurn {
+    fn drop(&mut self) {
+        // The intervals go back while the turn is still held. Released
+        // first, a waiter could take the turn, find them still stretched,
+        // keep that as the value to restore to, and run under the defaults.
+        drop(self.windows.take());
+        drop(self.turn.take());
+    }
+}
+
+fn wave_test_turn() -> WaveTestTurn {
+    let turn = WAVE_TEST_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let windows = crate::read_parallel::test_lookahead_timeout(60_000, 1_000);
+    WaveTestTurn {
+        turn: Some(turn),
+        windows: Some(windows),
+    }
+}
+
 fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> VisibleBatchStream {
     let plan = fixture
         .published_table()
@@ -583,6 +621,7 @@ fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> Visible
 /// with its two footer ranges and, unless the manifest's length is trusted
 /// (spec 23 §5), one HEAD before them. The rows are the same either way.
 fn check_file_open_wave(skip_file_head: bool) {
+    let _turn = wave_test_turn();
     let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
@@ -649,6 +688,7 @@ fn file_open_wave_reuses_only_footers_and_preserves_visible_rows() {
 
 #[test]
 fn file_open_wave_defers_denial_and_releases_cancelled_lookahead() {
+    let _turn = wave_test_turn();
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::DenyRange(LOOKAHEAD));
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
     assert!(stream.next_batch().unwrap().is_some());
@@ -765,7 +805,8 @@ fn declared_length_open_sends_no_head_and_exactly_two_ranges() {
 /// Spec 23 §5: a declared length that differs from the object, shorter or
 /// longer, is the manifest error. It is raised by the open, before there is
 /// a row reader, after the one range that revealed it, and no HEAD follows.
-/// The same manifest reads normally with the setting off.
+/// The same manifest reads normally with the setting off, set here because
+/// the default is on (spec 23 §9).
 #[test]
 fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
     for delta in [-1, 1] {
@@ -773,6 +814,7 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
         let file_len = objects[FIRST].len();
         let tail_start = (file_len as i64 + delta - 8) as usize;
 
+        let _off = crate::read_parallel::test_skip_file_head(false);
         let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
         let prepared = fixture.plan(None).prepare().unwrap();
         let mut rows = prepared
@@ -828,6 +870,7 @@ fn overstated_last_objects() -> BTreeMap<&'static str, Vec<u8>> {
 /// HEAD, no row of it is returned, and the files before it returned theirs.
 #[test]
 fn a_wave_leaves_a_mismatched_file_to_the_open_that_raises() {
+    let _turn = wave_test_turn();
     let _forced = crate::read_parallel::test_skip_file_head(true);
     let fixture = SignedFixture::new(overstated_last_objects(), ProviderResponse::Available);
     let mut stream = lookahead_reader(&fixture, ReadCancellation::default());
@@ -858,7 +901,7 @@ fn a_wave_leaves_a_mismatched_file_to_the_open_that_raises() {
     // them the wave cannot read ahead into the last file. It was read ahead
     // when it was started and then deferred with its error.
     let read_ahead = stats.lookahead_started == 2;
-    assert_eq!(stats.lookahead_deferred, u64::from(read_ahead));
+    assert_eq!(stats.lookahead_deferred, u64::from(read_ahead), "{stats:?}");
     assert_eq!(asked.len(), 1 + usize::from(read_ahead), "{asked:?}");
     assert!(asked
         .iter()
@@ -898,6 +941,31 @@ fn a_scan_keeps_the_setting_its_plan_was_prepared_with() {
         assert_eq!(opened.iter().filter(|r| r.range.is_some()).count(), 2);
         assert_eq!(scores(&mut rows), [20, 20]);
     }
+}
+
+/// The core's initial value is the GUC's default, `on` (2026-12-06, spec 23
+/// §9). PostgreSQL replaces it at once, since the server runs a setting's
+/// assign hook with its boot value when the variable is defined; the crate
+/// without a host keeps it. On a thread of its own, where no test forced the
+/// setting, a file open sends no HEAD.
+#[test]
+fn a_thread_that_never_ran_set_opens_without_a_head() {
+    let heads = std::thread::spawn(|| {
+        let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::Available);
+        let prepared = fixture.plan(None).prepare().unwrap();
+        let mut rows = prepared
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        assert_eq!(scores(&mut rows), [20, 20]);
+        fixture
+            .requests()
+            .iter()
+            .filter(|r| r.method == Method::Head)
+            .count()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(heads, 0, "the initial value must be the GUC's default");
 }
 
 /// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
@@ -1089,6 +1157,9 @@ fn a_sharing_scans_prepare_honors_the_interrupt_probe_through_its_one_handle() {
 fn a_rescanned_file_re_reads_only_its_length_probe_through_the_scans_handle() {
     use crate::reuse::scope::{self, ReuseScope};
     use tiny_http::Method;
+    // The statement scope is the subject and the counts include the length
+    // probe, so the manifest-length open, the default (spec 23 §5), is off.
+    let _head = crate::read_parallel::test_skip_file_head(false);
 
     let passes = |sharing: bool| {
         scope::set_mode(if sharing {
@@ -1683,8 +1754,6 @@ fn tiled_read_cancels_held_data_without_cancelling_sibling() {
 /// provider. The observation that admits the scan keeps its own handle.
 #[test]
 fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
-    use crate::reuse::scope::{self, ReuseScope};
-
     struct Run {
         /// Remote handles opened on this thread after the observation, the
         /// preparation and each data file.
@@ -1693,6 +1762,11 @@ fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
         requests: Vec<Vec<SignedRequest>>,
         scores: Vec<Vec<CellValue>>,
     }
+    use crate::reuse::scope::{self, ReuseScope};
+    // The statement scope is the subject and the counts include the length
+    // probe, so the manifest-length open, the default (spec 23 §5), is off.
+    let _head = crate::read_parallel::test_skip_file_head(false);
+
     let run = |mode: ReuseScope| {
         scope::set_mode(mode);
         scope::enter(1);
@@ -2038,6 +2112,10 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
 #[test]
 fn shared_scan_handle_serves_the_footer_lookahead_wave() {
     use crate::reuse::scope::{self, ReuseScope};
+    let _turn = wave_test_turn();
+    // The statement scope is the subject and the counts include the length
+    // probe, so the manifest-length open, the default (spec 23 §5), is off.
+    let _head = crate::read_parallel::test_skip_file_head(false);
 
     let run = |mode: ReuseScope| {
         scope::set_mode(mode);
@@ -2493,6 +2571,11 @@ fn owned_visible_stream_rejects_unknown_transport_ids_and_pruned_plans_before_da
 
 #[test]
 fn scoped_name_mapping_requires_physical_ids_for_data_and_equality_keys() {
+    // The mock's manifest declares a placeholder file size, which the HEAD
+    // used to correct. The manifest-length open, the default (spec 23 §5),
+    // refuses it, so the scans here send the HEAD.
+    let _head = crate::read_parallel::test_skip_file_head(false);
+
     for untagged in [Some(FIRST), Some(DELETE), None] {
         let mut objects = fixture_objects(Some(7));
         let mut metadata: serde_json::Value =

@@ -3378,6 +3378,10 @@ mod tests {
     fn ffi_scan_roundtrip_with_mock_catalog() {
         use apache_avro::types::{Record, Value};
         use apache_avro::{Schema as AvroSchema, Writer};
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let dir = tempfile::tempdir().unwrap();
         crate::storage::test_allow_local_stores();
@@ -4847,6 +4851,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         // One group spans two decoder batches. Its bounds include 20, but
         // the predicate matches only the two values in the second batch.
@@ -4918,6 +4926,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let fields = r#"
             {"id": 1, "name": "b", "required": false, "type": "boolean"},
@@ -5067,6 +5079,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let fields = r#"{"id": 1, "name": "id", "required": false, "type": "long"}"#;
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -5157,6 +5173,10 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
         let fields = r#"{"id": 1, "name": "s", "required": false, "type": "string"}"#;
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -5830,6 +5850,57 @@ mod tests {
         unsafe { pg_datalake_core_request_stats(std::ptr::null_mut()) };
     }
 
+    /// Opens and reads the fixture table's one file the way a scan does:
+    /// `pg_datalake_scan_new`, then `pg_datalake_rows_open` for the `id`
+    /// column, closed at once.
+    fn open_fixture_file(origin: &crate::reuse::test_origin::Origin) {
+        let text = |value: &str| CString::new(value).unwrap();
+        let (endpoint, warehouse, namespace, table) = (
+            text(&origin.endpoint),
+            text("smoke"),
+            text("analytics"),
+            text("events"),
+        );
+        let (key, secret, projection) = (text("fixture"), text("secret-a"), text(r#"["id"]"#));
+        let mut err = [0 as c_char; 1024];
+        let session = unsafe {
+            crate::ffi::pg_datalake_scan_new(
+                endpoint.as_ptr(),
+                warehouse.as_ptr(),
+                std::ptr::null(),
+                namespace.as_ptr(),
+                table.as_ptr(),
+                endpoint.as_ptr(),
+                key.as_ptr(),
+                secret.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!session.is_null(), "scan_new failed");
+        let rows = unsafe {
+            crate::ffi::pg_datalake_rows_open(
+                session,
+                0,
+                projection.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(
+            !rows.is_null(),
+            "rows_open failed: {:?}",
+            err.iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| *byte as u8 as char)
+                .collect::<String>()
+        );
+        unsafe { crate::ffi::pg_datalake_rows_close(rows) };
+        unsafe { crate::ffi::pg_datalake_scan_free(session) };
+    }
+
     /// R1 as the executor sees it. With reuse off, opening a table's file twice
     /// is two walks and two footer reads. In one statement the second scan plans
     /// from the observation the first left and reopens the file through the
@@ -5840,67 +5911,23 @@ mod tests {
         use crate::reuse::scope::{self, ReuseScope};
         use crate::reuse::test_origin::{table_objects, Origin, DATA, METADATA, WALK};
         use tiny_http::Method;
-        let origin = Origin::start(table_objects(), METADATA);
-        let text = |value: &str| CString::new(value).unwrap();
-        let (endpoint, warehouse, namespace, table) = (
-            text(&origin.endpoint),
-            text("smoke"),
-            text("analytics"),
-            text("events"),
-        );
-        let (key, secret, projection) = (text("fixture"), text("secret-a"), text(r#"["id"]"#));
-        let open_file = || {
-            let mut err = [0 as c_char; 1024];
-            let session = unsafe {
-                crate::ffi::pg_datalake_scan_new(
-                    endpoint.as_ptr(),
-                    warehouse.as_ptr(),
-                    std::ptr::null(),
-                    namespace.as_ptr(),
-                    table.as_ptr(),
-                    endpoint.as_ptr(),
-                    key.as_ptr(),
-                    secret.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            assert!(!session.is_null(), "scan_new failed");
-            let rows = unsafe {
-                crate::ffi::pg_datalake_rows_open(
-                    session,
-                    0,
-                    projection.as_ptr(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            assert!(
-                !rows.is_null(),
-                "rows_open failed: {:?}",
-                err.iter()
-                    .take_while(|byte| **byte != 0)
-                    .map(|byte| *byte as u8 as char)
-                    .collect::<String>()
-            );
-            unsafe { crate::ffi::pg_datalake_rows_close(rows) };
-            unsafe { crate::ffi::pg_datalake_scan_free(session) };
-        };
+        // The statement scope is the subject and the counts include the length
+        // probe, so the manifest-length open, the default (spec 23 §5), is off.
+        let _head = crate::read_parallel::test_skip_file_head(false);
 
+        let origin = Origin::start(table_objects(), METADATA);
         scope::set_mode(ReuseScope::Off);
         let mark = origin.mark();
-        open_file();
-        open_file();
+        open_fixture_file(&origin);
+        open_fixture_file(&origin);
         // each: the five-request walk, then HEAD, footer tail, footer metadata
         assert_eq!(origin.since(mark).len(), 2 * (WALK + 3));
 
         scope::set_mode(ReuseScope::Statement);
         scope::enter(1);
         let mark = origin.mark();
-        open_file();
-        open_file();
+        open_fixture_file(&origin);
+        open_fixture_file(&origin);
         scope::leave(1);
         let requests = origin.since(mark);
         assert_eq!(
@@ -5924,6 +5951,40 @@ mod tests {
             2,
             "one footer: two ranges, read once"
         );
+    }
+
+    /// Under the defaults (spec 23 §9), sharing inside a statement and the
+    /// manifest-length open, a file the statement opens again reaches the
+    /// provider zero times: no HEAD (§5), and the footer comes from the
+    /// statement's handle (§4). Two opens in one statement cost what one does:
+    /// the five-request walk, then the footer's two ranges. The smoke holds
+    /// the wire to this shape; here the requests are counted one by one.
+    #[test]
+    fn a_file_reopened_in_a_statement_reaches_the_provider_zero_times() {
+        use crate::reuse::scope;
+        use crate::reuse::test_origin::{table_objects, Origin, METADATA, WALK};
+        // Neither setting is forced: the defaults are the subject.
+
+        let origin = Origin::start(table_objects(), METADATA);
+        scope::enter(1);
+        let mark = origin.mark();
+        open_fixture_file(&origin);
+        scope::leave(1);
+        let one = origin.since(mark);
+        assert_eq!(
+            one.len(),
+            WALK + 2,
+            "one open: the walk, then the footer's two ranges: {one:?}"
+        );
+
+        scope::enter(2);
+        let mark = origin.mark();
+        open_fixture_file(&origin);
+        open_fixture_file(&origin);
+        scope::leave(2);
+        let two = origin.since(mark);
+        // The same requests, one for one: the second open sent none.
+        assert_eq!(two, one, "the second open reaches the provider zero times");
     }
 
     /// `read_scopes` must let an operator see a scope that outlived its

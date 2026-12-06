@@ -29,7 +29,8 @@
  *
  * Every executor statement gets a scope, whatever the setting says: a live
  * statement then always has one of its own. The scope records the setting as
- * it was when the statement started. Off by default (spec 21 I4). This file
+ * it was when the statement started. `statement` by default since 2026-12-06,
+ * by the owner's decision on spec 23 §9's evidence (spec 21 I4). This file
  * is compiled into the fork and into the stock FDW package.
  *
  * Portions Copyright (c) 2026, Anvai Labs
@@ -51,7 +52,7 @@ typedef struct ReaderScope
 	SubTransactionId subxact;
 } ReaderScope;
 
-static int	lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_OFF;
+static int	lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_STATEMENT;
 
 static ExecutorStart_hook_type prev_scope_start_hook = NULL;
 static ExecutorRun_hook_type prev_scope_run_hook = NULL;
@@ -298,7 +299,7 @@ lakehouse_reader_scope_init(void)
 							 "What a statement's scans may share when reading: \"off\" reuses nothing; \"statement\" lets scans inside one statement share the catalog's answer, the metadata and one storage handle.",
 							 NULL,
 							 &lakehouse_reuse_scope,
-							 PG_DATALAKE_REUSE_SCOPE_OFF,
+							 PG_DATALAKE_REUSE_SCOPE_STATEMENT,
 							 reuse_scope_options,
 							 PGC_USERSET, 0,
 							 NULL, assign_reuse_scope, NULL);

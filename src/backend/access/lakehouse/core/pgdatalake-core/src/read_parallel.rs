@@ -2,6 +2,8 @@
 //! and the footer read every Parquet open shares.
 
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -17,10 +19,60 @@ const MAX_FOOTER_BYTES: usize = 256 * 1024;
 const LOOKAHEAD_TIMEOUT: Duration = Duration::from_millis(150);
 const LOOKAHEAD_GRACE: Duration = Duration::from_millis(25);
 
+/// A read-ahead is dropped, by design, when it outlives the timeout, and
+/// again when it is still running `grace` after the demanded file's footer
+/// arrived. Tests that account for a wave's reads stretch both: they share a
+/// machine, and a read-ahead dropped for being slow would read as a failed
+/// accounting. The values are the process's, like the footer slots, so those
+/// tests take turns.
+fn lookahead_windows() -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(windows) = test_lookahead_windows() {
+        return windows;
+    }
+    (LOOKAHEAD_TIMEOUT, LOOKAHEAD_GRACE)
+}
+
+#[cfg(test)]
+static TEST_LOOKAHEAD_WINDOWS_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Stretch both intervals for as long as it lives.
+#[cfg(test)]
+pub(crate) struct LookaheadWindows(u64);
+
+#[cfg(test)]
+pub(crate) fn test_lookahead_windows() -> Option<(Duration, Duration)> {
+    let packed = TEST_LOOKAHEAD_WINDOWS_MS.load(Relaxed);
+    (packed != 0).then(|| {
+        (
+            Duration::from_millis(packed >> 32),
+            Duration::from_millis(packed & 0xffff_ffff),
+        )
+    })
+}
+
+/// Stretches the read-ahead intervals for as long as it lives.
+#[cfg(test)]
+pub(crate) fn test_lookahead_timeout(timeout_ms: u64, grace_ms: u64) -> LookaheadWindows {
+    LookaheadWindows(TEST_LOOKAHEAD_WINDOWS_MS.swap((timeout_ms << 32) | grace_ms, Relaxed))
+}
+
+#[cfg(test)]
+impl Drop for LookaheadWindows {
+    fn drop(&mut self) {
+        TEST_LOOKAHEAD_WINDOWS_MS.store(self.0, Relaxed);
+    }
+}
+
 /// Whether a scan trusts the manifest's `file_size_in_bytes` (spec 23 §5):
 /// its Parquet opens then send no HEAD. Set by `lakehouse.skip_file_head`
-/// and read once, when a scan's plan is prepared.
-static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(false);
+/// and read once, when a scan's plan is prepared. The initial value is the
+/// GUC's default, `on` (spec 23 §9). A host that defines the setting runs
+/// its assign hook with the boot value as it does, so under PostgreSQL this
+/// value is replaced before the first scan, whatever a session sets or never
+/// sets. It is what the crate starts from when no host does: its own tests,
+/// and a reader that embeds it without PostgreSQL.
+static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn set_skip_file_head(enabled: bool) {
     SKIP_FILE_HEAD.store(enabled, Relaxed);
@@ -195,6 +247,7 @@ impl FileOpenQueue {
         }
 
         let (io, key) = resolve(first)?;
+        let windows = lookahead_windows();
         let count = lookahead.len() as u64;
         self.stats.waves += 1;
         self.stats.lookahead_started += count;
@@ -205,12 +258,11 @@ impl FileOpenQueue {
             let mut pending: FuturesUnordered<_> = lookahead
                 .into_iter()
                 .map(|(index, slot, io, key)| async move {
-                    let footer =
-                        tokio::time::timeout(LOOKAHEAD_TIMEOUT, load_footer(slot, io, key))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .flatten();
+                    let footer = tokio::time::timeout(windows.0, load_footer(slot, io, key))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
                     (index, footer)
                 })
                 .collect();
@@ -223,7 +275,7 @@ impl FileOpenQueue {
             };
             // A straggler may finish shortly after the demanded file. Keep it
             // only within this grace interval, then drop all outstanding I/O.
-            let _ = tokio::time::timeout(LOOKAHEAD_GRACE, async {
+            let _ = tokio::time::timeout(windows.1, async {
                 while let Some(result) = pending.next().await {
                     completed.push(result);
                 }

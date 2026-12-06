@@ -58,8 +58,12 @@ def main():
 
             # reset → scan → snapshot in ONE backend: the counters are
             # per-backend, so separate sql() calls read zeros. The exact
-            # aggregate pins the scan: sum(1..2000) = 2001000.
+            # aggregate pins the scan: sum(1..2000) = 2001000. This block is
+            # about the counters and sets the manifest-length open off, so a
+            # file open sends the HEAD the head_gets counter counts; the
+            # defaults, set by nothing, have their own block below.
             out = sql(name, """
+                SET lakehouse.skip_file_head = off;
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;
                 SELECT head_gets, whole_gets, whole_bytes,
@@ -89,9 +93,42 @@ def main():
             # Both snapshots run in one psql backend, with no scan after reset.
             assert all(v == 0 for v in after_reset.values()), after_reset
 
+            # The defaults (spec 23 §9, 2026-12-06), in a backend that sets no
+            # reuse setting: a Parquet open sends no HEAD, and the scans of one
+            # table inside one statement share one walk. A statement with two
+            # scans of `events` therefore fetches no metadata object again and
+            # sends no HEAD either. Parallel workers have scopes of their own,
+            # so the planner is kept serial: the shape is one statement's.
+            defaults = sql(name, """
+                SET max_parallel_workers_per_gather = 0;
+                SELECT lakehouse.origin_stats_reset();
+                SELECT sum(id) FROM events;
+                SELECT head_gets, whole_gets, range_gets, range_bytes
+                FROM lakehouse.origin_stats();
+                SELECT lakehouse.origin_stats_reset();
+                SELECT sum(a.id) FROM events a JOIN events b ON a.id = b.id;
+                SELECT head_gets, whole_gets, range_gets, range_bytes
+                FROM lakehouse.origin_stats();
+            """)
+            default_lines = defaults.splitlines()
+            assert [line for line in default_lines if line.isdigit()] == ["2001000", "2001000"], defaults
+            default_rows = [l for l in default_lines if "|" in l]
+            assert len(default_rows) == 2, defaults
+            one, two = [[int(x) for x in line.split("|")] for line in default_rows]
+            assert one[0] == two[0] == 0, ("a file open sent a HEAD under the defaults", one, two)
+            assert one[1] >= 1 and two[1] == one[1], ("two scans made two walks", one, two)
+            assert one[2] >= 1 and one[3] > 0 and two[2] >= 1 and two[3] > 0, (one, two)
+            print(f'{{"case": "reader-reuse-defaults", "head_gets": {two[0]}, '
+                  f'"whole_gets_one_scan": {one[1]}, "whole_gets_two_scans": {two[1]}, '
+                  f'"range_gets_two_scans": {two[2]}, "range_bytes_two_scans": {two[3]}}}',
+                  flush=True)
+
+            # The profile's head_ns phase needs a HEAD: the manifest-length
+            # open is set off for it, as above.
             profiled = sql(name, """
                 ALTER EXTENSION lakehouse UPDATE TO '1.27';
                 SET lakehouse.cache_enabled = off;
+                SET lakehouse.skip_file_head = off;
                 SELECT lakehouse.read_profile(true);
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;

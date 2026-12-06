@@ -8,12 +8,21 @@ faces: a foreign table and an attached managed table.
 
     python3 reader-reuse-smoke.py                      # CI: exact assertions, reuse off
     python3 reader-reuse-smoke.py --arm on             # CI: exact assertions, reuse on
+    python3 reader-reuse-smoke.py --arm default        # CI: the defaults, set by nothing
     python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
 
 `--arm off` asserts the request shape before reuse and `--arm on` the shape
 the reuse settings are specified to produce: no HEAD on a file open (spec 23
-§5) besides the sharing of §4. `--arm paired` runs both, one pair at a time
-in one backend, and is the receipt the spec quotes.
+§5) besides the sharing of §4. `--arm default` sets neither reuse setting
+and asserts the same shape as `on`: `statement` and `on` are the defaults
+(spec 23 §9). It first checks that premise where PostgreSQL keeps it, in
+`pg_settings`: both settings at their default from the default source. Every
+arm but `paired` then takes the way back (w13): after setting both off,
+`RESET` and `SET ... = DEFAULT` must leave the defaults in force in the core
+as well as in the settings, and so must the end of a transaction that set
+them locally, by a rollback or by a commit.
+`--arm paired` runs the off and on arms, one pair at a time in one backend,
+and is the receipt the spec quotes.
 """
 
 import argparse
@@ -47,13 +56,25 @@ SETTINGS = {
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
 }
-# The reuse settings under test (spec 23), by arm. `paired` measures the
-# other two alternately in one backend, so drift affects both equally. With
-# the manifest-length open on (§5), a file open sends no HEAD.
+# The reuse settings under test (spec 23), by arm: what the session sets for
+# its workloads. `off` and `on` each set both; `default` sets neither and must
+# produce the on arm's shape, because `statement` and `on` are the defaults
+# (spec 23 §9). `paired` measures the other two alternately in one backend, so
+# drift affects both equally. With the manifest-length open on (§5), a file
+# open sends no HEAD. The way back (w13) is the one place that sets both off
+# in the default arm too, only to return to the defaults.
 ARMS = {
-    "off": {},
+    "off": {"lakehouse.reuse_scope": "off", "lakehouse.skip_file_head": "off"},
     "on": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"},
+    "default": {},
 }
+# The defaults the `default` arm relies on (spec 23 §9), and where they must
+# come from: a role's or a database's setting or the configuration file would
+# give the arm its values without the arm saying so.
+DEFAULTS = {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"}
+SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
+                 "ANY(ARRAY['lakehouse.reuse_scope', 'lakehouse.skip_file_head']) "
+                 "ORDER BY name;")
 RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_reset();"
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
@@ -387,6 +408,31 @@ def report(name, relation, runs):
     }
 
 
+def set_arm(backend, arm):
+    """Set every reuse setting as `arm` means it, explicitly."""
+    backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS[arm].items()))
+
+
+def check_defaults(backend):
+    """Both reuse settings are at their default, and the default is where they
+    got it (`pg_settings`' `source`): the premise of the `default` arm, and of
+    every way back to the defaults. Returns what `pg_settings` showed."""
+    rows = backend.must(SETTINGS_ROWS).splitlines()
+    seen = dict((name, (setting, source)) for name, setting, source in
+                (row.split("|") for row in rows))
+    assert seen == {name: (value, "default") for name, value in DEFAULTS.items()}, (
+        "the reuse settings are not at their defaults from the default source", seen)
+    return rows
+
+
+def reuses(arm):
+    """The shape an arm is specified to produce: every arm's but `off` shares
+    a walk between the scans of one statement and sends no HEAD on a file
+    open. The `default` arm sets nothing and is held to the same shape:
+    `statement` and `on` are the defaults (spec 23 §9)."""
+    return arm != "off"
+
+
 def run_workload(backend, origin, objects, name, relation, function, arm, samples):
     """Run one workload `samples` times; every run must return the expected
     value and have the request shape its arm is specified to produce."""
@@ -395,11 +441,11 @@ def run_workload(backend, origin, objects, name, relation, function, arm, sample
                                 u=relation.replace("_small", "_beta_small"))
     runs = [measure(backend, origin, objects, statement) for _ in range(samples)]
     files, manifests = TABLE_SHAPE[table]
-    walks = scans if arm == "off" else shared_walks
+    walks = shared_walks if reuses(arm) else scans
     for sample in runs:
         assert sample["output"] == str(value), (name, sample["output"], value)
         check(sample, scans=scans, walks=walks, manifests=manifests, files=files,
-              skip_head=arm == "on")
+              skip_head=reuses(arm))
     return report(name, relation, runs)
 
 
@@ -414,14 +460,13 @@ def run_paired(backend, origin, objects, name, relation, function, pairs):
         # which arm goes first alternates too
         order = ("off", "on") if pair % 2 == 0 else ("on", "off")
         for arm in order:
-            # each setting under test: this arm's value, or the default
-            backend.must("\n".join(
-                f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS[arm] else f"RESET {name};"
-                for name in ARMS["on"]))
+            # each setting under test: this arm's value, set explicitly
+            # (the off arm sets both off)
+            set_arm(backend, arm)
             sample = measure(backend, origin, objects, statement)
             assert sample["output"] == str(value), (name, arm, sample["output"], value)
-            check(sample, scans=scans, walks=scans if arm == "off" else shared_walks,
-                  manifests=manifests, files=files, skip_head=arm == "on")
+            check(sample, scans=scans, walks=shared_walks if reuses(arm) else scans,
+                  manifests=manifests, files=files, skip_head=reuses(arm))
             runs[arm].append(sample)
     return {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
 
@@ -894,9 +939,64 @@ def drop_objects(backend, tag):
                 f"DROP FOREIGN DATA WRAPPER {tag}_wrapper;")
 
 
-def run_probes(backend, origin, objects, tag, samples):
-    """The probes run with the settings on, so that they can catch reuse and a HEAD."""
-    backend.must("\n".join(f"SET {name} = '{value}';" for name, value in ARMS["on"].items()))
+def probe_way_back(backend, origin, objects, relation):
+    """The way back to the defaults (spec 23 §9) reaches the core as well as
+    the setting. After a session set both reuse settings off, `RESET` and
+    `SET ... = DEFAULT` must leave the defaults in force, and so must the end
+    of a transaction that set them locally, whether it rolls back or commits.
+    After each, `pg_settings` must show both settings at their default from
+    the default source, and a statement must then have the defaults' shape.
+    Inside the transaction the same statement has the shape with both off, so
+    the local settings are known to have reached the core before the
+    transaction ended. A hook that stopped short of the default would leave
+    the setting reading `statement` and `on` while the core still shares
+    nothing and sends a HEAD."""
+    table, template, value, scans, _, _ = WORKLOADS["w2_three_scans"]
+    statement = template.format(t=relation)
+    files, manifests = TABLE_SHAPE[table]
+    local = ("SET LOCAL lakehouse.reuse_scope = off; "
+             "SET LOCAL lakehouse.skip_file_head = off; ")
+
+    def defaults_again(name, found, **extra):
+        """Both settings back at their default from the default source, and
+        the statement with the defaults' shape: three scans of one table, one
+        walk and no HEAD."""
+        rows = check_defaults(backend)
+        sample = measure(backend, origin, objects, statement)
+        assert sample["output"] == str(value), (name, sample["output"], value)
+        check(sample, scans=scans, walks=1, manifests=manifests, files=files, skip_head=True)
+        found[f"w13_way_back/{name}"] = dict(
+            report(f"w13_way_back/{name}", relation, [sample]), settings=rows, **extra)
+
+    found = {}
+    for name, way in (
+        ("reset", "RESET lakehouse.reuse_scope; RESET lakehouse.skip_file_head;"),
+        ("set_default", "SET lakehouse.reuse_scope = DEFAULT; "
+                        "SET lakehouse.skip_file_head = DEFAULT;"),
+    ):
+        set_arm(backend, "off")
+        backend.must(way)
+        defaults_again(name, found)
+    for name, end in (("rolled_back_set_local", "ROLLBACK;"),
+                      ("committed_set_local", "COMMIT;")):
+        check_defaults(backend)
+        inside = measure(backend, origin, objects, f"BEGIN; {local}{statement}")
+        assert inside["output"] == str(value), (name, inside["output"], value)
+        # three scans, three walks and a HEAD per file: both settings are off
+        check(inside, scans=scans, walks=scans, manifests=manifests, files=files,
+              skip_head=False)
+        backend.must(end)
+        defaults_again(name, found, inside=inside["requests"])
+    return found
+
+
+def run_probes(backend, origin, objects, tag, samples, arm):
+    """The probes run with the settings on, so that they can catch reuse and a
+    HEAD: set explicitly, except in the default arm, which sets neither and
+    must see the same shape. The paired arm is a receipt: it takes no way
+    back."""
+    if arm != "default":
+        set_arm(backend, "on")
     found = {}
     for face in ("fdw", "managed"):
         found[f"w6_after_blind_commit/{face}"] = probe_next_statement(
@@ -911,6 +1011,8 @@ def run_probes(backend, origin, objects, tag, samples):
                                                    f"{tag}_fdw_small", tag)
     found["w11_failed_planner_estimate"] = probe_failed_planner_estimate(
         backend, origin, objects, f"{tag}_fdw_gone", f"{tag}_fdw_missing")
+    if arm != "paired":
+        found.update(probe_way_back(backend, origin, objects, f"{tag}_fdw_small"))
     return found
 
 
@@ -938,10 +1040,15 @@ def main():
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
                 create_objects(backend, endpoint, tag, settings)
+                # The default arm sets neither reuse setting, and nothing else
+                # may have: its premise is checked before anything runs.
+                if arm == "default":
+                    check_defaults(backend)
                 receipt = {
                     "environment": environment(backend),
                     "arm": args.arm,
                     "settings": settings,
+                    "settings_sources": backend.must(SETTINGS_ROWS).splitlines(),
                     "latency_ms": args.latency_ms,
                     "samples": args.samples,
                     "pairs": args.pairs if paired else 0,
@@ -959,15 +1066,15 @@ def main():
                             workloads[f"{name}/{face}"] = run_workload(
                                 backend, origin, objects, name, relation, function,
                                 args.arm, args.samples)
-                workloads.update(run_probes(backend, origin, objects, tag, args.samples))
-                # the probes ran with the setting on: count(*) runs with this
-                # arm's setting, and in the paired arm, which selects none,
-                # with the setting off
-                backend.must("\n".join(
-                    f"SET {name} = '{ARMS[arm][name]}';" if name in ARMS.get(arm, {})
-                    else f"RESET {name};" for name in ARMS["on"]))
+                workloads.update(run_probes(backend, origin, objects, tag, args.samples, arm))
+                # The probes ran with the settings on. count(*) runs with this
+                # arm's settings again, set explicitly: the paired arm, which
+                # selects none, sets both off. The default arm sets neither,
+                # here as anywhere.
+                if arm != "default":
+                    set_arm(backend, "off" if paired else arm)
                 receipt["count_star"] = run_count_stars(
-                    backend, origin, objects, tag, "lakehouse.skip_file_head" in ARMS.get(arm, {}))
+                    backend, origin, objects, tag, reuses("off" if paired else arm))
             finally:
                 # A failed run must not hide behind its own cleanup, and a
                 # failed cleanup must not pass for a clean one.

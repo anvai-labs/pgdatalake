@@ -1,10 +1,11 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
 Status: PROPOSED v1 (2026-12-05). Slices 0 (§2, measure), 1 (§4, statement
-scope) and 2 (§5, manifest-length open) are implemented. Slice 3 (§6) is
-planned and lands behind a GUC that defaults to today's behavior. Slices 1
-and 2 amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3
-amends spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
+scope) and 2 (§5, manifest-length open) are implemented, and their two
+settings are on by default since 2026-12-06 (§9). Slice 3 (§6) is planned
+and lands behind a GUC that defaults to today's behavior. Slices 1 and 2
+amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
+spec 15 §6.3 and spec 21 §6 when it lands. Evidence classes follow
 RULES §10; every claim below names where it was observed.
 
 ## 1. Problem
@@ -126,6 +127,9 @@ reaches the provider and receives its access decision), I2 (reuse never
 alters plans, rows or results; digests are identical across settings), I3
 (every performance claim carries the counters and the paired protocol) and
 I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
+The two settings of slices 1 and 2 left that default by the owner's decision
+(§9; spec 21's Superseded section has the entry); I4 binds every later
+setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -144,8 +148,8 @@ Three rules make the reuse tiers satisfy them:
 
 ## 4. Slice 1 — statement scope (implemented)
 
-GUC `lakehouse.reuse_scope`: `off` (default) or `statement`. It is read
-when a statement starts; a statement that started with it off never shares,
+GUC `lakehouse.reuse_scope`: `off` or `statement`, `statement` by default
+since 2026-12-06 (§9). It is read when a statement starts; a statement that started with it off never shares,
 whatever a function does to the setting meanwhile.
 
 **What a statement shares.** With the setting on, all scans of one table
@@ -278,8 +282,8 @@ What this establishes:
 
 ## 5. Slice 2 — manifest-length open (implemented)
 
-GUC `lakehouse.skip_file_head`, bool, default `off`, `PGC_USERSET`. It is
-read once per scan, when the scan's plan is prepared, so every file that
+GUC `lakehouse.skip_file_head`, bool, `PGC_USERSET`, `on` by default since
+2026-12-06 (§9). It is read once per scan, when the scan's plan is prepared, so every file that
 scan opens, its delete files included, is opened the same way. With the
 setting off every request sequence is exactly what it was.
 
@@ -449,8 +453,175 @@ observation under REPEATABLE READ.
 
 ## 8. Evidence index
 
-- Baseline, slice 0: [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
-- Slice 1, statement scope: [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
-- Slice 2, manifest-length open: [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
+- Baseline, slice 0:
+  [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
+- Slice 1, statement scope:
+  [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
+- Slice 2, manifest-length open:
+  [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
   measured on the commit of an identical patch before the branch's last rebase
 - Slice 3: pending.
+- The defaults (§9):
+  [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
+  the off arm set explicitly against the defaults, measured on the commit of
+  an identical patch before the branch's later rebases
+- The way back to the defaults and the `default` arm's premise (§9): the
+  smoke's w13 and its `default` arm, both in CI
+- A table of 56 small files, scanned once and twice (§9):
+  [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json)
+
+## 9. The defaults (2026-12-06)
+
+`lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
+in a session that sets neither. The owner decided this on the evidence
+below. A session that wants the earlier behavior sets one or both off.
+
+Three ways back need no restart, and each must return to the defaults in the
+core as well as in the setting: `RESET`, `SET ... = DEFAULT` (one path in
+the server), and the end of a transaction that set them locally, by a
+rollback or by a commit. The smoke sets both settings off, takes each way,
+checks that `pg_settings` shows both back at their default from the default
+source, and holds the statement that follows to the defaults' shape (w13).
+Inside each transaction it also runs a statement and holds it to the shape
+with both off, so the local settings are known to have reached the core. A
+hook that stopped short of the default would leave the setting reading
+`statement` and `on` while the core still shared nothing and sent a HEAD;
+nothing else in the repository would notice.
+
+A hosted backend takes the defaults from the C side. PostgreSQL runs a
+setting's assign hook with its boot value when the variable is defined
+(`InitializeOneGUCOption`, from `define_custom_variable`, inside the
+module's `_PG_init`), so the core holds the C default before the backend's
+first statement, whatever a session later sets or never sets. The core's own
+initial values are the same defaults for a reader that embeds the crate
+without a host, which today is its tests; for such a reader this decision
+changes behavior too. Two Rust tests pin those initial values on a thread
+that never ran a setting.
+
+The smoke's `default` arm sets nothing. It first checks its premise where
+PostgreSQL keeps it: `pg_settings` must show both settings at their default
+from the default source, so that neither a role's nor a database's setting
+nor the configuration file is supplying what the arm claims to leave alone.
+The arm is then held to the `on` arm's shape.
+
+What the decision rests on:
+
+1. **Every request costs.** A GET or a HEAD is a billed request, and the
+   measured pipeline latency was 14 to 26 ms per request on loopback and on
+   the LAN alike, wall time following request count in every placement (spec
+   21 §14.4).
+2. **Repeated scans are expensive.** One q9 plan opened its eight
+   fact-table objects ten times in one statement (spec 21 §4) and issued
+   16 catalog GETs, 16 metadata ranges, 47 whole-object GETs and 81 HEADs:
+   160 metadata requests against 513 data ranges once window growth is on
+   (spec 21 §5.2).
+3. **Neither setting adds a request.** A statement that shares nothing
+   issues what it did, and a file opened at its manifest length issues one
+   request fewer, the HEAD.
+4. **The receipts.** Paired in one backend, 7 pairs, 10 ms emulated per
+   request, FDW face (the managed face within a few milliseconds):
+   [statement scope](modules/fixtures/reader-reuse-scope-paired.json),
+   [manifest-length open](modules/fixtures/reader-reuse-length-paired.json)
+   and the table in §5. Against both settings off, the defaults issue
+   9 → 8, 27 → 8, 54 → 42, 27 → 16 and 18 → 16 requests on the five
+   workloads: 31% fewer on average, unweighted.
+
+[Paired receipt](modules/fixtures/reader-reuse-defaults-paired.json) on the
+commit that changed the defaults, 2026-12-06, measured on the commit of an
+identical patch before the branch's later rebases: the off arm with both
+settings set off, the on arm with the shape the defaults produce, as the
+`default` arm asserts. FDW face; the managed face's medians are within
+8 ms.
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 117.7 (107.4–123.5) | 103.6 (96.8–112.0) |
+| W2 three scans of one table | 27 | 8 | 348.7 (330.1–355.5) | 106.9 (98.7–112.3) |
+| W3 twelve-file scan, one scan | 54 | 42 | 693.8 (676.9–705.5) | 535.1 (519.1–546.3) |
+| W8 function and two subqueries | 27 | 16 | 347.0 (339.2–364.0) | 205.7 (197.3–210.6) |
+| W9 two warehouses, two scans | 18 | 16 | 225.8 (220.6–237.3) | 206.0 (197.9–221.2) |
+
+An unweighted average of the five: 31% fewer requests, 31% less time at
+10 ms per request. Latency under an emulated delay is fixture class and
+is not a provider claim.
+
+What it does not rest on: a paired run of the new defaults on the SF10
+data. That server was out of reach when the decision was taken, and the
+SF10 paired run remains to be taken. What the receipts of spec 21 do say is
+where the saving is, and where it is not:
+
+- **A statement that scans a table once** has nothing repeated for the scope
+  to remove. The SF10 guarded q9 scans its 56 fact files once, with one HEAD
+  and two footer ranges per file (spec 21 §3), so the defaults remove its
+  56 HEADs and nothing else: 56 of its 1,057 requests with window growth on,
+  about 5%; 56 of 9,515 with it off, under 1%.
+- **A statement that scans a table more than once** also loses the repeated
+  walks, HEADs, footer ranges and data ranges. In the q9 plan of item 2,
+  metadata is 24% of the requests with window growth on and 3% with it off
+  (spec 21 §5.2).
+
+What changes for a session that sets neither:
+
+- Every scan of a table inside one statement observes one snapshot (§4).
+- **A file whose stored length differs from its manifest's
+  `file_size_in_bytes` is an error** on both faces, where it was read after
+  a HEAD (§5). The open fails when the file is opened, so at execution: a
+  scan, `EXPLAIN ANALYZE`, `ANALYZE`, a managed `DELETE` or `UPDATE` and a
+  cursor's fetch all fail, a plain `EXPLAIN` succeeds, and a cursor first
+  returns the rows that precede that file. The message names the file and
+  both sizes, `lakehouse: could not open task 2
+  (s3://warehouse/…/data-3.parquet): storage decode error: parquet: object
+  size 2262 differs from the manifest's 2263 (…/data-3.parquet)`, with
+  SQLSTATE 58030; `ANALYZE` of a foreign table raises 22000. A declared
+  length of zero fails as shorter than a footer, a negative one as not a
+  byte length. Tables whose writers record the exact size are not affected.
+- **A bare `count(*)` on a foreign table still answers from the manifest**
+  while a scan of that table fails, as it does for any file that cannot be
+  read: the count is true to the manifest. On a managed table `count(*)`
+  scans, and fails the same way.
+- **The way back:** `SET lakehouse.skip_file_head = off` reads the table
+  after a HEAD again; `SET lakehouse.reuse_scope = off` gives each scan its
+  own walk again.
+
+Tests whose subject is not the reuse settings set them off where they
+assert the earlier request sequence, so that each keeps testing what it was
+written for; `origin-stats-check.py` also has a block for the defaults,
+against the fixture servers. The smoke sets both reuse settings explicitly
+for the workloads of every arm but `default`; on the way back it sets them
+off only to return to the defaults. #172's parallel fixtures set neither
+where they check the defaults: a parallel statement's leader loads the
+table once and no process sends a HEAD, on both faces; with the scope off
+each scan loads; and with `skip_file_head` off in a leader that opted out
+of reading, the workers send one HEAD per file, on the leader's setting.
+
+### A table of 56 small files, scanned once and twice
+
+`src/test/lakehouse/fixtures/reader-reuse-many-files.py` reads one table of
+56 small files, on both faces, with both settings off and with the
+defaults. One statement scans it once: the guarded q9's shape in how often
+it opens a file, once, and in nothing else, so only the HEAD of each open
+can go. Another scans it twice, so that the second scan's walk, HEADs,
+footer ranges and data ranges can go too. Each file holds one group of ten
+rows, so both are fixture class: on a table whose data ranges dominate,
+metadata is a much smaller share of the requests, and so is the saving. CI
+holds both arms of both statements to their exact counts.
+
+[Receipt](modules/fixtures/reader-reuse-many-files-paired.json) on the
+commit that renamed the drill, 2026-12-06: the off arm with both settings
+set off against the defaults, 7 pairs in one backend, 10 ms emulated per
+request.
+
+| Statement | Arm | Requests, both faces | Median ms, foreign table (min–max) | Median ms, managed table (min–max) |
+|---|---|---:|---|---|
+| One scan | both settings off | 231 | 3272.5 (3205.9–3359.7) | 3314.2 (3272.6–3364.3) |
+| One scan | the defaults | 175 | 2476.6 (2436.4–2533.5) | 2480.8 (2404.3–2522.5) |
+| Two scans | both settings off | 462 | 6602.4 (6539.1–6690.3) | 6309.8 (5895.9–6656.6) |
+| Two scans | the defaults | 175 | 2491.0 (2411.1–2526.8) | 2448.0 (2184.9–2497.0) |
+
+Both faces issue the same requests. On the single scan the defaults remove
+the 56 HEADs and nothing else, 24%: the manifest-length open does all of
+it. On the two-scan statement they remove 287 of 462, 62%: the first scan's
+56 HEADs by the manifest-length open, and the second scan's walk of seven
+requests, 56 HEADs, 112 footer ranges and 56 data ranges by the scope. The
+time saved is the emulated latency of the requests removed and is not a
+provider claim.

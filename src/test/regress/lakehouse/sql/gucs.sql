@@ -55,7 +55,11 @@ SHOW lakehouse.rowgroup_pruning;
 RESET lakehouse.rowgroup_pruning;
 SHOW lakehouse.rowgroup_pruning;
 
--- reader request reuse (spec 23 §4): off unless a statement's session opts in
+-- reader request reuse (spec 23 §4): statement by default (2026-12-06,
+-- spec 23 §9). A session that wants nothing shared sets the scope off;
+-- RESET returns to the default.
+SHOW lakehouse.reuse_scope;
+SET lakehouse.reuse_scope = 'off';
 SHOW lakehouse.reuse_scope;
 SET lakehouse.reuse_scope = 'statement';
 SHOW lakehouse.reuse_scope;
@@ -64,11 +68,13 @@ SHOW lakehouse.reuse_scope;
 
 SET lakehouse.reuse_scope = 'bogus';
 
--- manifest-length open (spec 23 §5): off unless the session opts in
-SHOW lakehouse.skip_file_head;
-SET lakehouse.skip_file_head = on;
+-- manifest-length open (spec 23 §5): on by default (2026-12-06, spec 23 §9).
+-- A session that wants the length probe back sets it off; RESET returns to
+-- the default.
 SHOW lakehouse.skip_file_head;
 SET lakehouse.skip_file_head = off;
+SHOW lakehouse.skip_file_head;
+SET lakehouse.skip_file_head = on;
 SHOW lakehouse.skip_file_head;
 RESET lakehouse.skip_file_head;
 SHOW lakehouse.skip_file_head;
