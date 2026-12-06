@@ -158,6 +158,20 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   review context must not include the author's reasoning. Merge
   mechanics: the repo has PRs disabled — merge = local squash onto
   `lakehouse-dev` with the `(#NN)` title convention, after the gates.
+- **A verdict outlives a rebase that changes no patch (amended 2026-12-06,
+  by the owner's decision).** A verdict is given to a change, not to a
+  commit hash. When a reviewed branch is rebased and
+  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` shows every
+  patch `=` and lists no changed line, the verdict carries to the rebased
+  head: no review is requested again. **CI does not carry.** `datalake-ci`
+  must be green on the rebased head, because that is the first tree holding
+  the change and the new base together, and a clean apply proves only that
+  the hunks do not overlap: one change can alter a default, a function's
+  signature or a spec passage that another change relies on without touching
+  the same lines (on 2026-12-06 three merges landed under one branch in an
+  afternoon, and one of them changed two settings' defaults). A rebase that
+  alters a patch, a conflict resolved by hand included (`!` in
+  `range-diff`), gets a review of the altered hunks before it merges.
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ## 6. Secrets & data
