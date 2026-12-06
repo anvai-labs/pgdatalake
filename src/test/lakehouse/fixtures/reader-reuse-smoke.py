@@ -20,7 +20,7 @@ GET of bytes an earlier statement stored, answered 304, and the walk is
 otherwise the on arm's. `--arm default` sets none of the three reuse
 settings and asserts the same shape as `on`: `statement` and `on` are the
 defaults (spec 23 §9). It first checks that premise where PostgreSQL keeps
-it, in `pg_settings`: both settings at their default from the default
+it, in `pg_settings`: all three settings at their default from the default
 source. Every arm but `paired` then takes the way back (w13): after setting
 the two settings of §9 off, `RESET` and `SET ... = DEFAULT` must leave the
 defaults in force in the core as well as in the settings, and so must the
@@ -98,6 +98,14 @@ DEFAULTS = {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "o
 SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
                  "ANY(ARRAY['lakehouse.reuse_scope', 'lakehouse.skip_file_head']) "
                  "ORDER BY name;")
+# The premise of the `default` arm alone: it sets none of the three reuse
+# settings, so none may come from a role, a database or the configuration
+# file. The way back (w13) leaves `lakehouse.reuse_metadata` as its arm set
+# it, so it keeps the two of DEFAULTS.
+ARM_DEFAULTS = dict(DEFAULTS, **{"lakehouse.reuse_metadata": "off"})
+ARM_SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
+                     "ANY(ARRAY[" + ", ".join(f"'{name}'" for name in sorted(ARM_DEFAULTS)) +
+                     "]) ORDER BY name;")
 RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_reset();"
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
@@ -632,12 +640,26 @@ def warm(backend, origin, objects, store, statement, arm):
     return first
 
 
+def check_arm_premise(backend):
+    """The `default` arm's premise, checked before anything runs: all three
+    reuse settings at their default, and the default is where they got it
+    (`pg_settings`' `source`). The arm's shape cannot tell a probe from a
+    whole fetch, so this is the only place a role's, a database's or the
+    configuration file's `lakehouse.reuse_metadata` is caught. Returns what
+    `pg_settings` showed."""
+    rows = backend.must(ARM_SETTINGS_ROWS).splitlines()
+    seen = dict((name, (setting, source)) for name, setting, source in
+                (row.split("|") for row in rows))
+    assert seen == {name: (value, "default") for name, value in ARM_DEFAULTS.items()}, (
+        "the reuse settings are not at their defaults from the default source", seen)
+    return rows
 
 
 def check_defaults(backend):
-    """Both reuse settings are at their default, and the default is where they
-    got it (`pg_settings`' `source`): the premise of the `default` arm, and of
-    every way back to the defaults. Returns what `pg_settings` showed."""
+    """The two settings of spec 23 §9 are at their default, and the default is
+    where they got it (`pg_settings`' `source`): the premise of every way
+    back to the defaults, in whichever arm it runs. Returns what `pg_settings`
+    showed."""
     rows = backend.must(SETTINGS_ROWS).splitlines()
     seen = dict((name, (setting, source)) for name, setting, source in
                 (row.split("|") for row in rows))
@@ -667,6 +689,11 @@ def run_workload(backend, origin, objects, store, name, relation, function, arm,
             assert sum(sample["requests"][kind] for kind in VALIDATE.values()) == \
                 walks * (2 + manifests), sample["requests"]
             assert sum(sample["requests"][kind] for kind in METADATA) == 0, sample["requests"]
+    else:
+        # no stored object is asked about: every metadata read is a whole fetch
+        for sample in runs:
+            assert sum(sample["requests"][kind] for kind in VALIDATE.values()) == 0, (
+                arm, sample["requests"])
     found = report(name, relation, runs)
     found["first_statement"] = first["requests"] if first else None
     return found
@@ -685,12 +712,14 @@ def run_paired(backend, origin, objects, store, name, relation, function, pairs)
         order = PAIRED if pair % 2 == 0 else PAIRED[::-1]
         for arm in order:
             # each setting under test: this arm's value, set explicitly
-            # (the off arm sets all three off)
             set_arm(backend, arm)
             sample = measure_in(backend, origin, objects, store, statement, arm)
             assert sample["output"] == str(value), (name, arm, sample["output"], value)
             check(sample, scans=scans, walks=shared_walks if reuses(arm) else scans,
                   manifests=manifests, files=files, skip_head=reuses(arm))
+            if arm != VALIDATES:
+                assert sum(sample["requests"][kind] for kind in VALIDATE.values()) == 0, (
+                    arm, sample["requests"])
             runs[arm].append(sample)
     found = {arm: report(f"{name}/{arm}", relation, samples) for arm, samples in runs.items()}
     for arm in PAIRED:
@@ -1507,15 +1536,16 @@ def main():
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
                 create_objects(backend, endpoint, tag, settings)
-                # The default arm sets neither reuse setting, and nothing else
-                # may have: its premise is checked before anything runs.
-                if arm == "default":
-                    check_defaults(backend)
+                # The default arm sets none of the three reuse settings, and
+                # nothing else may have: its premise is checked before
+                # anything runs.
+                premise = check_arm_premise(backend) if arm == "default" else None
                 receipt = {
                     "environment": environment(backend),
                     "arm": args.arm,
                     "settings": settings,
                     "settings_sources": backend.must(SETTINGS_ROWS).splitlines(),
+                    "default_arm_premise": premise,
                     "latency_ms": args.latency_ms,
                     "samples": args.samples,
                     "pairs": args.pairs if paired else 0,

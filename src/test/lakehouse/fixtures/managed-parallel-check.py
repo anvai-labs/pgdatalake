@@ -316,7 +316,11 @@ def exercise(db, directory):
         assert sql(db, SERIAL + SCAN) == serial
         assert sql(db, SERIAL + scope_join) == str(total)
         assert sql(db, PARALLEL + SCAN) == serial
+        n_before = len(calls)
         assert sql(db, PARALLEL + scope_join) == str(total)
+        one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
+        assert len(one_load) == 1, ("one leader loadTable for two scans of one table "
+                                    "under the defaults", one_load)
         scope_off = "SET lakehouse.reuse_scope = off; "
         n_before = len(calls)
         assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
