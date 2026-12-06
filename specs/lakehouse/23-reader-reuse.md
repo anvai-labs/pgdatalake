@@ -616,10 +616,7 @@ against a model of the store (a held object is probed, an unheld one
 fetched whole, an unqualified one fetched whole and never probed, the cap
 applied as the store applies it):
 
-- `w14_the_store_without_the_block_cache`: with `lakehouse.cache_enabled`
-  off a statement's three scans of one table make seven probes and with it
-  on three, the rows and the catalog walk the same.
-- `w13_the_byte_cap_reaches_the_store`: `lakehouse.reuse_max_bytes` set to
+- `w14_the_byte_cap_reaches_the_store`: `lakehouse.reuse_max_bytes` set to
   0 makes the next statement three whole fetches and no probe; `RESET`
   makes the statement after the next probe again; the same setting inside
   a transaction acts at once, and its `ROLLBACK` restores the cap; and a
@@ -627,8 +624,14 @@ applied as the store applies it):
   objects holds those two alone: under it every statement is three whole
   fetches, and the first statement after the cap is raised asks about the
   two and fetches `metadata.json`.
+- `w15_the_store_without_the_block_cache`: with `lakehouse.cache_enabled`
+  off a statement's three scans of one table make seven probes and with it
+  on three, the rows and the catalog walk the same.
 - `w12_the_validators_contract`: the scripted provider, with an object
   replaced in place, refused, gone, and answered with a full body.
+- `w13_way_back` (§9), in the `validate` arm as well: with validation on,
+  every way back to the defaults leaves a statement whose metadata reads
+  are probes and whose shape is the defaults'.
 
 **Parallel plans.** Observed (2026-12-06) on both faces with
 `lakehouse.reuse_metadata = validate` and the store warm: on the

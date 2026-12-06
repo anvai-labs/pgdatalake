@@ -1466,9 +1466,9 @@ def run_probes(backend, origin, objects, tag, samples, arm, store):
     if arm != "paired":
         found.update(probe_way_back(backend, origin, objects, f"{tag}_fdw_small", arm, store))
     if arm == VALIDATES:
-        found["w14_the_store_without_the_block_cache"] = probe_cache_off(
+        found["w15_the_store_without_the_block_cache"] = probe_cache_off(
             backend, origin, objects, f"{tag}_fdw_small", store)
-        found["w13_the_byte_cap_reaches_the_store"] = probe_byte_cap(
+        found["w14_the_byte_cap_reaches_the_store"] = probe_byte_cap(
             backend, origin, objects, f"{tag}_fdw_small", tag, store)
         found["w12_the_validators_contract"] = probe_validation(
             backend, origin, objects, f"{tag}_fdw_small", tag, store)
