@@ -21,12 +21,12 @@ share of the requests, and so is the saving.
     python3 reader-reuse-many-files.py --receipt out.json --pairs 7 --latency-ms 10
 
 The table is read on both faces, a foreign table and an attached managed
-table, in one backend. The `off` arm sets both reuse settings off; the
-`default` arm sets neither, returns to the defaults first, and checks, as
-the smoke does, that all three come from the default source at the start,
-and the two it returns to before each sample. Without `--pairs`
-each arm runs once for each statement on each face; with it the two alternate,
-`pairs` times, and the receipt records every sample.
+table, in one backend. The `off` arm sets all three reuse settings off;
+the `default` arm sets none. Before anything runs, and again before each
+of its own samples, the drill checks, as the smoke does, that all three are
+at their default from the default source; neither arm sends a probe.
+Without `--pairs` each arm runs once for each statement on each face; with
+it the two alternate, `pairs` times, and the receipt records every sample.
 """
 
 import argparse
@@ -57,7 +57,8 @@ STATEMENTS = {
     "two_scans": Statement("SELECT count(*) FROM {t} a JOIN {t} b ON a.id = b.id", ROWS, 2, 1),
 }
 ARMS = ("off", "default")
-RESET = "RESET lakehouse.reuse_scope; RESET lakehouse.skip_file_head;"
+RESET = ("RESET lakehouse.reuse_scope; RESET lakehouse.skip_file_head; "
+         "RESET lakehouse.reuse_metadata;")
 
 
 def build_world(tag, scratch, latency):
@@ -90,17 +91,19 @@ def drop_table(backend, tag):
 
 def sample(backend, origin, objects, relation, arm, statement):
     """One statement on `relation` under `arm`, checked against the shape the
-    arm is specified to produce: with both settings off every scan walks and
-    sends a HEAD per file; under the defaults the scans share one walk and no
-    open sends a HEAD."""
+    arm is specified to produce: with all three settings off every scan walks
+    and sends a HEAD per file; under the defaults the scans share one walk
+    and no open sends a HEAD. Neither arm sends a probe."""
     if arm == "default":
         backend.must(RESET)
-        rows = smoke.check_defaults(backend)
+        rows = smoke.check_arm_premise(backend)
     else:
         smoke.set_arm(backend, arm)
-        rows = backend.must(smoke.SETTINGS_ROWS).splitlines()
+        rows = backend.must(smoke.ARM_SETTINGS_ROWS).splitlines()
     taken = smoke.measure(backend, origin, objects, statement.text.format(t=relation))
     assert taken["output"] == str(statement.value), (arm, relation, taken["output"])
+    assert sum(taken["requests"][kind] for kind in smoke.VALIDATE.values()) == 0, (
+        arm, taken["requests"])
     shared = smoke.reuses(arm)
     smoke.check(taken, scans=statement.scans,
                 walks=statement.walks if shared else statement.scans,
