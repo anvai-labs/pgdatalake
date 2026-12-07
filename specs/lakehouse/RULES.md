@@ -20,8 +20,9 @@ Binding rules for all work in this repository.
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
   (e.g. `feature/m1-rest-catalog`). Rebase onto `lakehouse-dev` before merge;
   land it through a pull request, squash-merged (§1a).
-  *(Superseded 2026-11-21: the merge was `--no-ff`, so integration commits
-  were visible; pull requests are now the only way in, §1a.)*
+  *(Superseded 2026-11-21, corrected 2026-12-06: the merge was `--no-ff`,
+  so integration commits were visible; pull requests are now the only way
+  in, §1a.)*
 - Tags of upstream releases: keep `REL_19_RC2` etc. as fetched from upstream —
   never re-tag.
 
@@ -61,7 +62,8 @@ gitGraph
 
 **GitHub enforcement (2026-11-21; state re-read on 2026-12-06):** branch
 protection is set via the API on `lakehouse-dev` and `main`: direct pushes
-are REJECTED and all landings go through PRs. The **squash merge** is the
+are REJECTED (the setting does not bind the repository admin; this rule
+does) and all landings go through PRs. The **squash merge** is the
 only one allowed (`allow_merge_commit: false`,
 `allow_rebase_merge: false`; the rebase merge was allowed when this was
 first written). 0 required approvals (single-dev repo — the PR is the audit
@@ -162,34 +164,43 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   until both gates hold.** The author does not review their own diff;
   review context must not include the author's reasoning. Merge
   mechanics: a pull request into `lakehouse-dev`, squash-merged with the
-  `(#NN)` title convention once both gates hold (§1a). *(Superseded
-  2026-11-21: an earlier text said the repository had pull requests
-  disabled and merged by a local squash.)*
+  `(#NN)` title convention once both gates hold (§1a). *(Corrected
+  2026-12-06: a text of 2026-11-23 said the repository had pull requests
+  disabled and merged by a local squash; neither had been so since
+  2026-11-21, §1a.)*
 - **A CLEAN verdict outlives a rebase that changes no patch (amended
   2026-12-06, by the owner's decision: a rebase that changes nothing gives
-  a reviewer nothing to exercise).** A verdict is given to a change, not
-  to a commit hash. When the head a CLEAN verdict named is no longer the
-  branch's head, compare the two before the merge. With `<old-base>` and
-  `<new-base>` the `lakehouse-dev` commits the two heads sit on,
-  `<old-head>` the head the latest CLEAN verdict named and `<new-head>`
-  the branch's head, `git merge-tree --write-tree --merge-base=<old-base>
-  <new-base> <old-head>` must report no conflict and name `<new-head>`'s
-  tree (git 2.40 or later). The new head is then exactly what git makes of
-  the reviewed change on the new base, and the verdict carries. Anything
-  else gets a review, under this gate, of what differs;
-  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` shows
-  it. When a reviewed patch is gone and nothing stands in its place, that
-  review covers the whole diff the merge will produce. A NOT CLEAN verdict
-  never carries: its findings stay open, and once they are addressed the
-  gate above applies again in full. **CI does not carry.** Every
-  `datalake-ci` run on the new head (the `pull_request` run, or a dispatch
-  when there is no PR) must be green, because that is the first tree
-  holding the change and the new base together, and that git could apply
-  the change says only that no two edits met: one change can alter a
-  default, a function's signature or a spec passage that another change
-  relies on without touching the same lines (on 2026-12-06 two merges,
-  #169 and #184, each changed the defaults of two settings under branches
-  that were open on the same base).
+  a reviewer nothing to exercise; a `git range-diff` test of that day gave
+  way to the tree test below).** A verdict is given to a change, not to a
+  commit hash. Before the merge, take `<old-head>` as the head the latest
+  CLEAN verdict named and `<new-head>` as the branch's head. When
+  `<old-head>` is still the branch's head and only the base has moved,
+  rebase first, so that the `pull_request` run tests the tree that lands.
+  Let `<old-base>` be the output of
+  `git merge-base origin/lakehouse-dev <old-head>` and `<new-base>` that
+  of `git merge-base origin/lakehouse-dev <new-head>`, each different from
+  its head. `git merge-tree --write-tree --merge-base=<old-base>
+  <new-base> <old-head>` (git 2.40 or later) must exit 0, and the first
+  line of its output must equal `git rev-parse <new-head>^{tree}`. The
+  new head is then exactly what git makes of the reviewed change on the
+  new base, and the verdict carries. Anything else gets a review, under
+  this gate, of what differs: `git diff <the tree that command printed>
+  <new-head>` shows it (read past the conflict markers when it exited
+  1), and `git range-diff <old-base>..<old-head> <new-base>..<new-head>`
+  pairs the patches, though it cannot see inside a binary file. When a
+  reviewed patch is gone and nothing stands in its place, that review
+  covers the whole diff the merge will produce. A NOT CLEAN verdict never
+  carries: its findings stay open, and once they are addressed the gate
+  above applies again in full. **CI does not carry.** `datalake-ci` must
+  be green on the new head (the `pull_request` run, or a dispatch when
+  there is no PR; on a docs-only head the docs sentinel is its test),
+  because that is the first tree holding the change and the new base
+  together, and that git could apply the change says only that no two
+  edits met: one change can alter a default, a function's signature or a
+  spec passage that another change relies on without touching the same
+  lines (on 2026-12-06 two merges, #169 and #184, each changed the
+  defaults of two settings under branches that were open on the same
+  base).
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ## 6. Secrets & data
