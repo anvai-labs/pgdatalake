@@ -100,7 +100,8 @@ SET lakehouse.reuse_max_bytes = -1;
 RESET lakehouse.reuse_max_bytes;
 SHOW lakehouse.reuse_max_bytes;
 
--- Default qualification guard (12-cell matrix, 2026-12-07): budgeted is the
--- measured dominant mode (-54% GETs/API cost vs auto, -35% median wall; off is
--- strictly dominated at +121% latency). Flipped by #169; this pins it.
+-- Default qualification guard (12-cell matrix, 2026-12-07; receipts at
+-- modules/fixtures/flag-matrix-receipts.json): budgeted is the measured
+-- dominant mode (-54% GETs/API cost vs auto, -35% median wall; the off family
+-- is strictly dominated at +107..+121% latency). Flipped by #169; this pins it.
 SHOW lakehouse.read_window_growth;
