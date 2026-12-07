@@ -223,6 +223,11 @@ jobs:
           # staged read = published base + unpublished delta (#149); needs the
           # publisher OFF (drives publish_staged by hand) — this server has it off
           sh src/test/lakehouse/fixtures/staged-read-check.sh
+          # the batch fast path keeps a timestamp inside PostgreSQL's range
+          # and rounds it like timestamp_in does, on the PostgreSQL-epoch
+          # value (#186): lower-precision columns over files written at full
+          # precision; PostgreSQL's own cast is the oracle
+          python3 src/test/lakehouse/fixtures/timestamp-fast-path-check.py
           # legacy publish protocol (spec 15 §4.3.1, #150): lost reply, a
           # growing set, the no-Conflict window, two ledgers on one remote
           # table, and a publish below extension 1.32 — each must commit no

@@ -28,6 +28,54 @@ enum
 	LAKE_PG_DATE_MIN_DAYS = -2451545
 };
 
+/*
+ * An Iceberg timestamp value (microseconds since 1970-01-01) in
+ * PostgreSQL's epoch and range: false when the shift overflows (the top of
+ * PostgreSQL's range does not fit in the file's epoch), when the value is
+ * the not-finite sentinel -- in the file, or landed on after the shift --
+ * or when it is outside what timestamp_in accepts. #186: the fast path used
+ * to check only the shift's overflow, so a value that shifted onto DT_NOBEGIN
+ * read back as -infinity, and anything below PostgreSQL's lower bound reached
+ * the executor where the text path errors. (The range cannot be tested before
+ * the shift: END_TIMESTAMP + epoch does not fit in int64.) Pure, so the
+ * contract check pins it.
+ */
+bool
+lakehouse_timestamp_to_pg(int64 v, int64 *pg_us)
+{
+	if (__builtin_sub_overflow(v,
+							   (int64) LAKE_PG_EPOCH_DAYS * USECS_PER_DAY,
+							   pg_us))
+		return false;
+	return IS_VALID_TIMESTAMP(*pg_us);
+}
+
+/*
+ * AdjustTimestampForTypmod on a finite, range-checked PostgreSQL-epoch
+ * value: the same tables and the same sign split ON THE POSTGRESQL VALUE.
+ * The epoch matters: a half second between 1970 and 2000 is positive in the
+ * file's epoch and negative in PostgreSQL's, and PostgreSQL rounds away
+ * from zero -- rounding the file value instead (as this path once did)
+ * disagreed with timestamp_in by one unit on every exact half of that
+ * window. typmod -1 and 6 are exact: no rounding. Pure.
+ */
+int64
+lakehouse_timestamp_round_typmod(int64 t, int32 typmod)
+{
+	static const int64 scales[6] = {
+		1000000, 100000, 10000, 1000, 100, 10
+	};
+	static const int64 offsets[6] = {
+		500000, 50000, 5000, 500, 50, 5
+	};
+
+	if (typmod < 0 || typmod >= 6)
+		return t;
+	if (t >= 0)
+		return ((t + offsets[typmod]) / scales[typmod]) * scales[typmod];
+	return -((((-t) + offsets[typmod]) / scales[typmod]) * scales[typmod]);
+}
+
 int
 lakehouse_next_nonempty_batch(RowsHandle *rows, PgDatalakeRowBatch *batch,
 							  char *err, size_t err_len)
@@ -175,44 +223,33 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 
 		case LAKE_FAST_TIMESTAMP:
 			{
-				int64		v = ((const int64 *) col->values)[r];
 				int64		out;
 
 				/*
-				 * B2 widening: sub-6 typmod rounds exactly like
-				 * AdjustTimestampForTypmod (integer offsets/scales tables,
-				 * sign-split division) — byte-identical to timestamp_in.
+				 * PostgreSQL's epoch and range first (#186): a value that
+				 * shifts onto DT_NOBEGIN used to pass through as -infinity,
+				 * and anything below PostgreSQL's lower bound reached the
+				 * executor where the text path errors. The range cannot be
+				 * tested before the shift: the top of PostgreSQL's range does
+				 * not fit in the file's epoch.
 				 */
-
-				/*
-				 * not-finite sentinels must survive unrounded (core guards
-				 * !TIMESTAMP_NOT_FINITE — round-7 item 2)
-				 */
-				if (map->typmod >= 0 && map->typmod < 6 && v != DT_NOBEGIN &&
-					v != DT_NOEND)
-				{
-					static const int64 offsets[6] = {
-						500000, 50000, 5000, 500, 50, 5
-					};
-					static const int64 scales[6] = {
-						1000000, 100000, 10000, 1000, 100, 10
-					};
-
-					if (v >= 0)
-						v = ((v + offsets[map->typmod]) /
-							 scales[map->typmod]) * scales[map->typmod];
-					else
-						v = -(((-v + offsets[map->typmod]) /
-							   scales[map->typmod]) * scales[map->typmod]);
-				}
-
-				if (__builtin_sub_overflow(v,
-										   (int64) LAKE_PG_EPOCH_DAYS * USECS_PER_DAY,
-										   &out))
+				if (!lakehouse_timestamp_to_pg(((const int64 *) col->values)[r],
+											   &out))
 					ereport(ERROR,
 							(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
 							 errmsg("lakehouse: timestamp value out of range for column \"%s\"",
 									attname)));
+
+				/*
+				 * B2 widening: timestamp_in's rounding, on the same value. It
+				 * cannot leave the range: MIN_TIMESTAMP is a multiple of
+				 * every scale (a negative value rounds to or above it), and
+				 * the largest file value is some 294247, far below
+				 * END_TIMESTAMP. PostgreSQL itself does not re-check after
+				 * rounding.
+				 */
+				out = lakehouse_timestamp_round_typmod(out, map->typmod);
+
 				return Int64GetDatum(out);
 			}
 
