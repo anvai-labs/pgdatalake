@@ -189,6 +189,20 @@ consumers.)*
   precision < 6 rounding, numeric widths, float4 double-rounding edge)
   falls back to `pg_datalake_rows_batch_cell_text` + `InputFunctionCall`
   — byte-identical text to the old renderer. Never a misread.
+- The timestamp fast path is `timestamp_in`'s rule on the file's value
+  (#186): the epoch shift with its overflow check, `IS_VALID_TIMESTAMP`
+  (the not-finite sentinels, a value that shifts onto one, and anything
+  outside PostgreSQL's range are refused with `22008`, as the text path
+  refuses them), then `AdjustTimestampForTypmod`'s rounding ON THE
+  POSTGRESQL-EPOCH value — away from zero, so an exact half second before
+  2000 rounds down and one after 2000 rounds up; the rounding cannot leave
+  the range for a value a file can hold. Rounding the file's 1970-epoch
+  value once disagreed by one
+  unit on every exact half of 1970..2000, and a value that shifted onto
+  `DT_NOBEGIN` once read back as `-infinity`. `batch-pull-check.c` pins the
+  two pure steps; `timestamp-fast-path-check.py` reads lower-precision
+  columns over files written at full precision, against PostgreSQL's own
+  cast.
 - **Row identity law:** `live_idx` is batch-LOCAL (a buffer index); the
   tombstone/TID identity is `start_abs + live_idx[k]` (position deletes
   are file-scoped, doc 07). Conflating the two silently retargeted

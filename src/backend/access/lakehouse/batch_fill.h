@@ -75,4 +75,13 @@ extern Datum lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 									   const PgDatalakeBatchColumn *col,
 									   uint32 r, const char *attname);
 
+/*
+ * The timestamp fast path's two pure steps (#186), so the contract check can
+ * pin them: an Iceberg timestamp micros value to PostgreSQL's epoch and
+ * range (false when outside), and timestamp_in's typmod rounding on a
+ * range-checked PostgreSQL-epoch value.
+ */
+extern bool lakehouse_timestamp_to_pg(int64 v, int64 *pg_us);
+extern int64 lakehouse_timestamp_round_typmod(int64 t, int32 typmod);
+
 #endif							/* LAKEHOUSE_BATCH_FILL_H */
