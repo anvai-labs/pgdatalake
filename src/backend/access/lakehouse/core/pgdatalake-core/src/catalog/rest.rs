@@ -295,6 +295,15 @@ pub enum RestError {
     Conflict(String),
     CommitStateUnknown(String),
     Decode(String),
+    /// Spec 15 §4.3.1 rule 3: the freshly loaded base already carries this
+    /// operation (both marker keys) as `snapshot_id` — an earlier attempt of
+    /// the same set landed. Not an error condition; `commit_with_retry`
+    /// returns it so the caller finalizes instead of committing again.
+    AlreadyCommitted(i64),
+    /// Spec 15 §4.3.1 rule 3: the base carries some of this set's segment ids
+    /// under another operation — a concurrent publisher covered part of the
+    /// set. The caller restarts at rule 1 with a fresh selection.
+    SegmentOverlap(i64),
 }
 
 impl std::fmt::Display for RestError {
@@ -303,6 +312,18 @@ impl std::fmt::Display for RestError {
             RestError::Http(m) => write!(f, "REST catalog HTTP error: {m}"),
             RestError::NotFound(m) => write!(f, "REST catalog object not found: {m}"),
             RestError::Denied(m) => write!(f, "REST catalog access denied: {m}"),
+            RestError::AlreadyCommitted(id) => {
+                write!(
+                    f,
+                    "REST catalog already carries this operation as snapshot {id}"
+                )
+            }
+            RestError::SegmentOverlap(id) => {
+                write!(
+                    f,
+                    "REST catalog snapshot {id} already carries some of this publication's segments"
+                )
+            }
             RestError::Conflict(m) => {
                 write!(f, "REST catalog commit conflict (stale base): {m}")
             }

@@ -83,6 +83,29 @@ pub struct CatalogClient {
     statement_key: Option<[u8; 32]>,
 }
 
+/// Commit knobs for [`CatalogClient::commit_append_marked`]: the bounded
+/// re-plan budget and, for a legacy publish, the operation marker (spec 15
+/// §4.3.1).
+#[derive(Clone, Copy, Debug)]
+pub struct MarkedCommit<'a> {
+    pub retries: u32,
+    pub marker: Option<&'a crate::catalog::publication::LegacyMarker>,
+}
+
+/// How a marked append ended (spec 15 §4.3.1). `AlreadyCommitted` and
+/// `Overlap` are only produced when a marker was supplied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppendOutcome {
+    /// A new snapshot `snapshot_id` was committed; metadata at the location.
+    Committed(String, i64),
+    /// The base already carried this exact operation as `snapshot_id`; nothing
+    /// was committed. Finalize against it.
+    AlreadyCommitted(i64),
+    /// The base carried some of this set's segments as `snapshot_id` under
+    /// another operation; restart with a fresh selection.
+    Overlap(i64),
+}
+
 impl CatalogClient {
     pub fn new(
         endpoint: &str,
@@ -352,10 +375,104 @@ impl CatalogClient {
         deleted: &[crate::snapshot_write::DeletedDataFile],
         retries: u32,
     ) -> Result<(String, i64), crate::storage::StorageError> {
+        match self.commit_append_marked(
+            st,
+            namespace,
+            table,
+            new_files,
+            deleted,
+            MarkedCommit {
+                retries,
+                marker: None,
+            },
+        )? {
+            AppendOutcome::Committed(loc, snap) => Ok((loc, snap)),
+            AppendOutcome::AlreadyCommitted(_) | AppendOutcome::Overlap(_) => {
+                Err(crate::storage::StorageError::Config(
+                    "unmarked append reported an operation outcome".into(),
+                ))
+            }
+        }
+    }
+
+    /// Spec 15 §4.3.1 rule 1: the requested segments already carried by
+    /// snapshots in `main`'s ancestry that were published from `ledger_id`
+    /// (oldest carrier of that ledger wins), from one table load. Empty when
+    /// none were: carriers of other ledgers are never ours.
+    pub fn published_segments(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        seg_ids: &[i64],
+        ledger_id: &str,
+    ) -> Result<std::collections::BTreeMap<i64, i64>, crate::storage::StorageError> {
+        let md = self.resolve_metadata(st, namespace, table)?;
+        Ok(crate::catalog::publication::published_segments(
+            &md, seg_ids, ledger_id,
+        ))
+    }
+
+    /// Spec 15 §4.3.1 rule 4: exactly one carrier of the marker in `main`'s
+    /// ancestry; returns its snapshot id.
+    pub fn verify_marker(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        marker: &crate::catalog::publication::LegacyMarker,
+    ) -> Result<i64, crate::storage::StorageError> {
+        let md = self.resolve_metadata(st, namespace, table)?;
+        crate::catalog::publication::verify_marker(&md, marker)
+            .map_err(|e| crate::storage::StorageError::Config(e.to_string()))
+    }
+
+    /// One table load with the metadata.json fallback, as the commit's own
+    /// closure resolves it.
+    fn resolve_metadata(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+    ) -> Result<crate::catalog::metadata::TableMetadata, crate::storage::StorageError> {
+        use crate::catalog::rest::RestError;
+        let map = |e: RestError| match e {
+            RestError::Conflict(m) => crate::storage::StorageError::Conflict(m),
+            RestError::CommitStateUnknown(m) => crate::storage::StorageError::CommitStateUnknown(m),
+            other => crate::storage::StorageError::Config(other.to_string()),
+        };
+        let lt = self.rest.load_table(namespace, table).map_err(map)?;
+        if let Some(m) = lt.metadata.as_ref() {
+            return Ok(m.clone());
+        }
+        let (mio, mkey) = crate::scan::open_for(&lt.metadata_location, Some(&st.s3))
+            .map_err(|e| RestError::Http(e.to_string()))
+            .map_err(map)?;
+        crate::storage::fetch_metadata(&mio, &mkey)
+            .map_err(|e| RestError::Http(e.to_string()))
+            .map_err(map)
+    }
+
+    /// `commit_append` with an operation marker (spec 15 §4.3.1): the
+    /// snapshot summary carries the marker, and EVERY attempt inspects the
+    /// freshly loaded base its assertion is derived from — the first
+    /// included — so an earlier attempt of the same set that landed between
+    /// this publisher's rule-1 lookup and this load is found before a second
+    /// copy can commit on top of it.
+    pub fn commit_append_marked(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        new_files: &[crate::snapshot_write::NewDataFile],
+        deleted: &[crate::snapshot_write::DeletedDataFile],
+        commit: MarkedCommit<'_>,
+    ) -> Result<AppendOutcome, crate::storage::StorageError> {
         use crate::catalog::commit::{TableRequirement, TableUpdate};
         use crate::catalog::rest::RestError;
         use crate::storage::StorageError;
 
+        let MarkedCommit { retries, marker } = commit;
         let loc = crate::storage::parse_location(&st.location)?;
         let io = crate::storage::StorageIo::open(&loc, Some(&st.s3))?;
 
@@ -385,6 +502,14 @@ impl CatalogClient {
                             })?;
                         &md_owned
                     };
+                    // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
+                    // its assertion is derived from — the first included. A
+                    // lost-reply attempt can land between this publisher's
+                    // rule-1 lookup and this load without any Conflict; the
+                    // base check is what finds it.
+                    if let Some(marker) = marker {
+                        crate::catalog::publication::check_marker_on_base(md, marker)?;
+                    }
                     let base_seq = md.last_sequence_number;
                     let parent = md.current_snapshot_id;
                     if !deleted.is_empty()
@@ -454,7 +579,7 @@ impl CatalogClient {
                         ((ms << 20) | ((u >> 44) as i64 & 0xF_FFFF)) & i64::MAX
                     };
 
-                    let written = crate::snapshot_write::write_snapshot(
+                    let mut written = crate::snapshot_write::write_snapshot(
                         &io,
                         &st.location,
                         new_files,
@@ -472,6 +597,9 @@ impl CatalogClient {
                         },
                     )
                     .map_err(|e| RestError::Http(e.to_string()))?;
+                    if let Some(marker) = marker {
+                        marker.stamp(&mut written.snapshot);
+                    }
                     last_generated_snapshot_id = snapshot_id;
 
                     let updates = vec![
@@ -505,13 +633,25 @@ impl CatalogClient {
                 },
                 if deleted.is_empty() { retries } else { 0 },
                 std::time::Duration::from_millis(50),
-            )
-            .map_err(|e| match e {
-                RestError::Conflict(m) => StorageError::Conflict(m),
-                RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
-                other => StorageError::Config(other.to_string()),
-            })?;
-        Ok((resp.metadata_location, last_generated_snapshot_id))
+            );
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(RestError::AlreadyCommitted(id)) => {
+                return Ok(AppendOutcome::AlreadyCommitted(id));
+            }
+            Err(RestError::SegmentOverlap(id)) => return Ok(AppendOutcome::Overlap(id)),
+            Err(e) => {
+                return Err(match e {
+                    RestError::Conflict(m) => StorageError::Conflict(m),
+                    RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
+                    other => StorageError::Config(other.to_string()),
+                });
+            }
+        };
+        Ok(AppendOutcome::Committed(
+            resp.metadata_location,
+            last_generated_snapshot_id,
+        ))
     }
 
     /// Create the remote Iceberg table (managed CREATE, slice 27c):
@@ -1260,5 +1400,432 @@ mod tests {
     fn overwrite_does_not_resubmit_on_catalog_cas_conflict() {
         // The base still matches during planning. The conflict occurs at POST.
         check_rejected_overwrite(42, 1);
+    }
+
+    // ---------------------------------------------------------------- §4.3.1
+    /// A metadata file whose `main` (here: the current snapshot) carries a
+    /// second snapshot with `carrier_summary` on top of the fixture's base.
+    fn marker_metadata_file(
+        dir: &std::path::Path,
+        location: &str,
+        carrier_summary: &serde_json::Value,
+    ) -> String {
+        let metadata_json = format!(
+            r#"{{
+                "format-version": 2,
+                "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
+                "location": "{location}",
+                "last-sequence-number": 2,
+                "schemas": [{{"type": "struct", "schema-id": 0, "fields": [
+                    {{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
+                "current-schema-id": 0,
+                "snapshots": [
+                    {{"snapshot-id": 42, "timestamp-ms": 1712345678000,
+                      "manifest-list": "{location}/metadata/snap.avro",
+                      "summary": {{"operation": "append"}}}},
+                    {{"snapshot-id": 43, "timestamp-ms": 1712345679000,
+                      "parent-snapshot-id": 42,
+                      "manifest-list": "{location}/metadata/snap43.avro",
+                      "summary": {carrier_summary}}}
+                ],
+                "current-snapshot-id": 43
+            }}"#
+        );
+        let md_file = dir.join("metadata").join("00001-abc.metadata.json");
+        std::fs::write(&md_file, metadata_json).unwrap();
+        // the carrier's manifest list: the base's, so a commit that goes
+        // ahead on top of it can read it
+        std::fs::copy(
+            dir.join("metadata").join("snap.avro"),
+            dir.join("metadata").join("snap43.avro"),
+        )
+        .unwrap();
+        format!("file://{}", md_file.display())
+    }
+
+    fn marker_client(addr: &str) -> CatalogClient {
+        CatalogClient::new(
+            &format!("http://{addr}"),
+            "wh",
+            "",
+            &S3ClientOptions::default(),
+        )
+        .unwrap()
+    }
+
+    /// config → loadTable(open) → loadTable(commit attempt) are answered with
+    /// `md_loc`; returns whether ANY further request (a commit POST) arrived.
+    fn serve_marker_base(
+        server: tiny_http::Server,
+        md_loc: String,
+    ) -> std::thread::JoinHandle<bool> {
+        std::thread::spawn(move || {
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+            let resp_body = format!(r#"{{"metadata-location": "{md_loc}", "config": {{}}}}"#);
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body.clone()));
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body));
+            server
+                .recv_timeout(std::time::Duration::from_millis(750))
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    }
+
+    fn marker_table_open(client: &CatalogClient) -> TableWriteState {
+        client
+            .write_table_open(
+                &["analytics"],
+                "events",
+                &[("id".into(), crate::catalog::metadata::IcebergType::Long)],
+            )
+            .unwrap()
+    }
+
+    /// Spec 15 §4.3.1 rule 2: a marked append stamps the operation id, the
+    /// input digest and the segment ids on the snapshot it commits.
+    #[test]
+    fn marked_append_stamps_the_operation_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, data_path) = overwrite_fixture(dir.path(), true);
+        let md_loc = overwrite_metadata_file(dir.path(), &location);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let handle = std::thread::spawn(move || {
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+            let resp_body = format!(r#"{{"metadata-location": "{md_loc}", "config": {{}}}}"#);
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body.clone()));
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body));
+            let mut req = server.recv().unwrap();
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let next_loc = md_loc.replace("00001-abc", "00002-x");
+            let _ = req.respond(tiny_http::Response::from_string(format!(
+                r#"{{"metadata-location": "{next_loc}", "config": {{}}}}"#
+            )));
+            body
+        });
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let marker = crate::catalog::publication::LegacyMarker::from_digest(
+            [7; 32],
+            vec![2, 1],
+            "ledger-a".into(),
+        );
+        let new_file = crate::snapshot_write::NewDataFile {
+            file_path: data_path.clone(),
+            record_count: 3,
+            file_size_in_bytes: 4096,
+            ..Default::default()
+        };
+        let outcome = client
+            .commit_append_marked(
+                &st,
+                &["analytics"],
+                "events",
+                &[new_file],
+                &[],
+                MarkedCommit {
+                    retries: 1,
+                    marker: Some(&marker),
+                },
+            )
+            .unwrap();
+        let AppendOutcome::Committed(_, snapshot_id) = outcome else {
+            panic!("expected a fresh commit, got {outcome:?}");
+        };
+        let body = handle.join().unwrap();
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let summary = &request["updates"][0]["snapshot"]["summary"];
+        assert_eq!(
+            summary["pgdatalake.operation-id"],
+            marker.operation_id.to_string()
+        );
+        assert_eq!(
+            summary["pgdatalake.input-sha256"],
+            crate::catalog::publication::hex_digest([7; 32])
+        );
+        assert_eq!(summary["pgdatalake.segment-ids"], "1,2");
+        assert_eq!(summary["pgdatalake.ledger-id"], "ledger-a");
+        assert_eq!(
+            request["updates"][0]["snapshot"]["snapshot-id"],
+            snapshot_id
+        );
+    }
+
+    /// Spec 15 §4.3.1 rule 3, the blocker case: the base the assertion would
+    /// be derived from already carries this exact operation — found on the
+    /// FIRST attempt, with no Conflict and no commit POST.
+    #[test]
+    fn marked_append_finds_its_own_carrier_before_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let marker = crate::catalog::publication::LegacyMarker::from_digest(
+            [9; 32],
+            vec![1, 2],
+            "ledger-a".into(),
+        );
+        let digest = crate::catalog::publication::hex_digest([9; 32]);
+        let md_loc = marker_metadata_file(
+            dir.path(),
+            &location,
+            &serde_json::json!({
+                "operation": "append",
+                "pgdatalake.operation-id": marker.operation_id.to_string(),
+                "pgdatalake.input-sha256": digest,
+                "pgdatalake.segment-ids": "1,2",
+                "pgdatalake.ledger-id": "ledger-a",
+            }),
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let server_handle = serve_marker_base(server, md_loc);
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let outcome = client
+            .commit_append_marked(
+                &st,
+                &["analytics"],
+                "events",
+                &[],
+                &[],
+                MarkedCommit {
+                    retries: 1,
+                    marker: Some(&marker),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, AppendOutcome::AlreadyCommitted(43));
+        let saw_post = server_handle.join().unwrap();
+        assert!(
+            !saw_post,
+            "no commit POST may be made once the carrier is found"
+        );
+    }
+
+    /// Rule 3: a concurrent publisher covered part of the set — the base
+    /// carries one of our segment ids under another operation.
+    #[test]
+    fn marked_append_reports_overlap_and_makes_no_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let marker = crate::catalog::publication::LegacyMarker::from_digest(
+            [9; 32],
+            vec![1, 2],
+            "ledger-a".into(),
+        );
+        let md_loc = marker_metadata_file(
+            dir.path(),
+            &location,
+            &serde_json::json!({
+                "operation": "append",
+                "pgdatalake.operation-id": uuid::Uuid::from_u128(77).to_string(),
+                "pgdatalake.input-sha256": crate::catalog::publication::hex_digest([1; 32]),
+                "pgdatalake.segment-ids": "2,9",
+                "pgdatalake.ledger-id": "ledger-a",
+            }),
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let server_handle = serve_marker_base(server, md_loc);
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let outcome = client
+            .commit_append_marked(
+                &st,
+                &["analytics"],
+                "events",
+                &[],
+                &[],
+                MarkedCommit {
+                    retries: 1,
+                    marker: Some(&marker),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, AppendOutcome::Overlap(43));
+        assert!(!server_handle.join().unwrap());
+    }
+
+    /// Rule 3: an operation id match WITHOUT the input digest is unresolved
+    /// — refused, never adopted, never re-committed.
+    #[test]
+    fn marked_append_refuses_an_id_only_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let marker = crate::catalog::publication::LegacyMarker::from_digest(
+            [9; 32],
+            vec![1, 2],
+            "ledger-a".into(),
+        );
+        let md_loc = marker_metadata_file(
+            dir.path(),
+            &location,
+            &serde_json::json!({
+                "operation": "append",
+                "pgdatalake.operation-id": marker.operation_id.to_string(),
+                "pgdatalake.input-sha256": crate::catalog::publication::hex_digest([3; 32]),
+                "pgdatalake.segment-ids": "1,2",
+                "pgdatalake.ledger-id": "ledger-a",
+            }),
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let server_handle = serve_marker_base(server, md_loc);
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let outcome = client.commit_append_marked(
+            &st,
+            &["analytics"],
+            "events",
+            &[],
+            &[],
+            MarkedCommit {
+                retries: 1,
+                marker: Some(&marker),
+            },
+        );
+        let message = outcome
+            .expect_err("an id-only match must be refused")
+            .to_string();
+        assert!(
+            message.contains("without the matching input digest"),
+            "{message}"
+        );
+        assert!(!server_handle.join().unwrap());
+    }
+
+    /// The ledger scopes the marker: another ledger's carrier that lists
+    /// one of OUR segment ids (ids are ledger-local) is not ours — no
+    /// Overlap, no `AlreadyCommitted` — so this ledger commits its own
+    /// snapshot, carrying its own ledger id.
+    #[test]
+    fn another_ledgers_carrier_with_overlapping_ids_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, data_path) = overwrite_fixture(dir.path(), true);
+        let marker = crate::catalog::publication::LegacyMarker::from_digest(
+            [9; 32],
+            vec![1, 2],
+            "ledger-a".into(),
+        );
+        let md_loc = marker_metadata_file(
+            dir.path(),
+            &location,
+            &serde_json::json!({
+                "operation": "append",
+                "pgdatalake.operation-id": marker.operation_id.to_string(),
+                "pgdatalake.input-sha256": crate::catalog::publication::hex_digest([9; 32]),
+                "pgdatalake.segment-ids": "1,2",
+                "pgdatalake.ledger-id": "ledger-b",
+            }),
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let handle = std::thread::spawn(move || {
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+            let resp_body = format!(r#"{{"metadata-location": "{md_loc}", "config": {{}}}}"#);
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body.clone()));
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body));
+            let mut req = server.recv().unwrap(); // the commit POST goes ahead
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let next_loc = md_loc.replace("00001-abc", "00002-x");
+            let _ = req.respond(tiny_http::Response::from_string(format!(
+                r#"{{"metadata-location": "{next_loc}", "config": {{}}}}"#
+            )));
+            body
+        });
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let new_file = crate::snapshot_write::NewDataFile {
+            file_path: data_path.clone(),
+            record_count: 3,
+            file_size_in_bytes: 4096,
+            ..Default::default()
+        };
+        let outcome = client
+            .commit_append_marked(
+                &st,
+                &["analytics"],
+                "events",
+                &[new_file],
+                &[],
+                MarkedCommit {
+                    retries: 1,
+                    marker: Some(&marker),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, AppendOutcome::Committed(_, _)),
+            "{outcome:?}"
+        );
+        let body = handle.join().unwrap();
+        assert!(
+            body.contains(r#""pgdatalake.ledger-id":"ledger-a""#),
+            "{body}"
+        );
+    }
+
+    /// An unmarked append is untouched by the marker machinery: no keys on
+    /// the snapshot, the tuple return, and the plain outcome mapping.
+    #[test]
+    fn unmarked_append_commits_without_marker_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, data_path) = overwrite_fixture(dir.path(), true);
+        let md_loc = overwrite_metadata_file(dir.path(), &location);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let handle = std::thread::spawn(move || {
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+            let resp_body = format!(r#"{{"metadata-location": "{md_loc}", "config": {{}}}}"#);
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body.clone()));
+            let req = server.recv().unwrap();
+            let _ = req.respond(tiny_http::Response::from_string(resp_body));
+            let mut req = server.recv().unwrap();
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let next_loc = md_loc.replace("00001-abc", "00002-x");
+            let _ = req.respond(tiny_http::Response::from_string(format!(
+                r#"{{"metadata-location": "{next_loc}", "config": {{}}}}"#
+            )));
+            body
+        });
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let new_file = crate::snapshot_write::NewDataFile {
+            file_path: data_path.clone(),
+            record_count: 3,
+            file_size_in_bytes: 4096,
+            ..Default::default()
+        };
+        let (new_loc, _snap) = client
+            .commit_append(&st, &["analytics"], "events", &[new_file], &[], 1)
+            .unwrap();
+        assert!(new_loc.contains("00002-x.metadata.json"));
+        let body = handle.join().unwrap();
+        assert!(
+            !body.contains("pgdatalake."),
+            "unmarked commits carry no marker keys: {body}"
+        );
     }
 }
