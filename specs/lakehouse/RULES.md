@@ -19,7 +19,10 @@ Binding rules for all work in this repository.
   `main`).
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
   (e.g. `feature/m1-rest-catalog`). Rebase onto `lakehouse-dev` before merge;
-  merge with `--no-ff` so integration commits are visible.
+  land it through a pull request, squash-merged (§1a).
+  *(Superseded 2026-11-21, corrected 2026-12-06: the merge was `--no-ff`,
+  so integration commits were visible; pull requests are now the only way
+  in, §1a.)*
 - Tags of upstream releases: keep `REL_19_RC2` etc. as fetched from upstream —
   never re-tag.
 
@@ -41,7 +44,7 @@ gitGraph
     commit id: "slice work"
     commit id: "slice work"
     checkout lakehouse-dev
-    merge feature/x tag: "--no-ff + datalake-ci GREEN"
+    merge feature/x tag: "pull request, squash, datalake-ci GREEN"
     checkout main
     merge lakehouse-dev tag: "milestone boundary"
     checkout main
@@ -52,19 +55,23 @@ gitGraph
 |---|---|
 | B1 | `upstream/master` merges ONLY into `main`. Never into feature branches. |
 | B2 | `main` merges into `lakehouse-dev` at milestone boundaries (and for urgent upstream fixes). |
-| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev` (`--no-ff`). **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
+| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
 | B4 | A feature branch lives until its slice lands in `lakehouse-dev`, then it is deleted. Long-lived parallel work streams are forbidden — they are how the CI gap (below) and merge rot happen. |
 | B5 | Promotion = merge, never rebase, across branch tiers. Rebase is only for a feature branch onto `lakehouse-dev` before ITS OWN merge. |
 | B6 | Upstream sync (`git fetch upstream && git merge upstream/master` into `main`) is blocked while `datalake-ci` is red on `lakehouse-dev`. |
 
-**GitHub enforcement (2026-11-21):** branch protection is set via the API
-on `lakehouse-dev` and `main` — direct pushes are REJECTED; all landings go
-through PRs with **squash or rebase (fast-forward-style) merge** allowed and
-merge commits disabled (`allow_merge_commit: false`). 0 required approvals
-(single-dev repo — the PR is the audit trail and the CI trigger, not a review
-gate); force pushes and deletions denied. Docs-only PRs skip CI by path
-filter, so required-status-check enforcement is deliberately OFF until the
-CI strategy gains a docs-only sentinel check (doc 10 §1a).
+**GitHub enforcement (2026-11-21; state re-read on 2026-12-06):** branch
+protection is set via the API on `lakehouse-dev` and `main`: direct pushes
+are REJECTED (the setting does not bind the repository admin; this rule
+does) and all landings go through PRs. The **squash merge** is the
+only one allowed (`allow_merge_commit: false`,
+`allow_rebase_merge: false`; the rebase merge was allowed when this was
+first written). 0 required approvals (single-dev repo — the PR is the audit
+trail and the CI trigger, not a review gate); force pushes and deletions
+denied; `lakehouse-dev` requires a linear history. Required status checks
+are enforced: `build-and-test` and `sentinel` on `lakehouse-dev`,
+`sentinel` on `main`. A docs-only PR skips the build by the path filter,
+and the docs sentinel (doc 10 §1a) is its required check.
 
 **CI validity rule (closes the incident):** the ONLY signal that counts is the
 `datalake-ci` workflow, verified as
@@ -156,30 +163,54 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   code, spec, or doc — rerun the affected verification, and repeat review
   until both gates hold.** The author does not review their own diff;
   review context must not include the author's reasoning. Merge
-  mechanics: the repo has PRs disabled — merge = local squash onto
-  `lakehouse-dev` with the `(#NN)` title convention, after the gates.
+  mechanics: a pull request into `lakehouse-dev`, squash-merged with the
+  `(#NN)` title convention once both gates hold (§1a). *(Corrected
+  2026-12-06: a text of 2026-11-23 said the repository had pull requests
+  disabled and merged by a local squash. §1a's settings date from
+  2026-11-21; every landing since 2026-11-27 has come through a pull
+  request of this repository.)*
 - **A CLEAN verdict outlives a rebase that changes no patch (amended
-  2026-12-06, by the owner's decision).** A verdict is given to a change,
-  not to a commit hash. When a reviewed branch is rebased onto
-  `lakehouse-dev`, run `git range-diff <old-base>..<old-head>
-  <new-base>..<new-head>`, with `<old-head>` the head the CLEAN verdict
-  named, however many rebases have followed. The verdict carries only when
-  both sides list the same number of patches and every pair is marked `=`:
-  no `!`, no `<` (a commit dropped or squashed away) and no `>` (a commit
-  added or split out). A `=` pair prints nothing beneath its line. A `!`
-  whose only differences sit under `## Commit message ##` changes no patch
-  and carries as well. Anything else gets a review, under this gate, of
-  every patch not marked `=`, and the verdict then covers the `=` patches
-  and nothing else. A NOT CLEAN verdict never carries: its findings stay
-  open, and once they are addressed the gate above applies again in full.
-  **CI does not carry.** `datalake-ci` must be green on the rebased head
-  (the `pull_request` run, or a dispatch when there is no PR), because that
-  is the first tree holding the change and the new base together, and a
-  clean apply proves only that git could re-drop the same lines onto the
-  new text: one change can alter a default, a function's signature or a
+  2026-12-06, by the owner's decision: a rebase that changes nothing gives
+  a reviewer nothing to exercise; a `git range-diff` test of that day gave
+  way to the tree test below).** A verdict is given to a change, not to a
+  commit hash. Before the merge, after `git fetch origin`, take
+  `<old-head>` as the head the latest CLEAN verdict named and `<new-head>`
+  as the branch's head. Let `<old-base>` be the output of
+  `git merge-base origin/lakehouse-dev <old-head>` and `<new-base>` that
+  of `git merge-base origin/lakehouse-dev <new-head>`. When `<new-base>`
+  is not `git rev-parse origin/lakehouse-dev`, the tip has moved from
+  under the branch, and the protection does not require an up-to-date
+  branch: rebase first, so that the `pull_request` run tests the tree
+  that lands, then take `<new-head>` and `<new-base>` again. If either
+  base is empty or equals its head, the verdict does not carry.
+  `git merge-tree --write-tree --merge-base=<old-base> <new-base>
+  <old-head>` (git 2.40 or later) must exit 0, and the first line of its
+  output must equal `git rev-parse <new-head>^{tree}`. The new head is
+  then exactly what git makes of the reviewed change on the new base,
+  and the verdict carries. Anything else gets a review, under this gate.
+  When the command exited 0 or 1, that review is of what differs:
+  `git diff <the tree it printed> <new-head>` shows it (read past the
+  conflict markers when it exited 1; a binary file is only named, so
+  read its blobs with `git cat-file -p`), and
+  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` pairs
+  the patches but cannot see inside a binary file either. When the
+  command printed no tree, when the two trees are equal, or when a
+  reviewed patch is gone and nothing stands in its place, that review
+  covers the whole diff the merge will produce, `git diff <new-base>
+  <new-head>`. A NOT CLEAN verdict never carries: its findings stay
+  open, and once they are addressed the gate above applies again in
+  full. **CI does not carry.** `datalake-ci` must be green on the new
+  head: every run GitHub waits for, at least the `pull_request` run (a
+  dispatch when there is no PR). On a docs-only head its `build-and-test`
+  is skipped and the `sentinel` job of `docs-sentinel` is the test, which
+  `gh run list --workflow datalake-ci` does not show. This is needed
+  because that is the first tree holding the change and the new base
+  together, and that git could apply the change says only that no two
+  edits met: one change can alter a default, a function's signature or a
   spec passage that another change relies on without touching the same
-  lines (on 2026-12-06 two merges, #169 and #184, each changed the defaults
-  of two settings under branches that were open on the same base).
+  lines (on 2026-12-06 two merges, #169 and #184, each changed the
+  defaults of two settings under branches that were open on the same
+  base).
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ## 6. Secrets & data
