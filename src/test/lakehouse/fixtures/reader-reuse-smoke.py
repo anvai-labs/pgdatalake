@@ -19,7 +19,8 @@ stored metadata (§6) on top: every metadata read is a one-byte conditional
 GET of bytes an earlier statement stored, answered 304, and the walk is
 otherwise the on arm's. `--arm default` sets none of the three reuse
 settings and asserts the same shape as `on`: `statement` and `on` are the
-defaults (spec 23 §9). It first checks that premise where PostgreSQL keeps
+defaults (spec 23 §9), and the third setting's default changes no shape
+(§6). It first checks that premise where PostgreSQL keeps
 it, in `pg_settings`: all three settings at their default from the default
 source. Every arm but `paired` then takes the way back (w13): after setting
 the two settings of §9 off, `RESET` and `SET ... = DEFAULT` must leave the
@@ -77,10 +78,10 @@ SETTINGS = {
 # request. `off`, `on` and `validate` each set all three explicitly;
 # `default` sets none and must produce the on arm's shape, because
 # `statement`, `on` and `off` are the three defaults (spec 23 §6, §9).
-# `paired` measures the
-# on and validate arms alternately in one backend, so drift affects both
-# equally. The way back (w13) is the one place that sets the two settings of
-# §9 off in the default arm too, only to return to the defaults.
+# `paired` measures the on and validate arms alternately in one backend, so
+# drift affects both equally. The way back (w13) is the one place that sets
+# the two settings of §9 off in the default arm too, only to return to the
+# defaults.
 ARMS = {
     "off": {"lakehouse.reuse_scope": "off", "lakehouse.skip_file_head": "off",
             "lakehouse.reuse_metadata": "off"},
@@ -1473,8 +1474,8 @@ def probe_way_back(backend, origin, objects, relation, arm, store):
 def run_probes(backend, origin, objects, tag, samples, arm, store):
     """The probes run with the settings on, set explicitly, so that they can
     catch reuse, a HEAD and an unvalidated read; in the validate arm they
-    run with validation too. The default arm sets neither and must see the
-    same shape as on."""
+    run with validation too. The default arm sets none of the three and must
+    see the same shape as on."""
     # the settings the probes run under: on, or validate in that arm; the
     # default arm sets nothing and is held to the on shape
     probe_arm = "default" if arm == "default" else VALIDATES if arm == VALIDATES else "on"

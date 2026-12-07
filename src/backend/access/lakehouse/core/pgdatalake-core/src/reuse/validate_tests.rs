@@ -682,8 +682,9 @@ fn a_probe_answered_with_another_range_is_unqualified() {
 
 /// A 206 that names the byte the probe asked for but carries another body
 /// is not the validator's answer either: nothing is read behind `If-Match`,
-/// a plain fetch follows, and the object is unqualified from there on (spec
-/// 23 §6, which also says such a probe is not a ranged read).
+/// a plain fetch of that object follows, the probe is not a ranged read in
+/// `origin_stats()`, and the object is unqualified from there on (spec 23
+/// §6).
 #[test]
 fn a_206_with_another_body_than_the_byte_it_asked_for_is_unqualified() {
     let origin = Origin::start(test_origin::table_objects(), METADATA);
@@ -695,18 +696,53 @@ fn a_206_with_another_body_than_the_byte_it_asked_for_is_unqualified() {
     origin.script(&path, Answer::Partial(content_range, vec![0; 2]));
 
     store::begin_capture();
+    crate::storage::begin_origin_capture();
     let mark = origin.mark();
     assert_eq!(scan(&origin).1, 1);
     let served = origin.since(mark);
+    let counted = crate::storage::end_origin_capture();
     assert_eq!(probes(&served).last().unwrap().status, 206);
     // not a replaced object: nothing is read behind `If-Match`
     assert!(
         served.iter().all(|served| served.if_match.is_none()),
         "{served:?}"
     );
-    assert_eq!(whole_gets(&served).len(), 1, "the plain fetch follows");
+    assert_eq!(
+        whole_gets(&served)
+            .iter()
+            .map(|served| served.path.as_str())
+            .collect::<Vec<_>>(),
+        [path.as_str()],
+        "the plain fetch follows, of that object: {served:?}"
+    );
+    // The two probes answered 304 count as ranged reads. This one, which
+    // failed before its body was read, does not.
+    assert_eq!(
+        (counted.range_gets, counted.whole_gets),
+        (2, 1),
+        "a probe with another body is not a ranged read: {counted:?}"
+    );
     assert_eq!(store::end_capture(), ledger(3, 2, 1, 0));
     assert!(matches!(held(&origin, MANIFEST), Held::Unqualified));
+
+    store::begin_capture();
+    let mark = origin.mark();
+    assert_eq!(scan(&origin).1, 1);
+    let served = origin.since(mark);
+    assert_eq!(
+        probes(&served).len(),
+        2,
+        "the unqualified object is not probed again"
+    );
+    assert_eq!(
+        whole_gets(&served)
+            .iter()
+            .map(|served| served.path.as_str())
+            .collect::<Vec<_>>(),
+        [path.as_str()],
+        "it is fetched plainly: {served:?}"
+    );
+    assert_eq!(store::end_capture(), ledger(2, 2, 0, 0));
 }
 
 /// A provider that fails the probe and the plain read alike taught nothing:

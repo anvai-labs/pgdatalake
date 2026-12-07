@@ -439,7 +439,10 @@ all three at their default from the default source before anything runs.
 The check matters for this one: the arm's shape cannot tell a probe from a
 whole fetch, so a role's, a database's or the configuration file's
 `lakehouse.reuse_metadata` would pass it unnoticed. The workloads of every
-arm but `validate` also assert that no probe is sent.
+arm but `validate` also assert that no probe is sent. The 56-file drill of
+§9 does the same: all three at their default from the default source before
+anything runs and before each of its `default` samples, and no probe from
+either of its arms.
 
 **What it does.** A handle's first read of a metadata object it reads
 through an unbound S3 location (`metadata.json`, a manifest list, a
@@ -605,6 +608,7 @@ mate for the pointer's target; then
 `an_object_the_provider_no_longer_has_is_not_found_and_dropped`,
 `a_range_the_object_cannot_satisfy_drops_the_entry_and_refetches`,
 `a_probe_answered_with_another_range_is_unqualified`,
+`a_206_with_another_body_than_the_byte_it_asked_for_is_unqualified`,
 `a_failed_provider_raises_and_the_entry_stays`,
 `a_probe_to_an_unreachable_provider_counts_with_no_exchange`,
 `a_probe_the_client_retries_is_one_probe_to_the_ledger`,
@@ -775,7 +779,8 @@ observation under REPEATABLE READ.
 - The way back to the defaults and the `default` arm's premise (§9): the
   smoke's w13 and its `default` arm, both in CI
 - A table of 56 small files, scanned once and twice (§9):
-  [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json)
+  [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json);
+  the drill's own premise check and its no-probe assertion, in CI
 
 ## 9. The defaults (2026-12-06)
 
@@ -915,7 +920,10 @@ ranges and data ranges can go too, and the HEAD of every open in both
 scans. Each file holds one group of ten rows, so both are fixture class:
 on a table whose data ranges dominate, metadata is a much smaller share of
 the requests, and so is the saving. CI holds both arms of both statements
-to their exact counts.
+to their exact counts. Before anything runs, and again before each of its
+`default` samples, the drill checks that all three reuse settings are at
+their default from the default source, as the smoke does; neither arm sends
+a probe.
 
 [Receipt](modules/fixtures/reader-reuse-many-files-paired.json) on the
 commit that renamed the drill, 2026-12-06: the off arm with both settings

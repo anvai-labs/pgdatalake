@@ -377,6 +377,14 @@ static ORIGIN: std::sync::LazyLock<std::sync::Mutex<OriginMeter>> =
     std::sync::LazyLock::new(Default::default);
 
 fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
+    // The tests of one process run in parallel, so a test that needs an
+    // exact count captures what its own thread records.
+    #[cfg(test)]
+    ORIGIN_CAPTURE.with(|capture| {
+        if let Some(counters) = capture.borrow_mut().as_mut() {
+            f(counters);
+        }
+    });
     f(&mut ORIGIN.lock().unwrap().total);
 }
 
@@ -407,6 +415,32 @@ pub fn origin_reset() {
 #[cfg(test)]
 thread_local! {
     static REMOTE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// What this thread's origin capture holds (tests only). The process's
+// counters are every test's at once.
+#[cfg(test)]
+thread_local! {
+    static ORIGIN_CAPTURE: std::cell::RefCell<Option<OriginCounters>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Count this thread's origin operations until the matching
+/// `end_origin_capture`.
+#[cfg(test)]
+pub(crate) fn begin_origin_capture() {
+    ORIGIN_CAPTURE.with(|capture| *capture.borrow_mut() = Some(OriginCounters::default()));
+}
+
+/// Stop the capture started by `begin_origin_capture` and return its counters.
+#[cfg(test)]
+pub(crate) fn end_origin_capture() -> OriginCounters {
+    ORIGIN_CAPTURE.with(|capture| {
+        capture
+            .borrow_mut()
+            .take()
+            .expect("end_origin_capture without a begin_origin_capture")
+    })
 }
 
 /// How many storage handles a remote location has opened on this thread.
