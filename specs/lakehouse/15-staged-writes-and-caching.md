@@ -387,17 +387,103 @@ capture-bound the legacy publisher refuses outright (`0A000` at
 insert trigger), and a segment restored from a dump is outside the bound
 reader's visible set (the overlay is `capture_binding_id IS NOT NULL` rows
 only): it stays unpublished, and with `auto_publish = on` the worker logs a
-failure every cycle. Three gaps are acknowledged and tracked in #150: (a) the
-legacy claim is not durable across the `commitTable` → flip crash window, nor
-across an ambiguous commit outcome (`40003`), so a retry can duplicate remote
-rows — the contract above is not yet met for legacy segments; (b) an unbound
-legacy relation appending to the SAME remote table as a bound relation adds
-an uncertified snapshot past the certified head, which latches the addition
+failure every cycle. Two gaps stay tracked in #150: (b) an unbound legacy
+relation appending to the SAME remote table as a bound relation adds an
+uncertified snapshot past the certified head, which latches the addition
 chain incomplete and freezes the bound reader on its last certified pin with
 the full overlay; (c) nothing reconciles a restored legacy segment on a bound
-relation (unpublishable, unreadable, noisy). Routing legacy publishes through
-the durable-claim ledger needs a claim identity for segments without an
-authority — a design decision, not a patch.
+relation (unpublishable, unreadable, noisy). Both need a claim identity for
+segments without an authority and remain a design decision.
+
+**Legacy publish protocol (design, 2026-12-07, #150 — not yet implemented; the
+crash window below still re-publishes on the base branch).** The contract
+above — claim before network I/O, a stable operation marker on the remote
+commit, a completion record after verification, reconcile before retrying —
+is met for legacy segments in amended form by §4.3.1 below: the marker,
+the verification-gated completion and the reconcile-before-retry elements
+are delivered as written; the lease element ("a durable claim … before
+network I/O", "a lease must survive the local transaction") is superseded
+for legacy segments, because a SQL function cannot commit mid-call, so a
+claim row could never be made durable before the I/O on the manual path
+(`publish_staged`, `publish_table`). The catalog's own snapshot log is the
+durable record instead: it is written before anything observable depends on
+it, and every later publisher reads it before acting.
+
+#### 4.3.1 Legacy publish protocol: content-derived operation marker
+
+The publisher's unit is the **segment set** it selects (`SELECT … FOR UPDATE`
+over the exact unpublished legacy rows, as today). Three rules make a retry
+of that set a no-op rather than a duplicate:
+
+1. **Reconcile before emitting.** After selecting the set, the publisher loads
+   the table once and collects every snapshot reachable from `main` whose
+   summary carries `pgdatalake.segment-ids`. Any selected segment already
+   listed there was published by an attempt whose local flip never landed
+   (crash after `commitTable`, or an unknown outcome, or a concurrent
+   publisher): it is flipped to that snapshot — in the same transaction, with
+   the exact-cardinality check — and dropped from the emission set. If the
+   set empties, the publish is a flip only.
+2. **Marked commit.** The remaining set is emitted under a marker derived
+   from its content, so any publisher of the same set derives the same
+   marker. The input digest is SHA-256 over the sorted `(seg_id, octet_length
+   (payload), sha256(payload))` triples, computed in SQL from the ledger
+   rows at selection time — legacy rows carry no stored payload digest, and
+   the payload bytea of a ledger row is identical for every selector, so the
+   digest is deterministic across publishers; its cost is one pass over the
+   payload bytes, the same order as the emission read. The snapshot summary
+   carries `pgdatalake.operation-id` (a UUID built from the digest's first 16
+   bytes — the same 36-character form the bound transport stamps, so shared
+   tooling may treat the key uniformly), `pgdatalake.input-sha256` (the
+   hex digest) and `pgdatalake.segment-ids` (the sorted ids, comma-separated).
+   The first two are the bound transport's keys (`catalog/commit.rs`);
+   `segment-ids` is new. A batch carries at most 256 segments, which keeps the
+   marker under ~5 KB in every later `metadata.json`; a larger selection is
+   published in consecutive sets.
+3. **Every attempt checks its own base.** The legacy commit reloads the
+   table on every attempt and derives its `main` assertion from that fresh
+   base, so the check must run on every attempt — the first one included, not
+   only after a `Conflict`. Before proposing, the commit inspects the base it
+   just loaded. A snapshot carrying BOTH this set's operation id and its
+   full `input-sha256` means an earlier attempt of this set landed — return
+   `AlreadyCommitted(snapshot)` and never commit again (both keys are
+   compared, as the bound path does: the operation id is a 128-bit
+   truncation of the digest, and matching it alone could adopt a foreign
+   snapshot). An operation id match without the input digest, or without any
+   of this set's segment ids listed, is unresolved — refuse, never adopt.
+   Any of this set's segment ids present means a concurrent publisher covered
+   part of the set — return `Overlap` and restart at rule 1.
+   Without the first-attempt check there is a window with no `Conflict` at
+   all: attempt 1's reply is lost (`40003`, transaction aborted), attempt 2's
+   rule-1 lookup still sees the old head, attempt 1 lands, and attempt 2's
+   own load then sees attempt 1's snapshot as the head — asserting it holds,
+   and the second copy commits on top of the first. Checking the base that
+   the assertion is derived from closes it: the second carrier finds the
+   marker on exactly the snapshot it would have built on. An unknown outcome
+   (`40003`) is never retried in place: the transaction aborts, the segments
+   stay unpublished, and the next cycle's rule 1 reconciles it by lookup.
+
+After a successful commit (or `AlreadyCommitted`) the publisher reloads the
+table, confirms exactly one snapshot carries the operation id and that it is
+in `main`'s ancestry, and only then runs the flip (rule 4 of the contract:
+completion after remote verification). The flip groups by target snapshot —
+segments reconciled by rule 1 take the snapshot that already holds them, the
+emitted remainder takes the new one — and keeps today's exact-cardinality
+check per group. The manual paths and the worker share the core, so
+`publish_staged`, `publish_table` and the `auto_publish` worker all get the
+protocol; there is no schema or API change.
+
+What this guarantees: no segment's rows are committed into `main`'s ancestry
+twice. A segment id listed in a reachable snapshot's marker is never
+re-emitted; a commit whose base already carries the marker or any of its
+segment ids is never made. That holds across a crash between `commitTable`
+and the flip, an ambiguous commit outcome, two publishers of the same table,
+and a segment set that grew between an unknown outcome and its
+reconciliation (rule 1 flips per segment). Object PUTs may still repeat —
+the orphan-objects crash row below stands — they are unreferenced and never
+committed. Bound: reconciliation sees the snapshots still in the table
+metadata; the fork expires no snapshots today, and any future expiry (fork
+or catalog side) must run after reconciliation of that table's open
+publishes.
 
 After a successful commitTable, the publisher records
 `(segment → published snapshot-id)` IN THE SEGMENT'S DELTA ROW
@@ -409,19 +495,24 @@ may be deleted. Crash windows:
 |---|---|---|
 | before PUTs complete | segment unpublished, nothing remote | replay delta; publish later |
 | after PUTs, before commitTable | orphan objects, no snapshot | publisher retries commitTable with fresh plan; orphan PUTs are unreferenced (doc 08's orphan rule: provable-unreachability or age-based GC, never eager) |
-| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | publish attempt re-runs; §4.4 makes the retry a no-op or an additive re-publish (duplicate rows impossible: segments carry deterministic row provenance — see §4.4) |
+| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | today: the next publish re-emits the batch (duplicate rows — #150). Once §4.3.1 lands: the next publish's rule 1 finds the segment in the snapshot's `pgdatalake.segment-ids` marker, flips it to that snapshot, and emits nothing |
 
 ### 4.4 Idempotency law
 
 Publish of a segment must be **idempotent-or-additive**, never
-duplicating rows. Mechanism: each segment's rows are emitted as one
-data file whose manifest entry carries the segment-id in a summary
-key; before emitting, the publisher checks the segment row's
-published-columns and existing snapshot summaries for that segment-id. If found: mark
-published, delete local segment, done. If not: emit. Concurrent
-publisher protection: a per-table advisory lock (pg_try_advisory_lock)
-plus the REST catalog's own serializability (a second committer gets
-409 and re-plans; the retry path re-checks the ledger).
+duplicating rows. Mechanism (§4.3.1): a publish batch stamps the
+snapshot summary with the segment ids it carries
+(`pgdatalake.segment-ids`) under a content-derived operation id; before
+emitting, the publisher checks the snapshot summaries reachable from
+`main` for the selected segment ids. Found: flip the ledger row to that
+snapshot, emit nothing. Not found: emit. The emission coalesces many
+segments into size-bounded files, so the marker lives on the snapshot,
+not on one manifest entry per segment. Concurrent-publisher protection:
+the per-table advisory lock, then §4.3.1's rule 3 — the second committer
+checks its own freshly loaded base before proposing and usually finds the
+winner's marker or segment ids there without a 409; should the winner land
+in the check→commit window, the catalog's serializability returns 409 and
+the re-plan runs the same check.
 
 ### 4.5 Semantics impact on doc 07 (recorded as spec amendments once implemented)
 
@@ -781,6 +872,19 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+The 2026-12-07 legacy publish protocol (§4.3.1, #150) supersedes two
+decisions in this document. §4.4's idempotency mechanism — a per-segment
+data file whose manifest entry carries the segment id — is replaced by a
+snapshot-level marker (`pgdatalake.segment-ids` under a content-derived
+operation id) with per-segment reconciliation, because emission coalesces
+many segments into size-bounded files, so no manifest entry maps to one
+segment. And the §4.3 qualification's lease element — a durable claim
+before network I/O whose lease survives the recording transaction — is not
+delivered for legacy segments: a SQL function cannot commit mid-call, so no
+claim row can be durable before the I/O on the manual path; the catalog's
+snapshot log is the durable record. The bound path keeps its lease
+(`publication_claims`). §4.3.1 is a design until #150's implementation lands.
 
 The 2026-11-26 amendment widened network cache identity to endpoint and
 bucket after measuring zero hits across separately opened handles. The
