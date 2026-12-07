@@ -3579,7 +3579,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 								(long long) seg_id,
 								RelationGetRelationName(scan->rs_base.rs_rd)),
 						 errdetail("%s", delta_err[0] ? delta_err : "the segment's payload did not decode"),
-						 errhint("A segment carries the columns the table had when it was written; this one has more cells than the table has columns, so a column was dropped while its rows were still staged. Restore the column (its values are in the segment) or remove the segment.")));
+						 errhint("A segment carries the columns the table had when it was written and cannot be read under a different column layout. Restore the layout it was written under, or remove the segment.")));
 			scan->delta_rows[scan->n_delta++] = rows;
 		}
 	}
@@ -5622,7 +5622,7 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: rebuilding a managed table is not supported yet"),
-				 errdetail("ALTER TABLE is rebuilding the table into a new one and swapping it in, as it does for a column type or length change it cannot make in place. Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them."),
+				 errdetail("ALTER TABLE or REFRESH MATERIALIZED VIEW is rebuilding the relation into a new one and swapping it in, as ALTER TABLE does for a column type or length change it cannot make in place. Managed relations keep their rows in the table's files and segments rather than in a heap, so the swap would discard them."),
 				 errhint("Create a table with the new definition and copy the rows with INSERT ... SELECT.")));
 
 	if (rel->rd_createSubid == InvalidSubTransactionId)

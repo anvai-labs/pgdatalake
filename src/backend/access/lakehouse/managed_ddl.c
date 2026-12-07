@@ -15,14 +15,19 @@
  * schema is fixed when the remote table is created or attached — every scan
  * projects it and every publish compares against it).  From that:
  *
- * - ADD COLUMN is refused once the layout is fixed — the table has an
- *   identity (an attach row or a table= option) or any legacy segment —
- *   because the files would lack the column and every scan and the next
- *   publish would fail.  It also closes the way back to a dropped column's
- *   values (drop, re-add: the files still carry the column under its name).
- *   A capture-bound table is left to the certified publication path, which
- *   has its own schema approval (a changed source shape needs a fresh
- *   enrollment; managed-capture-binding-check.py).
+ * - ADD COLUMN and RENAME COLUMN are refused once the layout is fixed — the
+ *   table has an identity (an attach row or a table= option) or any legacy
+ *   segment.  The files would lack an added column (every scan and the next
+ *   publish would fail), they carry a column under its old name (a rename
+ *   breaks every scan of a published table, and renaming another column
+ *   onto a dropped column's name would serve the dropped values), and a
+ *   publish compares column names against the table's schema.  The refusal
+ *   is applied to the relation the statement names and, when the statement
+ *   recurses, to its inheritance children and partitions, because core
+ *   applies the change to them as well.  A capture-bound table is left to
+ *   the certified publication path, which has its own schema approval (a
+ *   changed source shape needs a fresh enrollment;
+ *   managed-capture-binding-check.py).
  * - DROP COLUMN is refused while the table has unpublished legacy segments
  *   or rows staged in the transaction: a row carrying the dropped column
  *   has one cell too many, and a middle column would shift every cell after
@@ -39,17 +44,24 @@
  *
  * Preloaded-library law: the hook runs for every utility statement in every
  * database.  It acts only on an ALTER TABLE that adds or drops a column or
- * sets the access method, only on a relation of this access method
- * (lakehouse_am_oid_if_exists() is InvalidOid where the extension is not
- * installed), and only for the relation's owner (core refuses everyone else
- * afterwards, as it would have anyway).
+ * sets the access method, and on a column RENAME (a RenameStmt), only on a
+ * relation of this access
+ * method (lakehouse_am_oid_if_exists() is InvalidOid where the extension is
+ * not installed), and only for the relation's owner (core refuses everyone
+ * else afterwards, as it would have anyway).  It holds no lock when it
+ * returns: a share lock held into standard_ProcessUtility's lock request
+ * turned two concurrent identical ALTERs on one heap table into a
+ * lock-upgrade deadlock, on tables this extension does not own.  Each
+ * relation is locked AccessShare for its read and released again
+ * (lakehouse_ddl_open/close); a relation that changes after the pre-check
+ * is re-resolved and locked by core itself.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
 #include "access/genam.h"
+#include "access/relation.h"
 #include "access/relscan.h"
-#include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_attribute.h"
@@ -62,6 +74,7 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "storage/lmgr.h"
 #include "utils/syscache.h"
 
 #include "lakehouse.h"
@@ -70,13 +83,14 @@
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
 
 /*
- * Nesting depth of the ALTER TABLE statements running in this backend.  The
- * rebuild guard in lakehouse_relation_set_new_filelocator asks this: a
- * relation of this access method created while an ALTER TABLE runs is
- * core's replacement table (make_new_heap).  ActivePortal cannot answer
- * that — under SPI (PL/pgSQL EXECUTE, DO blocks) ProcessUtility runs without
- * a portal switch, so the portal is the outer statement's — but SPI does go
- * through ProcessUtility, hence through this hook, at every nesting level.
+ * Nesting depth of the statements that rebuild a relation through
+ * make_new_heap — ALTER TABLE and REFRESH MATERIALIZED VIEW — running in
+ * this backend.  The rebuild guard in lakehouse_relation_set_new_filelocator
+ * asks this: a relation of this access method created while one runs is
+ * core's replacement table.  ActivePortal cannot answer that — under SPI
+ * (PL/pgSQL EXECUTE, DO blocks) ProcessUtility runs without a portal switch,
+ * so the portal is the outer statement's — but SPI does go through
+ * ProcessUtility, hence through this hook, at every nesting level.
  */
 static int	lakehouse_ddl_alter_table_depth = 0;
 
@@ -84,6 +98,28 @@ bool
 lakehouse_ddl_running_alter_table(void)
 {
 	return lakehouse_ddl_alter_table_depth > 0;
+}
+
+/*
+ * Open a relation for the pre-check: locked AccessShare for the read, and
+ * released again by lakehouse_ddl_close before the hook returns (see the
+ * file header).  NoLock would be the natural choice, but relation_open
+ * requires the caller to hold a lock.
+ */
+static Relation
+lakehouse_ddl_open(Oid relid)
+{
+	LockRelationOid(relid, AccessShareLock);
+	return relation_open(relid, NoLock);
+}
+
+static void
+lakehouse_ddl_close(Relation rel)
+{
+	Oid			relid = RelationGetRelid(rel);
+
+	relation_close(rel, NoLock);
+	UnlockRelationOid(relid, AccessShareLock);
 }
 
 /* Is `rel` of this access method?  (InvalidOid where the extension is absent.) */
@@ -94,29 +130,42 @@ lakehouse_ddl_is_managed(Relation rel)
 }
 
 /*
- * Refuse ADD COLUMN on a managed table whose column layout is fixed, and
- * the access-method change on any managed table.  `relid` is the relation
- * the statement names.
+ * Refuse ADD COLUMN, or RENAME COLUMN, on a managed table whose column
+ * layout is fixed (lakehouse_ddl_layout_is_fixed).  `what` names the
+ * statement.  The relation's inheritance children and partitions are
+ * checked too when the statement recurses (not `ALTER TABLE ONLY`), because
+ * core applies the change to them as well.
  */
 static void
-lakehouse_ddl_guard_add_column(Oid relid)
+lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, bool recurse)
 {
 	Relation	rel;
 	bool		refuse;
 
-	rel = table_open(relid, AccessShareLock);
+	rel = lakehouse_ddl_open(relid);
 	refuse = (lakehouse_ddl_is_managed(rel) &&
 			  !lakehouse_rel_is_capture_bound(relid) &&
 			  lakehouse_ddl_layout_is_fixed(rel));
-	table_close(rel, AccessShareLock);
+	lakehouse_ddl_close(rel);
 
 	if (refuse)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: ADD COLUMN is not supported on a managed table once its schema is fixed"),
-				 errdetail("\"%s\" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so a new column would leave the table unreadable or its rows unpublishable.",
+				 errmsg("lakehouse: %s is not supported on a managed table once its schema is fixed",
+						what),
+				 errdetail("\"%s\" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.",
 						   quote_identifier(get_rel_name(relid))),
-				 errhint("Create a new table with the new column and copy the rows (INSERT ... SELECT).")));
+				 errhint("Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).")));
+
+	if (recurse)
+	{
+		List	   *children = find_inheritance_children(relid, NoLock);
+		ListCell   *lc;
+
+		foreach(lc, children)
+			lakehouse_ddl_guard_fixed_layout(lfirst_oid(lc), what, recurse);
+		list_free(children);
+	}
 }
 
 static void
@@ -124,17 +173,17 @@ lakehouse_ddl_guard_set_access_method(Oid relid)
 {
 	Relation	rel;
 
-	rel = table_open(relid, AccessShareLock);
+	rel = lakehouse_ddl_open(relid);
 	if (lakehouse_ddl_is_managed(rel))
 	{
-		table_close(rel, AccessShareLock);
+		lakehouse_ddl_close(rel);
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: changing the access method of a managed table is not supported yet"),
 				 errdetail("The change rebuilds the table by copying its heap rows, and a managed table keeps its rows in its files and segments instead."),
 				 errhint("Create a table with the other access method and copy the rows (INSERT ... SELECT).")));
 	}
-	table_close(rel, AccessShareLock);
+	lakehouse_ddl_close(rel);
 }
 
 /*
@@ -152,7 +201,7 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 	ListCell   *lc;
 	bool		drops_column = false;
 
-	rel = table_open(relid, AccessShareLock);
+	rel = lakehouse_ddl_open(relid);
 	foreach(lc, cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -165,7 +214,7 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 	if (drops_column && lakehouse_ddl_is_managed(rel) &&
 		lakehouse_has_unpublished_staged_rows(rel))
 	{
-		table_close(rel, AccessShareLock);
+		lakehouse_ddl_close(rel);
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: DROP COLUMN is not supported on a managed table with unpublished staged rows"),
@@ -174,11 +223,11 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
 						 quote_identifier(get_rel_name(relid)))));
 	}
-	table_close(rel, AccessShareLock);
+	lakehouse_ddl_close(rel);
 
 	if (recurse)
 	{
-		List	   *children = find_inheritance_children(relid, AccessShareLock);
+		List	   *children = find_inheritance_children(relid, NoLock);
 
 		foreach(lc, children)
 			lakehouse_ddl_guard_drop_column(lfirst_oid(lc), cmds, recurse);
@@ -190,7 +239,7 @@ static void
 lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 {
 	bool		any_drop = false;
-	bool		any_add = false;
+	bool		any_fixed = false;
 	bool		any_am = false;
 	Oid			relid;
 	ListCell   *lc;
@@ -202,28 +251,53 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 		if (cmd->subtype == AT_DropColumn)
 			any_drop = true;
 		if (cmd->subtype == AT_AddColumn)
-			any_add = true;
+			any_fixed = true;
 		if (cmd->subtype == AT_SetAccessMethod)
 			any_am = true;
 	}
-	if (!any_drop && !any_add && !any_am)
+	if (!any_drop && !any_fixed && !any_am)
 		return;
 
 	/*
 	 * Only the owner sees these refusals: for everyone else core's own
 	 * permission check comes first, exactly as it would without the hook.
+	 * NoLock: see the file header.
 	 */
-	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, stmt->missing_ok);
+	relid = RangeVarGetRelid(stmt->relation, NoLock, stmt->missing_ok);
 	if (OidIsValid(relid) && object_ownercheck(RelationRelationId, relid, GetUserId()))
 	{
 		if (any_am)
 			lakehouse_ddl_guard_set_access_method(relid);
-		if (any_add)
-			lakehouse_ddl_guard_add_column(relid);
+		foreach(lc, stmt->cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+			if (cmd->subtype == AT_AddColumn)
+				lakehouse_ddl_guard_fixed_layout(relid, "ADD COLUMN",
+												 stmt->relation->inh);
+		}
 		if (any_drop)
 			lakehouse_ddl_guard_drop_column(relid, stmt->cmds,
 											stmt->relation->inh);
 	}
+}
+
+/*
+ * ALTER TABLE ... RENAME COLUMN parses as a RenameStmt, not as an ALTER
+ * TABLE subcommand: the same fixed-layout rule, for a table column only.
+ */
+static void
+lakehouse_ddl_guard_rename(RenameStmt *stmt)
+{
+	Oid			relid;
+
+	if (stmt->renameType != OBJECT_COLUMN || stmt->relationType != OBJECT_TABLE)
+		return;
+
+	relid = RangeVarGetRelid(stmt->relation, NoLock, false);
+	if (object_ownercheck(RelationRelationId, relid, GetUserId()))
+		lakehouse_ddl_guard_fixed_layout(relid, "RENAME COLUMN",
+										 stmt->relation->inh);
 }
 
 static void
@@ -233,11 +307,15 @@ lakehouse_ddl_process_utility(PlannedStmt *pstmt, const char *queryString,
 							  DestReceiver *dest, QueryCompletion *qc)
 {
 	bool		is_alter_table = IsA(pstmt->utilityStmt, AlterTableStmt);
+	bool		is_rebuild = is_alter_table ||
+		IsA(pstmt->utilityStmt, RefreshMatViewStmt);
 
 	if (is_alter_table)
 		lakehouse_ddl_guard_alter_table((AlterTableStmt *) pstmt->utilityStmt);
+	if (IsA(pstmt->utilityStmt, RenameStmt))
+		lakehouse_ddl_guard_rename((RenameStmt *) pstmt->utilityStmt);
 
-	lakehouse_ddl_alter_table_depth += is_alter_table ? 1 : 0;
+	lakehouse_ddl_alter_table_depth += is_rebuild ? 1 : 0;
 	PG_TRY();
 	{
 		if (prev_process_utility_hook)
@@ -249,7 +327,7 @@ lakehouse_ddl_process_utility(PlannedStmt *pstmt, const char *queryString,
 	}
 	PG_FINALLY();
 	{
-		lakehouse_ddl_alter_table_depth -= is_alter_table ? 1 : 0;
+		lakehouse_ddl_alter_table_depth -= is_rebuild ? 1 : 0;
 	}
 	PG_END_TRY();
 }

@@ -26,11 +26,11 @@ INSERT INTO ddl_t VALUES (1, 10), (2, 20);
 -- from a plain statement and from under SPI (a DO block) alike.
 ALTER TABLE ddl_t ALTER COLUMN grp TYPE text;
 ERROR:  lakehouse: rebuilding a managed table is not supported yet
-DETAIL:  ALTER TABLE is rebuilding the table into a new one and swapping it in, as it does for a column type or length change it cannot make in place. Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
+DETAIL:  ALTER TABLE or REFRESH MATERIALIZED VIEW is rebuilding the relation into a new one and swapping it in, as ALTER TABLE does for a column type or length change it cannot make in place. Managed relations keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
 HINT:  Create a table with the new definition and copy the rows with INSERT ... SELECT.
 DO $$ BEGIN EXECUTE 'ALTER TABLE ddl_t ALTER COLUMN grp TYPE text'; END $$;
 ERROR:  lakehouse: rebuilding a managed table is not supported yet
-DETAIL:  ALTER TABLE is rebuilding the table into a new one and swapping it in, as it does for a column type or length change it cannot make in place. Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
+DETAIL:  ALTER TABLE or REFRESH MATERIALIZED VIEW is rebuilding the relation into a new one and swapping it in, as ALTER TABLE does for a column type or length change it cannot make in place. Managed relations keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
 HINT:  Create a table with the new definition and copy the rows with INSERT ... SELECT.
 CONTEXT:  SQL statement "ALTER TABLE ddl_t ALTER COLUMN grp TYPE text"
 PL/pgSQL function inline_code_block line 1 at EXECUTE
@@ -42,11 +42,30 @@ SELECT * FROM ddl_t ORDER BY id;
 (2 rows)
 
 -- The layout is fixed once the table has an identity: ADD COLUMN would
--- leave every scan and the next publish failing on the files' schema.
+-- leave every scan and the next publish failing on the files' schema, and
+-- a RENAME would break every scan of a published table (the files carry
+-- the column under its old name).  Both are refused, also through an
+-- inheritance parent, because core applies the change to the children.
 ALTER TABLE ddl_t ADD COLUMN d int;
 ERROR:  lakehouse: ADD COLUMN is not supported on a managed table once its schema is fixed
-DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so a new column would leave the table unreadable or its rows unpublishable.
-HINT:  Create a new table with the new column and copy the rows (INSERT ... SELECT).
+DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
+HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_t RENAME COLUMN grp TO g2;
+ERROR:  lakehouse: RENAME COLUMN is not supported on a managed table once its schema is fixed
+DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
+HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
+CREATE TABLE ddl_parent (id int);
+ALTER TABLE ddl_t INHERIT ddl_parent;
+ALTER TABLE ddl_parent ADD COLUMN q int;
+ERROR:  lakehouse: ADD COLUMN is not supported on a managed table once its schema is fixed
+DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
+HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_parent RENAME COLUMN id TO pid;
+ERROR:  lakehouse: RENAME COLUMN is not supported on a managed table once its schema is fixed
+DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
+HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_t NO INHERIT ddl_parent;
+DROP TABLE ddl_parent;
 SELECT * FROM ddl_t ORDER BY id;
  id | grp 
 ----+-----
@@ -56,36 +75,37 @@ SELECT * FROM ddl_t ORDER BY id;
 
 -- Other ALTER TABLE actions are untouched; a column the table does not
 -- have is core's own IF EXISTS notice, not a refusal.
-ALTER TABLE ddl_t RENAME COLUMN grp TO g2;
 ALTER TABLE ddl_t ALTER COLUMN id SET DEFAULT 0;
 ALTER TABLE ddl_t DROP COLUMN IF EXISTS nosuch;
 NOTICE:  column "nosuch" of relation "ddl_t" does not exist, skipping
 SELECT * FROM ddl_t ORDER BY id;
- id | g2 
-----+----
-  1 | 10
-  2 | 20
+ id | grp 
+----+-----
+  1 |  10
+  2 |  20
 (2 rows)
 
 -- DROP COLUMN on rows that carry the column is refused ahead of the DDL
 -- (the reader would have to fail every scan); the rows are intact.
-ALTER TABLE ddl_t DROP COLUMN g2;
+ALTER TABLE ddl_t DROP COLUMN grp;
 ERROR:  lakehouse: DROP COLUMN is not supported on a managed table with unpublished staged rows
 DETAIL:  Staged rows keep the columns the table had when they were written; dropping a column they carry would leave every scan of "ddl_t" failing.
 HINT:  Publish the staged rows first: SELECT lakehouse.publish_staged('ddl_t'::regclass).
 SELECT * FROM ddl_t ORDER BY id;
- id | g2 
-----+----
-  1 | 10
-  2 | 20
+ id | grp 
+----+-----
+  1 |  10
+  2 |  20
 (2 rows)
 
 -- A role that does not own the table sees core's own refusal, as always.
 CREATE ROLE ddl_other NOLOGIN;
 SET ROLE ddl_other;
-ALTER TABLE ddl_t DROP COLUMN g2;
+ALTER TABLE ddl_t DROP COLUMN grp;
 ERROR:  must be owner of table ddl_t
 ALTER TABLE ddl_t ADD COLUMN e int;
+ERROR:  must be owner of table ddl_t
+ALTER TABLE ddl_t RENAME COLUMN grp TO g2;
 ERROR:  must be owner of table ddl_t
 RESET ROLE;
 -- Changing the access method of a managed table is refused in both
@@ -99,7 +119,7 @@ CREATE TABLE ddl_heap (a int);
 INSERT INTO ddl_heap VALUES (1);
 ALTER TABLE ddl_heap SET ACCESS METHOD lakehouse;
 ERROR:  lakehouse: rebuilding a managed table is not supported yet
-DETAIL:  ALTER TABLE is rebuilding the table into a new one and swapping it in, as it does for a column type or length change it cannot make in place. Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
+DETAIL:  ALTER TABLE or REFRESH MATERIALIZED VIEW is rebuilding the relation into a new one and swapping it in, as ALTER TABLE does for a column type or length change it cannot make in place. Managed relations keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
 HINT:  Create a table with the new definition and copy the rows with INSERT ... SELECT.
 SELECT * FROM ddl_heap;
  a 
@@ -112,14 +132,42 @@ BEGIN;
 INSERT INTO ddl_t VALUES (3, 30);
 ALTER TABLE ddl_t ADD COLUMN e int;
 ERROR:  lakehouse: ADD COLUMN is not supported on a managed table once its schema is fixed
-DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so a new column would leave the table unreadable or its rows unpublishable.
-HINT:  Create a new table with the new column and copy the rows (INSERT ... SELECT).
+DETAIL:  "ddl_t" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
+HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
 ROLLBACK;
 SELECT count(*) AS after_rollback FROM ddl_t;
  after_rollback 
 ----------------
               2
 (1 row)
+
+-- A type change core makes in place (binary-coercible) after a write in
+-- the same transaction: the next write is refused before it touches the
+-- pending rows, which keep the columns they were written with, and
+-- rolling the DDL back restores them.
+CREATE TABLE ddl_v (id int, v varchar(10)) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_v', 'ns.ddl_v', 'ddl_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+BEGIN;
+INSERT INTO ddl_v VALUES (1, 'aa');
+SAVEPOINT s;
+ALTER TABLE ddl_v ALTER COLUMN v TYPE text;
+INSERT INTO ddl_v VALUES (2, 'bb');
+ERROR:  lakehouse: the table's columns changed within the transaction after a write
+HINT:  Roll back the DDL (ROLLBACK TO SAVEPOINT) or end the transaction before writing again.
+ROLLBACK TO s;
+INSERT INTO ddl_v VALUES (3, 'cc');
+COMMIT;
+SELECT * FROM ddl_v ORDER BY id;
+ id | v  
+----+----
+  1 | aa
+  3 | cc
+(2 rows)
 
 -- A segment that does not decode under the table's columns fails the scan
 -- (it is never skipped), with the reason; count(*) still answers from the
@@ -129,7 +177,7 @@ INSERT INTO lakehouse.lakehouse_delta_segments (seg_id, relid, payload, row_coun
 SELECT * FROM ddl_t ORDER BY id;
 ERROR:  lakehouse: staged segment 240001 of relation ddl_t cannot be read under the relation's current column layout
 DETAIL:  delta rows: row 0: storage config error: write path: row has 3 cells, schema has 2 columns
-HINT:  A segment carries the columns the table had when it was written; this one has more cells than the table has columns, so a column was dropped while its rows were still staged. Restore the column (its values are in the segment) or remove the segment.
+HINT:  A segment carries the columns the table had when it was written and cannot be read under a different column layout. Restore the layout it was written under, or remove the segment.
 SELECT count(*) AS with_bad_segment FROM ddl_t;
  with_bad_segment 
 ------------------
@@ -161,12 +209,13 @@ SELECT * FROM ddl_p;
 (1 row)
 
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = 240003;
--- A table without an identity has no layout fixed yet: it may take or drop
--- a column.  Attached and written, it is refused a rebuild like any other
--- (CLUSTER's rule).
+-- A table without an identity has no layout fixed yet: it may drop, add
+-- and rename a column.  Attached and written, it is refused a rebuild like
+-- any other (CLUSTER's rule).
 CREATE TABLE ddl_e (id int, x int) USING lakehouse WITH (write_mode = 'staged');
 ALTER TABLE ddl_e DROP COLUMN x;
 ALTER TABLE ddl_e ADD COLUMN y int;
+ALTER TABLE ddl_e RENAME COLUMN y TO z;
 SELECT lakehouse.attach_table('ddl_e', 'ns.ddl_e', 'ddl_srv');
  attach_table 
 --------------
@@ -175,20 +224,21 @@ SELECT lakehouse.attach_table('ddl_e', 'ns.ddl_e', 'ddl_srv');
 
 INSERT INTO ddl_e VALUES (1, 2);
 SELECT * FROM ddl_e;
- id | y 
+ id | z 
 ----+---
   1 | 2
 (1 row)
 
 ALTER TABLE ddl_e ALTER COLUMN id TYPE bigint;
 ERROR:  lakehouse: rebuilding a managed table is not supported yet
-DETAIL:  ALTER TABLE is rebuilding the table into a new one and swapping it in, as it does for a column type or length change it cannot make in place. Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
+DETAIL:  ALTER TABLE or REFRESH MATERIALIZED VIEW is rebuilding the relation into a new one and swapping it in, as ALTER TABLE does for a column type or length change it cannot make in place. Managed relations keep their rows in the table's files and segments rather than in a heap, so the swap would discard them.
 HINT:  Create a table with the new definition and copy the rows with INSERT ... SELECT.
 -- A heap table in the same database keeps its ordinary ALTER TABLE.
-ALTER TABLE ddl_heap ADD COLUMN b int;
-ALTER TABLE ddl_heap ALTER COLUMN a TYPE bigint;
+ALTER TABLE ddl_heap RENAME COLUMN a TO b;
+ALTER TABLE ddl_heap ADD COLUMN c int;
+ALTER TABLE ddl_heap ALTER COLUMN b TYPE bigint;
 SELECT * FROM ddl_heap;
- a | b 
+ b | c 
 ---+---
  1 |  
 (1 row)
@@ -197,6 +247,7 @@ SELECT * FROM ddl_heap;
 DROP TABLE ddl_heap;
 DROP TABLE ddl_e;
 DROP TABLE ddl_p;
+DROP TABLE ddl_v;
 DROP TABLE ddl_t;
 DROP USER MAPPING FOR CURRENT_USER SERVER ddl_srv;
 DROP SERVER ddl_srv;

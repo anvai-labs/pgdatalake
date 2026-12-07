@@ -25,27 +25,37 @@ DO $$ BEGIN EXECUTE 'ALTER TABLE ddl_t ALTER COLUMN grp TYPE text'; END $$;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- The layout is fixed once the table has an identity: ADD COLUMN would
--- leave every scan and the next publish failing on the files' schema.
+-- leave every scan and the next publish failing on the files' schema, and
+-- a RENAME would break every scan of a published table (the files carry
+-- the column under its old name).  Both are refused, also through an
+-- inheritance parent, because core applies the change to the children.
 ALTER TABLE ddl_t ADD COLUMN d int;
+ALTER TABLE ddl_t RENAME COLUMN grp TO g2;
+CREATE TABLE ddl_parent (id int);
+ALTER TABLE ddl_t INHERIT ddl_parent;
+ALTER TABLE ddl_parent ADD COLUMN q int;
+ALTER TABLE ddl_parent RENAME COLUMN id TO pid;
+ALTER TABLE ddl_t NO INHERIT ddl_parent;
+DROP TABLE ddl_parent;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- Other ALTER TABLE actions are untouched; a column the table does not
 -- have is core's own IF EXISTS notice, not a refusal.
-ALTER TABLE ddl_t RENAME COLUMN grp TO g2;
 ALTER TABLE ddl_t ALTER COLUMN id SET DEFAULT 0;
 ALTER TABLE ddl_t DROP COLUMN IF EXISTS nosuch;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- DROP COLUMN on rows that carry the column is refused ahead of the DDL
 -- (the reader would have to fail every scan); the rows are intact.
-ALTER TABLE ddl_t DROP COLUMN g2;
+ALTER TABLE ddl_t DROP COLUMN grp;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- A role that does not own the table sees core's own refusal, as always.
 CREATE ROLE ddl_other NOLOGIN;
 SET ROLE ddl_other;
-ALTER TABLE ddl_t DROP COLUMN g2;
+ALTER TABLE ddl_t DROP COLUMN grp;
 ALTER TABLE ddl_t ADD COLUMN e int;
+ALTER TABLE ddl_t RENAME COLUMN grp TO g2;
 RESET ROLE;
 
 -- Changing the access method of a managed table is refused in both
@@ -63,6 +73,22 @@ INSERT INTO ddl_t VALUES (3, 30);
 ALTER TABLE ddl_t ADD COLUMN e int;
 ROLLBACK;
 SELECT count(*) AS after_rollback FROM ddl_t;
+
+-- A type change core makes in place (binary-coercible) after a write in
+-- the same transaction: the next write is refused before it touches the
+-- pending rows, which keep the columns they were written with, and
+-- rolling the DDL back restores them.
+CREATE TABLE ddl_v (id int, v varchar(10)) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_v', 'ns.ddl_v', 'ddl_srv');
+BEGIN;
+INSERT INTO ddl_v VALUES (1, 'aa');
+SAVEPOINT s;
+ALTER TABLE ddl_v ALTER COLUMN v TYPE text;
+INSERT INTO ddl_v VALUES (2, 'bb');
+ROLLBACK TO s;
+INSERT INTO ddl_v VALUES (3, 'cc');
+COMMIT;
+SELECT * FROM ddl_v ORDER BY id;
 
 -- A segment that does not decode under the table's columns fails the scan
 -- (it is never skipped), with the reason; count(*) still answers from the
@@ -83,26 +109,29 @@ INSERT INTO lakehouse.lakehouse_delta_segments (seg_id, relid, payload, row_coun
 SELECT * FROM ddl_p;
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = 240003;
 
--- A table without an identity has no layout fixed yet: it may take or drop
--- a column.  Attached and written, it is refused a rebuild like any other
--- (CLUSTER's rule).
+-- A table without an identity has no layout fixed yet: it may drop, add
+-- and rename a column.  Attached and written, it is refused a rebuild like
+-- any other (CLUSTER's rule).
 CREATE TABLE ddl_e (id int, x int) USING lakehouse WITH (write_mode = 'staged');
 ALTER TABLE ddl_e DROP COLUMN x;
 ALTER TABLE ddl_e ADD COLUMN y int;
+ALTER TABLE ddl_e RENAME COLUMN y TO z;
 SELECT lakehouse.attach_table('ddl_e', 'ns.ddl_e', 'ddl_srv');
 INSERT INTO ddl_e VALUES (1, 2);
 SELECT * FROM ddl_e;
 ALTER TABLE ddl_e ALTER COLUMN id TYPE bigint;
 
 -- A heap table in the same database keeps its ordinary ALTER TABLE.
-ALTER TABLE ddl_heap ADD COLUMN b int;
-ALTER TABLE ddl_heap ALTER COLUMN a TYPE bigint;
+ALTER TABLE ddl_heap RENAME COLUMN a TO b;
+ALTER TABLE ddl_heap ADD COLUMN c int;
+ALTER TABLE ddl_heap ALTER COLUMN b TYPE bigint;
 SELECT * FROM ddl_heap;
 
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
 DROP TABLE ddl_e;
 DROP TABLE ddl_p;
+DROP TABLE ddl_v;
 DROP TABLE ddl_t;
 DROP USER MAPPING FOR CURRENT_USER SERVER ddl_srv;
 DROP SERVER ddl_srv;
