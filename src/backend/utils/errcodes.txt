@@ -494,6 +494,12 @@ P0002    E    ERRCODE_NO_DATA_FOUND                                          no_
 P0003    E    ERRCODE_TOO_MANY_ROWS                                          too_many_rows
 P0004    E    ERRCODE_ASSERT_FAILURE                                         assert_failure
 
+Section: Class LD0 - Lakehouse
+
+# Lakehouse-specific conditions (spec: specs/lakehouse/modules/retention.md)
+LD000    E    ERRCODE_LH_RETENTION_UNPROVED                               lh_retention_unproved
+LD001    E    ERRCODE_LH_RETENTION_LOST                                   lh_retention_lost
+
 Section: Class XX - Internal Error
 
 # this is for "can't-happen" conditions and software bugs (PostgreSQL-specific error class)
