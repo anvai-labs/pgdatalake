@@ -116,6 +116,8 @@ bool
 lakehouse_ddl_is_rebuild_target(Relation rel)
 {
 	const char *name = RelationGetRelationName(rel);
+	const char *suffix;
+	const char *p;
 	Oid			source;
 	Relation	src;
 	bool		match;
@@ -123,8 +125,19 @@ lakehouse_ddl_is_rebuild_target(Relation rel)
 	if (!lakehouse_ddl_running_alter_table() ||
 		strncmp(name, "pg_temp_", strlen("pg_temp_")) != 0)
 		return false;
-	source = (Oid) pg_strtoint32(name + strlen("pg_temp_"));
-	if (!OidIsValid(source))
+
+	/*
+	 * A user may name a table pg_temp_<anything>; only an all-digit suffix
+	 * that fits an OID names a source (pg_strtoint32 would throw otherwise).
+	 */
+	suffix = name + strlen("pg_temp_");
+	if (*suffix == '\0' || strlen(suffix) > 10)
+		return false;
+	for (p = suffix; *p != '\0'; p++)
+		if (*p < '0' || *p > '9')
+			return false;
+	source = (Oid) pg_strtoint64(suffix);
+	if (source > OID_MAX)
 		return false;
 
 	/*
@@ -240,11 +253,19 @@ lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 	if (rel == NULL)
 		return;
 
-	/* core no-ops the statement when the table already uses the method */
-	if (amname != NULL && get_am_oid(amname, true) == RelationGetForm(rel)->relam)
+	/*
+	 * An access method the name does not resolve to is core's own error; core
+	 * no-ops the statement when the table already uses the method.
+	 */
+	if (amname != NULL)
 	{
-		lakehouse_ddl_close(rel);
-		return;
+		Oid			amoid = get_am_oid(amname, true);
+
+		if (!OidIsValid(amoid) || amoid == RelationGetForm(rel)->relam)
+		{
+			lakehouse_ddl_close(rel);
+			return;
+		}
 	}
 	if (lakehouse_ddl_is_managed(rel))
 	{

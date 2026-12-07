@@ -3549,13 +3549,13 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			bool		isnull;
 			Datum		d;
 			int64		seg_id;
+			DeltaRowsHandle *rows;
+			char		delta_err[1024];
 
 			seg_id = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
 												 SPI_tuptable->tupdesc, 1, &isnull));
 			d = SPI_getbinval(SPI_tuptable->vals[i],
 							  SPI_tuptable->tupdesc, 2, &isnull);
-			DeltaRowsHandle *rows;
-			char		delta_err[1024];
 
 			if (isnull)
 				continue;

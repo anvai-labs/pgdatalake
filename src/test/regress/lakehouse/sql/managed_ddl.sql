@@ -148,12 +148,16 @@ CREATE FUNCTION ddl_et_fn() RETURNS event_trigger
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'ddl_et_made') THEN
             CREATE TABLE ddl_et_made (id int) USING lakehouse WITH (write_mode = 'staged');
         END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'pg_temp_xyz') THEN
+            CREATE TABLE pg_temp_xyz (id int) USING lakehouse WITH (write_mode = 'staged');
+        END IF;
     END $$
     LANGUAGE plpgsql;
 CREATE EVENT TRIGGER ddl_et ON ddl_command_end EXECUTE FUNCTION ddl_et_fn();
 ALTER TABLE ddl_heap ADD COLUMN d int;
 DROP EVENT TRIGGER ddl_et;
 DROP TABLE ddl_et_made;
+DROP TABLE pg_temp_xyz;
 
 -- An added column a managed child already has is core's merge (a NOTICE),
 -- not a change to the child's layout; one it lacks is refused.
@@ -165,8 +169,10 @@ ALTER TABLE ddl_merge_p ADD COLUMN IF NOT EXISTS q int;
 ALTER TABLE ddl_merge_p ADD COLUMN newq int;
 ALTER TABLE ddl_merge_c NO INHERIT ddl_merge_p;
 
--- Setting the access method a table already uses is core's no-op.
+-- Setting the access method a table already uses is core's no-op, and a
+-- name that resolves to nothing is core's own error.
 ALTER TABLE ddl_t SET ACCESS METHOD lakehouse;
+ALTER TABLE ddl_t SET ACCESS METHOD ddl_nosuch_am;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- Teardown (dependents first; the regress database is shared).
