@@ -718,6 +718,38 @@ impl BatchWriter {
 /// {"d": days-since-epoch} date, {"t": micros} time, {"ts": micros}
 /// timestamp(tz), {"dec": "text"} decimal, {"u": "uuid"} uuid,
 /// {"b": "\\x hex"} binary.
+/// Parse one STORED segment row against `columns`, padding rows that predate
+/// appended columns.
+///
+/// A ledger segment's rows are positional and were written with every
+/// non-dropped column the relation had at the time. `ALTER TABLE ... ADD
+/// COLUMN` appends its attribute, so an older row is a prefix of the current
+/// column list: the cells it lacks belong to columns that did not exist when
+/// it was written and read as NULL (the table format has no column defaults,
+/// and the same row reads NULL from the table's files once published). A row
+/// with MORE cells than columns — written under a column that has since been
+/// dropped — is still an error: positions past a dropped middle column would
+/// shift silently. Rows arriving from the executor keep the strict
+/// [`parse_row_json`].
+pub fn parse_row_json_padded(
+    columns: &[WriteColumn],
+    row: &serde_json::Value,
+) -> Result<Vec<CellValue>, StorageError> {
+    let arr = row
+        .as_array()
+        .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
+    if arr.len() > columns.len() {
+        return Err(StorageError::Config(format!(
+            "write path: row has {} cells, schema has {} columns",
+            arr.len(),
+            columns.len()
+        )));
+    }
+    let mut out = parse_row_json(&columns[..arr.len()], row)?;
+    out.resize(columns.len(), CellValue::Null);
+    Ok(out)
+}
+
 pub fn parse_row_json(
     columns: &[WriteColumn],
     row: &serde_json::Value,
@@ -1394,6 +1426,21 @@ mod tests {
         .unwrap();
         assert_eq!(row[0], CellValue::Null);
         assert!(parse_row_json(&cols, &json!([1, 2])).is_err());
+        // a stored segment row that predates appended columns is a prefix of
+        // the column list: it reads with NULLs for the columns it lacks; a
+        // row with more cells than columns (a column dropped since) stays an
+        // error
+        let padded = parse_row_json_padded(&cols, &json!([1, "hi", {"d": 20000}])).unwrap();
+        assert_eq!(padded.len(), cols.len());
+        assert_eq!(padded[0], CellValue::Int64(1));
+        assert_eq!(padded[1], CellValue::Str("hi".into()));
+        assert_eq!(padded[2], CellValue::Str("2024-10-04".into()));
+        assert!(padded[3..].iter().all(|c| matches!(c, CellValue::Null)));
+        assert!(parse_row_json_padded(
+            &cols,
+            &json!([1, "hi", {"d": 20000}, {"ts": 0}, {"dec": "0"}, {"u": "x"}, {"b": "\\x00"}, 9])
+        )
+        .is_err());
         assert!(parse_row_json(
             &cols,
             &json!(["x", "", {"d": 0}, {"ts": 0}, {"dec": "0"}, {"u": "x"}, {"b": "\\x00"}])

@@ -108,6 +108,17 @@ ALTER TABLE public.sessions SET PARTITION BY ...         -- spec evolution (new 
 SELECT lakehouse.write_to_branch('public.sessions', 'etl-2026-11-19', from => 'main');
 ```
 
+*(Amended 2026-12-07 — the column rules a managed table enforces today, module 03
+"Column layout of staged rows".) `ADD COLUMN` works on a managed table: rows
+written before it read NULL for the new column (the table format has no column
+defaults); after a write in the same transaction, the next write under the
+new layout is refused (`55000`) until the DDL is rolled back. `DROP COLUMN`
+is refused while the table has unpublished staged rows
+(publish first: `lakehouse.publish_staged`). A rebuild — a column type change
+that is not binary-coercible, `SET ACCESS METHOD` — is refused as `CLUSTER`
+is: managed rows do not live in a heap to be swapped. `RENAME COLUMN` and
+`ALTER COLUMN ... SET DEFAULT` are ordinary catalog changes.
+
 DROP: `DROP TABLE` on managed tables deletes catalog entry and (async) removes the
 Iceberg table from the catalog with `purge` semantics — governed by
 `lakehouse.drop_purge = true|false` (default: unpurge — table removed from catalog,

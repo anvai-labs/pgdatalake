@@ -2063,15 +2063,10 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_open(
             .ok_or_else(|| "delta rows: payload is not a JSON array".to_string())?;
         let mut out = Vec::with_capacity(rows_json.len());
         for (ri, rj) in rows_json.iter().enumerate() {
-            let cells = crate::writer::parse_row_json(&cols, rj)
+            // Stored rows are positional and may predate appended columns
+            // (parse_row_json_padded): the columns they lack read as NULL.
+            let cells = crate::writer::parse_row_json_padded(&cols, rj)
                 .map_err(|e| format!("delta rows: row {ri}: {e}"))?;
-            if cells.len() != cols.len() {
-                return Err(format!(
-                    "delta rows: row {ri}: {} cells for {} columns",
-                    cells.len(),
-                    cols.len()
-                ));
-            }
             let mut row = Vec::with_capacity(cols.len());
             for c in &cells {
                 if matches!(c, crate::parquet::CellValue::Null) {
@@ -2228,7 +2223,8 @@ pub unsafe extern "C" fn pg_datalake_publish_segment(
         return false;
     };
     for (ri, rj) in rows.iter().enumerate() {
-        let cells = match crate::writer::parse_row_json(&ws.columns, rj) {
+        // a segment may predate appended columns: the columns it lacks are NULL
+        let cells = match crate::writer::parse_row_json_padded(&ws.columns, rj) {
             Ok(c) => c,
             Err(e) => {
                 unsafe { set_err(err_buf, err_len, &format!("publish segment: row {ri}: {e}")) };

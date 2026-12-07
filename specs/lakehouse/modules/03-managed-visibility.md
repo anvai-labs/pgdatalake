@@ -136,6 +136,55 @@ the staged GUC, it answers the scan's `08000` after the GUC or a pin
 changes, and the ledger count again once restored), and a table whose attach
 row was deleted refuses with its scan's `0A000` instead of the ledger's rows.
 
+### Column layout of staged rows
+
+**Rule (binding, 2026-12-07).** A legacy staged segment's rows are positional
+and carry every column the relation had when they were written
+(`load_delta_segments_in_snapshot` decodes them under the relation's current
+column list). Every layout change is judged against that rule:
+
+- **A segment is never skipped.** One that does not decode fails the scan
+  (`55000`, with the decoder's reason and the segment id), as the bound-capture
+  overlay reader already fails on a payload it cannot decode. Skipping it —
+  the behavior before this rule — hid the rows from every scan while `count(*)`
+  kept answering `row_count` from the ledger.
+- **ADD COLUMN is served.** An appended column makes every older row a prefix
+  of the current column list, so the decoder pads the cells a row lacks with
+  NULL (`parse_row_json_padded`, on the read and the publish path alike); the
+  new column reads NULL for those rows before and after publication. This is
+  an intentional difference from a heap table: the table format has no column
+  defaults, so `ADD COLUMN ... DEFAULT` applies only to rows written after
+  it. After a write in the same transaction, ADD COLUMN keeps the
+  bound-capture path's rule, now for every staged table: the next write
+  under the changed layout is refused (`55000`) before it touches the
+  pending rows (`stage_slot`), and rolling the DDL back restores them;
+  a transaction that writes, adds the column and commits lands, its rows
+  reading NULL for the column. Before the rule a legacy entry's rows were
+  sized to the columns it was built with, and a row written after the ADD
+  overran them (observed as a corrupted row, `[2139062143,2]` for
+  `(2,20,2)`).
+- **DROP COLUMN is refused ahead of the DDL** (`0A000`, hint
+  `lakehouse.publish_staged`) while the table has unpublished legacy segments
+  or rows staged in the transaction: a row carrying the dropped column has one
+  cell too many, and a middle column would shift every cell after it. Once
+  the rows are published they live in the table's files under their own
+  schema. `managed_ddl.c`'s ProcessUtility hook carries the refusal; it acts
+  only for the relation's owner, only on an `ALTER TABLE` that drops a
+  column, only on a relation of this access method, and descends to
+  inheritance children only when the statement recurses (core refuses
+  everyone else first, as without the hook).
+- **A rebuild is refused** (`0A000`) at the AM's create callback when the
+  running statement is an `ALTER TABLE` building the replacement table
+  (`make_new_heap`, `repack.c`; `ActivePortal` names the statement): the copy
+  and swap move heap rows, and a managed table has none to move. Observed
+  before the rule: a staged table read as empty under its new column layout,
+  the empty rebuild replaced it, and every row vanished while `count(*)` still
+  answered from the ledger.
+
+Receipts: regress `managed_ddl` (RED on the base: `0 rows` after each of
+`ALTER COLUMN TYPE`, `ADD COLUMN` and `DROP COLUMN`; GREEN as the rules
+above); a heap table in the same database keeps its ordinary `ALTER TABLE`.
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged
