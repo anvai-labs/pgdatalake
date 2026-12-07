@@ -166,34 +166,44 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   mechanics: a pull request into `lakehouse-dev`, squash-merged with the
   `(#NN)` title convention once both gates hold (§1a). *(Corrected
   2026-12-06: a text of 2026-11-23 said the repository had pull requests
-  disabled and merged by a local squash; neither had been so since
-  2026-11-21, §1a.)*
+  disabled and merged by a local squash. §1a's settings date from
+  2026-11-21; every landing since 2026-11-27 has come through a pull
+  request of this repository.)*
 - **A CLEAN verdict outlives a rebase that changes no patch (amended
   2026-12-06, by the owner's decision: a rebase that changes nothing gives
   a reviewer nothing to exercise; a `git range-diff` test of that day gave
   way to the tree test below).** A verdict is given to a change, not to a
-  commit hash. Before the merge, take `<old-head>` as the head the latest
-  CLEAN verdict named and `<new-head>` as the branch's head. When
-  `<old-head>` is still the branch's head and only the base has moved,
-  rebase first, so that the `pull_request` run tests the tree that lands.
-  Let `<old-base>` be the output of
+  commit hash. Before the merge, after `git fetch origin`, take
+  `<old-head>` as the head the latest CLEAN verdict named and `<new-head>`
+  as the branch's head. Let `<old-base>` be the output of
   `git merge-base origin/lakehouse-dev <old-head>` and `<new-base>` that
-  of `git merge-base origin/lakehouse-dev <new-head>`, each different from
-  its head. `git merge-tree --write-tree --merge-base=<old-base>
-  <new-base> <old-head>` (git 2.40 or later) must exit 0, and the first
-  line of its output must equal `git rev-parse <new-head>^{tree}`. The
-  new head is then exactly what git makes of the reviewed change on the
-  new base, and the verdict carries. Anything else gets a review, under
-  this gate, of what differs: `git diff <the tree that command printed>
-  <new-head>` shows it (read past the conflict markers when it exited
-  1), and `git range-diff <old-base>..<old-head> <new-base>..<new-head>`
-  pairs the patches, though it cannot see inside a binary file. When a
+  of `git merge-base origin/lakehouse-dev <new-head>`. When `<new-base>`
+  is not `git rev-parse origin/lakehouse-dev`, the tip has moved from
+  under the branch, and the protection does not require an up-to-date
+  branch: rebase first, so that the `pull_request` run tests the tree
+  that lands, then take `<new-head>` and `<new-base>` again. If either
+  base is empty or equals its head, the verdict does not carry.
+  `git merge-tree --write-tree --merge-base=<old-base> <new-base>
+  <old-head>` (git 2.40 or later) must exit 0, and the first line of its
+  output must equal `git rev-parse <new-head>^{tree}`. The new head is
+  then exactly what git makes of the reviewed change on the new base,
+  and the verdict carries. Anything else gets a review, under this gate.
+  When the command exited 0 or 1, that review is of what differs:
+  `git diff <the tree it printed> <new-head>` shows it (read past the
+  conflict markers when it exited 1; a binary file is only named, so
+  read its blobs with `git cat-file -p`), and
+  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` pairs
+  the patches but cannot see inside a binary file either. When the
+  command printed no tree, when the two trees are equal, or when a
   reviewed patch is gone and nothing stands in its place, that review
-  covers the whole diff the merge will produce. A NOT CLEAN verdict never
-  carries: its findings stay open, and once they are addressed the gate
-  above applies again in full. **CI does not carry.** `datalake-ci` must
-  be green on the new head (the `pull_request` run, or a dispatch when
-  there is no PR; on a docs-only head the docs sentinel is its test),
+  covers the whole diff the merge will produce, `git diff <new-base>
+  <new-head>`. A NOT CLEAN verdict never carries: its findings stay
+  open, and once they are addressed the gate above applies again in
+  full. **CI does not carry.** `datalake-ci` must be green on the new
+  head: every run GitHub waits for, at least the `pull_request` run (a
+  dispatch when there is no PR). On a docs-only head its `build-and-test`
+  is skipped and the `sentinel` job of `docs-sentinel` is the test, which
+  `gh run list --workflow datalake-ci` does not show. This is needed
   because that is the first tree holding the change and the new base
   together, and that git could apply the change says only that no two
   edits met: one change can alter a default, a function's signature or a
