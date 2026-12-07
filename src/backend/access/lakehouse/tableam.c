@@ -24,8 +24,6 @@
 #include "access/genam.h"
 #include "access/multixact.h"
 #include "access/relation.h"
-#include "nodes/plannodes.h"
-#include "tcop/pquery.h"
 #include "access/sdir.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -1804,34 +1802,22 @@ lakehouse_find_write_entry(Oid relid)
 }
 
 /*
- * Does the relation have legacy staged rows that a scan still reads from the
- * ledger: unpublished segments, or rows staged in this transaction and not
- * yet captured?  Such rows are positional under the column layout the
- * relation had when they were written; managed_ddl.c refuses, ahead of the
- * DDL, the layout change a positional row cannot survive.
+ * Run one probe against an internal table of the extension as that table's
+ * owner, under a local user switch and a fresh snapshot (so rows committed
+ * after this transaction began under REPEATABLE READ are seen too — the
+ * discipline of lakehouse_ledger_exec); true when it returns a row.  `sql`
+ * carries exactly one %u, the relation's OID.
  */
-bool
-lakehouse_has_unpublished_staged_rows(Relation rel)
+static bool
+lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
 {
-	LakehouseWriteEntry *entry;
 	Oid			save_userid;
 	int			save_sec_context;
 	Snapshot	snap = GetLatestSnapshot();
 	volatile bool found = false;
 
-	entry = lakehouse_find_write_entry(RelationGetRelid(rel));
-	if (entry != NULL && entry->staged_rows > 0)
-		return true;
-
-	/*
-	 * The ledger is internal table state (REVOKE ALL FROM PUBLIC): count as
-	 * the owner under a local user switch, with a fresh snapshot so segments
-	 * committed after this transaction began under REPEATABLE READ are seen
-	 * too (the discipline of lakehouse_ledger_exec).  Only legacy segments
-	 * count: the certified publication path owns the rest.
-	 */
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(capture_table_owner(owner_table, false),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -1840,10 +1826,7 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
 
 		SPI_connect();
 		PushActiveSnapshot(snap);
-		ret = SPI_execute(psprintf("SELECT 1 FROM lakehouse.lakehouse_delta_segments"
-								   " WHERE relid = %u AND NOT published"
-								   " AND authority_id IS NULL LIMIT 1",
-								   (unsigned) RelationGetRelid(rel)),
+		ret = SPI_execute(psprintf(sql, (unsigned) RelationGetRelid(rel)),
 						  true, 0);
 		found = (ret == SPI_OK_SELECT && SPI_processed > 0);
 		PopActiveSnapshot();
@@ -1855,6 +1838,51 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
 	}
 	PG_END_TRY();
 	return found;
+}
+
+/*
+ * Does the relation have legacy staged rows that a scan still reads from the
+ * ledger: unpublished segments, or rows staged in this transaction and not
+ * yet captured?  Such rows are positional under the column layout the
+ * relation had when they were written; managed_ddl.c refuses, ahead of the
+ * DDL, the layout change a positional row cannot survive.
+ */
+bool
+lakehouse_has_unpublished_staged_rows(Relation rel)
+{
+	LakehouseWriteEntry *entry;
+
+	entry = lakehouse_find_write_entry(RelationGetRelid(rel));
+	if (entry != NULL && entry->staged_rows > 0)
+		return true;
+	return lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
+							   "SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+							   " WHERE relid = %u AND NOT published"
+							   " AND authority_id IS NULL LIMIT 1");
+}
+
+/*
+ * Is the relation's column layout fixed, so that ADD COLUMN would leave the
+ * table unreadable or its rows unpublishable?  Yes once the table has an
+ * identity — an attach row or a table= option: the schema of its files was
+ * fixed when the remote table was created or attached — or any legacy ledger
+ * segment.  A capture-bound table is not decided here: the certified
+ * publication path owns its schema approval.
+ */
+bool
+lakehouse_ddl_layout_is_fixed(Relation rel)
+{
+	LakehouseOptions opts;
+
+	memset(&opts, 0, sizeof(opts));
+	if (decode_lakehouse_reloptions(rel, &opts))
+		return true;
+	return lakehouse_ddl_probe(rel, "managed_tables",
+							   "SELECT 1 FROM lakehouse.managed_tables"
+							   " WHERE relid = %u LIMIT 1") ||
+		lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
+							"SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+							" WHERE relid = %u LIMIT 1");
 }
 
 LakehouseWriteEntry *
@@ -3144,6 +3172,17 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					lakehouse_overlay_tid(scan, slot);
 					for (k = 0; k < tupdesc->natts; k++)
 					{
+						/*
+						 * A column appended after the row was staged (DDL in
+						 * this transaction) reads NULL: the row is a prefix
+						 * of the current layout, as a stored segment is.
+						 */
+						if (k >= entry->natts)
+						{
+							slot->tts_values[k] = PointerGetDatum(NULL);
+							slot->tts_isnull[k] = true;
+							continue;
+						}
 						slot->tts_values[k] = row[k];
 						slot->tts_isnull[k] = nulls[k];
 					}
@@ -3540,7 +3579,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 								(long long) seg_id,
 								RelationGetRelationName(scan->rs_base.rs_rd)),
 						 errdetail("%s", delta_err[0] ? delta_err : "the segment's payload did not decode"),
-						 errhint("A segment carries the columns the relation had when it was written: re-add a column dropped since it, or publish the table's staged rows before changing its columns.")));
+						 errhint("A segment carries the columns the table had when it was written; this one has more cells than the table has columns, so a column was dropped while its rows were still staged. Restore the column (its values are in the segment) or remove the segment.")));
 			scan->delta_rows[scan->n_delta++] = rows;
 		}
 	}
@@ -5531,35 +5570,6 @@ lakehouse_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 
 /* ---------------- DDL callbacks ---------------- */
 
-/*
- * Is the running portal's utility statement of this node tag?  Core sets
- * ActivePortal in PortalRunUtility for the whole of standard_ProcessUtility,
- * so an access-method callback reached from DDL can see which statement is
- * running; the portal's statement is the PlannedStmt (a utility node sits in
- * its utilityStmt).
- */
-static bool
-lakehouse_portal_utility_is(NodeTag tag)
-{
-	ListCell   *lc;
-
-	/*
-	 * the portal's statements are PlannedStmts; a utility node is in
-	 * utilityStmt
-	 */
-	if (ActivePortal == NULL)
-		return false;
-	foreach(lc, ActivePortal->stmts)
-	{
-		PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc);
-
-		if (pstmt->commandType == CMD_UTILITY && pstmt->utilityStmt != NULL &&
-			nodeTag(pstmt->utilityStmt) == tag)
-			return true;
-	}
-	return false;
-}
-
 static void
 lakehouse_relation_set_new_filelocator(Relation rel,
 									   const RelFileLocator *newrlocator,
@@ -5593,26 +5603,26 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 
 	/*
 	 * A table REBUILD — the ALTER TABLE actions that need one (a column
-	 * type change that is not binary-coercible, SET ACCESS METHOD) — goes
-	 * through make_new_heap: a new relation of this access method created by
-	 * the ALTER TABLE statement, filled from the old one by ATRewriteTable,
-	 * then swapped in by finish_heap_swap (repack.c, tablecmds.c).  The
-	 * rebuild copies rows from one heap into another; a managed table's rows
-	 * live in the table's files and segments, so the swap discards them —
-	 * observed: a staged table read as empty under its new column layout, the
-	 * empty rebuild replaced it, and every row vanished while count(*) still
-	 * answered from the ledger.  Core creates the replacement inside the
-	 * statement's portal, so ActivePortal names the ALTER TABLE; no user DDL
-	 * creates a relation of this access method from inside an ALTER TABLE.
-	 * CLUSTER and VACUUM FULL are refused earlier
-	 * (lakehouse_relation_copy_data).
+	 * type or length change it cannot make in place, SET ACCESS METHOD) —
+	 * goes through make_new_heap: a new relation of this access method
+	 * created by the ALTER TABLE statement, filled from the old one by
+	 * ATRewriteTable, then swapped in by finish_heap_swap (repack.c,
+	 * tablecmds.c).  The rebuild copies rows from one heap into another; a
+	 * managed table's rows live in the table's files and segments, so the
+	 * swap discards them — observed: a staged table read as empty under its
+	 * new column layout, the empty rebuild replaced it, and every row
+	 * vanished while count(*) still answered from the ledger.  managed_ddl.c
+	 * counts the ALTER TABLE statements running in this backend (at every
+	 * nesting level, SPI included); no user DDL creates a relation of this
+	 * access method from inside an ALTER TABLE.  CLUSTER and VACUUM FULL are
+	 * refused earlier (lakehouse_relation_copy_data).
 	 */
 	if (rel->rd_createSubid != InvalidSubTransactionId &&
-		lakehouse_portal_utility_is(T_AlterTableStmt))
+		lakehouse_ddl_running_alter_table())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: rebuilding a managed table is not supported yet"),
-				 errdetail("ALTER TABLE is copying the table into a new one and swapping it in (a column type change that is not binary-coercible, or SET ACCESS METHOD). Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them."),
+				 errdetail("ALTER TABLE is rebuilding the table into a new one and swapping it in, as it does for a column type or length change it cannot make in place. Managed tables keep their rows in the table's files and segments rather than in a heap, so the swap would discard them."),
 				 errhint("Create a table with the new definition and copy the rows with INSERT ... SELECT.")));
 
 	if (rel->rd_createSubid == InvalidSubTransactionId)

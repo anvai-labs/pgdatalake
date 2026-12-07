@@ -109,15 +109,15 @@ SELECT lakehouse.write_to_branch('public.sessions', 'etl-2026-11-19', from => 'm
 ```
 
 *(Amended 2026-12-07 — the column rules a managed table enforces today, module 03
-"Column layout of staged rows".) `ADD COLUMN` works on a managed table: rows
-written before it read NULL for the new column (the table format has no column
-defaults); after a write in the same transaction, the next write under the
-new layout is refused (`55000`) until the DDL is rolled back. `DROP COLUMN`
-is refused while the table has unpublished staged rows
-(publish first: `lakehouse.publish_staged`). A rebuild — a column type change
-that is not binary-coercible, `SET ACCESS METHOD` — is refused as `CLUSTER`
-is: managed rows do not live in a heap to be swapped. `RENAME COLUMN` and
-`ALTER COLUMN ... SET DEFAULT` are ordinary catalog changes.
+"Column layout of staged rows".) A managed table's column layout is fixed
+once it has an identity or staged rows: `ADD COLUMN` is refused (`0A000`);
+`DROP COLUMN` is refused while the table has unpublished staged rows
+(publish first: `lakehouse.publish_staged`); a rebuild — any `ALTER TABLE`
+action core rebuilds the table for — and `SET ACCESS METHOD` are refused as
+`CLUSTER` is, since managed rows do not live in a heap to be swapped.
+`RENAME COLUMN`, `ALTER COLUMN ... SET DEFAULT` and `DROP COLUMN IF EXISTS`
+on a missing column are ordinary catalog behavior, and a table without an
+identity may still change its columns.
 
 DROP: `DROP TABLE` on managed tables deletes catalog entry and (async) removes the
 Iceberg table from the catalog with `purge` semantics — governed by
