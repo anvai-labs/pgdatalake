@@ -162,12 +162,17 @@ against that:
   dropped values (all probed). The refusal is applied to the relation the
   statement names and, when the statement recurses, to its inheritance
   children and partitions, because core applies the change to them as
-  well, and to the columns of a materialized view. A table without an
-  identity may still add, drop and rename columns; `ADD COLUMN IF NOT
-  EXISTS` on a column the table has, `DROP COLUMN IF EXISTS` and `ALTER
-  TABLE IF EXISTS` on what is missing stay core's NOTICE, and renaming a
-  column the table does not have stays core's own error. `managed_ddl.c`'s
-  ProcessUtility hook carries the
+  well, and to the columns of a materialized view. A child that already
+  has an added column is core's merge (a NOTICE), not a refusal. A table
+  without an identity may still add, drop and rename columns; `ADD COLUMN
+  IF NOT EXISTS` on a column the table has, `DROP COLUMN IF EXISTS` and
+  `ALTER TABLE IF EXISTS` on what is missing stay core's NOTICE, renaming a
+  column the table does not have stays core's own error, and setting the
+  access method a table already uses stays core's no-op. The hook takes no
+  lock into core's own lock request and tolerates a relation dropped while
+  it looks (no relation, nothing to check; 800 concurrent `ALTER TABLE`s
+  against 400 `DROP`/`CREATE` cycles of the same heap table: no error).
+  `managed_ddl.c`'s ProcessUtility hook carries the
   refusals, for the relation's owner only, in databases without the
   extension it matches no relation (an access-method OID of 0 is also that
   of views, sequences, foreign and partitioned tables), and it leaves a
@@ -206,14 +211,20 @@ against that:
   them. For a legacy table this is reached by a type change core makes in
   place (`varchar(n)` → `text`, regress `managed_ddl`); an appended column
   is already refused at the DDL.
-- **A rebuild is refused** (`0A000`) at the AM's create callback while an
-  `ALTER TABLE` or a `REFRESH MATERIALIZED VIEW` runs: `managed_ddl.c`
-  counts those statements at every nesting level — SPI included, where
-  `ActivePortal` would name only the outer statement — so a rebuild under a
-  `DO` block or a PL/pgSQL `EXECUTE` is refused too (before this rule that
-  path reached `pfree called with invalid pointer`), and refreshing a
-  lakehouse materialized view (`make_new_heap`'s other caller) is refused
-  instead of running silently. Changing the access method of a managed
+- **A rebuild is refused** (`0A000`) at the AM's create callback when the
+  relation being created is a rebuild's replacement: `managed_ddl.c`
+  counts the `ALTER TABLE` and `REFRESH MATERIALIZED VIEW` statements
+  running at every nesting level — SPI included, where `ActivePortal` would
+  name only the outer statement — and the replacement is recognized by
+  core's naming (`pg_temp_<the source's OID>`, `make_new_heap`) together
+  with the `AccessExclusiveLock` the running statement holds on that
+  source, whatever its access method (`SET ACCESS METHOD` rebuilds into
+  this one). So a rebuild under a `DO` block or a PL/pgSQL `EXECUTE` is
+  refused too (before this rule that path reached `pfree called with
+  invalid pointer`), refreshing a lakehouse materialized view
+  (`make_new_heap`'s other caller) is refused instead of running silently,
+  and a managed table an event trigger creates inside another table's
+  `ALTER TABLE` is not mistaken for a rebuild (regress `managed_ddl`). Changing the access method of a managed
   table is refused in both directions (`0A000`, the hook): the rebuild
   copies heap rows, and a managed table has none to move. Observed before
   the rule: a staged table read as empty under its new column layout, the

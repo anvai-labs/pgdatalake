@@ -181,6 +181,7 @@ extern LakehouseWriteEntry *lakehouse_find_write_entry(Oid relid);
 extern bool lakehouse_has_unpublished_staged_rows(Relation rel);
 extern bool lakehouse_ddl_layout_is_fixed(Relation rel);
 extern bool lakehouse_ddl_running_alter_table(void);
+extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
 extern LakehouseWriteEntry *get_write_entry(Relation rel);
 extern char *lakehouse_build_schema_json(TupleDesc tupdesc);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);

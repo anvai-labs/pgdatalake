@@ -5604,21 +5604,20 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 	/*
 	 * A table REBUILD — the ALTER TABLE actions that need one (a column
 	 * type or length change it cannot make in place, SET ACCESS METHOD) —
-	 * goes through make_new_heap: a new relation of this access method
-	 * created by the ALTER TABLE statement, filled from the old one by
-	 * ATRewriteTable, then swapped in by finish_heap_swap (repack.c,
-	 * tablecmds.c).  The rebuild copies rows from one heap into another; a
-	 * managed table's rows live in the table's files and segments, so the
-	 * swap discards them — observed: a staged table read as empty under its
-	 * new column layout, the empty rebuild replaced it, and every row
-	 * vanished while count(*) still answered from the ledger.  managed_ddl.c
-	 * counts the ALTER TABLE statements running in this backend (at every
-	 * nesting level, SPI included); no user DDL creates a relation of this
-	 * access method from inside an ALTER TABLE.  CLUSTER and VACUUM FULL are
-	 * refused earlier (lakehouse_relation_copy_data).
+	 * goes through make_new_heap: a new relation of this access method named
+	 * after the rebuilt one, filled from the old one by ATRewriteTable, then
+	 * swapped in by finish_heap_swap (repack.c, tablecmds.c).  The rebuild
+	 * copies rows from one heap into another; a managed table's rows live in
+	 * the table's files and segments, so the swap discards them — observed:
+	 * a staged table read as empty under its new column layout, the empty
+	 * rebuild replaced it, and every row vanished while count(*) still
+	 * answered from the ledger. lakehouse_ddl_is_rebuild_target recognizes
+	 * the replacement by core's naming and the lock the running statement
+	 * holds on its source, at every nesting level (SPI included).  CLUSTER
+	 * and VACUUM FULL are refused earlier (lakehouse_relation_copy_data).
 	 */
 	if (rel->rd_createSubid != InvalidSubTransactionId &&
-		lakehouse_ddl_running_alter_table())
+		lakehouse_ddl_is_rebuild_target(rel))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: rebuilding a managed table is not supported yet"),

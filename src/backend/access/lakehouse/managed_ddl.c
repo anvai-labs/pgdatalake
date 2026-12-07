@@ -62,11 +62,15 @@
 #include "access/genam.h"
 #include "access/relation.h"
 #include "access/relscan.h"
+#include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
+#include "nodes/pg_list.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
+#include "commands/defrem.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "tcop/utility.h"
@@ -101,6 +105,42 @@ lakehouse_ddl_running_alter_table(void)
 }
 
 /*
+ * Is `rel` the replacement relation of a running rebuild?  make_new_heap
+ * (repack.c) names it pg_temp_<the source relation's OID>, and the running
+ * ALTER TABLE or REFRESH holds AccessExclusiveLock on that source.  The
+ * name alone would also match a user table created by an event trigger
+ * firing inside the statement, so the lock is what decides.  The source
+ * may use another access method: SET ACCESS METHOD rebuilds into this one.
+ */
+bool
+lakehouse_ddl_is_rebuild_target(Relation rel)
+{
+	const char *name = RelationGetRelationName(rel);
+	Oid			source;
+	Relation	src;
+	bool		match;
+
+	if (!lakehouse_ddl_running_alter_table() ||
+		strncmp(name, "pg_temp_", strlen("pg_temp_")) != 0)
+		return false;
+	source = (Oid) pg_strtoint32(name + strlen("pg_temp_"));
+	if (!OidIsValid(source))
+		return false;
+
+	/*
+	 * Opening the source takes a share lock, which a backend holding the
+	 * exclusive lock may do; the exclusive lock itself is what says the
+	 * running statement rebuilds this source.
+	 */
+	src = try_relation_open(source, AccessShareLock);
+	if (src == NULL)
+		return false;
+	match = CheckRelationLockedByMe(src, AccessExclusiveLock, true);
+	table_close(src, AccessShareLock);
+	return match;
+}
+
+/*
  * Open a relation for the pre-check: locked AccessShare for the read, and
  * released again by lakehouse_ddl_close before the hook returns (see the
  * file header).  NoLock would be the natural choice, but relation_open
@@ -109,8 +149,12 @@ lakehouse_ddl_running_alter_table(void)
 static Relation
 lakehouse_ddl_open(Oid relid)
 {
+	/*
+	 * The relation was resolved without a lock, so it may have been dropped
+	 * meanwhile: no relation, nothing to check (core speaks for itself).
+	 */
 	LockRelationOid(relid, AccessShareLock);
-	return relation_open(relid, NoLock);
+	return try_relation_open(relid, NoLock);
 }
 
 static void
@@ -139,20 +183,31 @@ lakehouse_ddl_is_managed(Relation rel)
 /*
  * Refuse ADD COLUMN, or RENAME COLUMN, on a managed table whose column
  * layout is fixed (lakehouse_ddl_layout_is_fixed).  `what` names the
- * statement.  The relation's inheritance children and partitions are
- * checked too when the statement recurses (not `ALTER TABLE ONLY`), because
- * core applies the change to them as well.
+ * statement, `column` the column it names and `must_have_column` whether a
+ * target takes part in the change by having the column (RENAME) or by
+ * lacking it (ADD COLUMN: core merges an added column into a child that
+ * has it, with a NOTICE).  The relation's inheritance children and
+ * partitions are checked too when the statement recurses (not `ALTER TABLE
+ * ONLY`), because core applies the change to them as well.
  */
 static void
-lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, bool recurse)
+lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, const char *column,
+								 bool must_have_column, bool recurse)
 {
 	Relation	rel;
 	bool		refuse;
+	char	   *relname;
 
 	rel = lakehouse_ddl_open(relid);
-	refuse = (lakehouse_ddl_is_managed(rel) &&
-			  !lakehouse_rel_is_capture_bound(relid) &&
-			  lakehouse_ddl_layout_is_fixed(rel));
+	if (rel == NULL)
+		return;
+	refuse = (column == NULL ||
+			  SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
+									CStringGetDatum(column)) == must_have_column) &&
+		lakehouse_ddl_is_managed(rel) &&
+		!lakehouse_rel_is_capture_bound(relid) &&
+		lakehouse_ddl_layout_is_fixed(rel);
+	relname = pstrdup(RelationGetRelationName(rel));
 	lakehouse_ddl_close(rel);
 
 	if (refuse)
@@ -161,7 +216,7 @@ lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, bool recurse)
 				 errmsg("lakehouse: %s is not supported on a managed table once its schema is fixed",
 						what),
 				 errdetail("\"%s\" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.",
-						   quote_identifier(get_rel_name(relid))),
+						   quote_identifier(relname)),
 				 errhint("Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).")));
 
 	if (recurse)
@@ -170,17 +225,27 @@ lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, bool recurse)
 		ListCell   *lc;
 
 		foreach(lc, children)
-			lakehouse_ddl_guard_fixed_layout(lfirst_oid(lc), what, recurse);
+			lakehouse_ddl_guard_fixed_layout(lfirst_oid(lc), what, column,
+											 must_have_column, recurse);
 		list_free(children);
 	}
 }
 
 static void
-lakehouse_ddl_guard_set_access_method(Oid relid)
+lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 {
 	Relation	rel;
 
 	rel = lakehouse_ddl_open(relid);
+	if (rel == NULL)
+		return;
+
+	/* core no-ops the statement when the table already uses the method */
+	if (amname != NULL && get_am_oid(amname, true) == RelationGetForm(rel)->relam)
+	{
+		lakehouse_ddl_close(rel);
+		return;
+	}
 	if (lakehouse_ddl_is_managed(rel))
 	{
 		lakehouse_ddl_close(rel);
@@ -209,6 +274,8 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 	bool		drops_column = false;
 
 	rel = lakehouse_ddl_open(relid);
+	if (rel == NULL)
+		return;
 	foreach(lc, cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -221,14 +288,18 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 	if (drops_column && lakehouse_ddl_is_managed(rel) &&
 		lakehouse_has_unpublished_staged_rows(rel))
 	{
+		char	   *relname = pstrdup(quote_qualified_identifier(
+																 get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+																 RelationGetRelationName(rel)));
+
 		lakehouse_ddl_close(rel);
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: DROP COLUMN is not supported on a managed table with unpublished staged rows"),
 				 errdetail("Staged rows keep the columns the table had when they were written; dropping a column they carry would leave every scan of \"%s\" failing.",
-						   quote_identifier(get_rel_name(relid))),
+						   relname),
 				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
-						 quote_identifier(get_rel_name(relid)))));
+						 relname)));
 	}
 	lakehouse_ddl_close(rel);
 
@@ -248,6 +319,7 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	bool		any_drop = false;
 	bool		any_fixed = false;
 	bool		any_am = false;
+	const char *amname = NULL;
 	Oid			relid;
 	ListCell   *lc;
 
@@ -269,7 +341,10 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 									CStringGetDatum(((ColumnDef *) cmd->def)->colname))))
 			any_fixed = true;
 		if (cmd->subtype == AT_SetAccessMethod)
+		{
 			any_am = true;
+			amname = cmd->name;
+		}
 	}
 	if (!any_drop && !any_fixed && !any_am)
 		return;
@@ -282,14 +357,15 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	if (OidIsValid(relid) && object_ownercheck(RelationRelationId, relid, GetUserId()))
 	{
 		if (any_am)
-			lakehouse_ddl_guard_set_access_method(relid);
+			lakehouse_ddl_guard_set_access_method(relid, amname);
 		foreach(lc, stmt->cmds)
 		{
 			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
 			if (cmd->subtype == AT_AddColumn)
 				lakehouse_ddl_guard_fixed_layout(relid, "ADD COLUMN",
-												 stmt->relation->inh);
+												 ((ColumnDef *) cmd->def)->colname,
+												 false, stmt->relation->inh);
 		}
 		if (any_drop)
 			lakehouse_ddl_guard_drop_column(relid, stmt->cmds,
@@ -321,8 +397,8 @@ lakehouse_ddl_guard_rename(RenameStmt *stmt)
 	if (OidIsValid(relid) && SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
 												   CStringGetDatum(stmt->subname)) &&
 		object_ownercheck(RelationRelationId, relid, GetUserId()))
-		lakehouse_ddl_guard_fixed_layout(relid, "RENAME COLUMN",
-										 stmt->relation->inh);
+		lakehouse_ddl_guard_fixed_layout(relid, "RENAME COLUMN", stmt->subname,
+										 true, stmt->relation->inh);
 }
 
 static void

@@ -49,13 +49,13 @@ ALTER TABLE IF EXISTS ddl_nosuch ADD COLUMN c int;
 ALTER TABLE ddl_t ADD COLUMN IF NOT EXISTS id int;
 SELECT * FROM ddl_t ORDER BY id;
 
--- The hook is preloaded: in a database without the extension it must leave
--- column DDL on every other kind of relation exactly as core has it --
--- heap tables, and views, sequences and partitioned tables, whose access
--- method is none (relam 0), which is also the extension's OID where it is
--- not installed.
+-- In a database without the extension the hook (loaded here as the preload
+-- would) must leave column DDL on every other kind of relation exactly as
+-- core has it -- heap tables, and views, sequences and partitioned tables,
+-- whose access method is none (relam 0), which is also the extension's OID
+-- where it is not installed.
 \! createdb regression_lh_noext
-\! psql -XqAt -d regression_lh_noext -c "CREATE TABLE h (a int); CREATE TABLE pt (a int, b int) PARTITION BY RANGE (a); CREATE VIEW v AS SELECT a FROM h; CREATE SEQUENCE seq; ALTER TABLE pt ADD COLUMN c int; ALTER TABLE pt DROP COLUMN b; ALTER TABLE pt RENAME COLUMN a TO a2; ALTER TABLE pt SET ACCESS METHOD heap; ALTER TABLE v RENAME COLUMN a TO b; ALTER TABLE h ADD COLUMN IF NOT EXISTS a int; SELECT 'noext ddl ok';" 2>&1
+\! psql -XqAt -d regression_lh_noext -c "LOAD 'lakehouse'; CREATE TABLE h (a int); CREATE TABLE pt (a int, b int) PARTITION BY RANGE (a); CREATE VIEW v AS SELECT a FROM h; CREATE SEQUENCE seq; ALTER TABLE pt ADD COLUMN c int; ALTER TABLE pt DROP COLUMN b; ALTER TABLE pt RENAME COLUMN a TO a2; ALTER TABLE pt SET ACCESS METHOD heap; ALTER TABLE v RENAME COLUMN a TO b; ALTER TABLE h ADD COLUMN IF NOT EXISTS a int; SELECT 'noext ddl ok';" 2>&1
 \! dropdb regression_lh_noext
 
 -- DROP COLUMN on rows that carry the column is refused ahead of the DDL
@@ -140,8 +140,39 @@ ALTER TABLE ddl_heap ADD COLUMN c int;
 ALTER TABLE ddl_heap ALTER COLUMN b TYPE bigint;
 SELECT * FROM ddl_heap;
 
+-- An event trigger that creates a managed table fires inside another
+-- table's ALTER TABLE: that ALTER TABLE is not a rebuild of the created
+-- table, and must succeed.
+CREATE FUNCTION ddl_et_fn() RETURNS event_trigger
+    AS $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'ddl_et_made') THEN
+            CREATE TABLE ddl_et_made (id int) USING lakehouse WITH (write_mode = 'staged');
+        END IF;
+    END $$
+    LANGUAGE plpgsql;
+CREATE EVENT TRIGGER ddl_et ON ddl_command_end EXECUTE FUNCTION ddl_et_fn();
+ALTER TABLE ddl_heap ADD COLUMN d int;
+DROP EVENT TRIGGER ddl_et;
+DROP TABLE ddl_et_made;
+
+-- An added column a managed child already has is core's merge (a NOTICE),
+-- not a change to the child's layout; one it lacks is refused.
+CREATE TABLE ddl_merge_p (id int, q int);
+CREATE TABLE ddl_merge_c (id int, q int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_merge_c', 'ns.ddl_merge_c', 'ddl_srv');
+ALTER TABLE ddl_merge_c INHERIT ddl_merge_p;
+ALTER TABLE ddl_merge_p ADD COLUMN IF NOT EXISTS q int;
+ALTER TABLE ddl_merge_p ADD COLUMN newq int;
+ALTER TABLE ddl_merge_c NO INHERIT ddl_merge_p;
+
+-- Setting the access method a table already uses is core's no-op.
+ALTER TABLE ddl_t SET ACCESS METHOD lakehouse;
+SELECT * FROM ddl_t ORDER BY id;
+
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
+DROP TABLE ddl_merge_c;
+DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;
 DROP TABLE ddl_p;
 DROP TABLE ddl_v;
@@ -149,3 +180,4 @@ DROP TABLE ddl_t;
 DROP USER MAPPING FOR CURRENT_USER SERVER ddl_srv;
 DROP SERVER ddl_srv;
 DROP ROLE ddl_other;
+DROP FUNCTION ddl_et_fn();
