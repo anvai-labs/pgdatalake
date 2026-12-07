@@ -27,6 +27,17 @@ SELECT count(DISTINCT routine_name) AS newest_sql_objects
    AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
                          'table_auto_publish');
 
+-- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
+-- accessor. A configuration SEQUENCE the script mints: the identity must
+-- exist before the first publish, and pg_dump carries a configuration
+-- sequence as setval.
+SELECT last_value > 0 AS identity_minted,
+       'lakehouse.ledger_identity_seq'::regclass = ANY(extconfig) AS identity_dumped
+  FROM lakehouse.ledger_identity_seq, pg_extension WHERE extname = 'lakehouse';
+SELECT lakehouse.ledger_identity() = lakehouse.ledger_identity()
+       AND lakehouse.ledger_identity() = last_value AS identity_reads_the_sequence
+  FROM lakehouse.ledger_identity_seq;
+
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

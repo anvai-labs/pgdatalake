@@ -1678,6 +1678,13 @@ pub enum PgDatalakeCommitFailure {
     Other,
     Conflict,
     Unknown,
+    /// Spec 15 §4.3.1 rule 3: the base already carried this operation (both
+    /// marker keys); `last_snapshot_id` holds that snapshot. Finalize
+    /// against it — nothing was committed.
+    AlreadyCommitted,
+    /// Spec 15 §4.3.1 rule 3: the base carried some of this set's segments
+    /// under another operation. Restart the publish with a fresh selection.
+    Overlap,
 }
 
 /// An open managed-append write session (M2 slice 27b): accumulates rows
@@ -1707,6 +1714,15 @@ pub struct WriteSession {
     /// snapshot id of the LAST successful commit (P4 ledger)
     last_snapshot_id: i64,
     last_commit_failure: PgDatalakeCommitFailure,
+    /// Spec 15 §4.3.1: the operation marker the next append commit stamps and
+    /// checks against every freshly loaded base. Set by the C publisher
+    /// before emitting, kept until it clears it (the post-commit verify
+    /// reads it back). `None` for unmarked commits (COW overwrite).
+    marker: Option<crate::catalog::publication::LegacyMarker>,
+    /// The ledger this session publishes for: named before the first rule-1
+    /// lookup, inherited by every marker armed after it, and kept after a
+    /// marker is cleared.
+    ledger_id: Option<String>,
 }
 
 /// Check that the row's source scan and the write session resolved the same COW base.
@@ -1900,6 +1916,8 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         last_avg_row_bytes: 64,
         last_snapshot_id: 0,
         last_commit_failure: PgDatalakeCommitFailure::Other,
+        marker: None,
+        ledger_id: None,
     });
     Box::into_raw(ws)
 }
@@ -2249,6 +2267,235 @@ pub unsafe extern "C" fn pg_datalake_write_last_snapshot_id(ws: *mut WriteSessio
     match unsafe { ws.as_ref() } {
         Some(w) => w.last_snapshot_id,
         None => 0,
+    }
+}
+
+/// Read a NUL-terminated C string; `None` on NULL or invalid UTF-8.
+///
+/// # Safety
+/// `ptr` must be NULL or a valid NUL-terminated string.
+unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees a valid NUL-terminated string
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(std::borrow::ToOwned::to_owned)
+}
+
+/// Decode hex text; `None` on odd length or a non-hex digit.
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((value(pair[0])? << 4) | value(pair[1])?))
+        .collect()
+}
+
+/// Spec 15 §4.3.1 rule 2: name the LEDGER this session publishes for, before
+/// the first reconciliation lookup (rule 1) and marker (rule 2). Segment ids
+/// are ledger-local (every database's identity sequence starts at 1), so
+/// reconciliation and overlap only ever consider carriers of this ledger;
+/// `ledger_id` is the database's identity (decimal text of the value
+/// `lakehouse.ledger_identity()` reads), read by the C publisher. Last
+/// call wins and drops any armed marker (a marker belongs to the ledger it
+/// was armed under); the ledger itself survives
+/// `pg_datalake_write_clear_marker`.
+///
+/// # Safety
+/// `ws` must be a live handle; `ledger_id` a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_set_ledger(
+    ws: *mut WriteSession,
+    ledger_id: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    let ws_opt = unsafe { ws.as_mut() };
+    let Some(ws) = ws_opt else {
+        unsafe { set_err(err_buf, err_len, "write set ledger: NULL session") };
+        return false;
+    };
+    let Some(ledger_id) = (unsafe { read_c_str(ledger_id) })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        unsafe { set_err(err_buf, err_len, "write set ledger: ledger id is missing") };
+        return false;
+    };
+    ws.ledger_id = Some(ledger_id);
+    ws.marker = None;
+    true
+}
+
+/// Spec 15 §4.3.1 rule 2: arm the session with the operation marker its next
+/// append commit stamps and checks. `input_digest_hex` is the 64-character
+/// hex SHA-256 over the set's `(seg_id, payload length, sha256(payload))`
+/// triples; the operation id is derived from it (first 16 bytes, UUID form),
+/// so the caller never forms it separately. `segment_ids_csv` is the
+/// comma-separated segment ids. The marker carries the ledger set with
+/// `pg_datalake_write_set_ledger` (required first). Replaces any previous
+/// marker.
+///
+/// # Safety
+/// `ws` must be a live handle; the strings must be valid NUL-terminated C
+/// strings or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_set_marker(
+    ws: *mut WriteSession,
+    input_digest_hex: *const c_char,
+    segment_ids_csv: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    let ws_opt = unsafe { ws.as_mut() };
+    let Some(ws) = ws_opt else {
+        unsafe { set_err(err_buf, err_len, "write set marker: NULL session") };
+        return false;
+    };
+    let fail = |msg: &str| {
+        unsafe { set_err(err_buf, err_len, msg) };
+        false
+    };
+    let hex_opt = unsafe { read_c_str(input_digest_hex) };
+    let Some(hex) = hex_opt else {
+        return fail("write set marker: input digest is missing");
+    };
+    let Some(input_digest) = decode_hex(hex.trim()) else {
+        return fail("write set marker: input digest is not hex");
+    };
+    let Ok(input_digest) = <[u8; 32]>::try_from(input_digest.as_slice()) else {
+        return fail("write set marker: input digest is not 32 bytes");
+    };
+    let ids: Vec<i64> = unsafe { read_c_str(segment_ids_csv) }
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|part| part.trim().parse::<i64>().ok())
+        .collect();
+    if ids.is_empty() {
+        return fail("write set marker: no segment ids");
+    }
+    let Some(ledger_id) = ws.ledger_id.clone() else {
+        return fail("write set marker: no ledger id armed");
+    };
+    ws.marker = Some(crate::catalog::publication::LegacyMarker::from_digest(
+        input_digest,
+        ids,
+        ledger_id,
+    ));
+    true
+}
+
+/// Drop the session's operation marker (the publisher does so after its
+/// post-commit verify, or before re-arming for the next set).
+///
+/// # Safety
+/// `ws` must be a live handle or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_clear_marker(ws: *mut WriteSession) {
+    if let Some(ws) = unsafe { ws.as_mut() } {
+        ws.marker = None;
+    }
+}
+
+/// Spec 15 §4.3.1 rule 1: which of `segment_ids_csv` were already committed
+/// by a snapshot in `main`'s ancestry. Returns a JSON object
+/// `{"<seg_id>": <snapshot_id>, ...}` (caller frees with
+/// `pg_datalake_write_commit_result_free`), NULL on error.
+///
+/// # Safety
+/// `ws` must be a live handle; `segment_ids_csv` a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_find_published(
+    ws: *mut WriteSession,
+    segment_ids_csv: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut c_char {
+    let ws_opt = unsafe { ws.as_ref() };
+    let Some(ws) = ws_opt else {
+        unsafe { set_err(err_buf, err_len, "write find published: NULL session") };
+        return std::ptr::null_mut();
+    };
+    let ids: Vec<i64> = unsafe { read_c_str(segment_ids_csv) }
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|part| part.trim().parse::<i64>().ok())
+        .collect();
+    let empty = || match std::ffi::CString::new("{}") {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    };
+    if ids.is_empty() {
+        return empty();
+    }
+    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+    let Some(ledger_id) = ws.ledger_id.as_deref() else {
+        unsafe { set_err(err_buf, err_len, "write find published: no ledger id armed") };
+        return std::ptr::null_mut();
+    };
+    match ws
+        .client
+        .published_segments(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
+    {
+        Ok(found) => {
+            // serde_json spells integer map keys as strings: {"<seg>": <snap>}
+            let text = serde_json::to_string(&found).unwrap_or_else(|_| "{}".into());
+            match std::ffi::CString::new(text) {
+                Ok(c) => c.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &format!("lakehouse find published: {e}")) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Spec 15 §4.3.1 rule 4: after the commit, exactly one snapshot in `main`'s
+/// ancestry carries the session's marker; returns its id, or 0 with `err`
+/// set when the publication cannot be verified.
+///
+/// # Safety
+/// `ws` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_verify_marker(
+    ws: *mut WriteSession,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i64 {
+    let ws_opt = unsafe { ws.as_ref() };
+    let Some(ws) = ws_opt else {
+        unsafe { set_err(err_buf, err_len, "write verify marker: NULL session") };
+        return 0;
+    };
+    let Some(marker) = ws.marker.as_ref() else {
+        unsafe { set_err(err_buf, err_len, "write verify marker: no marker armed") };
+        return 0;
+    };
+    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+    match ws
+        .client
+        .verify_marker(&ws.state, &ns_refs, &ws.table, marker)
+    {
+        Ok(id) => id,
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &format!("lakehouse verify marker: {e}")) };
+            0
+        }
     }
 }
 
@@ -2730,6 +2977,25 @@ unsafe fn commit_internal(
     err_len: usize,
 ) -> *mut c_char {
     ws.last_commit_failure = PgDatalakeCommitFailure::Other;
+    // spec 15 §4.3.1: a legacy publish's marker belongs to an APPEND. A
+    // session that still carries one (a publish that failed after arming it)
+    // must never stamp the transaction's own copy-on-write commit: refuse,
+    // and drop the marker so the retry is clean.
+    if !deleted.is_empty() {
+        if let Some(marker) = ws.marker.take() {
+            unsafe {
+                set_err(
+                    err_buf,
+                    err_len,
+                    &format!(
+                        "write commit: a copy-on-write commit cannot run under a legacy publish marker (segments {:?}); the marker is dropped, retry",
+                        marker.segment_ids
+                    ),
+                );
+            }
+            return std::ptr::null_mut();
+        }
+    }
     if !unsafe { pg_datalake_write_flush(ws, err_buf, err_len) } {
         return std::ptr::null_mut();
     }
@@ -2743,17 +3009,20 @@ unsafe fn commit_internal(
         .map(std::string::String::as_str)
         .collect();
     let commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ws.client.commit_append(
+        ws.client.commit_append_marked(
             &ws.state,
             &ns_refs,
             &ws.table,
             &ws.flushed,
             deleted,
-            retries,
+            crate::session::MarkedCommit {
+                retries,
+                marker: ws.marker.as_ref(),
+            },
         )
     }));
     match commit {
-        Ok(Ok((loc, snap_id))) => {
+        Ok(Ok(crate::session::AppendOutcome::Committed(loc, snap_id))) => {
             ws.last_snapshot_id = snap_id;
             ws.flushed.clear();
             if let Ok(c) = std::ffi::CString::new(loc) {
@@ -2770,6 +3039,38 @@ unsafe fn commit_internal(
                 std::ptr::null_mut()
             }
         }
+        Ok(Ok(crate::session::AppendOutcome::AlreadyCommitted(id))) => {
+            // spec 15 §4.3.1 rule 3: an earlier attempt of this very set
+            // landed; nothing was committed, the caller finalizes against `id`
+            ws.last_snapshot_id = id;
+            ws.flushed.clear();
+            ws.last_commit_failure = PgDatalakeCommitFailure::AlreadyCommitted;
+            unsafe {
+                set_err(
+                    err_buf,
+                    err_len,
+                    &format!("lakehouse commit: operation already committed as snapshot {id}"),
+                );
+            };
+            std::ptr::null_mut()
+        }
+        Ok(Ok(crate::session::AppendOutcome::Overlap(id))) => {
+            // spec 15 §4.3.1 rule 3: a concurrent publisher covered part of
+            // this set. The staged files are orphans (never referenced);
+            // restart with a fresh selection.
+            ws.flushed.clear();
+            ws.last_commit_failure = PgDatalakeCommitFailure::Overlap;
+            unsafe {
+                set_err(
+                    err_buf,
+                    err_len,
+                    &format!(
+                        "lakehouse commit: snapshot {id} already carries some of these segments"
+                    ),
+                );
+            }
+            std::ptr::null_mut()
+        }
         Ok(Err(e)) => {
             ws.last_commit_failure = match &e {
                 crate::storage::StorageError::Conflict(_) => PgDatalakeCommitFailure::Conflict,
@@ -2778,11 +3079,16 @@ unsafe fn commit_internal(
                 }
                 _ => PgDatalakeCommitFailure::Other,
             };
+            // a failed commit leaves no armed marker behind: the publisher
+            // re-arms per batch, and a later commit of this session (the
+            // transaction's own COW work) must not inherit a dead one
+            ws.marker = None;
             unsafe { set_err(err_buf, err_len, &format!("lakehouse commit: {e}")) };
             std::ptr::null_mut()
         }
         Err(panic) => {
             ws.last_commit_failure = PgDatalakeCommitFailure::Unknown;
+            ws.marker = None;
             let m = panic_message(&panic);
             unsafe { set_err(err_buf, err_len, &format!("lakehouse commit: {m}")) };
             std::ptr::null_mut()

@@ -223,6 +223,24 @@ jobs:
           # staged read = published base + unpublished delta (#149); needs the
           # publisher OFF (drives publish_staged by hand) — this server has it off
           sh src/test/lakehouse/fixtures/staged-read-check.sh
+          # legacy publish protocol (spec 15 §4.3.1, #150): lost reply, a
+          # growing set, the no-Conflict window, two ledgers on one remote
+          # table, and a publish below extension 1.32 — each must commit no
+          # segment twice; spawns its own gateway in front of Lakekeeper.
+          # Dedicated server + log: scenario I asserts the server-log line,
+          # and the shared cow-smoke postmaster's log is redirected by the
+          # restart fixtures above (managed-capture-binding restarts it onto
+          # capture-restart.log), so this server's log is the only live one
+          export MARKER_PGHOST="$RUNNER_TEMP/marker-smoke"
+          export PGHOST="$MARKER_PGHOST" PGPORT=52595
+          mkdir -m 700 "$PGHOST"
+          initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          marker_rc=0
+          SERVER_LOG="$PGHOST/server.log" python3 src/test/lakehouse/fixtures/legacy-publish-marker-check.py || marker_rc=$?
+          pg_ctl -D "$PGHOST/data" -m fast -w stop
+          export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
+          [ "$marker_rc" -eq 0 ] || exit "$marker_rc"
           COUNT_FORK_SMOKE=1 python3 src/test/lakehouse/fixtures/fdw-count-check.py
           # dedicated server + log: the shared cow-smoke postmaster's log
           # gets redirected by restart fixtures, losing crash evidence —

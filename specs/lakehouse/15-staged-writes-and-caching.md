@@ -395,8 +395,8 @@ the full overlay; (c) nothing reconciles a restored legacy segment on a bound
 relation (unpublishable, unreadable, noisy). Both need a claim identity for
 segments without an authority and remain a design decision.
 
-**Legacy publish protocol (design, 2026-12-07, #150 — not yet implemented; the
-crash window below still re-publishes on the base branch).** The contract
+**Legacy publish protocol (design #195, implemented #196, 2026-12-07, #150).**
+The contract
 above — claim before network I/O, a stable operation marker on the remote
 commit, a completion record after verification, reconcile before retrying —
 is met for legacy segments in amended form by §4.3.1 below: the marker,
@@ -411,13 +411,55 @@ it, and every later publisher reads it before acting.
 
 #### 4.3.1 Legacy publish protocol: content-derived operation marker
 
+Implementation (#196): the marker and the per-attempt base check live
+in `core/pgdatalake-core/src/catalog/publication.rs` and `session.rs`
+(`commit_append_marked`); the reconcile / emit / verify flow is
+`publish_staged_core` in `publisher.c`; the acceptance is
+`fixtures/legacy-publish-marker-check.py`.
+
 The publisher's unit is the **segment set** it selects (`SELECT … FOR UPDATE`
 over the exact unpublished legacy rows, as today). Three rules make a retry
 of that set a no-op rather than a duplicate:
 
+**The ledger scopes the marker.** Segment ids are ledger-local: every
+database's identity sequence starts at 1, so one remote table shared by two
+ledgers (two databases of one cluster, or two clusters) carries carriers
+with overlapping ids. A carrier therefore names its ledger:
+`pgdatalake.ledger-id` is the ledger's identity, a random 60-bit integer
+the extension script mints once per database (1.32) into the configuration
+sequence `lakehouse.ledger_identity_seq`, read through
+`lakehouse.ledger_identity()`. Two databases of one cluster and two
+clusters both get distinct ids, and a ledger keeps its id across restarts,
+a base backup, `pg_upgrade` and dump/restore: `pg_upgrade` re-sets or
+copies the sequence, and `pg_dump` carries a configuration sequence as
+`setval`, over the fresh value the script minted. The identity has to be
+made by the extension script, not by the first publish: a publish that
+aborts, as an unknown outcome does, rolls back anything minted in its own
+transaction, and the next publish would mint another identity and find
+the first carrier foreign. (The reviews of #196 retired three earlier
+forms: a hash of the cluster's system identifier does not survive
+`pg_upgrade`; a table row minted by the first publish dies with that
+publish; a table row made by the script is not carried by `pg_dump`
+unless registered, and registered it collides with the copied row on
+restore. And without the scoping itself, B's segment 1 reconciled against
+A's carrier and B's rows were never emitted.) Every carrier the rules look
+at is this ledger's; another ledger's carrier is never ours, whatever ids
+it lists, and each ledger emits its own snapshots
+(`fixtures/legacy-publish-marker-check.py`, scenario D).
+
+A database whose extension is still below 1.32 (the binary newer than its
+installed SQL) has no identity: its publish runs the path this protocol
+replaced — no reconcile, no marker, no base check — and a server-log line
+names the fix (the log, not the client: a warning on every publish would
+fall on every application until the operator acts). Refusing to publish
+would turn a binary upgrade into an outage for every database that has not
+updated its extension yet; the protection arrives with
+`ALTER EXTENSION lakehouse UPDATE` (scenario I).
+
 1. **Reconcile before emitting.** After selecting the set, the publisher loads
    the table once and collects every snapshot reachable from `main` whose
-   summary carries `pgdatalake.segment-ids`. Any selected segment already
+   summary carries `pgdatalake.segment-ids` and this ledger's
+   `pgdatalake.ledger-id`. Any selected segment already
    listed there was published by an attempt whose local flip never landed
    (crash after `commitTable`, or an unknown outcome, or a concurrent
    publisher): it is flipped to that snapshot — in the same transaction, with
@@ -434,16 +476,18 @@ of that set a no-op rather than a duplicate:
    carries `pgdatalake.operation-id` (a UUID built from the digest's first 16
    bytes — the same 36-character form the bound transport stamps, so shared
    tooling may treat the key uniformly), `pgdatalake.input-sha256` (the
-   hex digest) and `pgdatalake.segment-ids` (the sorted ids, comma-separated).
-   The first two are the bound transport's keys (`catalog/commit.rs`);
-   `segment-ids` is new. A batch carries at most 256 segments, which keeps the
+   hex digest), `pgdatalake.segment-ids` (the sorted ids, comma-separated)
+   and `pgdatalake.ledger-id` (the ledger identity). The first two are the
+   bound transport's keys (`catalog/commit.rs`); `segment-ids` and
+   `ledger-id` are new. A batch carries at most 256 segments, which keeps the
    marker under ~5 KB in every later `metadata.json`; a larger selection is
    published in consecutive sets.
 3. **Every attempt checks its own base.** The legacy commit reloads the
    table on every attempt and derives its `main` assertion from that fresh
    base, so the check must run on every attempt — the first one included, not
    only after a `Conflict`. Before proposing, the commit inspects the base it
-   just loaded. A snapshot carrying BOTH this set's operation id and its
+   just loaded, among this ledger's carriers only. A snapshot carrying BOTH
+   this set's operation id and its
    full `input-sha256` means an earlier attempt of this set landed — return
    `AlreadyCommitted(snapshot)` and never commit again (both keys are
    compared, as the bound path does: the operation id is a 128-bit
@@ -468,17 +512,48 @@ in `main`'s ancestry, and only then runs the flip (rule 4 of the contract:
 completion after remote verification). The flip groups by target snapshot —
 segments reconciled by rule 1 take the snapshot that already holds them, the
 emitted remainder takes the new one — and keeps today's exact-cardinality
-check per group. The manual paths and the worker share the core, so
-`publish_staged`, `publish_table` and the `auto_publish` worker all get the
-protocol; there is no schema or API change.
+check per group. Two constants: a batch carries at most 256 segments, and a
+publish restarts at rule 1 at most 3 times on `Overlap` (a publisher that
+keeps losing the race is an error, not a loop). The manual paths and the
+worker share the core, so `publish_staged`, `publish_table` and the
+`auto_publish` worker all get the protocol.
+
+**The marker lives exactly as long as its batch.** It is armed before a
+batch's emission and dropped after its verify — and on every other exit,
+errors included. A publish that fails inside a caught subtransaction leaves
+the transaction (and its write session) alive, and that transaction's own
+commit would otherwise run under the dead marker: a copy-on-write or direct
+snapshot stamped with segment ids that were never emitted makes the next
+publish reconcile them as published and lose their rows. So the publisher
+clears the marker on error, the write session drops it whenever a commit
+fails, and refuses a commit that carries deletions under a marker at all (a
+marked commit is by construction an append).
 
 What this guarantees: no segment's rows are committed into `main`'s ancestry
 twice. A segment id listed in a reachable snapshot's marker is never
 re-emitted; a commit whose base already carries the marker or any of its
-segment ids is never made. That holds across a crash between `commitTable`
+segment ids is never made; a carrier of another ledger is never mistaken for
+this ledger's. That holds across a crash between `commitTable`
 and the flip, an ambiguous commit outcome, two publishers of the same table,
-and a segment set that grew between an unknown outcome and its
-reconciliation (rule 1 flips per segment). Object PUTs may still repeat —
+a segment set that grew between an unknown outcome and its
+reconciliation (rule 1 flips per segment), and two ledgers sharing one
+remote table (each emits independently). Two boundaries follow from the
+scoping. Two ledgers on one remote table are two publishers with two read
+views: a staged table reads its own published base plus its own unpublished
+delta (§3.4), so ledger A does not see ledger B's rows until A publishes
+again and its base moves past B's snapshot. And the identity scopes
+reconciliation, it does not deduplicate ledgers — with one consequence for
+copies: a database copied by template or restore carries its source's
+identity and is therefore the same ledger to the protocol. That is right
+for a migration (the source is decommissioned: the copy reconciles against
+the source's carriers and never re-emits them) and wrong for a fork that
+will publish to the same remote table while the source lives: the fork's
+copy of the source's unpublished rows reconciles against the source's
+carriers (same content, correctly not re-emitted), but rows staged in both
+afterwards collide under one identity and the second publisher's are
+silently dropped. Rotate the fork's identity before it publishes:
+`SELECT lakehouse.ledger_identity_rotate()` (scenario D's last step pins
+that a rotated identity publishes as a new ledger). Object PUTs may still repeat —
 the orphan-objects crash row below stands — they are unreferenced and never
 committed. Bound: reconciliation sees the snapshots still in the table
 metadata; the fork expires no snapshots today, and any future expiry (fork
@@ -495,7 +570,7 @@ may be deleted. Crash windows:
 |---|---|---|
 | before PUTs complete | segment unpublished, nothing remote | replay delta; publish later |
 | after PUTs, before commitTable | orphan objects, no snapshot | publisher retries commitTable with fresh plan; orphan PUTs are unreferenced (doc 08's orphan rule: provable-unreachability or age-based GC, never eager) |
-| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | today: the next publish re-emits the batch (duplicate rows — #150). Once §4.3.1 lands: the next publish's rule 1 finds the segment in the snapshot's `pgdatalake.segment-ids` marker, flips it to that snapshot, and emits nothing |
+| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's `pgdatalake.segment-ids` marker, flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
 
 ### 4.4 Idempotency law
 
@@ -884,7 +959,7 @@ before network I/O whose lease survives the recording transaction — is not
 delivered for legacy segments: a SQL function cannot commit mid-call, so no
 claim row can be durable before the I/O on the manual path; the catalog's
 snapshot log is the durable record. The bound path keeps its lease
-(`publication_claims`). §4.3.1 is a design until #150's implementation lands.
+(`publication_claims`). §4.3.1 landed in #196.
 
 The 2026-11-26 amendment widened network cache identity to endpoint and
 bucket after measuring zero hits across separately opened handles. The
