@@ -51,12 +51,12 @@ RESET ROLE;
 --  * definer view       -> admitted as the VIEW OWNER (has a mapping): works
 --  * security_invoker   -> back to the invoker: refused
 SET ROLE ident_reader;
--- (expected here: "permission denied for table" — the managed_count function
--- oid is already cached in this backend.  In a fresh backend a grantee with
--- SELECT but no USAGE on schema lakehouse would instead hit the planner's
--- by-name lookup of lakehouse.managed_count and see "permission denied for
--- schema lakehouse" — a pre-existing gap in the COUNT rewrite, not this
--- test's subject; what matters here is that no definer-view identity leaks.)
+-- (expected here: "permission denied for table" — the table's own privilege,
+-- as for a heap table.  The COUNT rewrite resolves lakehouse.managed_count
+-- from the catalog without the parser's schema-USAGE check, so a grantee
+-- needs nothing on the extension's schema; managed_count_grantee.sql pins
+-- that in a backend where the grantee's count is the first resolution.
+-- What matters here is that no definer-view identity leaks.)
 SELECT count(*) AS reader_direct FROM ident_t;
 ERROR:  permission denied for table ident_t
 SELECT count(*) AS reader_definer_view FROM ident_v;
