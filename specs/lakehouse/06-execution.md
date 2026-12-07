@@ -203,6 +203,12 @@ consumers.)*
   two pure steps; `timestamp-fast-path-check.py` reads lower-precision
   columns over files written at full precision, against PostgreSQL's own
   cast.
+- The date fast path is `date_in`'s range (`IS_VALID_DATE`) in the file's
+  epoch (#204): its upper bound was once the Datum's `INT32_MAX`, 2,451,699
+  days past the last valid date (5874897-12-31), so a file value for a later
+  date passed where the text path errors; the lower bound is checked before
+  the epoch shift, so the shift cannot overflow. `batch-pull-check.c` pins
+  it.
 - **Row identity law:** `live_idx` is batch-LOCAL (a buffer index); the
   tombstone/TID identity is `start_abs + live_idx[k]` (position deletes
   are file-scoped, doc 07). Conflating the two silently retargeted

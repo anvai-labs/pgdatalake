@@ -76,6 +76,34 @@ lakehouse_timestamp_round_typmod(int64 t, int32 typmod)
 	return -((((-t) + offsets[typmod]) / scales[typmod]) * scales[typmod]);
 }
 
+/* LAKE_PG_DATE_MIN_DAYS is IS_VALID_DATE's lower bound, PostgreSQL's epoch */
+StaticAssertDecl(LAKE_PG_DATE_MIN_DAYS ==
+				 DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE,
+				 "lakehouse date lower bound equals PostgreSQL's");
+
+/*
+ * An Iceberg date value (days since 1970-01-01) in PostgreSQL's epoch and
+ * range (IS_VALID_DATE), or false when outside. #204: the fast path's upper
+ * bound was PG_INT32_MAX, 2,451,699 days past date_in's 5874897-12-31, so a
+ * file value for a later date passed as a Datum the text path refuses; and
+ * its shift of INT64_MIN overflowed. The lower bound is checked in the
+ * file's epoch first, so the shift cannot overflow. Pure, so the contract
+ * check pins it.
+ */
+bool
+lakehouse_date_to_pg(int64 v, int32 *days)
+{
+	int64		d;
+
+	if (v < (int64) LAKE_PG_DATE_MIN_DAYS + LAKE_PG_EPOCH_DAYS)
+		return false;
+	d = v - LAKE_PG_EPOCH_DAYS;
+	if (!IS_VALID_DATE(d))
+		return false;
+	*days = (int32) d;
+	return true;
+}
+
 int
 lakehouse_next_nonempty_batch(RowsHandle *rows, PgDatalakeRowBatch *batch,
 							  char *err, size_t err_len)
@@ -255,14 +283,15 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 
 		case LAKE_FAST_DATE:
 			{
-				int64		d = ((const int64 *) col->values)[r] - LAKE_PG_EPOCH_DAYS;
+				int32		d;
 
-				if (d < LAKE_PG_DATE_MIN_DAYS || d > PG_INT32_MAX)
+				/* date_in's range (IS_VALID_DATE), not the Datum's (#204) */
+				if (!lakehouse_date_to_pg(((const int64 *) col->values)[r], &d))
 					ereport(ERROR,
 							(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
 							 errmsg("lakehouse: date value out of range for column \"%s\"",
 									attname)));
-				return Int32GetDatum((int32) d);
+				return Int32GetDatum(d);
 			}
 
 		case LAKE_FAST_TEXT:
