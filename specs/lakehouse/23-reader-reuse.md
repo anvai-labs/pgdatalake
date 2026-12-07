@@ -715,11 +715,11 @@ What this establishes:
    the FDW face and 23.1 ms on the managed face, inside the spread of the
    samples: on the FDW face each arm's least and greatest sample lie 6.8 to
    75.8 ms apart (on the managed face 13.1 to 86.8 ms). At 10 ms per
-   request there is no round trip to remove,
-   and the bytes removed are a few kilobytes on loopback. The saving this
-   mode claims is in bytes transferred and in parsing, neither of which
-   this fixture prices: the parse time is not measured here, and this
-   receipt makes no latency claim.
+   request there is no round trip to remove, and the bytes removed are a
+   few kilobytes on loopback. The saving this mode claims is in bytes
+   transferred and in parsing, neither of which this fixture prices: the
+   parse time is not measured here, and this receipt makes no latency
+   claim.
 3. **The walk is unchanged**, in the receipt and in the drill's `validate`
    arm, which CI runs and whose probes run with validation on: the catalog
    is asked once per walk in both arms. After another engine's commit the
@@ -912,10 +912,10 @@ defaults. One statement scans it once: the guarded q9's shape in how often
 it opens a file, once, and in nothing else, so only the HEAD of each open
 can go. Another scans it twice, so that the second scan's walk, footer
 ranges and data ranges can go too, and the HEAD of every open in both
-scans. Each file holds one group of ten
-rows, so both are fixture class: on a table whose data ranges dominate,
-metadata is a much smaller share of the requests, and so is the saving. CI
-holds both arms of both statements to their exact counts.
+scans. Each file holds one group of ten rows, so both are fixture class:
+on a table whose data ranges dominate, metadata is a much smaller share of
+the requests, and so is the saving. CI holds both arms of both statements
+to their exact counts.
 
 [Receipt](modules/fixtures/reader-reuse-many-files-paired.json) on the
 commit that renamed the drill, 2026-12-06: the off arm with both settings
