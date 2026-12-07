@@ -50,7 +50,7 @@ def install_reader_grant(db, binding, reader, prefix, *, purpose="read", server=
     return mapping
 
 
-def exercise(db, namespace, writer, reader, owner, worker):
+def exercise(db, namespace, writer, reader, owner, worker, nouser):
     relation = f"iceberg.{namespace}.events"
     trino(f"CREATE TABLE {relation} (id bigint) WITH (format_version=2)")
     trino(f"INSERT INTO {relation} VALUES (10)")
@@ -232,6 +232,26 @@ def exercise(db, namespace, writer, reader, owner, worker):
                                               "late_id": late_id, "catalog_posts": len(posts),
                                               "reader_catalog_gets": len(reads) - scan_reads}),
                                   flush=True)
+
+                            # A grantee with SELECT, a read grant and NOTHING on
+                            # the extension's schema takes the cut count too:
+                            # the rewrite resolves managed_count_cut from the
+                            # catalog, not through the parser's name resolution,
+                            # whose schema-USAGE check a swallowed lookup used to
+                            # turn into the ordinary file-reading aggregate.
+                            sql(db, f"GRANT SELECT ON events TO {nouser};")
+                            install_reader_grant(db, binding, nouser, prefix)
+                            assert sql(db, f"SELECT has_schema_privilege('{nouser}', 'lakehouse', 'USAGE')") == "f"
+                            want = int(sql(db, f"SET ROLE {reader}; SELECT count(*) FROM events"))
+                            nouser_reads = len(reads)
+                            plan = sql(db, f"SET ROLE {nouser}; EXPLAIN (COSTS OFF, VERBOSE) "
+                                            "SELECT count(*) FROM events")
+                            assert "managed_count_cut" in plan, plan
+                            got = int(sql(db, f"SET ROLE {nouser}; SELECT count(*) FROM events"))
+                            assert got == want, (got, want)
+                            assert len(reads) - nouser_reads == 1, reads[nouser_reads:]
+                            print(json.dumps({"case": "managed-count-cut-without-schema-usage",
+                                              "count": got, "catalog_gets": 1}), flush=True)
 
                             # The scoped FDW opens the same publication at an exact
                             # pin. It cannot infer the held TableAM snapshot's overlay.
@@ -532,16 +552,17 @@ def main():
         raise RuntimeError("the SQL drill requires Python assertions")
     namespace = "managed_sql_" + uuid4().hex[:12]
     writer, reader = namespace + "_writer", namespace + "_reader"
+    nouser = namespace + "_nouser"
     owner = sql("postgres", "SELECT current_user")
     trino(f"CREATE SCHEMA iceberg.{namespace}")
     try:
         sql("postgres", f"CREATE DATABASE {namespace} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-        sql(namespace, f"CREATE ROLE {writer}; CREATE ROLE {reader} LOGIN")
+        sql(namespace, f"CREATE ROLE {writer}; CREATE ROLE {reader} LOGIN; CREATE ROLE {nouser} LOGIN")
         try:
-            exercise(namespace, namespace, writer, reader, owner, args.worker.resolve())
+            exercise(namespace, namespace, writer, reader, owner, args.worker.resolve(), nouser)
         finally:
             sql("postgres", f"DROP DATABASE {namespace} WITH (FORCE)")
-            sql("postgres", f"DROP ROLE IF EXISTS {writer}, {reader}")
+            sql("postgres", f"DROP ROLE IF EXISTS {writer}, {reader}, {nouser}")
     finally:
         trino(f"DROP TABLE IF EXISTS iceberg.{namespace}.events; DROP SCHEMA iceberg.{namespace}")
 

@@ -61,6 +61,9 @@ then ERROR. Tokens live only in backend-local memory (never in shared memory).
 - Managed tables: full PG GRANT model (`SELECT/INSERT/UPDATE/DELETE/TRUNCATE`)
   enforced by the AM hooks; `TRUNCATE` = fast append-only overwrite commit
   (`OverwriteFiles` on all files) — not a metadata delete.
+  `count(*)` costs a grantee nothing on the extension's schema: the COUNT
+  rewrite resolves its function from the catalog, not through the parser's
+  schema-`USAGE` check (module 03, 2026-12-07).
 - Row/column security on external tables: v1 OFF (`CREATE FOREIGN TABLE … RLS`
   → warning "evaluated in Postgres after fetch — do not rely for data
   exfiltration protection across tenants"). Column grants work (projection

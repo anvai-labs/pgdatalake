@@ -83,6 +83,30 @@ Two more ways a rewritten count could leave its scan (2026-12-06):
   answered 10 while a scan cursor declared beside it answered 8. Both answer
   8 now.
 
+
+**The rewrite's function lookup costs the caller nothing (2026-12-07).** The
+planner hook resolves `lakehouse.managed_count(oid)` and
+`managed_count_cut(regclass)` from the catalog by name, argument type and
+the extension's schema — not through the parser's name resolution, which
+checks `USAGE` on the schema as the *current* role. The extension creates
+schema `lakehouse` without a `GRANT`, so a grantee with `SELECT` on a
+managed table and nothing on that schema was refused for the extension's
+schema (`permission denied for schema lakehouse`) before the table's own
+privilege was consulted; on a capture-bound table the swallowed lookup fell
+back to the ordinary aggregate over the bound scan — the file read the cut
+count exists to avoid, and the bound gate's `0A000` wherever that scan is
+refused. `count(*)` now costs such a grantee exactly what it costs on a heap
+table: `SELECT` on the table, re-checked inside the function as the caller,
+and RLS. The resolution is cached per backend and re-resolved on `pg_proc`
+invalidation, so `CREATE EXTENSION` / `ALTER EXTENSION UPDATE` in the same
+backend are observed; below 1.20 the cut function stays unresolved and the
+bound gate's refusal stands. The functions keep the default `EXECUTE` grant
+to `PUBLIC`: an administrator who revokes it refuses the rewrite to those
+roles at execution, as for any function a plan runs. Pinned by regress
+`managed_count_grantee` (the grantee's count is the first resolution in its
+backend; a role without `SELECT` is refused for the table) and by the cut
+fixture's reader without schema `USAGE` (`managed_count_cut` in the plan,
+one observation GET).
 **Second red case (2026-12-05).** An attached managed table over a 200-row
 Iceberg table, `CREATE TABLE ... USING lakehouse WITH (write_mode='cow')`, no
 ledger rows: `SELECT count(*)` answered **0** from the empty ledger with no

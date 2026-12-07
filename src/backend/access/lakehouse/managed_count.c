@@ -4,7 +4,7 @@
  * gated-off plan-time elision count_elision.c).
  *
  * The planner hook rewrites a trivial `SELECT count(*) FROM <managed
- * table>` into `SELECT lakehouse.managed_count('tbl'::regclass)` — a
+ * table>` into `SELECT lakehouse.managed_count(relid::oid)` — a
  * VOLATILE invoker function, so:
  *   - prepared plans are re-evaluated per execution (no stale count;
  *     blocker 1's prepared-COUNT regression cannot recur)
@@ -38,7 +38,6 @@
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type.h"
-#include "parser/parse_func.h"
 #include "executor/spi.h"
 #include "utils/snapmgr.h"
 #include "storage/lmgr.h"
@@ -64,6 +63,8 @@
 #include "utils/rel.h"
 #include "utils/rls.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_namespace_d.h"
+#include "utils/inval.h"
 #include "utils/syscache.h"
 
 #include "lakehouse.h"
@@ -185,59 +186,112 @@ managed_count_wanted(Query *parse, Oid *relid_out, bool *bound_out)
 }
 
 /*
- * OID of lakehouse.managed_count(oid), resolved once per backend from the
- * extension's schema (the extension installs into the `lakehouse` schema,
- * RULES §4).
+ * OIDs of the extension functions the COUNT rewrite runs, resolved from
+ * the catalog by (name, argument type, the extension's schema) and NOT by
+ * the parser's name resolution.  `regprocedurein` on
+ * 'lakehouse.managed_count(oid)' runs LookupExplicitNamespace, which checks
+ * USAGE on the schema as the CURRENT role: a grantee with SELECT on the
+ * table and nothing on schema lakehouse was refused for the EXTENSION's
+ * schema ("permission denied for schema lakehouse") before the table's own
+ * privilege was ever consulted, and the cut variant swallowed that error and
+ * fell back to the ordinary aggregate over the bound scan: the file read
+ * the cut count exists to avoid, and the bound gate's 0A000 wherever that
+ * scan is refused.  The rewrite is an internal optimization and must cost
+ * the caller nothing beyond what the statement itself needs: SELECT on the
+ * table and RLS are re-checked inside managed_count() as the caller.  The
+ * functions' EXECUTE ACL applies as to any function a plan runs (PUBLIC by
+ * default).
+ *
+ * Resolved once per backend and re-resolved on pg_proc invalidation, so
+ * CREATE EXTENSION / ALTER EXTENSION UPDATE in the same backend is observed
+ * (the negative result too: catcache does not cache negative lookups).
+ */
+static Oid	managed_count_oid_cached = InvalidOid;
+static Oid	managed_count_cut_oid_cached = InvalidOid;
+static bool managed_count_oids_resolved = false;
+static bool managed_count_oids_callback_registered = false;
+
+static void
+managed_count_oids_inval(Datum arg, int cacheid, uint32 hashvalue)
+{
+	/*
+	 * Any pg_proc change (extension install, update, drop) re-resolves
+	 * lazily.
+	 */
+	managed_count_oids_resolved = false;
+}
+
+/*
+ * PROCNAMEARGSNSP is keyed exactly as LookupFuncName's final probe is:
+ * qualified by the schema, so search_path plays no part.
  */
 static Oid
-managed_count_cut_func_oid(void)
+managed_count_func_in_schema(const char *proname, Oid argtype, Oid nsp)
 {
-	static Oid	fn_oid = InvalidOid;
+	Oid			argtypes[1];
+	oidvector  *argv;
+	Oid			fn_oid;
 
-	if (fn_oid == InvalidOid)
-	{
-		/*
-		 * Extensions below 1.20 have no cut COUNT function: regprocedurein
-		 * would raise 42883 at planning time for every bound count(*).
-		 * Swallow that and keep ordinary planning — the bound gate still
-		 * produces the pre-1.20 refusal at execution.
-		 */
-		MemoryContext ccxt = CurrentMemoryContext;
-
-		PG_TRY();
-		{
-			fn_oid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
-														  CStringGetDatum("lakehouse.managed_count_cut(regclass)")));
-		}
-		PG_CATCH();
-		{
-			MemoryContextSwitchTo(ccxt);
-			FlushErrorState();
-			fn_oid = InvalidOid;
-		}
-		PG_END_TRY();
-	}
+	argtypes[0] = argtype;
+	argv = buildoidvector(argtypes, 1);
+	fn_oid = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
+							 CStringGetDatum(proname),
+							 PointerGetDatum(argv),
+							 ObjectIdGetDatum(nsp));
+	pfree(argv);
 	return fn_oid;
 }
 
+static void
+managed_count_oids_resolve(void)
+{
+	Oid			nsp;
+
+	if (managed_count_oids_resolved)
+		return;
+
+	if (!managed_count_oids_callback_registered && !IsBootstrapProcessingMode())
+	{
+		CacheRegisterSyscacheCallback(PROCOID, managed_count_oids_inval, (Datum) 0);
+		managed_count_oids_callback_registered = true;
+	}
+
+	/*
+	 * The extension installs into the fixed `lakehouse` schema (RULES §4);
+	 * where it is not installed no managed relation exists and nothing is
+	 * rewritten.  Below 1.20 there is no cut COUNT function: InvalidOid keeps
+	 * ordinary planning, and the bound gate still produces the pre-1.20
+	 * refusal at execution.
+	 */
+	nsp = GetSysCacheOid1(NAMESPACENAME, Anum_pg_namespace_oid,
+						  CStringGetDatum("lakehouse"));
+	if (OidIsValid(nsp))
+	{
+		managed_count_oid_cached =
+			managed_count_func_in_schema("managed_count", OIDOID, nsp);
+		managed_count_cut_oid_cached =
+			managed_count_func_in_schema("managed_count_cut", REGCLASSOID, nsp);
+	}
+	else
+	{
+		managed_count_oid_cached = InvalidOid;
+		managed_count_cut_oid_cached = InvalidOid;
+	}
+	managed_count_oids_resolved = true;
+}
+
+static Oid
+managed_count_cut_func_oid(void)
+{
+	managed_count_oids_resolve();
+	return managed_count_cut_oid_cached;
+}
 
 static Oid
 managed_count_func_oid(void)
 {
-	static Oid	fn_oid = InvalidOid;
-
-	if (fn_oid == InvalidOid)
-	{
-		/*
-		 * Qualified regprocedure parse: schema-independent of search_path
-		 * (the extension installs into the fixed `lakehouse` schema, RULES
-		 * §4). Invalid when the extension was not upgraded to 1.3 —
-		 * planning then stays ordinary (the gate-off default).
-		 */
-		fn_oid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
-													  CStringGetDatum("lakehouse.managed_count(oid)")));
-	}
-	return fn_oid;
+	managed_count_oids_resolve();
+	return managed_count_oid_cached;
 }
 
 
