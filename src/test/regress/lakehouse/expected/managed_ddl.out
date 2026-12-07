@@ -73,11 +73,17 @@ SELECT * FROM ddl_t ORDER BY id;
   2 |  20
 (2 rows)
 
--- Other ALTER TABLE actions are untouched; a column the table does not
--- have is core's own IF EXISTS notice, not a refusal.
+-- Other ALTER TABLE actions are untouched; a column or table that does not
+-- exist is core's own IF EXISTS notice, not a refusal.
 ALTER TABLE ddl_t ALTER COLUMN id SET DEFAULT 0;
 ALTER TABLE ddl_t DROP COLUMN IF EXISTS nosuch;
 NOTICE:  column "nosuch" of relation "ddl_t" does not exist, skipping
+ALTER TABLE ddl_t RENAME COLUMN nosuch TO other;
+ERROR:  column "nosuch" does not exist
+ALTER TABLE IF EXISTS ddl_nosuch RENAME COLUMN a TO b;
+NOTICE:  relation "ddl_nosuch" does not exist, skipping
+ALTER TABLE IF EXISTS ddl_nosuch ADD COLUMN c int;
+NOTICE:  relation "ddl_nosuch" does not exist, skipping
 SELECT * FROM ddl_t ORDER BY id;
  id | grp 
 ----+-----

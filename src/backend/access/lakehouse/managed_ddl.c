@@ -44,8 +44,8 @@
  *
  * Preloaded-library law: the hook runs for every utility statement in every
  * database.  It acts only on an ALTER TABLE that adds or drops a column or
- * sets the access method, and on a column RENAME (a RenameStmt), only on a
- * relation of this access
+ * sets the access method, and on a column RENAME of a table or materialized
+ * view (a RenameStmt), only on a relation of this access
  * method (lakehouse_am_oid_if_exists() is InvalidOid where the extension is
  * not installed), and only for the relation's owner (core refuses everyone
  * else afterwards, as it would have anyway).  It holds no lock when it
@@ -284,18 +284,28 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 
 /*
  * ALTER TABLE ... RENAME COLUMN parses as a RenameStmt, not as an ALTER
- * TABLE subcommand: the same fixed-layout rule, for a table column only.
+ * TABLE subcommand: the same fixed-layout rule, for a column of a table or
+ * of a materialized view (which the rebuild guard already treats as a
+ * managed relation).  `IF EXISTS` is core's NOTICE, as for ALTER TABLE.
  */
 static void
 lakehouse_ddl_guard_rename(RenameStmt *stmt)
 {
 	Oid			relid;
 
-	if (stmt->renameType != OBJECT_COLUMN || stmt->relationType != OBJECT_TABLE)
+	if (stmt->renameType != OBJECT_COLUMN ||
+		(stmt->relationType != OBJECT_TABLE && stmt->relationType != OBJECT_MATVIEW))
 		return;
 
-	relid = RangeVarGetRelid(stmt->relation, NoLock, false);
-	if (object_ownercheck(RelationRelationId, relid, GetUserId()))
+	relid = RangeVarGetRelid(stmt->relation, NoLock, stmt->missing_ok);
+
+	/*
+	 * Only a column the relation has counts: for a missing one core's own
+	 * error comes first, as without the hook.
+	 */
+	if (OidIsValid(relid) && SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
+												   CStringGetDatum(stmt->subname)) &&
+		object_ownercheck(RelationRelationId, relid, GetUserId()))
 		lakehouse_ddl_guard_fixed_layout(relid, "RENAME COLUMN",
 										 stmt->relation->inh);
 }

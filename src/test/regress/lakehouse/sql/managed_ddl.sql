@@ -39,10 +39,13 @@ ALTER TABLE ddl_t NO INHERIT ddl_parent;
 DROP TABLE ddl_parent;
 SELECT * FROM ddl_t ORDER BY id;
 
--- Other ALTER TABLE actions are untouched; a column the table does not
--- have is core's own IF EXISTS notice, not a refusal.
+-- Other ALTER TABLE actions are untouched; a column or table that does not
+-- exist is core's own IF EXISTS notice, not a refusal.
 ALTER TABLE ddl_t ALTER COLUMN id SET DEFAULT 0;
 ALTER TABLE ddl_t DROP COLUMN IF EXISTS nosuch;
+ALTER TABLE ddl_t RENAME COLUMN nosuch TO other;
+ALTER TABLE IF EXISTS ddl_nosuch RENAME COLUMN a TO b;
+ALTER TABLE IF EXISTS ddl_nosuch ADD COLUMN c int;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- DROP COLUMN on rows that carry the column is refused ahead of the DDL
