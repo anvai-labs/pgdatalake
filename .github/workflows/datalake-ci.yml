@@ -223,6 +223,11 @@ jobs:
           # staged read = published base + unpublished delta (#149); needs the
           # publisher OFF (drives publish_staged by hand) — this server has it off
           sh src/test/lakehouse/fixtures/staged-read-check.sh
+          # a timestamptz column end to end (#155): the published Parquet
+          # footer says isAdjustedToUTC=true for it (false for timestamp), the
+          # stored instants and the read-back are exact; reads the data files
+          # from SeaweedFS with pyarrow
+          python3 src/test/lakehouse/fixtures/timestamptz-footer-check.py
           # the batch fast path keeps a timestamp inside PostgreSQL's range
           # and rounds it like timestamp_in does, on the PostgreSQL-epoch
           # value (#186): lower-precision columns over files written at full
