@@ -46,7 +46,17 @@ ALTER TABLE ddl_t DROP COLUMN IF EXISTS nosuch;
 ALTER TABLE ddl_t RENAME COLUMN nosuch TO other;
 ALTER TABLE IF EXISTS ddl_nosuch RENAME COLUMN a TO b;
 ALTER TABLE IF EXISTS ddl_nosuch ADD COLUMN c int;
+ALTER TABLE ddl_t ADD COLUMN IF NOT EXISTS id int;
 SELECT * FROM ddl_t ORDER BY id;
+
+-- The hook is preloaded: in a database without the extension it must leave
+-- column DDL on every other kind of relation exactly as core has it --
+-- heap tables, and views, sequences and partitioned tables, whose access
+-- method is none (relam 0), which is also the extension's OID where it is
+-- not installed.
+\! createdb regression_lh_noext
+\! psql -XqAt -d regression_lh_noext -c "CREATE TABLE h (a int); CREATE TABLE pt (a int, b int) PARTITION BY RANGE (a); CREATE VIEW v AS SELECT a FROM h; CREATE SEQUENCE seq; ALTER TABLE pt ADD COLUMN c int; ALTER TABLE pt DROP COLUMN b; ALTER TABLE pt RENAME COLUMN a TO a2; ALTER TABLE pt SET ACCESS METHOD heap; ALTER TABLE v RENAME COLUMN a TO b; ALTER TABLE h ADD COLUMN IF NOT EXISTS a int; SELECT 'noext ddl ok';" 2>&1
+\! dropdb regression_lh_noext
 
 -- DROP COLUMN on rows that carry the column is refused ahead of the DDL
 -- (the reader would have to fail every scan); the rows are intact.

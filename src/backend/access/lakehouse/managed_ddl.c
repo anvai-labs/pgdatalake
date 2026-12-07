@@ -122,11 +122,18 @@ lakehouse_ddl_close(Relation rel)
 	UnlockRelationOid(relid, AccessShareLock);
 }
 
-/* Is `rel` of this access method?  (InvalidOid where the extension is absent.) */
+/*
+ * Is `rel` of this access method?  Where the extension is not installed the
+ * access method's OID is InvalidOid — which is also the relam of views,
+ * sequences, foreign tables and partitioned tables — so an invalid OID
+ * must never match.
+ */
 static bool
 lakehouse_ddl_is_managed(Relation rel)
 {
-	return RelationGetForm(rel)->relam == lakehouse_am_oid_if_exists();
+	Oid			amoid = lakehouse_am_oid_if_exists();
+
+	return OidIsValid(amoid) && RelationGetForm(rel)->relam == amoid;
 }
 
 /*
@@ -244,13 +251,22 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	Oid			relid;
 	ListCell   *lc;
 
+	relid = RangeVarGetRelid(stmt->relation, NoLock, stmt->missing_ok);
 	foreach(lc, stmt->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
 		if (cmd->subtype == AT_DropColumn)
 			any_drop = true;
-		if (cmd->subtype == AT_AddColumn)
+
+		/*
+		 * ADD COLUMN IF NOT EXISTS for a column the table already has is
+		 * core's NOTICE, not a refusal.
+		 */
+		if (cmd->subtype == AT_AddColumn &&
+			!(cmd->missing_ok && OidIsValid(relid) &&
+			  SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
+									CStringGetDatum(((ColumnDef *) cmd->def)->colname))))
 			any_fixed = true;
 		if (cmd->subtype == AT_SetAccessMethod)
 			any_am = true;
@@ -263,7 +279,6 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	 * permission check comes first, exactly as it would without the hook.
 	 * NoLock: see the file header.
 	 */
-	relid = RangeVarGetRelid(stmt->relation, NoLock, stmt->missing_ok);
 	if (OidIsValid(relid) && object_ownercheck(RelationRelationId, relid, GetUserId()))
 	{
 		if (any_am)

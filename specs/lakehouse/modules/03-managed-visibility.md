@@ -162,9 +162,16 @@ against that:
   dropped values (all probed). The refusal is applied to the relation the
   statement names and, when the statement recurses, to its inheritance
   children and partitions, because core applies the change to them as
-  well. A table without an identity may still add, drop and rename
-  columns. `managed_ddl.c`'s ProcessUtility hook carries the refusals, for
-  the relation's owner only, and leaves a capture-bound table to the
+  well, and to the columns of a materialized view. A table without an
+  identity may still add, drop and rename columns; `ADD COLUMN IF NOT
+  EXISTS` on a column the table has, `DROP COLUMN IF EXISTS` and `ALTER
+  TABLE IF EXISTS` on what is missing stay core's NOTICE, and renaming a
+  column the table does not have stays core's own error. `managed_ddl.c`'s
+  ProcessUtility hook carries the
+  refusals, for the relation's owner only, in databases without the
+  extension it matches no relation (an access-method OID of 0 is also that
+  of views, sequences, foreign and partitioned tables), and it leaves a
+  capture-bound table to the
   certified publication path, whose contract on a changed source shape is a
   fresh enrollment (`managed-capture-binding-check.py`); whether a bound
   table's published files can be read after an added column is unproven and

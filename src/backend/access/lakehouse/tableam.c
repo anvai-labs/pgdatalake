@@ -2038,11 +2038,11 @@ get_write_entry(Relation rel)
 		entry->have_identity = have_identity;
 		entry->write_mode = write_mode;
 		entry->bound_capture = bound;
+
+		/* read by stage_slot's layout check for every entry */
+		entry->checked_layout_cid = InvalidCommandId;
 		if (bound)
-		{
 			entry->binding_id = binding_id;
-			entry->checked_layout_cid = InvalidCommandId;
-		}
 
 		/*
 		 * EVERYTHING the PRE-COMMIT callback touches must live in the
