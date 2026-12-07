@@ -8,8 +8,9 @@
 
 The deterministic aggregate pullup covers the qualified q1, q6, and q35
 shapes. The q35 path uses the same extension planner code on the fork and
-stock PG19. The matcher validates an eligible rewrite before the application
-step. L1 and L2 selection are future work with separate evidence gates.
+stock PG19 as of #141. The matcher validates an eligible rewrite before the
+application step. The pinned q35 comparison collects paired evidence for
+entry 1. L1 and L2 selection have separate evidence gates.
 [q35 planner receipt](#joined-input-extension-to-entry-1) ·
 [Current progress](PROGRESS.md#reader-and-planner-performance)
 
@@ -348,7 +349,7 @@ Storage-op telemetry per scan (extends the #66 canary counters, recorded into qu
 3. **Physical stats collector** (L0): `table_stats`/`column_stats` tables + snapshot-scoped collection at first scan per snapshot. Depends on: 2 (persistence + consent machinery). Blocks: D-remedy (pruning), E-remedy (stats).
 4. **Full-sweep qualification with telemetry** identifies the queries that retain a correlated SubPlan and records their dominant signatures. Label every TPC-DS 99 and TPC-H 21 query. Depends on 2, with 3 required for D/E labels. Supplies the evidence for 5.
 5. **Registry entry 2 — hashed EXPR SubPlans** requires confirmed family-B shapes from 4, an equivalence table with NULL parity per operator, a matcher, and fixtures. Entry 2 supplies a variant for L1 selection on verified family-B shapes.
-6. **L1 parametric model** — depends on: 4's dataset + 5's second variant. Blocks: 7.
+6. **L1 parametric model** requires the labeled dataset from 4. Entry 1 can be measured against the ordinary plan before entry 2 qualifies. Family B enters selection only after 5 passes. Blocks: 7.
 7. **L2 ONNX selector** — depends on: 6's residuals justifying it (§3 rule 3).
 
 Entry 1 already offers a validated rewrite and an ordinary-plan control for
@@ -507,8 +508,27 @@ work started and work reused so contention is distinguishable from a poor choice
 The managed selector must finish its cut proof before scheduling its files. See
 [setting scope and capacity across connections](modules/02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections).
 
+The q35 canary compares the two available plans in one read-only backend at
+identical table pins. It verifies eligible plan shapes before timing and
+compares every result against an independently supplied row count and
+multiset digest. The order alternates. A separate analyzed plan records
+actual loops without adding its execution to the timed samples. In both
+plans the inner AVG must consume an inner join of the pinned `catalog_sales`
+and `date_dim` scans on the shipped sold-date equality. InitPlan and SubPlan
+branches cannot supply either side of that join. The grouped aggregate must
+feed the main plan. Qualification accepts it with or without the planner's
+wrapper alias. It retains plans that fail this check for diagnosis.
+The receipt captures effective planner and reader settings, local table
+estimates and visible join/filter column statistics, source and package
+identifiers, and logical storage operation counts when the package exposes
+them. On builds with file-open admission it records both
+`lakehouse.file_open_concurrency` and `lakehouse.file_open_server_limit`. A timeout, result mismatch or unexpected plan disqualifies the pair.
+A passing canary verifies this q35 pair at the recorded settings. The
+full-sweep and cross-profile gates govern the first fitted L1 selector.
+[Reproduce the paired canary](../../scripts/perf/README.md#compare-the-two-q35-plans)
+
 ### 6.3 L2 — ONNX-compiled variant selector in the hot path
-The decision runs in `lakehouse_count_exec_planner` between matcher pass and standard_planner — ONCE per statement at plan time, never per row. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
+The decision runs in the shared PostgreSQL adapter after it validates an aggregate candidate and before it mutates the query for `standard_planner`. The fork and stock paths call the same decision once per planning invocation, including replanning. **Hot-path contract (binding for every layer built on this spec)**: capture is lock-free in-memory only (no locks, no I/O, no table access at capture time); the flush runs off the execution path at commit (a background-drain lane via the publisher-worker pattern is the v2 upgrade that removes even that); the ONLY hot-path logic is the compiled-model decision, and its throughput is a measured, budgeted property — cheap enough to be non-prohibitive, structured enough to stay learnable.
 
 **Capacity ladder** — model capacity is a measured dial, not a guess. Each level ships only with (a) a measured p99 decision latency via the embedded evaluator on EVERY active profile per §6.4 rule 3 and (b) an accuracy receipt (wrong-variant rate on the labeled sweep vs L1). Bigger weights must BUY accuracy: a level with no wrong-variant improvement over the incumbent is rejected regardless of latency.
 
@@ -529,7 +549,13 @@ The decision runs in `lakehouse_count_exec_planner` between matcher pass and sta
 
 Ladder receipts and QPS baselines are only correct when accumulated ACROSS
 hardware profiles and scale factors on pinned engine versions and identical
-dataset snapshots. A single-box number is an anecdote, not a receipt.
+dataset snapshots. A q35 pair JSON is query-level input to that evidence.
+For profile qualification, pair it by SHA-256 with a host record containing
+the observed server hardware, resource limits, deployment, package and data
+identities required below. A remote pgwire client supplies a profile label
+and cannot independently observe server hardware. A passing pair alone
+qualifies its result and plans. The fitting dataset requires the profile
+record and the full workload gates.
 
 **Host profiles** (extend as hardware joins; profile ids are stable):
 
@@ -544,10 +570,11 @@ compare, SF100+ to trust).
 
 **Comparability rules**:
 
-1. Every receipt JSON records the profile id, CPU model, core count, RAM,
-   storage class (ROTA flag), kernel, engine commit, build type and the exact
-   dataset snapshot ids — the perf driver gains `--profile-id` and refuses to
-   write receipts without it.
+1. Every profile qualification receipt records the profile ID, CPU model,
+   core count, RAM, storage class (ROTA flag), kernel, engine commit, build
+   type and exact dataset snapshot IDs. The paired q35 driver requires
+   `--profile-id` and records the package, source and data pins. The host
+   record supplies the server-side observations and the pair receipt digest.
 2. Cross-profile comparison is only valid for the SAME snapshot ids and engine
    commit; the pinned-receipt machinery (RULES §10 + [10-testing](10-testing.md)
    "Milestone TDD and smoke receipts") enforces the dataset/engine pins.
@@ -649,3 +676,9 @@ and retained them by relation OID for the backend lifetime. The
 estimates to operators and removed the relation-only cache. Rebaseline
 written performance receipts with the effective estimates and cache
 scope recorded.
+
+On 2026-12-03, #141 and the paired q35 canary changed the dependency on
+registry entry 2 for L1. Entry 1 already has two comparable variants (the
+ordinary correlated plan and the grouped rewrite), so entry 2 is required
+only to rank family-B alternatives. The labeled-sweep and cross-profile
+gates still apply to a fitted selector.

@@ -47,6 +47,7 @@ from pinned_receipt import TPCDS_PINNED_SETS, run_pinned
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DDL = REPO / "scripts" / "perf" / "tpcds" / "ddl.sql"
 DEFAULT_QUERIES = REPO / "scripts" / "perf" / "tpcds" / "queries"
+DEFAULT_SWEEP_QUERIES = DEFAULT_QUERIES.parent / "queries99"
 DEFAULT_TPCH_DDL = REPO / "scripts" / "perf" / "tpch" / "ddl.sql"
 DEFAULT_TPCH_QUERIES = REPO / "scripts" / "perf" / "tpch" / "queries"
 
@@ -531,8 +532,14 @@ def main():
         if not args.profile_id:
             ap.error("--profile-id is required for receipts (spec 19 §6.4: "
                      "receipts without a hardware profile are not comparable)")
-        args.workload = "shipped_tpcds_canaries" if Path(args.queries).resolve() == DEFAULT_QUERIES \
-            else "custom_exploratory"
+        if args.qualification_set == "q35-pullup":
+            if Path(args.queries).resolve() not in (DEFAULT_QUERIES, DEFAULT_SWEEP_QUERIES):
+                ap.error("q35-pullup requires the shipped TPC-DS query35.sql")
+            args.queries = str(DEFAULT_SWEEP_QUERIES)
+            args.workload = "shipped_tpcds_q35_pullup"
+        else:
+            args.workload = "shipped_tpcds_canaries" if Path(args.queries).resolve() == DEFAULT_QUERIES \
+                else "custom_exploratory"
         query_names = TPCDS_PINNED_SETS[args.qualification_set or "q1-q3"]
         try:
             passed = run_pinned(lambda: connect(args.dsn), args, query_names, psycopg2.Error)
