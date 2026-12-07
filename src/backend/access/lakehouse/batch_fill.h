@@ -84,4 +84,10 @@ extern Datum lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 extern bool lakehouse_timestamp_to_pg(int64 v, int64 *pg_us);
 extern int64 lakehouse_timestamp_round_typmod(int64 t, int32 typmod);
 
+/*
+ * An Iceberg date (days since 1970-01-01) to PostgreSQL's epoch and range
+ * (IS_VALID_DATE), or false when outside (#204). Pure.
+ */
+extern bool lakehouse_date_to_pg(int64 v, int32 *days);
+
 #endif							/* LAKEHOUSE_BATCH_FILL_H */

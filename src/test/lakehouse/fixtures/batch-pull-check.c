@@ -151,5 +151,27 @@ main(void)
 		assert(lakehouse_timestamp_round_typmod(-epoch_us + 500000, -1)
 			   == -epoch_us + 500000);
 	}
+
+	/*
+	 * #204: the date fast path's range rule is date_in's (IS_VALID_DATE). The
+	 * old upper bound was PG_INT32_MAX, 2,451,699 days past the last valid
+	 * date, and the shift of INT64_MIN overflowed.
+	 */
+	{
+		int32		days;
+		int64		first = INT64CONST(0) - POSTGRES_EPOCH_JDATE;	/* date_in's first day */
+		int64		end = DATE_END_JULIAN - POSTGRES_EPOCH_JDATE;	/* one past its last */
+
+		assert(lakehouse_date_to_pg(0, &days) && days == -10957);
+		assert(lakehouse_date_to_pg(first + 10957, &days) && days == first);
+		assert(!lakehouse_date_to_pg(first + 10957 - 1, &days));
+		assert(lakehouse_date_to_pg(end + 10957 - 1, &days) && days == end - 1);
+		assert(!lakehouse_date_to_pg(end + 10957, &days));
+		/* a day the old bound let through (date_in's 5874898-01-01 on) */
+		assert(!lakehouse_date_to_pg(INT64CONST(2147483647) + 10957, &days));
+		/* the file range's ends: refused, never overflowed */
+		assert(!lakehouse_date_to_pg(INT64_MIN, &days));
+		assert(!lakehouse_date_to_pg(INT64_MAX, &days));
+	}
 	return 0;
 }
