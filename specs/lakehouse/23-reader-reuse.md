@@ -1,13 +1,13 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
-Status: v1 (2026-12-05), implemented in part. Slices 0 (§2, measure), 1 (§4, statement
-scope) and 2 (§5, manifest-length open) are implemented, and their two
-settings are on by default since 2026-12-06 (§9). Slice 3 (§6) has its
-`validate` mode implemented, behind a GUC that defaults to today's
-behavior; its `root` mode is planned. Slices 1 and 2 amend spec 15 §6.2 and
-spec 09 (reader statement scope); slice 3 amends spec 15 §6.3, spec 09 and
-spec 21 §6. Evidence classes follow RULES §10; every claim below names where
-it was observed.
+Status: v1 (2026-12-05), implemented in part as of 2026-12-08. Slices 0
+(§2, measure), 1 (§4, statement scope) and 2 (§5, manifest-length open) are
+implemented, and their two settings are on by default since 2026-12-06
+(§9). Slice 3 (§6) has its `validate` mode implemented, behind a GUC that
+defaults to today's behavior; its `root` mode is planned. Slices 1 and 2
+amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
+spec 15 §6.3, spec 09 and spec 21 §6. Evidence classes follow RULES §10;
+every claim below names where it was observed.
 
 ## 1. Problem
 
