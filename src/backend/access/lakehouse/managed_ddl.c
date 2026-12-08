@@ -118,6 +118,7 @@ lakehouse_ddl_is_rebuild_target(Relation rel)
 	const char *name = RelationGetRelationName(rel);
 	const char *suffix;
 	const char *p;
+	int64		parsed;
 	Oid			source;
 	Relation	src;
 	bool		match;
@@ -136,9 +137,10 @@ lakehouse_ddl_is_rebuild_target(Relation rel)
 	for (p = suffix; *p != '\0'; p++)
 		if (*p < '0' || *p > '9')
 			return false;
-	source = (Oid) pg_strtoint64(suffix);
-	if (source > OID_MAX)
+	parsed = pg_strtoint64(suffix);
+	if (parsed < 0 || (uint64) parsed > OID_MAX)
 		return false;
+	source = (Oid) parsed;
 
 	/*
 	 * Opening the source takes a share lock, which a backend holding the
@@ -254,12 +256,13 @@ lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 		return;
 
 	/*
-	 * An access method the name does not resolve to is core's own error; core
-	 * no-ops the statement when the table already uses the method.
+	 * A name that does not resolve to a table access method is core's own
+	 * error (not found, or an index method); core no-ops the statement when
+	 * the table already uses the method.
 	 */
 	if (amname != NULL)
 	{
-		Oid			amoid = get_am_oid(amname, true);
+		Oid			amoid = get_table_am_oid(amname, true);
 
 		if (!OidIsValid(amoid) || amoid == RelationGetForm(rel)->relam)
 		{

@@ -265,12 +265,27 @@ SELECT * FROM ddl_heap;
 -- table's ALTER TABLE: that ALTER TABLE is not a rebuild of the created
 -- table, and must succeed.
 CREATE FUNCTION ddl_et_fn() RETURNS event_trigger
-    AS $$ BEGIN
+    AS $$
+    BEGIN
+        -- only inside another table's ALTER TABLE (not for this trigger's
+        -- own creation)
+        IF NOT EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands()
+                       WHERE command_tag = 'ALTER TABLE') THEN
+            RETURN;
+        END IF;
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'ddl_et_made') THEN
             CREATE TABLE ddl_et_made (id int) USING lakehouse WITH (write_mode = 'staged');
         END IF;
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'pg_temp_xyz') THEN
             CREATE TABLE pg_temp_xyz (id int) USING lakehouse WITH (write_mode = 'staged');
+        END IF;
+        -- 2^32 + the OID of the table the running ALTER TABLE locks: the
+        -- numeric value exceeds an OID, so it is nobody's replacement
+        IF NOT EXISTS (SELECT 1 FROM pg_class
+                       WHERE relname = 'pg_temp_' || (4294967296::bigint +
+                           (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'))::text) THEN
+            EXECUTE format('CREATE TABLE pg_temp_%s (id int) USING lakehouse WITH (write_mode = ''staged'')',
+                           4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'));
         END IF;
     END $$
     LANGUAGE plpgsql;
@@ -279,6 +294,8 @@ ALTER TABLE ddl_heap ADD COLUMN d int;
 DROP EVENT TRIGGER ddl_et;
 DROP TABLE ddl_et_made;
 DROP TABLE pg_temp_xyz;
+EXECUTE format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'));
+ERROR:  prepared statement "format" does not exist
 -- An added column a managed child already has is core's merge (a NOTICE),
 -- not a change to the child's layout; one it lacks is refused.
 CREATE TABLE ddl_merge_p (id int, q int);
@@ -302,6 +319,8 @@ ALTER TABLE ddl_merge_c NO INHERIT ddl_merge_p;
 ALTER TABLE ddl_t SET ACCESS METHOD lakehouse;
 ALTER TABLE ddl_t SET ACCESS METHOD ddl_nosuch_am;
 ERROR:  access method "ddl_nosuch_am" does not exist
+ALTER TABLE ddl_t SET ACCESS METHOD btree;
+ERROR:  access method "btree" is not of type TABLE
 SELECT * FROM ddl_t ORDER BY id;
  id | grp 
 ----+-----
