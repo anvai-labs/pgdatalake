@@ -77,10 +77,11 @@ The rewrite and file-open admission are merged. #143 covers both the FDW and
 the published base of managed Iceberg cuts. Its local fault drills exercised
 cancellation, backend exit and rescan at the original pin. Its versioned
 40-file fixture measures about 2x speedup at width four with the same row bag
-and storage requests. The paired q35 receipt tooling is in draft #142. Its
-local test covers the plan change and result parity. Named SF1/SF10 measurements
-remain open. [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
-[Paired q35 qualification](https://github.com/anvai-labs/pgdatalake/pull/142)
+and storage requests. The paired q35 receipt tooling is merged too (#142, on
+2026-12-07); its local smokes qualify the planned shapes, result parity and
+receipt collection. Named SF1/SF10 measurements remain open.
+[File-open receipt](modules/fixtures/file-open-benchmark.json) ·
+[Paired q35 receipt tooling](https://github.com/anvai-labs/pgdatalake/pull/142)
 
 The sweep digest update is locally verified. Stock PG19 and DuckDB agreed on
 a fixture with reversed result order, duplicate rows, NULL dates and exact
