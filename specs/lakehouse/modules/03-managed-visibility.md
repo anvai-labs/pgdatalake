@@ -136,6 +136,109 @@ the staged GUC, it answers the scan's `08000` after the GUC or a pin
 changes, and the ledger count again once restored), and a table whose attach
 row was deleted refuses with its scan's `0A000` instead of the ledger's rows.
 
+### Column layout of staged rows
+
+**Rule (binding, 2026-12-07).** A managed table's rows are positional under
+the column list the table had when they were written: its legacy ledger
+segments carry every non-dropped column of the time, and the schema of its
+files in the catalog is fixed when the remote table is created or attached
+(every scan projects it by name, every publish compares against it). The
+layout is therefore fixed once the table has an identity (an attach row or
+a `table=` option) or any legacy segment, and every change is judged
+against that:
+
+- **A segment is never skipped.** One that does not decode fails the scan
+  (`55000`, with the decoder's reason and the segment id), as the bound-capture
+  overlay reader already fails on a payload it cannot decode. Skipping it —
+  the behavior before this rule — hid the rows from every scan while `count(*)`
+  kept answering `row_count` from the ledger.
+- **ADD COLUMN and RENAME COLUMN are refused** (`0A000`) once the layout is
+  fixed. The files would lack an added column — every scan and the next
+  publish would fail (probed: `column "extra" not in parquet schema`, then
+  `could not open write session: ... column extra is not in table
+  events's schema`). They carry a column under its old name — a rename
+  breaks every scan of a published table, strands staged rows at publish,
+  and renaming another column onto a dropped column's name would serve the
+  dropped values (all probed). The refusal is applied to the relation the
+  statement names and, when the statement recurses, to its inheritance
+  children and partitions, because core applies the change to them as
+  well, and to the columns of a materialized view. A child that already
+  has an added column is core's merge (a NOTICE), not a refusal. A table
+  without an identity may still add, drop and rename columns; `ADD COLUMN
+  IF NOT EXISTS` on a column the table has, `DROP COLUMN IF EXISTS` and
+  `ALTER TABLE IF EXISTS` on what is missing stay core's NOTICE, renaming a
+  column the table does not have stays core's own error, and setting the
+  access method a table already uses stays core's no-op. The hook takes no
+  lock into core's own lock request and tolerates a relation dropped while
+  it looks (no relation, nothing to check; 800 concurrent `ALTER TABLE`s
+  against 400 `DROP`/`CREATE` cycles of the same heap table: no error).
+  `managed_ddl.c`'s ProcessUtility hook carries the
+  refusals, for the relation's owner only, in databases without the
+  extension it matches no relation (an access-method OID of 0 is also that
+  of views, sequences, foreign and partitioned tables), and it leaves a
+  capture-bound table to the
+  certified publication path, whose contract on a changed source shape is a
+  fresh enrollment (`managed-capture-binding-check.py`); whether a bound
+  table's published files can be read after an added column is unproven and
+  not claimed here.
+- **Segments written under an older layout read padded.** A row that
+  predates an appended column is a prefix of the column list, so the decoder
+  pads the cells it lacks with NULL (`parse_row_json_padded`, read and
+  publish path alike); rows hidden before this rule reappear, and the same
+  row reads NULL from the table's files once published. The
+  own-transaction read pads the same way, as a guard: no DDL reaches that
+  state now (a legacy table cannot be written without an identity, and
+  with one ADD COLUMN is refused; a capture-bound table's read under a
+  changed layout is refused by that path's own check,
+  `managed capture source schema changed`).
+- **DROP COLUMN is refused ahead of the DDL** (`0A000`, hint
+  `lakehouse.publish_staged`) while the table has unpublished legacy segments
+  or rows staged in the transaction: a row carrying the dropped column has
+  one cell too many, and a middle column would shift every cell after it.
+  Once the rows are published the reader ignores the column the files still
+  carry, later inserts publish with it NULL, and the column can go (probed
+  end to end). `DROP COLUMN IF EXISTS` on a column the table does not have
+  is core's NOTICE. The hook descends to inheritance children and
+  partitions only when the statement recurses, and only the relation's
+  owner sees its refusals (core refuses everyone else first, as without the
+  hook). The hook holds no lock when it returns: a share lock held into
+  core's own lock request turned two concurrent identical `ALTER TABLE`s on
+  one heap table into a lock-upgrade deadlock (12 of 30 rounds; 0 with the
+  lock released).
+- **A write under a changed layout in one transaction is refused** (`55000`)
+  before it touches the pending rows (`stage_slot` — the bound-capture
+  rule, now for every staged entry), and rolling the DDL back restores
+  them. For a legacy table this is reached by a type change core makes in
+  place (`varchar(n)` → `text`, regress `managed_ddl`); an appended column
+  is already refused at the DDL.
+- **A rebuild is refused** (`0A000`) at the AM's create callback when the
+  relation being created is a rebuild's replacement: `managed_ddl.c`
+  counts the `ALTER TABLE` and `REFRESH MATERIALIZED VIEW` statements
+  running at every nesting level — SPI included, where `ActivePortal` would
+  name only the outer statement — and the replacement is recognized by
+  core's naming (`pg_temp_<the source's OID>`, `make_new_heap`) together
+  with the `AccessExclusiveLock` the running statement holds on that
+  source, whatever its access method (`SET ACCESS METHOD` rebuilds into
+  this one). So a rebuild under a `DO` block or a PL/pgSQL `EXECUTE` is
+  refused too (before this rule that path reached `pfree called with
+  invalid pointer`), refreshing a lakehouse materialized view
+  (`make_new_heap`'s other caller) is refused instead of running silently,
+  and a managed table an event trigger creates inside another table's
+  `ALTER TABLE` is not mistaken for a rebuild (regress `managed_ddl`). Changing the access method of a managed
+  table is refused in both directions (`0A000`, the hook): the rebuild
+  copies heap rows, and a managed table has none to move; for a managed
+  partitioned table, where core would change the catalog alone, the change
+  is refused with that reason, so a hierarchy does not end up with tables
+  of two methods (regress `managed_ddl`). Observed before
+  the rule: a staged table read as empty under its new column layout, the
+  empty rebuild replaced it, and every row vanished while `count(*)` still
+  answered from the ledger.
+
+Receipts: regress `managed_ddl` (RED on the base: `0 rows` after each of
+`ALTER COLUMN TYPE`, `ADD COLUMN` and `DROP COLUMN`; GREEN as the rules
+above, refusals through an inheritance parent included); a heap table in
+the same database keeps its ordinary `ALTER TABLE`.
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged

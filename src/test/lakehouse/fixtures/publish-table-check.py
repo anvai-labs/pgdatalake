@@ -76,6 +76,29 @@ def main():
             print(json.dumps({"case": "publish-table-flush",
                               "segments": 1, "state": "published",
                               "snapshot_id": snap}), flush=True)
+
+            # A managed materialized view has its files' schema fixed like a
+            # table: a column rename and a refresh (a rebuild through
+            # make_new_heap) are refused, while a heap matview's rename and
+            # refresh are ordinary DDL.  The empty select stages no rows.
+            sql(name, f"""
+                CREATE MATERIALIZED VIEW mvm USING lakehouse
+                    WITH (table='{ns}.mvm', endpoint='{CATALOG}', write_mode='staged')
+                    AS SELECT x::bigint AS id FROM generate_series(1, 0) g(x);
+                CREATE MATERIALIZED VIEW mvh AS SELECT 1::bigint AS id;
+            """)
+            for statement in ("ALTER MATERIALIZED VIEW mvm RENAME COLUMN id TO id2",
+                              "REFRESH MATERIALIZED VIEW mvm"):
+                try:
+                    sql(name, statement)
+                    raise AssertionError(f"not refused: {statement}")
+                except RuntimeError as e:
+                    assert "0A000:" in str(e) and "lakehouse:" in str(e), e
+            sql(name, "ALTER MATERIALIZED VIEW mvh RENAME COLUMN id TO id2; "
+                      "REFRESH MATERIALIZED VIEW mvh")
+            assert sql(name, "SELECT id2 FROM mvh").strip() == "1"
+            print(json.dumps({"case": "managed-matview-rename-and-refresh-refused",
+                              "heap_matview": "untouched"}), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
     finally:

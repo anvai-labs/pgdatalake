@@ -178,6 +178,10 @@ extern void lakehouse_check_capture_read(Oid relid);
 extern bool lakehouse_rel_is_capture_bound(Oid relid);
 extern int64 lakehouse_managed_cut_count(Oid relid);
 extern LakehouseWriteEntry *lakehouse_find_write_entry(Oid relid);
+extern bool lakehouse_has_unpublished_staged_rows(Relation rel);
+extern bool lakehouse_ddl_layout_is_fixed(Relation rel);
+extern bool lakehouse_ddl_running_alter_table(void);
+extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
 extern LakehouseWriteEntry *get_write_entry(Relation rel);
 extern char *lakehouse_build_schema_json(TupleDesc tupdesc);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
@@ -185,6 +189,7 @@ extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name, bool missing_ok);
 extern void install_lakehouse_managed_scan(void);
 extern Oid	lakehouse_am_oid_if_exists(void);
+extern void install_lakehouse_managed_ddl(void);
 extern int	lakehouse_rel_write_mode(Relation rel);
 extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
 extern TableScanDesc lakehouse_begin_managed_worker_scan(Relation rel,

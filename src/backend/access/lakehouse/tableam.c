@@ -1801,6 +1801,90 @@ lakehouse_find_write_entry(Oid relid)
 	return hash_search(write_entries, &relid, HASH_FIND, NULL);
 }
 
+/*
+ * Run one probe against an internal table of the extension as that table's
+ * owner, under a local user switch and a fresh snapshot (so rows committed
+ * after this transaction began under REPEATABLE READ are seen too — the
+ * discipline of lakehouse_ledger_exec); true when it returns a row.  `sql`
+ * carries exactly one %u, the relation's OID.
+ */
+static bool
+lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+	Snapshot	snap = GetLatestSnapshot();
+	volatile bool found = false;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(capture_table_owner(owner_table, false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	PG_TRY();
+	{
+		int			ret;
+
+		SPI_connect();
+		PushActiveSnapshot(snap);
+		ret = SPI_execute(psprintf(sql, (unsigned) RelationGetRelid(rel)),
+						  true, 0);
+		found = (ret == SPI_OK_SELECT && SPI_processed > 0);
+		PopActiveSnapshot();
+		SPI_finish();
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+	return found;
+}
+
+/*
+ * Does the relation have legacy staged rows that a scan still reads from the
+ * ledger: unpublished segments, or rows staged in this transaction and not
+ * yet captured?  Such rows are positional under the column layout the
+ * relation had when they were written; managed_ddl.c refuses, ahead of the
+ * DDL, the layout change a positional row cannot survive.
+ */
+bool
+lakehouse_has_unpublished_staged_rows(Relation rel)
+{
+	LakehouseWriteEntry *entry;
+
+	entry = lakehouse_find_write_entry(RelationGetRelid(rel));
+	if (entry != NULL && entry->staged_rows > 0)
+		return true;
+	return lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
+							   "SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+							   " WHERE relid = %u AND NOT published"
+							   " AND authority_id IS NULL LIMIT 1");
+}
+
+/*
+ * Is the relation's column layout fixed, so that ADD COLUMN would leave the
+ * table unreadable or its rows unpublishable?  Yes once the table has an
+ * identity — an attach row or a table= option: the schema of its files was
+ * fixed when the remote table was created or attached — or any legacy ledger
+ * segment.  A capture-bound table is not decided here: the certified
+ * publication path owns its schema approval.
+ */
+bool
+lakehouse_ddl_layout_is_fixed(Relation rel)
+{
+	LakehouseOptions opts;
+
+	memset(&opts, 0, sizeof(opts));
+	if (decode_lakehouse_reloptions(rel, &opts))
+		return true;
+	return lakehouse_ddl_probe(rel, "managed_tables",
+							   "SELECT 1 FROM lakehouse.managed_tables"
+							   " WHERE relid = %u LIMIT 1") ||
+		lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
+							"SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+							" WHERE relid = %u LIMIT 1");
+}
+
 LakehouseWriteEntry *
 get_write_entry(Relation rel)
 {
@@ -1954,11 +2038,11 @@ get_write_entry(Relation rel)
 		entry->have_identity = have_identity;
 		entry->write_mode = write_mode;
 		entry->bound_capture = bound;
+
+		/* read by stage_slot's layout check for every entry */
+		entry->checked_layout_cid = InvalidCommandId;
 		if (bound)
-		{
 			entry->binding_id = binding_id;
-			entry->checked_layout_cid = InvalidCommandId;
-		}
 
 		/*
 		 * EVERYTHING the PRE-COMMIT callback touches must live in the
@@ -3088,6 +3172,17 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					lakehouse_overlay_tid(scan, slot);
 					for (k = 0; k < tupdesc->natts; k++)
 					{
+						/*
+						 * A column appended after the row was staged (DDL in
+						 * this transaction) reads NULL: the row is a prefix
+						 * of the current layout, as a stored segment is.
+						 */
+						if (k >= entry->natts)
+						{
+							slot->tts_values[k] = PointerGetDatum(NULL);
+							slot->tts_isnull[k] = true;
+							continue;
+						}
 						slot->tts_values[k] = row[k];
 						slot->tts_isnull[k] = nulls[k];
 					}
@@ -3426,7 +3521,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 		initStringInfo(&sql);
 		appendStringInfo(&sql,
-						 "SELECT payload FROM lakehouse.lakehouse_delta_segments"
+						 "SELECT seg_id, payload FROM lakehouse.lakehouse_delta_segments"
 						 " WHERE relid = %u AND NOT published AND authority_id IS NULL"
 						 " ORDER BY seg_id",
 						 (unsigned) relid);
@@ -3452,16 +3547,40 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		for (i = 0; i < SPI_processed; i++)
 		{
 			bool		isnull;
-			Datum		d = SPI_getbinval(SPI_tuptable->vals[i],
-										  SPI_tuptable->tupdesc, 1, &isnull);
+			Datum		d;
+			int64		seg_id;
 			DeltaRowsHandle *rows;
+			char		delta_err[1024];
+
+			seg_id = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
+												 SPI_tuptable->tupdesc, 1, &isnull));
+			d = SPI_getbinval(SPI_tuptable->vals[i],
+							  SPI_tuptable->tupdesc, 2, &isnull);
 
 			if (isnull)
 				continue;
+			delta_err[0] = '\0';
 			rows = pg_datalake_delta_rows_open(TextDatumGetCString(d),
-											   schema_json, NULL, 0);
-			if (rows != NULL)
-				scan->delta_rows[scan->n_delta++] = rows;
+											   schema_json,
+											   delta_err, sizeof(delta_err));
+
+			/*
+			 * A segment is never skipped: its rows are the table's. One that
+			 * does not decode under the relation's current column layout (a
+			 * column dropped since it was written) fails the scan, as the
+			 * bound-capture overlay reader already fails on a payload it
+			 * cannot decode. Skipping it had hidden the rows from every scan
+			 * while count(*) kept answering row_count from the ledger.
+			 */
+			if (rows == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("lakehouse: staged segment %lld of relation %s cannot be read under the relation's current column layout",
+								(long long) seg_id,
+								RelationGetRelationName(scan->rs_base.rs_rd)),
+						 errdetail("%s", delta_err[0] ? delta_err : "the segment's payload did not decode"),
+						 errhint("A segment carries the columns the table had when it was written and cannot be read under a different column layout. Restore the layout it was written under, or remove the segment.")));
+			scan->delta_rows[scan->n_delta++] = rows;
 		}
 	}
 }
@@ -4817,21 +4936,24 @@ stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc)
 				 errmsg("lakehouse: cannot write to a table truncated earlier in the same transaction"),
 				 errhint("Run TRUNCATE in its own transaction before writing new rows.")));
 
-	if (entry->bound_capture)
 	{
 		CommandId	cid = GetCurrentCommandId(false);
 
 		/*
 		 * DDL in a later command can replace the relation descriptor inside
 		 * this transaction. Compare the layouts before interpreting any Datum
-		 * with the transaction's saved descriptor.
+		 * with the transaction's saved descriptor. Every entry: a legacy
+		 * staged entry's rows are sized to the columns it was built with, and
+		 * a row written after an ADD COLUMN overran them (observed as a
+		 * corrupted row). A capture-bound entry keeps the same rule it had.
 		 */
 		if ((entry->checked_layout_cid != cid || entry->natts != tupdesc->natts ||
 			 TupleDescGetVersion(entry->tupdesc) != TupleDescGetVersion(tupdesc)) &&
 			!equalRowTypes(entry->tupdesc, tupdesc))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("managed capture source schema changed within the transaction")));
+					 errmsg("lakehouse: the table's columns changed within the transaction after a write"),
+					 errhint("Roll back the DDL (ROLLBACK TO SAVEPOINT) or end the transaction before writing again.")));
 		entry->checked_layout_cid = cid;
 	}
 
@@ -5478,6 +5600,30 @@ lakehouse_relation_set_new_filelocator(Relation rel,
 	 * subtransaction level (core routes a nested-savepoint truncate here, not
 	 * to the nontransactional callback): a createSubid AND a pg_class row.
 	 */
+
+	/*
+	 * A table REBUILD — the ALTER TABLE actions that need one (a column
+	 * type or length change it cannot make in place, SET ACCESS METHOD) —
+	 * goes through make_new_heap: a new relation of this access method named
+	 * after the rebuilt one, filled from the old one by ATRewriteTable, then
+	 * swapped in by finish_heap_swap (repack.c, tablecmds.c).  The rebuild
+	 * copies rows from one heap into another; a managed table's rows live in
+	 * the table's files and segments, so the swap discards them — observed:
+	 * a staged table read as empty under its new column layout, the empty
+	 * rebuild replaced it, and every row vanished while count(*) still
+	 * answered from the ledger. lakehouse_ddl_is_rebuild_target recognizes
+	 * the replacement by core's naming and the lock the running statement
+	 * holds on its source, at every nesting level (SPI included).  CLUSTER
+	 * and VACUUM FULL are refused earlier (lakehouse_relation_copy_data).
+	 */
+	if (rel->rd_createSubid != InvalidSubTransactionId &&
+		lakehouse_ddl_is_rebuild_target(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: rebuilding a managed table is not supported yet"),
+				 errdetail("ALTER TABLE or REFRESH MATERIALIZED VIEW is rebuilding the relation into a new one and swapping it in, as ALTER TABLE does for a column type or length change it cannot make in place. Managed relations keep their rows in the table's files and segments rather than in a heap, so the swap would discard them."),
+				 errhint("Create a table with the new definition and copy the rows with INSERT ... SELECT.")));
+
 	if (rel->rd_createSubid == InvalidSubTransactionId)
 		lakehouse_stage_truncate(rel);
 	else if (SearchSysCacheExists1(RELOID, ObjectIdGetDatum(RelationGetRelid(rel))))
@@ -6608,6 +6754,7 @@ _PG_init(void)
 		install_lakehouse_count_exec();
 		install_lakehouse_managed_scan();
 		install_lakehouse_managed_identity();
+		install_lakehouse_managed_ddl();
 		install_lakehouse_telemetry();
 		install_lakehouse_scan_stats();
 		RegisterXactCallback(lakehouse_xact_callback, NULL);
