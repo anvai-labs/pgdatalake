@@ -410,3 +410,174 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
     io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
     io
 }
+
+#[cfg(test)]
+mod v3_position_tests {
+    use super::*;
+    use crate::scan::ScanPlan;
+
+    const PLAIN: &str = "s3://warehouse/ns/events/data/a.parquet";
+    const VECTORED: &str = "s3://warehouse/ns/events/data/b.parquet";
+
+    fn task(path: &str, rows: i64, sequence: i64) -> serde_json::Value {
+        serde_json::json!({
+            "entry": {
+                "status": "Added",
+                "snapshot_id": 1,
+                "sequence_number": sequence,
+                "file_sequence_number": sequence,
+                "data_file": {
+                    "content": "Data",
+                    "file_path": path,
+                    "file_format": "PARQUET",
+                    "partition": null,
+                    "record_count": rows,
+                    "file_size_in_bytes": 1,
+                    "referenced_data_file": null,
+                    "content_offset": null,
+                    "content_size_in_bytes": null,
+                    "column_sizes": {},
+                    "value_counts": {},
+                    "null_value_counts": {},
+                    "nan_value_counts": {},
+                    "lower_bounds": {},
+                    "upper_bounds": {},
+                    "key_metadata": null,
+                    "split_offsets": null,
+                    "equality_ids": null,
+                    "sort_order_id": null
+                }
+            },
+            "sequence_number": sequence,
+            "partition_spec_id": 0,
+            "partitioned": false
+        })
+    }
+
+    /// A scoped v3 plan of two three-row files at sequence 1: `a.parquet`
+    /// carries no deletion vector, the vector of `b.parquet` masks position 1.
+    fn plan() -> PreparedReadPlan {
+        let plan: ScanPlan = serde_json::from_value(serde_json::json!({
+            "table_uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+            "schema_id": 0,
+            "default_spec_id": 0,
+            "snapshot_id": 1,
+            "tasks": [task(PLAIN, 3, 1), task(VECTORED, 3, 1)],
+            "delete_tasks": [],
+            "total_rows": 6,
+            "data_files": 2,
+            "files_before_pruning": 2,
+            "files_after_pruning": 2,
+            "scoped_v3_data": null
+        }))
+        .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": []
+        }))
+        .unwrap();
+        let mut deletes = LoadedDeletes {
+            scoped_v3: true,
+            ..LoadedDeletes::default()
+        };
+        deletes
+            .deletion_vectors
+            .insert(VECTORED.into(), (1, std::sync::Arc::new([1].into())));
+        PreparedReadPlan {
+            plan,
+            schema,
+            scope: None,
+            s3: S3Options::default(),
+            predicate: None,
+            deletes,
+            authority: ReadAuthority::PerOpen,
+            skip_file_head: false,
+        }
+    }
+
+    #[test]
+    fn a_position_the_vector_does_not_mask_is_live() {
+        let plan = plan();
+        assert!(plan.v3_position_is_live(1, 0));
+        assert!(plan.v3_position_is_live(1, 2));
+    }
+
+    #[test]
+    fn a_masked_position_is_not_live() {
+        assert!(!plan().v3_position_is_live(1, 1));
+    }
+
+    #[test]
+    fn a_position_at_or_beyond_the_row_count_is_not_live() {
+        let plan = plan();
+        for task_index in [0, 1] {
+            for position in [3, 4, u64::MAX] {
+                assert!(!plan.v3_position_is_live(task_index, position));
+            }
+        }
+    }
+
+    /// No vector, nothing masked: every in-bounds position of the file is
+    /// live under the pinned snapshot.
+    #[test]
+    fn a_file_without_a_vector_keeps_its_positions_live() {
+        let plan = plan();
+        for position in 0..3 {
+            assert!(plan.v3_position_is_live(0, position));
+        }
+    }
+
+    /// The vector is looked up by the task's own file: position 1 is masked
+    /// in `b.parquet` alone.
+    #[test]
+    fn a_position_of_another_file_is_judged_by_its_own_vector() {
+        let plan = plan();
+        assert!(plan.v3_position_is_live(0, 1));
+        assert!(!plan.v3_position_is_live(1, 1));
+    }
+
+    #[test]
+    fn a_vector_applies_only_to_files_at_or_after_its_sequence() {
+        let plan = plan();
+        assert!(!plan.v3_position_is_live(1, 1));
+        let mut later = plan;
+        later.plan.tasks[1].sequence_number = 2;
+        assert!(later.v3_position_is_live(1, 1));
+    }
+
+    #[test]
+    fn a_task_index_outside_the_plan_is_not_live() {
+        let plan = plan();
+        for task_index in [2, u64::MAX] {
+            assert!(!plan.v3_position_is_live(task_index, 0));
+        }
+    }
+
+    /// The proof exists for a scoped v3 plan with deletion vectors alone
+    /// (the FFI contract): any other delete profile answers false, even for
+    /// a position no vector masks.
+    #[test]
+    fn other_delete_profiles_prove_nothing() {
+        let mut unscoped = plan();
+        unscoped.deletes.scoped_v3 = false;
+        assert!(!unscoped.v3_position_is_live(1, 0));
+        assert!(!unscoped.v3_position_is_live(0, 0));
+
+        let mut positioned = plan();
+        positioned.deletes.positions_by_file.insert(
+            "s3://warehouse/ns/events/data/c.parquet".into(),
+            [(1, [0u64].into_iter().collect())].into_iter().collect(),
+        );
+        assert!(!positioned.v3_position_is_live(1, 0));
+
+        let mut equalized = plan();
+        equalized
+            .deletes
+            .equality
+            .push(crate::parquet::EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![crate::parquet::CellValue::Int64(7)],
+                sequence_number: 1,
+            });
+        assert!(!equalized.v3_position_is_live(1, 0));
+    }
+}
