@@ -399,15 +399,15 @@ SELECT * FROM ddl_t ORDER BY id;
 -- serves), and a table without an identity taking one are untouched.
 ALTER TABLE ddl_t SET (table = 'ns.other');
 ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_t has an identity or staged rows and carries no "table" reloption: its identity comes from its attach row, and a reloption would win over it, pointing every scan at another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_t RESET (table);
 ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_t has an identity or staged rows and carries no "table" reloption: its identity comes from its attach row, and a reloption would win over it, pointing every scan at another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_t SET (endpoint = 'http://127.0.0.1:10');
 ERROR:  lakehouse: changing the "endpoint" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "endpoint" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_t has an identity or staged rows and carries no "endpoint" reloption: its identity comes from its attach row, and a reloption would win over it, pointing every scan at another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_t RESET (auto_publish);
 CREATE TABLE ddl_r (id int) USING lakehouse WITH (write_mode = 'staged');
@@ -429,26 +429,55 @@ INSERT INTO ddl_k VALUES (1);
 ALTER TABLE ddl_k SET (table = 'ns.ddl_k');
 ALTER TABLE ddl_k SET (table = 'ddl_k');
 ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_k" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_k has an identity or staged rows: its rows were written to the table its "table" reloption names (ns.ddl_k), and re-pointing that would make every scan project another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_k SET (endpoint = 'http://127.0.0.1:9');
 ALTER TABLE ddl_k SET (endpoint = 'http://127.0.0.1:10');
 ERROR:  lakehouse: changing the "endpoint" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_k" has an identity or staged rows: its rows were written to the table its "endpoint" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_k has an identity or staged rows: its rows were written to the table its "endpoint" reloption names (http://127.0.0.1:9), and re-pointing that would make every scan project another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_k SET (table = 42);
 ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_k" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_k has an identity or staged rows: its rows were written to the table its "table" reloption names (ns.ddl_k), and re-pointing that would make every scan project another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_k SET (table);
 ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_k" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_k has an identity or staged rows: its rows were written to the table its "table" reloption names (ns.ddl_k), and re-pointing that would make every scan project another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_t SET (table = 'ns.ddl_t');
 ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
-DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+DETAIL:  ddl_t has an identity or staged rows and carries no "table" reloption: its identity comes from its attach row, and a reloption would win over it, pointing every scan at another table's files by these columns.
 HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
 SELECT * FROM ddl_k;
+ id 
+----
+  1
+(1 row)
+
+-- The identity is four keys: warehouse and s3_endpoint name the files as
+-- surely as table and endpoint do, and are refused on the same rule.
+CREATE TABLE ddl_w (id int) USING lakehouse WITH (table = 'ns.ddl_w', endpoint = 'http://127.0.0.1:9',
+    warehouse = 'smoke', s3_endpoint = 'http://127.0.0.1:9000', write_mode = 'staged');
+INSERT INTO ddl_w VALUES (1);
+ALTER TABLE ddl_w SET (warehouse = 'smoke');
+ALTER TABLE ddl_w SET (warehouse = 'drift');
+ERROR:  lakehouse: changing the "warehouse" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  ddl_w has an identity or staged rows: its rows were written to the table its "warehouse" reloption names (smoke), and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_w SET (s3_endpoint = 'http://127.0.0.1:9000');
+ALTER TABLE ddl_w SET (s3_endpoint = 'http://10.0.0.9:9000');
+ERROR:  lakehouse: changing the "s3_endpoint" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  ddl_w has an identity or staged rows: its rows were written to the table its "s3_endpoint" reloption names (http://127.0.0.1:9000), and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_w RESET (warehouse);
+ERROR:  lakehouse: changing the "warehouse" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  ddl_w has an identity or staged rows: its rows were written to the table its "warehouse" reloption names (smoke), and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_w RESET (s3_endpoint);
+ERROR:  lakehouse: changing the "s3_endpoint" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  ddl_w has an identity or staged rows: its rows were written to the table its "s3_endpoint" reloption names (http://127.0.0.1:9000), and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+SELECT * FROM ddl_w;
  id 
 ----
   1
@@ -461,6 +490,7 @@ DROP SEQUENCE ddl_seq;
 DROP TABLE ddl_mp;
 DROP TABLE ddl_r;
 DROP TABLE ddl_k;
+DROP TABLE ddl_w;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

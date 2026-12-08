@@ -240,17 +240,22 @@ above, refusals through an inheritance parent included); a heap table in
 the same database keeps its ordinary `ALTER TABLE`.
 
 **Two more rules (2026-12-08).** *The identity keys are part of the fixed
-layout.* `ALTER TABLE … SET (table = …)` or `SET (endpoint = …)` — and
-resetting either — is refused (`0A000`) once the table has an identity or
-any legacy segment, because reloptions win over the attach row and the next
-scan would project another table's files by these columns. The comparison
+layout.* The identity is four reloptions — `table`, `endpoint`, `warehouse`
+and `s3_endpoint`; the scan session is opened with all four, and a change to
+any of them points every scan at other files (the review of #213 set
+`warehouse = 'drift'` on a 100,000-row cow table and served 7 rows of
+another table through its columns). `ALTER TABLE … SET (<key> = …)` for any
+of the four — and resetting any of them — is refused (`0A000`) once the
+table has an identity or any legacy segment, because reloptions win over
+the attach row and the next scan would project another table's files by
+these columns. The comparison
 sees the stored text — a dotted `table` is not namespace-split — so a
 value the table already carries as a reloption is no change and a dotless
 form of it is a re-point; a value that is not a string, or a valueless
 `SET (table)`, is a change (the first draft read a numeric value as a
 string and aborted the backend); a table whose identity is its attach row
-may not take a `table` reloption; a table without an identity may still
-take one. `write_mode` is deliberately not guarded: it is spec 15
+may not take an identity reloption (its refusal says so); a table without
+an identity may still take one. `write_mode` is deliberately not guarded: it is spec 15
 R2's designed switch of which rows a scan serves, and the publisher
 publishes staged rows whatever the table's mode. *A scan's formed tuple
 belongs to the slot.* `ATRewriteTable` runs the validation scan of `SET NOT
@@ -260,8 +265,9 @@ scan used to form its heap tuple in `CurrentMemoryContext`, so the slot's
 tuple was freed under it and the second row died with `pfree called with
 invalid pointer`. `lakehouse_store_slot` forms the tuple in the slot's own
 context (`tts_mcxt`). Receipts: the regress block above (reloption
-identity: same value, dotless form, non-string, valueless — each pinned),
-and `managed-analyze-check.py` validates a 100,000-row cow table (`SET NOT
+identity: same value, dotless form, non-string, valueless, and each of the
+four keys — every one pinned), and `managed-analyze-check.py` validates a
+100,000-row cow table, refuses the re-pointing of its warehouse (`SET NOT
 NULL`, a constraint every row satisfies, and one the last files break,
 refused by core).
 

@@ -258,6 +258,18 @@ ALTER TABLE ddl_k SET (table = 42);
 ALTER TABLE ddl_k SET (table);
 ALTER TABLE ddl_t SET (table = 'ns.ddl_t');
 SELECT * FROM ddl_k;
+-- The identity is four keys: warehouse and s3_endpoint name the files as
+-- surely as table and endpoint do, and are refused on the same rule.
+CREATE TABLE ddl_w (id int) USING lakehouse WITH (table = 'ns.ddl_w', endpoint = 'http://127.0.0.1:9',
+    warehouse = 'smoke', s3_endpoint = 'http://127.0.0.1:9000', write_mode = 'staged');
+INSERT INTO ddl_w VALUES (1);
+ALTER TABLE ddl_w SET (warehouse = 'smoke');
+ALTER TABLE ddl_w SET (warehouse = 'drift');
+ALTER TABLE ddl_w SET (s3_endpoint = 'http://127.0.0.1:9000');
+ALTER TABLE ddl_w SET (s3_endpoint = 'http://10.0.0.9:9000');
+ALTER TABLE ddl_w RESET (warehouse);
+ALTER TABLE ddl_w RESET (s3_endpoint);
+SELECT * FROM ddl_w;
 
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
@@ -266,6 +278,7 @@ DROP SEQUENCE ddl_seq;
 DROP TABLE ddl_mp;
 DROP TABLE ddl_r;
 DROP TABLE ddl_k;
+DROP TABLE ddl_w;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

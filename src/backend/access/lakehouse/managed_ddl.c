@@ -430,13 +430,27 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 }
 
 /*
+ * The four reloptions that name where a managed table's files are: the
+ * identity blob is table, endpoint, warehouse and s3_endpoint
+ * (tableam.c), and the scan session is opened with all four.  A change to
+ * any of them re-points every scan.
+ */
+static bool
+lakehouse_ddl_is_identity_key(const char *name)
+{
+	return strcmp(name, "table") == 0 || strcmp(name, "endpoint") == 0 ||
+		strcmp(name, "warehouse") == 0 || strcmp(name, "s3_endpoint") == 0;
+}
+
+/*
  * Refuse the reloptions that would move a managed table's rows out from
  * under it, once its layout is fixed (lakehouse_ddl_layout_is_fixed).
- * `table` and `endpoint` name the table's files: re-pointing them makes
- * the next scan project another table's files by these columns (reloptions
+ * The identity keys name the table's files: re-pointing them makes the
+ * next scan project another table's files by these columns (reloptions
  * win over the attach row), and RESET of an identity key leaves a table
- * whose rows were written under it.  A value the table already carries is
- * no change.  `write_mode` is not guarded: switching it is spec 15 R2's
+ * whose rows were written under it.  A value the table already carries
+ * is no change; a value that is not a string, or a valueless SET, is a
+ * change.  `write_mode` is not guarded: switching it is spec 15 R2's
  * designed semantics (the table's mode decides which rows a scan serves),
  * and the publisher publishes staged rows whatever the table's mode, so a
  * table switched to cow serves them again once they are published.
@@ -447,9 +461,6 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 	Relation	rel;
 	bool		managed;
 	bool		fixed;
-	char	   *relname;
-	char	   *cur_table = NULL;
-	char	   *cur_endpoint = NULL;
 	const char *bad = NULL;
 	const char *detail = NULL;
 	ListCell   *lc;
@@ -459,17 +470,13 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 		return;
 	managed = lakehouse_ddl_is_managed(rel);
 	fixed = managed && lakehouse_ddl_layout_is_fixed(rel);
-	relname = managed ? pstrdup(RelationGetRelationName(rel)) : NULL;
-	if (fixed)
-	{
-		/* read while the relation is open: the stored text, unsplit */
-		cur_table = lakehouse_ddl_reloption_raw(rel, "table");
-		cur_endpoint = lakehouse_ddl_reloption_raw(rel, "endpoint");
-	}
-	lakehouse_ddl_close(rel);
 	if (!fixed)
+	{
+		lakehouse_ddl_close(rel);
 		return;
+	}
 
+	/* the relation stays open: the stored values are read from it */
 	foreach(lc, options)
 	{
 		DefElem    *def = lfirst_node(DefElem, lc);
@@ -477,20 +484,26 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 		const char *value = (def->arg != NULL && IsA(def->arg, String))
 			? strVal(def->arg) : NULL;
 
-		if (strcmp(name, "table") == 0 || strcmp(name, "endpoint") == 0)
-		{
-			const char *current = (strcmp(name, "table") == 0) ? cur_table : cur_endpoint;
+		if (!lakehouse_ddl_is_identity_key(name))
+			continue;
 
-			if (reset || value == NULL || current == NULL ||
-				strcmp(value, current) != 0)
-			{
-				bad = name;
-				detail = psprintf("\"%s\" has an identity or staged rows: its rows were written to the table its \"%s\" names, and re-pointing that would make every scan project another table's files by these columns.",
-								  relname, name);
-				break;
-			}
+		/* the stored text, unsplit (table = ns.name stays "ns.name") */
+		const char *current = lakehouse_ddl_reloption_raw(rel, name);
+
+		if (reset || value == NULL || current == NULL ||
+			strcmp(value, current) != 0)
+		{
+			bad = name;
+			detail = (current != NULL)
+				? psprintf("%s has an identity or staged rows: its rows were written to the table its \"%s\" reloption names (%s), and re-pointing that would make every scan project another table's files by these columns.",
+						   quote_identifier(RelationGetRelationName(rel)), name, current)
+				: psprintf("%s has an identity or staged rows and carries no \"%s\" reloption: its identity comes from its attach row, and a reloption would win over it, pointing every scan at another table's files by these columns.",
+						   quote_identifier(RelationGetRelationName(rel)), name);
+			break;
 		}
 	}
+
+	lakehouse_ddl_close(rel);
 
 	if (bad != NULL)
 		ereport(ERROR,

@@ -301,6 +301,19 @@ def exercise(db, directory):
         except RuntimeError as e:
             assert "score_small" in str(e) and "violated by some row" in str(e), e
         print(json.dumps({"case": "managed-validation-scans", "rows": total}), flush=True)
+        # The identity is four reloptions: a warehouse that names another
+        # table's files must not be set on a table with rows (it served 7
+        # rows of another table through these columns before the guard).
+        for statement in ("ALTER TABLE events SET (warehouse = 'drift')",
+                          "ALTER TABLE events SET (s3_endpoint = 'http://10.0.0.9:9000')",
+                          "ALTER TABLE events RESET (warehouse)"):
+            try:
+                sql(db, statement)
+                raise AssertionError(f"not refused: {statement}")
+            except RuntimeError as e:
+                assert "reloption of a managed table" in str(e), e
+        assert sql(db, "SELECT count(*) FROM events").strip() == str(total)
+        print(json.dumps({"case": "managed-identity-keys-guarded", "rows": total}), flush=True)
 
         # A table past the 1000-block cap (10,000 pages) must analyze without
         # reading past the (clamped) relfile, with the window re-derived from
