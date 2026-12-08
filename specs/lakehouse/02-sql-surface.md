@@ -93,7 +93,14 @@ WITH (catalog = 'prod', location = 's3://anvai-warehouse/public/sessions',
   spec 22 follow-ups (transactional: overwrite snapshot for `cow`; for
   `staged` an MVCC DELETE of unpublished segments plus a deferred overwrite
   of the published base; `ON COMMIT DELETE ROWS` on a same-transaction table
-  stays `0A000`).
+  stays `0A000`). *(Amended 2026-12-08: parallel scans landed with spec 22
+  follow-up Slice 2 (#172), single-row `INSERT` with M2 slice 27 and
+  `COPY FROM` with Phase 2 Slice 3, and `MERGE` decomposes through the
+  slice 28/29 DML contract ([07-transactions.md](07-transactions.md)); still
+  refused are indexes, TOAST, CLUSTER, TABLESPACE moves and any rebuild. Column DDL follows the fixed-layout rules of #199 (module 03,
+  "Column layout of staged rows"): `ADD COLUMN` and `RENAME COLUMN` are
+  refused once a table has an identity or rows, so the `ADD COLUMN` line of
+  the example below applies to a table that has neither.)*
 - Iceberg partition spec derived from `PARTITION BY`; supported partition
   transforms v1: identity, year, month, day, hour, bucket[N], truncate[W].
   Syntax: `PARTITION BY RANGE (month(at)), HASH (bucket(16, uid))` — parsed by the
