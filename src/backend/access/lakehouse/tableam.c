@@ -518,8 +518,6 @@ extern int	lakehouse_cache_max_bytes;
 extern bool lakehouse_publisher_enabled;
 extern char *lakehouse_publish_database;
 
-#define LAKEHOUSE_WRITE_MODE_COW		1
-#define LAKEHOUSE_WRITE_MODE_STAGED		2
 
 static bool xact_callbacks_registered = false;
 
@@ -1869,6 +1867,19 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
  * segment.  A capture-bound table is not decided here: the certified
  * publication path owns its schema approval.
  */
+/*
+ * The lakehouse reloptions a managed table carries, as the table states
+ * them: the identity keys (`table`, `endpoint`) and the `write_mode`
+ * reloption alone (the session GUC decides when it is unset).  Returns
+ * whether the relation carries lakehouse reloptions at all.
+ */
+bool
+lakehouse_ddl_reloptions(Relation rel, LakehouseOptions *opts)
+{
+	memset(opts, 0, sizeof(*opts));
+	return decode_lakehouse_reloptions(rel, opts);
+}
+
 bool
 lakehouse_ddl_layout_is_fixed(Relation rel)
 {
@@ -2651,9 +2662,23 @@ lakehouse_store_slot(TupleTableSlot *slot, Relation rel)
 	 */
 	if (TTS_IS_HEAPTUPLE(slot))
 	{
-		HeapTuple	tuple = heap_form_tuple(slot->tts_tupleDescriptor,
-											slot->tts_values, slot->tts_isnull);
+		MemoryContext oldcxt;
+		HeapTuple	tuple;
 
+		/*
+		 * The formed tuple belongs to the slot (shouldFree below), so it must
+		 * live as long as the slot: allocate it in the slot's own context,
+		 * not in CurrentMemoryContext.  A validation scan (ATRewriteTable:
+		 * SET NOT NULL, VALIDATE CONSTRAINT, ATTACH PARTITION's
+		 * partition-constraint check) runs its scan loop inside the per-tuple
+		 * context and resets that context after every row; a tuple formed
+		 * there was freed under the slot, and the next ExecClearTuple died
+		 * with "pfree called with invalid pointer".
+		 */
+		oldcxt = MemoryContextSwitchTo(slot->tts_mcxt);
+		tuple = heap_form_tuple(slot->tts_tupleDescriptor,
+								slot->tts_values, slot->tts_isnull);
+		MemoryContextSwitchTo(oldcxt);
 		tuple->t_self = slot->tts_tid;
 		tuple->t_tableOid = RelationGetRelid(rel);
 		return ExecStoreHeapTuple(tuple, slot, true);

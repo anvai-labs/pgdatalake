@@ -374,11 +374,56 @@ SELECT * FROM ddl_mp1 ORDER BY id;
   1 | 10
 (1 row)
 
+-- Validation scans (SET NOT NULL, VALIDATE CONSTRAINT, ATTACH PARTITION's
+-- constraint check) run their scan loop in the per-tuple memory context:
+-- the scan's formed tuple must live in the slot's context, or the second
+-- row died with "pfree called with invalid pointer".
+ALTER TABLE ddl_t ALTER COLUMN grp SET NOT NULL;
+ALTER TABLE ddl_t ADD CONSTRAINT ddl_pos CHECK (grp > 0) NOT VALID;
+ALTER TABLE ddl_t VALIDATE CONSTRAINT ddl_pos;
+CREATE TABLE ddl_mp2 (id int, grp int) PARTITION BY RANGE (id) USING lakehouse;
+ALTER TABLE ddl_mp2 ATTACH PARTITION ddl_t FOR VALUES FROM (0) TO (100);
+ALTER TABLE ddl_mp2 DETACH PARTITION ddl_t;
+DROP TABLE ddl_mp2;
+SELECT * FROM ddl_t ORDER BY id;
+ id | grp 
+----+-----
+  1 |  10
+  2 |  20
+(2 rows)
+
+-- Once the layout is fixed, re-pointing the identity keys is refused
+-- (reloptions win over the attach row, so the next scan would project
+-- another table's files by these columns).  Other reloptions, write_mode
+-- included (spec 15 R2: the table's mode decides which rows a scan
+-- serves), and a table without an identity taking one are untouched.
+ALTER TABLE ddl_t SET (table = 'ns.other');
+ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_t RESET (table);
+ERROR:  lakehouse: changing the "table" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "table" names, and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_t SET (endpoint = 'http://127.0.0.1:10');
+ERROR:  lakehouse: changing the "endpoint" reloption of a managed table once its schema is fixed is not supported
+DETAIL:  "ddl_t" has an identity or staged rows: its rows were written to the table its "endpoint" names, and re-pointing that would make every scan project another table's files by these columns.
+HINT:  Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).
+ALTER TABLE ddl_t RESET (auto_publish);
+CREATE TABLE ddl_r (id int) USING lakehouse WITH (write_mode = 'staged');
+ALTER TABLE ddl_r SET (table = 'ns.ddl_r', endpoint = 'http://127.0.0.1:9');
+SELECT lakehouse.attach_table('ddl_r', 'ns.ddl_r', 'ddl_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
 DROP VIEW ddl_view;
 DROP SEQUENCE ddl_seq;
 DROP TABLE ddl_mp;
+DROP TABLE ddl_r;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

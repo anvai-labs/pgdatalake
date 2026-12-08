@@ -50,8 +50,9 @@
  *   not end up with tables of two methods.
  *
  * Preloaded-library law: the hook runs for every utility statement in every
- * database.  It acts only on an ALTER TABLE that adds or drops a column or
- * sets the access method, and on a column RENAME of a table or materialized
+ * database.  It acts only on an ALTER TABLE that adds or drops a column,
+ * sets the access method or re-points the identity through the reloptions,
+ * and on a column RENAME of a table or materialized
  * view (a RenameStmt), only on a relation of this access
  * method (lakehouse_am_oid_if_exists() is InvalidOid where the extension is
  * not installed), and only for the relation's owner (core refuses everyone
@@ -428,12 +429,79 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 	}
 }
 
+/*
+ * Refuse the reloptions that would move a managed table's rows out from
+ * under it, once its layout is fixed (lakehouse_ddl_layout_is_fixed).
+ * `table` and `endpoint` name the table's files: re-pointing them makes
+ * the next scan project another table's files by these columns (reloptions
+ * win over the attach row), and RESET of an identity key leaves a table
+ * whose rows were written under it.  A value the table already carries is
+ * no change.  `write_mode` is not guarded: switching it is spec 15 R2's
+ * designed semantics (the table's mode decides which rows a scan serves),
+ * and the publisher publishes staged rows whatever the table's mode, so a
+ * table switched to cow serves them again once they are published.
+ */
+static void
+lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
+{
+	Relation	rel;
+	LakehouseOptions opts;
+	bool		managed;
+	bool		fixed;
+	char	   *relname;
+	const char *bad = NULL;
+	const char *detail = NULL;
+	ListCell   *lc;
+
+	rel = lakehouse_ddl_open(relid);
+	if (rel == NULL)
+		return;
+	managed = lakehouse_ddl_is_managed(rel);
+	fixed = managed && lakehouse_ddl_layout_is_fixed(rel);
+	relname = managed ? pstrdup(RelationGetRelationName(rel)) : NULL;
+	if (managed)
+		(void) lakehouse_ddl_reloptions(rel, &opts);
+	lakehouse_ddl_close(rel);
+	if (!fixed)
+		return;
+
+	foreach(lc, options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+		const char *name = def->defname;
+		const char *value = def->arg ? strVal(def->arg) : NULL;
+
+		if (strcmp(name, "table") == 0 || strcmp(name, "endpoint") == 0)
+		{
+			const char *current = (strcmp(name, "table") == 0) ? opts.table : opts.endpoint;
+
+			if (reset || value == NULL || current == NULL ||
+				strcmp(value, current) != 0)
+			{
+				bad = name;
+				detail = psprintf("\"%s\" has an identity or staged rows: its rows were written to the table its \"%s\" names, and re-pointing that would make every scan project another table's files by these columns.",
+								  relname, name);
+				break;
+			}
+		}
+	}
+
+	if (bad != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: changing the \"%s\" reloption of a managed table once its schema is fixed is not supported",
+						bad),
+				 errdetail("%s", detail),
+				 errhint("Create a new table with the wanted identity and copy the rows (INSERT ... SELECT).")));
+}
+
 static void
 lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 {
 	bool		any_drop = false;
 	bool		any_fixed = false;
 	bool		any_am = false;
+	bool		any_relopts = false;
 	const char *amname = NULL;
 	Oid			relid;
 	ListCell   *lc;
@@ -460,8 +528,10 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 			any_am = true;
 			amname = cmd->name;
 		}
+		if (cmd->subtype == AT_SetRelOptions || cmd->subtype == AT_ResetRelOptions)
+			any_relopts = true;
 	}
-	if (!any_drop && !any_fixed && !any_am)
+	if (!any_drop && !any_fixed && !any_am && !any_relopts)
 		return;
 
 	/*
@@ -485,6 +555,14 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 		if (any_drop)
 			lakehouse_ddl_guard_drop_column(relid, stmt->cmds,
 											stmt->relation->inh);
+		foreach(lc, stmt->cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+			if (cmd->subtype == AT_SetRelOptions || cmd->subtype == AT_ResetRelOptions)
+				lakehouse_ddl_guard_reloptions(relid, (List *) cmd->def,
+											   cmd->subtype == AT_ResetRelOptions);
+		}
 	}
 }
 

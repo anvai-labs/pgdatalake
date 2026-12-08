@@ -286,6 +286,22 @@ def exercise(db, directory):
         size = int(sql(db, "SELECT pg_relation_size('events')"))
         assert 0 < size <= 1000 * 8192, size
 
+        # Validation scans (SET NOT NULL, VALIDATE CONSTRAINT) run their
+        # scan loop inside the per-tuple memory context: the scan's formed
+        # tuple must live in the slot's context, or the second row died
+        # with "pfree called with invalid pointer".  A constraint the last
+        # file's rows break is refused by core -- the scan reached them.
+        sql(db, "ALTER TABLE events ALTER COLUMN score SET NOT NULL")
+        sql(db, "ALTER TABLE events ADD CONSTRAINT score_nonneg CHECK (score >= 0) NOT VALID; "
+                "ALTER TABLE events VALIDATE CONSTRAINT score_nonneg")
+        try:
+            sql(db, "ALTER TABLE events ADD CONSTRAINT score_small CHECK (score < 90000) NOT VALID; "
+                    "ALTER TABLE events VALIDATE CONSTRAINT score_small")
+            raise AssertionError("a constraint the last files break was validated")
+        except RuntimeError as e:
+            assert "score_small" in str(e) and "violated by some row" in str(e), e
+        print(json.dumps({"case": "managed-validation-scans", "rows": total}), flush=True)
+
         # A table past the 1000-block cap (10,000 pages) must analyze without
         # reading past the (clamped) relfile, with the window re-derived from
         # the manifest so reltuples still lands on the truth.

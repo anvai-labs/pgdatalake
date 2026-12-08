@@ -239,6 +239,26 @@ Receipts: regress `managed_ddl` (RED on the base: `0 rows` after each of
 above, refusals through an inheritance parent included); a heap table in
 the same database keeps its ordinary `ALTER TABLE`.
 
+**Two more rules (2026-12-08).** *The identity keys are part of the fixed
+layout.* `ALTER TABLE … SET (table = …)` or `SET (endpoint = …)` — and
+resetting either — is refused (`0A000`) once the table has an identity or
+any legacy segment, because reloptions win over the attach row and the next
+scan would project another table's files by these columns; a value the
+table already carries is no change, and a table without an identity may
+still take one. `write_mode` is deliberately not guarded: it is spec 15
+R2's designed switch of which rows a scan serves, and the publisher
+publishes staged rows whatever the table's mode. *A scan's formed tuple
+belongs to the slot.* `ATRewriteTable` runs the validation scan of `SET NOT
+NULL`, `VALIDATE CONSTRAINT` and ATTACH PARTITION's constraint check inside
+the per-tuple memory context, resetting it after every row; the managed
+scan used to form its heap tuple in `CurrentMemoryContext`, so the slot's
+tuple was freed under it and the second row died with `pfree called with
+invalid pointer`. `lakehouse_store_slot` forms the tuple in the slot's own
+context (`tts_mcxt`). Receipts: the regress block above, and
+`managed-analyze-check.py` validates a 100,000-row cow table (`SET NOT
+NULL`, a constraint every row satisfies, and one the last files break,
+refused by core).
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged
