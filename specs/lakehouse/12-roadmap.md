@@ -57,7 +57,12 @@ define the seam tests that must pass before production wiring.
 - Write path: batch accumulator, Parquet writer, snapshot commit protocol with
   requirements + retry (doc 07 §2), overlay for own-writes visibility
 - INSERT, UPDATE (COW), DELETE (COW), TRUNCATE, MERGE
+  *(2026-12-08: at a v3 anchor one DELETE is captured locally in WAL behind a
+  superuser setting, and its publication is open — spec 18)*
 - Managed type matrix incl. NOT NULL, defaults, schema evolution (add/rename/drop)
+  *(2026-12-08: a managed table's column layout is fixed once it has an
+  identity or any segment — `ADD` and `RENAME COLUMN` are refused there, and
+  `DROP COLUMN` while unpublished rows exist — spec 22, #199)*
 - **Gate**: PyIceberg reads our managed table (all types + partition transforms);
   round-trip write→read→update→read green; crash-point fuzz suite (doc 10 §4)
   shows zero partial-visibility violations.

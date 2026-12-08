@@ -1,6 +1,6 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
-Status: PROPOSED v1 (2026-12-05). Slices 0 (§2, measure), 1 (§4, statement
+Status: v1 (2026-12-05), implemented in part. Slices 0 (§2, measure), 1 (§4, statement
 scope) and 2 (§5, manifest-length open) are implemented, and their two
 settings are on by default since 2026-12-06 (§9). Slice 3 (§6) has its
 `validate` mode implemented, behind a GUC that defaults to today's
