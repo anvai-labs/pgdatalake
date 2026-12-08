@@ -65,18 +65,19 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "nodes/pg_list.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
-#include "commands/defrem.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+#include "utils/guc_tables.h"
 #include "utils/rel.h"
 #include "storage/lmgr.h"
 #include "utils/syscache.h"
@@ -246,40 +247,73 @@ lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, const char *column
 	}
 }
 
+/*
+ * The OID of the table access method `amname` names, or InvalidOid when the
+ * name does not resolve to one (not found, or not a table access method).
+ * Never throws: what does not resolve is core's own error to raise, in
+ * core's own order (a view or a sequence is refused before its method is
+ * looked at).
+ */
+static Oid
+lakehouse_ddl_table_am_oid(const char *amname)
+{
+	HeapTuple	tup;
+	Oid			amoid = InvalidOid;
+
+	tup = SearchSysCache1(AMNAME, CStringGetDatum(amname));
+	if (HeapTupleIsValid(tup))
+	{
+		Form_pg_am	am = (Form_pg_am) GETSTRUCT(tup);
+
+		if (am->amtype == AMTYPE_TABLE)
+			amoid = am->oid;
+		ReleaseSysCache(tup);
+	}
+	return amoid;
+}
+
 static void
 lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 {
 	Relation	rel;
+	Oid			amoid;
 
 	rel = lakehouse_ddl_open(relid);
-	if (rel == NULL)
+	if (rel == NULL || !lakehouse_ddl_is_managed(rel))
+	{
+		if (rel != NULL)
+			lakehouse_ddl_close(rel);
 		return;
+	}
 
 	/*
-	 * A name that does not resolve to a table access method is core's own
-	 * error (not found, or an index method); core no-ops the statement when
-	 * the table already uses the method.
+	 * The method the statement sets, resolved as core resolves it
+	 * (ATPrepSetAccessMethod): DEFAULT resets the catalogued method of a
+	 * partitioned table and names the default method elsewhere.  A method the
+	 * table already uses is core's no-op; a name that resolves to no table
+	 * access method is core's own error.
 	 */
 	if (amname != NULL)
-	{
-		Oid			amoid = get_table_am_oid(amname, true);
+		amoid = lakehouse_ddl_table_am_oid(amname);
+	else if (RelationGetForm(rel)->relkind == RELKIND_PARTITIONED_TABLE)
+		amoid = InvalidOid;
+	else
+		amoid = lakehouse_ddl_table_am_oid(default_table_access_method);
 
-		if (!OidIsValid(amoid) || amoid == RelationGetForm(rel)->relam)
-		{
-			lakehouse_ddl_close(rel);
-			return;
-		}
-	}
-	if (lakehouse_ddl_is_managed(rel))
+	if (amoid == RelationGetForm(rel)->relam ||
+		(!OidIsValid(amoid) && !(amname == NULL &&
+								 RelationGetForm(rel)->relkind == RELKIND_PARTITIONED_TABLE)))
 	{
 		lakehouse_ddl_close(rel);
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: changing the access method of a managed table is not supported yet"),
-				 errdetail("The change rebuilds the table by copying its heap rows, and a managed table keeps its rows in its files and segments instead."),
-				 errhint("Create a table with the other access method and copy the rows (INSERT ... SELECT).")));
+		return;
 	}
+
 	lakehouse_ddl_close(rel);
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: changing the access method of a managed table is not supported yet"),
+			 errdetail("The change rebuilds the table by copying its heap rows, and a managed table keeps its rows in its files and segments instead."),
+			 errhint("Create a table with the other access method and copy the rows (INSERT ... SELECT).")));
 }
 
 /*

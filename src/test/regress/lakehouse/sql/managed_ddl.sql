@@ -173,7 +173,7 @@ ALTER TABLE ddl_heap ADD COLUMN d int;
 DROP EVENT TRIGGER ddl_et;
 DROP TABLE ddl_et_made;
 DROP TABLE pg_temp_xyz;
-EXECUTE format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'));
+SELECT format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap')) \gexec
 
 -- An added column a managed child already has is core's merge (a NOTICE),
 -- not a change to the child's layout; one it lacks is refused.
@@ -185,15 +185,27 @@ ALTER TABLE ddl_merge_p ADD COLUMN IF NOT EXISTS q int;
 ALTER TABLE ddl_merge_p ADD COLUMN newq int;
 ALTER TABLE ddl_merge_c NO INHERIT ddl_merge_p;
 
--- Setting the access method a table already uses is core's no-op, and a
--- name that resolves to nothing is core's own error.
+-- Setting the access method a table already uses is core's no-op (by
+-- name or as DEFAULT), and a name that resolves to no table access method
+-- is core's own error.
 ALTER TABLE ddl_t SET ACCESS METHOD lakehouse;
 ALTER TABLE ddl_t SET ACCESS METHOD ddl_nosuch_am;
 ALTER TABLE ddl_t SET ACCESS METHOD btree;
+CREATE VIEW ddl_view AS SELECT 1 AS a;
+CREATE SEQUENCE ddl_seq;
+ALTER TABLE ddl_view SET ACCESS METHOD btree;
+ALTER TABLE ddl_seq SET ACCESS METHOD btree;
+SET default_table_access_method = 'lakehouse';
+ALTER TABLE ddl_t SET ACCESS METHOD DEFAULT;
+SET default_table_access_method = 'heap';
+ALTER TABLE ddl_t SET ACCESS METHOD DEFAULT;
+RESET default_table_access_method;
 SELECT * FROM ddl_t ORDER BY id;
 
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
+DROP VIEW ddl_view;
+DROP SEQUENCE ddl_seq;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

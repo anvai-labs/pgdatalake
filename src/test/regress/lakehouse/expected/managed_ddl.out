@@ -294,8 +294,8 @@ ALTER TABLE ddl_heap ADD COLUMN d int;
 DROP EVENT TRIGGER ddl_et;
 DROP TABLE ddl_et_made;
 DROP TABLE pg_temp_xyz;
-EXECUTE format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'));
-ERROR:  prepared statement "format" does not exist
+SELECT format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap')) \gexec
+DROP TABLE pg_temp_4294987137
 -- An added column a managed child already has is core's merge (a NOTICE),
 -- not a change to the child's layout; one it lacks is refused.
 CREATE TABLE ddl_merge_p (id int, q int);
@@ -314,13 +314,30 @@ ERROR:  lakehouse: ADD COLUMN is not supported on a managed table once its schem
 DETAIL:  "ddl_merge_c" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
 HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
 ALTER TABLE ddl_merge_c NO INHERIT ddl_merge_p;
--- Setting the access method a table already uses is core's no-op, and a
--- name that resolves to nothing is core's own error.
+-- Setting the access method a table already uses is core's no-op (by
+-- name or as DEFAULT), and a name that resolves to no table access method
+-- is core's own error.
 ALTER TABLE ddl_t SET ACCESS METHOD lakehouse;
 ALTER TABLE ddl_t SET ACCESS METHOD ddl_nosuch_am;
 ERROR:  access method "ddl_nosuch_am" does not exist
 ALTER TABLE ddl_t SET ACCESS METHOD btree;
 ERROR:  access method "btree" is not of type TABLE
+CREATE VIEW ddl_view AS SELECT 1 AS a;
+CREATE SEQUENCE ddl_seq;
+ALTER TABLE ddl_view SET ACCESS METHOD btree;
+ERROR:  ALTER action SET ACCESS METHOD cannot be performed on relation "ddl_view"
+DETAIL:  This operation is not supported for views.
+ALTER TABLE ddl_seq SET ACCESS METHOD btree;
+ERROR:  ALTER action SET ACCESS METHOD cannot be performed on relation "ddl_seq"
+DETAIL:  This operation is not supported for sequences.
+SET default_table_access_method = 'lakehouse';
+ALTER TABLE ddl_t SET ACCESS METHOD DEFAULT;
+SET default_table_access_method = 'heap';
+ALTER TABLE ddl_t SET ACCESS METHOD DEFAULT;
+ERROR:  lakehouse: changing the access method of a managed table is not supported yet
+DETAIL:  The change rebuilds the table by copying its heap rows, and a managed table keeps its rows in its files and segments instead.
+HINT:  Create a table with the other access method and copy the rows (INSERT ... SELECT).
+RESET default_table_access_method;
 SELECT * FROM ddl_t ORDER BY id;
  id | grp 
 ----+-----
@@ -330,6 +347,8 @@ SELECT * FROM ddl_t ORDER BY id;
 
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
+DROP VIEW ddl_view;
+DROP SEQUENCE ddl_seq;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;
