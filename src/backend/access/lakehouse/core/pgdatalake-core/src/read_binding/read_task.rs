@@ -543,8 +543,11 @@ mod v3_position_tests {
         assert!(!plan.v3_position_is_live(1, 1));
     }
 
+    /// The vector applies to the file of its own sequence and to files of an
+    /// earlier one: a task at sequence 2 is not masked by a vector of
+    /// sequence 1.
     #[test]
-    fn a_vector_applies_only_to_files_at_or_after_its_sequence() {
+    fn a_vector_applies_only_to_files_at_or_before_its_sequence() {
         let plan = plan();
         assert!(!plan.v3_position_is_live(1, 1));
         let mut later = plan;

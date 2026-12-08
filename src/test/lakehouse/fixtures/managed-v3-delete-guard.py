@@ -177,8 +177,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         assert old(row_query) == base
         assert old(count_query) == ["3"]
         # An append from a transaction whose snapshot predates the delete's
-        # commit is refused when it commits, until the tombstone is
-        # reconciled: the capture's probes read the latest snapshot.
+        # commit is refused when it commits, until the ledger row is removed:
+        # the capture's probes read the latest snapshot.
         stale("INSERT INTO managed VALUES (99)")
         stale("COMMIT", "55000")
         assert stale(row_query) == deleted
@@ -192,7 +192,13 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         message = old("SELECT :'LAST_ERROR_MESSAGE'")
         assert message == ["managed v3 DELETE already has a pending tombstone"], message
         assert old(row_query) == base
+        # A DROP from this snapshot sees no tombstone to delete first, and the
+        # capture state's delete trips the ledger's foreign key: fail-closed,
+        # with the table and its ledger intact.  A new transaction drops it.
+        old("RESET ROLE; SET LOCAL lock_timeout = '250ms'; DROP TABLE managed", "23503")
         old("COMMIT")
+        assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "1"
+        old(f"SET ROLE {reader}")
         assert old(row_query) == deleted
         assert old(count_query) == ["2"]
 
@@ -242,14 +248,16 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     sql(db, f"SELECT lakehouse.revoke_managed_capture('managed', '{binding}', 1)", error="55000")
     # Column DDL on a capture-bound table needs a fresh enrollment, which the
     # pending tombstone forbids: refuse it ahead of the statement, with the
-    # table and its ledger unchanged. (Without a tombstone the DDL passes as
-    # on the base; managed-capture-binding-check.py holds that contract and
-    # carries the typmod shape, which this column, a bigint, cannot spell.)
+    # table and its ledger unchanged, and name the two ways out this slice
+    # has. (Without a tombstone the DDL passes as on the base;
+    # managed-capture-binding-check.py holds that contract and carries the
+    # typmod shape, which this column, a bigint, cannot spell.)
     for statement in ("ALTER TABLE managed ADD COLUMN x int",
                       "ALTER TABLE managed RENAME COLUMN score TO s",
                       "ALTER TABLE managed DROP COLUMN score",
                       "ALTER TABLE managed ALTER COLUMN score TYPE bigint"):
-        refused(db, statement, "0A000", "tombstone")
+        refused(db, statement, "0A000", "pending v3 tombstone",
+                "until the ledger row is removed or the relation is dropped")
         assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
         assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
     assert ledger() == expected

@@ -244,7 +244,8 @@ lakehouse_ddl_refuse_pending_v3_tombstone(Relation rel, bool bound, const char *
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 			 errmsg("lakehouse: %s is not supported on a managed table with a pending v3 tombstone",
 					what),
-			 errdetail("\"%s\" has a pending managed v3 tombstone. The change needs a fresh enrollment, which a pending tombstone forbids until it is reconciled.",
+			 errdetail("\"%s\" has a pending managed v3 tombstone. The change needs a fresh enrollment,"
+					   " which a pending tombstone forbids until the ledger row is removed or the relation is dropped.",
 					   relname),
 			 errhint("Create a new table with the wanted columns and copy the rows (INSERT ... SELECT); on a disposable table, a superuser can instead remove the tombstone: DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = '%s'::regclass.",
 					 relname)));
