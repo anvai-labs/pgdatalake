@@ -37,6 +37,26 @@ oracle: [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundar
 Concurrent-conflict (`40001`) and neighboring-delete-resurrection controls
 remain in [cow-delete-guard.sh](../../../src/test/lakehouse/fixtures/cow-delete-guard.sh).
 
+The FDW's direct-append band ([module 05b](05b-fdw-direct-writes.md), landed
+2026-12-08) is qualified by F1–F11, next to the T6 control it leaves
+unchanged. They run in
+[fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)
+on the fork build and, with `--stock`, on the stock PG19 package.
+
+| # | Case | Asserts |
+|---|---|---|
+| F1 | `INSERT` then `COMMIT`, no concurrency | exact read-back through the FDW; pyarrow reads the same rows from the committed file; a foreign table pinned to the older snapshot still returns the original rows; one append snapshot, one file set |
+| F2 | `INSERT` then `ROLLBACK`; `INSERT` in a savepoint then `ROLLBACK TO` | no new snapshot; the committed append excludes the rolled-back rows; no object referenced by any snapshot (rows are staged C-side: an aborted transaction uploads nothing) |
+| F3 | `COPY FROM` across a batch boundary and a file-size boundary | one append snapshot each; rows exact; files respect the target file size; inserted counts match |
+| F4 | Concurrent writer moves `main` (compatible append) | rebased and committed once; a non-rebaseable change is `40001` with no partial state |
+| F5 | `statement_timeout` while the writer opens the table, during a one-row and a multi-batch `COPY` | no snapshot; the next transaction stages and commits normally |
+| F6 | Permissions | a role without `INSERT` is refused by core; a role's own `INSERT` has no mapping to stage with; an auto-updatable definer view stages with the VIEW OWNER's mapping; the same view reads back under the same identity; a second role's rows in the same transaction are refused `55000` |
+| F7 | Every refusal in §3 of module 05b | the stated SQLSTATE, before any staging or catalog request |
+| F8 | Lost catalog reply after acceptance | `40003`-class reported; reconciliation shows exactly one snapshot; the retry does not duplicate |
+| F9 | Packaging | unmodified PostgreSQL 19 PGXS build and the fork build both compile and link; `pg_dump`/restore of a writable table round-trips the option and no secret; the T6 control still passes on a non-writable table |
+| F10 | Two writable tables in one transaction, second commit fails | the first table's snapshot is committed (spec 07 §4's documented boundary for independent commit systems); reported with the table names for repair |
+| F11 | Fragmentation canary | files and bytes produced per single-row transaction reported to the operator; the product doc's cost statement holds (five single-row transactions: five snapshots, five 927-byte data files, ten metadata objects) |
+
 ### Resolving a physical row during a PostgreSQL mutation
 
 The TableAM carries an executor `ctid` between its scan and the DELETE or UPDATE callback. For an addressable base row, it encodes the task number and the **file-absolute** position from the visible batch (`start_abs + live_idx[k]`). The block-number field must fit below PostgreSQL's reserved block and the offset must round-trip through the 11-bit layout. The virtual offsets 1–2048 remain addressable on small-block builds, including offset 1025 on a 4 KiB server. At an 8 KiB block size, positions 0 through 4,194,303 fit for task 0. Position 4,194,304 remains readable and gets the marker `(4294967295,1)`. Both mutation callbacks reject that marker with `55000` before looking up a task. Several unaddressable rows can have this marker. The existing staged-row marker is `(4294967295,0)`.
@@ -68,6 +88,9 @@ The qualification fixture prepares a replacement at the child. In file B, positi
   without publication coalescing; changes the FDW's read-only-by-
   construction posture and the stock package surface, so it carries its own
   packaging gates ([06-sql-and-packaging](06-sql-and-packaging.md)).
+  *(Append band landed 2026-12-08 as [module 05b](05b-fdw-direct-writes.md):
+  opt-in per table, one commit per transaction per table, qualified on both
+  packages; shared-writer COW/DV stays a future band.)*
 - **Compaction / optimize (M4)** — reclaims the COW fragmentation that
   [spec 18 §3b](../18-anvai-lake-dml.md#3b-operations-fragmentation-and-maintenance-explicit-caveat)
   documents; until then the caveat binds operators, not correctness.

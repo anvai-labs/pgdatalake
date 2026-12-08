@@ -53,7 +53,8 @@ Options (all optional):
 | `branch` / `tag` | pin reads/writes to a ref | catalog default ref |
 | `snapshot_id` | pin reads to a snapshot (read-only) | latest |
 | `format_version` | max accepted metadata version | v3 *(status: the writer emits v2 and v3 reads are gated loudly — doc 14 §3 slices V1–V3 lift this; the option is honored at `create_remote` in slice V3)* |
-| `readonly` | forbid DML at FDW level | false |
+| `readonly` | forbid DML at FDW level | false *(superseded 2026-12-08, module 05b: writes are opt-in per table, so the default already is read-only and the option is not needed)* |
+| `writable` | opt the table into direct appends (`INSERT`, `COPY FROM`; one append snapshot per transaction per table — [module 05b](modules/05b-fdw-direct-writes.md)) | false |
 | `scan_tasks_per_worker` | parallel scan granularity | 8 |
 
 `ALTER FOREIGN TABLE … OPTIONS (SET branch 'audit-2026')` re-pins without re-attach.

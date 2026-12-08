@@ -229,6 +229,18 @@ separately gated future band — [module 05](modules/05-iceberg-mutations.md);
 the proposed append-only band and its test matrix are specified in
 [module 05b](modules/05b-fdw-direct-writes.md) (proposal, not implemented).
 
+*(Superseded 2026-12-08 — [module 05b](modules/05b-fdw-direct-writes.md),
+implemented: a foreign table with `OPTIONS (writable 'true')` takes `INSERT`
+and `COPY FROM`; its rows are staged for the transaction and committed as ONE
+append snapshot per table at `XACT_EVENT_PRE_COMMIT` by the writer's own
+commit, asserting the table UUID and `AssertRefSnapshotId(main, base)`. Every
+table without the option keeps the refusal above exactly (T6), and on every
+table `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused; on a writable
+table `ON CONFLICT`, `RETURNING` a system column, a time-travel pin and
+two-phase commit are refused `0A000` before any request. The F1–F11 rows in
+[module 05](modules/05-iceberg-mutations.md#boundary-contracts-qualified-cow-profile--implemented)
+qualify the band.)*
+
 ## 4. Customer journeys and thought experiments
 
 | Journey | Expected experience | Advantage and cost |

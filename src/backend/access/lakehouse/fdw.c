@@ -109,6 +109,7 @@ static const LakehouseOptSpec lakehouse_opt_specs[] = {
 	{"s3_secret_key", LOPT_MAPPING},
 	{"table", LOPT_TABLE},
 	{"snapshot_id", LOPT_TABLE},
+	{"writable", LOPT_TABLE},
 };
 
 bool
@@ -235,6 +236,23 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 					 errdetail("Option \"%s\" belongs on %s.",
 							   def->defname,
 							   option_home_name(spec->homes))));
+
+		/*
+		 * The one option whose VALUE this wrapper constrains: writable is a
+		 * Boolean (module 05b). ExtractOptions refuses a bad value on use
+		 * too.
+		 */
+		if (catalog == ForeignTableRelationId &&
+			strcmp(def->defname, "writable") == 0)
+		{
+			bool		writable;
+
+			if (def->arg == NULL || !IsA(def->arg, String) ||
+				!parse_bool(strVal(def->arg), &writable))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("option \"writable\" requires a Boolean value")));
+		}
 	}
 
 	PG_RETURN_VOID();
@@ -278,6 +296,22 @@ lakehouse_fdw_handler(PG_FUNCTION_ARGS)
 
 	/* External Iceberg namespace discovery (spec 22 Slice 2). */
 	routine->ImportForeignSchema = lakehouse_ImportForeignSchema;
+
+	/*
+	 * Direct append, opt-in per table (module 05b): INSERT and COPY FROM
+	 * stage rows for one append snapshot per table per transaction at
+	 * PRE_COMMIT (fdw_modify.c). UPDATE, DELETE, TRUNCATE and both
+	 * direct-modify callbacks stay NULL, so core refuses them with 0A000 as
+	 * before the band.
+	 */
+	routine->ExecForeignInsert = lakehouse_ExecForeignInsert;
+	routine->ExecForeignBatchInsert = lakehouse_ExecForeignBatchInsert;
+	routine->GetForeignModifyBatchSize = lakehouse_GetForeignModifyBatchSize;
+	routine->BeginForeignModify = lakehouse_BeginForeignModify;
+	routine->EndForeignModify = lakehouse_EndForeignModify;
+	routine->BeginForeignInsert = lakehouse_BeginForeignInsert;
+	routine->EndForeignInsert = lakehouse_EndForeignInsert;
+	routine->IsForeignRelUpdatable = lakehouse_IsForeignRelUpdatable;
 
 	/* The FDW owns admission to parallel foreign scan paths. */
 	routine->IsForeignScanParallelSafe = lakehouse_IsForeignScanParallelSafe;
@@ -613,6 +647,14 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 			table_opt = defGetString(def);
 		else if (strcmp(def->defname, "snapshot_id") == 0)
 			opts->snapshot_id = defGetString(def);
+		else if (strcmp(def->defname, "writable") == 0)
+		{
+			/* the opt-in for direct appends (module 05b) */
+			if (!parse_bool(defGetString(def), &opts->writable))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("option \"writable\" requires a Boolean value")));
+		}
 		else
 			reject_misplaced_option(def->defname, "foreign tables",
 									LOPT_TABLE);

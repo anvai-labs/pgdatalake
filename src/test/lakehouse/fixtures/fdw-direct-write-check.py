@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""FDW direct append (module 05b): the F1-F11 qualification cases.
+
+One fixture database against a fake REST origin that serves real Parquet
+files (the base table), records every commitTable request and every object
+PUT, and can fault a commit on demand (a concurrent writer moving `main`,
+a lost reply, a failed commit).  Rows are read back three ways: through the
+FDW, with pyarrow from the committed data files (the independent oracle),
+and from the metadata the catalog serves.  Run with PG* and psql pointing
+at a disposable cluster (fork build, or the stock PG19 package with
+--stock).
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from uuid import uuid4
+
+import pyarrow.parquet as pq
+
+sys.path.insert(0, os.path.dirname(__file__))
+analyze = import_module("managed-analyze-check")
+from publication_fixture import sql  # noqa: E402
+
+HEAD = analyze.HEAD
+materialize = analyze.materialize		# (score long, label string), snapshot HEAD
+BASE_ROWS = 100
+
+
+def rows_of(body):
+    """Every (score, label) of one Parquet data file, in file order."""
+    table = pq.read_table(io.BytesIO(body))
+    return list(zip(table.column("score").to_pylist(),
+                    table.column("label").to_pylist()))
+
+
+@contextmanager
+def write_origin(objects, tables, hooks):
+    """Catalog + object store for several tables of one namespace.
+
+    `tables` maps a table name to {"route", "pointer"}; `objects` holds the
+    pointer's metadata and the base files.  Every POST is applied as a real
+    catalog would (the new snapshot becomes `main`, the metadata moves to a
+    fresh versioned location) and recorded.  `hooks` faults commits:
+      delay_config        seconds to stall the next GET /v1/config (once)
+      move_main_before    {table: snapshot id} a concurrent writer's append
+                          lands on `main` before this table's first commit,
+                          which is answered 409 CommitFailedException
+      conflict_always     tables whose every commit is answered 409
+      fail_status         {table: http status} answered, nothing applied
+      drop_reply          tables whose commit is applied but answered 504
+    """
+    # the metadata document of each table, by its object-store path
+    state = {name: {"pointer": t["pointer"],
+                    "metadata": objects["/" + t["pointer"].split("://", 1)[1]],
+                    "generation": 0} for name, t in tables.items()}
+    posts, puts, loads = [], [], []
+    hooks = dict(hooks or {})
+
+    def foreign_snapshot(md, snapshot_id):
+        """A concurrent writer's (empty) append on top of md's current head."""
+        parent = md["current-snapshot-id"]
+        cur = next(s for s in md["snapshots"] if s["snapshot-id"] == parent)
+        return {"snapshot-id": snapshot_id, "parent-snapshot-id": parent,
+                "sequence-number": int(md.get("last-sequence-number", 0)) + 1,
+                "schema-id": cur.get("schema-id", 0), "timestamp-ms": 2,
+                "manifest-list": cur["manifest-list"],
+                "summary": {"operation": "append"}}
+
+    class Origin(BaseHTTPRequestHandler):
+        def reply(self, status, body, ctype=None):
+            self.send_response(status)
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            if self.command == "PUT":
+                # the object-store client reads the ETag of what it stored
+                self.send_header("ETag", '"fixture"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def conflict(self, message):
+            self.reply(409, json.dumps({"error": {
+                "type": "CommitFailedException", "message": message}}).encode(),
+                "application/json")
+
+        def commit(self, name, body):
+            req = json.loads(body)
+            posts.append((name, req))
+            st = state[name]
+            md = json.loads(st["metadata"])
+            code = hooks.get("fail_status", {}).get(name)
+            if code is not None:
+                return self.reply(code, b"")
+            move = hooks.get("move_main_before")
+            if move and name in move:
+                fs = foreign_snapshot(md, move.pop(name))
+                md["snapshots"].append(fs)
+                md["current-snapshot-id"] = fs["snapshot-id"]
+                md["refs"] = {"main": {"type": "branch",
+                                       "snapshot-id": fs["snapshot-id"]}}
+                md["last-sequence-number"] = fs["sequence-number"]
+                st["metadata"] = json.dumps(md).encode()
+                return self.conflict("requirement failed: main was moved by another writer")
+            if name in hooks.get("conflict_always", ()):
+                return self.conflict("requirement failed: main was moved by another writer")
+            added = [u["snapshot"] for u in req.get("updates", [])
+                     if u.get("action") == "add-snapshot"]
+            snap = dict(added[0]) if added else None
+            if snap is not None:
+                snap.setdefault("schema-id", 0)
+                md["current-snapshot-id"] = snap["snapshot-id"]
+                md["refs"] = {"main": {"type": "branch",
+                                       "snapshot-id": snap["snapshot-id"]}}
+                md["snapshots"] = md.get("snapshots", []) + [snap]
+                md["last-sequence-number"] = int(md.get("last-sequence-number", 0)) + 1
+                st["metadata"] = json.dumps(md).encode()
+                st["generation"] += 1
+                base, _, ext = st["pointer"].rpartition(".")
+                st["pointer"] = f"{base}-v{st['generation']}.{ext}"
+                objects["/" + st["pointer"].split("://", 1)[1]] = st["metadata"]
+            if name in hooks.get("drop_reply", ()):
+                return self.reply(504, b"")
+            self.reply(200, json.dumps({
+                "metadata-location": st["pointer"],
+                "metadata": json.loads(st["metadata"])}).encode(),
+                "application/json")
+
+        def respond(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            if self.command == "PUT":
+                objects[self.path] = body
+                puts.append((self.path, len(body)))
+                return self.reply(200, b"")
+            if self.command == "POST":
+                name = next((n for n, t in tables.items()
+                             if self.path == t["route"]), None)
+                if name is None:
+                    return self.send_error(404)
+                return self.commit(name, body)
+            if self.command == "GET" and hooks.get("delay_config") \
+                    and self.path.startswith("/v1/config"):
+                time.sleep(hooks.pop("delay_config"))
+            name = next((n for n, t in tables.items()
+                         if self.path == t["route"]), None)
+            if name is not None:
+                loads.append(name)
+                data = json.dumps({
+                    "metadata-location": state[name]["pointer"],
+                    "metadata": json.loads(state[name]["metadata"])}).encode()
+            elif self.path in objects:
+                data = objects[self.path]
+            else:
+                return self.send_error(404)
+            size = len(data)
+            byte_range = self.headers.get("Range")
+            extra = None
+            if byte_range:
+                start_s, _, end_s = byte_range.removeprefix("bytes=").partition("-")
+                start, end = int(start_s), int(end_s) if end_s else size - 1
+                if start >= size:
+                    return self.send_error(416)
+                extra = ("Content-Range", f"bytes {start}-{min(end, size - 1)}/{size}")
+                data = data[start:end + 1]
+                self.send_response(206)
+            else:
+                self.send_response(200)
+            self.send_header("ETag", '"fixture"')
+            self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            if extra:
+                self.send_header(*extra)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = respond
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield {"url": f"http://127.0.0.1:{server.server_port}",
+                   "posts": posts, "puts": puts, "loads": loads,
+                   "state": state, "hooks": hooks, "objects": objects}
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def data_files(origin, location):
+    """(path, rows) of every data file PUT under one table's location."""
+    prefix = "/" + location.split("://", 1)[1] + "/data/"
+    return [(path, rows_of(origin["objects"][path]))
+            for path, _ in origin["puts"] if path.startswith(prefix)]
+
+
+def current_snapshot(origin, table):
+    return json.loads(origin["state"][table]["metadata"])["current-snapshot-id"]
+
+
+def text_sorted(values):
+    """The order of ORDER BY score::text, label (C collation)."""
+    return sorted(values, key=lambda s: tuple(s.split(":", 1)))
+
+
+def committed_rows(db, name):
+    got = sql(db, f"SELECT coalesce(string_agg(score::text || ':' || label, ',' "
+                  f"ORDER BY score::text, label), '') FROM {name}")
+    return [] if not got else got.split(",")
+
+
+def expect_error(db, statement, sqlstate, *words):
+    """The statement fails with sqlstate and a message holding every word."""
+    try:
+        sql(db, statement)
+    except RuntimeError as e:
+        assert f"ERROR:  {sqlstate}:" in str(e), (sqlstate, str(e))
+        for word in words:
+            assert word in str(e), (word, str(e))
+        return str(e)
+    raise AssertionError(f"not refused ({sqlstate}): {statement}")
+
+
+class Case:
+    def __init__(self, db, origin, locations):
+        self.db, self.origin, self.locations = db, origin, locations
+
+    def sql(self, statement):
+        return sql(self.db, statement)
+
+    def resets(self):
+        self.origin["posts"].clear()
+        self.origin["puts"].clear()
+        self.origin["loads"].clear()
+
+    def snapshot_posts(self, table):
+        return [req for name, req in self.origin["posts"] if name == table]
+
+    def report(self, **kv):
+        print(json.dumps(kv), flush=True)
+
+
+def f1_f2(c):
+    """F1 commit, F2 rollback and savepoint rollback."""
+    base = committed_rows(c.db, "ev")
+    assert len(base) == BASE_ROWS, base
+    c.resets()
+    c.sql("BEGIN; INSERT INTO ev VALUES (1001, 'one'), (1002, 'two'); COMMIT")
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, posts
+    req = posts[0]
+    reqs = req["requirements"]
+    assert {"type": "assert-table-uuid", "uuid": str(c.uuid)} in reqs, reqs
+    assert {"type": "assert-ref-snapshot-id", "ref": "main",
+            "snapshot-id": HEAD} in reqs, reqs
+    snaps = [u["snapshot"] for u in req["updates"] if u["action"] == "add-snapshot"]
+    assert len(snaps) == 1 and snaps[0]["summary"]["operation"] == "append", req["updates"]
+    assert int(snaps[0]["summary"]["added-data-files"]) == 1, snaps[0]["summary"]
+    assert snaps[0]["parent-snapshot-id"] == HEAD, snaps[0]
+    new = snaps[0]["snapshot-id"]
+    assert current_snapshot(c.origin, "events") == new
+    # exact read-back, the independent oracle, the pinned old snapshot
+    got_rows = committed_rows(c.db, "ev")
+    assert got_rows == text_sorted(base + ["1001:one", "1002:two"]), (got_rows[:5], got_rows[-5:], len(got_rows))
+    files = data_files(c.origin, c.locations["events"])
+    assert len(files) == 1, files
+    assert sorted(files[0][1]) == [(1001, "one"), (1002, "two")], files
+    assert c.sql("SELECT count(*) FROM ev_old") == str(BASE_ROWS)
+    c.report(case="f1-append-commit", snapshot=new, files=len(files))
+
+    # F2: ROLLBACK posts nothing and writes nothing (rows are staged C-side)
+    c.resets()
+    c.sql("BEGIN; INSERT INTO ev VALUES (2001, 'gone'); ROLLBACK")
+    assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
+    # F2: a savepoint's rows are pruned; the committed append excludes them
+    c.sql("BEGIN; INSERT INTO ev VALUES (1003, 'kept'); SAVEPOINT s; "
+          "INSERT INTO ev VALUES (2002, 'rolled-back'); ROLLBACK TO s; "
+          "INSERT INTO ev VALUES (1004, 'kept-too'); COMMIT")
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, posts
+    files = data_files(c.origin, c.locations["events"])
+    assert sorted(r for _, f in files for r in f) == [(1003, "kept"), (1004, "kept-too")], files
+    got = committed_rows(c.db, "ev")
+    assert "2002:rolled-back" not in got and {"1003:kept", "1004:kept-too"} <= set(got), got
+    # one data file for the surviving rows, and the committed snapshot's
+    # manifest list is one this transaction wrote: nothing else was uploaded
+    assert len(files) == 1, files
+    snap = [u["snapshot"] for u in posts[0]["updates"] if u["action"] == "add-snapshot"][0]
+    assert "/" + snap["manifest-list"].split("://", 1)[1] in [p for p, _ in c.origin["puts"]], snap
+    c.report(case="f2-rollback-and-savepoint", files=len(files))
+    # a transaction whose every insert was rolled back leaves no snapshot
+    before = current_snapshot(c.origin, "events")
+    c.resets()
+    c.sql("BEGIN; SAVEPOINT s; INSERT INTO ev VALUES (2003, 'gone'); ROLLBACK TO s; COMMIT")
+    assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
+    assert current_snapshot(c.origin, "events") == before
+
+
+def f3_batch(c):
+    """F3 COPY across the batch boundary: 2500 rows in three 1000-row
+    ExecForeignBatchInsert calls, one snapshot, one file, every row exact."""
+    before = int(c.sql("SELECT count(*) FROM ev"))
+    c.resets()
+    n = 2500
+    lines = "".join(f"{g}\tg{g % 7}\n" for g in range(1, n + 1))
+    # psql -q prints no command tag: the inserted count is read back instead
+    got = sql(c.db, f"COPY ev FROM STDIN;\n{lines}\\.\nSELECT count(*) FROM ev")
+    assert got == str(before + n), got
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, posts
+    files = data_files(c.origin, c.locations["events"])
+    assert len(files) == 1, files
+    rows = sorted(r for _, f in files for r in f)
+    assert len(rows) == n and rows[0] == (1, "g1") and rows[-1] == (n, f"g{n % 7}"), rows[:3]
+    c.report(case="f3-copy-batch-boundary", rows=n, files=len(files))
+
+
+def f3_rollover(c, stock):
+    """F3 the file-size boundary.  The writer estimates a fresh session's
+    buffered bytes as 64 per row until its first file teaches it the real
+    average, so the rollover is crossed with lakehouse.target_file_size at its
+    minimum (32 MB) and more than 32 MB / 64 = 524288 rows: one snapshot, two
+    files.  The stock package has no such GUC (128 MB default) and needs
+    2097152 rows for the same crossing: there one file is asserted."""
+    before = int(c.sql("SELECT count(*) FROM ev"))
+    c.resets()
+    n = 530000 if not stock else 2500
+    lines = "".join(f"{g}\tr{g % 3}\n" for g in range(1, n + 1))
+    if stock:
+        got = sql(c.db, f"COPY ev FROM STDIN;\n{lines}\\.\nSELECT count(*) FROM ev")
+        want = 1
+    else:
+        got = sql(c.db, f"SET lakehouse.target_file_size = 32768; "
+                        f"COPY ev FROM STDIN;\n{lines}\\.\n"
+                        f"RESET lakehouse.target_file_size; SELECT count(*) FROM ev")
+        want = 2
+    assert got == str(before + n), got
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, posts
+    snap = [u["snapshot"] for u in posts[0]["updates"] if u["action"] == "add-snapshot"][0]
+    files = data_files(c.origin, c.locations["events"])
+    assert int(snap["summary"]["added-data-files"]) == len(files) == want, (snap["summary"], files)
+    assert int(snap["summary"]["added-records"]) == n, snap["summary"]
+    sizes = [size for path, size in c.origin["puts"] if any(path == p for p, _ in files)]
+    assert all(size <= 32768 * 1024 for size in sizes), sizes
+    assert sum(len(f) for _, f in files) == n, [len(f) for _, f in files]
+    c.report(case="f3-copy-file-size-rollover", rows=n, files=len(files), bytes=sizes)
+
+
+def f4_conflict(c):
+    """F4 a concurrent writer moves main: rebased once; a non-rebaseable
+    change is 40001 with no partial state."""
+    c.resets()
+    c.origin["hooks"]["move_main_before"] = {"events": 7000001}
+    c.sql("BEGIN; INSERT INTO ev VALUES (3001, 'rebased'); COMMIT")
+    del c.origin["hooks"]["move_main_before"]
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 2, [(p["requirements"]) for p in posts]
+    assert {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 7000001} \
+        in posts[1]["requirements"], posts[1]["requirements"]
+    snap = [u["snapshot"] for u in posts[1]["updates"] if u["action"] == "add-snapshot"][0]
+    assert snap["parent-snapshot-id"] == 7000001, snap
+    assert current_snapshot(c.origin, "events") == snap["snapshot-id"]
+    assert "3001:rebased" in committed_rows(c.db, "ev")
+    mine = [s for s in json.loads(c.origin["state"]["events"]["metadata"])["snapshots"]
+            if s["snapshot-id"] not in (HEAD, 7000001)]
+    assert sum(1 for s in mine if s["parent-snapshot-id"] == 7000001) == 1, mine
+    c.report(case="f4-concurrent-append-rebased", posts=len(posts))
+
+    # every attempt conflicts: 40001, no snapshot, the data file is an orphan
+    before = current_snapshot(c.origin, "events")
+    c.resets()
+    c.origin["hooks"]["conflict_always"] = {"events"}
+    try:
+        expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
+                     "40001", "direct append to foreign table \"ev\" failed")
+    finally:
+        c.origin["hooks"]["conflict_always"] = set()
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1 + 3, [p["requirements"] for p in posts]
+    assert current_snapshot(c.origin, "events") == before
+    # the rows left PostgreSQL only as an orphan data file; no snapshot
+    # references anything this transaction wrote
+    files = data_files(c.origin, c.locations["events"])
+    assert len(files) == 1 and sorted(files[0][1]) == [(3002, "never")], files
+    served = c.origin["state"]["events"]["metadata"].decode()
+    assert all(path[1:] not in served for path, _ in c.origin["puts"]), c.origin["puts"]
+
+
+def f5_cancel(c):
+    """F5 statement_timeout while the writer opens the table: nothing is
+    committed, and the next transaction stages and commits normally."""
+    c.resets()
+    # two rounds: a one-row COPY (the cancel lands right after the open) and a
+    # multi-batch COPY (it lands between batches)
+    for n in (1, 3000):
+        c.origin["hooks"]["delay_config"] = 2.0
+        lines = "".join(f"{g}\tcanceled\n" for g in range(n))
+        expect_error(c.db, "SET statement_timeout = '300ms'; "
+                     f"COPY ev FROM STDIN;\n{lines}\\.\nRESET statement_timeout",
+                     "57014", "canceling statement due to statement timeout")
+        assert c.origin["posts"] == [], (n, c.origin["posts"])
+    c.sql("INSERT INTO ev VALUES (4001, 'after-cancel')")
+    assert len(c.snapshot_posts("events")) == 1, c.origin["posts"]
+    assert "4001:after-cancel" in committed_rows(c.db, "ev")
+    c.report(case="f5-cancel-releases-session")
+
+
+def f6_permissions(c):
+    """F6 core refuses a role without INSERT; a definer's-rights view stages
+    with the view owner's mapping; identity is per role."""
+    c.sql("CREATE ROLE fw_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO fw_reader; "
+          "GRANT SELECT ON ev TO fw_reader")
+    loads = len(c.origin["loads"])
+    expect_error(c.db, "SET ROLE fw_reader; INSERT INTO ev VALUES (5001, 'no-grant'); RESET ROLE",
+                 "42501", "permission denied for foreign table ev")
+    assert len(c.origin["loads"]) == loads, c.origin["loads"]
+    # a mapping is per role: the reader's own INSERT has none to stage with
+    c.sql("GRANT INSERT ON ev TO fw_reader")
+    expect_error(c.db, "SET ROLE fw_reader; INSERT INTO ev VALUES (5001, 'no-mapping'); RESET ROLE",
+                 "42704", "user mapping not found")
+    # the definer's-rights view stages through the VIEW OWNER's mapping
+    c.sql("CREATE VIEW ev_v AS SELECT * FROM ev; GRANT INSERT ON ev_v TO fw_reader")
+    c.resets()
+    c.sql("SET ROLE fw_reader; INSERT INTO ev_v VALUES (5002, 'via-view'); RESET ROLE")
+    assert len(c.snapshot_posts("events")) == 1, c.origin["posts"]
+    assert "5002:via-view" in committed_rows(c.db, "ev")
+    c.sql("GRANT SELECT ON ev_v TO fw_reader")
+    assert c.sql("SET ROLE fw_reader; SELECT count(*) FROM ev_v; RESET ROLE") \
+        == str(c.sql("SELECT count(*) FROM ev"))
+    # one identity per table per transaction
+    c.sql("CREATE ROLE fw_other NOLOGIN; GRANT USAGE ON SCHEMA public TO fw_other; "
+          "GRANT INSERT ON ev TO fw_other; "
+          "CREATE USER MAPPING FOR fw_other SERVER fdwcat OPTIONS "
+          "(s3_access_key 'fixture', s3_secret_key 'fixture-secret'); "
+          "CREATE VIEW ev_o WITH (security_invoker = false) AS SELECT * FROM ev; "
+          "ALTER VIEW ev_o OWNER TO fw_other; GRANT INSERT ON ev_o TO CURRENT_USER")
+    c.resets()
+    expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (5003, 'first'); "
+                       "INSERT INTO ev_o VALUES (5004, 'other-role'); COMMIT",
+                 "55000", "already being written in this transaction under another role's identity")
+    assert c.origin["posts"] == [], c.origin["posts"]
+    # DROP OWNED takes the roles' privileges and the second role's mapping
+    c.sql("DROP VIEW ev_o, ev_v; DROP OWNED BY fw_reader, fw_other; DROP ROLE fw_other, fw_reader")
+    c.report(case="f6-permissions")
+
+
+def f7_refusals(c):
+    """F7 the catalog-dependent refusals of module 05b §3."""
+    c.resets()
+    # table absent from the catalog: no implicit CREATE TABLE
+    c.sql("CREATE FOREIGN TABLE ev_absent (score bigint, label text) SERVER fdwcat "
+          "OPTIONS (table 'ns_absent.events', writable 'true')")
+    loads = list(c.origin["loads"])
+    expect_error(c.db, "INSERT INTO ev_absent VALUES (1, 'x')", "08000",
+                 "could not open a write session for foreign table \"ev_absent\"")
+    assert c.origin["loads"] == loads, c.origin["loads"]
+    # a column the Iceberg table lacks
+    c.sql("CREATE FOREIGN TABLE ev_extra (score bigint, label text, extra int) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events', writable 'true')")
+    expect_error(c.db, "INSERT INTO ev_extra VALUES (1, 'x', 1)", "08000",
+                 "column extra is not in table")
+    # an unsupported cell value is refused at the commit, before any request
+    c.resets()
+    c.sql("CREATE FOREIGN TABLE ev_dates (score bigint, d date) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events_dates', writable 'true')")
+    expect_error(c.db, "INSERT INTO ev_dates VALUES (1, 'infinity')", "22008",
+                 "infinite date")
+    assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
+    # the read-only control (T6) on the same origin: no request
+    c.resets()
+    expect_error(c.db, "INSERT INTO ev_ro VALUES (1, 'x')", "0A000",
+                 "cannot insert into foreign table \"ev_ro\"")
+    assert c.origin["loads"] == [] and c.origin["posts"] == [], (c.origin["loads"], c.origin["posts"])
+    # two-phase commit cannot span the catalog commit
+    c.resets()
+    expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (6001, 'prepared'); PREPARE TRANSACTION 'fw1'",
+                 "0A000", "two-phase commit is not supported with lakehouse foreign-table writes")
+    assert c.origin["posts"] == [], c.origin["posts"]
+    # the columns changed within the transaction after a write
+    expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (6002, 'a'); "
+                       "ALTER FOREIGN TABLE ev ADD COLUMN extra int; "
+                       "INSERT INTO ev VALUES (6003, 'b', 1); COMMIT",
+                 "55000", "columns of foreign table \"ev\" changed within the transaction")
+    # RETURNING ordinary columns reports the inserted row
+    returning = c.sql("INSERT INTO ev VALUES (6004, 'ret') RETURNING score, label")
+    assert returning == "6004|ret", repr(returning)
+    c.report(case="f7-refusals")
+
+
+def f8_lost_reply(c):
+    """F8 the catalog commits and the reply is lost: 40003, one snapshot, no
+    automatic retry."""
+    c.resets()
+    c.origin["hooks"]["drop_reply"] = {"events"}
+    try:
+        expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (7001, 'maybe'); COMMIT", "40003",
+                     "direct append to foreign table \"ev\" failed",
+                     "check the Iceberg table's history before retrying")
+    finally:
+        c.origin["hooks"]["drop_reply"] = set()
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, posts
+    snap = [u["snapshot"] for u in posts[0]["updates"] if u["action"] == "add-snapshot"][0]
+    assert current_snapshot(c.origin, "events") == snap["snapshot-id"]
+    assert "7001:maybe" in committed_rows(c.db, "ev")
+    c.report(case="f8-lost-reply", posts=len(posts))
+
+
+def f9_dump(c):
+    """F9 pg_dump round-trips the option and no secret."""
+    dump = subprocess.run([os.getenv("PG_DUMP", "pg_dump"), "--schema-only",
+                           "-t", "ev", "-t", "ev_ro", c.db],
+                          capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+    assert dump.returncode == 0, dump.stderr
+    out = dump.stdout
+    assert "CREATE FOREIGN TABLE public.ev (" in out and "writable 'true'" in out, out
+    ro = out.split("CREATE FOREIGN TABLE public.ev_ro (")[1].split(";")[0]
+    assert "writable" not in ro, ro
+    for secret in ("s3_secret_key", "fixture-secret", "s3_access_key", "fixture"):
+        assert secret not in out, secret
+    c.report(case="f9-dump-roundtrip")
+
+
+def f10_two_tables(c):
+    """F10 the second table's commit fails: the first stays committed and the
+    error names it."""
+    c.resets()
+    c.origin["hooks"]["fail_status"] = {"eventsb": 500}
+    try:
+        err = expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (8001, 'a'); "
+                                 "INSERT INTO ev_b VALUES (8002, 'b'); COMMIT", "40003",
+                           "direct append to foreign table \"ev_b\" failed",
+                           "foreign table(s) ev were already committed")
+    finally:
+        c.origin["hooks"]["fail_status"] = {}
+    a_snaps = [u["snapshot"] for req in c.snapshot_posts("events")
+               for u in req["updates"] if u["action"] == "add-snapshot"]
+    b_snaps = [u["snapshot"] for req in c.snapshot_posts("eventsb")
+               for u in req["updates"] if u["action"] == "add-snapshot"]
+    assert len(a_snaps) == 1 and len(b_snaps) == 1, (a_snaps, b_snaps)
+    assert current_snapshot(c.origin, "events") == a_snaps[0]["snapshot-id"]
+    assert current_snapshot(c.origin, "eventsb") == c.b_head
+    assert "8001:a" in committed_rows(c.db, "ev")
+    assert committed_rows(c.db, "ev_b") == []
+    c.report(case="f10-second-table-fails", committed="ev")
+
+
+def f11_canary(c):
+    """F11 one single-row transaction = one snapshot = one data file."""
+    c.resets()
+    n = 5
+    for g in range(n):
+        c.sql(f"INSERT INTO ev VALUES ({9000 + g}, 'canary')")
+    posts = c.snapshot_posts("events")
+    files = data_files(c.origin, c.locations["events"])
+    assert len(posts) == n and len(files) == n, (len(posts), len(files))
+    sizes = [size for path, size in c.origin["puts"] if any(path == p for p, _ in files)]
+    c.report(case="f11-fragmentation-canary", transactions=n, snapshots=len(posts),
+             data_files=len(files), data_file_bytes=sizes,
+             metadata_objects=len([1 for p, _ in c.origin["puts"] if "/metadata/" in p]))
+
+
+def exercise(db, directory, stock):
+    ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4()}
+    locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
+    objects = {"/v1/config?warehouse=smoke":
+               b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
+    tables = {}
+    for name, uid in ns_uuid.items():
+        d = directory / name
+        d.mkdir()
+        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0}[name]
+        if rows:
+            materialize(d, locations[name], uid, 1, rows)
+            for path in d.iterdir():
+                objects[f"/{locations[name].split('://', 1)[1]}/{path.name}"] = path.read_bytes()
+        else:
+            # an empty table: metadata with no snapshot, created by the fixture
+            fields = ([{"id": 1, "name": "score", "type": "long", "required": False},
+                       {"id": 2, "name": "d", "type": "date", "required": False}]
+                      if name == "events_dates" else analyze.FIELDS)
+            (d / "metadata.json").write_text(json.dumps({
+                "format-version": 2, "table-uuid": str(uid), "location": locations[name],
+                "last-sequence-number": 0, "last-updated-ms": 1, "last-column-id": 2,
+                "schemas": [{"type": "struct", "schema-id": 0, "fields": fields}],
+                "current-schema-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
+                "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
+                "default-sort-order-id": 0, "current-snapshot-id": None, "refs": {},
+                "snapshots": [], "snapshot-log": []}))
+        pointer = f"{locations[name]}/metadata.json"
+        objects["/" + pointer.split("://", 1)[1]] = (d / "metadata.json").read_bytes()
+        tables[name] = {"route": f"/v1/enrolled/namespaces/{db}/tables/{name}",
+                        "pointer": pointer}
+    with write_origin(objects, tables, {}) as origin:
+        c = Case(db, origin, locations)
+        c.uuid, c.ns = ns_uuid["events"], db
+        c.sql(f"""
+            CREATE SERVER fdwcat FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                (endpoint '{origin['url']}', warehouse 'smoke', s3_endpoint '{origin['url']}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER fdwcat OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE ev (score bigint, label text) SERVER fdwcat
+                OPTIONS (table '{db}.events', writable 'true');
+            CREATE FOREIGN TABLE ev_ro (score bigint, label text) SERVER fdwcat
+                OPTIONS (table '{db}.events');
+            CREATE FOREIGN TABLE ev_old (score bigint, label text) SERVER fdwcat
+                OPTIONS (table '{db}.events', snapshot_id '{HEAD}');
+            CREATE FOREIGN TABLE ev_b (score bigint, label text) SERVER fdwcat
+                OPTIONS (table '{db}.eventsb', writable 'true');
+        """)
+        assert c.sql("SELECT count(*) FROM ev_old") == str(BASE_ROWS)
+        assert c.sql("SELECT count(*) FROM ev_b") == "0"
+        c.b_head = None
+        f1_f2(c)
+        f3_batch(c)
+        f4_conflict(c)
+        f5_cancel(c)
+        f6_permissions(c)
+        f7_refusals(c)
+        f8_lost_reply(c)
+        f9_dump(c)
+        f10_two_tables(c)
+        f11_canary(c)
+        f3_rollover(c, stock)
+    print("fdw-direct-write: all cases green", flush=True)
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("the fixture requires Python assertions")
+    stock = "--stock" in sys.argv[1:]
+    db = "fdww_" + uuid4().hex[:10]
+    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    try:
+        sql(db, "CREATE EXTENSION lakehouse")
+        with TemporaryDirectory() as directory:
+            exercise(db, Path(directory), stock)
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+
+
+if __name__ == "__main__":
+    main()

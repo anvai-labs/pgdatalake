@@ -1,4 +1,5 @@
-# Build the read-only extension against the installed stock PostgreSQL headers.
+# Build the extension against the installed stock PostgreSQL headers: reads on
+# every table, and direct appends on tables that opt in (module 05b).
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
 DATA = lakehouse--1.0-fdw.sql
