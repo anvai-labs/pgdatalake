@@ -173,7 +173,10 @@ ALTER TABLE ddl_heap ADD COLUMN d int;
 DROP EVENT TRIGGER ddl_et;
 DROP TABLE ddl_et_made;
 DROP TABLE pg_temp_xyz;
-SELECT format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap')) \gexec
+DO $$ BEGIN
+    EXECUTE format('DROP TABLE pg_temp_%s', 4294967296::bigint +
+                   (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'));
+END $$;
 
 -- An added column a managed child already has is core's merge (a NOTICE),
 -- not a change to the child's layout; one it lacks is refused.
@@ -202,10 +205,23 @@ ALTER TABLE ddl_t SET ACCESS METHOD DEFAULT;
 RESET default_table_access_method;
 SELECT * FROM ddl_t ORDER BY id;
 
+-- A managed partitioned table: core would change its catalogued method
+-- alone (no storage), and the hierarchy would mix methods; refused with
+-- that reason.  A column change through it reaches the managed partition.
+CREATE TABLE ddl_mp (id int, g int) PARTITION BY RANGE (id) USING lakehouse;
+CREATE TABLE ddl_mp1 PARTITION OF ddl_mp FOR VALUES FROM (0) TO (100)
+    USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_mp1', 'ns.ddl_mp1', 'ddl_srv');
+INSERT INTO ddl_mp1 VALUES (1, 10);
+ALTER TABLE ddl_mp SET ACCESS METHOD heap;
+ALTER TABLE ddl_mp ADD COLUMN h int;
+SELECT * FROM ddl_mp1 ORDER BY id;
+
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
 DROP VIEW ddl_view;
 DROP SEQUENCE ddl_seq;
+DROP TABLE ddl_mp;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

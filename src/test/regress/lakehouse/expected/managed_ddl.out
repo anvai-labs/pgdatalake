@@ -294,8 +294,10 @@ ALTER TABLE ddl_heap ADD COLUMN d int;
 DROP EVENT TRIGGER ddl_et;
 DROP TABLE ddl_et_made;
 DROP TABLE pg_temp_xyz;
-SELECT format('DROP TABLE pg_temp_%s', 4294967296::bigint + (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap')) \gexec
-DROP TABLE pg_temp_4294987137
+DO $$ BEGIN
+    EXECUTE format('DROP TABLE pg_temp_%s', 4294967296::bigint +
+                   (SELECT oid::bigint FROM pg_class WHERE relname = 'ddl_heap'));
+END $$;
 -- An added column a managed child already has is core's merge (a NOTICE),
 -- not a change to the child's layout; one it lacks is refused.
 CREATE TABLE ddl_merge_p (id int, q int);
@@ -345,10 +347,38 @@ SELECT * FROM ddl_t ORDER BY id;
   2 |  20
 (2 rows)
 
+-- A managed partitioned table: core would change its catalogued method
+-- alone (no storage), and the hierarchy would mix methods; refused with
+-- that reason.  A column change through it reaches the managed partition.
+CREATE TABLE ddl_mp (id int, g int) PARTITION BY RANGE (id) USING lakehouse;
+CREATE TABLE ddl_mp1 PARTITION OF ddl_mp FOR VALUES FROM (0) TO (100)
+    USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_mp1', 'ns.ddl_mp1', 'ddl_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+INSERT INTO ddl_mp1 VALUES (1, 10);
+ALTER TABLE ddl_mp SET ACCESS METHOD heap;
+ERROR:  lakehouse: changing the access method of a managed table is not supported yet
+DETAIL:  A managed partitioned table's catalogued method is the default for its partitions; core would change the catalog alone (a partitioned table has no storage), and the hierarchy would end up with tables of two methods.
+HINT:  Create the hierarchy with the other access method instead.
+ALTER TABLE ddl_mp ADD COLUMN h int;
+ERROR:  lakehouse: ADD COLUMN is not supported on a managed table once its schema is fixed
+DETAIL:  "ddl_mp1" has an identity or staged rows: the schema of its files was fixed when the remote table was created or attached, and every scan and publish compares against it, so the change would leave the table unreadable or its rows unpublishable.
+HINT:  Create a new table with the wanted columns and copy the rows (INSERT ... SELECT).
+SELECT * FROM ddl_mp1 ORDER BY id;
+ id | g  
+----+----
+  1 | 10
+(1 row)
+
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
 DROP VIEW ddl_view;
 DROP SEQUENCE ddl_seq;
+DROP TABLE ddl_mp;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

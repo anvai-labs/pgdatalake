@@ -226,7 +226,10 @@ against that:
   and a managed table an event trigger creates inside another table's
   `ALTER TABLE` is not mistaken for a rebuild (regress `managed_ddl`). Changing the access method of a managed
   table is refused in both directions (`0A000`, the hook): the rebuild
-  copies heap rows, and a managed table has none to move. Observed before
+  copies heap rows, and a managed table has none to move; for a managed
+  partitioned table, where core would change the catalog alone, the change
+  is refused with that reason, so a hierarchy does not end up with tables
+  of two methods (regress `managed_ddl`). Observed before
   the rule: a staged table read as empty under its new column layout, the
   empty rebuild replaced it, and every row vanished while `count(*)` still
   answered from the ledger.

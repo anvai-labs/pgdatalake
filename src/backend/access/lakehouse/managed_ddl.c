@@ -40,7 +40,9 @@
  *   pending rows (stage_slot), and rolling the DDL back restores them.
  * - Changing the access method of a managed table (either direction) is
  *   refused: the rebuild that carries it copies heap rows, and a managed
- *   table has none to move.
+ *   table has none to move.  For a managed partitioned table core would
+ *   change the catalog alone; that is refused too, so the hierarchy does
+ *   not end up with tables of two methods.
  *
  * Preloaded-library law: the hook runs for every utility statement in every
  * database.  It acts only on an ALTER TABLE that adds or drops a column or
@@ -276,6 +278,7 @@ static void
 lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 {
 	Relation	rel;
+	char		relkind;
 	Oid			amoid;
 
 	rel = lakehouse_ddl_open(relid);
@@ -308,7 +311,14 @@ lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 		return;
 	}
 
+	relkind = RelationGetForm(rel)->relkind;
 	lakehouse_ddl_close(rel);
+	if (relkind == RELKIND_PARTITIONED_TABLE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: changing the access method of a managed table is not supported yet"),
+				 errdetail("A managed partitioned table's catalogued method is the default for its partitions; core would change the catalog alone (a partitioned table has no storage), and the hierarchy would end up with tables of two methods."),
+				 errhint("Create the hierarchy with the other access method instead.")));
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 			 errmsg("lakehouse: changing the access method of a managed table is not supported yet"),
