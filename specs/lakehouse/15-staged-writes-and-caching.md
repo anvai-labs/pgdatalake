@@ -387,13 +387,13 @@ capture-bound the legacy publisher refuses outright (`0A000` at
 insert trigger), and a segment restored from a dump is outside the bound
 reader's visible set (the overlay is `capture_binding_id IS NOT NULL` rows
 only): it stays unpublished, and with `auto_publish = on` the worker logs a
-failure every cycle. Two gaps stay tracked in #150: (b) an unbound legacy
+failure every cycle. Two gaps stay tracked in #201 (§4.3.2): (b) an unbound legacy
 relation appending to the SAME remote table as a bound relation adds an
 uncertified snapshot past the certified head, which latches the addition
 chain incomplete and freezes the bound reader on its last certified pin with
 the full overlay; (c) nothing reconciles a restored legacy segment on a bound
-relation (unpublishable, unreadable, noisy). Both need a claim identity for
-segments without an authority and remain a design decision.
+relation (unpublishable, unreadable, noisy). Their design is laid out in
+§4.3.2; the decision is the owner's.
 
 **Legacy publish protocol (design #195, implemented #196, 2026-12-07, #150).**
 The contract
@@ -571,6 +571,113 @@ may be deleted. Crash windows:
 | before PUTs complete | segment unpublished, nothing remote | replay delta; publish later |
 | after PUTs, before commitTable | orphan objects, no snapshot | publisher retries commitTable with fresh plan; orphan PUTs are unreferenced (doc 08's orphan rule: provable-unreachability or age-based GC, never eager) |
 | after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's `pgdatalake.segment-ids` marker, flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
+
+#### 4.3.2 Legacy segments beside bound relations: the two remaining gaps (#201)
+
+Status: design options for the owner's decision (2026-12-08); nothing here is
+implemented. Both gaps come from one asymmetry: a bound reader certifies what
+it reads against `publication_claims`/`publication_attempts`, and a legacy
+segment has no row there and never will.
+
+**Gap (b), an uncertified carrier on an enrolled table — the mechanism.**
+`get_managed_read_additions` walks the pins oldest to newest with a sticky
+`complete` flag: each pin needs exactly one attempt whose `expected_parent` is
+the pin before it, whose claim verified at that snapshot, and whose members
+hash to the claim's input digest. A legacy carrier has no attempt, so at its
+index `complete` clears and every NEWER pin — certified or not — reads
+`Unknown`; `select_compatible_pin` then stays on the last certified pin BELOW
+the carrier. From then on every bound publish lands in the overlay only, up
+to the managed read's visible-segment limit (16384), past which reads fail
+with `54000`; and the legacy writer's rows are never visible to the bound
+reader, because the reader plans exactly the certified pin's manifest list
+plus its own overlay.
+
+**That freeze is the contract failing closed, not a defect to heal.** A
+certified pin is the full cumulative Iceberg state: the bound writer builds
+every snapshot on the fresh base and carries the base's live manifests
+forward, so the certified pin the reader would advance to across a legacy
+carrier CONTAINS that carrier's rows. Stepping over the carrier — tempting,
+since §4.3.1's marker makes it recognizable (`pgdatalake.ledger-id`) and it
+can hold no bound member — would serve uncertified rows as a certified read,
+which is the one thing the enrollment promises never to do. It is therefore
+not proposed; the marker serves the legacy protocol alone.
+
+What closes the gap is prevention, with an honest statement of recovery:
+
+- **Refuse the poisoned target.** The legacy publisher loads the table
+  before emitting; if `main`'s ancestry carries any snapshot stamped by the
+  bound transport (`pgdatalake.operation-id` with
+  `pgdatalake.input-sha256` and no `pgdatalake.ledger-id`), it refuses with
+  `0A000` naming the table: a table certified transports write to is not a
+  legacy target. The check is local to metadata already loaded, so it holds
+  across databases and clusters. It fails closed — a table that was once
+  bound stays closed to legacy publishes for as long as its certified
+  history — the transport's stamps — is retained (the fork expires no
+  snapshots), which is the safe side of the trade. The window it cannot
+  cover is a freshly enrolled table the transport has not yet written to:
+  there is nothing to detect until the first certified publish, and a legacy
+  publish there freezes the reader as above.
+- **Recovery is not offered today, and this design does not invent it.**
+  Enrollment takes one anchor per binding and requires an empty source
+  ledger (`enroll_managed_capture_with_anchor`), so there is no
+  re-anchoring above a poisoned edge. A poisoned table is recovered by
+  copying its rows into a new table, or by an owner's decision to accept
+  the uncertified history — for which an audited re-anchor would have to be
+  designed first. Writers this fork cannot refuse (other engines, pre-1.32
+  binaries, this fork's direct mode) keep today's behavior: their carrier
+  freezes the certified reader exactly as before.
+
+**Gap (c), a restored legacy segment on a bound relation.** A dump or a
+physical copy can put `authority_id IS NULL` rows back into the ledger of a
+relation that is capture-bound — unpublished ones (enrollment refuses them,
+so only a copy can) or published ones (their rows already sit in a carrier
+in the table's ancestry). Both are invisible to every reader: a bound
+relation always takes the managed cut, whose overlay is
+`capture_binding_id IS NOT NULL` rows only. Unpublished ones are
+unpublishable too (`0A000` at `open_write_session`), and with
+`auto_publish = on` the worker's discovery selects them every cycle and logs
+a failure line every cycle. Three pieces:
+
+- **Discovery skips them.** The worker's selection excludes relations under
+  bound capture; the refusal stays for the manual paths, where the operator
+  sees it once.
+- **`lakehouse.reclaim_legacy_segments(target regclass, dry_run boolean)`**
+  re-inserts the payload rows of each UNPUBLISHED legacy row through the
+  relation's own insert path — so WAL capture binds them as new segments,
+  published by the certified path like any other insert — and deletes the
+  legacy row, in one transaction per segment under the table's publish
+  advisory lock (the publisher's own serialization), re-reading the row
+  under the lock before acting on it: two concurrent runs cannot both
+  re-insert. A failure leaves that segment's rows in place. It
+  never touches a published legacy row: those rows are already in the
+  table's history, and re-inserting them would publish a second copy; they
+  belong to the tool below. `dry_run` lists the segments and their row
+  counts.
+- **`lakehouse.ledger_drop_legacy_segments(target regclass)`** deletes every
+  legacy LEDGER row of the bound relation, published or not — rows no
+  reader can see — and prints what it deleted. It removes local accounting
+  only: data a published legacy row already put in a carrier stays in the
+  table's history (it is the uncertified history discussed above).
+
+Both tools are operator-invoked, never automatic, and both are explicit
+exceptions to §4.3's "Published is the only state under which a segment may
+be deleted": reclaim deletes an unpublished row only in the same
+transaction that re-inserts its rows, and drop deletes rows that are
+invisible to every reader of a bound relation.
+
+**What is not proposed.** Stepping over legacy carriers in the certified
+walk (above). A synthetic authority for legacy segments (#150's option a) or
+a second ledger (option b): both would make legacy publishes certified,
+which no requirement asks for — §4.3.1 already gives them a durable,
+ledger-scoped protocol of their own — at the cost of a schema and an upgrade
+path. If certified legacy data is ever wanted, re-insert through the
+capture, as `reclaim` does; do not certify a restore.
+
+**Decision for the owner.** (1) Whether the legacy publisher should refuse
+certified tables — with the heal withdrawn, the only thing that keeps this
+fork's legacy writers from freezing a bound reader; (2) whether `reclaim` is
+wanted or `drop` alone suffices for (c). The discovery skip is proposed as
+unconditional.
 
 ### 4.4 Idempotency law
 
