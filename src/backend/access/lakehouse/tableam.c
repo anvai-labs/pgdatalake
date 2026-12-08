@@ -2381,9 +2381,17 @@ typedef struct LakehouseTableScanDescData
 	struct ManagedReadObservation *read_observation;
 	ManagedReadAdmission admission;
 	bool		v3_anchor;
-	bool		has_tombstone;
-	uint64		tombstone_task;
-	uint64		tombstone_position;
+
+	/*
+	 * The relation's one committed managed v3 tombstone (spec 18, the ledger
+	 * row of capture_managed_v3_delete), resolved to a task of this scan: one
+	 * hidden position per relation.  Distinct from the copy-on-write
+	 * tombstones of slice 28, which this transaction's write entry keeps in
+	 * memory per file (LakehouseTombFile, n_tomb_files).
+	 */
+	bool		v3_has_tombstone;
+	uint64		v3_tombstone_task;
+	uint64		v3_tombstone_position;
 	/* Same-command revisit of a target, e.g. DELETE USING a duplicate join. */
 	TransactionId captured_delete_xid;
 	CommandId	captured_delete_cid;
@@ -2914,6 +2922,23 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * worker exactly as for the leader: the attach row's server, the checked
 	 * role's USER MAPPING.  (The capture-binding lookup is the one step a
 	 * worker skips; it is SPI, and a capture-bound read is never parallel.)
+	 *
+	 * That skip is also why a worker never consults the v3 tombstone ledger
+	 * (load_managed_v3_tombstone runs from install_managed_cut, leader only)
+	 * and applies no v3_ filter: a bound scan that reached a worker would
+	 * serve the tombstoned row.  Bound scans never run in parallel, and that
+	 * rests on these guards, in order: the planner hook declines the parallel
+	 * CustomScan twin for a capture-bound relation
+	 * (lakehouse_managed_set_rel_pathlist) and confines its plain paths to
+	 * serial (lakehouse_managed_confine_parallel); the ExecutorRun hook keeps
+	 * such a statement out of parallel mode altogether
+	 * (lakehouse_managed_plan_needs_serial,
+	 * lakehouse_table_needs_serial_read); the DSM guard
+	 * lakehouse_scan_parallel_capable refuses a capture-bound scan; and
+	 * lakehouse_scan_begin_common refuses a bound scan that starts inside a
+	 * parallel statement, or any plain managed scan begun by a worker.  A
+	 * worker cannot refuse this itself: it has no catalog or ledger access,
+	 * and the exported plan carries no marker.
 	 */
 	session = pg_datalake_scan_import_plan(plan_json,
 										   scan->opts.s3_access_key,
@@ -3355,8 +3380,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				uint32		lr = scan->batch.live_idx[scan->batch_cursor];
 				uint64		r = scan->batch.start_abs + lr;
 
-				if (scan->has_tombstone && scan->current_task == scan->tombstone_task &&
-					r == scan->tombstone_position)
+				if (scan->v3_has_tombstone && scan->current_task == scan->v3_tombstone_task &&
+					r == scan->v3_tombstone_position)
 				{
 					scan->batch_cursor++;
 					continue;
@@ -3939,26 +3964,17 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 }
 
 /*
- * Demand-time managed cut (plan step 5), the joined scan:
+ * Read the relation's one committed v3 tombstone (spec 18, "Experimental
+ * local DELETE at a v3 anchor") under the executor's original snapshot,
+ * including for a cursor that only starts fetching after a concurrent
+ * commit, and resolve its durable file identity to a task in this scan
+ * before output.
  *
- * 1. observe the enrolled catalog (the ONLY catalog contact) under the
- *    purpose=read credential of the admitted mapping;
- * 2. fresh-proof frame (owner switch, GetLatestSnapshot): re-run the
- *    admission and compare every field, read the certified addition chain,
- *    and prove an unknown pending head against this observation;
- * 3. statement frame (owner switch, the REGISTERED statement snapshot):
- *    visible segments and payload retention;
- * 4. select the compatible pin (pure computation);
- * 5. verify and load the overlay payloads under the same snapshot;
- * 6. plan the selected pin exactly (consumes the observation).
- *
- * Runs before the first getnextslot row: every failure below aborts the
- * statement with zero rows served.
- */
-/*
- * Read the one local tombstone under the executor's original snapshot,
- * including for a cursor that only starts fetching after a concurrent commit.
- * Resolve its durable file identity to a task in this scan before output.
+ * Deliberately not gated on scan->v3_anchor: the read costs one prepared
+ * SPI statement per scan descriptor on every capture-bound relation, and
+ * a pending tombstone on a scan that is not at a v3 anchor is an
+ * inconsistent state the check below refuses (55000) rather than serving
+ * the row.  Gating would turn that refusal into a silent serve.
  */
 static void
 load_managed_v3_tombstone(LakehouseTableScanDesc scan)
@@ -4027,7 +4043,7 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 				if (path == NULL || strlen(path) != length ||
 					memcmp(path, VARDATA_ANY(file), length) != 0)
 					continue;
-				if (scan->has_tombstone ||
+				if (scan->v3_has_tombstone ||
 					!pg_datalake_scan_resolve_row(scan->session, task, position, &row) ||
 					row.data_sequence_number != sequence)
 					ereport(ERROR,
@@ -4037,11 +4053,11 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 					ereport(ERROR,
 							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							 errmsg("managed v3 tombstone target is not live at the pinned snapshot")));
-				scan->has_tombstone = true;
-				scan->tombstone_task = task;
-				scan->tombstone_position = position;
+				scan->v3_has_tombstone = true;
+				scan->v3_tombstone_task = task;
+				scan->v3_tombstone_position = position;
 			}
-			if (!scan->has_tombstone)
+			if (!scan->v3_has_tombstone)
 				ereport(ERROR,
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						 errmsg("managed v3 tombstone target is missing from the enrolled pin")));
@@ -4056,6 +4072,23 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 	SPI_finish();
 }
 
+/*
+ * Demand-time managed cut (plan step 5), the joined scan:
+ *
+ * 1. observe the enrolled catalog (the ONLY catalog contact) under the
+ *    purpose=read credential of the admitted mapping;
+ * 2. fresh-proof frame (owner switch, GetLatestSnapshot): re-run the
+ *    admission and compare every field, read the certified addition chain,
+ *    and prove an unknown pending head against this observation;
+ * 3. statement frame (owner switch, the REGISTERED statement snapshot):
+ *    visible segments and payload retention;
+ * 4. select the compatible pin (pure computation);
+ * 5. verify and load the overlay payloads under the same snapshot;
+ * 6. plan the selected pin exactly (consumes the observation).
+ *
+ * Runs before the first getnextslot row: every failure below aborts the
+ * statement with zero rows served.
+ */
 static void
 install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
@@ -4918,10 +4951,10 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("managed COUNT is unsupported on a snapshot with Iceberg deletes")));
-		if (scan->has_tombstone)
+		if (scan->v3_has_tombstone)
 			total = lakehouse_count_pinned_scan_excluding(scan->session, &scan->file_open,
-														  scan->tombstone_task,
-														  scan->tombstone_position);
+														  scan->v3_tombstone_task,
+														  scan->v3_tombstone_position);
 		else
 			total = lakehouse_count_pinned_scan(scan->session, NULL, &scan->file_open);
 
@@ -5794,12 +5827,19 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 }
 
 /*
- * DELETE (COW, slice 28): tombstone (file, rowidx). The rewrite + commit
- * happen at PRE-COMMIT; the row vanishes from THIS transaction's reads
- * immediately via the tombstone filter in scan_getnextslot. TM_Ok always:
- * Iceberg has no concurrent-tuple visibility to conflict with (snapshot
- * isolation is enforced at COMMIT by AssertRefSnapshotId — a conflicting
- * concurrent writer aborts the transaction, not the row).
+ * DELETE.  Two kinds of tombstone meet here.  A capture-bound relation at an
+ * enrolled v3 anchor (lakehouse.experimental_v3_delete) captures one row
+ * into the WAL-logged ledger lakehouse.managed_v3_tombstones
+ * (capture_managed_v3_delete); later scans hide it through the ledger read
+ * in load_managed_v3_tombstone and the v3_ filter in scan_getnextslot.
+ * Every other managed table takes the copy-on-write path of slice 28:
+ * tombstone (file, rowidx) in this transaction's write entry
+ * (capture_tombstone, LakehouseTombFile), the rewrite + commit happen at
+ * PRE-COMMIT, and the row vanishes from THIS transaction's reads
+ * immediately via the COW tombstone filter in scan_getnextslot. TM_Ok
+ * always: Iceberg has no concurrent-tuple visibility to conflict with
+ * (snapshot isolation is enforced at COMMIT by AssertRefSnapshotId — a
+ * conflicting concurrent writer aborts the transaction, not the row).
  */
 static TM_Result
 lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
@@ -6650,11 +6690,13 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 	/*
 	 * Drain inter-window rows.  Inside a batch this advances the cursor
 	 * without rendering a tuple; tombstoned rows must still be honoured, so
-	 * fall back to the full path whenever this transaction has tombstones.
+	 * fall back to the full path whenever this transaction has COW tombstones
+	 * or the relation has a committed v3 tombstone: the full path counts only
+	 * live rows against the window.
 	 */
 	while (lscan->analyze_rows_to_skip > 0)
 	{
-		if (lscan->batch_valid &&
+		if (lscan->batch_valid && !lscan->v3_has_tombstone &&
 			(lscan->entry == NULL || lscan->entry->n_tomb_files == 0))
 		{
 			uint64		avail = lscan->batch.live_count - lscan->batch_cursor;

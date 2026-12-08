@@ -86,46 +86,64 @@ A file path and row ordinal identify an immutable physical row only for a specif
 
 ### Experimental local DELETE at a v3 anchor
 
-Extension 1.34 adds a WAL-logged ledger for one pending DELETE per managed
-relation. A superuser can enable capture with
-`lakehouse.experimental_v3_delete` in a disposable session. It defaults to
-off. The writer needs an admitted read mapping and ordinary PostgreSQL
-DELETE privileges. The supported target is one already-published row at the
-enrolled, unpartitioned v3 main anchor. Supported existing Iceberg deletes
-are Puffin deletion vectors. Operations requiring an old row version,
-including DELETE RETURNING and row triggers, stay gated.
+Extension 1.34 adds a WAL-logged ledger for one pending DELETE per
+managed relation. A superuser can enable capture with
+`lakehouse.experimental_v3_delete` in a disposable session. It defaults
+to off. The writer needs an admitted read mapping and ordinary
+PostgreSQL DELETE privileges. The supported target is one
+already-published row at the enrolled, unpartitioned v3 main anchor.
+Supported existing Iceberg deletes are Puffin deletion vectors.
+Operations that need an old row version stay gated: `DELETE RETURNING`,
+and any trigger on the table.
 
 The engine stores an operation UUID and the durable locator: immutable
 binding, authority, table UUID, exact parent, data-file URI bytes, data
 sequence and file-absolute position. The binding references its retained
 generation. The capture conflicts with concurrent writes or a second
-pending delete. A join that revisits the same target in one command counts
-it once. A statement that reaches a second physical target aborts as a unit.
-A concurrent or staged append and a binding transition cannot commit over
-the pending tombstone. Dropping the relation discards its pending tombstone
-with its capture state. While one is pending, ADD, RENAME and DROP COLUMN
-are refused ahead of the statement (`0A000`): the change needs a fresh
-enrollment, which a pending tombstone forbids. The experimental ledger is
-outside the append publisher's input.
+pending delete. A join that revisits the same target in one command
+counts it once. A statement that reaches a second physical target aborts
+as a unit. A concurrent or staged append and a binding transition cannot
+commit over the pending tombstone. Dropping the relation discards its
+pending tombstone with its capture state. While one is pending, ADD,
+RENAME and DROP COLUMN are refused ahead of the statement (`0A000`): the
+change needs a fresh enrollment, which a pending tombstone forbids. The
+experimental ledger is outside the append publisher's input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
-the deleting transaction and fresh sessions after commit hide one live row
-at the captured coordinate. Older snapshots and pinned external readers
-see the original bag. Rollback restores the original bag. A scan verifies
-the locator against the certified pin and its already-loaded deletion vector
-before output, including under LIMIT. COUNT also checks the absolute
-coordinate in the live Parquet batches. A moved anchor or
-mismatched locator fails closed. Turning capture off still honors committed
-tombstones. Qualify physical WAL recovery with the same extension version.
+the deleting transaction and fresh sessions after commit hide one live
+row at the captured coordinate. Older snapshots and pinned external
+readers see the original bag. Rollback restores the original bag. A scan
+verifies the locator against the certified pin and its already-loaded
+deletion vector before output, including under LIMIT. COUNT also checks
+the absolute coordinate in the live Parquet batches. A moved anchor or
+mismatched locator fails closed. Turning capture off still honors
+committed tombstones. Bound scans never run in parallel workers, and
+that is why a worker never has to consult the ledger.
+
+The deleting transaction holds a share-row-exclusive lock on the
+relation until it ends: `INSERT`, `DELETE` and `ANALYZE` from other
+sessions wait for it, while `SELECT` reads the bag before the delete. An
+append that commits after the delete is refused at its commit until the
+tombstone is reconciled, under `READ COMMITTED` and under `REPEATABLE
+READ` alike. Only the capture's read-only probes read the latest
+snapshot; the ledger writes run under the transaction's own.
+
+A committed tombstone survives a crash only once its WAL is flushed.
+With `synchronous_commit` on, the default, commit returns after the
+flush, which the fixture forces for the captured delete; with it off, a
+crash can lose the delete as it can lose any transaction not yet
+flushed. Qualify physical WAL recovery with the same extension version.
 Use a disposable relation for this slice until native publication and
 reclamation are implemented.
 
-The next join is to claim this exact operation in the native send ledger,
-prepare a replacement vector for the same parent and prove the accepted
-child's delete membership under old and new PostgreSQL snapshots. Add the
-lost-reply drill before enabling any automatic tombstone publication.
+The next join is to claim this exact operation in the native send
+ledger, prepare a replacement vector for the same parent and prove the
+accepted child's delete membership under old and new PostgreSQL
+snapshots. Add the lost-reply drill before enabling any automatic
+tombstone publication.
+
 [Mutation module](modules/05-iceberg-mutations.md#preparing-one-v3-file-deletion)
-· [Local SQL and restart fixture](../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
+[Fixture](../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
 ### 3a. Direct COW routing contract (qualified profile — implemented, boundary-tested)
 

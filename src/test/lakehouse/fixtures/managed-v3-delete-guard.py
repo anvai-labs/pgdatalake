@@ -101,15 +101,29 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     deleted = ["10", "20"]
     row_query = "SELECT score FROM managed ORDER BY score"
     count_query = "SELECT count(*) FROM managed"
-    with login(db, "postgres") as writer, login(db, "postgres") as old:
+    with login(db, "postgres") as writer, login(db, "postgres") as old, \
+            login(db, "postgres") as stale:
         writer("SET lakehouse.experimental_v3_delete = on")
         old("SET lakehouse.experimental_v3_delete = on")
         writer(f"SET ROLE {reader}")
         old(f"SET ROLE {reader}")
-        old("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        assert old(row_query) == base
         target = f"({int(writer('SHOW block_size')[0]) // 4},1)"
         delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
+        # The old-row-version gate stays closed for any trigger on the table,
+        # not only a row trigger on DELETE.  (Before the readers take their
+        # snapshots: the drop below needs a lock their open transactions hold.)
+        sql(db, "CREATE FUNCTION v3_guard_noop() RETURNS trigger LANGUAGE plpgsql"
+                " AS $$ BEGIN RETURN NULL; END $$;"
+                " CREATE TRIGGER v3_guard_after AFTER INSERT ON managed FOR EACH ROW"
+                " EXECUTE FUNCTION v3_guard_noop()")
+        refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
+        sql(db, "DROP TRIGGER v3_guard_after ON managed; DROP FUNCTION v3_guard_noop()")
+        assert writer(row_query) == base
+        old("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert old(row_query) == base
+        stale(f"SET ROLE {reader}")
+        stale("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert stale(row_query) == base
         writer("BEGIN")
         writer("SAVEPOINT before_delete")
         writer(delete)
@@ -134,19 +148,31 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         writer("ROLLBACK")
         assert writer(row_query) == base
         sql(db, f"SET ROLE {reader}; SELECT * FROM lakehouse.managed_v3_tombstones", error="42501")
-
         writer("BEGIN")
         writer("SET LOCAL synchronous_commit = on")
         assert writer(f"SELECT ctid::text FROM managed WHERE score=20 AND ctid::text='{target}'") == [target]
         writer(delete)
-        with login(db, "postgres") as competitor:
+        # The deleting transaction holds a share-row-exclusive lock until it
+        # ends: other writers and ANALYZE wait on it, a reader does not and
+        # sees the bag before the delete.
+        with login(db, "postgres") as competitor, login(db, "postgres") as analyzer:
             competitor("SET lakehouse.experimental_v3_delete = on")
             competitor(f"SET ROLE {reader}")
             competitor("SET lock_timeout = '250ms'")
             competitor(delete, "55P03")
+            competitor("INSERT INTO managed VALUES (98)", "55P03")
+            assert competitor(f"SELECT string_agg(score::text, ',' ORDER BY score) FROM managed") == [",".join(base)]
+            analyzer("SET lock_timeout = '250ms'")
+            analyzer("ANALYZE managed", "55P03")
         writer("COMMIT")
         assert old(row_query) == base
         assert old(count_query) == ["3"]
+        # An append from a transaction whose snapshot predates the delete's
+        # commit is refused when it commits, until the tombstone is
+        # reconciled: the capture's probes read the latest snapshot.
+        stale("INSERT INTO managed VALUES (99)")
+        stale("COMMIT", "55000")
+        assert stale(row_query) == deleted
         old("SAVEPOINT stale_delete")
         old(delete, "40001")
         old("ROLLBACK TO stale_delete")
