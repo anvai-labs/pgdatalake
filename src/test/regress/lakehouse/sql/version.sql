@@ -39,6 +39,20 @@ SELECT lakehouse.ledger_identity() = lakehouse.ledger_identity()
        AND lakehouse.ledger_identity() = last_value AS identity_reads_the_sequence
   FROM lakehouse.ledger_identity_seq;
 
+-- 1.34's newest objects (spec 18, "Experimental local DELETE at a v3
+-- anchor"): the v3 tombstone ledger, a heap table whatever the default
+-- access method; its binding guard trigger on the capture state; and the
+-- drop collector, which discards a pending tombstone before the state row
+-- it references.
+SELECT relname, am.amname AS access_method, relkind
+  FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+ WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass;
+SELECT tgname FROM pg_trigger
+ WHERE tgrelid = 'lakehouse.managed_capture_state'::regclass AND NOT tgisinternal;
+SELECT proname,
+       pg_get_functiondef(oid) LIKE '%DELETE FROM lakehouse.managed_v3_tombstones%' AS drop_gc_discards_tombstones
+  FROM pg_proc WHERE oid = 'lakehouse.managed_tables_drop_gc()'::regprocedure;
+
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

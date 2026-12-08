@@ -103,6 +103,16 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 
 extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
 
+/*
+ * Local v3 tombstone (spec 18, "Experimental local DELETE at a v3 anchor"):
+ * COUNT through the live Parquet batches, leaving out one absolute position
+ * of one task.  Never answers from manifest counts.
+ */
+extern int64 lakehouse_count_pinned_scan_excluding(ScanSession *session,
+												   LakehouseFileOpen *file_open,
+												   uint64 excluded_task,
+												   uint64 excluded_position);
+
 extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
 											List *scan_clauses);
 extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);

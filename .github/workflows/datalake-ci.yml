@@ -300,6 +300,8 @@ jobs:
             --rust-reader "$rust_target/release/examples/published_reader_fixture" \
             --dv-writer "$rust_target/release/examples/managed_deletion_vector_fixture"
           python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
+          python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py \
+            --local-delete --restart-fixture "$PGHOST/data"
           python3 src/test/lakehouse/fixtures/managed-locator-check.py
           python3 src/test/lakehouse/fixtures/managed-analyze-check.py
           # parallel scan parity (spec 22 follow-up Slice 2): workers consume

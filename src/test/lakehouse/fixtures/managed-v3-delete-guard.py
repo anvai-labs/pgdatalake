@@ -4,18 +4,21 @@ Run with the fork's psql and PG* pointing to a disposable cluster. The
 catalog and object fixtures are private loopback endpoints. No Docker or
 catalog service is required.
 """
+import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from embedded_reader_fixture import materialize_v3, V3_CHILD, V3_PARENT, V3_UUID
-from publication_fixture import HDR, SEG, sql
+from publication_fixture import HDR, PSQL, SEG, sql
 
 
 @contextmanager
@@ -76,7 +79,189 @@ def origins(objects, route=None, pointer=None, headers=None):
             worker.join()
 
 
-def exercise(db, reader, directory, anchor):
+def refused(db, statement, sqlstate, *words):
+    """The statement fails with `sqlstate` and its message names `words`."""
+    result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True, text=True,
+                            timeout=35, env=dict(os.environ, PGAPPNAME="ledger_check", PGCONNECT_TIMEOUT="5"))
+    assert result.returncode, (statement, result.stdout)
+    assert f"ERROR:  {sqlstate}:" in result.stderr, (statement, result.stderr)
+    assert all(word in result.stderr for word in words), (statement, result.stderr)
+
+
+def exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main):
+    assert sql(db, """
+        ALTER EXTENSION lakehouse UPDATE TO '1.33';
+        SET default_table_access_method = lakehouse;
+        ALTER EXTENSION lakehouse UPDATE;
+        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
+    """) == "heap"
+    login = import_module("scoped-read-check").login
+    base = ["10", "20", "20"]
+    deleted = ["10", "20"]
+    row_query = "SELECT score FROM managed ORDER BY score"
+    count_query = "SELECT count(*) FROM managed"
+    with login(db, "postgres") as writer, login(db, "postgres") as old, \
+            login(db, "postgres") as stale:
+        writer("SET lakehouse.experimental_v3_delete = on")
+        old("SET lakehouse.experimental_v3_delete = on")
+        writer(f"SET ROLE {reader}")
+        old(f"SET ROLE {reader}")
+        target = f"({int(writer('SHOW block_size')[0]) // 4},1)"
+        delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
+        # The old-row-version gate stays closed for any trigger on the table,
+        # not only a row trigger on DELETE.  (Before the readers take their
+        # snapshots: the drop below needs a lock their open transactions hold.)
+        sql(db, "CREATE FUNCTION v3_guard_noop() RETURNS trigger LANGUAGE plpgsql"
+                " AS $$ BEGIN RETURN NULL; END $$;"
+                " CREATE TRIGGER v3_guard_after AFTER INSERT ON managed FOR EACH ROW"
+                " EXECUTE FUNCTION v3_guard_noop()")
+        refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
+        sql(db, "DROP TRIGGER v3_guard_after ON managed; DROP FUNCTION v3_guard_noop()")
+        assert writer(row_query) == base
+        old("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert old(row_query) == base
+        stale(f"SET ROLE {reader}")
+        stale("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert stale(row_query) == base
+        writer("BEGIN")
+        writer("SAVEPOINT before_delete")
+        writer(delete)
+        assert writer(row_query) == deleted
+        assert writer(count_query) == ["2"]
+        assert old(row_query) == base
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        writer(delete + " RETURNING score", "0A000")
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        duplicate_join = ("DELETE FROM managed USING (VALUES (10::bigint), (10::bigint)) src(k)"
+                          " WHERE managed.score=src.k")
+        assert writer("\\set QUIET 0\n" + duplicate_join) == ["DELETE 1"]
+        assert writer("\\set QUIET 1\n" + row_query) == ["20", "20"]
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        writer("DELETE FROM managed WHERE score=20", "40001")
+        writer("ROLLBACK TO before_delete")
+        assert writer(row_query) == base
+        writer(delete)
+        writer("ROLLBACK")
+        assert writer(row_query) == base
+        sql(db, f"SET ROLE {reader}; SELECT * FROM lakehouse.managed_v3_tombstones", error="42501")
+        writer("BEGIN")
+        writer("SET LOCAL synchronous_commit = on")
+        assert writer(f"SELECT ctid::text FROM managed WHERE score=20 AND ctid::text='{target}'") == [target]
+        writer(delete)
+        # The deleting transaction holds a share-row-exclusive lock until it
+        # ends: other writers and ANALYZE wait on it, a reader does not and
+        # sees the bag before the delete.
+        with login(db, "postgres") as competitor, login(db, "postgres") as analyzer:
+            competitor("SET lakehouse.experimental_v3_delete = on")
+            competitor(f"SET ROLE {reader}")
+            competitor("SET lock_timeout = '250ms'")
+            competitor(delete, "55P03")
+            competitor("INSERT INTO managed VALUES (98)", "55P03")
+            assert competitor(f"SELECT string_agg(score::text, ',' ORDER BY score) FROM managed") == [",".join(base)]
+            analyzer("SET lock_timeout = '250ms'")
+            analyzer("ANALYZE managed", "55P03")
+        writer("COMMIT")
+        assert old(row_query) == base
+        assert old(count_query) == ["3"]
+        # An append from a transaction whose snapshot predates the delete's
+        # commit is refused when it commits, until the tombstone is
+        # reconciled: the capture's probes read the latest snapshot.
+        stale("INSERT INTO managed VALUES (99)")
+        stale("COMMIT", "55000")
+        assert stale(row_query) == deleted
+        old("SAVEPOINT stale_delete")
+        old(delete, "40001")
+        old("ROLLBACK TO stale_delete")
+        # The access method names the pending tombstone itself: a REPEATABLE
+        # READ snapshot that predates the first delete's commit would otherwise
+        # surface the ledger insert as core's concurrent-update serialization
+        # error.
+        message = old("SELECT :'LAST_ERROR_MESSAGE'")
+        assert message == ["managed v3 DELETE already has a pending tombstone"], message
+        assert old(row_query) == base
+        old("COMMIT")
+        assert old(row_query) == deleted
+        assert old(count_query) == ["2"]
+
+    def ledger():
+        return json.loads(sql(db, """
+            SELECT json_build_object('operation', operation_id, 'binding', binding_id, 'uuid', table_uuid,
+                'parent', parent_snapshot_id, 'file', convert_from(data_file, 'UTF8'),
+                'sequence', data_sequence_number, 'position', row_position)
+            FROM lakehouse.managed_v3_tombstones
+        """))
+
+    captured = ledger()
+    assert captured["operation"] and captured["operation"] == str(UUID(captured["operation"]))
+    expected = {"operation": captured["operation"], "binding": str(binding), "uuid": str(V3_UUID), "parent": V3_CHILD,
+                "file": location + "/data/b.parquet", "sequence": 1, "position": 0}
+    assert ledger() == expected, ledger()
+    # Fault-inject a position already masked by the anchor's Puffin vector.
+    # Even a LIMIT returning an earlier file must verify the locator first.
+    with login(db, "postgres") as corrupt:
+        corrupt("BEGIN")
+        corrupt("UPDATE lakehouse.managed_v3_tombstones SET row_position=1")
+        corrupt(f"SET ROLE {reader}")
+        for statement in ("SELECT score FROM managed LIMIT 1", count_query):
+            corrupt("SAVEPOINT invalid_locator")
+            mark = len(calls)
+            corrupt(statement, "55000")
+            assert not any(item.endswith(".parquet") for _, item in calls[mark:])
+            corrupt("ROLLBACK TO invalid_locator")
+        corrupt("ROLLBACK")
+    assert ledger() == expected
+    horizon = sql(db, "SELECT pg_current_wal_flush_lsn()")
+    if restart:
+        subprocess.run([os.getenv("PG_CTL", "pg_ctl"), "restart", "-D", restart,
+                        "-m", "immediate", "-w", "-l", str(Path(restart).parent / "server.log")],
+                       check=True, timeout=45, capture_output=True)
+        assert ledger() == expected
+        assert sql(db, "SELECT pg_current_wal_lsn() >= '" + horizon + "'::pg_lsn") == "t"
+    assert sql(db, "SHOW lakehouse.experimental_v3_delete") == "off"
+    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
+    assert sql(db, "SELECT score FROM published ORDER BY score") == "\n".join(base)
+    assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
+    with move_main():
+        for statement in (row_query, count_query):
+            sql(db, f"SET ROLE {reader}; {statement}", error="0A000")
+    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
+    sql(db, f"SET ROLE {reader}; INSERT INTO managed VALUES (99)", error="55000")
+    sql(db, f"SELECT lakehouse.revoke_managed_capture('managed', '{binding}', 1)", error="55000")
+    # Column DDL on a capture-bound table needs a fresh enrollment, which the
+    # pending tombstone forbids: refuse it ahead of the statement, with the
+    # table and its ledger unchanged. (Without a tombstone the DDL passes as
+    # on the base; managed-capture-binding-check.py holds that contract.)
+    for statement in ("ALTER TABLE managed ADD COLUMN x int",
+                      "ALTER TABLE managed RENAME COLUMN score TO s",
+                      "ALTER TABLE managed DROP COLUMN score"):
+        refused(db, statement, "0A000", "tombstone")
+        assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
+        assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
+    assert ledger() == expected
+    assert sql(db, f"SELECT count(*) FROM {SEG}") == "0"
+    assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts") == "0"
+    assert all(method in {"GET", "HEAD"} for method, _ in calls), calls
+    # Dropping the relation discards its pending tombstone with its capture
+    # state: the drop collector deletes the ledger row before the state row
+    # it references. A second drop is core's own error.
+    relid = sql(db, "SELECT 'managed'::regclass::oid")
+    assert sql(db, "SELECT count(*) FROM lakehouse.managed_capture_state WHERE relid = " + relid) == "1"
+    sql(db, "DROP TABLE managed")
+    for table in ("managed_v3_tombstones", "managed_capture_state"):
+        assert sql(db, f"SELECT count(*) FROM lakehouse.{table} WHERE relid = {relid}") == "0", table
+    sql(db, "DROP TABLE managed", error="42P01")
+    print(json.dumps({"case": "managed-v3-local-delete", "tombstone": expected,
+                      "before": base, "after": deleted, "published": base,
+                      "wal_flush_lsn": horizon, "restarted": restart is not None,
+                      "catalog_gets": calls.count(("GET", route)),
+                      "origin_writes": 0, "dropped_with_pending_tombstone": True}))
+
+
+def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
     location = f"s3://warehouse/{db}"
     route = f"/v1/enrolled/namespaces/{db}/tables/events"
     materialize_v3(directory, location)
@@ -124,6 +309,18 @@ def exercise(db, reader, directory, anchor):
             SELECT lakehouse.grant_managed_read('{binding}', '{reader}', umid, 'enrolled')
               FROM pg_user_mappings WHERE srvname = 'reader' AND usename = '{reader}';
         """)
+        if local_delete:
+            @contextmanager
+            def move_main():
+                original = objects[path]
+                objects[path] = parent_metadata
+                try:
+                    yield
+                finally:
+                    objects[path] = original
+
+            exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main)
+            return
         rows = json.loads(sql(db, "SELECT json_agg(score ORDER BY score) FROM published"))
         expected = [10, 20, 20, 30] if anchor == V3_PARENT else [10, 20, 20]
         assert rows == expected, rows
@@ -270,14 +467,19 @@ def exercise(db, reader, directory, anchor):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("the managed v3 guard requires Python assertions")
-    for anchor in (V3_PARENT, V3_CHILD):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--local-delete", action="store_true")
+    parser.add_argument("--restart-fixture", metavar="PGDATA")
+    args = parser.parse_args()
+    for anchor in (V3_CHILD,) if args.local_delete else (V3_PARENT, V3_CHILD):
         db = "managed_v3_" + uuid4().hex
         reader = db + "_reader"
         sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
         try:
             sql(db, f"CREATE ROLE {reader}")
             with TemporaryDirectory() as directory:
-                exercise(db, reader, Path(directory), anchor)
+                exercise(db, reader, Path(directory), anchor, args.local_delete,
+                         args.restart_fixture)
         finally:
             sql("postgres", f"DROP DATABASE {db}")
             sql("postgres", f"DROP ROLE IF EXISTS {reader}")
