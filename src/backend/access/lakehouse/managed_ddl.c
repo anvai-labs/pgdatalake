@@ -27,13 +27,18 @@
  *   applies the change to them as well.  A capture-bound table is left to
  *   the certified publication path, which has its own schema approval (a
  *   changed source shape needs a fresh enrollment;
- *   managed-capture-binding-check.py).
+ *   managed-capture-binding-check.py) — except while a managed v3 tombstone
+ *   is pending on it: that enrollment is what the tombstone's binding guard
+ *   refuses, so there the change is refused here instead (0A000; spec 18,
+ *   "Experimental local DELETE at a v3 anchor").
  * - DROP COLUMN is refused while the table has unpublished legacy segments
  *   or rows staged in the transaction: a row carrying the dropped column
  *   has one cell too many, and a middle column would shift every cell after
  *   it.  Once the rows are published the reader ignores the column the
  *   files still carry, and the column can go.  `DROP COLUMN IF EXISTS` on
- *   a column the table does not have is core's NOTICE, not a refusal.
+ *   a column the table does not have is core's NOTICE, not a refusal.  On
+ *   a capture-bound table it is refused, like ADD and RENAME COLUMN, while
+ *   a managed v3 tombstone is pending.
  * - A column added after a write in the same transaction is left to the
  *   write path, as the bound-capture path already does: the next write
  *   under the changed layout is refused (55000) before it touches the
@@ -199,33 +204,70 @@ lakehouse_ddl_is_managed(Relation rel)
 }
 
 /*
+ * Refuse a column change on a capture-bound relation that has a pending
+ * managed v3 tombstone (spec 18, "Experimental local DELETE at a v3
+ * anchor").  A capture-bound table is otherwise left to the publication
+ * path's schema approval, which is a fresh enrollment, and the tombstone's
+ * binding guard refuses that while the tombstone is pending: without this
+ * refusal ADD, RENAME or DROP COLUMN would leave a table that can be
+ * neither read, re-enrolled nor dropped.  `bound` says the caller found the
+ * relation managed and capture-bound; the ledger is read as its owner under
+ * a fresh snapshot, as the other probes are (lakehouse_ddl_probe).  Nothing
+ * changes for a capture-bound table without a pending tombstone.
+ */
+static void
+lakehouse_ddl_refuse_pending_v3_tombstone(Relation rel, bool bound, const char *what)
+{
+	char	   *relname;
+
+	if (!bound || !lakehouse_has_pending_v3_tombstone(rel))
+		return;
+	relname = pstrdup(quote_qualified_identifier(
+												 get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+												 RelationGetRelationName(rel)));
+	lakehouse_ddl_close(rel);
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: %s is not supported on a managed table with a pending v3 tombstone",
+					what),
+			 errdetail("\"%s\" has a pending managed v3 tombstone. The change needs a fresh enrollment, which a pending tombstone forbids until it is reconciled.",
+					   relname),
+			 errhint("Create a new table with the wanted columns and copy the rows (INSERT ... SELECT); on a disposable table, a superuser can instead remove the tombstone: DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = '%s'::regclass.",
+					 relname)));
+}
+
+/*
  * Refuse ADD COLUMN, or RENAME COLUMN, on a managed table whose column
- * layout is fixed (lakehouse_ddl_layout_is_fixed).  `what` names the
- * statement, `column` the column it names and `must_have_column` whether a
- * target takes part in the change by having the column (RENAME) or by
- * lacking it (ADD COLUMN: core merges an added column into a child that
- * has it, with a NOTICE).  The relation's inheritance children and
- * partitions are checked too when the statement recurses (not `ALTER TABLE
- * ONLY`), because core applies the change to them as well.
+ * layout is fixed (lakehouse_ddl_layout_is_fixed), or, capture-bound, that
+ * has a pending managed v3 tombstone.  `what` names the statement, `column`
+ * the column it names and `must_have_column` whether a target takes part in
+ * the change by having the column (RENAME) or by lacking it (ADD COLUMN:
+ * core merges an added column into a child that has it, with a NOTICE).
+ * The relation's inheritance children and partitions are checked too when
+ * the statement recurses (not `ALTER TABLE ONLY`), because core applies the
+ * change to them as well.
  */
 static void
 lakehouse_ddl_guard_fixed_layout(Oid relid, const char *what, const char *column,
 								 bool must_have_column, bool recurse)
 {
 	Relation	rel;
+	bool		managed;
+	bool		bound;
 	bool		refuse;
 	char	   *relname;
 
 	rel = lakehouse_ddl_open(relid);
 	if (rel == NULL)
 		return;
-	refuse = (column == NULL ||
-			  SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
-									CStringGetDatum(column)) == must_have_column) &&
-		lakehouse_ddl_is_managed(rel) &&
-		!lakehouse_rel_is_capture_bound(relid) &&
-		lakehouse_ddl_layout_is_fixed(rel);
+	managed = (column == NULL ||
+			   SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
+									 CStringGetDatum(column)) == must_have_column) &&
+		lakehouse_ddl_is_managed(rel);
+	bound = managed && lakehouse_rel_is_capture_bound(relid);
+	refuse = managed && !bound && lakehouse_ddl_layout_is_fixed(rel);
 	relname = pstrdup(RelationGetRelationName(rel));
+	lakehouse_ddl_refuse_pending_v3_tombstone(rel, bound, what);
 	lakehouse_ddl_close(rel);
 
 	if (refuse)
@@ -327,12 +369,12 @@ lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 }
 
 /*
- * Refuse DROP COLUMN on a managed table that still has legacy staged rows.
- * `cmds` are the statement's subcommands; only the columns the relation
- * actually has count (a missing one is core's `IF EXISTS` NOTICE).  The
- * relation's inheritance children are checked too when the statement
- * recurses (not `ALTER TABLE ONLY`), because core applies the DROP to them
- * as well.
+ * Refuse DROP COLUMN on a managed table that still has legacy staged rows,
+ * or that is capture-bound with a pending managed v3 tombstone.  `cmds` are
+ * the statement's subcommands; only the columns the relation actually has
+ * count (a missing one is core's `IF EXISTS` NOTICE).  The relation's
+ * inheritance children are checked too when the statement recurses (not
+ * `ALTER TABLE ONLY`), because core applies the DROP to them as well.
  */
 static void
 lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
@@ -353,21 +395,26 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 								  CStringGetDatum(cmd->name)))
 			drops_column = true;
 	}
-	if (drops_column && lakehouse_ddl_is_managed(rel) &&
-		lakehouse_has_unpublished_staged_rows(rel))
+	if (drops_column && lakehouse_ddl_is_managed(rel))
 	{
-		char	   *relname = pstrdup(quote_qualified_identifier(
-																 get_namespace_name_or_temp(rel->rd_rel->relnamespace),
-																 RelationGetRelationName(rel)));
+		if (lakehouse_has_unpublished_staged_rows(rel))
+		{
+			char	   *relname = pstrdup(quote_qualified_identifier(
+																	 get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+																	 RelationGetRelationName(rel)));
 
-		lakehouse_ddl_close(rel);
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: DROP COLUMN is not supported on a managed table with unpublished staged rows"),
-				 errdetail("Staged rows keep the columns the table had when they were written; dropping a column they carry would leave every scan of \"%s\" failing.",
-						   relname),
-				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
-						 relname)));
+			lakehouse_ddl_close(rel);
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: DROP COLUMN is not supported on a managed table with unpublished staged rows"),
+					 errdetail("Staged rows keep the columns the table had when they were written; dropping a column they carry would leave every scan of \"%s\" failing.",
+							   relname),
+					 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
+							 relname)));
+		}
+		lakehouse_ddl_refuse_pending_v3_tombstone(rel,
+												  lakehouse_rel_is_capture_bound(relid),
+												  "DROP COLUMN");
 	}
 	lakehouse_ddl_close(rel);
 

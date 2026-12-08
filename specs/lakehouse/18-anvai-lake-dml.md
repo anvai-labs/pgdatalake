@@ -103,8 +103,10 @@ pending delete. A join that revisits the same target in one command counts
 it once. A statement that reaches a second physical target aborts as a unit.
 A concurrent or staged append and a binding transition cannot commit over
 the pending tombstone. Dropping the relation discards its pending tombstone
-with its capture state. The experimental ledger is outside the append
-publisher's input.
+with its capture state. While one is pending, ADD, RENAME and DROP COLUMN
+are refused ahead of the statement (`0A000`): the change needs a fresh
+enrollment, which a pending tombstone forbids. The experimental ledger is
+outside the append publisher's input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live row

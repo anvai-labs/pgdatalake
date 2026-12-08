@@ -1885,6 +1885,24 @@ lakehouse_ddl_layout_is_fixed(Relation rel)
 							" WHERE relid = %u LIMIT 1");
 }
 
+/*
+ * Does the relation have a pending managed v3 tombstone (spec 18,
+ * "Experimental local DELETE at a v3 anchor")?  managed_ddl.c refuses, ahead
+ * of the DDL, the column changes a capture-bound table could not recover
+ * from while one is pending: they need a fresh enrollment, which the
+ * tombstone's binding guard refuses.  The ledger exists from 1.34; where the
+ * extension of this database is still older nothing can be pending.
+ */
+bool
+lakehouse_has_pending_v3_tombstone(Relation rel)
+{
+	if (!OidIsValid(capture_table_owner("managed_v3_tombstones", true)))
+		return false;
+	return lakehouse_ddl_probe(rel, "managed_v3_tombstones",
+							   "SELECT 1 FROM lakehouse.managed_v3_tombstones"
+							   " WHERE relid = %u LIMIT 1");
+}
+
 LakehouseWriteEntry *
 get_write_entry(Relation rel)
 {

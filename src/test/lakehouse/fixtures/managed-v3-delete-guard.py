@@ -18,7 +18,7 @@ from threading import Thread
 from uuid import UUID, uuid4
 
 from embedded_reader_fixture import materialize_v3, V3_CHILD, V3_PARENT, V3_UUID
-from publication_fixture import HDR, SEG, sql
+from publication_fixture import HDR, PSQL, SEG, sql
 
 
 @contextmanager
@@ -77,6 +77,15 @@ def origins(objects, route=None, pointer=None, headers=None):
         finally:
             server.shutdown()
             worker.join()
+
+
+def refused(db, statement, sqlstate, *words):
+    """The statement fails with `sqlstate` and its message names `words`."""
+    result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True, text=True,
+                            timeout=35, env=dict(os.environ, PGAPPNAME="ledger_check", PGCONNECT_TIMEOUT="5"))
+    assert result.returncode, (statement, result.stdout)
+    assert f"ERROR:  {sqlstate}:" in result.stderr, (statement, result.stderr)
+    assert all(word in result.stderr for word in words), (statement, result.stderr)
 
 
 def exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main):
@@ -190,6 +199,16 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
     sql(db, f"SET ROLE {reader}; INSERT INTO managed VALUES (99)", error="55000")
     sql(db, f"SELECT lakehouse.revoke_managed_capture('managed', '{binding}', 1)", error="55000")
+    # Column DDL on a capture-bound table needs a fresh enrollment, which the
+    # pending tombstone forbids: refuse it ahead of the statement, with the
+    # table and its ledger unchanged. (Without a tombstone the DDL passes as
+    # on the base; managed-capture-binding-check.py holds that contract.)
+    for statement in ("ALTER TABLE managed ADD COLUMN x int",
+                      "ALTER TABLE managed RENAME COLUMN score TO s",
+                      "ALTER TABLE managed DROP COLUMN score"):
+        refused(db, statement, "0A000", "tombstone")
+        assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
+        assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
     assert ledger() == expected
     assert sql(db, f"SELECT count(*) FROM {SEG}") == "0"
     assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts") == "0"
