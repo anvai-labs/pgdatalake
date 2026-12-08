@@ -384,9 +384,11 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
     sql(db, claim(str(uuid.uuid4()), str(late), "events",
                   str(replacement.authority), str(replacement.table)), error="55000")
 
+    # id is NOT NULL so that the fingerprint guard below has a constraint to
+    # drop and a column to set; every row written here has an id.
     recreate = """
         DROP TABLE events;
-        CREATE TABLE events (id bigint) USING lakehouse WITH (write_mode='staged');
+        CREATE TABLE events (id bigint NOT NULL) USING lakehouse WITH (write_mode='staged');
     """
     # A reused name can still create an independent legacy relation.
     foreground(recreate + """
@@ -478,15 +480,19 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
         foreground(write("INSERT INTO events VALUES (77, 'abc');"), error="55000")
         assert not requests, requests
 
-        # A type change that touches the catalog alone (a typmod) changes the
-        # source fingerprint, and the fresh enrollment that would repair it is
-        # what a pending v3 tombstone forbids.  The ledger exists from 1.34,
-        # so the extension is updated first; the tombstone is then written as
-        # a superuser with the table's own binding.  With it pending, ALTER
-        # COLUMN TYPE is refused ahead of the statement, by name, and a change
-        # that would rebuild the table meets this refusal first, not the
-        # access method's own.  Without a tombstone the typmod change passes
-        # as on the base, and the rebuild is the access method's refusal.
+        # A subcommand that changes a column the source fingerprint records
+        # (lakehouse.capture_source_columns) needs the fresh enrollment that
+        # a pending v3 tombstone forbids: ALTER COLUMN TYPE (a typmod change
+        # touches the catalog alone), SET and DROP NOT NULL, a NOT NULL
+        # constraint added or dropped, DROP EXPRESSION.  The ledger exists
+        # from 1.34, so the extension is updated first; the tombstone is then
+        # written as a superuser with the table's own binding.  With it
+        # pending each is refused ahead of the statement, by name, and a
+        # change that would rebuild the table meets this refusal first, not
+        # the access method's own.  What changes no fingerprinted field is
+        # not the guard's, tombstone or not.  Without a tombstone the typmod
+        # change passes as on the base, and the rebuild is the access
+        # method's refusal.
         sql(db, "ALTER EXTENSION lakehouse UPDATE")
         sql(db, f"""
             INSERT INTO lakehouse.managed_v3_tombstones (relid, binding_id, authority_id,
@@ -494,15 +500,29 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
             VALUES ('events'::regclass, '{shaped_binding.binding}', '{shaped_binding.authority}',
                 '{shaped_binding.table}', 1, convert_to('s3://fixture-bucket/shaped/data/x.parquet', 'UTF8'), 0, 0);
         """)
+        assert sql(db, "SELECT conname FROM pg_constraint WHERE conrelid = 'events'::regclass"
+                       " AND contype = 'n'") == "events_id_not_null"
         for statement in ("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20)",
                           "ALTER TABLE ONLY events ALTER COLUMN extra TYPE varchar(20)",
-                          "ALTER TABLE events ALTER COLUMN id TYPE text"):
+                          "ALTER TABLE events ALTER COLUMN id TYPE text",
+                          "ALTER TABLE events ALTER COLUMN id DROP NOT NULL",
+                          "ALTER TABLE ONLY events ALTER COLUMN id DROP NOT NULL",
+                          "ALTER TABLE events ALTER COLUMN extra SET NOT NULL",
+                          "ALTER TABLE events ADD CONSTRAINT events_extra_nn NOT NULL extra",
+                          "ALTER TABLE events DROP CONSTRAINT events_id_not_null"):
             message = refused(db, statement, "0A000", "pending v3 tombstone", "fresh enrollment", '"public.events"')
-            assert "rebuilding" not in message, message
+            assert "rebuilding" not in message and "no lakehouse identity" not in message, message
+        foreground("ALTER TABLE events ALTER COLUMN id SET DEFAULT 0;"
+                   " ALTER TABLE events DROP CONSTRAINT IF EXISTS nosuch;")
+        refused(db, "ALTER TABLE events ALTER COLUMN extra DROP EXPRESSION;", "55000",
+                "not a generated column")
+        assert not requests, requests
         # The same through an inheritance parent the statement recurses into.
-        sql(db, "CREATE TABLE events_parent (id bigint, extra varchar(12)) USING lakehouse"
+        sql(db, "CREATE TABLE events_parent (id bigint NOT NULL, extra varchar(12)) USING lakehouse"
                 " WITH (write_mode='staged'); ALTER TABLE events INHERIT events_parent")
         refused(db, "ALTER TABLE events_parent ALTER COLUMN extra TYPE varchar(20)", "0A000",
+                "pending v3 tombstone", '"public.events"')
+        refused(db, "ALTER TABLE events_parent ALTER COLUMN id DROP NOT NULL", "0A000",
                 "pending v3 tombstone", '"public.events"')
         assert not requests, requests
         sql(db, "ALTER TABLE events NO INHERIT events_parent; DROP TABLE events_parent")

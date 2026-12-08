@@ -111,14 +111,17 @@ pending tombstone with its capture state. A `DROP TABLE` from a
 `REPEATABLE READ` transaction whose snapshot predates the tombstone's
 commit fails with the ledger's foreign-key error (`23503`), table and
 ledger intact, and a new transaction drops the relation. While one is
-pending, ADD, RENAME and DROP COLUMN, and ALTER COLUMN TYPE, are refused
-ahead of the statement (`0A000`): the change needs a fresh enrollment,
-which a pending tombstone forbids. A type change made in place (a typmod
-alone) changes the catalog only, and the source fingerprint with it, so
-the table would read as "managed capture source schema changed" until
-one; a change that needs a rebuild meets this refusal before the access
-method's own. The experimental ledger is outside the append publisher's
-input.
+pending, every subcommand that changes a column the source fingerprint
+records is refused ahead of the statement (`0A000`): ADD, RENAME and
+DROP COLUMN, ALTER COLUMN TYPE, SET and DROP NOT NULL, a NOT NULL
+constraint added or dropped, DROP EXPRESSION. The change needs a fresh
+enrollment, which a pending tombstone forbids. A type change made in
+place (a typmod alone) changes the catalog only, and the fingerprint with
+it, so the table would read as "managed capture source schema changed"
+until one; a change that needs a rebuild meets this refusal before the
+access method's own. A default, statistics, storage or identity change
+touches no fingerprinted field and is left alone. The experimental
+ledger is outside the append publisher's input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live
