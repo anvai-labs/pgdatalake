@@ -89,9 +89,12 @@ A file path and row ordinal identify an immutable physical row only for a specif
 Extension 1.34 adds a WAL-logged ledger for one pending DELETE per
 managed relation. A superuser can enable capture with
 `lakehouse.experimental_v3_delete` in a disposable session. It defaults
-to off. The writer needs an admitted read mapping and ordinary
-PostgreSQL DELETE privileges. The supported target is one
-already-published row at the enrolled, unpartitioned v3 main anchor.
+to off. The setting exists whatever the extension's version; in a
+database whose extension is still below 1.34 the ledger does not, and a
+matched DELETE is refused with `0A000` naming that version. The writer
+needs an admitted read mapping and ordinary PostgreSQL DELETE
+privileges. The supported target is one already-published row at the
+enrolled, unpartitioned v3 main anchor.
 Supported existing Iceberg deletes are Puffin deletion vectors.
 Operations that need an old row version stay gated: `DELETE RETURNING`,
 and any trigger on the table.

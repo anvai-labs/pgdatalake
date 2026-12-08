@@ -5029,6 +5029,10 @@ staged_payload_bytes(StringInfo payload)
  * Capture directly into a WAL-logged heap table so command visibility and
  * subtransactions use PostgreSQL's own MVCC. The capture owns no publisher
  * credentials. One pending locator per relation is the current contract.
+ * The setting that routes a delete here exists whatever the extension's SQL
+ * version (_PG_init), but the ledger exists from 1.34: where the extension of
+ * this database is still older, the refusal names that version rather than
+ * the anchor.
  */
 static void
 capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer tid)
@@ -5045,7 +5049,13 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 	Datum		args[lengthof(types)];
 	int			path_len;
 
-	if (!OidIsValid(owner) || !scan->v3_anchor || !scan->cut_installed ||
+	if (!OidIsValid(owner))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("managed v3 DELETE requires extension version 1.34 or later"),
+				 errdetail("The ledger lakehouse.managed_v3_tombstones does not exist in this database: its extension is still below the version that created it."),
+				 errhint("ALTER EXTENSION lakehouse UPDATE;")));
+	if (!scan->v3_anchor || !scan->cut_installed ||
 		rel->trigdesc != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),

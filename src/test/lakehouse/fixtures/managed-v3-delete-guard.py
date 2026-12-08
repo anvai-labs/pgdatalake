@@ -86,29 +86,38 @@ def refused(db, statement, sqlstate, *words):
     assert result.returncode, (statement, result.stdout)
     assert f"ERROR:  {sqlstate}:" in result.stderr, (statement, result.stderr)
     assert all(word in result.stderr for word in words), (statement, result.stderr)
+    return result.stderr
 
 
 def exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main):
-    assert sql(db, """
-        ALTER EXTENSION lakehouse UPDATE TO '1.33';
-        SET default_table_access_method = lakehouse;
-        ALTER EXTENSION lakehouse UPDATE;
-        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
-        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
-    """) == "heap"
     login = import_module("scoped-read-check").login
     base = ["10", "20", "20"]
     deleted = ["10", "20"]
     row_query = "SELECT score FROM managed ORDER BY score"
     count_query = "SELECT count(*) FROM managed"
+    target = f"({int(sql(db, 'SHOW block_size')) // 4},1)"
+    delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
+    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.33'")
+    # The setting exists whatever the extension's SQL version; the ledger it
+    # writes does not before 1.34.  That refusal names the version, not the
+    # anchor, and leaves the table as it was.
+    message = refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}",
+                      "0A000", "1.34")
+    assert "no triggers" not in message, message
+    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(base)
+    assert sql(db, "SELECT to_regclass('lakehouse.managed_v3_tombstones')") == ""
+    assert sql(db, """
+        SET default_table_access_method = lakehouse;
+        ALTER EXTENSION lakehouse UPDATE;
+        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
+    """) == "heap"
     with login(db, "postgres") as writer, login(db, "postgres") as old, \
             login(db, "postgres") as stale:
         writer("SET lakehouse.experimental_v3_delete = on")
         old("SET lakehouse.experimental_v3_delete = on")
         writer(f"SET ROLE {reader}")
         old(f"SET ROLE {reader}")
-        target = f"({int(writer('SHOW block_size')[0]) // 4},1)"
-        delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
         # The old-row-version gate stays closed for any trigger on the table,
         # not only a row trigger on DELETE.  (Before the readers take their
         # snapshots: the drop below needs a lock their open transactions hold.)
