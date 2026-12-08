@@ -483,12 +483,13 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 		const char *name = def->defname;
 		const char *value = (def->arg != NULL && IsA(def->arg, String))
 			? strVal(def->arg) : NULL;
+		const char *current;
 
 		if (!lakehouse_ddl_is_identity_key(name))
 			continue;
 
 		/* the stored text, unsplit (table = ns.name stays "ns.name") */
-		const char *current = lakehouse_ddl_reloption_raw(rel, name);
+		current = lakehouse_ddl_reloption_raw(rel, name);
 
 		if (reset || value == NULL || current == NULL ||
 			strcmp(value, current) != 0)

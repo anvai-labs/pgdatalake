@@ -1867,6 +1867,22 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
  * segment.  A capture-bound table is not decided here: the certified
  * publication path owns its schema approval.
  */
+bool
+lakehouse_ddl_layout_is_fixed(Relation rel)
+{
+	LakehouseOptions opts;
+
+	memset(&opts, 0, sizeof(opts));
+	if (decode_lakehouse_reloptions(rel, &opts))
+		return true;
+	return lakehouse_ddl_probe(rel, "managed_tables",
+							   "SELECT 1 FROM lakehouse.managed_tables"
+							   " WHERE relid = %u LIMIT 1") ||
+		lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
+							"SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+							" WHERE relid = %u LIMIT 1");
+}
+
 /*
  * The value a relation's reloptions store for `key`, as text and unsplit
  * (the way core stores and compares it: `table=ns.name` stays
@@ -1904,22 +1920,6 @@ lakehouse_ddl_reloption_raw(Relation rel, const char *key)
 	}
 	ReleaseSysCache(tup);
 	return result;
-}
-
-bool
-lakehouse_ddl_layout_is_fixed(Relation rel)
-{
-	LakehouseOptions opts;
-
-	memset(&opts, 0, sizeof(opts));
-	if (decode_lakehouse_reloptions(rel, &opts))
-		return true;
-	return lakehouse_ddl_probe(rel, "managed_tables",
-							   "SELECT 1 FROM lakehouse.managed_tables"
-							   " WHERE relid = %u LIMIT 1") ||
-		lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
-							"SELECT 1 FROM lakehouse.lakehouse_delta_segments"
-							" WHERE relid = %u LIMIT 1");
 }
 
 /*
