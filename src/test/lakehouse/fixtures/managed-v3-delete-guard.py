@@ -194,11 +194,20 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     assert sql(db, f"SELECT count(*) FROM {SEG}") == "0"
     assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts") == "0"
     assert all(method in {"GET", "HEAD"} for method, _ in calls), calls
+    # Dropping the relation discards its pending tombstone with its capture
+    # state: the drop collector deletes the ledger row before the state row
+    # it references. A second drop is core's own error.
+    relid = sql(db, "SELECT 'managed'::regclass::oid")
+    assert sql(db, "SELECT count(*) FROM lakehouse.managed_capture_state WHERE relid = " + relid) == "1"
+    sql(db, "DROP TABLE managed")
+    for table in ("managed_v3_tombstones", "managed_capture_state"):
+        assert sql(db, f"SELECT count(*) FROM lakehouse.{table} WHERE relid = {relid}") == "0", table
+    sql(db, "DROP TABLE managed", error="42P01")
     print(json.dumps({"case": "managed-v3-local-delete", "tombstone": expected,
                       "before": base, "after": deleted, "published": base,
                       "wal_flush_lsn": horizon, "restarted": restart is not None,
                       "catalog_gets": calls.count(("GET", route)),
-                      "origin_writes": 0}))
+                      "origin_writes": 0, "dropped_with_pending_tombstone": True}))
 
 
 def exercise(db, reader, directory, anchor, local_delete=False, restart=None):

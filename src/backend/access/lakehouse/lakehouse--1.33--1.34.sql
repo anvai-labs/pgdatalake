@@ -32,3 +32,21 @@ REVOKE ALL ON FUNCTION lakehouse.guard_managed_v3_tombstone_binding() FROM PUBLI
 CREATE TRIGGER guard_managed_v3_tombstone_binding
     BEFORE UPDATE ON lakehouse.managed_capture_state
     FOR EACH ROW EXECUTE FUNCTION lakehouse.guard_managed_v3_tombstone_binding();
+
+-- Dropping a relation discards its pending tombstone with its capture state.
+-- The ledger's relid references that state row, so the tombstone goes first.
+-- Only this collector deletes a capture-state row: the revoke path updates
+-- the binding, which the trigger above refuses while a tombstone is pending.
+CREATE OR REPLACE FUNCTION lakehouse.managed_tables_drop_gc() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    DELETE FROM lakehouse.managed_v3_tombstones
+    WHERE relid IN (
+        SELECT objid FROM pg_event_trigger_dropped_objects() WHERE object_type = 'table');
+    DELETE FROM lakehouse.managed_capture_state
+    WHERE relid IN (
+        SELECT objid FROM pg_event_trigger_dropped_objects() WHERE object_type = 'table');
+    DELETE FROM lakehouse.managed_tables
+    WHERE relid IN (
+        SELECT objid FROM pg_event_trigger_dropped_objects() WHERE object_type = 'table');
+END $$;

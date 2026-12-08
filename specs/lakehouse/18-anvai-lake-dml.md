@@ -100,9 +100,11 @@ binding, authority, table UUID, exact parent, data-file URI bytes, data
 sequence and file-absolute position. The binding references its retained
 generation. The capture conflicts with concurrent writes or a second
 pending delete. A join that revisits the same target in one command counts
-it once. A statement that reaches a second physical target aborts as a unit. A concurrent or staged append and a binding transition cannot
-commit over the pending tombstone. The experimental ledger is outside the
-append publisher's input.
+it once. A statement that reaches a second physical target aborts as a unit.
+A concurrent or staged append and a binding transition cannot commit over
+the pending tombstone. Dropping the relation discards its pending tombstone
+with its capture state. The experimental ledger is outside the append
+publisher's input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live row
