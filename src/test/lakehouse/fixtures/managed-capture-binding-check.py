@@ -91,6 +91,15 @@ EXPECTED_RED = [
 ]
 
 
+def refused(db, statement, sqlstate, *words):
+    """The statement fails with `sqlstate` and its message names `words`."""
+    result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True, text=True,
+                            timeout=35, env=dict(os.environ, PGAPPNAME="ledger_check", PGCONNECT_TIMEOUT="5"))
+    assert result.returncode and f"ERROR:  {sqlstate}:" in result.stderr, (statement, result.stderr)
+    assert all(word in result.stderr for word in words), (statement, result.stderr)
+    return result.stderr
+
+
 def race_transition(db, role, staged, transition, release, retry=None):
     with (
         ThreadPoolExecutor(max_workers=1) as executor,
@@ -467,6 +476,42 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
         require_capture("reenrolled-schema", shaped_binding, [[78, "a\\bé"]])
         foreground("ALTER TABLE events ALTER COLUMN extra TYPE varchar(12);")
         foreground(write("INSERT INTO events VALUES (77, 'abc');"), error="55000")
+        assert not requests, requests
+
+        # A type change that touches the catalog alone (a typmod) changes the
+        # source fingerprint, and the fresh enrollment that would repair it is
+        # what a pending v3 tombstone forbids.  The ledger exists from 1.34,
+        # so the extension is updated first; the tombstone is then written as
+        # a superuser with the table's own binding.  With it pending, ALTER
+        # COLUMN TYPE is refused ahead of the statement, by name, and a change
+        # that would rebuild the table meets this refusal first, not the
+        # access method's own.  Without a tombstone the typmod change passes
+        # as on the base, and the rebuild is the access method's refusal.
+        sql(db, "ALTER EXTENSION lakehouse UPDATE")
+        sql(db, f"""
+            INSERT INTO lakehouse.managed_v3_tombstones (relid, binding_id, authority_id,
+                table_uuid, parent_snapshot_id, data_file, data_sequence_number, row_position)
+            VALUES ('events'::regclass, '{shaped_binding.binding}', '{shaped_binding.authority}',
+                '{shaped_binding.table}', 1, convert_to('s3://fixture-bucket/shaped/data/x.parquet', 'UTF8'), 0, 0);
+        """)
+        for statement in ("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20)",
+                          "ALTER TABLE ONLY events ALTER COLUMN extra TYPE varchar(20)",
+                          "ALTER TABLE events ALTER COLUMN id TYPE text"):
+            message = refused(db, statement, "0A000", "pending v3 tombstone", "fresh enrollment", '"public.events"')
+            assert "rebuilding" not in message, message
+        # The same through an inheritance parent the statement recurses into.
+        sql(db, "CREATE TABLE events_parent (id bigint, extra varchar(12)) USING lakehouse"
+                " WITH (write_mode='staged'); ALTER TABLE events INHERIT events_parent")
+        refused(db, "ALTER TABLE events_parent ALTER COLUMN extra TYPE varchar(20)", "0A000",
+                "pending v3 tombstone", '"public.events"')
+        assert not requests, requests
+        sql(db, "ALTER TABLE events NO INHERIT events_parent; DROP TABLE events_parent")
+        assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "1"
+        sql(db, "DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = 'events'::regclass")
+        foreground("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20);")
+        refused(db, "SELECT id FROM events;", "55000", "source schema changed")
+        assert not requests, requests
+        refused(db, "ALTER TABLE events ALTER COLUMN id TYPE text;", "0A000", "rebuilding a managed table")
         assert not requests, requests
         if restart_dir:
             verify_restart(db, restart_dir)

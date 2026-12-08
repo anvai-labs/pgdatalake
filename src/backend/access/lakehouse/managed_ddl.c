@@ -39,6 +39,17 @@
  *   a column the table does not have is core's NOTICE, not a refusal.  On
  *   a capture-bound table it is refused, like ADD and RENAME COLUMN, while
  *   a managed v3 tombstone is pending.
+ * - ALTER COLUMN TYPE is refused on a capture-bound table while a managed
+ *   v3 tombstone is pending, for the same reason: a change core makes in
+ *   place (a typmod alone) touches the catalog only, the source fingerprint
+ *   (lakehouse.capture_source_columns) changes with it, and from then on
+ *   every scan fails with "managed capture source schema changed" until a
+ *   fresh enrollment.  Every ALTER COLUMN TYPE is refused; the hook does
+ *   not work out which of them reach the fingerprint (type, typmod,
+ *   collation).  One that needs a rebuild would otherwise meet the access
+ *   method's own refusal (lakehouse_relation_set_new_filelocator), later
+ *   in the statement.  Nothing changes for a table without a pending
+ *   tombstone.
  * - A column added after a write in the same transaction is left to the
  *   write path, as the bound-capture path already does: the next write
  *   under the changed layout is refused (55000) before it touches the
@@ -50,11 +61,12 @@
  *   not end up with tables of two methods.
  *
  * Preloaded-library law: the hook runs for every utility statement in every
- * database.  It acts only on an ALTER TABLE that adds or drops a column or
- * sets the access method, and on a column RENAME of a table or materialized
- * view (a RenameStmt), only on a relation of this access
- * method (lakehouse_am_oid_if_exists() is InvalidOid where the extension is
- * not installed), and only for the relation's owner (core refuses everyone
+ * database.  It acts only on an ALTER TABLE that adds, changes the type of
+ * or drops a column, sets or resets a relation option, or sets the access
+ * method, and on a column RENAME of a table or materialized view (a
+ * RenameStmt), only on a relation of this access method
+ * (lakehouse_am_oid_if_exists() is InvalidOid where the extension is not
+ * installed), and only for the relation's owner (core refuses everyone
  * else afterwards, as it would have anyway).  It holds no lock when it
  * returns: a share lock held into standard_ProcessUtility's lock request
  * turned two concurrent identical ALTERs on one heap table into a
@@ -210,11 +222,12 @@ lakehouse_ddl_is_managed(Relation rel)
  * anchor").  A capture-bound table is otherwise left to the publication
  * path's schema approval, which is a fresh enrollment, and the tombstone's
  * binding guard refuses that while the tombstone is pending: without this
- * refusal ADD, RENAME or DROP COLUMN would leave a table that can be
- * neither read, re-enrolled nor dropped.  `bound` says the caller found the
- * relation managed and capture-bound; the ledger is read as its owner under
- * a fresh snapshot, as the other probes are (lakehouse_ddl_probe).  Nothing
- * changes for a capture-bound table without a pending tombstone.
+ * refusal ADD, RENAME, DROP COLUMN or ALTER COLUMN TYPE would leave a table
+ * that can be neither read, re-enrolled nor dropped.  `bound` says the
+ * caller found the relation managed and capture-bound; the ledger is read
+ * as its owner under a fresh snapshot, as the other probes are
+ * (lakehouse_ddl_probe).  Nothing changes for a capture-bound table without
+ * a pending tombstone.
  */
 static void
 lakehouse_ddl_refuse_pending_v3_tombstone(Relation rel, bool bound, const char *what)
@@ -597,6 +610,52 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 	}
 }
 
+/*
+ * Refuse ALTER COLUMN TYPE on a capture-bound relation that has a pending
+ * managed v3 tombstone (spec 18, "Experimental local DELETE at a v3
+ * anchor"), like ADD, RENAME and DROP COLUMN: a change core makes in place
+ * changes the source fingerprint, and the fresh enrollment that repairs it
+ * is what the tombstone's binding guard refuses (the file header).  Only a
+ * column the relation has counts: for a missing one core's own error comes
+ * first, as without the hook.  The relation's inheritance children and
+ * partitions are checked too when the statement recurses (not `ALTER TABLE
+ * ONLY`), because core applies the change to them as well.
+ */
+static void
+lakehouse_ddl_guard_alter_column_type(Oid relid, List *cmds, bool recurse)
+{
+	Relation	rel;
+	ListCell   *lc;
+	bool		alters_column = false;
+
+	rel = lakehouse_ddl_open(relid);
+	if (rel == NULL)
+		return;
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_AlterColumnType && cmd->name != NULL &&
+			SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
+								  CStringGetDatum(cmd->name)))
+			alters_column = true;
+	}
+	if (alters_column && lakehouse_ddl_is_managed(rel))
+		lakehouse_ddl_refuse_pending_v3_tombstone(rel,
+												  lakehouse_rel_is_capture_bound(relid),
+												  "ALTER COLUMN TYPE");
+	lakehouse_ddl_close(rel);
+
+	if (recurse)
+	{
+		List	   *children = find_inheritance_children(relid, NoLock);
+
+		foreach(lc, children)
+			lakehouse_ddl_guard_alter_column_type(lfirst_oid(lc), cmds, recurse);
+		list_free(children);
+	}
+}
+
 static void
 lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 {
@@ -604,6 +663,7 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	bool		any_fixed = false;
 	bool		any_am = false;
 	bool		any_relopts = false;
+	bool		any_type = false;
 	const char *amname = NULL;
 	Oid			relid;
 	ListCell   *lc;
@@ -615,6 +675,9 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 
 		if (cmd->subtype == AT_DropColumn)
 			any_drop = true;
+
+		if (cmd->subtype == AT_AlterColumnType)
+			any_type = true;
 
 		/*
 		 * ADD COLUMN IF NOT EXISTS for a column the table already has is
@@ -634,7 +697,7 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 			cmd->subtype == AT_ResetRelOptions)
 			any_relopts = true;
 	}
-	if (!any_drop && !any_fixed && !any_am && !any_relopts)
+	if (!any_drop && !any_fixed && !any_am && !any_relopts && !any_type)
 		return;
 
 	/*
@@ -658,6 +721,9 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 		if (any_drop)
 			lakehouse_ddl_guard_drop_column(relid, stmt->cmds,
 											stmt->relation->inh);
+		if (any_type)
+			lakehouse_ddl_guard_alter_column_type(relid, stmt->cmds,
+												  stmt->relation->inh);
 		if (any_relopts)
 			lakehouse_ddl_guard_reloptions(relid, stmt->cmds,
 										   stmt->relation->inh);

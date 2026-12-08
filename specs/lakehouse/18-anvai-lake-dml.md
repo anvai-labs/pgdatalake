@@ -105,9 +105,14 @@ counts it once. A statement that reaches a second physical target aborts
 as a unit. A concurrent or staged append and a binding transition cannot
 commit over the pending tombstone. Dropping the relation discards its
 pending tombstone with its capture state. While one is pending, ADD,
-RENAME and DROP COLUMN are refused ahead of the statement (`0A000`): the
-change needs a fresh enrollment, which a pending tombstone forbids. The
-experimental ledger is outside the append publisher's input.
+RENAME and DROP COLUMN, and ALTER COLUMN TYPE, are refused ahead of the
+statement (`0A000`): the change needs a fresh enrollment, which a
+pending tombstone forbids. A type change made in place (a typmod alone)
+changes the catalog only, and the source fingerprint with it, so the
+table would read as "managed capture source schema changed" until one;
+a change that needs a rebuild meets this refusal before the access
+method's own. The experimental ledger is outside the append publisher's
+input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live

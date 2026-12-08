@@ -234,10 +234,12 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     # Column DDL on a capture-bound table needs a fresh enrollment, which the
     # pending tombstone forbids: refuse it ahead of the statement, with the
     # table and its ledger unchanged. (Without a tombstone the DDL passes as
-    # on the base; managed-capture-binding-check.py holds that contract.)
+    # on the base; managed-capture-binding-check.py holds that contract and
+    # carries the typmod shape, which this column, a bigint, cannot spell.)
     for statement in ("ALTER TABLE managed ADD COLUMN x int",
                       "ALTER TABLE managed RENAME COLUMN score TO s",
-                      "ALTER TABLE managed DROP COLUMN score"):
+                      "ALTER TABLE managed DROP COLUMN score",
+                      "ALTER TABLE managed ALTER COLUMN score TYPE bigint"):
         refused(db, statement, "0A000", "tombstone")
         assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
         assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
