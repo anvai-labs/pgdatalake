@@ -376,10 +376,12 @@ relative to `specs/lakehouse/`.
   `modules/fixtures/parquet-group-policy-qualification.json` predates the
   defaults, shows its HEADs, and measured 253. Those meet P0's
   fingerprint (§8) by #141's rewrite (§10), not by reuse. No receipt of
-  q35 on a commit that carries the defaults is in the tree or on this pull
-  request, and spec 23 §9 records that a paired run of the defaults on the
-  SF10 data remains to be taken. Of P0's two success criteria, the unit
-  test exists; whether the reuse itself moves q35 has not been measured.
+  q35 on a commit that carries the defaults was in the tree at
+  `6421a080c7` or on #139. One landed with #208 since; the note of
+  2026-12-08 below says what it holds and what it does not. Spec 23 §9
+  records that a paired run of the defaults on the SF10 data remains to be
+  taken. Of P0's two success criteria, the unit test exists; whether the
+  reuse itself moves q35 has not been measured.
 - **§9's questions.** Question 1 is answered by spec 21 §1 and spec 23 §1
   together: #128 dropped nothing; the per-open design predates it and is
   deliberate. Question 2: there are now tests for a file reopened inside
@@ -397,7 +399,8 @@ relative to `specs/lakehouse/`.
   `parquet-gap-default.json`, `parquet-prefetch-default.json`,
   `parquet-group-policy-qualification.json` and
   `parquet-group-policy-sf10.json`. No receipt of a paired on/off
-  evaluation of `parallel_small_ranges` is in the tree.
+  evaluation of `parallel_small_ranges` was in the tree at `6421a080c7`.
+  #208 landed one since; the note of 2026-12-08 below says what it covers.
 - **P3 (resilience and doctrine).** `lakehouse.request_stats()` and
   `lakehouse.request_stats_reset()` exist (#173), beside
   `lakehouse.origin_stats()`. `lakehouse.read_profile_reset()`, the name
@@ -410,6 +413,24 @@ relative to `specs/lakehouse/`.
   finds q33 and q85 already on the grouped `agg_pullup` path and asks for a
   measurement of the remaining CTE work before any matcher is extended; no
   extension is recorded. That supersedes §10's "remaining" for the CTE
-  variant. Item 3 is the receipt named under P2, of which none is in the
-  tree. Item 4: closed, above. Items 2, 5 and 6: this reconciliation does
-  not record their status.
+  variant. Item 3 is the receipt named under P2: none was in the tree at
+  `6421a080c7`, and the note of 2026-12-08 below records the one #208
+  landed. Item 4: closed, above. Items 2, 5 and 6: this reconciliation
+  does not record their status.
+
+**Note of 2026-12-08 (tree `9bedccb757`).** #208 landed on 2026-12-07,
+after this reconciliation was read and before #139 merged:
+`modules/fixtures/flag-matrix-receipts.json`, the window-growth modes
+`off`, `auto` and `budgeted` crossed with `transport_pool` and
+`parallel_small_ranges`, 102 queries and one sample per cell, serial with
+one worker, on binary `f0b51671b8b` (#197), which carries both reuse
+defaults. It holds a row for q35 in every cell: 128 range GETs in six
+cells and 444 in the four whose names begin with `off`, with 9 whole GETs
+and no HEAD in any. No cell varies the reuse settings, so it is not the paired
+run of the defaults that spec 23 §9 names, and it does not say what the
+reuse itself moves. It is a paired on/off receipt of
+`parallel_small_ranges`: spec 21 §3, under "Demand-grown window
+candidate", records both flags inert, within 1%, in these serial scans
+and keeps them default-off pending parallel-scan qualification.
+Open-queue item 3 thereby has its receipt for serial scans; its
+qualification under parallel scans is still pending there.
