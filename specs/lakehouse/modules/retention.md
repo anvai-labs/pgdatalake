@@ -21,19 +21,26 @@ makes it visible only after its first fetches. The codebase already records
 this constraint for publication: "a SQL function cannot commit mid-call"
 (`publisher.c`, `publication.rs`).
 
-The hold is therefore a **session-level advisory lock**, keyed by
-`(table_uuid, pin, object_key, object_kind)`. Locks are visible to other
+The hold is therefore a **session-level advisory lock keyed by
+`(table_uuid, pin)`** — one lock per installed cut, not one per object. A
+cut over ten thousand files takes one lock. Locks are visible to other
 sessions immediately, survive the transaction boundaries a cursor crosses,
 and are released by the server when the session ends, so a crashed backend
-leaves no hold behind and no reaper is needed. The lease row, if written, is
-observability: it names what is held and for how long, and it must never be
-read as the hold itself.
+leaves no hold behind and no reaper is needed.
+
+The key is a 64-bit hash of `table_uuid|pin`. Two distinct pins can collide;
+a collision only makes maintenance wait longer, never lets it delete a held
+object, so it is fail-safe and is recorded as an accepted risk. The object
+list is observability, never the lock key.
+
+The lease row, if written, is observability: it names what is held and for
+how long, and it must never be read as the hold itself.
 
 ## Hold and proof
 
 | Concern | Mechanism | Failure |
 |---|---|---|
-| Hold | Session advisory lock per object, acquired at cut install, released at `EndScan` | A lock conflict is `55P03` and is retried, never ignored |
+| Hold | Session advisory lock on `(table_uuid, pin)`, acquired at cut install, released at `EndScan` | A lock conflict is `55P03` and is retried, never ignored |
 | Proof | Provider precondition on the object's version at open | `retention_unproved` at install when the profile requires a version and none was supplied |
 | Loss | A positive observation of absence or version mismatch during a read | `retention_lost`, before any further row |
 
@@ -74,11 +81,18 @@ than run unprotected.
 
 ## Lifecycle
 
-Acquire every hold at cut install, after admission and scope preflight and
-before the first row. Release exactly the set acquired, at `EndScan` and on
-the executor error path. A rescan reuses the installed cut and acquires
-nothing new. The set is keyed per object, so two scans of one table never
-release each other's holds and never share a row by accident.
+Acquire the hold at cut install, after admission and scope preflight and
+before the first row. Release it in the scan's cleanup callback, which the
+executor runs on `EndScan` and on the error path, so a scan that fails
+before its first row still releases. Session locks are re-entrant within a
+session: two scans of one table each acquire once and release once, so their
+holds are balanced and neither releases the other's. A rescan reuses the
+installed cut and acquires nothing new.
+
+Maintenance takes the same key exclusively before removing any object of that
+pin, or reads `pg_locks` for a holder. A maintenance role needs `GRANT
+SELECT ON pg_locks` and nothing else, because the hold is a lock and not a
+table row.
 
 ## Acceptance
 
