@@ -8,9 +8,9 @@ mechanism of P0) is implemented, and its two settings are on by default
 (spec 23, slices 1 and 2; see §13). C5, the regression that P0 presumed, is
 closed as false: spec 21 §1 attributes the q35 amplification to plan
 placement. P0's fingerprint was receipted below 1.9K on later commits
-before the reuse existed (#141's rewrite, §10); whether the reuse itself
-moves q35 has not been measured (§13). Sections 0 to 12 are the record of
-2026-12-03 to 2026-12-06 and stand as written.
+before the reuse existed (#141's rewrite, §10); no measurement of whether
+the reuse itself moves q35 is recorded (§13). Sections 0 to 12 are the
+record of 2026-12-03 to 2026-12-06 and stand as written.
 
 ---
 
@@ -339,12 +339,13 @@ relative to `specs/lakehouse/`.
   no receipt of their own in the tree. The reference arm's range GET and
   range byte counts are entry 35's `auto_range_gets` and `auto_range_bytes`
   in `modules/fixtures/ds3-growth-arms-receipts.json`; the 111 HEADs of
-  that run are in `modules/fixtures/tpcds-hotspots/sweeps.csv`. The
-  amplification follows plan placement, not a lost reuse. There was no
-  in-statement reuse to lose: `StorageIo::open_inner` mints a fresh
-  `scope_id` on every open, as it has since #100 (2026-11-30) restored the
-  per-open scope that #55 (2026-11-22) introduced and #97 replaced for four
-  days; that block is the same in both lineages the handoff compared.
+  that run are the `ds3-auto` row for q35 in
+  `modules/fixtures/tpcds-hotspots/sweeps.csv`. The amplification follows
+  plan placement, not a lost reuse. There was no in-statement reuse to
+  lose: `StorageIo::open_inner` mints a fresh `scope_id` on every remote
+  open, as it has since #100 (2026-11-30) restored the per-open scope that
+  #55 (2026-11-22) introduced and #97 replaced for four days; that block
+  is the same in both lineages the handoff compared.
   Spec 23 §1 calls the per-open design deliberate, since it is how spec
   21's I1 is enforced. The control therefore contradicts §5's reading of
   the reference lineage, that it served re-scans from cache, and with it
@@ -366,16 +367,19 @@ relative to `specs/lakehouse/`.
   of its 1,057 requests with window growth on
   (`modules/fixtures/parquet-window-receipt.json`; local runtime, SF10).
 - **What is not measured.** q35 is receipted on later commits, with fewer
-  requests than the reference: 248 range GETs in the r3 and r4 rows of
-  `modules/fixtures/tpcds-join-cardinality/lan-sweep.json`
-  (`96335e9e7b0`, `38188a1718e`), which predate the reuse, and 253 in
-  #169's `modules/fixtures/parquet-group-policy-qualification.json`, which
-  predates the defaults and shows its HEADs. Those meet P0's fingerprint
-  (§8) by #141's rewrite (§10), not by reuse. No receipt of q35 on a commit
-  that carries the defaults is in the tree or on this pull request, and
-  spec 23 §9 records that a paired run of the defaults on the SF10 data
-  remains to be taken. Of P0's two success criteria, the unit test exists;
-  whether the reuse itself moves q35 has not been measured.
+  requests than the reference. Two LAN sweeps that predate the reuse each
+  measured 248 range GETs on q35: its sample in
+  `modules/fixtures/tpcds-join-cardinality/lan-sweep.json`, taken at r4
+  (`38188a1718e`), and the `lan-sweep-r3` row for q35 of
+  `modules/fixtures/tpcds-hotspots/sweeps.csv`, the r3 that receipt's
+  scope names (`96335e9e7b0`). #169's
+  `modules/fixtures/parquet-group-policy-qualification.json` predates the
+  defaults, shows its HEADs, and measured 253. Those meet P0's
+  fingerprint (§8) by #141's rewrite (§10), not by reuse. No receipt of
+  q35 on a commit that carries the defaults is in the tree or on this pull
+  request, and spec 23 §9 records that a paired run of the defaults on the
+  SF10 data remains to be taken. Of P0's two success criteria, the unit
+  test exists; whether the reuse itself moves q35 has not been measured.
 - **§9's questions.** Question 1 is answered by spec 21 §1 and spec 23 §1
   together: #128 dropped nothing; the per-open design predates it and is
   deliberate. Question 2: there are now tests for a file reopened inside
@@ -399,7 +403,9 @@ relative to `specs/lakehouse/`.
   `lakehouse.origin_stats()`. `lakehouse.read_profile_reset()`, the name
   §6 asks for, does not; the reset is the `true` argument of
   `lakehouse.read_profile(boolean)` (spec 21 §3), so §6's gap is one of
-  naming, not of behavior.
+  naming, not of behavior. Why §6's accumulators returned zero on that rig
+  is not recorded; spec 21 §3 has the setting off by default and asks for
+  one serial diagnostic backend.
 - **The open queue of §11.** Item 1: `modules/08d-join-cardinality.md`
   finds q33 and q85 already on the grouped `agg_pullup` path and asks for a
   measurement of the remaining CTE work before any matcher is extended; no
