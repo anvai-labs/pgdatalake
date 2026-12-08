@@ -445,10 +445,11 @@ static void
 lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 {
 	Relation	rel;
-	LakehouseOptions opts;
 	bool		managed;
 	bool		fixed;
 	char	   *relname;
+	char	   *cur_table = NULL;
+	char	   *cur_endpoint = NULL;
 	const char *bad = NULL;
 	const char *detail = NULL;
 	ListCell   *lc;
@@ -459,8 +460,12 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 	managed = lakehouse_ddl_is_managed(rel);
 	fixed = managed && lakehouse_ddl_layout_is_fixed(rel);
 	relname = managed ? pstrdup(RelationGetRelationName(rel)) : NULL;
-	if (managed)
-		(void) lakehouse_ddl_reloptions(rel, &opts);
+	if (fixed)
+	{
+		/* read while the relation is open: the stored text, unsplit */
+		cur_table = lakehouse_ddl_reloption_raw(rel, "table");
+		cur_endpoint = lakehouse_ddl_reloption_raw(rel, "endpoint");
+	}
 	lakehouse_ddl_close(rel);
 	if (!fixed)
 		return;
@@ -469,11 +474,12 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *options, bool reset)
 	{
 		DefElem    *def = lfirst_node(DefElem, lc);
 		const char *name = def->defname;
-		const char *value = def->arg ? strVal(def->arg) : NULL;
+		const char *value = (def->arg != NULL && IsA(def->arg, String))
+			? strVal(def->arg) : NULL;
 
 		if (strcmp(name, "table") == 0 || strcmp(name, "endpoint") == 0)
 		{
-			const char *current = (strcmp(name, "table") == 0) ? opts.table : opts.endpoint;
+			const char *current = (strcmp(name, "table") == 0) ? cur_table : cur_endpoint;
 
 			if (reset || value == NULL || current == NULL ||
 				strcmp(value, current) != 0)

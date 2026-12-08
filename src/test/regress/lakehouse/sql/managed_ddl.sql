@@ -242,6 +242,22 @@ ALTER TABLE ddl_t RESET (auto_publish);
 CREATE TABLE ddl_r (id int) USING lakehouse WITH (write_mode = 'staged');
 ALTER TABLE ddl_r SET (table = 'ns.ddl_r', endpoint = 'http://127.0.0.1:9');
 SELECT lakehouse.attach_table('ddl_r', 'ns.ddl_r', 'ddl_srv');
+-- A table whose identity is its reloptions: the same value, as stored, is
+-- no change (the comparison sees the stored text, not the namespace
+-- split); a dotless form of that value names another table and is a
+-- re-point; a value that is not a string is a change too (never a crash);
+-- a valueless SET is core's "name=true" and is refused as a change.
+CREATE TABLE ddl_k (id int) USING lakehouse
+    WITH (table = 'ns.ddl_k', endpoint = 'http://127.0.0.1:9', write_mode = 'staged');
+INSERT INTO ddl_k VALUES (1);
+ALTER TABLE ddl_k SET (table = 'ns.ddl_k');
+ALTER TABLE ddl_k SET (table = 'ddl_k');
+ALTER TABLE ddl_k SET (endpoint = 'http://127.0.0.1:9');
+ALTER TABLE ddl_k SET (endpoint = 'http://127.0.0.1:10');
+ALTER TABLE ddl_k SET (table = 42);
+ALTER TABLE ddl_k SET (table);
+ALTER TABLE ddl_t SET (table = 'ns.ddl_t');
+SELECT * FROM ddl_k;
 
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
@@ -249,6 +265,7 @@ DROP VIEW ddl_view;
 DROP SEQUENCE ddl_seq;
 DROP TABLE ddl_mp;
 DROP TABLE ddl_r;
+DROP TABLE ddl_k;
 DROP TABLE ddl_merge_c;
 DROP TABLE ddl_merge_p;
 DROP TABLE ddl_e;

@@ -243,9 +243,14 @@ the same database keeps its ordinary `ALTER TABLE`.
 layout.* `ALTER TABLE … SET (table = …)` or `SET (endpoint = …)` — and
 resetting either — is refused (`0A000`) once the table has an identity or
 any legacy segment, because reloptions win over the attach row and the next
-scan would project another table's files by these columns; a value the
-table already carries is no change, and a table without an identity may
-still take one. `write_mode` is deliberately not guarded: it is spec 15
+scan would project another table's files by these columns. The comparison
+sees the stored text — a dotted `table` is not namespace-split — so a
+value the table already carries as a reloption is no change and a dotless
+form of it is a re-point; a value that is not a string, or a valueless
+`SET (table)`, is a change (the first draft read a numeric value as a
+string and aborted the backend); a table whose identity is its attach row
+may not take a `table` reloption; a table without an identity may still
+take one. `write_mode` is deliberately not guarded: it is spec 15
 R2's designed switch of which rows a scan serves, and the publisher
 publishes staged rows whatever the table's mode. *A scan's formed tuple
 belongs to the slot.* `ATRewriteTable` runs the validation scan of `SET NOT
@@ -254,8 +259,9 @@ the per-tuple memory context, resetting it after every row; the managed
 scan used to form its heap tuple in `CurrentMemoryContext`, so the slot's
 tuple was freed under it and the second row died with `pfree called with
 invalid pointer`. `lakehouse_store_slot` forms the tuple in the slot's own
-context (`tts_mcxt`). Receipts: the regress block above, and
-`managed-analyze-check.py` validates a 100,000-row cow table (`SET NOT
+context (`tts_mcxt`). Receipts: the regress block above (reloption
+identity: same value, dotless form, non-string, valueless — each pinned),
+and `managed-analyze-check.py` validates a 100,000-row cow table (`SET NOT
 NULL`, a constraint every row satisfies, and one the last files break,
 refused by core).
 

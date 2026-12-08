@@ -1868,16 +1868,42 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
  * publication path owns its schema approval.
  */
 /*
- * The lakehouse reloptions a managed table carries, as the table states
- * them: the identity keys (`table`, `endpoint`) and the `write_mode`
- * reloption alone (the session GUC decides when it is unset).  Returns
- * whether the relation carries lakehouse reloptions at all.
+ * The value a relation's reloptions store for `key`, as text and unsplit
+ * (the way core stores and compares it: `table=ns.name` stays
+ * "ns.name"), or NULL when the key is not set.  decode_lakehouse_reloptions
+ * splits `table` into namespace and name; a comparison of what a SET
+ * carries against the stored value must see the stored text.
  */
-bool
-lakehouse_ddl_reloptions(Relation rel, LakehouseOptions *opts)
+char *
+lakehouse_ddl_reloption_raw(Relation rel, const char *key)
 {
-	memset(opts, 0, sizeof(*opts));
-	return decode_lakehouse_reloptions(rel, opts);
+	HeapTuple	tup;
+	Datum		datum;
+	bool		isnull;
+	char	   *result = NULL;
+
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(RelationGetRelid(rel)));
+	if (!HeapTupleIsValid(tup))
+		return NULL;
+	datum = SysCacheGetAttr(RELOID, tup, Anum_pg_class_reloptions, &isnull);
+	if (!isnull)
+	{
+		Datum	   *elems;
+		int			nelems;
+		Size		keylen = strlen(key);
+
+		deconstruct_array_builtin(DatumGetArrayTypeP(datum), TEXTOID, &elems, NULL, &nelems);
+		for (int i = 0; i < nelems && result == NULL; i++)
+		{
+			char	   *elem = TextDatumGetCString(elems[i]);
+
+			if (strncmp(elem, key, keylen) == 0 && elem[keylen] == '=')
+				result = pstrdup(elem + keylen + 1);
+			pfree(elem);
+		}
+	}
+	ReleaseSysCache(tup);
+	return result;
 }
 
 bool

@@ -181,7 +181,7 @@ extern LakehouseWriteEntry *lakehouse_find_write_entry(Oid relid);
 extern bool lakehouse_has_unpublished_staged_rows(Relation rel);
 extern bool lakehouse_ddl_layout_is_fixed(Relation rel);
 extern bool lakehouse_has_pending_v3_tombstone(Relation rel);
-extern bool lakehouse_ddl_reloptions(Relation rel, LakehouseOptions *opts);
+extern char *lakehouse_ddl_reloption_raw(Relation rel, const char *key);
 
 /* write modes: the write_mode reloption and the lakehouse.write_mode GUC */
 #define LAKEHOUSE_WRITE_MODE_COW		1
