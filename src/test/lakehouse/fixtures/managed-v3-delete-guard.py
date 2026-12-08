@@ -150,6 +150,12 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         old("SAVEPOINT stale_delete")
         old(delete, "40001")
         old("ROLLBACK TO stale_delete")
+        # The access method names the pending tombstone itself: a REPEATABLE
+        # READ snapshot that predates the first delete's commit would otherwise
+        # surface the ledger insert as core's concurrent-update serialization
+        # error.
+        message = old("SELECT :'LAST_ERROR_MESSAGE'")
+        assert message == ["managed v3 DELETE already has a pending tombstone"], message
         assert old(row_query) == base
         old("COMMIT")
         assert old(row_query) == deleted

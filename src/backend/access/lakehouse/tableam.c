@@ -5307,6 +5307,23 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 					 errmsg("managed v3 DELETE requires an empty append ledger")));
 
+		/*
+		 * A tombstone committed by another transaction is invisible to a
+		 * REPEATABLE READ transaction's snapshot.  This read-only probe runs
+		 * under the latest one, like the append-ledger probe, so the refusal
+		 * is this access method's own rather than the serializer's on the
+		 * insert below.
+		 */
+		ret = SPI_execute_with_args("SELECT 1 FROM lakehouse.managed_v3_tombstones"
+									" WHERE relid OPERATOR(pg_catalog.=) $1",
+									1, types, args, NULL, true, 1);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "could not check the managed v3 tombstone ledger");
+		if (SPI_processed != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("managed v3 DELETE already has a pending tombstone")));
+
 		ret = SPI_execute_with_args("INSERT INTO lakehouse.managed_v3_tombstones"
 									" (relid, binding_id, authority_id, table_uuid, parent_snapshot_id,"
 									" data_file, data_sequence_number, row_position)"
