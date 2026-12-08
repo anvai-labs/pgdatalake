@@ -427,6 +427,20 @@ impl CatalogClient {
             .map_err(|e| crate::storage::StorageError::Config(e.to_string()))
     }
 
+    /// Spec 15 §4.3.2 (#201): is this table a certified publication target
+    /// (a snapshot on `main`'s ancestry stamped by the bound transport)?
+    pub fn certified_transport_target(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let md = self.resolve_metadata(st, namespace, table)?;
+        Ok(crate::catalog::publication::certified_transport_carrier(
+            &md,
+        ))
+    }
+
     /// One table load with the metadata.json fallback, as the commit's own
     /// closure resolves it.
     fn resolve_metadata(
@@ -439,6 +453,7 @@ impl CatalogClient {
         let map = |e: RestError| match e {
             RestError::Conflict(m) => crate::storage::StorageError::Conflict(m),
             RestError::CommitStateUnknown(m) => crate::storage::StorageError::CommitStateUnknown(m),
+            RestError::CertifiedTarget(m) => crate::storage::StorageError::CertifiedTarget(m),
             other => crate::storage::StorageError::Config(other.to_string()),
         };
         let lt = self.rest.load_table(namespace, table).map_err(map)?;
@@ -508,6 +523,19 @@ impl CatalogClient {
                     // rule-1 lookup and this load without any Conflict; the
                     // base check is what finds it.
                     if let Some(marker) = marker {
+                        // spec 15 §4.3.2: the certified-target refusal on
+                        // the SAME fresh base — a bound publish can land
+                        // between the publisher's own check and this
+                        // commit's Conflict replan, and the replan must not
+                        // commit a legacy carrier above it
+                        if crate::catalog::publication::certified_transport_carrier(md) {
+                            return Err(RestError::CertifiedTarget(
+                                "a snapshot stamped by the bound transport is on main; \
+                                 a legacy publish here would stop every certified read \
+                                 of the table at the last certified pin below it"
+                                    .into(),
+                            ));
+                        }
                         crate::catalog::publication::check_marker_on_base(md, marker)?;
                     }
                     let base_seq = md.last_sequence_number;
@@ -644,6 +672,7 @@ impl CatalogClient {
                 return Err(match e {
                     RestError::Conflict(m) => StorageError::Conflict(m),
                     RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
+                    RestError::CertifiedTarget(m) => StorageError::CertifiedTarget(m),
                     other => StorageError::Config(other.to_string()),
                 });
             }
@@ -1654,6 +1683,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, AppendOutcome::Overlap(43));
+        assert!(!server_handle.join().unwrap());
+    }
+
+    /// Spec 15 §4.3.2: a bound-transport carrier on the freshly loaded
+    /// base refuses the marked commit — the per-attempt half of the refusal,
+    /// which closes the Conflict-replan window — and no POST is made.
+    #[test]
+    fn marked_append_refuses_a_certified_target_on_its_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let marker = crate::catalog::publication::LegacyMarker::from_digest(
+            [9; 32],
+            vec![1, 2],
+            "ledger-a".into(),
+        );
+        // stamped the way the bound transport stamps: both digest keys, no
+        // ledger id — NOT a legacy carrier, whatever ids it lists
+        let md_loc = marker_metadata_file(
+            dir.path(),
+            &location,
+            &serde_json::json!({
+                "operation": "append",
+                "pgdatalake.operation-id": uuid::Uuid::from_u128(77).to_string(),
+                "pgdatalake.input-sha256": crate::catalog::publication::hex_digest([1; 32]),
+            }),
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let server_handle = serve_marker_base(server, md_loc);
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let outcome = client.commit_append_marked(
+            &st,
+            &["analytics"],
+            "events",
+            &[],
+            &[],
+            MarkedCommit {
+                retries: 2,
+                marker: Some(&marker),
+            },
+        );
+        let message = outcome
+            .expect_err("a certified target on the base must refuse the commit")
+            .to_string();
+        assert!(
+            message.contains("the table carries certified publications"),
+            "{message}"
+        );
         assert!(!server_handle.join().unwrap());
     }
 

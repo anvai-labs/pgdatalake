@@ -40,7 +40,9 @@ table after each recovery:
                           for the transaction's own commit. I. a database at
                           extension 1.31 publishes the pre-protocol way under
                           the server log naming the fix; the update to 1.32
-                          brings the marker.
+                          brings the marker. J. a table carrying a snapshot
+                          stamped by the bound transport -> the legacy
+                          publish is refused (0A000) before emitting.
 
 Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
@@ -647,6 +649,66 @@ COMMIT;""")
         results.append("I: extension below 1.32 -> the pre-protocol publish, the server log naming the fix; after ALTER EXTENSION UPDATE the carrier carries the ledger identity")
     finally:
         psql(f"DROP DATABASE IF EXISTS {db_i};", check=False)
+        drop_remote_table(prefix, ns)
+
+    # ------------------------------------------------------------ J
+    # spec 15 §4.3.2 (#201): a table a certified transport writes to is not a
+    # legacy target. One legacy publish lands (a legacy carrier is no
+    # certified stamp); then a snapshot stamped the way the bound transport
+    # stamps one (both digest keys, no ledger id, no new manifests) lands on
+    # main -- and the next legacy publish is refused (0A000) before anything
+    # is emitted, the ledger untouched. A legacy carrier beside certified ones
+    # would stop every certified read of the table at the last certified pin.
+    ns = "lpmj_" + uuid.uuid4().hex[:10]
+    table = f"{ns}.events"
+    create_remote_table(prefix, ns)
+    try:
+        setup(ns, CATALOG[1], table)
+        stage(ns, [(1, "one")])
+        published, snap_j1, outcome = publish_table_receipt(f"{ns}_t")
+        assert (published, outcome) == ("1", "published"), (published, snap_j1, outcome)
+        md = remote_table(prefix, ns, "events")["metadata"]
+        head = md["snapshots"][0]
+        assert head["snapshot-id"] == int(snap_j1)
+        assert "pgdatalake.ledger-id" in head["summary"], head["summary"]
+        certified = int(snap_j1) + 1000000
+        conn = http.client.HTTPConnection(*CATALOG, timeout=20)
+        conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events",
+                     json.dumps({"requirements": [
+                         {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": int(snap_j1)}],
+                         "updates": [
+                             {"action": "add-snapshot", "snapshot": {
+                                 "snapshot-id": certified,
+                                 "parent-snapshot-id": int(snap_j1),
+                                 "timestamp-ms": head["timestamp-ms"] + 1000,
+                                 "sequence-number": md["last-sequence-number"] + 1,
+                                 "manifest-list": head["manifest-list"],
+                                 "summary": {"operation": "append",
+                                             "pgdatalake.operation-id": str(uuid.uuid4()),
+                                             "pgdatalake.input-sha256": "ab" * 32}}},
+                             {"action": "set-snapshot-ref", "ref-name": "main",
+                              "snapshot-id": certified, "type": "branch"}]}),
+                     {"Content-Type": "application/json"})
+        reply = conn.getresponse()
+        status, body = reply.status, reply.read()
+        conn.close()
+        assert 200 <= status < 300, (status, body)
+        md = remote_table(prefix, ns, "events")["metadata"]
+        assert md["refs"]["main"]["snapshot-id"] == certified, md.get("refs")
+        stage(ns, [(2, "two")])
+        led = ledger(ns)
+        assert len(led) == 2 and led[1].endswith(":false:-"), led
+        assert publish_expecting_unknown(f"{ns}_t") == "0A000"
+        assert ledger(ns) == led, "a refused publish must leave the ledger untouched"
+        snaps = remote_table(prefix, ns, "events")["metadata"]["snapshots"]
+        assert sorted(s["snapshot-id"] for s in snaps) == sorted([int(snap_j1), certified]), snaps
+        # read-your-writes: row 2 is still an unpublished staged row, visible
+        # locally and nowhere else
+        rows = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip()
+        assert rows == "1,2", rows
+        results.append("J: a certified publication target -> the legacy publish is refused (0A000) before emitting, ledger untouched")
+    finally:
+        drop_local(ns)
         drop_remote_table(prefix, ns)
 
     for line in results:

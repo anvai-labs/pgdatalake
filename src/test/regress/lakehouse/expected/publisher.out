@@ -99,3 +99,87 @@ SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass) AS reset_unsets;
 CREATE TABLE pub_scope_heap2 (id bigint) WITH (auto_publish = 'on');
 ERROR:  unrecognized parameter "auto_publish"
 DROP TABLE pub_scope_in, pub_scope_out;
+-- Legacy segments beside bound capture (spec 15 §4.3.2, extension 1.33): the
+-- worker's discovery never selects a capture-bound relation -- its legacy
+-- rows can never publish (publish_staged refuses the relation) -- and an
+-- operator tool drops the stranded rows. legacy_publish_pending() IS the
+-- discovery predicate for one table, so this pins the exclusion without a
+-- worker cycle.
+CREATE FOREIGN DATA WRAPPER pub_legacy_wrapper HANDLER lakehouse.lakehouse_fdw_handler;
+CREATE SERVER pub_legacy_srv FOREIGN DATA WRAPPER pub_legacy_wrapper
+    OPTIONS (endpoint 'http://127.0.0.1:1/catalog', warehouse 'smoke',
+             s3_endpoint 'http://127.0.0.1:1');
+CREATE USER MAPPING FOR CURRENT_USER SERVER pub_legacy_srv
+    OPTIONS (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+CREATE TABLE pub_legacy_free (id bigint) USING lakehouse WITH (auto_publish = 'on');
+CREATE TABLE pub_legacy_bound (id bigint) USING lakehouse WITH (auto_publish = 'on');
+SELECT lakehouse.attach_table('pub_legacy_free'::regclass, 'analytics.pub_legacy_free', 'pub_legacy_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+SELECT lakehouse.attach_table('pub_legacy_bound'::regclass, 'analytics.pub_legacy_bound', 'pub_legacy_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+SET lakehouse.write_mode = 'staged';
+INSERT INTO pub_legacy_free VALUES (1);
+INSERT INTO pub_legacy_bound VALUES (1);
+SELECT lakehouse.legacy_publish_pending('pub_legacy_free'::regclass) AS free_pending,
+       lakehouse.legacy_publish_pending(NULL::regclass) AS null_target;
+ free_pending | null_target 
+--------------+-------------
+ t            | f
+(1 row)
+
+-- under bound capture (a managed_capture_state row): skipped by discovery,
+-- refused by the manual path (a synthetic state row has no active binding,
+-- so the refusal names that; a live binding refuses with 0A000)
+INSERT INTO lakehouse.managed_capture_state (relid) VALUES ('pub_legacy_bound'::regclass);
+SELECT lakehouse.legacy_publish_pending('pub_legacy_bound'::regclass) AS bound_skipped;
+ bound_skipped 
+---------------
+ f
+(1 row)
+
+SELECT lakehouse.publish_staged('pub_legacy_bound');
+ERROR:  managed capture binding is inactive
+-- the operator tool: only on a bound relation; deletes the stranded rows
+SELECT lakehouse.ledger_drop_legacy_segments('pub_legacy_free'::regclass);
+ERROR:  lakehouse.ledger_drop_legacy_segments: public.pub_legacy_free is not under bound capture; its legacy segments publish with lakehouse.publish_staged
+CONTEXT:  PL/pgSQL function lakehouse.ledger_drop_legacy_segments(regclass) line 13 at RAISE
+SELECT lakehouse.ledger_drop_legacy_segments(NULL::regclass);
+ERROR:  lakehouse.ledger_drop_legacy_segments requires a relation
+CONTEXT:  PL/pgSQL function lakehouse.ledger_drop_legacy_segments(regclass) line 8 at RAISE
+SET client_min_messages = warning;
+SELECT lakehouse.ledger_drop_legacy_segments('pub_legacy_bound'::regclass) AS dropped;
+ dropped 
+---------
+       1
+(1 row)
+
+RESET client_min_messages;
+SELECT count(*) = 0 AS none_left FROM lakehouse.lakehouse_delta_segments
+    WHERE relid = 'pub_legacy_bound'::regclass;
+ none_left 
+-----------
+ t
+(1 row)
+
+SELECT lakehouse.legacy_publish_pending('pub_legacy_bound'::regclass) AS nothing_pending;
+ nothing_pending 
+-----------------
+ f
+(1 row)
+
+DELETE FROM lakehouse.managed_capture_state WHERE relid = 'pub_legacy_bound'::regclass;
+DELETE FROM lakehouse.lakehouse_delta_segments
+    WHERE relid IN ('pub_legacy_free'::regclass, 'pub_legacy_bound'::regclass);
+DROP TABLE pub_legacy_free, pub_legacy_bound;
+-- the mapping goes first so the cascade notice carries no user name
+DROP USER MAPPING FOR CURRENT_USER SERVER pub_legacy_srv;
+DROP FOREIGN DATA WRAPPER pub_legacy_wrapper CASCADE;
+NOTICE:  drop cascades to server pub_legacy_srv

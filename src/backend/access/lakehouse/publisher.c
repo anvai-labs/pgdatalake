@@ -9,6 +9,7 @@
 
 #include "access/xact.h"
 #include "access/table.h"
+#include "catalog/namespace.h"
 #include "commands/defrem.h"
 #include "fmgr.h"
 #include "miscadmin.h"
@@ -47,6 +48,39 @@ legacy_segment_filter(void)
 	has_binding = get_attnum(RelationGetRelid(segments), "authority_id") != InvalidAttrNumber;
 	table_close(segments, NoLock);
 	return has_binding ? " AND authority_id IS NULL" : "";
+}
+
+/*
+ * "AND NOT EXISTS (a capture-binding state row for the same relation)":
+ * a relation under bound capture has a row in
+ * lakehouse.managed_capture_state (tableam.c: lookup_capture_binding); the
+ * table arrived in 1.7, so before it there is nothing to exclude (spec 15
+ * §4.3.2, #201). `alias` names the ledger rows in the caller's FROM clause.
+ */
+static const char *
+bound_capture_exclusion(const char *alias)
+{
+	Oid			state;
+
+	state = RangeVarGetRelid(makeRangeVar("lakehouse", "managed_capture_state", -1),
+							 AccessShareLock, true);
+	if (!OidIsValid(state))
+		return "";
+	return psprintf(" AND NOT EXISTS (SELECT 1 FROM lakehouse.managed_capture_state s"
+					" WHERE s.relid OPERATOR(pg_catalog.=) %s.relid)", alias);
+}
+
+/*
+ * The discovery query's filter: the legacy segments of relations that are
+ * NOT under bound capture (spec 15 §4.3.2, #201). A restored legacy row on a
+ * capture-bound relation can never publish -- publish_staged refuses the
+ * relation (0A000) -- so selecting it only logged a failure every cycle.
+ */
+static const char *
+legacy_discovery_filter(void)
+{
+	return psprintf("%s%s", legacy_segment_filter(),
+					bound_capture_exclusion("lakehouse.lakehouse_delta_segments"));
 }
 
 void
@@ -181,7 +215,8 @@ lakehouse_publisher_main(Datum main_arg)
 		{
 			ret = SPI_execute(psprintf("SELECT DISTINCT relid FROM"
 									   " lakehouse.lakehouse_delta_segments"
-									   " WHERE NOT published%s", legacy_segment_filter()), true, 0);
+									   " WHERE NOT published%s",
+									   legacy_discovery_filter()), true, 0);
 			if (ret == SPI_OK_SELECT && SPI_processed > 0)
 			{
 				/*
@@ -480,6 +515,32 @@ ledger_identity(bool *marked)
 	return TextDatumGetCString(id);
 }
 
+/*
+ * spec 15 §4.3.2 (#201): a certified publication target is not a legacy one.
+ * The certified walk needs contiguity, so a legacy carrier beside certified
+ * ones stops every certified read of the table at the last certified pin
+ * below it, for good, and nothing re-anchors past it. Raised before anything
+ * is emitted, and again (as a dedicated commit failure) when the base an
+ * attempt just loaded carries a bound-transport snapshot that landed after
+ * the first check.
+ */
+static void
+refuse_certified_target(Relation rel)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: legacy publish refused for \"%s\":"
+					" its remote table carries certified publications",
+					RelationGetRelationName(rel)),
+			 errdetail("A snapshot on the table's main was published"
+					   " by the bound transport; a legacy carrier beside"
+					   " certified ones stops every certified read of the"
+					   " table at the last certified pin below it, and"
+					   " nothing re-anchors past it."),
+			 errhint("Publish these rows through a capture-bound relation,"
+					 " or copy them to a table of their own.")));
+}
+
 static void
 publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
 {
@@ -555,6 +616,29 @@ restart:
 			}
 			if (entry->ws == NULL)
 				open_write_session(entry, RelationGetDescr(rel));
+
+			/*
+			 * spec 15 §4.3.2 (#201): a table a certified transport writes to
+			 * is not a legacy target. The certified walk needs contiguity, so
+			 * a legacy carrier beside certified ones stops every certified
+			 * read of the table at the last certified pin below it, for good,
+			 * and nothing re-anchors past it: refuse before anything is
+			 * emitted.
+			 */
+			switch (pg_datalake_write_certified_target(entry->ws, errbuf,
+													   sizeof(errbuf)))
+			{
+				case 0:
+					break;
+				case 1:
+					refuse_certified_target(rel);
+					break;
+				default:
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: publisher could not check the target"
+									" table for certified publications: %s", errbuf)));
+			}
 			ledger_id = ledger_identity(&marked);
 			if (marked && !pg_datalake_write_set_ledger(entry->ws, ledger_id,
 														errbuf,
@@ -813,6 +897,14 @@ restart:
 								do_restart = true;
 								break;
 							}
+
+							/*
+							 * §4.3.2, the per-attempt half: a bound publish
+							 * landed after the check above; the base this
+							 * attempt loaded carries its stamp
+							 */
+							if (failure == PgDatalakeCommitFailure_CertifiedTarget)
+								refuse_certified_target(rel);
 							if (failure != PgDatalakeCommitFailure_AlreadyCommitted)
 								ereport(ERROR,
 										(errcode(lakehouse_commit_errcode(entry)),
@@ -920,6 +1012,45 @@ pg_lakehouse_table_auto_publish(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0))
 		PG_RETURN_BOOL(false);
 	PG_RETURN_BOOL(lakehouse_publisher_scoped(PG_GETARG_OID(0)));
+}
+
+/*
+ * lakehouse.legacy_publish_pending(target regclass): true when the publisher
+ * worker's discovery would select the table (spec 15 §4.3.2, #201) -- it has
+ * unpublished legacy rows, it is not under bound capture, and it opted in
+ * with WITH (auto_publish = on). The worker's own predicate, so a test can
+ * pin the exclusion of bound relations without a worker cycle. NULL or a
+ * relid without a lakehouse relation in this database reads false.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_legacy_publish_pending);
+Datum
+pg_lakehouse_legacy_publish_pending(PG_FUNCTION_ARGS)
+{
+	Oid			relid;
+	int			ret;
+	bool		isnull;
+	bool		pending;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_BOOL(false);
+	relid = PG_GETARG_OID(0);
+	if (!lakehouse_publisher_scoped(relid))
+		PG_RETURN_BOOL(false);
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	ret = SPI_execute(psprintf("SELECT EXISTS (SELECT 1 FROM"
+							   " lakehouse.lakehouse_delta_segments d"
+							   " WHERE d.relid OPERATOR(pg_catalog.=) %u AND NOT d.published%s%s)",
+							   (unsigned) relid, legacy_segment_filter(),
+							   bound_capture_exclusion("d")),
+					  true, 1);
+	if (ret != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "lakehouse: legacy publish pending could not read the ledger");
+	pending = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+										 SPI_tuptable->tupdesc, 1, &isnull));
+	PopActiveSnapshot();
+	SPI_finish();
+	PG_RETURN_BOOL(pending);
 }
 
 PG_FUNCTION_INFO_V1(pg_lakehouse_publish_table);

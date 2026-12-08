@@ -472,6 +472,25 @@ pub(crate) fn carrier_of(snapshot: &crate::catalog::metadata::Snapshot, ledger_i
         .is_some_and(|l| l == ledger_id)
 }
 
+/// Spec 15 §4.3.2 (#201): does `main`'s ancestry carry a snapshot the
+/// BOUND transport published -- `pgdatalake.operation-id` with
+/// `pgdatalake.input-sha256` and no `pgdatalake.ledger-id` (the legacy
+/// marker's own key, §4.3.1)? A table a certified transport writes to is not
+/// a legacy target: the certified walk requires contiguity, so a legacy
+/// carrier beside certified ones stops every certified read of the table at
+/// the last certified pin below it, for good -- the enrollment contract
+/// failing closed -- and nothing re-anchors past it. The legacy publisher
+/// refuses such a table before emitting anything.
+#[must_use]
+pub(crate) fn certified_transport_carrier(md: &crate::catalog::metadata::TableMetadata) -> bool {
+    main_ancestry(md).into_iter().any(|snapshot| {
+        let summary = &snapshot.summary;
+        summary.contains_key(OPERATION_ID_KEY)
+            && summary.contains_key(INPUT_DIGEST_KEY)
+            && !summary.contains_key(LEDGER_ID_KEY)
+    })
+}
+
 /// Spec 15 §4.3.1 rule 1: every requested segment already carried by a
 /// snapshot in `main`'s ancestry, mapped to the OLDEST carrier (the first
 /// publisher of that segment).
@@ -644,6 +663,49 @@ mod legacy_marker_tests {
         );
         assert!(verify_marker(&md3, &missing).is_err());
         assert!(published_segments(&md3, &[5, 6], "L").is_empty());
+    }
+
+    /// Spec 15 §4.3.2: only a snapshot stamped by the BOUND transport (both
+    /// digest keys, no ledger key) makes the table a certified target; the
+    /// legacy protocol's own carriers and unmarked snapshots do not.
+    #[test]
+    fn only_a_bound_transport_carrier_is_a_certified_target() {
+        let mut md = metadata();
+        assert!(
+            !super::certified_transport_carrier(&md),
+            "legacy carriers only"
+        );
+        let digest = crate::catalog::publication::hex_digest([1; 32]);
+        // snapshot 43 loses its ledger key (an unmarked snapshot, as another
+        // engine or direct mode would leave), then gains the bound stamps
+        md.snapshots[1].summary.remove(super::LEDGER_ID_KEY);
+        assert!(!super::certified_transport_carrier(&md), "unmarked");
+        md.snapshots[1].summary.insert(
+            super::OPERATION_ID_KEY.into(),
+            uuid::Uuid::from_u128(77).to_string(),
+        );
+        md.snapshots[1]
+            .summary
+            .insert(super::INPUT_DIGEST_KEY.into(), digest);
+        assert!(
+            super::certified_transport_carrier(&md),
+            "a snapshot with both digest keys and no ledger key"
+        );
+        // stamping the ledger key on it turns it into a legacy carrier
+        md.snapshots[1]
+            .summary
+            .insert(super::LEDGER_ID_KEY.into(), "L".into());
+        assert!(
+            !super::certified_transport_carrier(&md),
+            "all four keys: a legacy carrier"
+        );
+        // operation id alone is not a bound stamp either
+        md.snapshots[1].summary.remove(super::INPUT_DIGEST_KEY);
+        md.snapshots[1].summary.remove(super::LEDGER_ID_KEY);
+        assert!(
+            !super::certified_transport_carrier(&md),
+            "operation id without the digest"
+        );
     }
 
     /// The operation id is the digest's first 16 bytes in UUID form, the
