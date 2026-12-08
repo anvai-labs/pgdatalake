@@ -8,9 +8,9 @@ mechanism of P0) is implemented, and its two settings are on by default
 (spec 23, slices 1 and 2; see §13). C5, the regression that P0 presumed, is
 closed as false: spec 21 §1 attributes the q35 amplification to plan
 placement. P0's fingerprint was receipted below 1.9K on later commits
-before the reuse existed (#141's rewrite, §10); whether the reuse itself
-moves q35 has not been measured (§13). Sections 0 to 12 are the record of
-2026-12-03 to 2026-12-06 and stand as written.
+before the reuse existed (#141's rewrite, §10); no measurement of whether
+the reuse itself moves q35 is recorded (§13). Sections 0 to 12 are the
+record of 2026-12-03 to 2026-12-06 and stand as written.
 
 ---
 
@@ -326,8 +326,9 @@ clean rerun.
 What has landed since reconciliation #3, and what the tree holds, against
 this handoff's claims and lanes. Each statement is read from the tree at
 `6421a080c7`, from the history behind it, or is the absence of a record in
-it or on this pull request; nothing here was measured on a rig. Paths are
-relative to `specs/lakehouse/`.
+it or on #139. The clauses that point at the note of 2026-12-07, and that
+note itself, are read at `9bedccb757`. Nothing here was measured on a rig.
+Paths are relative to `specs/lakehouse/`.
 
 - **C5 is closed as false.** No record of the §5 ladder being run as a
   bisect is in the tree: a control answered what its first step asked.
@@ -339,12 +340,13 @@ relative to `specs/lakehouse/`.
   no receipt of their own in the tree. The reference arm's range GET and
   range byte counts are entry 35's `auto_range_gets` and `auto_range_bytes`
   in `modules/fixtures/ds3-growth-arms-receipts.json`; the 111 HEADs of
-  that run are in `modules/fixtures/tpcds-hotspots/sweeps.csv`. The
-  amplification follows plan placement, not a lost reuse. There was no
-  in-statement reuse to lose: `StorageIo::open_inner` mints a fresh
-  `scope_id` on every open, as it has since #100 (2026-11-30) restored the
-  per-open scope that #55 (2026-11-22) introduced and #97 replaced for four
-  days; that block is the same in both lineages the handoff compared.
+  that run are the `ds3-auto` row for q35 in
+  `modules/fixtures/tpcds-hotspots/sweeps.csv`. The amplification follows
+  plan placement, not a lost reuse. There was no in-statement reuse to
+  lose: `StorageIo::open_inner` mints a fresh `scope_id` on every remote
+  open, as it has since #100 (2026-11-30) restored the per-open scope that
+  #55 (2026-11-22) introduced and #97 replaced for four days; that block
+  is the same in both lineages the handoff compared.
   Spec 23 §1 calls the per-open design deliberate, since it is how spec
   21's I1 is enforced. The control therefore contradicts §5's reading of
   the reference lineage, that it served re-scans from cache, and with it
@@ -366,16 +368,21 @@ relative to `specs/lakehouse/`.
   of its 1,057 requests with window growth on
   (`modules/fixtures/parquet-window-receipt.json`; local runtime, SF10).
 - **What is not measured.** q35 is receipted on later commits, with fewer
-  requests than the reference: 248 range GETs in the r3 and r4 rows of
-  `modules/fixtures/tpcds-join-cardinality/lan-sweep.json`
-  (`96335e9e7b0`, `38188a1718e`), which predate the reuse, and 253 in
-  #169's `modules/fixtures/parquet-group-policy-qualification.json`, which
-  predates the defaults and shows its HEADs. Those meet P0's fingerprint
-  (§8) by #141's rewrite (§10), not by reuse. No receipt of q35 on a commit
-  that carries the defaults is in the tree or on this pull request, and
-  spec 23 §9 records that a paired run of the defaults on the SF10 data
-  remains to be taken. Of P0's two success criteria, the unit test exists;
-  whether the reuse itself moves q35 has not been measured.
+  requests than the reference. Two LAN sweeps that predate the reuse each
+  measured 248 range GETs on q35: its sample in
+  `modules/fixtures/tpcds-join-cardinality/lan-sweep.json`, taken at r4
+  (`38188a1718e`), and the `lan-sweep-r3` row for q35 of
+  `modules/fixtures/tpcds-hotspots/sweeps.csv`, the r3 that receipt's
+  scope names (`96335e9e7b0`). #169's
+  `modules/fixtures/parquet-group-policy-qualification.json` predates the
+  defaults, shows its HEADs, and measured 253. Those meet P0's
+  fingerprint (§8) by #141's rewrite (§10), not by reuse. No receipt of
+  q35 on a commit that carries the defaults was in the tree at
+  `6421a080c7` or on #139. One landed with #208 since; the note of
+  2026-12-07 below says what it holds and what it does not. Spec 23 §9
+  records that a paired run of the defaults on the SF10 data remains to be
+  taken. Of P0's two success criteria, the unit test exists; whether the
+  reuse itself moves q35 has not been measured.
 - **§9's questions.** Question 1 is answered by spec 21 §1 and spec 23 §1
   together: #128 dropped nothing; the per-open design predates it and is
   deliberate. Question 2: there are now tests for a file reopened inside
@@ -393,17 +400,44 @@ relative to `specs/lakehouse/`.
   `parquet-gap-default.json`, `parquet-prefetch-default.json`,
   `parquet-group-policy-qualification.json` and
   `parquet-group-policy-sf10.json`. No receipt of a paired on/off
-  evaluation of `parallel_small_ranges` is in the tree.
+  evaluation of `parallel_small_ranges` was in the tree at `6421a080c7`.
+  #208 landed one since; the note of 2026-12-07 below says what it covers.
 - **P3 (resilience and doctrine).** `lakehouse.request_stats()` and
   `lakehouse.request_stats_reset()` exist (#173), beside
   `lakehouse.origin_stats()`. `lakehouse.read_profile_reset()`, the name
   §6 asks for, does not; the reset is the `true` argument of
   `lakehouse.read_profile(boolean)` (spec 21 §3), so §6's gap is one of
-  naming, not of behavior.
+  naming, not of behavior. Why §6's accumulators returned zero on that rig
+  is not recorded; spec 21 §3 has the setting off by default and asks for
+  one serial diagnostic backend.
 - **The open queue of §11.** Item 1: `modules/08d-join-cardinality.md`
   finds q33 and q85 already on the grouped `agg_pullup` path and asks for a
   measurement of the remaining CTE work before any matcher is extended; no
   extension is recorded. That supersedes §10's "remaining" for the CTE
-  variant. Item 3 is the receipt named under P2, of which none is in the
-  tree. Item 4: closed, above. Items 2, 5 and 6: this reconciliation does
-  not record their status.
+  variant. Item 3 is the receipt named under P2: none was in the tree at
+  `6421a080c7`, and the note of 2026-12-07 below records the one #208
+  landed. Item 4: closed, above. Items 2, 5 and 6: this reconciliation
+  does not record their status.
+
+**Note of 2026-12-07 (tree `9bedccb757`).** #208 landed on 2026-12-07,
+after this reconciliation was read and before #139 merged:
+`modules/fixtures/flag-matrix-receipts.json`, local runtime class: ten
+cells, 102 queries with one sample each per cell, serial with one worker,
+on binary `f0b51671b8b` (#197), which carries both reuse defaults. The
+cells are named for the settings they vary, window growth of `off`, `auto`
+or `budgeted`, alone or with `transport_pool` and
+`parallel_small_ranges`, each or both; the file records no setting per
+cell. It holds a row for q35 in every cell: 128 range GETs in six cells
+and 444 in the four whose names begin with `off`, with 9 whole GETs and
+no HEAD in any. By their names and #208's description no cell varies a
+reuse setting, so this is not the paired run of the defaults that spec
+23 §9 names, and it does not say what the reuse itself moves. By their
+names, `par` against `auto` and `offpar` against `off` are a paired on/off
+of `parallel_small_ranges`, the receipt open-queue item 3 asks for; under
+`budgeted` only the cell with both flags exists. Spec 21 §3, under
+"Demand-grown window candidate", records both flags inert there and keeps
+them default-off pending parallel-scan qualification. The receipt
+supports that for request counts; its wall times under `off` growth differ
+by 6 to 8% between the flag's off and on cells, which one sample per cell
+cannot settle. Qualification under parallel scans is still pending in
+spec 21 §3.
