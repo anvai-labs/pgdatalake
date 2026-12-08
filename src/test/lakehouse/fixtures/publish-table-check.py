@@ -36,7 +36,7 @@ def main():
                 -- to the chain top (publish_table stamps the ledger identity,
                 -- whose table 1.32 adds)
                 CREATE EXTENSION lakehouse VERSION '1.6';
-                ALTER EXTENSION lakehouse UPDATE TO '1.33';
+                ALTER EXTENSION lakehouse UPDATE TO '1.35';
                 CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
                 CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
                     (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
