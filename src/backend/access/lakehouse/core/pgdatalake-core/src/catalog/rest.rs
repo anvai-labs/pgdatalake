@@ -294,6 +294,10 @@ pub enum RestError {
     /// loadTable; everything else aborts the transaction.
     Conflict(String),
     CommitStateUnknown(String),
+    /// Spec 15 §4.3.2: the freshly loaded base carries a snapshot stamped by
+    /// the bound transport; a legacy carrier above it is refused (see
+    /// `StorageError::CertifiedTarget`).
+    CertifiedTarget(String),
     Decode(String),
     /// Spec 15 §4.3.1 rule 3: the freshly loaded base already carries this
     /// operation (both marker keys) as `snapshot_id` — an earlier attempt of
@@ -328,6 +332,9 @@ impl std::fmt::Display for RestError {
                 write!(f, "REST catalog commit conflict (stale base): {m}")
             }
             RestError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
+            RestError::CertifiedTarget(m) => {
+                write!(f, "the table carries certified publications: {m}")
+            }
             RestError::Decode(m) => write!(f, "REST catalog decode error: {m}"),
         }
     }

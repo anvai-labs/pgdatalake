@@ -1682,6 +1682,11 @@ pub enum PgDatalakeCommitFailure {
     /// marker keys); `last_snapshot_id` holds that snapshot. Finalize
     /// against it — nothing was committed.
     AlreadyCommitted,
+    /// Spec 15 §4.3.2: the freshly loaded base carried a snapshot stamped by
+    /// the bound transport (the per-attempt half of the certified-target
+    /// refusal); the publisher raises its `0A000` refusal. Nothing was
+    /// committed.
+    CertifiedTarget,
     /// Spec 15 §4.3.1 rule 3: the base carried some of this set's segments
     /// under another operation. Restart the publish with a fresh selection.
     Overlap,
@@ -2334,6 +2339,44 @@ pub unsafe extern "C" fn pg_datalake_write_set_ledger(
     ws.ledger_id = Some(ledger_id);
     ws.marker = None;
     true
+}
+
+/// Spec 15 §4.3.2 (#201): is the session's remote table a certified
+/// publication target -- a snapshot on `main`'s ancestry stamped by the bound
+/// transport? Returns 1 when it is, 0 when it is not, and -1 with `err` set
+/// when the table could not be loaded. One table load.
+///
+/// # Safety
+/// `ws` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_certified_target(
+    ws: *mut WriteSession,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    let ws_opt = unsafe { ws.as_ref() };
+    let Some(ws) = ws_opt else {
+        unsafe { set_err(err_buf, err_len, "write certified target: NULL session") };
+        return -1;
+    };
+    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+    match ws
+        .client
+        .certified_transport_target(&ws.state, &ns_refs, &ws.table)
+    {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(e) => {
+            unsafe {
+                set_err(
+                    err_buf,
+                    err_len,
+                    &format!("lakehouse certified target check: {e}"),
+                );
+            }
+            -1
+        }
+    }
 }
 
 /// Spec 15 §4.3.1 rule 2: arm the session with the operation marker its next
@@ -3072,6 +3115,9 @@ unsafe fn commit_internal(
                 crate::storage::StorageError::Conflict(_) => PgDatalakeCommitFailure::Conflict,
                 crate::storage::StorageError::CommitStateUnknown(_) => {
                     PgDatalakeCommitFailure::Unknown
+                }
+                crate::storage::StorageError::CertifiedTarget(_) => {
+                    PgDatalakeCommitFailure::CertifiedTarget
                 }
                 _ => PgDatalakeCommitFailure::Other,
             };

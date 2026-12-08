@@ -33,6 +33,11 @@ pub enum StorageError {
     /// by TYPE, never by searching error strings for "409" (13-review #6).
     Conflict(String),
     CommitStateUnknown(String),
+    /// Spec 15 §4.3.2: the table carries certified publications (a snapshot
+    /// stamped by the bound transport on `main`); a legacy publish here would
+    /// stop every certified read of the table at the last certified pin
+    /// below it. A permanent refusal, never a transport failure.
+    CertifiedTarget(String),
     /// The provider refused a conditional read (HTTP 412): the object is not
     /// the one `If-Match` named. Distinct for the same reason as `Conflict`.
     Precondition(String),
@@ -49,6 +54,9 @@ impl std::fmt::Display for StorageError {
             StorageError::ReadInterrupted => write!(f, "storage read interrupted"),
             StorageError::Conflict(m) => write!(f, "storage conflict: {m}"),
             StorageError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
+            StorageError::CertifiedTarget(m) => {
+                write!(f, "the table carries certified publications: {m}")
+            }
             StorageError::Precondition(m) => write!(f, "storage precondition failed: {m}"),
         }
     }
