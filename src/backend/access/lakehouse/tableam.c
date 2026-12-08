@@ -2651,9 +2651,23 @@ lakehouse_store_slot(TupleTableSlot *slot, Relation rel)
 	 */
 	if (TTS_IS_HEAPTUPLE(slot))
 	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(slot->tts_mcxt);
 		HeapTuple	tuple = heap_form_tuple(slot->tts_tupleDescriptor,
 											slot->tts_values, slot->tts_isnull);
 
+		/*
+		 * The tuple is formed in the SLOT's context, not the current one: the
+		 * slot owns it (shouldFree) and frees it at its next clear, so its
+		 * memory must live until then. A caller may run this scan in a
+		 * context it resets per row -- ATRewriteTable's validation loop
+		 * (VALIDATE CONSTRAINT, ATTACH PARTITION) evaluates in the per-tuple
+		 * expression context -- and a tuple formed there was freed under the
+		 * slot, then freed again by the next ExecClearTuple: a double free
+		 * that corrupts the allocator in release builds (a crash later,
+		 * elsewhere) and trips "pfree called with invalid pointer" under
+		 * assertions. tts_mcxt lives exactly as long as the slot.
+		 */
+		(void) MemoryContextSwitchTo(oldcxt);
 		tuple->t_self = slot->tts_tid;
 		tuple->t_tableOid = RelationGetRelid(rel);
 		return ExecStoreHeapTuple(tuple, slot, true);

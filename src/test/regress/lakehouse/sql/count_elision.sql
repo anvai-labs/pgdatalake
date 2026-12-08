@@ -89,30 +89,39 @@ SELECT count(*) AS filtered FROM cnt_elide WHERE id = 1;
 -- scan answers. These create no catalog object: another file of this group
 -- prints a relation OID.
 --
--- A cow table keeps every row in the remote table, so here it fails like
--- the ordinary aggregate against the dead endpoint (08000): the ledger's
--- rows must not answer. The write mode resolves as the scan resolves it:
--- the reloption first, else the session GUC.
+-- The write mode resolves as the scan resolves it: the reloption first,
+-- else the session GUC. A cow table keeps every row in the remote table,
+-- so its count fails like the ordinary aggregate against the dead endpoint
+-- (08000): the ledger's rows must not answer. A table with unpublished
+-- staged rows cannot be flipped to cow by reloption (extension 1.35): its
+-- rows would vanish from every scan until the option were set back. (The
+-- RESET of a set mode is the same flip by the GUC's hand, refused alike;
+-- pinning the mode the rows live under is allowed -- both in managed_ddl.
+-- This table keeps no mode option, so the GUC blocks below still resolve
+-- through the session.)
 ALTER TABLE cnt_elide SET (write_mode = 'cow');
+SELECT count(*) AS rows_still_served FROM cnt_elide;
+CREATE TABLE cnt_elide_cow (id bigint, name text)
+    USING lakehouse WITH (write_mode = 'cow');
+SELECT lakehouse.attach_table('cnt_elide_cow'::regclass, 'analytics.cnt_elide_cow', 'ce_srv');
 DO $$
 DECLARE
     count_state text;
     scan_state text;
 BEGIN
     BEGIN
-        PERFORM count(*) FROM cnt_elide;
+        PERFORM count(*) FROM cnt_elide_cow;
         RAISE EXCEPTION 'count(*) on a cow table answered from the ledger';
     EXCEPTION WHEN OTHERS THEN
         GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
     END;
     BEGIN
-        PERFORM sum(id) FROM cnt_elide;
+        PERFORM sum(id) FROM cnt_elide_cow;
     EXCEPTION WHEN OTHERS THEN
         GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
     END;
     RAISE NOTICE 'cow_reloption_count=% cow_reloption_scan=%', count_state, scan_state;
 END $$;
-ALTER TABLE cnt_elide RESET (write_mode);
 
 RESET lakehouse.write_mode;
 DO $$
@@ -216,27 +225,34 @@ BEGIN
 END $$;
 SET lakehouse.write_mode = 'staged';
 EXECUTE cnt_cached;
+-- The reloption on a table with unpublished staged rows is refused
+-- (above); on a table without any it is free, and a cached plan follows
+-- it exactly as its scan does.
 ALTER TABLE cnt_elide SET (write_mode = 'cow');
+ALTER TABLE cnt_elide_cow SET (write_mode = 'staged');
+PREPARE cnt_cached_cow AS SELECT count(*) FROM cnt_elide_cow;
+EXECUTE cnt_cached_cow;
+ALTER TABLE cnt_elide_cow SET (write_mode = 'cow');
 DO $$
 DECLARE
     count_state text;
     scan_state text;
 BEGIN
     BEGIN
-        EXECUTE 'EXECUTE cnt_cached';
+        EXECUTE 'EXECUTE cnt_cached_cow';
         RAISE EXCEPTION 'a cached count answered from the ledger under a cow reloption';
     EXCEPTION WHEN OTHERS THEN
         GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
     END;
     BEGIN
-        PERFORM count(id) FROM cnt_elide;
+        PERFORM count(id) FROM cnt_elide_cow;
     EXCEPTION WHEN OTHERS THEN
         GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
     END;
     RAISE NOTICE 'cached_reloption_count=% cached_reloption_scan=%', count_state, scan_state;
 END $$;
-ALTER TABLE cnt_elide RESET (write_mode);
-EXECUTE cnt_cached;
+ALTER TABLE cnt_elide_cow RESET (write_mode);
+EXECUTE cnt_cached_cow;
 UPDATE lakehouse.managed_tables SET snapshot_id = '1' WHERE relid = 'cnt_elide'::regclass;
 DO $$
 DECLARE
@@ -297,6 +313,7 @@ SELECT count(*) AS only_star FROM ONLY cnt_elide;
 SELECT count(id) AS only_scan FROM ONLY cnt_elide;
 EXPLAIN (COSTS OFF) SELECT count(*) FROM ONLY cnt_elide;
 DROP TABLE cnt_child;
+DROP TABLE cnt_elide_cow;
 
 -- A count(*) cursor answers at FETCH with the snapshot its DECLARE took, as
 -- a scan cursor does. The ledger used to be read under a fresh snapshot:

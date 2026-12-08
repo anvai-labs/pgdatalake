@@ -82,6 +82,7 @@
 #include "nodes/parsenodes.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/guc_tables.h"
@@ -376,6 +377,174 @@ lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
  * inheritance children are checked too when the statement recurses (not
  * `ALTER TABLE ONLY`), because core applies the DROP to them as well.
  */
+/*
+ * Is `name` among the relation's pg_class.reloptions (a "name=value"
+ * element)?  RESET of an option that is not set is core's no-op, so it is
+ * nothing to refuse.
+ */
+static bool
+lakehouse_ddl_reloption_is_set(Relation rel, const char *name)
+{
+	HeapTuple	tup;
+	Datum		opts;
+	Datum	   *datums;
+	bool	   *nulls;
+	int			n;
+	bool		isnull;
+	bool		found = false;
+	size_t		len = strlen(name);
+
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(RelationGetRelid(rel)));
+	opts = SysCacheGetAttr(RELOID, tup, Anum_pg_class_reloptions, &isnull);
+	if (isnull)
+	{
+		ReleaseSysCache(tup);
+		return false;
+	}
+	deconstruct_array_builtin(DatumGetArrayTypeP(opts), TEXTOID, &datums,
+							  &nulls, &n);
+	for (int i = 0; i < n && !found; i++)
+	{
+		char	   *elem;
+
+		if (nulls[i])
+			continue;
+		elem = TextDatumGetCString(datums[i]);
+		found = strncmp(elem, name, len) == 0 && elem[len] == '=';
+		pfree(elem);
+	}
+	ReleaseSysCache(tup);
+	return found;
+}
+
+/*
+ * ALTER TABLE ... SET (...) / RESET (...) on a managed table.  Two groups
+ * of reloptions are guarded (spec 22, the reviews of #199; extension 1.34):
+ *
+ *   - the identity keys (table, endpoint, warehouse, s3_endpoint) name the
+ *     remote table the rows were written for.  Once the table has an
+ *     identity or staged rows, re-pointing them would project another
+ *     table's files by this table's column list: a SET is refused, and so
+ *     is a RESET of a key that is set (RESET of an unset one is a no-op).
+ *   - write_mode selects where scans read a staged table's rows (the ledger
+ *     overlay, or the catalog base under another mode).  Flipping it while
+ *     unpublished staged rows exist makes those rows vanish from every scan
+ *     until it is set back: a SET to another mode, or a RESET of a set
+ *     option, is refused until they are published.  Setting it to the mode
+ *     the rows live under ("staged") is no flip: it pins the read path
+ *     against the session GUC, and is allowed.
+ *
+ * auto_publish is free to change.  A capture-bound table is left to the
+ * certified publication path, as the column-layout guards do.  The
+ * relation's inheritance children and partitions are checked too when the
+ * statement recurses (not ALTER TABLE ONLY).
+ */
+static void
+lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
+{
+	Relation	rel;
+	ListCell   *lc;
+	ListCell   *lo;
+	const char *identity_key = NULL;
+	bool		refuse = false;
+	char	   *relname;
+
+	rel = lakehouse_ddl_open(relid);
+	if (rel == NULL)
+		return;
+
+	if (lakehouse_ddl_is_managed(rel) && !lakehouse_rel_is_capture_bound(relid))
+	{
+		foreach(lc, cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+			if (cmd->subtype != AT_SetRelOptions &&
+				cmd->subtype != AT_ResetRelOptions)
+				continue;
+			foreach(lo, (List *) cmd->def)
+			{
+				DefElem    *def = lfirst_node(DefElem, lo);
+				bool		is_reset = cmd->subtype == AT_ResetRelOptions;
+
+				/*
+				 * Only an unnamespaced option is ours: toast.table and the
+				 * like are core's (stored under their namespace, ignored by
+				 * the option decoder), never an identity key of ours.
+				 */
+				if (def->defnamespace != NULL)
+					continue;
+				if (strcmp(def->defname, "write_mode") == 0)
+				{
+					bool		unset = is_reset &&
+						!lakehouse_ddl_reloption_is_set(rel, "write_mode");
+
+					/*
+					 * a SET's value is a String only when quoted: a bare
+					 * number or a type name parses to another node kind,
+					 * which core's validation then rejects. Only a String can
+					 * spell the pin -- never read another node kind as one
+					 * (that crashed the backend).
+					 */
+					bool		pin = !is_reset && def->arg != NULL &&
+						IsA(def->arg, String) &&
+						strcmp(strVal(def->arg), "staged") == 0;
+
+					if (!unset && !pin &&
+						lakehouse_has_unpublished_staged_rows(rel))
+						refuse = true;
+				}
+				else if (strcmp(def->defname, "table") == 0 ||
+						 strcmp(def->defname, "endpoint") == 0 ||
+						 strcmp(def->defname, "warehouse") == 0 ||
+						 strcmp(def->defname, "s3_endpoint") == 0)
+				{
+					bool		unset = is_reset &&
+						!lakehouse_ddl_reloption_is_set(rel, def->defname);
+
+					if (!unset && lakehouse_ddl_layout_is_fixed(rel))
+					{
+						refuse = true;
+						if (identity_key == NULL)
+							identity_key = def->defname;
+					}
+				}
+			}
+		}
+	}
+	relname = pstrdup(quote_qualified_identifier(
+												 get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+												 RelationGetRelationName(rel)));
+	lakehouse_ddl_close(rel);
+
+	if (refuse)
+	{
+		if (identity_key != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: SET or RESET (%s) is not supported on a managed table once its identity is fixed",
+							identity_key),
+					 errdetail("\"%s\" has an identity or staged rows: its rows were written for the remote table they name; re-pointing the identity would project another table's files by this table's column list.",
+							   relname),
+					 errhint("Create a new table attached to the wanted remote table and copy the rows (INSERT ... SELECT).")));
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: SET or RESET (write_mode) is not supported on a managed table with unpublished staged rows"),
+				 errdetail("Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan."),
+				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
+						 relname)));
+	}
+
+	if (recurse)
+	{
+		List	   *children = find_inheritance_children(relid, NoLock);
+
+		foreach(lc, children)
+			lakehouse_ddl_guard_reloptions(lfirst_oid(lc), cmds, recurse);
+		list_free(children);
+	}
+}
+
 static void
 lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 {
@@ -434,6 +603,7 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	bool		any_drop = false;
 	bool		any_fixed = false;
 	bool		any_am = false;
+	bool		any_relopts = false;
 	const char *amname = NULL;
 	Oid			relid;
 	ListCell   *lc;
@@ -460,8 +630,11 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 			any_am = true;
 			amname = cmd->name;
 		}
+		if (cmd->subtype == AT_SetRelOptions ||
+			cmd->subtype == AT_ResetRelOptions)
+			any_relopts = true;
 	}
-	if (!any_drop && !any_fixed && !any_am)
+	if (!any_drop && !any_fixed && !any_am && !any_relopts)
 		return;
 
 	/*
@@ -485,6 +658,9 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 		if (any_drop)
 			lakehouse_ddl_guard_drop_column(relid, stmt->cmds,
 											stmt->relation->inh);
+		if (any_relopts)
+			lakehouse_ddl_guard_reloptions(relid, stmt->cmds,
+										   stmt->relation->inh);
 	}
 }
 

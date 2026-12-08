@@ -217,6 +217,69 @@ ALTER TABLE ddl_mp SET ACCESS METHOD heap;
 ALTER TABLE ddl_mp ADD COLUMN h int;
 SELECT * FROM ddl_mp1 ORDER BY id;
 
+-- The identity is fixed with the layout (extension 1.35, the reviews of
+-- #199): SET or RESET of an identity key on an attached table would
+-- re-point its rows at another remote table, whose files the next scan
+-- would project by this table's column list; and SET or RESET of
+-- write_mode with unpublished staged rows flips the scans to the catalog
+-- base, where those rows do not exist. Pinning write_mode to the mode the
+-- rows live under is allowed, auto_publish stays free, and a table without
+-- an identity may still take one.
+ALTER TABLE ddl_t SET (write_mode = 'cow');
+ALTER TABLE ddl_t RESET (write_mode);
+ALTER TABLE ddl_t SET (table = 'ns.other');
+ALTER TABLE ddl_t RESET (s3_endpoint);
+SELECT count(*) AS reset_of_unset_is_noop FROM ddl_t;
+ALTER TABLE ddl_t SET (write_mode = 'staged');
+-- a value that is not a String (a bare number) is no pin and never read
+-- as one: with staged rows it is the same refusal -- never a crash
+ALTER TABLE ddl_t SET (write_mode = 30);
+-- a value omitted entirely is no pin either
+ALTER TABLE ddl_t SET (write_mode);
+-- a namespaced option is core's, not an identity key of ours: not refused
+-- (core stores it under its namespace; the option decoder ignores it)
+ALTER TABLE ddl_t SET (toast.table = 'ns.other');
+ALTER TABLE ddl_t SET (auto_publish = on);
+SELECT lakehouse.table_auto_publish('ddl_t'::regclass) AS auto, count(*) AS n FROM ddl_t;
+CREATE TABLE ddl_fresh (id int) USING lakehouse;
+ALTER TABLE ddl_fresh SET (table = 'ns.ddl_fresh');
+SELECT reloptions FROM pg_class WHERE relname = 'ddl_fresh';
+-- the same bare number without staged rows is not the guard's: the
+-- option's own validation answers (write_mode lazily at the first scan,
+-- auto_publish at SET), as it did before the guard
+ALTER TABLE ddl_fresh SET (write_mode = 30);
+SELECT count(*) FROM ddl_fresh;
+ALTER TABLE ddl_fresh SET (write_mode);
+SELECT count(*) FROM ddl_fresh;
+ALTER TABLE ddl_fresh SET (auto_publish = 30);
+DROP TABLE ddl_fresh;
+
+-- DDL that scans a managed table outside the executor (spec 22, extension
+-- 1.35): VALIDATE CONSTRAINT and ATTACH PARTITION read the table through
+-- ATRewriteTable's validation loop, in a context core resets per row. The
+-- scan used to form each row's heap tuple in that context; the slot freed
+-- it again at its next clear, and the double free corrupted the allocator
+-- -- the next statement crashed. Rows are formed in the slot's context now:
+-- both statements simply work.
+ALTER TABLE ddl_mp1 ADD CONSTRAINT ddl_c CHECK (id > 0) NOT VALID;
+ALTER TABLE ddl_mp1 VALIDATE CONSTRAINT ddl_c;
+SELECT * FROM ddl_mp1 ORDER BY id;
+CREATE TABLE ddl_mp2 (id int, g int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_mp2', 'ns.ddl_mp2', 'ddl_srv');
+INSERT INTO ddl_mp2 VALUES (150, 30);
+ALTER TABLE ddl_mp ATTACH PARTITION ddl_mp2 FOR VALUES FROM (100) TO (200);
+INSERT INTO ddl_mp VALUES (160, 40);
+SELECT * FROM ddl_mp ORDER BY id;
+ALTER TABLE ddl_mp DETACH PARTITION ddl_mp2;
+SELECT * FROM ddl_mp2 ORDER BY id;
+-- a dropped managed table takes its legacy ledger rows with it: nothing
+-- unreachable is left for the publisher's discovery, and a table created
+-- under the same name never sees them (it has a new OID)
+SELECT 'ddl_mp2'::regclass::oid AS mp2_oid \gset
+DROP TABLE ddl_mp2;
+SELECT count(*) = 0 AS no_ledger_rows FROM lakehouse.lakehouse_delta_segments
+    WHERE relid = :'mp2_oid';
+
 -- Teardown (dependents first; the regress database is shared).
 DROP TABLE ddl_heap;
 DROP VIEW ddl_view;

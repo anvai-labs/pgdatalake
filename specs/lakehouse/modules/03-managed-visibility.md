@@ -239,6 +239,80 @@ Receipts: regress `managed_ddl` (RED on the base: `0 rows` after each of
 above, refusals through an inheritance parent included); a heap table in
 the same database keeps its ordinary `ALTER TABLE`.
 
+### Identity, write mode and lifetime (2026-12-08, extension 1.35)
+
+Three further rules from the reviews of the column-layout guards (spec 22's
+open-gap rows), plus the crash they surfaced. Each is a refusal applied where
+the column-layout rule is applied (the named relation, its inheritance
+children and partitions when the statement recurses, the owner only; a
+capture-bound table is left to the certified publication path).
+
+- **The identity keys are fixed with the layout.** `SET (table | endpoint |
+  warehouse | s3_endpoint = …)` is refused (`0A000`) once the table has an
+  identity or any legacy segment: its rows were written for the remote table
+  those keys name, and re-pointing them makes the next scan project another
+  table's files by this table's column list (probed: `SET (table =
+  'ns.other')` on an attached table went through unrefused). A `RESET` of a
+  key that is set is the same re-pointing by omission, refused alike; a
+  `RESET` of a key that is not set is core's no-op. A table without an
+  identity may still take one (`SET (table = …)` on a fresh table).
+- **`write_mode` cannot flip under unpublished staged rows.** A staged
+  table's scans read its unpublished rows from the ledger; under another
+  mode they read the catalog base instead, and those rows vanish from every
+  scan until the option is set back (probed: `SET (write_mode = 'cow')` on a
+  table with two unpublished rows went through unrefused). `SET` to another
+  mode, or `RESET` of a set option (the session GUC then decides), is
+  refused (`0A000`, hint: publish first) while unpublished staged rows exist.
+  `SET (write_mode = 'staged')` is no flip: it pins the read path against
+  the GUC and is allowed — the way to protect a table from a session that
+  changes `lakehouse.write_mode`. A quoted value is the only kind that can
+  spell the pin: a bare number parses to another node kind, which the
+  guard never reads as a string (the review of this slice caught exactly
+  that — a crash from the guard itself), and neither is a value omitted
+  entirely; with staged rows either is the same refusal, without them the
+  option's own validation answers.
+  A namespaced option (`toast.…`) is core's and is never one of ours. `auto_publish` is free to change. The
+  session GUC itself keeps resolving the mode of a table that has no option
+  (the contract `count_elision` pins), so a table with staged rows and no
+  option still reads under whatever the session sets: pin it.
+- **A dropped table takes its legacy ledger rows with it.** The `sql_drop`
+  trigger deletes, for every dropped table, its legacy `lakehouse_delta_segments`
+  rows (`authority_id IS NULL`) beside the v3 tombstones, the attach row and
+  the capture state it already removed (1.35 composes 1.34's tombstone
+  collector with this): nothing unreachable is left for the publisher's
+  discovery (it selected a relid nothing could open, cycle after cycle),
+  and a table created under the same name never sees them (it has a new
+  OID). Unpublished staged rows go with the table they belonged to, as
+  TRUNCATE already does; published data stays in the remote table's
+  history; capture-bound rows stay with the certified publication ledger.
+
+**A scan's rows are formed in the slot's context (crash fix).** Scan slots
+are heap-tuple slots (ANALYZE copies sampled rows and sorts them by ctid),
+and a row's heap tuple is stored with the slot owning it — the slot frees
+it at its next clear. `lakehouse_store_slot` formed that tuple in whichever
+context was current. In an executor scan that context outlives the row; in
+`ATRewriteTable`'s validation loop — `VALIDATE CONSTRAINT`, `ATTACH
+PARTITION` — core evaluates in the per-tuple expression context and resets
+it every iteration, so the tuple was freed under the slot and freed again
+by the next `ExecClearTuple`: a double free that corrupts the allocator in
+a release build (the next statement, anywhere, crashes — the server
+segfaulted on the statement after the DDL) and trips `pfree called with
+invalid pointer` under assertions. The tuple is formed in `slot->tts_mcxt`
+now, which lives exactly as long as the slot. With it, `VALIDATE
+CONSTRAINT` and `ATTACH PARTITION` of a staged managed table simply work
+(ATTACH reads the partition through the parent, routes inserts to it, and
+DETACHES; partitioning of managed tables was never the problem).
+
+Receipts: regress `managed_ddl` (each refusal; the allowed pin, the fresh
+table's identity, `RESET` of an unset key; `VALIDATE CONSTRAINT`, ATTACH
+into a managed parent, routing, DETACH; the dropped table's ledger rows
+gone) and `count_elision` (the flip refused; a cow table from creation
+keeps the `08000` behavior the flip used to fake; a cached plan follows a
+free flip on a table without unpublished rows). RED on the base: the
+crash — under assertions `pfree called with invalid pointer` inside the
+validation scan; in a release build a segfault on the next statement — and
+the three unrefused statements above.
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged
