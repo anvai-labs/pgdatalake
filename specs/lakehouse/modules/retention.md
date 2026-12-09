@@ -21,17 +21,28 @@ makes it visible only after its first fetches. The codebase already records
 this constraint for publication: "a SQL function cannot commit mid-call"
 (`publisher.c`, `publication.rs`).
 
-The hold is therefore a **session-level advisory lock keyed by
+The hold is therefore a **shared transaction-level advisory lock keyed by
 `(table_uuid, pin)`** — one lock per installed cut, not one per object. A
-cut over ten thousand files takes one lock. Locks are visible to other
-sessions immediately, survive the transaction boundaries a cursor crosses,
-and are released by the server when the session ends, so a crashed backend
-leaves no hold behind and no reaper is needed.
+cut over ten thousand files takes one lock.
+
+Shared, because two sessions reading one pin must not serialize each other;
+maintenance takes the same key exclusively. Transaction-level, because a
+scan reads its objects inside one transaction: a cursor without `HOLD` keeps
+its executor and its snapshot across fetches, and a cursor `WITH HOLD`
+persists its tuplestore and ends its executor at commit, after which no
+object is read again. The lock is therefore released by the server at
+transaction end, needs no `EndScan` hook, and cannot leak past the scan that
+took it. A crashed backend releases it with the transaction.
 
 The key is a 64-bit hash of `table_uuid|pin`. Two distinct pins can collide;
-a collision only makes maintenance wait longer, never lets it delete a held
+a collision makes maintenance refuse or wait, never lets it delete a held
 object, so it is fail-safe and is recorded as an accepted risk. The object
 list is observability, never the lock key.
+
+Acquire immediately after pin selection and before the first manifest,
+manifest-list, delete, deletion-vector or data open. The metadata GET and
+the planning that precede selection are covered by the catalog observation
+proof, not by this hold.
 
 The lease row, if written, is observability: it names what is held and for
 how long, and it must never be read as the hold itself.
@@ -40,9 +51,16 @@ how long, and it must never be read as the hold itself.
 
 | Concern | Mechanism | Failure |
 |---|---|---|
-| Hold | Session advisory lock on `(table_uuid, pin)`, acquired at cut install, released at `EndScan` | A lock conflict is `55P03` and is retried, never ignored |
+| Hold | Shared transaction advisory lock on `(table_uuid, pin)`, acquired after pin selection | A maintenance conflict refuses the removal; it never deletes under a holder |
 | Proof | Provider precondition on the object's version at open | `retention_unproved` at install when the profile requires a version and none was supplied |
 | Loss | A positive observation of absence or version mismatch during a read | `retention_lost`, before any further row |
+
+The read ABI must be able to say it. `PgDatalakeReadStatus` gains an absent
+member and a version-mismatch member; object-storage 404 and a failed
+version precondition map to them, while a catalog 404 stays a catalog
+condition. Both map to `LD001`. Today a missing required object collapses
+into `ReadUnavailable` and surfaces as `58030`, which the acceptance below
+must replace.
 
 ## Refusals
 
@@ -81,29 +99,42 @@ than run unprotected.
 
 ## Lifecycle
 
-Acquire the hold at cut install, after admission and scope preflight and
-before the first row. Release it in the scan's cleanup callback, which the
-executor runs on `EndScan` and on the error path, so a scan that fails
-before its first row still releases. Session locks are re-entrant within a
-session: two scans of one table each acquire once and release once, so their
-holds are balanced and neither releases the other's. A rescan reuses the
-installed cut and acquires nothing new.
+Acquire the shared lock immediately after pin selection and before the first
+object open of the cut. The server releases it at transaction end, so no
+release hook exists to forget. Two scans in one transaction each acquire
+once and the transaction releases both; two sessions reading one pin hold it
+together and do not serialize.
 
-Maintenance takes the same key exclusively before removing any object of that
-pin, or reads `pg_locks` for a holder. A maintenance role needs `GRANT
-SELECT ON pg_locks` and nothing else, because the hold is a lock and not a
-table row.
+Maintenance does not read `pg_locks` to decide a deletion: a lock read is not
+a hold, and a cut can acquire between the read and the delete. Instead it
+enumerates every retained pin that references the object and takes each key
+exclusively with `pg_try_advisory_xact_lock`. Any conflict refuses the whole
+removal. A maintenance role needs no grant on any lakehouse object: the hold
+is a lock, not a row.
+
+Iceberg snapshots share data files, manifests, delete files and deletion
+vectors, so a per-pin key alone is not enough. The invariant is that an
+object is removed only when no retained pin references it, and a cut's
+selected pin is retained for the cut's whole transaction. Maintenance
+therefore locks every referencing pin, not only the one it is expiring.
 
 ## Acceptance
 
-**Red first.** Install a cut over one data file `F` and require one hold on
-`F` visible from a second session. Delete `F` mid-scan and require
-`retention_lost` before the next row. Require a second scan of the same table
-to hold its own set and to lose nothing when the first ends. Require
-`EndScan` and an injected error to release every hold. Require a maintenance
-job to see the hold and refuse. Require a profile with
-`requires_object_version` set to refuse at install without a version, and a
-provider outage to surface `08000`, never a retention error.
+**Red first.** Install a cut over at least two data files and require exactly
+one advisory lock, on the computed `(table_uuid, pin)` key. A second session
+reading the same pin must not block.
+
+Delete one of those files from a job that does **not** take the key, and
+require `retention_lost` before the next row. A deleter that takes the key
+must refuse instead, and must remove nothing.
+
+Add a second pin that shares a data file with the first. Expiring the second
+pin must refuse while the first cut's transaction is open, and succeed after
+it ends.
+
+Require a provider outage to surface `08000`, never a retention error, and a
+profile with `requires_object_version` set to refuse at install without a
+version.
 
 The local fixture clears `requires_object_version`, so its receipts say
 unleased. That is a property of the profile, not a pass for retention.
