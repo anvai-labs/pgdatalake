@@ -526,6 +526,7 @@ struct Scan {
     tasks: Range<usize>,
     growth: ReadWindowGrowth,
     parallel_small_ranges: bool,
+    range_prefetch_concurrency: usize,
     group_read_policy: GroupReadPolicy,
     opened_task: bool,
     file: Option<ParquetRows>,
@@ -571,6 +572,7 @@ impl VisibleBatchStream {
                 file: None,
                 growth: read.growth,
                 parallel_small_ranges: false,
+                range_prefetch_concurrency: 1,
                 group_read_policy: read.group_read_policy,
                 opened_task: false,
             }),
@@ -588,6 +590,17 @@ impl VisibleBatchStream {
     pub fn with_parallel_small_ranges(mut self, enabled: bool) -> Self {
         if let Some(scan) = &mut self.scan {
             scan.parallel_small_ranges = enabled;
+        }
+        self
+    }
+
+    /// Set the maximum number of concurrent bounded Parquet range-window GETs
+    /// per open file after continuation (clamped to `1..=PG_DATALAKE_RANGE_PREFETCH_MAX`).
+    #[must_use]
+    pub fn with_range_prefetch_concurrency(mut self, concurrency: usize) -> Self {
+        if let Some(scan) = &mut self.scan {
+            scan.range_prefetch_concurrency =
+                concurrency.clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX);
         }
         self
     }
@@ -694,6 +707,7 @@ impl VisibleBatchStream {
                         cancellation: Some(token),
                         window_growth: scan.growth,
                         parallel_small_ranges: scan.parallel_small_ranges,
+                        range_prefetch_concurrency: scan.range_prefetch_concurrency,
                         group_read_policy: scan.group_read_policy,
                         ..Default::default()
                     },

@@ -271,3 +271,37 @@ SHOW lakehouse.read_window_growth;
  budgeted
 (1 row)
 
+-- Within-scan bounded range-window prefetch concurrency (default-off = 1,
+-- PGC_USERSET, bounded to 1..=16).
+SHOW lakehouse.range_prefetch_concurrency;
+ lakehouse.range_prefetch_concurrency 
+--------------------------------------
+ 1
+(1 row)
+
+BEGIN;
+SET LOCAL lakehouse.range_prefetch_concurrency = 4;
+SHOW lakehouse.range_prefetch_concurrency;
+ lakehouse.range_prefetch_concurrency 
+--------------------------------------
+ 4
+(1 row)
+
+ROLLBACK;
+SHOW lakehouse.range_prefetch_concurrency;
+ lakehouse.range_prefetch_concurrency 
+--------------------------------------
+ 1
+(1 row)
+
+SET lakehouse.range_prefetch_concurrency = 0;
+ERROR:  0 is outside the valid range for parameter "lakehouse.range_prefetch_concurrency" (1 .. 16)
+SET lakehouse.range_prefetch_concurrency = 17;
+ERROR:  17 is outside the valid range for parameter "lakehouse.range_prefetch_concurrency" (1 .. 16)
+RESET lakehouse.range_prefetch_concurrency;
+SHOW lakehouse.range_prefetch_concurrency;
+ lakehouse.range_prefetch_concurrency 
+--------------------------------------
+ 1
+(1 row)
+

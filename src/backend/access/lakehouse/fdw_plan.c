@@ -275,6 +275,7 @@ static bool lakehouse_skip_file_head = true;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_OFF;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
+int			lakehouse_range_prefetch_concurrency = 1;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
@@ -297,6 +298,12 @@ static void
 assign_parallel_small_ranges(bool enabled, void *extra)
 {
 	pg_datalake_core_parallel_small_ranges_set_enabled(enabled);
+}
+
+static void
+assign_range_prefetch_concurrency(int concurrency, void *extra)
+{
+	pg_datalake_core_range_prefetch_concurrency_set(concurrency);
 }
 
 static void
@@ -436,6 +443,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_parallel_small_ranges, NULL);
+	DefineCustomIntVariable("lakehouse.range_prefetch_concurrency",
+							"Maximum concurrent bounded Parquet range-window requests per open file after continuation.",
+							NULL,
+							&lakehouse_range_prefetch_concurrency,
+							1, 1, PG_DATALAKE_RANGE_PREFETCH_MAX,
+							PGC_USERSET, 0,
+							NULL, assign_range_prefetch_concurrency, NULL);
 	DefineCustomBoolVariable("lakehouse.read_coalescing",
 							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
 							 NULL,
