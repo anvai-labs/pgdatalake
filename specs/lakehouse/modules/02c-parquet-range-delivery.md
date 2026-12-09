@@ -44,7 +44,7 @@ Include the first unmet stop condition when handing off a blocked package.
 ## Within-scan range prefetch
 
 The shared Rust Parquet reader can overlap bounded range-window GETs inside a
-single open file once continuation is observed (`lakehouse.range_prefetch_concurrency`,
+single open file once continuation is observed (`lakehouse.range_prefetch_concurrency` (the gap-closure program previously called this `range_prefetch_depth`; the shipped name is authoritative),
 `PGC_USERSET`, range `1..=16`, default `1`; embedded callers configure the same
 bound via `VisibleBatchStream::with_range_prefetch_concurrency`).
 

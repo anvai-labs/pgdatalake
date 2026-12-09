@@ -447,17 +447,21 @@ impl RangedReader {
         if let Some(error) = self.ahead.storage_failure.get() {
             return Err(error.clone());
         }
+        // The Coalesced path predates range_prefetch_concurrency and always
+        // overlapped its whole batch (try_join_all); keep that wire behavior
+        // at the shipped defaults so concurrency=1 stays off-equivalent in
+        // timing for first-batch multi-window reads. parallel_small_ranges
+        // widens nothing further here — it remains the coalescer admission
+        // flag; the Window path below is the only one the GUC gates.
         let concurrency = self
             .io
             .range_prefetch_concurrency
             .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX)
-            .max(
-                if matches!(path, ParquetRangePath::Coalesced) && self.io.parallel_small_ranges {
-                    ranges.len().max(1)
-                } else {
-                    1
-                },
-            );
+            .max(if matches!(path, ParquetRangePath::Coalesced) {
+                ranges.len().max(1)
+            } else {
+                1
+            });
         self.io
             .read(async {
                 let mut stream = stream::iter(ranges.iter().cloned())
@@ -7518,6 +7522,104 @@ mod pos_delete_applicability_tests {
         assert!(
             overlap_count >= 4,
             "expected >=4 concurrent column-window GETs while first response was held, observed {overlap_count}"
+        );
+    }
+
+    /// P1-2 (review): a COMPLETE scan at depth=4 must issue the same GET set
+    /// and byte total as depth=1 — wire parity for the whole scan, not just
+    /// the first pull. Guards against lookahead-then-discard, `ExtendSlot`
+    /// fallback re-fetches, and over-queuing beyond eventual demand.
+    #[test]
+    fn range_prefetch_full_scan_wire_parity_depth1_vs_depth4() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        let rows_n = 4096usize;
+        let col = |base: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows_n as i64).map(|i| base + i),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("c0", col(0)),
+            ("gap", col(10_000)),
+            ("c1", col(20_000)),
+            ("gap2", col(30_000)),
+            ("c2", col(40_000)),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(8 * 1024)
+            .set_max_row_group_row_count(Some(1024))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let drain = |concurrency: usize| -> (Vec<std::ops::Range<usize>>, usize, usize) {
+            let fixture = RangeFixture::new(data.clone());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let mut io = fixture
+                .io
+                .clone()
+                .with_read_window_growth(ReadWindowGrowth::Budgeted);
+            io.range_prefetch_concurrency = concurrency;
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["c0", "c1", "c2"],
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap();
+            let mut batches = 0usize;
+            let mut live = 0usize;
+            while let Some(b) = rows.next_batch().unwrap() {
+                batches += 1;
+                live += b.live_idx.len();
+            }
+            let ranges = fixture.ranges();
+            let bytes: usize = ranges.iter().map(|r| r.end - r.start).sum();
+            (ranges, bytes, live + batches)
+        };
+
+        let (r1, b1, l1) = drain(1);
+        let (r4, b4, l4) = drain(4);
+        assert_eq!(l1, l4, "row/batch totals must match across depths");
+        // Depth>=1 waves merge touching windows into single GETs (fewer
+        // requests, same span), so GET-set identity is too strict. The wire
+        // invariants: identical byte UNION (coverage), identical byte TOTAL,
+        // and no extra requests at higher depth.
+        let union = |rs: &[std::ops::Range<usize>]| -> Vec<(usize, usize)> {
+            let mut sorted = rs.to_vec();
+            sorted.sort_by_key(|r| (r.start, r.end));
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for r in sorted {
+                match out.last_mut() {
+                    Some(last) if r.start <= last.1 => last.1 = last.1.max(r.end),
+                    _ => out.push((r.start, r.end)),
+                }
+            }
+            out
+        };
+        assert_eq!(
+            union(&r1),
+            union(&r4),
+            "complete-scan byte coverage must be identical at depth 1 and depth 4"
+        );
+        assert_eq!(b1, b4, "complete-scan wire byte total must be identical");
+        assert!(
+            r4.len() <= r1.len(),
+            "depth 4 must not issue more GETs than depth 1 ({} > {})",
+            r4.len(),
+            r1.len()
         );
     }
 
