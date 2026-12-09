@@ -130,9 +130,9 @@ one live file predated a projected column. The unscoped read path (a
 `PreparedReadPlan` without a scope: every attached and staged table, and an
 unbound foreign table) now
 reads a column a file provably lacks as NULL, of the column's own type,
-when (1) the table's current schema lists the column as optional and
-without an initial default, and (2) the file's root fields all carry
-Iceberg field IDs and none carries the column's. On such a file a column
+when (1) the table's current schema lists the column as optional, without
+an initial default and of a type the reader carries, and (2) the file's
+root fields all carry Iceberg field IDs and none carries the column's. On such a file a column
 IS its field ID, as the format says ("columns in Iceberg data files are
 selected by field id"): among the fields spelled like a column, the one
 carrying the column's ID is it, so a dropped column's name reused by a
