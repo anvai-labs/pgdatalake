@@ -4436,13 +4436,20 @@ mod tests {
         let body = md_capture.lock().unwrap().clone();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let reqs = v["requirements"].as_array().unwrap();
-        assert_eq!(reqs.len(), 2, "{body}");
+        // uuid + main-ref pin, then the base's current schema id and the
+        // default spec id the files were written for (every commit, appends
+        // included)
+        assert_eq!(reqs.len(), 4, "{body}");
         assert_eq!(reqs[0]["type"], "assert-table-uuid");
         assert_eq!(reqs[1]["type"], "assert-ref-snapshot-id");
         assert!(
             reqs[1]["snapshot-id"].is_null(),
             "fresh table: main must not exist: {body}"
         );
+        assert_eq!(reqs[2]["type"], "assert-current-schema-id", "{body}");
+        assert_eq!(reqs[2]["current-schema-id"], 0, "{body}");
+        assert_eq!(reqs[3]["type"], "assert-default-spec-id", "{body}");
+        assert_eq!(reqs[3]["default-spec-id"], 0, "{body}");
         let updates = v["updates"].as_array().unwrap();
         assert_eq!(updates.len(), 2, "{body}");
         assert_eq!(updates[0]["action"], "add-snapshot");

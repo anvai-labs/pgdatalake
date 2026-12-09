@@ -453,7 +453,8 @@ impl RestCatalog {
     /// conflict the table is RELOADED and `plan` is called again with the
     /// fresh base — "409 -> re-plan delta" is a fresh commit, not a blind
     /// replay of stale requirements. `max_retries` bounds total attempts
-    /// AFTER the first (SQL: `lakehouse.commit_retries`, default 8);
+    /// AFTER the first (SQL: `lakehouse.commit_retries`, default 3, for
+    /// append commits; the caller passes 0 for overwrites, which never retry);
     /// `backoff` sleeps between attempts (tests pass ZERO).
     pub fn commit_with_retry<F>(
         &self,
