@@ -482,9 +482,19 @@ def f7_refusals(c):
     expect_error(c.db, "INSERT INTO ev_dates VALUES (1, 'infinity')", "22008",
                  "infinite date")
     assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
-    # the read-only control (T6) on the same origin: no request
+    # the shared codec's NaN refusal, pinned on this face (the managed face
+    # pins it in staged_insert): at the commit, before any request
+    c.resets()
+    c.sql("CREATE FOREIGN TABLE ev_nan (score bigint, f float8) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events_nan', writable 'true')")
+    expect_error(c.db, "INSERT INTO ev_nan VALUES (1, 'NaN'::float8)", "0A000",
+                 "NaN is not supported")
+    assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
+    # the read-only control (T6) on the same origin: no request — INSERT and COPY
     c.resets()
     expect_error(c.db, "INSERT INTO ev_ro VALUES (1, 'x')", "0A000",
+                 "cannot insert into foreign table \"ev_ro\"")
+    expect_error(c.db, "COPY ev_ro FROM STDIN;\n1\tx\n\\.\n", "0A000",
                  "cannot insert into foreign table \"ev_ro\"")
     assert c.origin["loads"] == [] and c.origin["posts"] == [], (c.origin["loads"], c.origin["posts"])
     # two-phase commit cannot span the catalog commit
@@ -540,16 +550,18 @@ def f9_dump(c):
 
 def f10_two_tables(c):
     """F10 the second table's commit fails: the first stays committed and the
-    error names it."""
+    error names it.  Then the same over six pairs of foreign tables, both
+    write orders each: the order is first-write order whatever OIDs the
+    tables draw, so a hash-ordered commit cannot pass by the luck of a draw
+    (whatever order the entry hash yields for a pair, one arrangement
+    disagrees with it)."""
     c.resets()
     c.origin["hooks"]["fail_status"] = {"eventsb": 500}
-    try:
-        err = expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (8001, 'a'); "
-                                 "INSERT INTO ev_b VALUES (8002, 'b'); COMMIT", "40003",
-                           "direct append to foreign table \"ev_b\" failed",
-                           "foreign table(s) ev were already committed")
-    finally:
-        c.origin["hooks"]["fail_status"] = {}
+    err = expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (8001, 'a'); "
+                             "INSERT INTO ev_b VALUES (8002, 'b'); COMMIT", "40003",
+                       "direct append to foreign table \"ev_b\" failed",
+                       "foreign table(s) ev were already committed")
+    c.origin["hooks"]["fail_status"] = {}
     a_snaps = [u["snapshot"] for req in c.snapshot_posts("events")
                for u in req["updates"] if u["action"] == "add-snapshot"]
     b_snaps = [u["snapshot"] for req in c.snapshot_posts("eventsb")
@@ -559,7 +571,39 @@ def f10_two_tables(c):
     assert current_snapshot(c.origin, "eventsb") == c.b_head
     assert "8001:a" in committed_rows(c.db, "ev")
     assert committed_rows(c.db, "ev_b") == []
-    c.report(case="f10-second-table-fails", committed="ev")
+
+    pairs = []
+    for k in range(6):
+        a, b = f"ev_a{k}", f"ev_b{k}"
+        c.sql(f"CREATE FOREIGN TABLE {a} (score bigint, label text) SERVER fdwcat "
+              f"OPTIONS (table '{c.ns}.events', writable 'true'); "
+              f"CREATE FOREIGN TABLE {b} (score bigint, label text) SERVER fdwcat "
+              f"OPTIONS (table '{c.ns}.eventsb', writable 'true')")
+        pairs.append((a, b))
+    for a, b in pairs:
+        # the failing table is the one written second; the first stays
+        for first, second, fails, stays in ((a, b, "eventsb", "events"),
+                                            (b, a, "events", "eventsb")):
+            c.origin["hooks"]["fail_status"] = {fails: 500}
+            before = current_snapshot(c.origin, stays)
+            expect_error(c.db, f"BEGIN; INSERT INTO {first} VALUES (8100, 'first'); "
+                         f"INSERT INTO {second} VALUES (8200, 'second'); COMMIT", "40003",
+                         f'direct append to foreign table "{second}" failed',
+                         f"foreign table(s) {first} were already committed")
+            assert current_snapshot(c.origin, stays) != before, (first, second)
+    # a failure at the FIRST table commits nothing and names nothing
+    a, b = pairs[0]
+    c.origin["hooks"]["fail_status"] = {"events": 500}
+    before = (current_snapshot(c.origin, "events"), current_snapshot(c.origin, "eventsb"))
+    err = expect_error(c.db, f"BEGIN; INSERT INTO {a} VALUES (8101, 'a'); "
+                             f"INSERT INTO {b} VALUES (8201, 'b'); COMMIT", "40003",
+                       f'direct append to foreign table "{a}" failed')
+    assert "already committed" not in err, err
+    assert (current_snapshot(c.origin, "events"),
+            current_snapshot(c.origin, "eventsb")) == before
+    c.origin["hooks"]["fail_status"] = {}
+    c.sql("DROP FOREIGN TABLE " + ", ".join(x for pr in pairs for x in pr))
+    c.report(case="f10-second-table-fails", committed="ev", ordered_pairs=len(pairs))
 
 
 def f11_canary(c):
@@ -578,7 +622,8 @@ def f11_canary(c):
 
 
 def exercise(db, directory, stock):
-    ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4()}
+    ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
+               "events_nan": uuid4()}
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
@@ -586,16 +631,20 @@ def exercise(db, directory, stock):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0}[name]
+        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0}[name]
         if rows:
             materialize(d, locations[name], uid, 1, rows)
             for path in d.iterdir():
                 objects[f"/{locations[name].split('://', 1)[1]}/{path.name}"] = path.read_bytes()
         else:
             # an empty table: metadata with no snapshot, created by the fixture
-            fields = ([{"id": 1, "name": "score", "type": "long", "required": False},
-                       {"id": 2, "name": "d", "type": "date", "required": False}]
-                      if name == "events_dates" else analyze.FIELDS)
+            fields = {"events_dates": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "d", "type": "date", "required": False}],
+                     "events_nan": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "f", "type": "double", "required": False}]}.get(
+                            name, analyze.FIELDS)
             (d / "metadata.json").write_text(json.dumps({
                 "format-version": 2, "table-uuid": str(uid), "location": locations[name],
                 "last-sequence-number": 0, "last-updated-ms": 1, "last-column-id": 2,

@@ -57,14 +57,16 @@ same independent-oracle discipline as the managed COW profile.
 | Conflict | A moved `main` is retried with backoff from the fresh head (appends rebase cleanly), bounded by `lakehouse.commit_retries` — specified in spec 07 §2, not yet a GUC in the code, so the band must add it or pin a fixed bound; the conflict is then `40001` through `lakehouse_commit_errcode`. An ambiguous remote outcome is `40003`-class and must be reconciled (shared remote commit outcome protocol, module 05). *(Amended 2026-12-08, §7: the bound is pinned at 3.)* |
 | Credentials | The `USER MAPPING` of the role core checked for the relation (`checkAsUser`, else the session user) — the same identity the scan path uses. Storage credentials come from that mapping; nothing is stored in `reloptions` or foreign-table options, so `pg_dump` stays secret-free. |
 | Release | The write session is owned by the executor's query context with a memory-context callback plus a transaction callback: a cancelled statement, `statement_timeout`, ERROR or abort releases the native session. Objects uploaded by an aborted transaction are orphans under the table location and follow spec 07 §2's orphan rule; they are never referenced by a snapshot. *(Amended 2026-12-08, §7: the entry that owns the session lives under `TopTransactionContext`, beyond any executor context, and the transaction callback alone releases it on every end of the transaction.)* |
-| Batching | *(Added 2026-12-08, §7.)* `COPY` and batched `INSERT` stage 1000 rows per `ExecForeignBatchInsert`; the per-row path is used for a `RETURNING` list, a `WITH CHECK OPTION`, BEFORE/AFTER ROW INSERT triggers and a zero-column table — the conditions `postgres_fdw` applies, because core's batched path projects no RETURNING rows. |
+| Batching | *(Added 2026-12-08, §7.)* `COPY` and batched `INSERT` stage 1000 rows per `ExecForeignBatchInsert`; the per-row path is used for a `RETURNING` list, a `WITH CHECK OPTION` and BEFORE/AFTER ROW INSERT triggers — the conditions `postgres_fdw` applies, because core's batched path projects no RETURNING rows. |
 | File size | *(Added 2026-12-08, §7.)* The fork honors `lakehouse.target_file_size` as the managed path does; the stock package has no such GUC and uses the writer's 128 MB default. |
 
 ## 3. Refusals and errors
 
 | Statement or condition | Result |
 |---|---|
-| `INSERT` into a table without `writable 'true'` | core `0A000` (today's T6, unchanged) *(amended 2026-12-08, §7: raised by the begin hook with core's message and a hint, not by core)* |
+| `INSERT` or `COPY FROM` into a table without `writable 'true'` | core `0A000` (today's T6, unchanged) *(amended 2026-12-08, §7: raised by the begin hook with core's message and a hint, not by core)* |
+| `writable` with a value that is not a Boolean (a wrapper without the validator) | `HV005` on INSERT and on SELECT alike: `option "writable" requires a Boolean value` *(added 2026-12-08, review round 1)* |
+| A foreign table without columns | `0A000` at begin — nothing can be staged *(added 2026-12-08, review round 1: the writer would otherwise refuse the empty row at the commit)* |
 | `UPDATE`, `DELETE`, `TRUNCATE`, `MERGE` on a writable table | `0A000` (shared-writer COW needs module 05's qualification) |
 | Time-travel-pinned table: `snapshot_id` option or `FOR … AS OF` | `0A000` before any staging — a pin is a read contract |
 | `ON CONFLICT`, `RETURNING ctid` or any system column | `0A000` (no unique constraints or row identity exist in Iceberg) |
@@ -178,7 +180,19 @@ the amendment where it changes one.
 11. **Cell values the shared codec refuses** (an infinite date or timestamp,
     NaN floats, a type outside the primitive mapping) are refused at the
     commit, with the managed path's messages — the codec is shared verbatim,
-    wording included.
+    wording included. The NaN refusal is pinned on both faces
+    (`staged_insert` for the managed path, the FDW fixture for this band).
+12. **The opt-in is read at each statement's begin.** `ALTER FOREIGN TABLE …
+    OPTIONS (SET writable 'false')` inside a transaction does not touch the
+    rows already staged for that transaction: they commit.
+13. **`DROP FOREIGN TABLE` after an insert in the same transaction** still
+    commits the staged rows: the entry keeps its own copy of the table's
+    name, descriptor and identity, and the drop stays local-only, as for any
+    foreign table.
+14. **Commit order is pinned across OIDs**: the fixture runs the two-table
+    case over six pairs of foreign tables (the failing table second, then
+    first), so a hash-ordered commit cannot pass by the luck of one OID draw
+    (review round 1, finding 5).
 
 ## 8. Follow-ups
 

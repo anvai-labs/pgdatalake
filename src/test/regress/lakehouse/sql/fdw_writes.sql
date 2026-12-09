@@ -44,6 +44,9 @@ MERGE INTO fw_ro USING (SELECT 1 AS id) s ON fw_ro.id = s.id
 EXPLAIN INSERT INTO fw_ro VALUES (1, 'a');
 -- writable 'false' reads as absent
 INSERT INTO fw_rw_false VALUES (1);
+-- a table without columns has nothing a direct insert can stage
+CREATE FOREIGN TABLE fw_zero () SERVER fw_srv OPTIONS (table 'ns.t', writable 'true');
+INSERT INTO fw_zero DEFAULT VALUES;
 
 -- a view over a non-writable table is refused at executor start, same SQLSTATE
 CREATE VIEW fw_v_ro AS SELECT * FROM fw_ro;
@@ -80,6 +83,19 @@ INSERT INTO fw_rw VALUES (1, 'a');
 ROLLBACK;
 SELECT 'open:' || :'fw_state';
 
+-- a value that is not a Boolean is refused the same way on INSERT and on
+-- SELECT, with or without the wrapper validator
+CREATE FOREIGN DATA WRAPPER fw_nv HANDLER lakehouse.lakehouse_fdw_handler;
+CREATE SERVER fw_srv_nv FOREIGN DATA WRAPPER fw_nv
+    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'wh',
+             s3_endpoint 'http://127.0.0.1:9');
+CREATE USER MAPPING FOR CURRENT_USER SERVER fw_srv_nv
+    OPTIONS (s3_access_key 'fw-test', s3_secret_key 'fw-test-secret');
+CREATE FOREIGN TABLE fw_maybe (id bigint) SERVER fw_srv_nv
+    OPTIONS (table 'ns.t', writable 'maybe');
+INSERT INTO fw_maybe VALUES (1);
+SELECT count(*) FROM fw_maybe;
+
 -- the pin of a SOURCE relation is not a pin of the target
 BEGIN;
 INSERT INTO fw_rw SELECT id, label FROM fw_ro FOR VERSION AS OF 5;
@@ -88,8 +104,11 @@ ROLLBACK;
 SELECT 'source-pin:' || :'fw_state';
 
 DROP VIEW fw_v_ro, fw_v_pin;
-DROP FOREIGN TABLE fw_ro, fw_rw, fw_rw_false, fw_pin, fw_json;
+DROP FOREIGN TABLE fw_ro, fw_rw, fw_rw_false, fw_zero, fw_pin, fw_json, fw_maybe;
 DROP USER MAPPING FOR CURRENT_USER SERVER fw_srv;
 DROP SERVER fw_srv;
 DROP FOREIGN DATA WRAPPER fw_w;
+DROP USER MAPPING FOR CURRENT_USER SERVER fw_srv_nv;
+DROP SERVER fw_srv_nv;
+DROP FOREIGN DATA WRAPPER fw_nv;
 DROP EXTENSION lakehouse;

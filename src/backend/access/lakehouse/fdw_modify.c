@@ -432,12 +432,13 @@ lakehouse_fdw_writable_option(ForeignTable *table)
 			continue;
 
 		/*
-		 * A value that is not a Boolean is refused on use, with the table's
-		 * other options (ExtractOptions); until then the table is simply not
-		 * opted in.
+		 * A value that is not a Boolean is refused on use with the same error
+		 * a read of the table gets (ExtractOptions), wrapper or no validator.
 		 */
 		if (!parse_bool(defGetString(def), &writable))
-			return false;
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+					 errmsg("option \"writable\" requires a Boolean value")));
 		return writable;
 	}
 	return false;
@@ -459,6 +460,21 @@ lakehouse_fdw_syscol_walker(Node *node, void *context)
 		return true;
 	}
 	return expression_tree_walker(node, lakehouse_fdw_syscol_walker, context);
+}
+
+static int
+lakehouse_fdw_visible_columns(Relation rel)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	int			n = 0;
+	int			i;
+
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		if (!TupleDescAttr(tupdesc, i)->attisdropped)
+			n++;
+	}
+	return n;
 }
 
 /* Does any expression of a RETURNING list name a system column (ctid, xmin, ...)? */
@@ -508,6 +524,18 @@ lakehouse_fdw_write_begin(ModifyTableState *mtstate, ResultRelInfo *rinfo,
 						RelationGetRelationName(rel)),
 				 errhint("Direct inserts are opt-in: ALTER FOREIGN TABLE \"%s\" OPTIONS (ADD writable 'true').",
 						 RelationGetRelationName(rel))));
+
+	/*
+	 * A row the writer can encode carries at least one field: a foreign table
+	 * without columns has nothing to stage, and the writer would refuse the
+	 * empty row at the commit. Refused here, locally.
+	 */
+	if (lakehouse_fdw_visible_columns(rel) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot insert into foreign table \"%s\": it has no columns",
+						RelationGetRelationName(rel)),
+				 errdetail("A direct insert stages at least one column of each row.")));
 
 	if (plan != NULL && plan->onConflictAction != ONCONFLICT_NONE)
 		ereport(ERROR,
@@ -879,19 +907,16 @@ lakehouse_ExecForeignBatchInsert(EState *estate, ResultRelInfo *rinfo,
  * LAKEHOUSE_FDW_INSERT_BATCH — except where core's batched path cannot
  * deliver: a RETURNING list (ExecBatchInsert projects no RETURNING rows), a
  * WITH CHECK OPTION, or BEFORE/AFTER ROW INSERT triggers (the conditions
- * postgres_fdw applies).  A table with no columns takes the per-row path too.
+ * postgres_fdw applies).
  */
 int
 lakehouse_GetForeignModifyBatchSize(ResultRelInfo *rinfo)
 {
-	Relation	rel = rinfo->ri_RelationDesc;
-
 	if (rinfo->ri_projectReturning != NULL ||
 		rinfo->ri_WithCheckOptions != NIL ||
 		(rinfo->ri_TrigDesc &&
 		 (rinfo->ri_TrigDesc->trig_insert_before_row ||
-		  rinfo->ri_TrigDesc->trig_insert_after_row)) ||
-		RelationGetDescr(rel)->natts == 0)
+		  rinfo->ri_TrigDesc->trig_insert_after_row)))
 		return 1;
 	return LAKEHOUSE_FDW_INSERT_BATCH;
 }

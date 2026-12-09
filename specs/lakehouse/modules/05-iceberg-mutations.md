@@ -51,10 +51,10 @@ on the fork build and, with `--stock`, on the stock PG19 package.
 | F4 | Concurrent writer moves `main` (compatible append) | rebased and committed once; a non-rebaseable change is `40001` with no partial state |
 | F5 | `statement_timeout` while the writer opens the table, during a one-row and a multi-batch `COPY` | no snapshot; the next transaction stages and commits normally |
 | F6 | Permissions | a role without `INSERT` is refused by core; a role's own `INSERT` has no mapping to stage with; an auto-updatable definer view stages with the VIEW OWNER's mapping; the same view reads back under the same identity; a second role's rows in the same transaction are refused `55000` |
-| F7 | Every refusal in §3 of module 05b | the stated SQLSTATE, before any staging or catalog request |
+| F7 | Every refusal in §3 of module 05b | the stated SQLSTATE, before any staging or catalog request; a NaN float is refused `0A000` at the commit with no request; `COPY` into a non-writable table is refused like `INSERT` |
 | F8 | Lost catalog reply after acceptance | `40003`-class reported; reconciliation shows exactly one snapshot; the retry does not duplicate |
 | F9 | Packaging | unmodified PostgreSQL 19 PGXS build and the fork build both compile and link; `pg_dump`/restore of a writable table round-trips the option and no secret; the T6 control still passes on a non-writable table |
-| F10 | Two writable tables in one transaction, second commit fails | the first table's snapshot is committed (spec 07 §4's documented boundary for independent commit systems); reported with the table names for repair |
+| F10 | Two writable tables in one transaction, second commit fails | the first table's snapshot is committed (spec 07 §4's documented boundary for independent commit systems); reported with the table names for repair; the order is first-write order across six pairs of tables, and a failure at the first table commits nothing |
 | F11 | Fragmentation canary | files and bytes produced per single-row transaction reported to the operator; the product doc's cost statement holds (five single-row transactions: five snapshots, five 927-byte data files, ten metadata objects) |
 
 ### Resolving a physical row during a PostgreSQL mutation
