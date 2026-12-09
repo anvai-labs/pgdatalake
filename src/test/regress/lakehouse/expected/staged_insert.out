@@ -246,5 +246,24 @@ SELECT id, d, ts, tstz AT TIME ZONE 'UTC' FROM stg_inf WHERE id >= 11 ORDER BY i
  14 | 01-01-0002 BC | Fri Jan 01 00:00:00 0002 BC | Fri Jan 01 00:00:00 0002 BC
 (4 rows)
 
+-- the shared row codec (lakehouse_rowcodec.c) refuses NaN floats the same
+-- way; the FDW's direct-append band pins the same refusal (module 05b)
+CREATE TABLE stg_nan (id bigint, f float8) USING lakehouse;
+SELECT lakehouse.attach_table('stg_nan'::regclass, 'analytics.staged_nan', 'unreachable_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+INSERT INTO stg_nan VALUES (1, 'NaN'::float8);
+ERROR:  lakehouse: NaN is not supported in managed-table floats yet
+INSERT INTO stg_nan VALUES (2, 1.5);
+SELECT id, f FROM stg_nan ORDER BY id;
+ id |  f  
+----+-----
+  2 | 1.5
+(1 row)
+
+DROP TABLE stg_nan;
 RESET lakehouse.write_mode;
 DROP TABLE stg_inf;

@@ -125,7 +125,7 @@ tests += {
   'sd': meson.project_source_root() / 'src/test/regress/lakehouse',
   'bd': meson.current_build_dir(),
   'regress': {
-    'sql': ['version', 'scan_files', 'fdw', 'fdw_auth', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'request_stats'],
+    'sql': ['version', 'scan_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'request_stats'],
     'test_kwargs': {'timeout': 120},
     'deps': [lakehouse],
   },

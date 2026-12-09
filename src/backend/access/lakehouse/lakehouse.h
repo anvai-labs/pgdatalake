@@ -42,6 +42,8 @@ typedef struct LakehouseOptions
 	 */
 	bool		auto_publish;
 	char	   *snapshot_id;	/* time travel pin (slice 18); NULL = current */
+	bool		writable;		/* FDW direct-append opt-in: OPTIONS (writable
+								 * 'true') (module 05b) */
 	PgDatalakeReadBinding read_binding; /* FDW server-owned read scope */
 } LakehouseOptions;
 

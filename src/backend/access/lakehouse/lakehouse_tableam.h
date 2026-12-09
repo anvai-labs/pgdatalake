@@ -13,6 +13,7 @@
 #include "utils/relcache.h"
 #include "utils/uuid.h"
 #include "lakehouse.h"
+#include "lakehouse_rowcodec.h"
 
 typedef struct LakehouseTombFile
 {
@@ -184,7 +185,6 @@ extern bool lakehouse_has_pending_v3_tombstone(Relation rel);
 extern bool lakehouse_ddl_running_alter_table(void);
 extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
 extern LakehouseWriteEntry *get_write_entry(Relation rel);
-extern char *lakehouse_build_schema_json(TupleDesc tupdesc);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name, bool missing_ok);

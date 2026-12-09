@@ -1,13 +1,18 @@
-# FDW direct writes (proposed band)
+# FDW direct writes (opt-in append band)
 
-**Status: PROPOSAL — not implemented.** Until this band is qualified, the
-read-only refusal in [spec 18 §3c](../18-anvai-lake-dml.md#3c-external-fdw-writes-fail-closed-by-construction)
-remains the contract for external tables. Nothing here changes a released
-behavior, an extension version or the stock package.
+**Status: IMPLEMENTED 2026-12-08** (`fdw_modify.c`, qualified by
+[fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)
+on the fork build and on the stock PG19 package; regress
+`fdw_writes`). The read-only refusal in [spec 18 §3c](../18-anvai-lake-dml.md#3c-external-fdw-writes-fail-closed-by-construction)
+is superseded for tables that opt in and remains the contract for every
+table that does not. *(Superseded 2026-12-08: this page opened as "PROPOSAL
+— not implemented … Until this band is qualified, the read-only refusal
+remains the contract for external tables.")* §7 records where the landed
+band differs from the proposal below; the proposal text is kept as written.
 
 **Read** [shared contracts](00-integration-contracts.md), [spec 22](../22-managed-vs-fdw-shapes.md#3-target-contract-intentional-differences-vs-parity-requirements)
 and [module 05](05-iceberg-mutations.md). **Own** the foreign-modify
-callbacks of `lakehouse_fdw` (a new `fdw_modify.c`, listed in the stock
+callbacks of `lakehouse_fdw` (`fdw_modify.c`, listed in the stock
 package's `SHARED_SOURCES` so both builds carry it), the `writable` table
 option and their fixtures. Do not modify the managed TableAM write path, the
 publisher or the Rust writer: this band reuses `pg_datalake_write_new`,
@@ -16,7 +21,10 @@ publisher or the Rust writer: this band reuses `pg_datalake_write_new`,
 [Spec 17](../17-anvai-lake-product.md#3-visibility-contract-and-customer-workflow)
 keeps the product decision — direct writes, no publication coalescing; its
 former "per statement" wording for the commit unit is superseded by the
-§2 commit boundary here (dated note in spec 17).
+§2 commit boundary here (dated note in spec 17). The row encoding the
+callbacks stage (the typed row-JSON and the schema JSON the writer opens
+with) moved verbatim from `tableam.c` into `lakehouse_rowcodec.c`, a shared
+source both faces compile, so both stage byte-identical rows.
 
 ## 1. Why it is a separate band
 
@@ -33,28 +41,32 @@ The two faces have different jobs over one core (spec 22 §3):
 
 The cost profile is the reason to gate it. A one-row transaction produces a
 one-file snapshot; the small-file debt that [spec 18 §3b](../18-anvai-lake-dml.md#3b-operations-fragmentation-and-maintenance-explicit-caveat)
-documents for the managed COW path applies here to *every* insert. The band
-is therefore opt-in per table, append-only at first, and qualified with the
+documents for the managed COW path applies here to *every* insert. The
+band is therefore opt-in per table, append-only at first, and qualified with the
 same independent-oracle discipline as the managed COW profile.
 
 ## 2. Shape of the first band: opt-in append
 
 | Aspect | Contract |
 |---|---|
-| Opt-in | Foreign-table option `writable 'true'` (`LOPT_TABLE` in `lakehouse_opt_specs[]`). A table without it keeps today's behavior bit for bit, including the T6 refusal control. `IMPORT FOREIGN SCHEMA` never sets it. |
-| DML | `INSERT` (and `COPY FROM` through the FDW's batch-insert path) only. `IsForeignRelUpdatable` reports the `INSERT` bit (`1 << CMD_INSERT`) alone; `ExecForeignUpdate`, `ExecForeignDelete`, `ExecForeignTruncate` and both direct-modify callbacks stay `NULL`, so core refuses them with `0A000` exactly as today. |
-| Callbacks | `BeginForeignInsert` / `EndForeignInsert` open and release one write session per foreign table per transaction; `ExecForeignInsert` stages one row; `ExecForeignBatchInsert` stages a batch and reports every row inserted. `PlanForeignModify` stays `NULL` (no returning of remote identities). |
+| Opt-in | Foreign-table option `writable 'true'` (`LOPT_TABLE` in `lakehouse_opt_specs[]`; a Boolean, checked by the validator and again on use). A table without it keeps today's behavior bit for bit, including the T6 refusal control. `IMPORT FOREIGN SCHEMA` never sets it. |
+| DML | `INSERT` (and `COPY FROM` through the FDW's batch-insert path) only. `IsForeignRelUpdatable` reports the `INSERT` bit (`1 << CMD_INSERT`) alone; `ExecForeignUpdate`, `ExecForeignDelete`, `ExecForeignTruncate` and both direct-modify callbacks stay `NULL`, so core refuses them with `0A000` exactly as today. `PlanForeignModify` stays `NULL` (no returning of remote identities). |
+| Callbacks | `BeginForeignInsert` / `EndForeignInsert` open and release one write session per foreign table per transaction; `ExecForeignInsert` stages one row; `ExecForeignBatchInsert` stages a batch and reports every row inserted. *(Amended 2026-12-08, §7: core in this tree calls `BeginForeignModify`/`EndForeignModify` for INSERT into a plain foreign table and `BeginForeignInsert`/`EndForeignInsert` for COPY and for tuple-routed foreign partitions — both pairs run one begin/end; the session is opened at the first staged row and released by the transaction callback, not at statement end.)* |
 | Commit boundary | Rows are staged per statement and committed **once per transaction per table at `XACT_EVENT_PRE_COMMIT`**, as `postgres_fdw` and the managed cow face do. `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot and no referenced object. "No publication coalescing" means there is no publisher to wait for — it does not mean a non-transactional commit per statement; that alternative is rejected because it would make `ROLLBACK` report success for data the catalog already keeps. |
-| Commit content | One append snapshot per table: `AssertTableUUID`, `AssertRefSnapshotId(main, base)`, schema-id assertion; files written to immutable names under the table location before the commit; nothing is marked published before the catalog verifies the commit. |
-| Conflict | A moved `main` is retried with backoff from the fresh head (appends rebase cleanly), bounded by `lakehouse.commit_retries` — specified in spec 07 §2, not yet a GUC in the code, so the band must add it or pin a fixed bound; the conflict is then `40001` through `lakehouse_commit_errcode`. An ambiguous remote outcome is `40003`-class and must be reconciled (shared remote commit outcome protocol, module 05). |
+| Commit content | One append snapshot per table: `AssertTableUUID`, `AssertRefSnapshotId(main, base)`, schema-id assertion; files written to immutable names under the table location before the commit; nothing is marked published before the catalog verifies the commit. *(Amended 2026-12-08, §7: the unchanged writer asserts the table UUID and the `main` ref for an append and the schema id only for an overwrite; the snapshot carries the schema id resolved at open.)* |
+| Conflict | A moved `main` is retried with backoff from the fresh head (appends rebase cleanly), bounded by `lakehouse.commit_retries` — specified in spec 07 §2, not yet a GUC in the code, so the band must add it or pin a fixed bound; the conflict is then `40001` through `lakehouse_commit_errcode`. An ambiguous remote outcome is `40003`-class and must be reconciled (shared remote commit outcome protocol, module 05). *(Amended 2026-12-08, §7: the bound is pinned at 3.)* |
 | Credentials | The `USER MAPPING` of the role core checked for the relation (`checkAsUser`, else the session user) — the same identity the scan path uses. Storage credentials come from that mapping; nothing is stored in `reloptions` or foreign-table options, so `pg_dump` stays secret-free. |
-| Release | The write session is owned by the executor's query context with a memory-context callback plus a transaction callback: a cancelled statement, `statement_timeout`, ERROR or abort releases the native session. Objects uploaded by an aborted transaction are orphans under the table location and follow spec 07 §2's orphan rule; they are never referenced by a snapshot. |
+| Release | The write session is owned by the executor's query context with a memory-context callback plus a transaction callback: a cancelled statement, `statement_timeout`, ERROR or abort releases the native session. Objects uploaded by an aborted transaction are orphans under the table location and follow spec 07 §2's orphan rule; they are never referenced by a snapshot. *(Amended 2026-12-08, §7: the entry that owns the session lives under `TopTransactionContext`, beyond any executor context, and the transaction callback alone releases it on every end of the transaction.)* |
+| Batching | *(Added 2026-12-08, §7.)* `COPY` and batched `INSERT` stage 1000 rows per `ExecForeignBatchInsert`; the per-row path is used for a `RETURNING` list, a `WITH CHECK OPTION` and BEFORE/AFTER ROW INSERT triggers — the conditions `postgres_fdw` applies, because core's batched path projects no RETURNING rows. |
+| File size | *(Added 2026-12-08, §7.)* The fork honors `lakehouse.target_file_size` as the managed path does; the stock package has no such GUC and uses the writer's 128 MB default. |
 
 ## 3. Refusals and errors
 
 | Statement or condition | Result |
 |---|---|
-| `INSERT` into a table without `writable 'true'` | core `0A000` (today's T6, unchanged) |
+| `INSERT` or `COPY FROM` into a table without `writable 'true'` | core `0A000` (today's T6, unchanged) *(amended 2026-12-08, §7: raised by the begin hook with core's message and a hint, not by core)* |
+| `writable` with a value that is not a Boolean (a wrapper without the validator) | `HV005` on INSERT and on SELECT alike: `option "writable" requires a Boolean value` *(added 2026-12-08, review round 1)* |
+| A foreign table without columns | `0A000` at begin — nothing can be staged *(added 2026-12-08, review round 1: the writer would otherwise refuse the empty row at the commit)* |
 | `UPDATE`, `DELETE`, `TRUNCATE`, `MERGE` on a writable table | `0A000` (shared-writer COW needs module 05's qualification) |
 | Time-travel-pinned table: `snapshot_id` option or `FOR … AS OF` | `0A000` before any staging — a pin is a read contract |
 | `ON CONFLICT`, `RETURNING ctid` or any system column | `0A000` (no unique constraints or row identity exist in Iceberg) |
@@ -63,24 +75,23 @@ same independent-oracle discipline as the managed COW profile.
 | `main` moved by another writer after the retries | `40001` |
 | Catalog commit attempted, outcome unknown | `40003`-class; exactly one snapshot after reconciliation, never two |
 
-## 4. Qualification tests (all required before the band ships)
+*(Amended 2026-12-08, §7: `ON CONFLICT` with a conflict target never reaches
+the FDW — core's planner refuses it with `42P10`, no unique constraint — and
+`MERGE` is refused by core (`0A000`, "cannot execute MERGE on relation"); the
+begin hooks refuse `ON CONFLICT DO NOTHING`, the one form core lets past its
+own checks on a foreign table, with `0A000`. The schema check at the first
+staged row covers column names, format version 2 and unpartitioned tables;
+column types are not compared — see §7.)*
 
-| # | Case | Asserts |
-|---|---|---|
-| F1 | `INSERT` then `COMMIT`, no concurrency | exact read-back through the FDW; an independent reader (Trino or pyiceberg) agrees at the new snapshot; the pinned older snapshot still returns the original rows; one append snapshot, one file set |
-| F2 | `INSERT` then `ROLLBACK`; `INSERT` in a savepoint then `ROLLBACK TO` | no new snapshot; the committed append excludes the rolled-back rows; no object referenced by any snapshot |
-| F3 | `COPY FROM` across a batch boundary and a file-size boundary | one append snapshot; rows exact; files respect the target file size; `inserted` counts match |
-| F4 | Concurrent writer moves `main` (compatible append) | rebased and committed once; a non-rebaseable change is `40001` with no partial state |
-| F5 | Cancel (Ctrl-C, `pg_cancel_backend`) or `statement_timeout` mid-`COPY` | session released (no "resource was not closed"), no snapshot, only orphans |
-| F6 | Permissions | a role without `INSERT` is refused by core; an auto-updatable definer view stages with the VIEW OWNER's mapping; the same table read back uses the same identity |
-| F7 | Every refusal in §3 | the stated SQLSTATE, before any staging or catalog request |
-| F8 | Lost catalog reply after acceptance | `40003`-class reported; reconciliation shows exactly one snapshot; the retry does not duplicate |
-| F9 | Packaging | unmodified PostgreSQL 19 PGXS build and the fork build both compile and link; `pg_dump`/restore of a writable table round-trips the option and no secret; the T6 control still passes on a non-writable table |
-| F10 | Two writable tables in one transaction, second commit fails | the first table's snapshot is committed (spec 07 §4's documented boundary for independent commit systems); reported with the table names for repair |
-| F11 | Fragmentation canary | files and bytes produced per single-row transaction reported to the operator; the product doc's cost statement holds |
+## 4. Qualification tests
 
-Fixtures follow [the qualification module](08-qualification.md): an
-independent row oracle, exact pins and catalog request counters. F1–F3 and
+F1–F11 moved into the boundary-contract table of [module 05](05-iceberg-mutations.md#boundary-contracts-qualified-cow-profile--implemented)
+next to T6 when the band landed (§6). They run in
+[fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)
+against a fake REST origin that serves real Parquet files, records every
+`commitTable` request and object PUT, and can fault a commit on demand
+(a concurrent writer moving `main`, a lost reply, a failed commit); pyarrow
+reads the committed data files as the independent row oracle. F1–F3 and
 F7–F9 run against the fake REST origin; F4 and F8 need a writer that can move
 `main` between requests (the existing catalog-reply-loss fixture pattern).
 
@@ -95,7 +106,100 @@ implied by landing this band.
 
 ## 6. Supersession record
 
-When this band lands, amend spec 18 §3c and spec 22's DML row with a dated
-`## Superseded` entry (RULES §7) and move F1–F11 into the boundary-contract
-table of module 05 next to T6. Until then both documents describe the
-read-only FDW, and that is the contract.
+*Executed 2026-12-08.* Spec 18 §3c and spec 22's DML row carry dated
+supersession entries (RULES §7), F1–F11 sit in module 05's boundary-contract
+table next to T6, and the T6 control itself still passes on a non-writable
+table (the Trino-backed `cow-boundary-check.py` and the fake-origin fixture
+both pin it).
+
+## 7. Where the landed band differs from the proposal
+
+Each item was forced by the code the band met; the contract above carries
+the amendment where it changes one.
+
+1. **`IsForeignRelUpdatable` reports the INSERT bit for every lakehouse
+   foreign table, opted in or not.** Core raises `0A000` "cannot insert into
+   foreign table" only when `ExecForeignInsert` is `NULL`, and answers a
+   missing INSERT bit with `55000` "does not allow inserts" — so a truthful
+   bit would have changed T6's SQLSTATE. Reporting the bit keeps the
+   read-only refusal exactly what it was: the begin hook raises `0A000` with
+   core's message and a hint naming the option. The one observable
+   difference is that a view over a non-writable table now passes the
+   rewriter's auto-updatable test (`pg_relation_is_updatable` reports the
+   bit) and is refused at executor start, by the same `0A000`.
+2. **Both callback pairs, one begin.** Plain `INSERT` uses
+   `BeginForeignModify`/`EndForeignModify`; `COPY` and tuple-routed foreign
+   partitions use `BeginForeignInsert`/`EndForeignInsert`. Neither releases
+   anything at statement end: rows and the write session belong to the
+   transaction (an entry under `TopTransactionContext`, keyed by relation,
+   one per table per transaction), and the transaction callback commits at
+   `PRE_COMMIT`, refuses `PRE_PREPARE`, and releases on every end. A
+   subtransaction-abort callback drops the rows an aborted savepoint
+   subtree staged — the managed path's discipline.
+3. **The write session opens at the first staged row, not at begin.** A
+   zero-row INSERT opens nothing; a refused begin inside a savepoint leaves
+   no entry for a retry after `ROLLBACK TO` to reuse. A cancel or
+   `statement_timeout` that arrived while the writer opened the table is
+   honored before the first row is staged (`CHECK_FOR_INTERRUPTS` after the
+   open): with interrupts held off through COMMIT, a short statement would
+   otherwise commit its rows and report the cancellation on the next
+   statement.
+4. **One identity per table per transaction.** The first statement resolves
+   the mapping owner (the role core checked); a later statement through
+   another role's definer view is refused (`55000`) rather than staging its
+   rows under the first role's credentials. A column-layout change inside the
+   transaction after a write is refused the same way (`55000`), as the managed
+   path refuses it.
+5. **Commit order is first-write order**, so a failing table leaves exactly
+   the earlier ones committed and the error names them (F10); the hash that
+   holds the entries does not decide.
+6. **The commit bound is pinned at 3 retries** (the managed path's number);
+   `lakehouse.commit_retries` remains a GUC to add for both faces together.
+7. **The writer's append commit asserts the table UUID and the `main` ref**,
+   and the schema id only for an overwrite. The appended snapshot carries the
+   schema id resolved at open, which stays a valid schema of the table
+   (Iceberg never renumbers fields), so a concurrent schema change between
+   open and commit leaves the file readable. `AssertCurrentSchemaId` on
+   appends is the writer's to add, for both faces at once.
+8. **The schema check at the first staged row is by column name, format
+   version and partitioning** (the writer's own refusals: `08000`-class
+   with the writer's message). Column *types* are not compared: a hand-written
+   definition whose types differ from the Iceberg table's writes a file
+   Iceberg may refuse to read. `IMPORT FOREIGN SCHEMA` produces the matching
+   definition. Comparing types needs the table's field types through the
+   writer's FFI — the band's first follow-up (§8).
+9. **Batching follows `postgres_fdw`'s conditions** (1000 rows; the per-row
+   path for `RETURNING`, `WITH CHECK OPTION`, row triggers, a zero-column
+   table), because core's batched insert projects no `RETURNING` rows —
+   a batched `INSERT … RETURNING` would return nothing.
+10. **The file-size rollover needs 32 MB of the writer's estimate.** A fresh
+    session estimates 64 bytes per row until its first file teaches it the
+    real average, so one COPY crosses the boundary only with more than
+    `lakehouse.target_file_size / 64` rows at the GUC's minimum (524288 at
+    32 MB); F3 pins that (530000 rows → two files in one snapshot).
+11. **Cell values the shared codec refuses** (an infinite date or timestamp,
+    NaN floats, a type outside the primitive mapping) are refused at the
+    commit, with the managed path's messages — the codec is shared verbatim,
+    wording included. The NaN refusal is pinned on both faces
+    (`staged_insert` for the managed path, the FDW fixture for this band).
+12. **The opt-in is read at each statement's begin.** `ALTER FOREIGN TABLE …
+    OPTIONS (SET writable 'false')` inside a transaction does not touch the
+    rows already staged for that transaction: they commit.
+13. **`DROP FOREIGN TABLE` after an insert in the same transaction** still
+    commits the staged rows: the entry keeps its own copy of the table's
+    name, descriptor and identity, and the drop stays local-only, as for any
+    foreign table.
+14. **Commit order is pinned across OIDs**: the fixture runs the two-table
+    case over six pairs of foreign tables (the failing table second, then
+    first), so a hash-ordered commit cannot pass by the luck of one OID draw
+    (review round 1, finding 5).
+
+## 8. Follow-ups
+
+- Compare column types at the first staged row against the Iceberg table's
+  field types (a writer FFI export), and refuse a mismatch there.
+- `lakehouse.commit_retries` and `AssertCurrentSchemaId` on appends: writer
+  changes that both faces take together.
+- Rows are held in the transaction's memory until pre-commit, as on the
+  managed cow path; a bounded-memory COPY needs the writer to accept a
+  subtransaction-aware discard.

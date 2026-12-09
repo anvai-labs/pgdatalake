@@ -154,5 +154,13 @@ INSERT INTO stg_inf VALUES (12, '0001-01-01 BC'::date, '0001-01-01 00:00:00 BC':
 INSERT INTO stg_inf VALUES (13, '0001-01-01'::date, '0001-01-01 00:00:00'::timestamp, '0001-01-01 00:00:00+00'::timestamptz);
 INSERT INTO stg_inf VALUES (14, '0002-01-01 BC'::date, '0002-01-01 00:00:00 BC'::timestamp, '0002-01-01 00:00:00+00 BC'::timestamptz);
 SELECT id, d, ts, tstz AT TIME ZONE 'UTC' FROM stg_inf WHERE id >= 11 ORDER BY id;
+-- the shared row codec (lakehouse_rowcodec.c) refuses NaN floats the same
+-- way; the FDW's direct-append band pins the same refusal (module 05b)
+CREATE TABLE stg_nan (id bigint, f float8) USING lakehouse;
+SELECT lakehouse.attach_table('stg_nan'::regclass, 'analytics.staged_nan', 'unreachable_srv');
+INSERT INTO stg_nan VALUES (1, 'NaN'::float8);
+INSERT INTO stg_nan VALUES (2, 1.5);
+SELECT id, f FROM stg_nan ORDER BY id;
+DROP TABLE stg_nan;
 RESET lakehouse.write_mode;
 DROP TABLE stg_inf;

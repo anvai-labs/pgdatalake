@@ -10,3 +10,5 @@ agg_pullup.c
 count_exists.c
 reader_quals.c
 reader_scope.c
+lakehouse_rowcodec.c
+fdw_modify.c

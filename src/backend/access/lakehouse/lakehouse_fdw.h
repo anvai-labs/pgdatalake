@@ -207,4 +207,25 @@ extern bool lakehouse_IsForeignScanParallelSafe(PlannerInfo *root,
 extern void lakehouse_ExplainForeignScan(ForeignScanState *node,
 										 ExplainState *es);
 
+/* fdw_modify.c (module 05b: direct append, opt-in per table) */
+extern int	lakehouse_IsForeignRelUpdatable(Relation rel);
+extern void lakehouse_BeginForeignModify(ModifyTableState *mtstate,
+										 ResultRelInfo *rinfo,
+										 List *fdw_private,
+										 int subplan_index, int eflags);
+extern TupleTableSlot *lakehouse_ExecForeignInsert(EState *estate,
+												   ResultRelInfo *rinfo,
+												   TupleTableSlot *slot,
+												   TupleTableSlot *planSlot);
+extern TupleTableSlot **lakehouse_ExecForeignBatchInsert(EState *estate,
+														 ResultRelInfo *rinfo,
+														 TupleTableSlot **slots,
+														 TupleTableSlot **planSlots,
+														 int *numSlots);
+extern int	lakehouse_GetForeignModifyBatchSize(ResultRelInfo *rinfo);
+extern void lakehouse_EndForeignModify(EState *estate, ResultRelInfo *rinfo);
+extern void lakehouse_BeginForeignInsert(ModifyTableState *mtstate,
+										 ResultRelInfo *rinfo);
+extern void lakehouse_EndForeignInsert(EState *estate, ResultRelInfo *rinfo);
+
 #endif							/* LAKEHOUSE_FDW_H */

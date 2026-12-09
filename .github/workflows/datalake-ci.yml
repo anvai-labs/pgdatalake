@@ -310,6 +310,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/managed-parallel-check.py
           python3 src/test/lakehouse/fixtures/managed-scan-origin-check.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
+          # FDW direct append, opt-in per table: F1-F11 of module 05b against a commit-capturing origin
+          python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
@@ -373,6 +375,8 @@ jobs:
             python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/fdw-count-check.py
           python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
+          # the same direct-append band on the stock package (module 05b F9)
+          python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py --stock
           set -o pipefail
           # Keep this TCP listener below the runner's ephemeral port range.
           SCOPED_TLS_PORT=25294 src/test/lakehouse/fixtures/stock-scoped-tls.sh | tee "$RUNNER_TEMP/stock-scoped.log"
