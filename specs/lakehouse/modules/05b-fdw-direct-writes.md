@@ -190,9 +190,16 @@ the amendment where it changes one.
     name, descriptor and identity, and the drop stays local-only, as for any
     foreign table.
 14. **Commit order is pinned across OIDs**: the fixture runs the two-table
-    case over six pairs of foreign tables (the failing table second, then
-    first), so a hash-ordered commit cannot pass by the luck of one OID draw
-    (review round 1, finding 5).
+    case over six pairs of foreign tables in both write orders, the failing
+    table second each time (review round 1, finding 5). The entry hash
+    iterates buckets in index order and, within a bucket, in insertion order
+    (this tree's dynahash appends at the chain's tail), so for a pair in two
+    different buckets one write order disagrees with a hash-ordered commit,
+    and for a pair in one bucket both agree with it; with eight buckets a
+    pair catches the mutation with probability about 7/8 and six pairs miss
+    it only with probability about (1/8)^6. *(Amended 2026-12-09, review
+    round 2: the earlier wording claimed a hash-ordered commit "cannot pass
+    by the luck of one OID draw", which overstated the same-bucket case.)*
 
 ## 8. Follow-ups
 
