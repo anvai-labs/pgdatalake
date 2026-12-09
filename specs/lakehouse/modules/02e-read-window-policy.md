@@ -8,10 +8,14 @@ PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and 
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count
-sets the number of 512 KiB window slots. Each slot tracks one active column
-chunk. Narrow projections use the ordinary growth budget. It declines wider
-projections or ambiguous chunk extents and caps retained growth-window
-payloads at 4 MiB per open file. Projected chunks bound every grown read.
+sets the number of 512 KiB window slots. For nine through sixty-four
+projected physical leaves, the same 4 MiB per-open-file retained budget is
+split across one slot per leaf, rounded down to an 8 KiB multiple (from
+448 KiB at nine leaves down to the 64 KiB growth-probe floor at sixty-four
+leaves). Each slot tracks one active column chunk. Narrow projections use
+the ordinary growth budget. It declines projections wider than sixty-four
+leaves or ambiguous chunk extents and caps retained growth-window payloads
+at 4 MiB per open file. Projected chunks bound every grown read.
 Legacy header buffers, exact page reads, temporary decode buffers, retained
 output batches and simultaneous readers have separate resource requirements.
 In a single-group scan without a reader predicate or deletes, the wide
@@ -479,3 +483,11 @@ owns the 2 MiB later-file cap and exact retained payload charge. The
 whole-group action still requires a threshold below 10000. This first
 rollout used zero as the default gap. The follow-up sets PostgreSQL to a
 16 KiB continued-group gap with 32 KiB reserved for comparison.
+
+On 2026-12-08, the prior 8-leaf ceiling on `budgeted` read windows (which
+declined projections wider than eight physical leaves and fell back to the
+8 KiB read-ahead path, causing wide TPC-DS projections such as 9-column
+`store_sales` scans to see zero window-growth reduction) was superseded by
+splitting the same 4 MiB per-open-file retained budget across 9–64 leaves
+(448 KiB down to the 64 KiB growth-probe floor, aligned to 8 KiB multiples);
+only projections wider than 64 leaves are now declined.

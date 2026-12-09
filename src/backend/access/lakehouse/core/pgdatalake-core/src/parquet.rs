@@ -41,6 +41,9 @@ const PAIRED_PREFETCH_CAP: u64 = 2 * 1024 * 1024;
 const UNPAIRED_WINDOW_MIN: u64 = 256 * 1024;
 const PARQUET_WINDOW_SLOTS: usize = 4;
 const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
+const PARQUET_TOTAL_WINDOW_BUDGET: u64 = PARQUET_WINDOW_SLOTS as u64 * PARQUET_WINDOW_CAP;
+const PARQUET_MAX_BUDGETED_SLOTS: usize =
+    (PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE) as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowBudget {
@@ -65,6 +68,15 @@ impl WindowBudget {
                 bytes_per_slot: PARQUET_WINDOW_CAP / 2,
                 fill_on_continued_miss: false,
             }),
+            (ReadWindowGrowth::Budgeted, ..=PARQUET_MAX_BUDGETED_SLOTS) => {
+                let raw = PARQUET_TOTAL_WINDOW_BUDGET / leaves as u64;
+                let bytes_per_slot = (raw / PARQUET_READ_AHEAD) * PARQUET_READ_AHEAD;
+                Some(Self {
+                    slots: leaves,
+                    bytes_per_slot,
+                    fill_on_continued_miss: false,
+                })
+            }
             _ => None,
         }
     }
@@ -1753,7 +1765,7 @@ impl ParquetRows {
         } else {
             let leaf_count = (0..builder.parquet_schema().num_columns())
                 .filter(|&index| proj_mask.leaf_included(index))
-                .take(PARQUET_WIDE_WINDOW_SLOTS + 1)
+                .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
                 .count();
             WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
                 // In a wide unfiltered single group, each selected
@@ -6028,7 +6040,150 @@ mod pos_delete_applicability_tests {
             assert_eq!(budget.bytes_per_slot, 512 * 1024);
             assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
         }
-        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9).is_none());
+        for leaves in (PARQUET_WIDE_WINDOW_SLOTS + 1)..=64 {
+            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves)
+                .unwrap_or_else(|| panic!("expected budgeted window for {leaves} leaves"));
+            assert_eq!(budget.slots, leaves);
+            assert!(budget.bytes_per_slot >= PARQUET_GROWTH_PROBE);
+            assert_eq!(budget.bytes_per_slot % PARQUET_READ_AHEAD, 0);
+            assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
+            assert!(WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves).is_none());
+            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves).is_none());
+        }
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9)
+                .unwrap()
+                .bytes_per_slot,
+            448 * 1024
+        );
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16)
+                .unwrap()
+                .bytes_per_slot,
+            256 * 1024
+        );
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34)
+                .unwrap()
+                .bytes_per_slot,
+            120 * 1024
+        );
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64)
+                .unwrap()
+                .bytes_per_slot,
+            64 * 1024
+        );
+        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65).is_none());
+    }
+
+    #[test]
+    fn budgeted_window_growth_covers_projections_wider_than_eight_columns() {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::file::properties::WriterProperties;
+
+        // 9-column and 12-column projections (e.g. TPC-DS q68/q72 projecting 9 columns
+        // of store_sales): preserve the ordinary first-pull prefix while reducing
+        // continued-scan requests within the same 4 MiB per-file retained budget.
+        for ncols in [9usize, 12usize] {
+            let col_names: Vec<String> = (0..ncols).map(|i| format!("c{i}")).collect();
+            let columns: Vec<&str> = col_names.iter().map(String::as_str).collect();
+            let count = 2048usize;
+            let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..count).map(|row| format!("{row:0>128}")),
+            ));
+            let batch =
+                RecordBatch::try_from_iter(columns.iter().map(|&column| (column, values.clone())))
+                    .unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(count))
+                .set_data_page_row_count_limit(256)
+                .set_write_batch_size(256)
+                .set_dictionary_enabled(false)
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            let payload = writer.into_inner().unwrap();
+            let metadata =
+                ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload)).unwrap();
+            let chunks: Vec<_> = metadata
+                .metadata()
+                .row_group(0)
+                .columns()
+                .iter()
+                .map(|column| {
+                    let (start, len) = column.byte_range();
+                    start as usize..(start + len) as usize
+                })
+                .collect();
+
+            let mut ranges = Vec::new();
+            let mut first_pull = Vec::new();
+            for growth in [
+                ReadWindowGrowth::Off,
+                ReadWindowGrowth::Auto,
+                ReadWindowGrowth::Budgeted,
+            ] {
+                let fixture = RangeFixture::new(payload.clone());
+                let cache = Box::leak(Box::new(BlockCache::new(0)));
+                let io = fixture.io.clone().with_read_window_growth(growth);
+                let mut rows = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    &columns,
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                assert!(rows.next().unwrap());
+                assert_eq!(rows.value(ncols - 1), CellValue::Str("0".repeat(128)));
+                assert_eq!(
+                    rows.current.as_ref().unwrap().columns(),
+                    batch.slice(0, 1024).columns()
+                );
+                first_pull.push(fixture.ranges());
+                let mut offset = 1024;
+                while let Some(view) = rows.next_batch().unwrap() {
+                    let nrows = view.rows;
+                    assert_eq!(
+                        rows.current.as_ref().unwrap().columns(),
+                        batch.slice(offset, nrows).columns()
+                    );
+                    offset += nrows;
+                }
+                assert_eq!(offset, count);
+                ranges.push(fixture.ranges());
+            }
+            assert_eq!(ranges[1], ranges[0], "{ncols} cols: Auto must decline >4");
+            assert_eq!(
+                first_pull[2], first_pull[0],
+                "{ncols} cols: Budgeted must preserve first-pull prefix"
+            );
+            let continued_off = ranges[0].len() - first_pull[0].len();
+            let continued_budgeted = ranges[2].len() - first_pull[2].len();
+            assert!(
+                continued_budgeted <= ncols && continued_budgeted * 4 < continued_off,
+                "{ncols} cols: expected <= {ncols} continued GETs (<1/4 of off={continued_off}), got budgeted={continued_budgeted}"
+            );
+            let slot_cap = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols)
+                .unwrap()
+                .bytes_per_slot as usize;
+            let continued = &ranges[2][first_pull[2].len()..];
+            for range in continued {
+                assert!(
+                    range.len() <= slot_cap,
+                    "{ncols} cols: {range:?} > {slot_cap}"
+                );
+                assert!(chunks
+                    .iter()
+                    .any(|c| c.start <= range.start && range.end <= c.end));
+            }
+        }
     }
 
     #[test]
