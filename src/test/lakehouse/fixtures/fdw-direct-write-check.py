@@ -475,6 +475,18 @@ def f7_refusals(c):
           "OPTIONS (table '" + c.ns + ".events', writable 'true')")
     expect_error(c.db, "INSERT INTO ev_extra VALUES (1, 'x', 1)", "08000",
                  "column extra is not in table")
+    # a column whose TYPE differs from the Iceberg table's: the file would
+    # carry the local type under the table's field id, so the writer refuses
+    # the session at the first staged row (after its one load of the table)
+    c.sql("CREATE FOREIGN TABLE ev_narrow (score bigint, label integer) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events', writable 'true')")
+    loads = len(c.origin["loads"])
+    expect_error(c.db, "INSERT INTO ev_narrow VALUES (1, 2)", "08000",
+                 "could not open a write session for foreign table \"ev_narrow\"",
+                 "column label of table events has type String in its current schema; "
+                 "the definition writes Int")
+    assert len(c.origin["loads"]) == loads + 1, c.origin["loads"]
+    assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
     # an unsupported cell value is refused at the commit, before any request
     c.resets()
     c.sql("CREATE FOREIGN TABLE ev_dates (score bigint, d date) SERVER fdwcat "

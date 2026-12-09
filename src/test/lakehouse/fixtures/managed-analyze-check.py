@@ -389,6 +389,22 @@ def exercise(db, directory):
             assert summary.get("operation") in ("overwrite", "delete"), summary
             assert int(summary.get("deleted-data-files", "0")) == 2 and int(summary.get("added-data-files", "0")) == 0, summary
             assert sql(db, "SELECT count(*) FROM eventsco WHERE ctid::text IS NOT NULL") == "0"
+            # A column whose type differs from the Iceberg table's is refused
+            # when the write session opens (lakehouse_rowcodec's types must
+            # equal the table's current field types, both write faces): the
+            # file would carry the local type under the table's field id.
+            sql(db, f"""
+                CREATE TABLE eventsco_narrow (score bigint, label integer) USING lakehouse
+                    WITH (write_mode='cow');
+                SELECT lakehouse.attach_table('eventsco_narrow', '{db}.eventsco', 'cowcat');
+            """)
+            try:
+                sql(db, "INSERT INTO eventsco_narrow VALUES (1, 2)")
+                raise AssertionError("a narrowed column type opened a managed write session")
+            except RuntimeError as e:
+                assert "08000" in str(e) and "the definition writes Int" in str(e), e
+            assert len(posts) == 1, posts
+            print(json.dumps({"case": "managed-write-type-check"}), flush=True)
         # staged + published base (#164): readers pin max(published_snapshot_id),
         # so a ledger DELETE alone cannot hide published rows.  TRUNCATE deletes
         # the unpublished segments (MVCC) and, at PRE_COMMIT, overwrites THAT

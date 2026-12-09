@@ -197,7 +197,7 @@ impl CatalogClient {
             ))
         })?;
         let mut field_ids = std::collections::BTreeMap::new();
-        for (name, _) in columns {
+        for (name, local) in columns {
             let field = schema
                 .fields
                 .iter()
@@ -207,6 +207,17 @@ impl CatalogClient {
                         "write path: column {name} is not in table {table}'s schema"
                     ))
                 })?;
+            // The data file carries the LOCAL type under the table's field
+            // id. A different type in the table's current schema would make a
+            // file Iceberg may refuse to read, so the two must be equal:
+            // decimal precision and scale, the timestamp variants and fixed
+            // lengths included (module 05b §7 item 8, both write faces).
+            if field.r#type != *local {
+                return Err(crate::storage::StorageError::Config(format!(
+                    "write path: column {name} of table {table} has type {:?} in its current schema; the definition writes {:?}",
+                    field.r#type, local
+                )));
+            }
             field_ids.insert(name.clone(), field.id);
         }
         let base_manifest_list = md.current_snapshot().map(|snap| snap.manifest_list.clone());
@@ -1417,6 +1428,52 @@ mod tests {
             result,
             Err(crate::storage::StorageError::Conflict(_))
         ));
+    }
+
+    /// The write session opens only for columns whose local type equals the
+    /// table's current field type: a data file carries the local type under
+    /// the table's field id, and a mismatch is a file Iceberg may refuse to
+    /// read. Equal types (decimal precision and scale included) open; a
+    /// narrower or different type is refused with both types named.
+    #[test]
+    fn write_table_open_refuses_a_type_the_table_does_not_have() {
+        use crate::catalog::metadata::IcebergType;
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let metadata = overwrite_metadata_file(dir.path(), &location);
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr());
+        let listener = server.clone();
+        let worker = std::thread::spawn(move || {
+            for req in listener.incoming_requests() {
+                let response = if req.url().contains("/v1/config") {
+                    tiny_http::Response::from_string(r#"{"defaults":{},"overrides":{}}"#)
+                } else {
+                    tiny_http::Response::from_string(
+                        serde_json::json!({"metadata-location": metadata}).to_string(),
+                    )
+                };
+                req.respond(response).unwrap();
+            }
+        });
+        let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
+        // the fixture's schema is `id long`
+        let opened =
+            client.write_table_open(&["ns"], "t", &[("id".to_string(), IcebergType::Long)]);
+        assert!(opened.is_ok(), "an equal type must open the write session");
+        let narrowed =
+            client.write_table_open(&["ns"], "t", &[("id".to_string(), IcebergType::Int)]);
+        server.unblock();
+        worker.join().unwrap();
+        let msg = match narrowed {
+            Err(crate::storage::StorageError::Config(m)) => m,
+            Err(other) => panic!("expected a Config refusal, got {other}"),
+            Ok(_) => panic!("a narrowed type opened a write session"),
+        };
+        assert!(
+            msg.contains("column id of table t has type Long in its current schema; the definition writes Int"),
+            "{msg}"
+        );
     }
 
     #[test]
