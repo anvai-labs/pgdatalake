@@ -516,6 +516,47 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
                    " ALTER TABLE events DROP CONSTRAINT IF EXISTS nosuch;")
         refused(db, "ALTER TABLE events ALTER COLUMN extra DROP EXPRESSION;", "55000",
                 "not a generated column")
+        # A no-op is not a change: SET NOT NULL, or a NOT NULL constraint
+        # added, on a column that is already NOT NULL leaves the fingerprint
+        # as it is and is core's to answer.
+        sql(db, "ALTER TABLE events ALTER COLUMN id SET NOT NULL;")
+        refused(db, "ALTER TABLE events ADD CONSTRAINT events_id_nn2 NOT NULL id;", "55000",
+                "already exists")
+        assert not requests, requests
+        # Attaching the table as a partition is the same trap: the fingerprint
+        # reads pg_class.relispartition and is NULL for a partition, so every
+        # read would fail with "source schema changed" until a fresh
+        # enrollment, which the tombstone forbids.  The statement names the
+        # parent; the relation examined is the one being attached.  A DEFAULT
+        # bound needs no validation scan (one could not run here: the attach
+        # makes the table a partition first, and the scan's binding check then
+        # refuses).  Refused for a heap and for a managed partitioned parent,
+        # and the table stays a plain table with a fingerprint.
+        sql(db, "CREATE TABLE events_pt (id bigint NOT NULL, extra varchar(12)) PARTITION BY RANGE (id);"
+                " CREATE TABLE events_mpt (id bigint NOT NULL, extra varchar(12)) PARTITION BY RANGE (id) USING lakehouse")
+        plain = ("SELECT relispartition, lakehouse.capture_source_columns('events'::regclass) IS NOT NULL"
+                 " FROM pg_class WHERE oid = 'events'::regclass")
+        assert sql(db, plain) == "f|t"
+        for parent in ("events_pt", "events_mpt"):
+            refused(db, f"ALTER TABLE {parent} ATTACH PARTITION events DEFAULT;", "0A000",
+                    "pending v3 tombstone", '"public.events"')
+        assert sql(db, plain) == "f|t"
+        # Two laws of the hook: only the owner sees a refusal, and only for a
+        # column the relation has.  For a role that owns neither the table nor
+        # the parent, for one that owns the parent but not the attached table,
+        # and for a missing column, core speaks first, as without the hook.
+        refused(db, f"SET ROLE {role}; ALTER TABLE events ALTER COLUMN id DROP NOT NULL;", "42501", "owner")
+        sql(db, f"GRANT CREATE ON SCHEMA public TO {role}; ALTER TABLE events_pt OWNER TO {role}")
+        refused(db, f"SET ROLE {role}; ALTER TABLE events_pt ATTACH PARTITION events DEFAULT;", "42501",
+                "owner of table events")
+        assert sql(db, plain) == "f|t"
+        sql(db, "DROP TABLE events_pt; DROP TABLE events_mpt;"
+                f" REVOKE CREATE ON SCHEMA public FROM {role}")
+        for statement in ("ALTER TABLE events ALTER COLUMN no_such_column TYPE text;",
+                          "ALTER TABLE events ALTER COLUMN no_such_column DROP NOT NULL;",
+                          "ALTER TABLE events ADD CONSTRAINT events_nope NOT NULL no_such_column;"):
+            message = refused(db, statement, "42703", "does not exist")
+            assert "tombstone" not in message, message
         assert not requests, requests
         # The guard decides the constraint's type: a CHECK and a FOREIGN KEY,
         # the only other kinds a capture-bound table can hold (NOT VALID; a

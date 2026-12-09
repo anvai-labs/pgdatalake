@@ -111,17 +111,22 @@ pending tombstone with its capture state. A `DROP TABLE` from a
 `REPEATABLE READ` transaction whose snapshot predates the tombstone's
 commit fails with the ledger's foreign-key error (`23503`), table and
 ledger intact, and a new transaction drops the relation. While one is
-pending, every subcommand that changes a column the source fingerprint
+pending, every subcommand that changes what the source fingerprint
 records is refused ahead of the statement (`0A000`): ADD, RENAME and
 DROP COLUMN, ALTER COLUMN TYPE, SET and DROP NOT NULL, a NOT NULL
-constraint added or dropped, DROP EXPRESSION. The change needs a fresh
-enrollment, which a pending tombstone forbids. A type change made in
-place (a typmod alone) changes the catalog only, and the fingerprint with
-it, so the table would read as "managed capture source schema changed"
-until one; a change that needs a rebuild meets this refusal before the
-access method's own. A default, statistics, storage or identity change
-touches no fingerprinted field and is left alone. The experimental
-ledger is outside the append publisher's input.
+constraint added or dropped, DROP EXPRESSION, and ATTACH PARTITION,
+since the fingerprint is NULL for a partition
+(`pg_class.relispartition`). The change needs a fresh enrollment, which
+a pending tombstone forbids. A type change made in place (a typmod
+alone) changes the catalog only, and the fingerprint with it, so the
+table would read as "managed capture source schema changed" until one; a
+change that needs a rebuild meets this refusal before the access
+method's own. ALTER COLUMN TYPE is refused whatever the target type, the
+same type included: the hook would have to repeat core's conversion to
+tell them apart. A default, statistics, storage or identity change
+touches no fingerprinted field and is left alone, and so is SET NOT
+NULL, or a NOT NULL constraint added, on a column that is already NOT
+NULL. The experimental ledger is outside the append publisher's input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live

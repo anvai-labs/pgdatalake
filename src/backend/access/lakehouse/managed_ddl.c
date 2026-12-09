@@ -54,6 +54,16 @@
  *   changes no fingerprinted field is not this guard's
  *   (lakehouse_ddl_changes_fingerprint), and nothing changes for a table
  *   without a pending tombstone.
+ * - ATTACH PARTITION of a capture-bound table is refused while a managed v3
+ *   tombstone is pending, for the same reason: the source fingerprint reads
+ *   pg_class as well (lakehouse.capture_source_columns yields NULL unless
+ *   the relation is a plain, permanent table), so from the attach on every
+ *   read fails with "managed capture source schema changed".  The statement
+ *   names the parent; the relation examined is the one being attached, for
+ *   its owner alone (lakehouse_ddl_guard_attach_partition).  DETACH PARTITION
+ *   is not guarded: it only undoes an attach.  A managed table's persistence
+ *   never changes either: SET UNLOGGED rebuilds, which the access method
+ *   refuses.
  * - A column added after a write in the same transaction is left to the
  *   write path, as the bound-capture path already does: the next write
  *   under the changed layout is refused (55000) before it touches the
@@ -67,12 +77,14 @@
  * Preloaded-library law: the hook runs for every utility statement in every
  * database.  It acts only on an ALTER TABLE that adds or drops a column,
  * changes a column's type, nullability or expression, adds or drops a
- * constraint (deciding a NOT NULL one alone), sets or resets a relation
- * option, or sets the access method, and on a column RENAME of a table or
- * materialized view (a RenameStmt), only on a relation of this access
- * method (lakehouse_am_oid_if_exists() is InvalidOid where the extension is
- * not installed), and only for the relation's owner (core refuses everyone
- * else afterwards, as it would have anyway).  It holds no lock when it
+ * constraint (deciding a NOT NULL one alone), attaches a relation as a
+ * partition (examining the relation being attached), sets or resets a
+ * relation option, or sets the access method, and on a column RENAME of a
+ * table or materialized view (a RenameStmt), only on a relation of this
+ * access method (lakehouse_am_oid_if_exists() is InvalidOid where the
+ * extension is not installed), and only for the relation's owner (core
+ * refuses everyone else afterwards, as it would have anyway).  It holds no
+ * lock when it
  * returns: a share lock held into standard_ProcessUtility's lock request
  * turned two concurrent identical ALTERs on one heap table into a
  * lock-upgrade deadlock, on tables this extension does not own.  Each
@@ -619,6 +631,25 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 }
 
 /*
+ * Does `rel` have a column `name`, and is it NOT NULL?  One pg_attribute
+ * lookup; `not_null` may be NULL when the caller does not ask.
+ */
+static bool
+lakehouse_ddl_column_of(Relation rel, const char *name, bool *not_null)
+{
+	HeapTuple	tup = SearchSysCacheAttName(RelationGetRelid(rel), name);
+	bool		found = HeapTupleIsValid(tup);
+
+	if (found)
+	{
+		if (not_null != NULL)
+			*not_null = ((Form_pg_attribute) GETSTRUCT(tup))->attnotnull;
+		ReleaseSysCache(tup);
+	}
+	return found;
+}
+
+/*
  * Would `cmd` change a column of `rel` that the source fingerprint records
  * (lakehouse.capture_source_columns: attnum, attname, atttypid, atttypmod,
  * attcollation, attnotnull, attgenerated)?  On a capture-bound table such a
@@ -632,6 +663,11 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
  *     NOT NULL (managed-v3-delete-guard.py builds that state).
  *   - ADD CONSTRAINT ... NOT NULL: attnotnull, the change of SET NOT NULL
  *     through the table-constraint syntax.
+ *   On a column that is already NOT NULL, SET NOT NULL and ADD CONSTRAINT
+ *   ... NOT NULL change nothing and are not this guard's: one pg_attribute
+ *   lookup decides it (lakehouse_ddl_column_of).  ALTER COLUMN TYPE to the
+ *   identical type cannot be told apart here without repeating core's own
+ *   conversion, so every ALTER COLUMN TYPE is refused.
  *   - DROP CONSTRAINT of a NOT NULL constraint: attnotnull, the change of
  *     DROP NOT NULL.
  *   - DROP EXPRESSION: attgenerated, of a stored generated column.  A
@@ -663,6 +699,8 @@ lakehouse_ddl_changes_fingerprint(Relation rel, AlterTableCmd *cmd, const char *
 	HeapTuple	tup;
 	Form_pg_attribute att;
 	bool		stored;
+	bool		not_null;
+	bool		nullable = false;
 	Constraint *con;
 	ListCell   *lc;
 	Oid			conoid;
@@ -670,18 +708,23 @@ lakehouse_ddl_changes_fingerprint(Relation rel, AlterTableCmd *cmd, const char *
 	switch (cmd->subtype)
 	{
 		case AT_AlterColumnType:
-			if (cmd->name == NULL || !SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
-															CStringGetDatum(cmd->name)))
+			if (cmd->name == NULL || !lakehouse_ddl_column_of(rel, cmd->name, NULL))
 				return false;
 			*what = "ALTER COLUMN TYPE";
 			return true;
 
-		case AT_SetNotNull:
 		case AT_DropNotNull:
-			if (cmd->name == NULL || !SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
-															CStringGetDatum(cmd->name)))
+			if (cmd->name == NULL || !lakehouse_ddl_column_of(rel, cmd->name, NULL))
 				return false;
-			*what = cmd->subtype == AT_SetNotNull ? "SET NOT NULL" : "DROP NOT NULL";
+			*what = "DROP NOT NULL";
+			return true;
+
+		case AT_SetNotNull:
+			/* A column that is already NOT NULL changes nothing. */
+			if (cmd->name == NULL || !lakehouse_ddl_column_of(rel, cmd->name, &not_null) ||
+				not_null)
+				return false;
+			*what = "SET NOT NULL";
 			return true;
 
 		case AT_DropExpression:
@@ -708,11 +751,13 @@ lakehouse_ddl_changes_fingerprint(Relation rel, AlterTableCmd *cmd, const char *
 			{
 				Node	   *key = lfirst(lc);
 
-				if (!IsA(key, String) ||
-					!SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(relid),
-										   CStringGetDatum(strVal(key))))
+				if (!IsA(key, String) || !lakehouse_ddl_column_of(rel, strVal(key), &not_null))
 					return false;
+				nullable = nullable || !not_null;
 			}
+			/* A column that is already NOT NULL changes nothing. */
+			if (!nullable)
+				return false;
 			*what = "ADD CONSTRAINT ... NOT NULL";
 			return true;
 
@@ -780,6 +825,53 @@ lakehouse_ddl_guard_fingerprint(Oid relid, List *cmds, bool recurse)
 	}
 }
 
+/*
+ * Refuse ATTACH PARTITION of a capture-bound relation that has a pending
+ * managed v3 tombstone (spec 18, "Experimental local DELETE at a v3
+ * anchor"), like the column changes: the source fingerprint reads
+ * pg_class too (lakehouse.capture_source_columns yields NULL unless the
+ * relation is a plain, permanent table), so from the attach on every read
+ * fails with "managed capture source schema changed" until a fresh
+ * enrollment, which the tombstone's binding guard refuses.  The statement
+ * names the parent; the relation to examine is the one being attached, and
+ * only that one: the statement does not recurse, and a bound table is a
+ * plain table, never the parent.  Like the other guards, only for the owner
+ * of the attached relation, so that core's own permission check comes first
+ * for everyone else.  DETACH PARTITION is not guarded: it makes a partition
+ * a plain table again, and a capture-bound relation can be a partition only
+ * through an attach made without a pending tombstone.
+ */
+static void
+lakehouse_ddl_guard_attach_partition(List *cmds)
+{
+	ListCell   *lc;
+
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+		PartitionCmd *pc;
+		Oid			relid;
+		Relation	rel;
+
+		if (cmd->subtype != AT_AttachPartition || cmd->def == NULL ||
+			!IsA(cmd->def, PartitionCmd))
+			continue;
+		pc = (PartitionCmd *) cmd->def;
+		/* A relation that does not exist is core's own error. */
+		relid = RangeVarGetRelid(pc->name, NoLock, true);
+		if (!OidIsValid(relid) || !object_ownercheck(RelationRelationId, relid, GetUserId()))
+			continue;
+		rel = lakehouse_ddl_open(relid);
+		if (rel == NULL)
+			continue;
+		if (lakehouse_ddl_is_managed(rel))
+			lakehouse_ddl_refuse_pending_v3_tombstone(rel,
+													  lakehouse_rel_is_capture_bound(relid),
+													  "ATTACH PARTITION");
+		lakehouse_ddl_close(rel);
+	}
+}
+
 static void
 lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 {
@@ -788,6 +880,7 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	bool		any_am = false;
 	bool		any_relopts = false;
 	bool		any_fingerprint = false;
+	bool		any_attach = false;
 	const char *amname = NULL;
 	Oid			relid;
 	ListCell   *lc;
@@ -799,6 +892,9 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 
 		if (cmd->subtype == AT_DropColumn)
 			any_drop = true;
+
+		if (cmd->subtype == AT_AttachPartition)
+			any_attach = true;
 
 		switch (cmd->subtype)
 		{
@@ -832,7 +928,8 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 			cmd->subtype == AT_ResetRelOptions)
 			any_relopts = true;
 	}
-	if (!any_drop && !any_fixed && !any_am && !any_relopts && !any_fingerprint)
+	if (!any_drop && !any_fixed && !any_am && !any_relopts && !any_fingerprint &&
+		!any_attach)
 		return;
 
 	/*
@@ -859,6 +956,8 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 		if (any_fingerprint)
 			lakehouse_ddl_guard_fingerprint(relid, stmt->cmds,
 											stmt->relation->inh);
+		if (any_attach)
+			lakehouse_ddl_guard_attach_partition(stmt->cmds);
 		if (any_relopts)
 			lakehouse_ddl_guard_reloptions(relid, stmt->cmds,
 										   stmt->relation->inh);
