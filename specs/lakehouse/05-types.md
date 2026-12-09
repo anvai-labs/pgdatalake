@@ -127,7 +127,8 @@ Iceberg (field-ID preserved) — data files untouched.
 remote schema (spec 22 §2.2) found the unscoped reader refusing the whole
 scan — `column "extra" not in parquet schema for projection …` — as soon as
 one live file predated a projected column. The unscoped read path (a
-`PreparedReadPlan` without a scope: every attached and staged table) now
+`PreparedReadPlan` without a scope: every attached and staged table, and an
+unbound foreign table) now
 reads a column a file provably lacks as NULL, of the column's own type,
 when (1) the table's current schema lists the column as optional and
 without an initial default, and (2) the file's root fields all carry

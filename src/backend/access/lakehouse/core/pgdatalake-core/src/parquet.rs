@@ -2139,64 +2139,53 @@ fn logical_parquet_names<'a>(
 /// IDs show it — so the file's rows read NULL for it (spec 05 §4: adding an
 /// optional column is transparent).
 ///
-/// An ID-bearing file (every root field carries an Iceberg field ID) is
-/// held to the format's rule that a column IS its field ID: a field found
-/// by name must carry the column's ID, or the name belongs to a column
-/// since dropped and this column is absent here (its values are not the
-/// new column's); the column's ID under another spelling is a rename this
-/// path does not resolve (reported with the spelling). Without IDs the
-/// name alone decides, and absence proves nothing: such a file cannot tell
-/// a column added later from one renamed. A required column, or one with an
-/// initial default, never reads NULL for its absence.
+/// An ID-bearing file (every root field carries an Iceberg field ID, which
+/// starts at 1) is held to the format's rule that a column IS its field
+/// ID: among the fields spelled like the column, the one carrying the
+/// column's ID is it; otherwise the name belongs to a column since dropped
+/// and this column is absent here (its values are not the new column's);
+/// the column's ID under another spelling is a rename this path does not
+/// resolve (reported with the spelling). Without IDs the name alone
+/// decides, and absence proves nothing: such a file cannot tell a column
+/// added later from one renamed. A required column, or one with an initial
+/// default, never reads NULL for its absence.
 fn logical_field_index(
     name: &str,
     logical_names: &[&str],
     parquet: &parquet::schema::types::SchemaDescriptor,
     columns: Option<SchemaColumns<'_>>,
 ) -> Result<Option<usize>, StorageError> {
-    let by_name = logical_names
+    let by_name: Vec<usize> = logical_names
         .iter()
-        .position(|logical| !logical.is_empty() && *logical == name);
+        .enumerate()
+        .filter(|(_, logical)| !logical.is_empty() && **logical == name)
+        .map(|(index, _)| index)
+        .collect();
     let fields = parquet.root_schema().get_fields();
+    // an Iceberg field ID starts at 1: anything else is no ID
     let file_ids: Option<Vec<i64>> = fields
         .iter()
         .map(|field| {
             let info = field.get_basic_info();
-            info.has_id().then(|| i64::from(info.id()))
+            info.has_id()
+                .then(|| i64::from(info.id()))
+                .filter(|id| *id > 0)
         })
         .collect();
+    let by_name_alone = by_name
+        .first()
+        .copied()
+        .map(Some)
+        .ok_or_else(|| absent_column(name, logical_names));
     let Some(column) = columns.and_then(|columns| columns.get(name)) else {
-        return by_name
-            .map(Some)
-            .ok_or_else(|| absent_column(name, logical_names));
+        return by_name_alone;
     };
     let Some(file_ids) = file_ids else {
-        return by_name
-            .map(Some)
-            .ok_or_else(|| absent_column(name, logical_names));
+        return by_name_alone;
     };
-    let reads_null = || {
-        column
-            .absent
-            .is_some()
-            .then_some(())
-            .ok_or_else(|| absent_column(name, logical_names))
-    };
-    if let Some(index) = by_name {
-        if file_ids[index] == column.id {
-            return Ok(Some(index));
-        }
-        // the name belongs to a column since dropped; this column is absent
-        return if column.absent.is_some() {
-            Ok(None)
-        } else {
-            Err(StorageError::Config(format!(
-                "column {name:?} (Iceberg field ID {}) is written in this file under field ID {}, \
-                 a dropped column of that name; a required column, or one with an initial default, \
-                 a file lacks does not read as NULL",
-                column.id, file_ids[index]
-            )))
-        };
+    // the field that carries the column's ID under the column's name
+    if let Some(&index) = by_name.iter().find(|&&index| file_ids[index] == column.id) {
+        return Ok(Some(index));
     }
     if let Some(spelling) = fields
         .iter()
@@ -2209,7 +2198,25 @@ fn logical_field_index(
             column.id
         )));
     }
-    reads_null()?;
+    if let Some(&index) = by_name.first() {
+        // the name is a dropped column's here, spelled under another ID;
+        // this column is absent
+        return if column.absent.is_some() {
+            Ok(None)
+        } else {
+            Err(StorageError::Config(format!(
+                "column {name:?} (Iceberg field ID {}) is written in this file under field ID {}, \
+                 a dropped column of that name; a required column, or one with an initial default, \
+                 a file lacks does not read as NULL",
+                column.id, file_ids[index]
+            )))
+        };
+    }
+    column
+        .absent
+        .is_some()
+        .then_some(())
+        .ok_or_else(|| absent_column(name, logical_names))?;
     Ok(None)
 }
 
@@ -4097,6 +4104,87 @@ mod tests {
         let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
+    }
+
+    /// `extra` through the two edge files of the ID gate: a field ID of 0
+    /// is no ID (the file is read by name, as before), and of two fields
+    /// spelled alike the one carrying the column's ID is the column.
+    #[test]
+    fn the_id_gate_takes_a_real_id_and_the_matching_of_alike_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |key: &str, third: (&str, i64), fourth: Option<(&str, i64)>| {
+            let field = |name: &str, ty: DataType, id: i64| {
+                Field::new(name, ty, true).with_metadata(std::collections::HashMap::from([(
+                    "PARQUET:field_id".into(),
+                    id.to_string(),
+                )]))
+            };
+            let mut fields = vec![
+                field("id", DataType::Int64, 1),
+                field("val", DataType::Utf8, 2),
+                field(third.0, DataType::Utf8, third.1),
+            ];
+            let mut columns: Vec<Arc<dyn arrow::array::Array>> = vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(StringArray::from(vec!["x", "y", "z"])),
+            ];
+            if let Some((name, id)) = fourth {
+                fields.push(field(name, DataType::Utf8, id));
+                columns.push(Arc::new(StringArray::from(vec!["p", "q", "r"])));
+            }
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let file = std::fs::File::create(dir.path().join(key)).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+        write("zero.parquet", ("extra", 0), None);
+        write("alike.parquet", ("extra", 3), Some(("extra", 4)));
+        let io = evolution_io(dir.path());
+        let schema = BTreeMap::from([(
+            "extra".to_owned(),
+            SchemaColumn {
+                id: 4,
+                absent: Some(DataType::Utf8),
+            },
+        )]);
+        let read = |key: &str| {
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                key,
+                &["id", "extra"],
+                RowDeletes::default(),
+                None,
+                None,
+                Some(&schema),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            while rows.next().unwrap() {
+                seen.push(rows.value(1));
+            }
+            seen
+        };
+        assert_eq!(
+            read("zero.parquet"),
+            vec![
+                CellValue::Str("x".into()),
+                CellValue::Str("y".into()),
+                CellValue::Str("z".into())
+            ],
+            "a field ID of 0 is no ID: the name decides, as before"
+        );
+        assert_eq!(
+            read("alike.parquet"),
+            vec![
+                CellValue::Str("p".into()),
+                CellValue::Str("q".into()),
+                CellValue::Str("r".into())
+            ],
+            "of two fields spelled alike, the one with the column's ID is the column"
+        );
     }
 
     fn evolution_io(dir: &std::path::Path) -> StorageIo {
