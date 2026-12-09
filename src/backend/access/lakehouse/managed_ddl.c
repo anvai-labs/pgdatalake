@@ -626,12 +626,21 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
  * this guard:
  *
  *   - ALTER COLUMN TYPE: the type, the typmod or the collation.
- *   - SET NOT NULL and DROP NOT NULL: attnotnull.
+ *   - SET NOT NULL and DROP NOT NULL: attnotnull.  SET NOT NULL writes the
+ *     flag before its validation scan, whose binding check then refuses the
+ *     change, so it lands only where a validated CHECK already implies the
+ *     NOT NULL (managed-v3-delete-guard.py builds that state).
  *   - ADD CONSTRAINT ... NOT NULL: attnotnull, the change of SET NOT NULL
  *     through the table-constraint syntax.
  *   - DROP CONSTRAINT of a NOT NULL constraint: attnotnull, the change of
  *     DROP NOT NULL.
- *   - DROP EXPRESSION: attgenerated, of a stored generated column.
+ *   - DROP EXPRESSION: attgenerated, of a stored generated column.  A
+ *     capture-bound table cannot hold one today: enrollment refuses a table
+ *     with a generated column, adding one before enrollment meets the
+ *     fixed-layout rule and after it the rebuild refusal, and SET EXPRESSION
+ *     of a plain column is core's error (managed-capture-binding-check.py).
+ *     The branch keeps the guard whole by field and is not reached; it is
+ *     here so that the refusal stands the day a generated column can be bound.
  *
  * No other subcommand does, and none other is this guard's: a default,
  * statistics, per-column options, storage and compression touch other

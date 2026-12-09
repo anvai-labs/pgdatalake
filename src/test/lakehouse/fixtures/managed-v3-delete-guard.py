@@ -260,6 +260,30 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                 "until the ledger row is removed or the relation is dropped")
         assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
         assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
+    # SET NOT NULL writes attnotnull before its validation scan, and that
+    # bound scan's binding check then trips on the change (55000 "source
+    # schema changed"), so it cannot land on a capture-bound table by itself.
+    # A validated CHECK (score IS NOT NULL) lets it skip the scan: that is the
+    # state in which it would land without the hook.  It takes an owner the
+    # bound scan admits -- a superuser never is (an operator-owned credential
+    # mapping) -- so the reader, who holds the read grant, takes the table.
+    sql(db, f"GRANT CREATE ON SCHEMA public TO {reader}; ALTER TABLE managed OWNER TO {reader}")
+    sql(db, f"""
+        SET ROLE {reader};
+        BEGIN;
+        ALTER TABLE managed ADD CONSTRAINT managed_score_nn CHECK (score IS NOT NULL) NOT VALID;
+        ALTER TABLE managed VALIDATE CONSTRAINT managed_score_nn;
+        COMMIT;
+    """)
+    assert sql(db, "SELECT convalidated FROM pg_constraint WHERE conrelid = 'managed'::regclass"
+                   " AND conname = 'managed_score_nn'") == "t"
+    # With the hook the refusal comes ahead of the statement; were it ever to
+    # pass, the script rolls it back, and the column stays nullable.
+    refused(db, f"SET ROLE {reader}; BEGIN; ALTER TABLE managed ALTER COLUMN score SET NOT NULL; ROLLBACK;",
+            "0A000", "pending v3 tombstone")
+    assert sql(db, "SELECT attnotnull FROM pg_attribute WHERE attrelid = 'managed'::regclass"
+                   " AND attname = 'score'") == "f"
+    sql(db, f"SET ROLE {reader}; ALTER TABLE managed DROP CONSTRAINT managed_score_nn")
     assert ledger() == expected
     assert sql(db, f"SELECT count(*) FROM {SEG}") == "0"
     assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts") == "0"

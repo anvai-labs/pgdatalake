@@ -517,6 +517,40 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
         refused(db, "ALTER TABLE events ALTER COLUMN extra DROP EXPRESSION;", "55000",
                 "not a generated column")
         assert not requests, requests
+        # The guard decides the constraint's type: a CHECK and a FOREIGN KEY,
+        # the only other kinds a capture-bound table can hold (NOT VALID; a
+        # validated one needs the table scan the bound path refuses, an index
+        # the access method refuses), are added and dropped with the tombstone
+        # still pending.
+        sql(db, """
+            BEGIN;
+            CREATE TABLE events_heap (id bigint PRIMARY KEY);
+            ALTER TABLE events ADD CONSTRAINT events_check CHECK (id >= 0) NOT VALID;
+            ALTER TABLE events ADD CONSTRAINT events_fk FOREIGN KEY (id) REFERENCES events_heap (id) NOT VALID;
+            ALTER TABLE events DROP CONSTRAINT events_check;
+            ALTER TABLE events DROP CONSTRAINT events_fk;
+            ROLLBACK;
+        """)
+        assert sql(db, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'events'::regclass"
+                       " AND contype IN ('c', 'f')") == "0"
+        # A capture-bound table cannot hold a generated column, so DROP
+        # EXPRESSION's refusal cannot be reached today: enrollment refuses a
+        # table with one, adding one before enrollment meets the fixed-layout
+        # rule and after it the rebuild refusal, and SET EXPRESSION and DROP
+        # EXPRESSION of a plain column are core's error.
+        sql(db, "CREATE TABLE events_gen (id bigint, v bigint GENERATED ALWAYS AS (id + 1) STORED)"
+                " USING lakehouse WITH (write_mode='staged')")
+        sql(db, "ALTER TABLE events_gen ADD COLUMN w bigint GENERATED ALWAYS AS (id + 2) STORED",
+            error="0A000")
+        sql(db, f"""
+            SELECT lakehouse.enroll_managed_capture('events_gen'::regclass, 'fixture.events_gen',
+                'capture_catalog', '{shaped_binding.incarnation}', '{uuid.uuid4()}', 1, '{shaped_binding.authority}',
+                '{shaped_binding.table}', 's3://fixture-bucket/events_gen', 0, 0)
+        """, error="0A000")
+        sql(db, "DROP TABLE events_gen")
+        refused(db, "ALTER TABLE events ALTER COLUMN id SET EXPRESSION AS (id + 1);", "55000",
+                "not a generated column")
+        assert not requests, requests
         # The same through an inheritance parent the statement recurses into.
         sql(db, "CREATE TABLE events_parent (id bigint NOT NULL, extra varchar(12)) USING lakehouse"
                 " WITH (write_mode='staged'); ALTER TABLE events INHERIT events_parent")
@@ -528,6 +562,32 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
         sql(db, "ALTER TABLE events NO INHERIT events_parent; DROP TABLE events_parent")
         assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "1"
         sql(db, "DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = 'events'::regclass")
+        # Without a tombstone each of the five behaves as on the base.  The
+        # two that change the table pass, and are rolled back; the two that
+        # add NOT NULL meet the validation scan's refusal (the binding lookup
+        # speaks first here, the fingerprint being stale since the typmod
+        # change above); DROP EXPRESSION of a plain column stays core's
+        # error, and a generated column still cannot be added.
+        assert sql(db, """
+            BEGIN;
+            ALTER TABLE events ALTER COLUMN id DROP NOT NULL;
+            SELECT attnotnull FROM pg_attribute WHERE attrelid = 'events'::regclass AND attname = 'id';
+            ROLLBACK;
+            BEGIN;
+            ALTER TABLE events DROP CONSTRAINT events_id_not_null;
+            SELECT attnotnull FROM pg_attribute WHERE attrelid = 'events'::regclass AND attname = 'id';
+            ROLLBACK;
+            SELECT attnotnull FROM pg_attribute WHERE attrelid = 'events'::regclass AND attname = 'id';
+        """) == "f\nf\nt"
+        for statement in ("ALTER TABLE events ALTER COLUMN extra SET NOT NULL",
+                          "ALTER TABLE events ADD CONSTRAINT events_extra_nn NOT NULL extra"):
+            message = refused(db, statement, "55000", "source schema changed")
+            assert "tombstone" not in message, message
+        refused(db, "ALTER TABLE events ALTER COLUMN extra DROP EXPRESSION;", "55000",
+                "not a generated column")
+        refused(db, "ALTER TABLE events ADD COLUMN g bigint GENERATED ALWAYS AS (id + 1) STORED;", "0A000",
+                "rebuilding a managed table")
+        assert not requests, requests
         foreground("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20);")
         refused(db, "SELECT id FROM events;", "55000", "source schema changed")
         assert not requests, requests
