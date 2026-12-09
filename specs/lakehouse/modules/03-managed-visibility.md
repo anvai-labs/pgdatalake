@@ -195,9 +195,11 @@ against that:
   of views, sequences, foreign and partitioned tables), and it leaves a
   capture-bound table to the
   certified publication path, whose contract on a changed source shape is a
-  fresh enrollment (`managed-capture-binding-check.py`); whether a bound
-  table's published files can be read after an added column is unproven and
-  not claimed here.
+  fresh enrollment (`managed-capture-binding-check.py`: after an
+  `ADD COLUMN` an INSERT under the new shape is refused `55000` and nothing
+  is captured, and a read under the changed layout fails with `source
+  schema changed` until the fresh enrollment) — no file under a changed
+  shape is published, or read, on the bound path without that approval.
 - **Segments written under an older layout read padded.** A row that
   predates an appended column is a prefix of the column list, so the decoder
   pads the cells it lacks with NULL (`parse_row_json_padded`, read and
