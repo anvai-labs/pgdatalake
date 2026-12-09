@@ -9,8 +9,9 @@
 -- * a writable table: a pin, ON CONFLICT, RETURNING a system column and an
 --   unsupported cell value are refused before any request; a zero-row
 --   INSERT opens nothing
-CREATE EXTENSION IF NOT EXISTS lakehouse;
-NOTICE:  extension "lakehouse" already exists, skipping
+-- like the tests before it in the list, this one owns the extension: it
+-- is absent when the test starts and absent when the test ends
+CREATE EXTENSION lakehouse;
 CREATE FOREIGN DATA WRAPPER fw_w HANDLER lakehouse.lakehouse_fdw_handler
     VALIDATOR lakehouse.lakehouse_fdw_validator;
 CREATE SERVER fw_srv FOREIGN DATA WRAPPER fw_w
@@ -138,3 +139,4 @@ DROP FOREIGN TABLE fw_ro, fw_rw, fw_rw_false, fw_pin, fw_json;
 DROP USER MAPPING FOR CURRENT_USER SERVER fw_srv;
 DROP SERVER fw_srv;
 DROP FOREIGN DATA WRAPPER fw_w;
+DROP EXTENSION lakehouse;
