@@ -239,8 +239,16 @@ fn start_group(
     *reader.ahead.windows.lock().unwrap() = super::ReadWindows::default();
     let mut parts = Vec::with_capacity(due.len());
     let mut ranges = due.iter().peekable();
-    for window in plan.windows {
-        let bytes = reader.fetch(window.clone(), ParquetRangePath::Coalesced)?;
+    let fetched = if reader.io.range_prefetch_concurrency > 1 && plan.windows.len() > 1 {
+        reader.fetch_ranges_concurrent(&plan.windows, ParquetRangePath::Coalesced)?
+    } else {
+        let mut out = Vec::with_capacity(plan.windows.len());
+        for window in &plan.windows {
+            out.push(reader.fetch(window.clone(), ParquetRangePath::Coalesced)?);
+        }
+        out
+    };
+    for (window, bytes) in plan.windows.into_iter().zip(fetched) {
         while let Some(range) = ranges.next_if(|range| range.end <= window.end) {
             parts.push(Bytes::copy_from_slice(
                 &bytes[(range.start - window.start) as usize..(range.end - window.start) as usize],

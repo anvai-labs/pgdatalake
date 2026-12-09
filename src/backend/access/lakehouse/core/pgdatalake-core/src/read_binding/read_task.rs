@@ -67,6 +67,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) continued_file: bool,
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
+    pub(crate) range_prefetch_concurrency: usize,
     pub(crate) window_growth: ReadWindowGrowth,
     pub(crate) join_predicate: Option<&'a ScanPredicate>,
 }
@@ -408,6 +409,13 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
         GroupReadPolicy::default()
     };
     io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
+    io.range_prefetch_concurrency = if interruptible {
+        options
+            .range_prefetch_concurrency
+            .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX)
+    } else {
+        1
+    };
     io
 }
 

@@ -134,6 +134,8 @@ pub extern "C" fn pg_datalake_core_group_threshold_set(bps: i32) {
 static READ_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static PARALLEL_SMALL_RANGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static RANGE_PREFETCH_CONCURRENCY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
 pub const PG_DATALAKE_WINDOW_OFF: i32 = 0;
 pub const PG_DATALAKE_WINDOW_ON: i32 = 1;
 pub const PG_DATALAKE_WINDOW_AUTO: i32 = 2;
@@ -155,6 +157,14 @@ fn read_window_growth_mode(code: i32) -> ReadWindowGrowth {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_parallel_small_ranges_set_enabled(enabled: bool) {
     PARALLEL_SMALL_RANGES.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_range_prefetch_concurrency_set(concurrency: i32) {
+    let clamped = usize::try_from(concurrency)
+        .unwrap_or(1)
+        .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX);
+    RANGE_PREFETCH_CONCURRENCY.store(clamped, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -194,6 +204,7 @@ pub struct ScanSession {
     read_coalescing: bool,
     group_read_policy: GroupReadPolicy,
     parallel_small_ranges: bool,
+    range_prefetch_concurrency: usize,
     read_window_growth: ReadWindowGrowth,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
@@ -253,6 +264,9 @@ impl ScanSession {
             ),
             read_coalescing: READ_COALESCING.load(std::sync::atomic::Ordering::Relaxed),
             parallel_small_ranges: PARALLEL_SMALL_RANGES.load(std::sync::atomic::Ordering::Relaxed),
+            range_prefetch_concurrency: RANGE_PREFETCH_CONCURRENCY
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX),
             read_window_growth: read_window_growth_mode(
                 READ_WINDOW_GROWTH.load(std::sync::atomic::Ordering::Relaxed),
             ),
@@ -1379,6 +1393,7 @@ unsafe fn rows_open_impl(
                 continued_file: s.completed_visible_file.load(Ordering::Relaxed),
                 group_read_policy: s.group_read_policy,
                 parallel_small_ranges: s.parallel_small_ranges,
+                range_prefetch_concurrency: s.range_prefetch_concurrency,
                 window_growth: s.read_window_growth,
                 join_predicate: s.join_hint.as_ref(),
             };

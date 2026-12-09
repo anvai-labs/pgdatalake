@@ -35,6 +35,8 @@ include = [
     "pg_datalake_core_group_gap_set",
     "pg_datalake_core_group_threshold_set",
     "pg_datalake_core_parallel_small_ranges_set_enabled",
+    "pg_datalake_core_range_prefetch_concurrency_set",
+    "PG_DATALAKE_RANGE_PREFETCH_MAX",
     "pg_datalake_core_read_window_growth_set_enabled",
     "pg_datalake_core_read_window_growth_set_mode",
     "PG_DATALAKE_WINDOW_OFF",

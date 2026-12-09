@@ -41,6 +41,36 @@ test and observed failure, the verification command and result, and
 the receipt location. Label each item as measured, proposed, or pending.
 Include the first unmet stop condition when handing off a blocked package.
 
+## Within-scan range prefetch
+
+The shared Rust Parquet reader can overlap bounded range-window GETs inside a
+single open file once continuation is observed (`lakehouse.range_prefetch_concurrency`,
+`PGC_USERSET`, range `1..=16`, default `1`; embedded callers configure the same
+bound via `VisibleBatchStream::with_range_prefetch_concurrency`).
+
+With the default `1`, every file scan uses the existing serial range path. With
+values `> 1`, once `read_window_growth` has promoted past the first physical
+batch (or on continued multi-row-group delivery and later-file touching pairs),
+a window miss issues up to `N` concurrent ranged GETs on the existing
+single-thread Tokio runtime before returning:
+
+1. the demanded column chunk's next budgeted window,
+2. sibling projected chunks in the same active row group whose slots are empty,
+   spent, or at least half consumed (stitching suffixes onto unread tails so no
+   bytes are discarded or re-fetched), and
+3. when spare concurrency and spare per-file window budget remain (e.g. narrow
+   or skewed column scans), contiguous lookahead windows within active chunks of
+   the same row group.
+
+Every concurrent GET uses the authorized task's `StorageIo` handle, per-handle
+cache scope, and `wait_for_read` cancellation probe. All in-flight futures end
+before `next_batch` returns (paused portals hold zero in-flight requests and
+zero admission permits). Retained window payloads across primary slots, queued
+lookahead windows, and touching pairs stay strictly within the existing 4 MiB
+per-open-file budget. First-pull (`LIMIT 1`) wire parity is preserved under
+`auto` and `budgeted` modes, and revocation (`401`/`403`) or cancellation
+(`57014`) fails closed across the entire wave.
+
 ## Bounded range overlap
 
 The shared Rust task opener can opt into overlapping disjoint byte windows
@@ -121,7 +151,7 @@ limit. [Coverage and eligibility](02e-read-window-policy.md#dense-row-group-read
 | Admission | Resolve and authorize the selected catalog pin and object root before opening a task. Use the existing per-handle cache namespace. The PostgreSQL adapter defaults to `budgeted` growth and bounded coalescing on authorized, interruptible reads. The continued-group gap defaults to 16 KiB. Embedded hosts choose their own policy. |
 | Physical range | Growth requires half-open offsets within one projected chunk proved to lie between the leading magic bytes and the observed footer. The ordinary reader handles an unproved footer or invalid chunk bounds. The small first-batch coalescer can span touching projected chunks between the leading magic bytes and the observed footer. The continued-group action merges simultaneously due ranges across gaps of at most 16 KiB by default. Whole-group reads require separate configuration. Continued-group reads retain their 1 MiB cap and 64 KiB extra-byte limit. The separate later-file touching-pair action has a 2 MiB cap per GET. The ordinary reader handles the first group of a continued scan and ineligible layouts. Include hidden equality-delete leaves for ordinary growth admission. |
 | Output | Same SQL rows and multiplicity at the same pins with the same residual predicate, deletion applicability, and absolute positions. Keep Arrow outputs independent of retired speculative payloads. |
-| Memory | At most 4 MiB of retained window payloads per open file. The ordinary budget uses up to four 1 MiB slots; `budgeted` mode uses up to eight 512 KiB slots for 5–8 projected leaves, or one slot per leaf down to 64 KiB (rounded down to an 8 KiB multiple) for 9–64 projected leaves, staying within the same 4 MiB cap. Charge exact retained touching-pair bytes to that same file budget. A continued group retires ordinary windows before fetching at most 1 MiB. Measure the live response, its exact decoder slices, page bodies, the block cache and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
+| Memory | At most 4 MiB of retained window payloads per open file. The ordinary budget uses up to four 1 MiB slots; `budgeted` mode uses up to eight 512 KiB slots for 5–8 projected leaves, or one slot per leaf down to 64 KiB (rounded down to an 8 KiB multiple) for 9–64 projected leaves, staying within the same 4 MiB cap. Charge exact retained touching-pair bytes and queued within-scan prefetch lookahead windows to that same 4 MiB file budget. A continued group retires ordinary windows before fetching at most 1 MiB. Measure the live response, its exact decoder slices, page bodies, the block cache and Arrow state separately. Each live page-header stream owns at most 8 KiB of lookahead and releases its reference to the window before a page body can replace that window. |
 | Cancellation | Use the existing PostgreSQL probe on the object wait. Hold a range body after headers; cancellation returns `57014` before the relay releases it. No rows returned by the cancelled query. Same backend, new execution and same pin return the oracle rows. A provider may finish servicing an already-issued request. |
 | Measurement | Count wire attempts and response body bytes independently. A backend-local logical counter covers only successfully served Parquet ranges and may include cache hits. Record JSON metadata ranges separately. |
 

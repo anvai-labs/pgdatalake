@@ -44,6 +44,7 @@ const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
 const PARQUET_TOTAL_WINDOW_BUDGET: u64 = PARQUET_WINDOW_SLOTS as u64 * PARQUET_WINDOW_CAP;
 const PARQUET_MAX_BUDGETED_SLOTS: usize =
     (PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE) as usize;
+pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowBudget {
@@ -129,12 +130,21 @@ struct RangedReader {
     ahead: Arc<ReadAhead>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProjectedChunk {
+    start: u64,
+    end: u64,
+    group: usize,
+}
+
 #[derive(Default)]
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
+    chunk_groups: OnceLock<Vec<usize>>,
     touching_pairs: OnceLock<Vec<TouchingPair>>,
     footer_start: OnceLock<u64>,
     growth: OnceLock<WindowBudget>,
+    prefetch_allowed: OnceLock<bool>,
     windows: Mutex<ReadWindows>,
     // Arrow and the Parquet header reader can stringify an I/O error.
     // Keep the first storage failure shared only by this open's readers.
@@ -189,11 +199,122 @@ struct ReadWindows {
     // Budgeted projected chunks, least recent first.
     // Non-overlapping nonempty chunks have unique end offsets.
     chunks: VecDeque<(u64, Option<ReadWindow>)>,
+    // Highest byte offset completed by get_bytes() per projected chunk (keyed by chunk.end).
+    cursors: BTreeMap<u64, u64>,
+    // Contiguous lookahead windows queued for a chunk within the same per-file budget.
+    queued: BTreeMap<u64, VecDeque<ReadWindow>>,
 }
 
 impl ReadWindows {
     fn is_empty(&self) -> bool {
-        self.legacy.is_none() && self.chunks.is_empty()
+        self.legacy.is_none() && self.chunks.is_empty() && self.queued.is_empty()
+    }
+
+    fn advance_cursor(&mut self, chunk_end: u64, end: u64) {
+        let entry = self.cursors.entry(chunk_end).or_insert(0);
+        if end > *entry {
+            *entry = end;
+        }
+    }
+
+    fn retained_bytes(&self) -> u64 {
+        let legacy = self.legacy.as_ref().map_or(0, |w| w.bytes.len() as u64);
+        let slots: u64 = self
+            .chunks
+            .iter()
+            .filter_map(|(_, w)| w.as_ref())
+            .map(|w| w.bytes.len() as u64)
+            .sum();
+        let queued: u64 = self
+            .queued
+            .values()
+            .flatten()
+            .map(|w| w.bytes.len() as u64)
+            .sum();
+        legacy + slots + queued
+    }
+
+    fn find_slot(&self, chunk_end: u64) -> Option<&ReadWindow> {
+        self.chunks
+            .iter()
+            .find(|(key, _)| *key == chunk_end)
+            .and_then(|(_, w)| w.as_ref())
+    }
+
+    fn has_slot(&self, chunk_end: u64) -> bool {
+        self.chunks.iter().any(|(key, _)| *key == chunk_end)
+    }
+
+    fn take_queued_covering(&mut self, chunk_end: u64, start: u64) -> Option<ReadWindow> {
+        let queue = self.queued.get_mut(&chunk_end)?;
+        while let Some(front) = queue.front() {
+            if front.end() <= start {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        let next = queue
+            .front()
+            .is_some_and(|w| w.start <= start && start < w.end())
+            .then(|| queue.pop_front())
+            .flatten();
+        if queue.is_empty() {
+            self.queued.remove(&chunk_end);
+        }
+        next
+    }
+
+    fn take_contiguous_queued(
+        &mut self,
+        chunk_end: u64,
+        expected_start: u64,
+    ) -> Option<ReadWindow> {
+        let queue = self.queued.get_mut(&chunk_end)?;
+        while let Some(front) = queue.front() {
+            if front.end() <= expected_start {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        let next = queue
+            .front()
+            .is_some_and(|w| w.start == expected_start)
+            .then(|| queue.pop_front())
+            .flatten();
+        if queue.is_empty() {
+            self.queued.remove(&chunk_end);
+        }
+        next
+    }
+
+    fn prune_completed(
+        &mut self,
+        chunks: &[Range<u64>],
+        groups: Option<&[usize]>,
+        active_group: usize,
+    ) {
+        let active = |end: u64, cursors: &BTreeMap<u64, u64>| {
+            chunks
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.end == end)
+                .is_some_and(|(idx, c)| {
+                    let group = groups.and_then(|g| g.get(idx).copied()).unwrap_or(0);
+                    group == active_group && cursors.get(&end).copied().unwrap_or(c.start) < c.end
+                })
+        };
+        self.chunks.retain(|(end, _)| {
+            let keep = active(*end, &self.cursors);
+            if !keep {
+                self.queued.remove(end);
+            }
+            keep
+        });
+        let cursors = &self.cursors;
+        self.queued
+            .retain(|end, queue| !queue.is_empty() && active(*end, cursors));
     }
 
     fn slot(&mut self, chunk_end: Option<u64>, slots: usize) -> &mut Option<ReadWindow> {
@@ -207,12 +328,35 @@ impl ReadWindows {
                 .position(|(key, _)| *key == end)
                 .and_then(|index| self.chunks.remove(index));
             if self.chunks.len() == slots {
-                self.chunks.pop_front();
+                if let Some((evicted, _)) = self.chunks.pop_front() {
+                    self.queued.remove(&evicted);
+                }
             }
             self.chunks.push_back(previous.unwrap_or((end, None)));
         }
         &mut self.chunks.back_mut().unwrap().1
     }
+}
+
+enum PrefetchTarget {
+    ReplaceSlot {
+        chunk_end: u64,
+        start: u64,
+    },
+    ExtendSlot {
+        chunk_end: u64,
+        cursor: u64,
+        prev_end: u64,
+    },
+    QueueLookahead {
+        chunk_end: u64,
+        start: u64,
+    },
+}
+
+struct PrefetchItem {
+    range: Range<u64>,
+    target: PrefetchTarget,
 }
 
 struct ReadWindow {
@@ -289,27 +433,275 @@ impl RangedReader {
     }
 
     fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
+        self.fetch_ranges_concurrent(ranges, ParquetRangePath::Coalesced)
+            .map(|parts| parts.into_iter().map(Bytes::from).collect())
+    }
+
+    pub(super) fn fetch_ranges_concurrent(
+        &self,
+        ranges: &[Range<u64>],
+        path: ParquetRangePath,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        use futures_util::stream::{self, StreamExt};
+
         if let Some(error) = self.ahead.storage_failure.get() {
             return Err(error.clone());
         }
-        self.io
-            .read(futures_util::future::try_join_all(ranges.iter().map(
-                |range| async {
-                    let len = range.end - range.start;
-                    let data = self
-                        .cache
-                        .get_range_async(&self.io, "", &self.key, range.start, len)
-                        .await?;
-                    if data.len() as u64 != len {
-                        return Err(StorageError::Decode("short Parquet object range".into()));
-                    }
-                    read_profile::add_parquet_range(ParquetRangePath::Coalesced, len);
-                    Ok(Bytes::from(data))
+        let concurrency = self
+            .io
+            .range_prefetch_concurrency
+            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX)
+            .max(
+                if matches!(path, ParquetRangePath::Coalesced) && self.io.parallel_small_ranges {
+                    ranges.len().max(1)
+                } else {
+                    1
                 },
-            )))
+            );
+        self.io
+            .read(async {
+                let mut stream = stream::iter(ranges.iter().cloned())
+                    .map(|range| async move {
+                        let len = range.end - range.start;
+                        let data = self
+                            .cache
+                            .get_range_async(&self.io, "", &self.key, range.start, len)
+                            .await?;
+                        if data.len() as u64 != len {
+                            return Err(StorageError::Decode("short Parquet object range".into()));
+                        }
+                        read_profile::add_parquet_range(path, len);
+                        Ok(data)
+                    })
+                    .buffered(concurrency);
+                let mut out = Vec::with_capacity(ranges.len());
+                while let Some(result) = stream.next().await {
+                    out.push(result?);
+                }
+                Ok(out)
+            })
             .inspect_err(|error| {
                 let _ = self.ahead.storage_failure.set(error.clone());
             })
+    }
+
+    fn prefetch_enabled(&self) -> bool {
+        self.io.range_prefetch_concurrency > 1
+            && self.ahead.prefetch_allowed.get() == Some(&true)
+            && self.ahead.growth.get().is_some()
+    }
+
+    fn max_window_retained_bytes(&self, budget: WindowBudget) -> u64 {
+        let pairs_reserved: u64 = self.ahead.touching_pairs.get().map_or(0, |pairs| {
+            pairs.iter().map(|p| p.range.end - p.range.start).sum()
+        });
+        let budget_cap = (budget.slots as u64).saturating_mul(budget.bytes_per_slot);
+        budget_cap.min(PARQUET_TOTAL_WINDOW_BUDGET.saturating_sub(pairs_reserved))
+    }
+
+    fn chunk_covered_by_pair(&self, chunk: ProjectedChunk) -> bool {
+        self.ahead
+            .touching_pairs
+            .get()
+            .is_some_and(|pairs| pairs.iter().any(|p| p.range.contains(&chunk.start)))
+    }
+
+    fn plan_sibling_and_lookahead_wave(
+        &self,
+        windows: &ReadWindows,
+        budget: WindowBudget,
+        demanded: ProjectedChunk,
+        demanded_covered_end: u64,
+        mut projected_retained: u64,
+        wave: &mut Vec<PrefetchItem>,
+    ) {
+        let Some(chunks) = self.ahead.projected_chunks.get() else {
+            return;
+        };
+        let groups = self.ahead.chunk_groups.get().map(Vec::as_slice);
+        let concurrency = self
+            .io
+            .range_prefetch_concurrency
+            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
+        let max_retained = self.max_window_retained_bytes(budget);
+        let mut planned_new_slots = usize::from(!windows.has_slot(demanded.end));
+        let mut chunk_tail_end: Vec<(ProjectedChunk, u64)> = vec![(demanded, demanded_covered_end)];
+
+        // Priority 1: sibling projected chunks in the same row group that need a
+        // window fill or whose current window is at least half consumed.
+        for (idx, range) in chunks.iter().enumerate() {
+            if wave.len() >= concurrency {
+                break;
+            }
+            let chunk = ProjectedChunk {
+                start: range.start,
+                end: range.end,
+                group: groups.and_then(|g| g.get(idx).copied()).unwrap_or(0),
+            };
+            if chunk.group != demanded.group
+                || chunk.end == demanded.end
+                || self.chunk_covered_by_pair(chunk)
+            {
+                continue;
+            }
+            let cursor = windows
+                .cursors
+                .get(&chunk.end)
+                .copied()
+                .unwrap_or(chunk.start)
+                .max(chunk.start);
+            if cursor >= chunk.end {
+                continue;
+            }
+            let has_queued = windows
+                .queued
+                .get(&chunk.end)
+                .is_some_and(|q| !q.is_empty());
+            if has_queued {
+                if let Some(last_q) = windows.queued.get(&chunk.end).and_then(|q| q.back()) {
+                    chunk_tail_end.push((chunk, last_q.end()));
+                }
+                continue;
+            }
+            let current = windows.find_slot(chunk.end);
+            let old_len = current.map_or(0, |w| w.bytes.len() as u64);
+            match current {
+                Some(w) if w.end() > cursor && cursor >= w.start => {
+                    let unread = w.end() - cursor;
+                    if unread <= budget.bytes_per_slot / 2 && w.end() < chunk.end {
+                        let new_end = cursor.saturating_add(budget.bytes_per_slot).min(chunk.end);
+                        if new_end > w.end() {
+                            let new_len = new_end - cursor;
+                            let next_retained = projected_retained
+                                .saturating_sub(old_len)
+                                .saturating_add(new_len);
+                            if next_retained <= max_retained {
+                                projected_retained = next_retained;
+                                wave.push(PrefetchItem {
+                                    range: w.end()..new_end,
+                                    target: PrefetchTarget::ExtendSlot {
+                                        chunk_end: chunk.end,
+                                        cursor,
+                                        prev_end: w.end(),
+                                    },
+                                });
+                                chunk_tail_end.push((chunk, new_end));
+                                continue;
+                            }
+                        }
+                    }
+                    chunk_tail_end.push((chunk, w.end()));
+                }
+                _ => {
+                    let needs_new_slot = !windows.has_slot(chunk.end);
+                    if needs_new_slot && windows.chunks.len() + planned_new_slots >= budget.slots {
+                        continue;
+                    }
+                    let fetch_end = cursor.saturating_add(budget.bytes_per_slot).min(chunk.end);
+                    let fetch_len = fetch_end - cursor;
+                    let next_retained = projected_retained
+                        .saturating_sub(old_len)
+                        .saturating_add(fetch_len);
+                    if next_retained <= max_retained {
+                        projected_retained = next_retained;
+                        if needs_new_slot {
+                            planned_new_slots += 1;
+                        }
+                        wave.push(PrefetchItem {
+                            range: cursor..fetch_end,
+                            target: PrefetchTarget::ReplaceSlot {
+                                chunk_end: chunk.end,
+                                start: cursor,
+                            },
+                        });
+                        chunk_tail_end.push((chunk, fetch_end));
+                    }
+                }
+            }
+        }
+
+        // Priority 2: when spare concurrency and spare per-file window budget
+        // remain (e.g. narrow/single-column or skewed-column scans), pipeline
+        // contiguous lookahead windows within active chunks of the same group.
+        while wave.len() < concurrency {
+            let mut added = false;
+            for (chunk, tail_end) in &mut chunk_tail_end {
+                if wave.len() >= concurrency {
+                    break;
+                }
+                if *tail_end >= chunk.end {
+                    continue;
+                }
+                let next_end = tail_end
+                    .saturating_add(budget.bytes_per_slot)
+                    .min(chunk.end);
+                let fetch_len = next_end - *tail_end;
+                if projected_retained.saturating_add(fetch_len) > max_retained {
+                    continue;
+                }
+                projected_retained += fetch_len;
+                wave.push(PrefetchItem {
+                    range: *tail_end..next_end,
+                    target: PrefetchTarget::QueueLookahead {
+                        chunk_end: chunk.end,
+                        start: *tail_end,
+                    },
+                });
+                *tail_end = next_end;
+                added = true;
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    fn install_prefetch_items(
+        windows: &mut ReadWindows,
+        budget: WindowBudget,
+        items: impl Iterator<Item = (PrefetchTarget, Vec<u8>)>,
+    ) {
+        for (target, data) in items {
+            match target {
+                PrefetchTarget::ReplaceSlot { chunk_end, start } => {
+                    let bytes = Bytes::from(data.into_boxed_slice());
+                    *windows.slot(Some(chunk_end), budget.slots) =
+                        Some(ReadWindow { start, bytes });
+                }
+                PrefetchTarget::ExtendSlot {
+                    chunk_end,
+                    cursor,
+                    prev_end,
+                } => {
+                    let slot = windows.slot(Some(chunk_end), budget.slots);
+                    let window = match slot.as_ref() {
+                        Some(w)
+                            if w.end() == prev_end && cursor >= w.start && cursor < prev_end =>
+                        {
+                            let prefix = &w.bytes[(cursor - w.start) as usize..];
+                            let bytes = Bytes::from(prepend_range(data, prefix).into_boxed_slice());
+                            ReadWindow {
+                                start: cursor,
+                                bytes,
+                            }
+                        }
+                        _ => ReadWindow {
+                            start: prev_end,
+                            bytes: Bytes::from(data.into_boxed_slice()),
+                        },
+                    };
+                    *slot = Some(window);
+                }
+                PrefetchTarget::QueueLookahead { chunk_end, start } => {
+                    let bytes = Bytes::from(data.into_boxed_slice());
+                    windows
+                        .queued
+                        .entry(chunk_end)
+                        .or_default()
+                        .push_back(ReadWindow { start, bytes });
+                }
+            }
+        }
     }
 
     fn finish_read<T>(
@@ -342,7 +734,7 @@ impl RangedReader {
 
     fn fill_window(&self, range: Range<u64>, chunk_end: u64) -> Result<Bytes, StorageError> {
         let mut windows = self.ahead.windows.lock().unwrap();
-        let budget = self.ahead.growth.get();
+        let budget = self.ahead.growth.get().copied();
         let last = windows.slot(budget.map(|_| chunk_end), budget.map_or(0, |b| b.slots));
         if let Some((start, overlap)) = last
             .as_ref()
@@ -351,12 +743,82 @@ impl RangedReader {
             return if start == range.start {
                 Ok(overlap)
             } else {
+                drop(windows);
                 self.fetch(range.start..start, ParquetRangePath::Window)
                     .map(Bytes::from)
             };
         }
+        if let Some(budget) = budget {
+            if let Some(queued) = windows.take_queued_covering(chunk_end, range.start) {
+                let overlap = queued
+                    .intersection(range.clone())
+                    .expect("queued window covers range.start");
+                *windows.slot(Some(chunk_end), budget.slots) = Some(queued);
+                return Ok(overlap.1);
+            }
+        }
         let start = range.start;
         let visible_len = (range.end - start) as usize;
+        if self.prefetch_enabled() {
+            if let (Some(budget), Some(demanded)) = (budget, self.chunk_for(start)) {
+                if let Some(chunks) = self.ahead.projected_chunks.get() {
+                    windows.prune_completed(
+                        chunks,
+                        self.ahead.chunk_groups.get().map(Vec::as_slice),
+                        demanded.group,
+                    );
+                }
+                *windows.slot(Some(chunk_end), budget.slots) = None;
+                windows.queued.remove(&chunk_end);
+                let fetch_end = start.saturating_add(budget.bytes_per_slot).min(chunk_end);
+                let fetch_len = fetch_end - start;
+                let mut wave = vec![PrefetchItem {
+                    range: start..fetch_end,
+                    target: PrefetchTarget::ReplaceSlot { chunk_end, start },
+                }];
+                let projected_retained = windows.retained_bytes().saturating_add(fetch_len);
+                self.plan_sibling_and_lookahead_wave(
+                    &windows,
+                    budget,
+                    demanded,
+                    fetch_end,
+                    projected_retained,
+                    &mut wave,
+                );
+                drop(windows);
+                let ranges: Vec<Range<u64>> = wave.iter().map(|item| item.range.clone()).collect();
+                let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Window)?;
+                let mut fetched_iter = fetched.into_iter();
+                let demanded_bytes = Bytes::from(
+                    fetched_iter
+                        .next()
+                        .expect("wave always starts with demanded range")
+                        .into_boxed_slice(),
+                );
+                let visible = demanded_bytes.slice(..visible_len);
+                let mut windows = self.ahead.windows.lock().unwrap();
+                *windows.slot(Some(chunk_end), budget.slots) = Some(ReadWindow {
+                    start,
+                    bytes: demanded_bytes,
+                });
+                Self::install_prefetch_items(
+                    &mut windows,
+                    budget,
+                    wave.into_iter()
+                        .skip(1)
+                        .map(|item| item.target)
+                        .zip(fetched_iter),
+                );
+                #[cfg(test)]
+                assert!(
+                    windows.retained_bytes() <= self.max_window_retained_bytes(budget),
+                    "retained window bytes {} exceeded budget {}",
+                    windows.retained_bytes(),
+                    self.max_window_retained_bytes(budget)
+                );
+                return Ok(visible);
+            }
+        }
         let fetch_end = budget
             .filter(|budget| budget.fill_on_continued_miss)
             .map_or(range.end, |budget| {
@@ -364,7 +826,7 @@ impl RangedReader {
             });
         // This slot does not overlap the demand. Release it before
         // charging another window to the same slot.
-        *last = None;
+        *windows.slot(budget.map(|_| chunk_end), budget.map_or(0, |b| b.slots)) = None;
         let bytes = Bytes::from(
             self.fetch(start..fetch_end, ParquetRangePath::Window)?
                 .into_boxed_slice(),
@@ -372,7 +834,8 @@ impl RangedReader {
         // A header stream can outlive replacement of this slot. Return
         // only the small requested prefix for the stream to copy.
         let visible = bytes.slice(..visible_len);
-        *last = Some(ReadWindow { start, bytes });
+        *windows.slot(budget.map(|_| chunk_end), budget.map_or(0, |b| b.slots)) =
+            Some(ReadWindow { start, bytes });
         Ok(visible)
     }
 
@@ -421,30 +884,158 @@ impl RangedReader {
         Ok(Some(result))
     }
 
+    fn grow_window_prefetch(
+        &self,
+        body: Range<u64>,
+        chunk_end: u64,
+        budget: WindowBudget,
+    ) -> Result<Option<Bytes>, StorageError> {
+        let Some(demanded) = self.chunk_for(body.start) else {
+            return Ok(None);
+        };
+        let mut windows = self.ahead.windows.lock().unwrap();
+        let Some(existing) = windows.find_slot(chunk_end) else {
+            return Ok(None);
+        };
+        let window_start = existing.start;
+        let window_end = existing.end();
+        let old_len = existing.bytes.len() as u64;
+        if body.start < window_start || body.start >= window_end || body.end <= window_end {
+            return Ok(None);
+        }
+        let prefix = existing.bytes.slice((body.start - window_start) as usize..);
+        let fetch_end = body
+            .start
+            .saturating_add(budget.bytes_per_slot)
+            .min(chunk_end);
+        if fetch_end <= body.end {
+            return Ok(None);
+        }
+        if let Some(chunks) = self.ahead.projected_chunks.get() {
+            windows.prune_completed(
+                chunks,
+                self.ahead.chunk_groups.get().map(Vec::as_slice),
+                demanded.group,
+            );
+        }
+        let new_demanded_len = fetch_end - body.start;
+        let projected_retained = windows
+            .retained_bytes()
+            .saturating_sub(old_len)
+            .saturating_add(new_demanded_len);
+        let mut wave = vec![PrefetchItem {
+            range: window_end..fetch_end,
+            target: PrefetchTarget::ExtendSlot {
+                chunk_end,
+                cursor: body.start,
+                prev_end: window_end,
+            },
+        }];
+        self.plan_sibling_and_lookahead_wave(
+            &windows,
+            budget,
+            demanded,
+            fetch_end,
+            projected_retained,
+            &mut wave,
+        );
+        drop(windows);
+
+        let ranges: Vec<Range<u64>> = wave.iter().map(|item| item.range.clone()).collect();
+        let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Window)?;
+        let mut fetched_iter = fetched.into_iter();
+        let suffix = fetched_iter
+            .next()
+            .expect("wave always starts with demanded range");
+
+        let mut windows = self.ahead.windows.lock().unwrap();
+        let slot = windows.slot(Some(chunk_end), budget.slots);
+        let bytes = Bytes::from(prepend_range(suffix, &prefix).into_boxed_slice());
+        read_profile::add_exact_overlap(prefix.len() as u64, 0);
+        let result = Bytes::copy_from_slice(&bytes[..(body.end - body.start) as usize]);
+        *slot = Some(ReadWindow {
+            start: body.start,
+            bytes,
+        });
+        windows.advance_cursor(chunk_end, body.end);
+        Self::install_prefetch_items(
+            &mut windows,
+            budget,
+            wave.into_iter()
+                .skip(1)
+                .map(|item| item.target)
+                .zip(fetched_iter),
+        );
+        #[cfg(test)]
+        assert!(
+            windows.retained_bytes() <= self.max_window_retained_bytes(budget),
+            "retained window bytes {} exceeded budget {}",
+            windows.retained_bytes(),
+            self.max_window_retained_bytes(budget)
+        );
+        Ok(Some(result))
+    }
+
     fn read_touching_pair(&self, demand: Range<u64>) -> Result<Option<Bytes>, StorageError> {
-        let Some(pair) = self
-            .ahead
-            .touching_pairs
-            .get()
-            .and_then(|pairs| pairs.iter().find(|pair| pair.range.contains(&demand.start)))
+        let Some(pairs) = self.ahead.touching_pairs.get() else {
+            return Ok(None);
+        };
+        let Some(index) = pairs
+            .iter()
+            .position(|pair| pair.range.contains(&demand.start))
         else {
             return Ok(None);
         };
+        let pair = &pairs[index];
         if demand.end > pair.range.end {
             return self
                 .fetch(demand, ParquetRangePath::Exact)
                 .map(Bytes::from)
                 .map(Some);
         }
-        let mut retained = pair.bytes.lock().unwrap();
-        if retained.is_none() {
-            // The response collector may reserve spare Vec capacity. Retain
-            // only the byte length charged to this file's window budget.
-            *retained = Some(
-                self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?
-                    .into_boxed_slice(),
-            );
+        {
+            let retained = pair.bytes.lock().unwrap();
+            if let Some(bytes) = retained.as_ref() {
+                let start = (demand.start - pair.range.start) as usize;
+                let end = (demand.end - pair.range.start) as usize;
+                return Ok(Some(Bytes::copy_from_slice(&bytes[start..end])));
+            }
         }
+        let concurrency = self
+            .io
+            .range_prefetch_concurrency
+            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
+        if concurrency > 1 {
+            let mut to_fetch = vec![index];
+            for (i, candidate) in pairs.iter().enumerate() {
+                if to_fetch.len() >= concurrency {
+                    break;
+                }
+                if i != index && candidate.bytes.lock().unwrap().is_none() {
+                    to_fetch.push(i);
+                }
+            }
+            let ranges: Vec<Range<u64>> =
+                to_fetch.iter().map(|&i| pairs[i].range.clone()).collect();
+            let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Coalesced)?;
+            for (i, data) in to_fetch.into_iter().zip(fetched) {
+                let mut retained = pairs[i].bytes.lock().unwrap();
+                if retained.is_none() {
+                    *retained = Some(data.into_boxed_slice());
+                }
+            }
+        } else {
+            let mut retained = pair.bytes.lock().unwrap();
+            if retained.is_none() {
+                // The response collector may reserve spare Vec capacity. Retain
+                // only the byte length charged to this file's window budget.
+                *retained = Some(
+                    self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?
+                        .into_boxed_slice(),
+                );
+            }
+        }
+        let retained = pair.bytes.lock().unwrap();
         let start = (demand.start - pair.range.start) as usize;
         let end = (demand.end - pair.range.start) as usize;
         let bytes = retained.as_ref().unwrap();
@@ -452,13 +1043,25 @@ impl RangedReader {
         Ok(Some(Bytes::copy_from_slice(&bytes[start..end])))
     }
 
-    fn chunk_end(&self, start: u64) -> Option<u64> {
+    fn chunk_for(&self, start: u64) -> Option<ProjectedChunk> {
         let chunks = self.ahead.projected_chunks.get()?;
         let index = chunks.partition_point(|chunk| chunk.start <= start);
-        index
-            .checked_sub(1)
-            .map(|i| chunks[i].end)
-            .filter(|end| start < *end)
+        let idx = index.checked_sub(1)?;
+        let range = &chunks[idx];
+        (start < range.end).then(|| ProjectedChunk {
+            start: range.start,
+            end: range.end,
+            group: self
+                .ahead
+                .chunk_groups
+                .get()
+                .and_then(|g| g.get(idx).copied())
+                .unwrap_or(0),
+        })
+    }
+
+    fn chunk_end(&self, start: u64) -> Option<u64> {
+        self.chunk_for(start).map(|chunk| chunk.end)
     }
 }
 
@@ -473,16 +1076,16 @@ fn prepend_range(mut suffix: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
 
 /// Index physical chunks inside the data section. Keep the ordinary reader
 /// if a speculative read cannot stay inside a proved column chunk.
-fn projected_chunks(
+fn projected_chunks_with_groups(
     metadata: &ParquetMetaData,
     projection: &ProjectionMask,
     data_end: u64,
-) -> Vec<Range<u64>> {
+) -> (Vec<Range<u64>>, Vec<usize>) {
     let mut chunks = Vec::new();
-    for group in metadata.row_groups() {
+    for (group_index, group) in metadata.row_groups().iter().enumerate() {
         for (index, column) in group.columns().iter().enumerate() {
             if column.file_path().is_some() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             let offset = column
                 .dictionary_page_offset()
@@ -491,30 +1094,44 @@ fn projected_chunks(
                 u64::try_from(offset),
                 u64::try_from(column.compressed_size()),
             ) else {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             };
             let Some(end) = start.checked_add(size) else {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             };
             if start < 4 || end > data_end {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             if start < end {
-                chunks.push((start..end, projection.leaf_included(index)));
+                chunks.push((start..end, group_index, projection.leaf_included(index)));
             }
         }
     }
-    chunks.sort_unstable_by_key(|(range, _)| range.start);
+    chunks.sort_unstable_by_key(|(range, _, _)| range.start);
     if chunks
         .windows(2)
         .any(|pair| pair[0].0.end > pair[1].0.start)
     {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    chunks
-        .into_iter()
-        .filter_map(|(range, included)| included.then_some(range))
-        .collect()
+    let mut ranges = Vec::new();
+    let mut groups = Vec::new();
+    for (range, group, included) in chunks {
+        if included {
+            ranges.push(range);
+            groups.push(group);
+        }
+    }
+    (ranges, groups)
+}
+
+#[cfg(test)]
+fn projected_chunks(
+    metadata: &ParquetMetaData,
+    projection: &ProjectionMask,
+    data_end: u64,
+) -> Vec<Range<u64>> {
+    projected_chunks_with_groups(metadata, projection, data_end).0
 }
 
 impl Length for RangedReader {
@@ -549,22 +1166,98 @@ impl ChunkReader for RangedReader {
         {
             return Ok(bytes);
         }
-        let mut windows = self.ahead.windows.lock().unwrap();
-        let budget = self.ahead.growth.get();
-        let key = budget.and_then(|_| self.chunk_end(start));
-        let last = windows.slot(key, budget.map_or(0, |b| b.slots));
         let external = |e| ParquetError::External(Box::new(e));
+        let budget = self.ahead.growth.get().copied();
+        let tracked_chunk = self.chunk_end(start);
+        let key = budget.and(tracked_chunk);
+        // Check queued contiguous lookahead windows before growing or hitting the wire.
+        if let (Some(chunk_end), Some(budget)) = (key, budget) {
+            let mut windows = self.ahead.windows.lock().unwrap();
+            let needs_stitch = windows
+                .find_slot(chunk_end)
+                .is_some_and(|w| start >= w.start && start < w.end() && end > w.end());
+            if needs_stitch {
+                let first_end = windows.find_slot(chunk_end).unwrap().end();
+                if let Some(next) = windows.take_contiguous_queued(chunk_end, first_end) {
+                    let prefix = {
+                        let w = windows.find_slot(chunk_end).unwrap();
+                        w.bytes.slice((start - w.start) as usize..)
+                    };
+                    let mut assembled = Vec::with_capacity(length);
+                    assembled.extend_from_slice(&prefix);
+                    let mut current_window = next;
+                    loop {
+                        let take = (end - (start + assembled.len() as u64))
+                            .min(current_window.bytes.len() as u64)
+                            as usize;
+                        assembled.extend_from_slice(&current_window.bytes[..take]);
+                        let covered = start + assembled.len() as u64;
+                        if covered >= end {
+                            *windows.slot(Some(chunk_end), budget.slots) = Some(current_window);
+                            windows.advance_cursor(chunk_end, end);
+                            read_profile::add_exact_overlap(length as u64, 0);
+                            return Ok(Bytes::from(assembled));
+                        }
+                        if let Some(more) =
+                            windows.take_contiguous_queued(chunk_end, current_window.end())
+                        {
+                            current_window = more;
+                        } else {
+                            let missing_start = current_window.end();
+                            *windows.slot(Some(chunk_end), budget.slots) = Some(current_window);
+                            drop(windows);
+                            let tail = self
+                                .fetch(missing_start..end, ParquetRangePath::Exact)
+                                .map_err(external)?;
+                            let overlap_len = assembled.len() as u64;
+                            assembled.extend_from_slice(&tail);
+                            read_profile::add_exact_overlap(overlap_len, 0);
+                            self.ahead
+                                .windows
+                                .lock()
+                                .unwrap()
+                                .advance_cursor(chunk_end, end);
+                            return Ok(Bytes::from(assembled));
+                        }
+                    }
+                }
+            }
+            if windows
+                .find_slot(chunk_end)
+                .is_none_or(|w| w.intersection(start..end).is_none())
+            {
+                if let Some(queued) = windows.take_queued_covering(chunk_end, start) {
+                    *windows.slot(Some(chunk_end), budget.slots) = Some(queued);
+                }
+            }
+        }
+        if self.prefetch_enabled() {
+            if let (Some(chunk_end), Some(budget)) = (key, budget) {
+                if let Some(grown) = self
+                    .grow_window_prefetch(start..end, chunk_end, budget)
+                    .map_err(external)?
+                {
+                    return Ok(grown);
+                }
+            }
+        }
+        let mut windows = self.ahead.windows.lock().unwrap();
+        let last = windows.slot(key, budget.map_or(0, |b| b.slots));
         if let (Some(chunk_end), Some(window), Some(budget)) = (key, last.as_mut(), budget) {
             if let Some(grown) = self
                 .grow_window(window, start..end, chunk_end, budget.bytes_per_slot)
                 .map_err(external)?
             {
+                windows.advance_cursor(chunk_end, end);
                 return Ok(grown);
             }
         }
         let overlap = last
             .as_ref()
             .and_then(|window| window.intersection(start..end));
+        if let Some(chunk_end) = tracked_chunk.filter(|_| self.io.range_prefetch_concurrency > 1) {
+            windows.advance_cursor(chunk_end, end);
+        }
         drop(windows);
         let fetch = |range| self.fetch(range, ParquetRangePath::Exact).map_err(external);
         let Some((buffer_start, bytes)) = overlap else {
@@ -1753,13 +2446,10 @@ impl ParquetRows {
         physical_indices.dedup();
         let proj_mask =
             ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
-        let chunks = ranged
-            .ahead
-            .footer_start
-            .get()
-            .map_or_else(Vec::new, |&end| {
-                projected_chunks(builder.metadata(), &proj_mask, end)
-            });
+        let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
+        );
         let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
             None
         } else {
@@ -1804,6 +2494,17 @@ impl ParquetRows {
             }
         }
         let budget = budget.filter(|ordinary| ordinary.slots != 0);
+        let prefetch_allowed = io.range_prefetch_concurrency > 1
+            && budget.is_some()
+            && builder.metadata().page_index().is_none()
+            && builder.metadata().row_groups().iter().all(|group| {
+                group
+                    .columns()
+                    .iter()
+                    .all(|column| column.index_page_offset().is_none())
+            });
+        let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
+        let _ = ranged.ahead.chunk_groups.set(chunk_groups);
         let _ = ranged.ahead.projected_chunks.set(chunks);
         if let Some(budget) = budget.filter(|_| io.read_window_growth == ReadWindowGrowth::On) {
             let _ = ranged.ahead.growth.set(budget);
@@ -4163,6 +4864,7 @@ mod pos_delete_applicability_tests {
     struct HeldRange {
         started: Arc<std::sync::atomic::AtomicBool>,
         release: std::sync::mpsc::Receiver<()>,
+        complete: bool,
     }
 
     struct RangeFixture {
@@ -4240,9 +4942,14 @@ mod pos_delete_applicability_tests {
                             connection.write_all(&[payload[start]]).unwrap();
                             connection.flush().unwrap();
                             hold.started.store(true, Ordering::Release);
+                            let tail = hold.complete.then(|| payload[start + 1..end].to_vec());
                             held_responses.push(std::thread::spawn(move || {
                                 let _ =
                                     hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                                if let Some(tail) = tail {
+                                    let _ = connection.write_all(&tail);
+                                    let _ = connection.flush();
+                                }
                                 drop(connection);
                             }));
                             continue;
@@ -4313,6 +5020,20 @@ mod pos_delete_applicability_tests {
             *self.next_held_range.lock().unwrap() = Some(HeldRange {
                 started,
                 release: held,
+                complete: false,
+            });
+            release
+        }
+
+        fn hold_next_range_and_complete(
+            &self,
+            started: Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel();
+            *self.next_held_range.lock().unwrap() = Some(HeldRange {
+                started,
+                release: held,
+                complete: true,
             });
             release
         }
@@ -6671,6 +7392,550 @@ mod pos_delete_applicability_tests {
                 0..file_end,
                 file_end - 2..file_end,
             ]
+        );
+    }
+
+    #[test]
+    fn range_prefetch_overlaps_continued_column_windows_and_preserves_first_pull() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 4 projected columns separated by an unprojected gap column so
+        // coalescing cannot merge them; 4096 rows => multiple 1024-row batches
+        // and multiple 8 KiB pages per column.
+        let rows_n = 4096usize;
+        let col = |base: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows_n as i64).map(|i| base + i),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("c0", col(0)),
+            ("gap0", col(10_000)),
+            ("c1", col(20_000)),
+            ("gap1", col(30_000)),
+            ("c2", col(40_000)),
+            ("c3", col(50_000)),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(8 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let projection = ["c0", "c1", "c2", "c3"];
+
+        // Control: budgeted with range_prefetch_concurrency = 1.
+        let control_fixture = RangeFixture::new(data.clone());
+        let control_cache = Box::leak(Box::new(BlockCache::new(0)));
+        let control_io = control_fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        let mut control_rows = ParquetRows::open_internal(
+            &control_io,
+            "data",
+            &projection,
+            RowDeletes::default(),
+            None,
+            control_cache,
+            None,
+        )
+        .unwrap();
+        let first_batch = control_rows.next_batch().unwrap().unwrap();
+        assert_eq!(first_batch.live_idx.len(), 1024);
+        let control_first_pull = control_fixture.ranges();
+
+        // Candidate: budgeted with range_prefetch_concurrency = 4.
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.range_prefetch_concurrency = 4;
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &projection,
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+
+        // Batch 0 must keep exact first-pull wire parity (no premature prefetch).
+        let b0 = rows.next_batch().unwrap().unwrap();
+        assert_eq!(b0.live_idx.len(), 1024);
+        assert_eq!(
+            fixture.ranges(),
+            control_first_pull,
+            "first pull must not issue speculative prefetch before continuation"
+        );
+
+        // Batch 1 (continued scan): hold the first range GET mid-body and assert
+        // that sibling column-chunk range GETs arrive concurrently before release.
+        let prefix = fixture.ranges().len();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range_and_complete(held.clone());
+        let overlap_count = std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 4)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let in_flight = fixture.ranges().len() - prefix;
+                let _ = release.send(());
+                in_flight
+            });
+            let mut total = b0.live_idx.len();
+            while let Some(batch) = rows.next_batch().unwrap() {
+                for &idx in &batch.live_idx {
+                    let r = (batch.start_abs + u64::from(idx)) as i64;
+                    assert_eq!(batch.cols[0].i64s[idx as usize], r);
+                    assert_eq!(batch.cols[1].i64s[idx as usize], 20_000 + r);
+                    assert_eq!(batch.cols[2].i64s[idx as usize], 40_000 + r);
+                    assert_eq!(batch.cols[3].i64s[idx as usize], 50_000 + r);
+                }
+                total += batch.live_idx.len();
+            }
+            assert_eq!(total, rows_n);
+            observer.join().unwrap()
+        });
+        assert!(
+            overlap_count >= 4,
+            "expected >=4 concurrent column-window GETs while first response was held, observed {overlap_count}"
+        );
+    }
+
+    #[test]
+    fn range_prefetch_overlaps_single_column_lookahead_windows() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Single column > 2.5 MiB uncompressed so it spans multiple 1 MiB windows.
+        let rows_n = 360_000usize;
+        let col: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
+        let batch = RecordBatch::try_from_iter([("c0", col)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(64 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.range_prefetch_concurrency = 4;
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["c0"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+
+        let b0 = rows.next_batch().unwrap().unwrap();
+        assert_eq!(b0.live_idx.len(), 1024);
+
+        let prefix = fixture.ranges().len();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range_and_complete(held.clone());
+        let overlap_count = std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 3)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let in_flight = fixture.ranges().len() - prefix;
+                let _ = release.send(());
+                in_flight
+            });
+            let mut total = b0.live_idx.len();
+            let mut sum: i64 = (0..1024).sum();
+            while let Some(batch) = rows.next_batch().unwrap() {
+                for &idx in &batch.live_idx {
+                    let v = batch.cols[0].i64s[idx as usize];
+                    assert_eq!(v, (batch.start_abs + u64::from(idx)) as i64);
+                    sum += v;
+                }
+                total += batch.live_idx.len();
+            }
+            assert_eq!(total, rows_n);
+            assert_eq!(sum, (rows_n as i64 - 1) * rows_n as i64 / 2);
+            observer.join().unwrap()
+        });
+        assert!(
+            overlap_count >= 3,
+            "expected >=3 concurrent contiguous lookahead windows on 2.8 MiB single column, observed {overlap_count}"
+        );
+    }
+
+    #[test]
+    fn range_prefetch_cancellation_aborts_in_flight_wave_and_retries_cleanly() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let rows_n = 4096usize;
+        let col = |base: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows_n as i64).map(|i| base + i),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("c0", col(0)),
+            ("gap0", col(10_000)),
+            ("c1", col(20_000)),
+            ("gap1", col(30_000)),
+            ("c2", col(40_000)),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(8 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let cancellation = crate::storage::ReadCancellation::default();
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted)
+            .with_cancellation(cancellation.clone());
+        io.range_prefetch_concurrency = 4;
+
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["c0", "c1", "c2"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.next_batch().unwrap().unwrap().live_idx.len(), 1024);
+
+        let prefix = fixture.ranges().len();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range(held.clone());
+        let observed = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 3)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let in_flight = fixture.ranges().len() - prefix;
+                cancellation.cancel();
+                in_flight
+            });
+            assert!(matches!(
+                rows.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            drop(release);
+            watcher.join().unwrap()
+        });
+        assert!(
+            observed >= 3,
+            "expected >=3 concurrent requests before cancel, saw {observed}"
+        );
+        // Cancellation is sticky and triggers no further wire traffic.
+        let after_cancel = fixture.ranges();
+        assert!(matches!(
+            rows.next_batch(),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(fixture.ranges(), after_cancel);
+
+        // Fresh retry at the same pin returns exact oracle rows.
+        let mut retry_io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        retry_io.range_prefetch_concurrency = 4;
+        let mut retry = ParquetRows::open_internal(
+            &retry_io,
+            "data",
+            &["c0", "c1", "c2"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        let mut total = 0usize;
+        while let Some(batch) = retry.next_batch().unwrap() {
+            for &idx in &batch.live_idx {
+                let r = (batch.start_abs + u64::from(idx)) as i64;
+                assert_eq!(batch.cols[0].i64s[idx as usize], r);
+                assert_eq!(batch.cols[1].i64s[idx as usize], 20_000 + r);
+                assert_eq!(batch.cols[2].i64s[idx as usize], 40_000 + r);
+            }
+            total += batch.live_idx.len();
+        }
+        assert_eq!(total, rows_n);
+    }
+
+    #[test]
+    fn range_prefetch_revocation_fails_closed_mid_wave() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::Ordering;
+
+        let rows_n = 4096usize;
+        let col = |base: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows_n as i64).map(|i| base + i),
+            ))
+        };
+        let batch =
+            RecordBatch::try_from_iter([("c0", col(0)), ("gap", col(10_000)), ("c1", col(20_000))])
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(8 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.range_prefetch_concurrency = 4;
+
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["c0", "c1"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.next_batch().unwrap().unwrap().live_idx.len(), 1024);
+
+        // Inject HTTP 403 on the next range GET in the prefetch wave.
+        fixture.fail_next.store(true, Ordering::Release);
+        assert!(matches!(
+            rows.next_batch(),
+            Err(StorageError::ReadDenied(_))
+        ));
+        let after_deny = fixture.ranges();
+        assert!(matches!(
+            rows.next_batch(),
+            Err(StorageError::ReadDenied(_))
+        ));
+        assert_eq!(fixture.ranges(), after_deny);
+    }
+
+    #[test]
+    fn range_prefetch_overlaps_continued_group_ranges() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 2 row groups of 1024 rows each; large unprojected gap column (> 64 KiB)
+        // forces group_ranges::start_group to produce 2 disjoint windows in group 1.
+        let rows_n = 2048usize;
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
+        let gap: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..rows_n).map(|i| format!("{i:0>96}")),
+        ));
+        let scores: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..rows_n as i64).map(|i| i * 3),
+        ));
+        let batch =
+            RecordBatch::try_from_iter([("id", ids), ("gap", gap), ("score", scores)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(1024))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.read_coalescing = true;
+        io.group_read_policy = GroupReadPolicy::from_settings(16_384, GROUP_PREFETCH_OFF);
+        io.range_prefetch_concurrency = 4;
+
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["id", "score"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        // Pull row group 0 first.
+        let b0 = rows.next_batch().unwrap().unwrap();
+        assert_eq!(b0.live_idx.len(), 1024);
+
+        // Entering row group 1: hold first range and confirm second window overlaps.
+        let prefix = fixture.ranges().len();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range_and_complete(held.clone());
+        let overlap = std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let count = fixture.ranges().len() - prefix;
+                let _ = release.send(());
+                count
+            });
+            let b1 = rows.next_batch().unwrap().unwrap();
+            assert_eq!(b1.live_idx.len(), 1024);
+            for &idx in &b1.live_idx {
+                let r = (b1.start_abs + u64::from(idx)) as i64;
+                assert_eq!(b1.cols[0].i64s[idx as usize], r);
+                assert_eq!(b1.cols[1].i64s[idx as usize], r * 3);
+            }
+            assert!(rows.next_batch().unwrap().is_none());
+            observer.join().unwrap()
+        });
+        assert!(
+            overlap >= 2,
+            "expected >=2 concurrent windows on continued row group, observed {overlap}"
+        );
+    }
+
+    #[test]
+    fn range_prefetch_respects_deletes_and_four_mib_retained_cap() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        // 2 columns of ~2.8 MiB each (> 4 MiB combined) + position & equality deletes.
+        let rows_n = 360_000usize;
+        let col0: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
+        let col1: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..rows_n as i64).map(|i| i % 97),
+        ));
+        let batch = RecordBatch::try_from_iter([("id", col0), ("tag", col1)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(64 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let mut deletes = RowDeletes::default();
+        deletes.positions.insert(1);
+        deletes.positions.insert(2048);
+        deletes.positions.insert(150_000);
+        deletes.equality.push(EqDeleteMatch {
+            columns: vec!["tag".into()],
+            values: vec![CellValue::Int64(13)],
+            sequence_number: 2,
+        });
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.range_prefetch_concurrency = 8;
+
+        let mut rows =
+            ParquetRows::open_internal(&io, "data", &["id"], deletes.clone(), None, cache, None)
+                .unwrap();
+        let mut live_count = 0usize;
+        let mut checksum = 0i64;
+        while let Some(batch) = rows.next_batch().unwrap() {
+            for &idx in &batch.live_idx {
+                let abs = batch.start_abs + u64::from(idx);
+                assert!(!deletes.positions.contains(&abs));
+                assert_ne!(abs as i64 % 97, 13);
+                assert_eq!(batch.cols[0].i64s[idx as usize], abs as i64);
+                live_count += 1;
+                checksum = checksum.wrapping_add(abs as i64);
+            }
+        }
+        let expected_live: Vec<i64> = (0..rows_n as i64)
+            .filter(|&i| !deletes.positions.contains(&(i as u64)) && i % 97 != 13)
+            .collect();
+        assert_eq!(live_count, expected_live.len());
+        assert_eq!(
+            checksum,
+            expected_live
+                .iter()
+                .fold(0i64, |acc, &v| acc.wrapping_add(v))
         );
     }
 }

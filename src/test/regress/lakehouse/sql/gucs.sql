@@ -105,3 +105,16 @@ SHOW lakehouse.reuse_max_bytes;
 -- dominant mode (-54% GETs/API cost vs auto, -35% median wall; the off family
 -- is strictly dominated at +107..+121% latency). Flipped by #169; this pins it.
 SHOW lakehouse.read_window_growth;
+
+-- Within-scan bounded range-window prefetch concurrency (default-off = 1,
+-- PGC_USERSET, bounded to 1..=16).
+SHOW lakehouse.range_prefetch_concurrency;
+BEGIN;
+SET LOCAL lakehouse.range_prefetch_concurrency = 4;
+SHOW lakehouse.range_prefetch_concurrency;
+ROLLBACK;
+SHOW lakehouse.range_prefetch_concurrency;
+SET lakehouse.range_prefetch_concurrency = 0;
+SET lakehouse.range_prefetch_concurrency = 17;
+RESET lakehouse.range_prefetch_concurrency;
+SHOW lakehouse.range_prefetch_concurrency;
