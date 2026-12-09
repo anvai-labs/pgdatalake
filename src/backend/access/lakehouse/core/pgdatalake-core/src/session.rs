@@ -660,14 +660,19 @@ impl CatalogClient {
                             snapshot_id: parent,
                         },
                     ];
-                    if !deleted.is_empty() {
-                        requirements.push(TableRequirement::AssertCurrentSchemaId {
-                            current_schema_id: md.current_schema_id,
-                        });
-                        requirements.push(TableRequirement::AssertDefaultSpecId {
-                            default_spec_id: i64::from(st.partition_spec_id),
-                        });
-                    }
+                    // The schema and default-spec ids are asserted on APPENDS
+                    // too (module 05b §8): the files were built from the
+                    // schema and the unpartitioned spec resolved at open, and
+                    // a table whose current schema or default spec moved in
+                    // between must not take them without a reload. The
+                    // reloaded base re-plans an append; an append that still
+                    // disagrees after the retries is a 40001 at the caller.
+                    requirements.push(TableRequirement::AssertCurrentSchemaId {
+                        current_schema_id: md.current_schema_id,
+                    });
+                    requirements.push(TableRequirement::AssertDefaultSpecId {
+                        default_spec_id: i64::from(st.partition_spec_id),
+                    });
                     Ok((requirements, updates))
                 },
                 if deleted.is_empty() { retries } else { 0 },
@@ -1225,6 +1230,81 @@ mod tests {
         let md_file = dir.join("metadata").join("00001-abc.metadata.json");
         std::fs::write(&md_file, metadata_json).unwrap();
         format!("file://{}", md_file.display())
+    }
+
+    /// An APPEND commit also asserts the base's current schema id and the
+    /// default spec id the files were written for: the request carries
+    /// assert-current-schema-id (from the fresh base) and
+    /// assert-default-spec-id (from the open-time state) beside the uuid and
+    /// the main-ref pin.
+    #[test]
+    fn commit_append_asserts_schema_and_spec_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, data_path) = overwrite_fixture(dir.path(), true);
+        let md_loc = overwrite_metadata_file(dir.path(), &location);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let handle = std::thread::spawn(move || {
+            let req = server.recv().unwrap(); // config
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+            let resp_body = format!(r#"{{"metadata-location": "{md_loc}", "config": {{}}}}"#);
+            let req = server.recv().unwrap(); // loadTable (write_table_open)
+            let _ = req.respond(tiny_http::Response::from_string(resp_body.clone()));
+            let req = server.recv().unwrap(); // loadTable (commit_append)
+            let _ = req.respond(tiny_http::Response::from_string(resp_body));
+            let mut req = server.recv().unwrap(); // commit — CAPTURE the body
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let next_loc = md_loc.replace("00001-abc", "00002-x");
+            let _ = req.respond(tiny_http::Response::from_string(format!(
+                r#"{{"metadata-location": "{next_loc}", "config": {{}}}}"#
+            )));
+            body
+        });
+        let client = CatalogClient::new(
+            &format!("http://{addr}"),
+            "wh",
+            "",
+            &S3ClientOptions::default(),
+        )
+        .unwrap();
+        let st = client
+            .write_table_open(&["analytics"], "events", &[])
+            .expect("write_table_open");
+        // one new file beside the fixture's: an empty commit is a no-op the
+        // writer refuses before any request
+        let new_file = crate::snapshot_write::NewDataFile {
+            file_path: data_path.replace("000-0", "001-1"),
+            record_count: 3,
+            file_size_in_bytes: 4096,
+            ..Default::default()
+        };
+        client
+            .commit_append(&st, &["analytics"], "events", &[new_file], &[], 3)
+            .expect("append commit");
+
+        let body = handle.join().unwrap();
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let requirements = request["requirements"].as_array().unwrap();
+        assert!(
+            requirements.contains(
+                &serde_json::json!({"type":"assert-current-schema-id", "current-schema-id":0})
+            ),
+            "an append must assert the base's current schema id: {body}"
+        );
+        assert!(
+            requirements.contains(
+                &serde_json::json!({"type":"assert-default-spec-id", "default-spec-id":0})
+            ),
+            "an append must assert the default spec id its files were written for: {body}"
+        );
+        assert!(
+            body.contains(r#""operation":"append""#) || body.contains(r#""operation": "append""#),
+            "commit body must say append: {body}"
+        );
     }
 
     /// `commit_append` with a deleted file emits an overwrite snapshot:

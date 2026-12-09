@@ -40,6 +40,12 @@ PRE-COMMIT (at CommitTransaction):
   2. build Iceberg commit: AppendFiles / OverwriteFiles / (Eq)DeleteFiles
      + requirements [AssertRefSnapshotId(main, base_snapshot)]
   3. commitTable via catalog, retry ≤ lakehouse.commit_retries w/ backoff
+     *(amended 2026-12-09: `lakehouse.commit_retries` is a GUC — integer 0–20,
+     default 3 attempts after the first — read at every APPEND commit on both
+     write faces and by the publisher; overwrites never retry inside the
+     writer, which must not re-plan them; every commit also asserts the
+     fresh base's current schema id and the default spec id the files were
+     written for)*
        - on requirement conflict: re-plan the delta (re-read affected files'
          current state), rebuild commit, retry (bounded)
 COMMIT:

@@ -13,6 +13,14 @@ SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
 SHOW lakehouse.cache_max_bytes;
+-- the append commit's retry bound (module 05b §8): attempts after the first
+SHOW lakehouse.commit_retries;
+SET lakehouse.commit_retries = 0;
+SHOW lakehouse.commit_retries;
+SET lakehouse.commit_retries = -1;
+SET lakehouse.commit_retries = 21;
+RESET lakehouse.commit_retries;
+SHOW lakehouse.commit_retries;
 
 -- session set/reset round-trip
 SET lakehouse.write_mode = 'staged';

@@ -54,7 +54,7 @@ same independent-oracle discipline as the managed COW profile.
 | Callbacks | `BeginForeignInsert` / `EndForeignInsert` open and release one write session per foreign table per transaction; `ExecForeignInsert` stages one row; `ExecForeignBatchInsert` stages a batch and reports every row inserted. *(Amended 2026-12-08, §7: core in this tree calls `BeginForeignModify`/`EndForeignModify` for INSERT into a plain foreign table and `BeginForeignInsert`/`EndForeignInsert` for COPY and for tuple-routed foreign partitions — both pairs run one begin/end; the session is opened at the first staged row and released by the transaction callback, not at statement end.)* |
 | Commit boundary | Rows are staged per statement and committed **once per transaction per table at `XACT_EVENT_PRE_COMMIT`**, as `postgres_fdw` and the managed cow face do. `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot and no referenced object. "No publication coalescing" means there is no publisher to wait for — it does not mean a non-transactional commit per statement; that alternative is rejected because it would make `ROLLBACK` report success for data the catalog already keeps. |
 | Commit content | One append snapshot per table: `AssertTableUUID`, `AssertRefSnapshotId(main, base)`, schema-id assertion; files written to immutable names under the table location before the commit; nothing is marked published before the catalog verifies the commit. *(Amended 2026-12-08, §7: the unchanged writer asserts the table UUID and the `main` ref for an append and the schema id only for an overwrite; the snapshot carries the schema id resolved at open.)* |
-| Conflict | A moved `main` is retried with backoff from the fresh head (appends rebase cleanly), bounded by `lakehouse.commit_retries` — specified in spec 07 §2, not yet a GUC in the code, so the band must add it or pin a fixed bound; the conflict is then `40001` through `lakehouse_commit_errcode`. An ambiguous remote outcome is `40003`-class and must be reconciled (shared remote commit outcome protocol, module 05). *(Amended 2026-12-08, §7: the bound is pinned at 3.)* |
+| Conflict | A moved `main` is retried with backoff from the fresh head (appends rebase cleanly), bounded by `lakehouse.commit_retries` — specified in spec 07 §2, not yet a GUC in the code, so the band must add it or pin a fixed bound; the conflict is then `40001` through `lakehouse_commit_errcode`. An ambiguous remote outcome is `40003`-class and must be reconciled (shared remote commit outcome protocol, module 05). *(Amended 2026-12-08, §7: the bound is pinned at 3. Landed 2026-12-09: `lakehouse.commit_retries` is a GUC on both packages, default 3, read at each append commit — the FDW band, the managed append and the publisher's publish.)* |
 | Credentials | The `USER MAPPING` of the role core checked for the relation (`checkAsUser`, else the session user) — the same identity the scan path uses. Storage credentials come from that mapping; nothing is stored in `reloptions` or foreign-table options, so `pg_dump` stays secret-free. |
 | Release | The write session is owned by the executor's query context with a memory-context callback plus a transaction callback: a cancelled statement, `statement_timeout`, ERROR or abort releases the native session. Objects uploaded by an aborted transaction are orphans under the table location and follow spec 07 §2's orphan rule; they are never referenced by a snapshot. *(Amended 2026-12-08, §7: the entry that owns the session lives under `TopTransactionContext`, beyond any executor context, and the transaction callback alone releases it on every end of the transaction.)* |
 | Batching | *(Added 2026-12-08, §7.)* `COPY` and batched `INSERT` stage 1000 rows per `ExecForeignBatchInsert`; the per-row path is used for a `RETURNING` list, a `WITH CHECK OPTION` and BEFORE/AFTER ROW INSERT triggers — the conditions `postgres_fdw` applies, because core's batched path projects no RETURNING rows. |
@@ -155,12 +155,23 @@ the amendment where it changes one.
    holds the entries does not decide.
 6. **The commit bound is pinned at 3 retries** (the managed path's number);
    `lakehouse.commit_retries` remains a GUC to add for both faces together.
+   *(Landed 2026-12-09: the GUC exists — `lakehouse.commit_retries`, an
+   integer 0–20, default 3 — registered by the shared plan-GUC init so the
+   stock package has it, and read at every append commit on both faces and
+   by the publisher; overwrites never retry inside the writer. Pinned by the
+   regress `gucs` test and the fixture's conflict case, which counts the
+   attempts at 1 and 0 retries.)*
 7. **The writer's append commit asserts the table UUID and the `main` ref**,
    and the schema id only for an overwrite. The appended snapshot carries the
    schema id resolved at open, which stays a valid schema of the table
    (Iceberg never renumbers fields), so a concurrent schema change between
    open and commit leaves the file readable. `AssertCurrentSchemaId` on
-   appends is the writer's to add, for both faces at once.
+   appends is the writer's to add, for both faces at once. *(Landed
+   2026-12-09: every commit — appends included, the publisher's too —
+   asserts the fresh base's current schema id and the default spec id the
+   files were written for; a concurrent schema or spec change between load
+   and commit is a conflict that reloads and re-plans the append. Pinned by
+   a Rust unit test and the fixture's F1 requirement check.)*
 8. **The schema check at the first staged row is by column name, format
    version and partitioning** (the writer's own refusals: `08000`-class
    with the writer's message). Column *types* are not compared: a hand-written
@@ -222,8 +233,9 @@ the amendment where it changes one.
   `fixed(16)` field, the definition `IMPORT FOREIGN SCHEMA` produces), the
   FDW fixture (`ev_narrow`) and the managed cow path
   (`managed-analyze-check.py`).)*
-- `lakehouse.commit_retries` and `AssertCurrentSchemaId` on appends: writer
-  changes that both faces take together.
+- ~~`lakehouse.commit_retries` and `AssertCurrentSchemaId` on appends: writer
+  changes that both faces take together.~~ *(Landed 2026-12-09: §7 items 6
+  and 7.)*
 - Rows are held in the transaction's memory until pre-commit, as on the
   managed cow path; a bounded-memory COPY needs the writer to accept a
   subtransaction-aware discard.
@@ -244,3 +256,5 @@ amended text stays in place with its dated note.
 | §3 "schema different from the local definition → `08000` at first staging" | 2026-12-08, #223 | Names, format version and partitioning are checked; column types are not (§7 item 8, §8). |
 | §4: the F1–F11 table on this page | 2026-12-08, #223 | Moved into module 05's boundary-contract table next to T6 (§6). |
 | §7 item 14: a hash-ordered commit "cannot pass by the luck of one OID draw" | 2026-12-09, #225 | Same-bucket pairs iterate in insertion order and catch nothing; about 7/8 per pair, (1/8)^6 for six pairs. |
+| §7 item 6: the commit bound pinned at 3, no GUC | 2026-12-09 | `lakehouse.commit_retries` (default 3) read at every append commit on both faces and by the publisher. |
+| §7 item 7: `AssertCurrentSchemaId` only on overwrites | 2026-12-09 | Every commit asserts the fresh base's current schema id and the default spec id (§7 item 7's landed note). |

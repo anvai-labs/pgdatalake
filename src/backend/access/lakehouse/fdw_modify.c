@@ -57,6 +57,7 @@
 #include "utils/datum.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
+#include "utils/guc.h"
 #include "utils/rel.h"
 
 #include "pg_datalake_core.h"
@@ -65,14 +66,27 @@
 #include "lakehouse_fdw.h"
 #include "lakehouse_rowcodec.h"
 
+int			lakehouse_commit_retries = 3;
+
 /*
- * commitTable attempts after the first — the managed write path's bound
- * (tableam.c passes 3); the writer's own backoff between attempts is 50 ms.
- * Spec 07 §2 names lakehouse.commit_retries, which is not a GUC in the
- * code: this band pins the bound instead of adding a knob the managed path
- * would ignore.
+ * lakehouse.commit_retries (spec 07 §2 step 3): commitTable attempts after
+ * the first when the catalog reports a requirement conflict, for every
+ * APPEND commit — the FDW band, the managed append and the publisher's
+ * publish — with the writer's own backoff between attempts. Overwrites
+ * (copy-on-write, truncate) never retry inside the writer: they must not
+ * re-plan. The default is the bound every path used before the GUC existed.
+ * Registered from the shared plan-GUC init, so the stock package has it too.
  */
-#define LAKEHOUSE_FDW_COMMIT_RETRIES 3
+void
+lakehouse_commit_guc_init(void)
+{
+	DefineCustomIntVariable("lakehouse.commit_retries",
+							"commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict.",
+							"Overwrites (copy-on-write, truncate) never retry inside the writer.",
+							&lakehouse_commit_retries,
+							3, 0, 20,
+							PGC_USERSET, 0, NULL, NULL, NULL);
+}
 
 /* Rows per ExecForeignBatchInsert call from COPY and batched INSERT. */
 #define LAKEHOUSE_FDW_INSERT_BATCH 1000
@@ -292,7 +306,7 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 			}
 
 			errbuf[0] = '\0';
-			loc = pg_datalake_write_commit(entry->ws, LAKEHOUSE_FDW_COMMIT_RETRIES,
+			loc = pg_datalake_write_commit(entry->ws, lakehouse_commit_retries,
 										   errbuf, sizeof(errbuf));
 			if (loc == NULL)
 			{
