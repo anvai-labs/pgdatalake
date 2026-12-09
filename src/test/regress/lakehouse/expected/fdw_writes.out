@@ -118,7 +118,7 @@ COMMIT;
 BEGIN;
 INSERT INTO fw_rw VALUES (1, 'a');
 ERROR:  lakehouse: could not open a write session for foreign table "fw_rw": lakehouse write open: storage config error: REST catalog HTTP error: GET http://127.0.0.1:9/v1/config?warehouse=***: error sending request
-DETAIL:  The Iceberg table must exist, be unpartitioned and format version 2, and carry every column of the foreign table.
+DETAIL:  The Iceberg table must exist, be unpartitioned and format version 2, and carry every column of the foreign table with the same type.
 \set fw_state :SQLSTATE
 ROLLBACK;
 SELECT 'open:' || :'fw_state';

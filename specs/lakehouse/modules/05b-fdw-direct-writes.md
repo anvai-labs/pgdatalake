@@ -167,7 +167,17 @@ the amendment where it changes one.
    definition whose types differ from the Iceberg table's writes a file
    Iceberg may refuse to read. `IMPORT FOREIGN SCHEMA` produces the matching
    definition. Comparing types needs the table's field types through the
-   writer's FFI — the band's first follow-up (§8).
+   writer's FFI — the band's first follow-up (§8). *(Landed 2026-12-09: the
+   writer's session open now requires every written column's local type to
+   equal the table's current field type and refuses otherwise, on both
+   faces — `08000` at the first staged row here, with both types named. The
+   sentence above about `IMPORT FOREIGN SCHEMA` does not hold for one
+   case, which the strict rule refuses on purpose: a `fixed(n)` field
+   imports as `bytea`, whose local type is `binary`, and the writer emits
+   BYTE_ARRAY for it — a file a fixed-length field may not accept. Such a
+   table stays readable and refuses appends until the writer emits
+   fixed-length arrays; every other imported type — `time`, `uuid`,
+   `decimal(p,s)`, the primitive widths — round-trips exactly.)*
 9. **Batching follows `postgres_fdw`'s conditions** (1000 rows; the per-row
    path for `RETURNING`, `WITH CHECK OPTION`, row triggers, a zero-column
    table), because core's batched insert projects no `RETURNING` rows —
@@ -203,8 +213,15 @@ the amendment where it changes one.
 
 ## 8. Follow-ups
 
-- Compare column types at the first staged row against the Iceberg table's
-  field types (a writer FFI export), and refuse a mismatch there.
+- ~~Compare column types at the first staged row against the Iceberg table's
+  field types (a writer FFI export), and refuse a mismatch there.~~ *(Landed
+  2026-12-09: `write_table_open` compares the local type with the table's
+  current field type for every column and refuses a difference — decimal
+  precision and scale, the timestamp variants and fixed lengths included —
+  pinned by Rust unit tests (a narrowed type; a `binary` definition for a
+  `fixed(16)` field, the definition `IMPORT FOREIGN SCHEMA` produces), the
+  FDW fixture (`ev_narrow`) and the managed cow path
+  (`managed-analyze-check.py`).)*
 - `lakehouse.commit_retries` and `AssertCurrentSchemaId` on appends: writer
   changes that both faces take together.
 - Rows are held in the transaction's memory until pre-commit, as on the
