@@ -673,6 +673,7 @@ lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
 	PgDatalakeReadStatus status;
 	const PgDatalakeReadBinding *binding = NULL;
 
+	lakehouse_origin_stats_prepare();
 	if (opts->read_binding.expected_table_uuid != NULL ||
 		opts->read_binding.storage_root != NULL ||
 		opts->read_binding.catalog_prefix != NULL ||

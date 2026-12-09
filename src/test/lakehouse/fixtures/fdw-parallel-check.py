@@ -18,14 +18,19 @@ Run with PG* and psql pointing to a disposable fork cluster.
 """
 import json
 import os
+import re
+import subprocess
 import sys
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
-from publication_fixture import sql  # noqa: E402
+from publication_fixture import PSQL, sql  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 
@@ -33,7 +38,67 @@ PARALLEL = ("SET max_parallel_workers_per_gather = 2; "
             "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
             "SET min_parallel_table_scan_size = 0; "
             "SET min_parallel_index_scan_size = 0; ")
+PARALLEL4 = ("SET max_parallel_workers_per_gather = 4; "
+             "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
+             "SET min_parallel_table_scan_size = 0; "
+             "SET min_parallel_index_scan_size = 0; ")
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
+
+
+@contextmanager
+def revocable_origins(objects):
+    """Fake catalog + object store whose paths can be dynamically denied (403)
+    to exercise #100 per-handle authorization under parallel fan-out."""
+    calls = []
+    denied = set()
+
+    class Origin(BaseHTTPRequestHandler):
+        def respond(self):
+            calls.append((self.command, self.path))
+            if self.command in {"POST", "PUT", "DELETE"}:
+                self.send_error(405)
+                return
+            if self.path in denied or any(self.path.endswith(s) for s in denied):
+                self.send_error(403)
+                return
+            if self.path not in objects:
+                self.send_error(404)
+                return
+            data = objects[self.path]
+            size = len(data)
+            byte_range = self.headers.get("Range")
+            if byte_range:
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
+                if not match or int(match[1]) >= size:
+                    self.send_error(416)
+                    return
+                start = int(match[1])
+                end = min(int(match[2]) + 1, size) if match[2] else size
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
+                data = data[start:end]
+            else:
+                self.send_response(200)
+            self.send_header("ETag", '"fixture"')
+            self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(data)
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = respond
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", calls, denied
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def gather_is_inner(plan, outer_rel, inner_rel):
@@ -83,7 +148,7 @@ def exercise(db, directory):
     objects[route] = inline
     catalog_gets = ["/v1/config?warehouse=smoke", route]
 
-    with analyze.origins(objects) as (endpoint, calls):
+    with revocable_origins(objects) as (endpoint, calls, denied):
         sql(db, f"""
             CREATE EXTENSION lakehouse;
             CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
@@ -345,12 +410,112 @@ def exercise(db, directory):
              "refetch per stored object", walked)
         assert sql(db, PARALLEL + validate + skip_head) == serial
 
+        # S0-1: compute_parallel_worker scaling — 4 allowed workers on the
+        # 6-file (240k-row / 2400-page) table must plan and launch 4 workers
+        # rather than capping at a hardcoded 2.
+        plan4 = sql(db, PARALLEL4 + "EXPLAIN (COSTS OFF) " + scan)
+        assert "Workers Planned: 4" in plan4, plan4
+        analyze4 = sql(db, PARALLEL4 + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
+        assert "Workers Launched: 4" in analyze4, analyze4
+        assert sql(db, PARALLEL4 + scan) == serial
+
+        # S0-2: DSM worker-true server_origin_stats() on the fork (stock
+        # 1.1-fdw does not ship the diagnostic SQL surface).  Reset in session
+        # A, run a worker-only parallel scan (leader opted out) in session B,
+        # and read from a brand-new session C: server_origin_stats() must match
+        # the exact wire GET counts across leader + workers, while session C's
+        # own per-backend origin_stats() stays zero.
+        extversion = sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
+        dsm_stats_checked = False
+        if not extversion.endswith("-fdw"):
+            sql(db, "SELECT lakehouse.server_origin_stats_reset()")
+            n0 = len(calls)
+            analyzed_dsm = sql(db, PARALLEL4 + "SET parallel_leader_participation = off; "
+                               "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
+            assert "Workers Launched: 4" in analyzed_dsm, analyzed_dsm
+            wire = calls[n0:]
+            wire_parquet_gets = sum(1 for (m, p) in wire if m == "GET" and p.endswith(".parquet"))
+            wire_meta_gets = sum(1 for (m, p) in wire if m == "GET" and p in metadata)
+            assert wire_parquet_gets > 0 and wire_meta_gets == len(metadata), (wire_parquet_gets, wire_meta_gets)
+            # Fresh psql backend (session C): per-backend origin_stats is 0,
+            # server_origin_stats reflects leader metadata + worker data GETs.
+            srv_row = sql(db, "SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, "
+                              "stream_gets, stream_bytes FROM lakehouse.server_origin_stats()")
+            local_row = sql(db, "SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, "
+                                "stream_gets, stream_bytes FROM lakehouse.origin_stats()")
+            srv = [int(x) for x in srv_row.split("|")]
+            loc = [int(x) for x in local_row.split("|")]
+            assert all(v == 0 for v in loc), ("fresh backend local origin_stats must be 0", loc)
+            assert srv[0] == 0, ("unexpected HEADs under defaults", srv)
+            assert srv[1] == wire_meta_gets and srv[2] > 0, ("whole_gets mismatch", srv, wire_meta_gets)
+            assert srv[3] == wire_parquet_gets and srv[4] > 0, ("worker range_gets mismatch", srv, wire_parquet_gets)
+            assert srv[5] == 0 and srv[6] == 0, srv
+            # Reset clears the server-wide baseline across backends.
+            sql(db, "SELECT lakehouse.server_origin_stats_reset()")
+            after_reset = [int(x) for x in sql(db,
+                "SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, "
+                "stream_gets, stream_bytes FROM lakehouse.server_origin_stats()").split("|")]
+            assert all(v == 0 for v in after_reset), after_reset
+            dsm_stats_checked = True
+
+        # S0-3: #100 per-handle authorization revocation drill under parallel
+        # fan-out with warm leader handles.  Warm the session's block cache
+        # with a serial scan, then revoke data-file access (403) at the origin
+        # while keeping metadata readable so Gather launches workers; both
+        # leader-on and leader-off parallel scans in the SAME warm backend must
+        # fail closed rather than serving cached data or bypassing revocation.
+        for leader_opt in ("on", "off"):
+            denied.clear()
+            warm_and_parallel = (
+                f"SET max_parallel_workers_per_gather = 0; {scan};\n"
+                f"SET parallel_leader_participation = {leader_opt};\n"
+            )
+            # Run serial warm-up, flip revocation in Python via a second
+            # statement over a live psql pipe so the backend stays warm.
+            proc = subprocess.Popen(
+                PSQL + ["-d", db],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=dict(os.environ, PGCONNECT_TIMEOUT="5"),
+            )
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            proc.stdin.write(warm_and_parallel)
+            proc.stdin.write("SELECT 'WARM_READY';\n")
+            proc.stdin.flush()
+            warm_lines = []
+            while True:
+                line = proc.stdout.readline()
+                assert line, f"psql exited early: {proc.stderr.read()}"
+                warm_lines.append(line.strip())
+                if line.strip() == "WARM_READY":
+                    break
+            assert warm_lines[0] == serial, warm_lines
+            # Revoke all .parquet data access while the leader backend is warm.
+            denied.add(".parquet")
+            proc.stdin.write(f"{PARALLEL4} {scan};\n")
+            proc.stdin.close()
+            out_rest = proc.stdout.read()
+            err_rest = proc.stderr.read()
+            rc = proc.wait(timeout=30)
+            assert rc != 0 and "ERROR:" in err_rest, (leader_opt, rc, out_rest, err_rest)
+            assert "storage read denied" in err_rest or "denied" in err_rest.lower(), (leader_opt, err_rest)
+            if leader_opt == "off":
+                assert "parallel worker" in err_rest, (leader_opt, err_rest)
+            assert serial not in out_rest, (leader_opt, out_rest)
+        denied.clear()
+        assert sql(db, PARALLEL4 + scan) == serial
+
         print(json.dumps({"case": "fdw-parallel-scan", "files": 6, "rows": total,
                           "serial_gets": n_serial_gets,
                           "parallel_catalog_gets": len(cat),
                           "parallel_file_gets": len(file_gets),
                           "plan": [l.strip() for l in plan.splitlines() if "Gather" in l or "Foreign Scan" in l],
                           "workers_launched": "Workers Launched" in analyze_plan,
+                          "workers_planned_4": "Workers Planned: 4" in plan4,
+                          "dsm_server_origin_stats_exact": dsm_stats_checked,
+                          "parallel_revocation_fail_closed": True,
                           "result_matches_serial": actual == serial,
                           "leader_opt_out_exact": True,
                           "two_scans_one_load_under_defaults": True,

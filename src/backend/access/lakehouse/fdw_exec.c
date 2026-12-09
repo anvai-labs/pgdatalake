@@ -1020,6 +1020,7 @@ lakehouse_ShutdownForeignScan(ForeignScanState *node)
 
 	if (state != NULL)
 		state->shared = NULL;
+	lakehouse_origin_stats_flush();
 }
 
 void
@@ -1088,4 +1089,5 @@ lakehouse_EndForeignScan(ForeignScanState *node)
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(state), &state->cleanup);
 	lakehouse_release_foreign_scan(state);
 	node->fdw_state = NULL;
+	lakehouse_origin_stats_flush();
 }

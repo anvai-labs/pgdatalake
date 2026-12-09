@@ -3096,6 +3096,7 @@ lakehouse_scan_end(TableScanDesc bscan)
 	if (scan->rs_base.rs_flags & SO_TEMP_SNAPSHOT)
 		UnregisterSnapshot(scan->rs_base.rs_snapshot);
 	RelationDecrementReferenceCount(scan->rs_base.rs_rd);
+	lakehouse_origin_stats_flush();
 }
 
 static void

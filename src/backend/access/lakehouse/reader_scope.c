@@ -166,6 +166,7 @@ reader_scope_xact_callback(XactEvent event, void *arg)
 			 */
 			pg_datalake_core_read_scope_clear();
 			n_tracked_scopes = 0;
+			lakehouse_origin_stats_flush();
 			break;
 
 		default:
@@ -203,6 +204,7 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	 */
 	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
 	{
+		lakehouse_origin_stats_prepare();
 		statement = ++next_statement_id;
 		pg_datalake_core_read_scope_enter(statement);
 		track_scope(queryDesc, statement);
@@ -288,6 +290,7 @@ reader_scope_exec_end(QueryDesc *queryDesc)
 	{
 		if (statement != 0)
 			pg_datalake_core_read_scope_leave(statement);
+		lakehouse_origin_stats_flush();
 	}
 	PG_END_TRY();
 }

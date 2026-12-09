@@ -53,6 +53,18 @@ SELECT proname,
        pg_get_functiondef(oid) LIKE '%DELETE FROM lakehouse.managed_v3_tombstones%' AS drop_gc_discards_tombstones
   FROM pg_proc WHERE oid = 'lakehouse.managed_tables_drop_gc()'::regprocedure;
 
+-- 1.36's newest objects: instance-wide DSM provider-origin counters across all
+-- backends and Gather parallel workers, restricted from PUBLIC.
+SELECT proname,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE pronamespace = 'lakehouse'::regnamespace
+   AND proname IN ('server_origin_stats', 'server_origin_stats_reset')
+ ORDER BY proname;
+SELECT lakehouse.server_origin_stats_reset();
+SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, stream_gets, stream_bytes
+  FROM lakehouse.server_origin_stats();
+
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

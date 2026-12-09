@@ -21,6 +21,7 @@
 #include "access/htup_details.h"
 #include "lib/stringinfo.h"
 #include "pg_datalake_core.h"
+#include "lakehouse.h"
 #include "utils/builtins.h"
 
 PG_MODULE_MAGIC;
@@ -91,12 +92,10 @@ pg_lakehouse_shadow_full_pass(PG_FUNCTION_ARGS)
  * Wire-attempt claims need an independent HTTP-attempt recorder.
  * Reset with lakehouse.origin_stats_reset() around a statement or sweep.
  */
-PG_FUNCTION_INFO_V1(pg_lakehouse_origin_stats);
-
-Datum
-pg_lakehouse_origin_stats(PG_FUNCTION_ARGS)
+static Datum
+origin_stats_datum(FunctionCallInfo fcinfo, const PgDatalakeOriginStats *stats,
+				   const char *fnname)
 {
-	PgDatalakeOriginStats stats;
 	TupleDesc	tupdesc;
 	Datum		values[7];
 	bool		nulls[7] = {false, false, false, false, false, false, false};
@@ -105,20 +104,29 @@ pg_lakehouse_origin_stats(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("return type of lakehouse.origin_stats() is not composite")));
+				 errmsg("return type of %s is not composite", fnname)));
 
-	pg_datalake_core_origin_stats(&stats);
-
-	values[0] = Int64GetDatum((int64) stats.head_gets);
-	values[1] = Int64GetDatum((int64) stats.whole_gets);
-	values[2] = Int64GetDatum((int64) stats.whole_bytes);
-	values[3] = Int64GetDatum((int64) stats.range_gets);
-	values[4] = Int64GetDatum((int64) stats.range_bytes);
-	values[5] = Int64GetDatum((int64) stats.stream_gets);
-	values[6] = Int64GetDatum((int64) stats.stream_bytes);
+	values[0] = Int64GetDatum((int64) stats->head_gets);
+	values[1] = Int64GetDatum((int64) stats->whole_gets);
+	values[2] = Int64GetDatum((int64) stats->whole_bytes);
+	values[3] = Int64GetDatum((int64) stats->range_gets);
+	values[4] = Int64GetDatum((int64) stats->range_bytes);
+	values[5] = Int64GetDatum((int64) stats->stream_gets);
+	values[6] = Int64GetDatum((int64) stats->stream_bytes);
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
-	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
+	return HeapTupleGetDatum(tuple);
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_origin_stats);
+
+Datum
+pg_lakehouse_origin_stats(PG_FUNCTION_ARGS)
+{
+	PgDatalakeOriginStats stats;
+
+	pg_datalake_core_origin_stats(&stats);
+	PG_RETURN_DATUM(origin_stats_datum(fcinfo, &stats, "lakehouse.origin_stats()"));
 }
 
 PG_FUNCTION_INFO_V1(pg_lakehouse_origin_stats_reset);
@@ -127,6 +135,33 @@ Datum
 pg_lakehouse_origin_stats_reset(PG_FUNCTION_ARGS)
 {
 	pg_datalake_core_origin_stats_reset();
+	PG_RETURN_VOID();
+}
+
+/*
+ * lakehouse.server_origin_stats(): instance-wide DSM accumulator of completed
+ * StorageIo operations across all backends and Gather parallel workers.
+ * Each backend flushes its monotonic lifetime deltas on scan end, statement
+ * end, transaction end, process exit, and before snapshots/resets.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_server_origin_stats);
+
+Datum
+pg_lakehouse_server_origin_stats(PG_FUNCTION_ARGS)
+{
+	PgDatalakeOriginStats stats;
+
+	lakehouse_server_origin_stats_snapshot(&stats);
+	PG_RETURN_DATUM(origin_stats_datum(fcinfo, &stats,
+									   "lakehouse.server_origin_stats()"));
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_server_origin_stats_reset);
+
+Datum
+pg_lakehouse_server_origin_stats_reset(PG_FUNCTION_ARGS)
+{
+	lakehouse_server_origin_stats_reset();
 	PG_RETURN_VOID();
 }
 
