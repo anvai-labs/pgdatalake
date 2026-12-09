@@ -2142,13 +2142,13 @@ fn logical_parquet_names<'a>(
 /// An ID-bearing file (every root field carries an Iceberg field ID, which
 /// starts at 1) is held to the format's rule that a column IS its field
 /// ID: among the fields spelled like the column, the one carrying the
-/// column's ID is it; otherwise the name belongs to a column since dropped
-/// and this column is absent here (its values are not the new column's);
-/// the column's ID under another spelling is a rename this path does not
-/// resolve (reported with the spelling). Without IDs the name alone
-/// decides, and absence proves nothing: such a file cannot tell a column
-/// added later from one renamed. A required column, or one with an initial
-/// default, never reads NULL for its absence.
+/// column's ID is it; the column's ID under another spelling is a rename
+/// this path does not resolve (reported with the spelling); a name spelled
+/// only under other IDs belongs to a column since dropped, and this column
+/// is absent here (its values are not the new column's). Without IDs the
+/// name alone decides, and absence proves nothing: such a file cannot tell
+/// a column added later from one renamed. A required column, or one with
+/// an initial default, never reads NULL for its absence.
 fn logical_field_index(
     name: &str,
     logical_names: &[&str],

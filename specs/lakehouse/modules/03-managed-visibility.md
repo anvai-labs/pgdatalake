@@ -170,9 +170,12 @@ against that:
   and renaming another column onto a dropped column's name would serve the
   dropped values (all probed — the last while the remote schema still
   lists the dropped column, as a local `DROP COLUMN` leaves it: the file's
-  field then carries that column's ID and name, and only a name the remote
-  schema has dropped as well reads NULL or is refused, 2026-12-09, spec 05
-  §4). The refusal is applied to the relation the
+  field then carries that column's ID and name. Only once the remote
+  schema carries the name under a new column's own field ID — a re-add,
+  or a published rename — does the column read NULL or the scan get
+  refused; a name the remote schema has dropped without relisting is
+  still served by name alone, 2026-12-09, spec 05 §4). The refusal is
+  applied to the relation the
   statement names and, when the statement recurses, to its inheritance
   children and partitions, because core applies the change to them as
   well, and to the columns of a materialized view. A child that already

@@ -134,9 +134,9 @@ when (1) the table's current schema lists the column as optional and
 without an initial default, and (2) the file's root fields all carry
 Iceberg field IDs and none carries the column's. On such a file a column
 IS its field ID, as the format says ("columns in Iceberg data files are
-selected by field id"): a field found by name must carry the column's ID,
-so a dropped column's name reused by a later column never serves the
-dropped values as the new column — the new column is absent there (NULL,
+selected by field id"): among the fields spelled like a column, the one
+carrying the column's ID is it, so a dropped column's name reused by a
+later column never serves the dropped values as the new column — the new column is absent there (NULL,
 or the schema-drift error naming both IDs when the schema does not let a
 file lack it). Absence of a name proves nothing on its own: a file without
 field IDs cannot distinguish a column added later from one renamed and is
