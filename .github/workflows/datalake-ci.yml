@@ -238,6 +238,11 @@ jobs:
           # rows read NULL for it; a second local table publishes under the
           # grown schema beside it, and every reader sees every row
           python3 src/test/lakehouse/fixtures/schema-evolution-read-check.py
+          # the publish-side layout pad (spec 22 §2.2, module 03): a segment
+          # written under an older layout — two cells on a three-column table —
+          # publishes with NULL for the column it lacks; with the pad removed
+          # the publish refuses the row
+          python3 src/test/lakehouse/fixtures/layout-pad-publish-check.py
           # legacy publish protocol (spec 15 §4.3.1, #150): lost reply, a
           # growing set, the no-Conflict window, two ledgers on one remote
           # table, and a publish below extension 1.32 — each must commit no

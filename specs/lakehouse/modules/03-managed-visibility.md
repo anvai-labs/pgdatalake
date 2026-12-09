@@ -168,14 +168,15 @@ against that:
   lacks. They carry a column under its old name — a rename
   breaks every scan of a published table, strands staged rows at publish,
   and renaming another column onto a dropped column's name would serve the
-  dropped values (all probed — the last while the remote schema still
-  lists the dropped column, as a local `DROP COLUMN` leaves it: the file's
-  field then carries that column's ID and name. Only once the remote
-  schema carries the name under a new column's own field ID — a re-add,
-  or a published rename — does the column read NULL or the scan get
-  refused; a name the remote schema has dropped without relisting is
-  still served by name alone, 2026-12-09, spec 05 §4). The refusal is
-  applied to the relation the
+  dropped values (all three probed; the states of the last, for a file
+  that carries the name, are traced in spec 05 §4 — while the remote
+  schema still lists the dropped column, as a local `DROP COLUMN` leaves
+  it, the file's field carries that column's ID and name and the dropped
+  values are served; only once the remote schema carries the name under a
+  new column's own field ID — a re-add, or a published rename — does the
+  column read NULL or the scan get refused; a name the remote schema has
+  dropped without relisting is still served by name alone, 2026-12-09).
+  The refusal is applied to the relation the
   statement names and, when the statement recurses, to its inheritance
   children and partitions, because core applies the change to them as
   well, and to the columns of a materialized view. A child that already
@@ -206,7 +207,18 @@ against that:
   state now (a legacy table cannot be written without an identity, and
   with one ADD COLUMN is refused; a capture-bound table's read under a
   changed layout is refused by that path's own check,
-  `managed capture source schema changed`).
+  `managed capture source schema changed`). *(Pinned 2026-12-09, spec 22
+  §2.2.)* Regress `managed_ddl` reads a hand-written short segment;
+  fixture `layout-pad-publish-check.py` publishes one — a two-cell row on
+  a three-column staged table becomes a file whose third column is NULL,
+  and the table reads `8 | eight | NULL` from it — and with the publish
+  pad removed the publish refuses the row (`row has 2 cells, schema has 3
+  columns`). The own-transaction pad in `tableam.c` (a row staged before
+  an appended column reads NULL from `entry->natts` on) stays a guard
+  without a test of its own: no statement reaches it, since each of its
+  premises is refused and pinned — a legacy table without an identity
+  cannot be written, `ADD COLUMN` is refused once it has one, and a
+  capture-bound read under a changed source layout is refused as above.
 - **DROP COLUMN is refused ahead of the DDL** (`0A000`, hint
   `lakehouse.publish_staged`) while the table has unpublished legacy segments
   or rows staged in the transaction: a row carrying the dropped column has

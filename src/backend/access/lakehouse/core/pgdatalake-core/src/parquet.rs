@@ -4187,6 +4187,44 @@ mod tests {
         );
     }
 
+    /// A name the remote schema does not carry at all is served by name
+    /// alone: with no schema entry there is no ID to hold the file to, and
+    /// the file's field of that name is the column, as it always was.
+    #[test]
+    fn a_name_the_schema_does_not_carry_is_served_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(
+            dir.path(),
+            "reused.parquet",
+            Some([1, 2]),
+            Some(("extra", Some(3))),
+        );
+        let io = evolution_io(dir.path());
+        let columns: BTreeMap<String, SchemaColumn> = BTreeMap::new();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "reused.parquet",
+            &["extra"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&columns),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        while rows.next().unwrap() {
+            seen.push(rows.value(0));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                CellValue::Str("x".into()),
+                CellValue::Str("y".into()),
+                CellValue::Str("z".into())
+            ]
+        );
+    }
+
     fn evolution_io(dir: &std::path::Path) -> StorageIo {
         crate::storage::test_allow_local_stores();
         StorageIo::open(
