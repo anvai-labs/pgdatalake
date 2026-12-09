@@ -389,18 +389,17 @@ def f4_conflict(c):
     # every attempt conflicts: 40001, no snapshot, the data file is an orphan;
     # the bound is lakehouse.commit_retries (default 3) attempts after the first
     before = current_snapshot(c.origin, "events")
-    c.resets()
     c.origin["hooks"]["conflict_always"] = {"events"}
     try:
-        expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
-                     "40001", "direct append to foreign table \"ev\" failed")
-        # the GUC bounds the attempts: one retry → two POSTs; zero → one
-        for retries, attempts in ((1, 2), (0, 1)):
+        # the GUC bounds the attempts after the first: the default 3 → four
+        # POSTs, one retry → two, zero → one
+        for setting, attempts in (("", 1 + 3), ("SET lakehouse.commit_retries = 1; ", 2),
+                                  ("SET lakehouse.commit_retries = 0; ", 1)):
             c.resets()
-            expect_error(c.db, f"SET lakehouse.commit_retries = {retries}; "
-                         "BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
+            expect_error(c.db, f"{setting}BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
                          "40001", "direct append to foreign table \"ev\" failed")
-            assert len(c.snapshot_posts("events")) == attempts, (retries, c.origin["posts"])
+            posts = c.snapshot_posts("events")
+            assert len(posts) == attempts, (setting or "default", [p["requirements"] for p in posts])
     finally:
         c.origin["hooks"]["conflict_always"] = set()
     posts = c.snapshot_posts("events")
