@@ -786,7 +786,7 @@ lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry)
 				(errcode(ERRCODE_CONNECTION_EXCEPTION),
 				 errmsg("lakehouse: could not open a write session for foreign table \"%s\": %s",
 						entry->relname, errbuf[0] != '\0' ? errbuf : "unknown error"),
-				 errdetail("The Iceberg table must exist, be unpartitioned and format version 2, and carry every column of the foreign table.")));
+				 errdetail("The Iceberg table must exist, be unpartitioned and format version 2, and carry every column of the foreign table with the same type.")));
 
 	old = MemoryContextSwitchTo(entry->mcxt);
 	if (!pg_datalake_write_set_target_file_size(entry->ws,
