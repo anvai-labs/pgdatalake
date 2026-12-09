@@ -136,14 +136,18 @@ Iceberg field IDs and none carries the column's. On such a file a column
 IS its field ID, as the format says ("columns in Iceberg data files are
 selected by field id"): among the fields spelled like a column, the one
 carrying the column's ID is it, so a dropped column's name reused by a
-later column never serves the dropped values as the new column — the new column is absent there (NULL,
-or the schema-drift error naming both IDs when the schema does not let a
-file lack it). Absence of a name proves nothing on its own: a file without
-field IDs cannot distinguish a column added later from one renamed and is
-read by name as before, a file that carries the column's ID under another
-spelling is a rename this path does not resolve (reported with the spelling
-it found), and a required or defaulted column a file lacks stays the
-schema-drift error. An equality delete keyed on such an absent column
+later column never serves the dropped values as the new column — the new
+column is absent there (NULL, or the schema-drift error naming both IDs
+when the schema does not let a file lack it). Absence of a name proves
+nothing on its own: a file without field IDs cannot distinguish a column
+added later from one renamed and is read by name as before, a file that
+carries the column's ID under another spelling is a rename this path does
+not resolve (reported with the spelling it found), and a required or
+defaulted column a file lacks stays the schema-drift error. A name the
+table's current schema does not carry at all — one the remote table
+dropped without relisting — has no entry to hold an ID-bearing file to,
+and the file's field of that name is served as it always was. An equality
+delete keyed on such an absent column
 meets NULL in every row of the file, as the format's projection rule says
 ("the column value is read for older data files using normal projection
 rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
@@ -156,7 +160,8 @@ paths — a defaulted column a file lacks still fails the scan. Pins:
 `a_dropped_columns_name_does_not_stand_for_the_new_column`,
 `equality_delete_on_an_absent_optional_column_reads_null`,
 `predicate_on_an_absent_optional_column_keeps_rows`,
-`owned_reader_refuses_an_absent_column_it_cannot_own`) and the CI fixture
+`owned_reader_refuses_an_absent_column_it_cannot_own`,
+`a_name_the_schema_does_not_carry_is_served_by_name`) and the CI fixture
 [`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
 whose step 10 drops the column and re-adds it under a new ID.
 
