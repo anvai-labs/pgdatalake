@@ -147,8 +147,8 @@ defaulted column a file lacks stays the schema-drift error. A name the
 table's current schema does not carry at all — one the remote table
 dropped without relisting — has no entry to hold an ID-bearing file to,
 and the file's field of that name is served as it always was. An equality
-delete keyed on such an absent column
-meets NULL in every row of the file, as the format's projection rule says
+delete keyed on a column a file provably lacks meets NULL in every row of
+the file, as the format's projection rule says
 ("the column value is read for older data files using normal projection
 rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
 row, any other value none. The bound path is unchanged: its admission
