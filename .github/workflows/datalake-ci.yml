@@ -233,6 +233,11 @@ jobs:
           # value (#186): lower-precision columns over files written at full
           # precision; PostgreSQL's own cast is the oracle
           python3 src/test/lakehouse/fixtures/timestamp-fast-path-check.py
+          # schema evolution on the unscoped read path (#224, spec 05 §4): a
+          # file written before an optional column was added lacks it and its
+          # rows read NULL for it; a second local table publishes under the
+          # grown schema beside it, and every reader sees every row
+          python3 src/test/lakehouse/fixtures/schema-evolution-read-check.py
           # legacy publish protocol (spec 15 §4.3.1, #150): lost reply, a
           # growing set, the no-Conflict window, two ledgers on one remote
           # table, and a publish below extension 1.32 — each must commit no

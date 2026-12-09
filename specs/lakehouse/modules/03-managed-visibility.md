@@ -156,10 +156,26 @@ against that:
   fixed. The files would lack an added column — every scan and the next
   publish would fail (probed: `column "extra" not in parquet schema`, then
   `could not open write session: ... column extra is not in table
-  events's schema`). They carry a column under its old name — a rename
+  events's schema`). Both halves hold for a column added locally only,
+  which the remote schema does not know. *(Amended 2026-12-09, #224:)*
+  when the remote schema itself has grown by an optional column, a file
+  that predates the column reads NULL for it on the unscoped path
+  ([spec 05 §4](../05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim)),
+  and a second local table carrying the column reads the grown table
+  (fixture `schema-evolution-read-check.py`); the refusal stands on its
+  other grounds — staged rows are positional under the column list, the
+  rename hazards below, and a publish whose column the remote schema
+  lacks. They carry a column under its old name — a rename
   breaks every scan of a published table, strands staged rows at publish,
   and renaming another column onto a dropped column's name would serve the
-  dropped values (all probed). The refusal is applied to the relation the
+  dropped values (all probed — the last while the remote schema still
+  lists the dropped column, as a local `DROP COLUMN` leaves it: the file's
+  field then carries that column's ID and name. Only once the remote
+  schema carries the name under a new column's own field ID — a re-add,
+  or a published rename — does the column read NULL or the scan get
+  refused; a name the remote schema has dropped without relisting is
+  still served by name alone, 2026-12-09, spec 05 §4). The refusal is
+  applied to the relation the
   statement names and, when the statement recurses, to its inheritance
   children and partitions, because core applies the change to them as
   well, and to the columns of a materialized view. A child that already
