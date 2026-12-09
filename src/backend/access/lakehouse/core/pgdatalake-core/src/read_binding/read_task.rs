@@ -4,7 +4,7 @@ use super::{BoundSnapshotPlan, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 use crate::parquet::{
-    GroupReadPolicy, IcebergFields, LoadedDeletes, OptionalColumn, ParquetRows, ReadWindowGrowth,
+    GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, SchemaColumn,
     ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
@@ -375,30 +375,34 @@ impl PreparedReadPlan {
         // NULL for it. Scoped reads keep their admission contract instead: a
         // table whose retained schemas differ in field IDs never reaches a
         // file open (module 02-iceberg-reader), so they carry no such
-        // column. A column with an initial default is not NULL where a file
-        // lacks it and stays outside this.
-        let optional_fields: BTreeMap<String, OptionalColumn>;
-        let optional = if scope.is_none() {
-            optional_fields = self
+        // schema. A required column, or one with an initial default, is not
+        // NULL where a file lacks it.
+        let schema_columns: BTreeMap<String, SchemaColumn>;
+        let columns = if scope.is_none() {
+            schema_columns = self
                 .schema
                 .fields
                 .iter()
-                .filter(|field| !field.required && field.initial_default.is_none())
-                .filter_map(|field| {
-                    // the reader's type for the column's NULLs; a type it
-                    // cannot read stays outside this and refuses as ever
-                    crate::writer::arrow_type(&field.r#type).ok().map(|arrow| {
-                        (
-                            field.name.clone(),
-                            OptionalColumn {
-                                id: field.id,
-                                arrow,
-                            },
-                        )
-                    })
+                .map(|field| {
+                    // what a file that lacks the column reads for it: NULL
+                    // of the reader's type when the schema lets it be NULL
+                    // (optional, no initial default, a type the reader has),
+                    // else nothing — a refusal
+                    let absent = if field.required || field.initial_default.is_some() {
+                        None
+                    } else {
+                        crate::writer::arrow_type(&field.r#type).ok()
+                    };
+                    (
+                        field.name.clone(),
+                        SchemaColumn {
+                            id: field.id,
+                            absent,
+                        },
+                    )
                 })
                 .collect();
-            Some(&optional_fields)
+            Some(&schema_columns)
         } else {
             None
         };
@@ -406,7 +410,7 @@ impl PreparedReadPlan {
             if let Some(mut footer) = queue.take(index, end.min(self.plan.tasks.len()), open)? {
                 footer.io = configure_io(footer.io, options);
                 return Ok(ParquetRows::open_with_footer(
-                    footer, projection, deletes, predicate, fields, optional,
+                    footer, projection, deletes, predicate, fields, columns,
                 )?);
             }
         }
@@ -415,7 +419,7 @@ impl PreparedReadPlan {
         let (io, key) = open(index)?;
         let io = configure_io(io, options);
         Ok(ParquetRows::open_with_field_ids(
-            &io, &key, projection, deletes, predicate, fields, optional,
+            &io, &key, projection, deletes, predicate, fields, columns,
         )?)
     }
 }

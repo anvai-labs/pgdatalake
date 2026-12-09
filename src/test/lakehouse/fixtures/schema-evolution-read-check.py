@@ -24,7 +24,10 @@ column they never wanted.
   7. the new table publishes row 6 with a value               -> file D
   8. the new table reads 1..6 — 5 NULL like 1 and 2
   9. a predicate on `extra` spans all four files
- 10. the old table's ADD COLUMN is still refused (its layout is fixed),
+ 10. a column IS its field ID: `extra` is dropped and a new `extra` (a new
+     field ID) added through the catalog — the old files' column of that
+     name is not the new one, and every row reads NULL for it
+ 11. the old table's ADD COLUMN is still refused (its layout is fixed),
      which is what makes the second table the sanctioned route.
 
 A staged table reads the remote table as of its own last publish (spec 15
@@ -33,7 +36,10 @@ and 8 each follow that table's own publish.
 
 The NULL is proven, not assumed: the file's own Iceberg field IDs must show
 the column was not yet written (the legacy publisher stamps every column),
-and only a column the table's schema calls optional reads that way.
+and only a column the table's schema calls optional reads that way. On a
+file that carries IDs a column is its ID, never its name: a dropped
+column's name, reused by a new column, does not make the old values the
+new column's.
 
 Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
@@ -70,6 +76,20 @@ def psql(sql, check=True):
         input="SET TimeZone = 'UTC';\n" + sql, text=True, capture_output=True,
         timeout=120, check=check, env=os.environ,
     )
+
+
+def schema_commit(prefix, ns, head, updates):
+    """Commit schema updates on `main` at `head` (a schema commit adds no snapshot)."""
+    conn = http.client.HTTPConnection(*CATALOG, timeout=20)
+    conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events",
+                 json.dumps({"requirements": [
+                     {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": head}],
+                     "updates": updates}),
+                 {"Content-Type": "application/json"})
+    reply = conn.getresponse()
+    status, body = reply.status, reply.read()
+    conn.close()
+    assert 200 <= status < 300, (status, body)
 
 
 def ids(table):
@@ -126,18 +146,9 @@ SELECT lakehouse.publish_table('{old}'::regclass);
         # 2. the remote schema grows: an optional column the old files never had
         grown = {"type": "struct", "schema-id": 1, "fields": schema["fields"] + [
             {"id": 3, "name": "extra", "type": "string", "required": False}]}
-        conn = http.client.HTTPConnection(*CATALOG, timeout=20)
-        conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events",
-                     json.dumps({"requirements": [
-                         {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": head}],
-                         "updates": [
-                             {"action": "add-schema", "schema": grown},
-                             {"action": "set-current-schema", "schema-id": 1}]}),
-                     {"Content-Type": "application/json"})
-        reply = conn.getresponse()
-        status, body = reply.status, reply.read()
-        conn.close()
-        assert 200 <= status < 300, (status, body)
+        schema_commit(prefix, ns, head, [
+            {"action": "add-schema", "schema": grown},
+            {"action": "set-current-schema", "schema-id": 1}])
         # 3. the new shape, published beside it
         psql(f"""
 SET lakehouse.write_mode = 'staged';
@@ -178,7 +189,23 @@ SELECT lakehouse.publish_table('{new}'::regclass);
         assert got == "6", got
         md = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]
         assert md["current-schema-id"] == 1 and len(md["snapshots"]) == 4, (md["current-schema-id"], len(md["snapshots"]))
-        # 10. the old local table's layout is still fixed: the second table is the route
+        # 10. drop `extra` (back to the two-column schema, field 3 gone) and add
+        # a new `extra` (field 4): the files carry the dropped column under
+        # that name, which is not the new one
+        readded = {"type": "struct", "schema-id": 2, "fields": schema["fields"] + [
+            {"id": 4, "name": "extra", "type": "string", "required": False}]}
+        head = md["refs"]["main"]["snapshot-id"]
+        schema_commit(prefix, ns, head, [{"action": "set-current-schema", "schema-id": 0}])
+        schema_commit(prefix, ns, head, [
+            {"action": "add-schema", "schema": readded},
+            {"action": "set-current-schema", "schema-id": 2}])
+        got = ids(new)
+        assert got == [f"{i}=<NULL>" for i in range(1, 7)], got
+        got = psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {old};").stdout.strip()
+        assert got == "1,2,3,4,5", got
+        md = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]
+        assert md["current-schema-id"] == 2 and len(md["snapshots"]) == 4, (md["current-schema-id"], len(md["snapshots"]))
+        # 11. the old local table's layout is still fixed: the second table is the route
         r = psql(f"ALTER TABLE {old} ADD COLUMN extra text;", check=False)
         assert r.returncode != 0 and "once its schema is fixed" in r.stderr, r.stderr
         print("schema-evolution-read: files written before an added column read with NULLs; every reader sees every row")
