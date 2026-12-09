@@ -56,8 +56,14 @@ redirects shows more on the wire than in the ledger. Token-endpoint requests
 and commit requests are not counted; beyond the read path the ledger counts
 only the listTables request of `IMPORT FOREIGN SCHEMA`.
 `lakehouse.request_stats_reset()` moves the diagnostic baseline. Both are
-operator functions (extension 1.31). Object-store operations stay in
-`lakehouse.origin_stats()`.
+operator functions (extension 1.31) and are per-backend (counting catalog and
+validator requests only, not S3 data reads). Object-store operations stay in
+`lakehouse.origin_stats()` (per-backend) and, for instance-wide parallel
+accounting across Gather workers and sessions, in `lakehouse.server_origin_stats()`
+/ `lakehouse.server_origin_stats_reset()` (extension 1.36, operator functions
+backed by a named DSM segment that accumulates each backend's monotonic
+`StorageIo` lifetime deltas on scan end, statement end, transaction end,
+process exit, and before snapshots/resets).
 
 **Smoke.** `src/test/lakehouse/fixtures/reader-reuse-smoke.py` serves the REST
 catalog and the object store from one in-process loopback origin and records

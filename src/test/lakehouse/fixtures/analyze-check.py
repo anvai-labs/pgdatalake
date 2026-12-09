@@ -107,8 +107,9 @@ def main():
             sql(name, "ANALYZE events_big")
             r2 = plan_rows(name, "SELECT id FROM events_big "
                                  "WHERE grp = '2'")
-            # the plan may report the estimate at more than one node
-            assert r2 and all(17000 <= x <= 26000 for x in r2), r2
+            # root node reports total estimated rows; any child Parallel Foreign
+            # Scan reports per-worker rows divided by parallel_divisor
+            assert r2 and 17000 <= r2[0] <= 26000, r2
 
             print(f'{{"case": "analyze", "ndv_selectivity_rows": {r[0]}, '
                   f'"reservoir_rows": {r2[0]}}}',

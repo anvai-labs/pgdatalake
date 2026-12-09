@@ -367,6 +367,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 		if (rh != NULL)
 			pg_datalake_rows_close(rh);
 		pg_datalake_scan_free(session);
+		lakehouse_origin_stats_flush();
 	}
 	PG_END_TRY();
 

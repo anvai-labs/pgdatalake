@@ -33,7 +33,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.35
+ 1.36
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -93,6 +93,33 @@ SELECT proname,
         proname         | drop_gc_discards_tombstones 
 ------------------------+-----------------------------
  managed_tables_drop_gc | t
+(1 row)
+
+-- 1.36's newest objects: instance-wide DSM provider-origin counters across all
+-- backends and Gather parallel workers, restricted from PUBLIC.
+SELECT proname,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE pronamespace = 'lakehouse'::regnamespace
+   AND proname IN ('server_origin_stats', 'server_origin_stats_reset')
+ ORDER BY proname;
+          proname          | public_exec 
+---------------------------+-------------
+ server_origin_stats       | f
+ server_origin_stats_reset | f
+(2 rows)
+
+SELECT lakehouse.server_origin_stats_reset();
+ server_origin_stats_reset 
+---------------------------
+ 
+(1 row)
+
+SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, stream_gets, stream_bytes
+  FROM lakehouse.server_origin_stats();
+ head_gets | whole_gets | whole_bytes | range_gets | range_bytes | stream_gets | stream_bytes 
+-----------+------------+-------------+------------+-------------+-------------+--------------
+         0 |          0 |           0 |          0 |           0 |           0 |            0
 (1 row)
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.

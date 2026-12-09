@@ -671,21 +671,42 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 }
 
+/*
+ * The number of processes a partial path's work is spread over.  Mirrors
+ * core's get_parallel_divisor (costsize.c), which is not exported: the
+ * leader's share shrinks as workers are added.  Shared with managed_scan.c.
+ */
+double
+lakehouse_parallel_divisor(Path *path)
+{
+	double		parallel_divisor = path->parallel_workers;
+
+	if (parallel_leader_participation)
+	{
+		double		leader_contribution = 1.0 - (0.3 * path->parallel_workers);
+
+		if (leader_contribution > 0)
+			parallel_divisor += leader_contribution;
+	}
+	return parallel_divisor;
+}
+
 void
 lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 						  Oid foreigntableid)
 {
 	ForeignPath *path;
+	Cost		total_cost;
 
 	/*
 	 * One simple scan path; no pushdown yet (quals evaluated locally by the
 	 * executor — doc 06 §4 pushdown lands as its own slice).
 	 */
+	total_cost = 10.0 * baserel->pages +
+		10.0 * baserel->rows * cpu_operator_cost;
 	path = create_foreignscan_path(root, baserel, NULL,
 								   baserel->rows, 0,
-								   0.0,
-								   10.0 * baserel->pages +
-								   10.0 * baserel->rows * cpu_operator_cost,
+								   0.0, total_cost,
 								   NIL, NULL, NULL, NIL, NIL);
 
 	/*
@@ -731,18 +752,31 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 		return;
 
 	{
-		ForeignPath *partial;
+		int			parallel_workers;
 
-		partial = create_foreignscan_path(root, baserel, NULL,
-										  baserel->rows, 0,
-										  0.0,
-										  (10.0 * baserel->pages +
-										   10.0 * baserel->rows * cpu_operator_cost) / 2.0,
-										  NIL, NULL, NULL, NIL, NIL);
-		partial->path.parallel_workers = 2;
-		/* parallel_aware: workers get the DSM hook and claim tasks atomically */
-		partial->path.parallel_aware = true;
-		add_partial_path(baserel, &partial->path);
+		parallel_workers = compute_parallel_worker(baserel, baserel->pages, -1,
+												   max_parallel_workers_per_gather);
+		if (parallel_workers > 0)
+		{
+			ForeignPath *partial;
+			double		divisor;
+
+			partial = create_foreignscan_path(root, baserel, NULL,
+											  baserel->rows, 0,
+											  0.0, total_cost,
+											  NIL, NULL, NULL, NIL, NIL);
+			partial->path.parallel_workers = parallel_workers;
+
+			/*
+			 * parallel_aware: workers get the DSM hook and claim tasks
+			 * atomically
+			 */
+			partial->path.parallel_aware = true;
+			divisor = lakehouse_parallel_divisor(&partial->path);
+			partial->path.rows = clamp_row_est(baserel->rows / divisor);
+			partial->path.total_cost = total_cost / divisor;
+			add_partial_path(baserel, &partial->path);
+		}
 	}
 }
 

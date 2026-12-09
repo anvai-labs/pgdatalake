@@ -39,6 +39,7 @@
 #include "utils/rel.h"
 
 #include "lakehouse.h"
+#include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
 
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
@@ -100,7 +101,6 @@ static CustomPath *lakehouse_managed_make_path(RelOptInfo *rel,
 											   char *pred_json,
 											   List *projection_attrs);
 static void lakehouse_managed_confine_parallel(RelOptInfo *rel);
-static double lakehouse_parallel_divisor(Path *path);
 static Size lakehouse_managed_estimate_dsm(CustomScanState *node,
 										   ParallelContext *pcxt);
 static void lakehouse_managed_initialize_dsm(CustomScanState *node,
@@ -352,26 +352,6 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 }
 
 /*
- * The number of processes a partial path's work is spread over.  Mirrors
- * core's get_parallel_divisor (costsize.c), which is not exported: the
- * leader's share shrinks as workers are added.
- */
-static double
-lakehouse_parallel_divisor(Path *path)
-{
-	double		parallel_divisor = path->parallel_workers;
-
-	if (parallel_leader_participation)
-	{
-		double		leader_contribution = 1.0 - (0.3 * path->parallel_workers);
-
-		if (leader_contribution > 0)
-			parallel_divisor += leader_contribution;
-	}
-	return parallel_divisor;
-}
-
-/*
  * One CustomPath for this relation.  Serial by default (parallel_aware and
  * parallel_safe false); the planner hook marks its parallel twin.
  */
@@ -586,6 +566,7 @@ lakehouse_managed_end_custom_scan(CustomScanState *node)
 		state->scan = NULL;
 	}
 	state->shared = NULL;
+	lakehouse_origin_stats_flush();
 }
 
 static void
@@ -759,6 +740,7 @@ lakehouse_managed_shutdown(CustomScanState *node)
 	if (state->scan != NULL)
 		lakehouse_scan_set_claim(state->scan, NULL);
 	state->shared = NULL;
+	lakehouse_origin_stats_flush();
 }
 
 /*

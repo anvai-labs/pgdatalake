@@ -57,6 +57,10 @@ extern int	lakehouse_file_open_concurrency;
 extern int	lakehouse_file_open_server_limit;
 extern void lakehouse_file_open_guc_init(void);
 extern bool lakehouse_read_interrupted(void);
+extern void lakehouse_origin_stats_prepare(void);
+extern void lakehouse_origin_stats_flush(void);
+extern void lakehouse_server_origin_stats_snapshot(PgDatalakeOriginStats *out);
+extern void lakehouse_server_origin_stats_reset(void);
 extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 task,
 												const char *projection, LakehouseFileOpen *cursor,
 												char *errbuf, size_t errlen);

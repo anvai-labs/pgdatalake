@@ -28,9 +28,18 @@ typedef struct FileOpenAdmission
 	int			waiting;
 } FileOpenAdmission;
 
+typedef struct ServerOriginStats
+{
+	slock_t		mutex;
+	PgDatalakeOriginStats total;
+	PgDatalakeOriginStats reset_at;
+} ServerOriginStats;
+
 int			lakehouse_file_open_concurrency = 1;
 int			lakehouse_file_open_server_limit = DEFAULT_SERVER_FILE_OPENS;
 static FileOpenAdmission *admission;
+static ServerOriginStats *server_origin;
+static PgDatalakeOriginStats flushed_origin;
 static uint32 wait_event;
 
 /* A backend enters admission only around one synchronous open at a time. */
@@ -98,9 +107,125 @@ release_admission(void)
 }
 
 static void
+init_server_origin(void *ptr, void *arg)
+{
+	ServerOriginStats *s = ptr;
+
+	SpinLockInit(&s->mutex);
+	memset(&s->total, 0, sizeof(s->total));
+	memset(&s->reset_at, 0, sizeof(s->reset_at));
+}
+
+static void
+server_origin_exit(int code, Datum arg)
+{
+	lakehouse_origin_stats_flush();
+}
+
+static void
+attach_server_origin(void)
+{
+	bool		found;
+	ServerOriginStats *s;
+
+	if (server_origin || shmem_exit_inprogress || proc_exit_inprogress)
+		return;
+	s = GetNamedDSMSegment("lakehouse origin stats v1", sizeof(*s),
+						   init_server_origin, &found, NULL);
+	before_shmem_exit(server_origin_exit, (Datum) 0);
+	server_origin = s;
+}
+
+/*
+ * Eagerly attach the instance-wide DSM origin accumulator during normal
+ * execution (before any StorageIo runs) so later flushes in abort, PG_FINALLY,
+ * and before_shmem_exit callbacks never allocate, attach DSM, or throw.
+ */
+void
+lakehouse_origin_stats_prepare(void)
+{
+	attach_server_origin();
+}
+
+/*
+ * Non-throwing flush of this process's monotonic StorageIo origin deltas into
+ * the already-attached instance-wide DSM accumulator.  Idempotent and
+ * non-allocating: safe from scan end, PG_FINALLY, abort callbacks, and
+ * before_shmem_exit.  Callers that run in normal execution attach eagerly via
+ * lakehouse_origin_stats_prepare() before doing StorageIo.
+ */
+void
+lakehouse_origin_stats_flush(void)
+{
+	PgDatalakeOriginStats now;
+	uint64		d_head;
+	uint64		d_whole;
+	uint64		d_whole_bytes;
+	uint64		d_range;
+	uint64		d_range_bytes;
+	uint64		d_stream;
+	uint64		d_stream_bytes;
+
+	if (server_origin == NULL)
+		return;
+
+	pg_datalake_core_origin_lifetime(&now);
+	d_head = now.head_gets - flushed_origin.head_gets;
+	d_whole = now.whole_gets - flushed_origin.whole_gets;
+	d_whole_bytes = now.whole_bytes - flushed_origin.whole_bytes;
+	d_range = now.range_gets - flushed_origin.range_gets;
+	d_range_bytes = now.range_bytes - flushed_origin.range_bytes;
+	d_stream = now.stream_gets - flushed_origin.stream_gets;
+	d_stream_bytes = now.stream_bytes - flushed_origin.stream_bytes;
+	if ((d_head | d_whole | d_whole_bytes | d_range | d_range_bytes |
+		 d_stream | d_stream_bytes) == 0)
+		return;
+
+	SpinLockAcquire(&server_origin->mutex);
+	server_origin->total.head_gets += d_head;
+	server_origin->total.whole_gets += d_whole;
+	server_origin->total.whole_bytes += d_whole_bytes;
+	server_origin->total.range_gets += d_range;
+	server_origin->total.range_bytes += d_range_bytes;
+	server_origin->total.stream_gets += d_stream;
+	server_origin->total.stream_bytes += d_stream_bytes;
+	SpinLockRelease(&server_origin->mutex);
+	flushed_origin = now;
+}
+
+void
+lakehouse_server_origin_stats_snapshot(PgDatalakeOriginStats *out)
+{
+	attach_server_origin();
+	lakehouse_origin_stats_flush();
+	Assert(server_origin != NULL);
+	SpinLockAcquire(&server_origin->mutex);
+	out->head_gets = server_origin->total.head_gets - server_origin->reset_at.head_gets;
+	out->whole_gets = server_origin->total.whole_gets - server_origin->reset_at.whole_gets;
+	out->whole_bytes = server_origin->total.whole_bytes - server_origin->reset_at.whole_bytes;
+	out->range_gets = server_origin->total.range_gets - server_origin->reset_at.range_gets;
+	out->range_bytes = server_origin->total.range_bytes - server_origin->reset_at.range_bytes;
+	out->stream_gets = server_origin->total.stream_gets - server_origin->reset_at.stream_gets;
+	out->stream_bytes = server_origin->total.stream_bytes - server_origin->reset_at.stream_bytes;
+	SpinLockRelease(&server_origin->mutex);
+}
+
+void
+lakehouse_server_origin_stats_reset(void)
+{
+	attach_server_origin();
+	lakehouse_origin_stats_flush();
+	Assert(server_origin != NULL);
+	SpinLockAcquire(&server_origin->mutex);
+	server_origin->reset_at = server_origin->total;
+	SpinLockRelease(&server_origin->mutex);
+}
+
+static void
 admission_exit(int code, Datum arg)
 {
 	release_admission();
+	lakehouse_origin_stats_flush();
 }
 
 static void
@@ -109,6 +234,7 @@ attach_admission(void)
 	bool		found;
 	FileOpenAdmission *a;
 
+	lakehouse_origin_stats_prepare();
 	if (admission)
 		return;
 	wait_event = WaitEventExtensionNew("LakehouseFileOpen");
