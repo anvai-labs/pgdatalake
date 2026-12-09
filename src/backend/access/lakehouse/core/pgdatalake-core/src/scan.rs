@@ -4052,6 +4052,7 @@ mod eq_delete_binding_tests {
                     fields: &fields,
                     mode,
                 }),
+                None,
             )
             .unwrap();
             assert!(rows.next().unwrap());

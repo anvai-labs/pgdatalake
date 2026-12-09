@@ -4,13 +4,14 @@ use super::{BoundSnapshotPlan, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 use crate::parquet::{
-    GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, ScopedFieldMode,
-    ScopedFields,
+    GroupReadPolicy, IcebergFields, LoadedDeletes, OptionalColumn, ParquetRows, ReadWindowGrowth,
+    ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
 use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
+use std::collections::BTreeMap;
 
 struct TaskScope {
     root: S3ReadRoot,
@@ -369,11 +370,43 @@ impl PreparedReadPlan {
             Ok((io, key))
         };
 
+        // Schema evolution on the unscoped path (spec 05 §4): a file written
+        // before an optional column was added lacks it, and its rows read
+        // NULL for it. Scoped reads keep their admission contract instead: a
+        // table whose retained schemas differ in field IDs never reaches a
+        // file open (module 02-iceberg-reader), so they carry no such
+        // column. A column with an initial default is not NULL where a file
+        // lacks it and stays outside this.
+        let optional_fields: BTreeMap<String, OptionalColumn>;
+        let optional = if scope.is_none() {
+            optional_fields = self
+                .schema
+                .fields
+                .iter()
+                .filter(|field| !field.required && field.initial_default.is_none())
+                .filter_map(|field| {
+                    // the reader's type for the column's NULLs; a type it
+                    // cannot read stays outside this and refuses as ever
+                    crate::writer::arrow_type(&field.r#type).ok().map(|arrow| {
+                        (
+                            field.name.clone(),
+                            OptionalColumn {
+                                id: field.id,
+                                arrow,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            Some(&optional_fields)
+        } else {
+            None
+        };
         if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
             if let Some(mut footer) = queue.take(index, end.min(self.plan.tasks.len()), open)? {
                 footer.io = configure_io(footer.io, options);
                 return Ok(ParquetRows::open_with_footer(
-                    footer, projection, deletes, predicate, fields,
+                    footer, projection, deletes, predicate, fields, optional,
                 )?);
             }
         }
@@ -382,7 +415,7 @@ impl PreparedReadPlan {
         let (io, key) = open(index)?;
         let io = configure_io(io, options);
         Ok(ParquetRows::open_with_field_ids(
-            &io, &key, projection, deletes, predicate, fields,
+            &io, &key, projection, deletes, predicate, fields, optional,
         )?)
     }
 }

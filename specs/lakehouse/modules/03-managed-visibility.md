@@ -156,7 +156,16 @@ against that:
   fixed. The files would lack an added column — every scan and the next
   publish would fail (probed: `column "extra" not in parquet schema`, then
   `could not open write session: ... column extra is not in table
-  events's schema`). They carry a column under its old name — a rename
+  events's schema`). Both halves hold for a column added locally only,
+  which the remote schema does not know. *(Amended 2026-12-09, #224:)*
+  when the remote schema itself has grown by an optional column, a file
+  that predates the column reads NULL for it on the unscoped path
+  ([spec 05 §4](../05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim)),
+  and a second local table carrying the column reads the grown table
+  (fixture `schema-evolution-read-check.py`); the refusal stands on its
+  other grounds — staged rows are positional under the column list, the
+  rename hazards below, and a publish whose column the remote schema
+  lacks. They carry a column under its old name — a rename
   breaks every scan of a published table, strands staged rows at publish,
   and renaming another column onto a dropped column's name would serve the
   dropped values (all probed). The refusal is applied to the relation the

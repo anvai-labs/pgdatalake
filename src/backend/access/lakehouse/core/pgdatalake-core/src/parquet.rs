@@ -2025,6 +2025,22 @@ fn rg_pred_truth(
 
 pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
 
+/// An optional column of the table's current schema that an unscoped read
+/// may find missing from a data file (spec 05 §4): the Iceberg field ID the
+/// file's own IDs are checked against, and the Arrow type the reader gives
+/// the NULLs its rows read as.
+#[derive(Clone)]
+pub(crate) struct OptionalColumn {
+    pub(crate) id: i64,
+    pub(crate) arrow: arrow::datatypes::DataType,
+}
+
+/// The OPTIONAL columns of the table's current schema that carry no initial
+/// default, by name. A file written before such a column was added lacks
+/// it, and its rows read NULL for it once the file's own field IDs prove
+/// that ([`logical_field_index`]).
+pub(crate) type OptionalFields<'a> = &'a BTreeMap<String, OptionalColumn>;
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScopedFieldMode {
     Stable,
@@ -2116,6 +2132,67 @@ fn logical_parquet_names<'a>(
     Ok(names)
 }
 
+/// Resolve a column of the table's schema against a file this read
+/// addresses by NAME (the unscoped path). `Ok(Some(i))` is the Arrow field
+/// that carries it. `Ok(None)` means the file provably predates the column
+/// — it is one of `optional`, and every root field of the file carries an
+/// Iceberg field ID, none of them the column's — so the file's rows read
+/// NULL for it (spec 05 §4: adding an optional column is transparent).
+/// Absence of the name alone proves nothing and is refused: a file without
+/// field IDs cannot tell a column added later from one renamed, a file that
+/// carries the column's ID under another spelling is a rename this path
+/// does not resolve, and a required column, or one with an initial default,
+/// that a file lacks does not read NULL.
+fn logical_field_index(
+    name: &str,
+    logical_names: &[&str],
+    parquet: &parquet::schema::types::SchemaDescriptor,
+    optional: Option<OptionalFields<'_>>,
+) -> Result<Option<usize>, StorageError> {
+    if let Some(index) = logical_names
+        .iter()
+        .position(|logical| !logical.is_empty() && *logical == name)
+    {
+        return Ok(Some(index));
+    }
+    let fields = parquet.root_schema().get_fields();
+    let file_ids: Option<Vec<i64>> = fields
+        .iter()
+        .map(|field| {
+            let info = field.get_basic_info();
+            info.has_id().then(|| i64::from(info.id()))
+        })
+        .collect();
+    let Some(column) = optional.and_then(|optional| optional.get(name)) else {
+        return Err(absent_column(name, logical_names));
+    };
+    let Some(file_ids) = file_ids else {
+        return Err(absent_column(name, logical_names));
+    };
+    if let Some(spelling) = fields
+        .iter()
+        .zip(&file_ids)
+        .find_map(|(field, &file_id)| (file_id == column.id).then(|| field.name()))
+    {
+        return Err(StorageError::Config(format!(
+            "column {name:?} (Iceberg field ID {}) is written as {spelling:?} in this file; \
+             this read resolves columns by name",
+            column.id
+        )));
+    }
+    Ok(None)
+}
+
+/// The schema-drift error for a column a file does not carry and may not
+/// read as NULL (doc 03 §5: drift surfaces cleanly).
+fn absent_column(name: &str, logical_names: &[&str]) -> StorageError {
+    StorageError::Config(format!(
+        "column {name:?} not in parquet schema for projection {logical_names:?}; a column a \
+         file lacks reads as NULL only when it is optional in the table's schema, has no \
+         initial default, and the file's Iceberg field IDs prove the column was not yet written"
+    ))
+}
+
 fn validate_iceberg_type(
     name: &str,
     physical: &arrow::datatypes::DataType,
@@ -2180,6 +2257,14 @@ pub struct ParquetRows {
     /// `deletes.equality[*].columns`); eq columns may lie outside the
     /// projection — they are read internally, never exposed.
     eq_col_indices: Vec<Vec<usize>>,
+    /// Columns of the projection or the equality-delete keys this file
+    /// provably lacks (schema evolution, spec 05 §4): every batch gains
+    /// that many all-NULL columns of their own types after the file's own,
+    /// and the index maps point the absent names at them.
+    null_columns: usize,
+    /// The batch schema with those NULL columns (the file's projected
+    /// fields, then one all-NULL field per absent name).
+    null_schema: Option<SchemaRef>,
 }
 
 impl std::fmt::Debug for ParquetRows {
@@ -2211,6 +2296,8 @@ impl ParquetRows {
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
             eq_col_indices: Vec::new(),
+            null_columns: 0,
+            null_schema: None,
         }
     }
 
@@ -2239,9 +2326,13 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
     ) -> Result<Self, StorageError> {
-        Self::open_with_field_ids(io, key, projection, deletes, predicate, None)
+        Self::open_with_field_ids(io, key, projection, deletes, predicate, None, None)
     }
 
+    /// `optional` names the OPTIONAL columns of the table's current schema
+    /// (spec 05 §4): one of them absent from this file reads as NULL for
+    /// the file's rows when the file's field IDs prove it; any other absence
+    /// is an error ([`logical_field_index`]).
     pub(crate) fn open_with_field_ids(
         io: &StorageIo,
         key: &str,
@@ -2249,8 +2340,9 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
+        optional: Option<OptionalFields<'_>>,
     ) -> Result<Self, StorageError> {
-        Self::open_internal(
+        Self::open_internal_optional(
             io,
             key,
             projection,
@@ -2258,6 +2350,7 @@ impl ParquetRows {
             predicate,
             crate::cache::global(),
             binding,
+            optional,
         )
     }
 
@@ -2267,6 +2360,7 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
+        optional: Option<OptionalFields<'_>>,
     ) -> Result<Self, StorageError> {
         use crate::read_parallel::PreparedFooter;
 
@@ -2282,7 +2376,9 @@ impl ParquetRows {
         // The slot guards the retained footer bytes: released once parsed.
         drop(footer);
         drop(slot);
-        Self::open_with_metadata(ranged, metadata, projection, deletes, predicate, binding)
+        Self::open_with_metadata(
+            ranged, metadata, projection, deletes, predicate, binding, optional,
+        )
     }
 
     /// Parse a footer already read at `footer.file_len`.
@@ -2311,11 +2407,16 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
+        optional: Option<OptionalFields<'_>>,
     ) -> Result<Self, StorageError> {
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
-        Self::open_projected(ranged, builder, projection, deletes, predicate, binding)
+        Self::open_projected(
+            ranged, builder, projection, deletes, predicate, binding, optional,
+        )
     }
 
+    /// Open with no schema-evolution context: a projected column absent
+    /// from the file is an error whatever the table's schema says of it.
     fn open_internal(
         io: &StorageIo,
         key: &str,
@@ -2324,6 +2425,26 @@ impl ParquetRows {
         predicate: Option<&crate::scan::ScanPredicate>,
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
+    ) -> Result<Self, StorageError> {
+        Self::open_internal_optional(
+            io, key, projection, deletes, predicate, cache, binding, None,
+        )
+    }
+
+    /// `optional` names the OPTIONAL columns of the table's current schema
+    /// (spec 05 §4): one of them absent from this file reads as NULL for
+    /// the file's rows when the file's field IDs prove it; any other absence
+    /// is an error ([`logical_field_index`]).
+    #[allow(clippy::too_many_arguments)]
+    fn open_internal_optional(
+        io: &StorageIo,
+        key: &str,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&crate::scan::ScanPredicate>,
+        cache: &'static BlockCache,
+        binding: Option<ScopedFields<'_>>,
+        optional: Option<OptionalFields<'_>>,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
@@ -2340,7 +2461,9 @@ impl ParquetRows {
                 ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
                 "parquet open",
             )?;
-            return Self::open_projected(ranged, builder, projection, deletes, predicate, binding);
+            return Self::open_projected(
+                ranged, builder, projection, deletes, predicate, binding, optional,
+            );
         };
         // The manifest declares the length (spec 23 §5): no HEAD. The footer
         // ranges take the cache the builder's own reads would have, so a
@@ -2361,7 +2484,9 @@ impl ParquetRows {
         let ranged = RangedReader::new(io, cache, key, footer.file_len);
         ranged.observe_footer(footer.file_len, &footer.bytes);
         let metadata = Self::parse_footer(&footer, binding)?;
-        Self::open_with_metadata(ranged, metadata, projection, deletes, predicate, binding)
+        Self::open_with_metadata(
+            ranged, metadata, projection, deletes, predicate, binding, optional,
+        )
     }
 
     fn open_projected(
@@ -2371,6 +2496,7 @@ impl ParquetRows {
         deletes: RowDeletes,
         predicate: Option<&crate::scan::ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
+        optional: Option<OptionalFields<'_>>,
     ) -> Result<Self, StorageError> {
         let io = &ranged.io;
         let last_position = deletes
@@ -2396,33 +2522,36 @@ impl ParquetRows {
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), &arrow_schema, binding)?;
 
-        // internal read set: projection first, then any equality-delete
-        // columns not already projected
-        let mut read_names: Vec<String> = projection
+        // Internal read set — names and their arrow-schema positions, in
+        // read order, used for BOTH type validation and the reader's
+        // ProjectionMask: the projection's columns, then those of the
+        // equality-delete keys, each once. A column no field of the file
+        // carries is schema evolution's ordinary case — an optional field
+        // added after the file was written — and every row of the file
+        // reads NULL for it when its field IDs prove that; everything else
+        // absent is the schema-drift error it always was (#224).
+        let parquet_schema = builder.parquet_schema();
+        let mut read_names: Vec<String> = Vec::with_capacity(projection.len());
+        let mut read_field_indices = Vec::with_capacity(projection.len());
+        let mut missing: Vec<&str> = Vec::new();
+        let eq_names = deletes
+            .equality
             .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
-        for eq in &deletes.equality {
-            for c in &eq.columns {
-                if !read_names.contains(c) {
-                    read_names.push(c.clone());
+            .flat_map(|eq| eq.columns.iter().map(String::as_str));
+        for name in projection.iter().copied().chain(eq_names) {
+            match logical_field_index(name, &logical_names, parquet_schema, optional)? {
+                Some(index) => {
+                    if !read_names.iter().any(|n| n == name) {
+                        read_names.push(name.to_string());
+                        read_field_indices.push(index);
+                    }
+                }
+                None => {
+                    if !missing.contains(&name) {
+                        missing.push(name);
+                    }
                 }
             }
-        }
-
-        // arrow-schema positions of the internal read set, in read order —
-        // used for BOTH type validation and the reader's ProjectionMask
-        let mut read_field_indices = Vec::with_capacity(read_names.len());
-        for name in &read_names {
-            let idx = logical_names
-                .iter()
-                .position(|logical| !logical.is_empty() && *logical == name)
-                .ok_or_else(|| {
-                    StorageError::Config(format!(
-                        "column {name:?} not in parquet schema for projection {logical_names:?}"
-                    ))
-                })?;
-            read_field_indices.push(idx);
         }
         let projection_len = projection.len();
 
@@ -2652,17 +2781,39 @@ impl ParquetRows {
                 .expect("field index is in the selected set by construction")
         };
 
-        // projected column c -> its position in the masked batch
-        let column_indices: Vec<usize> = projection
-            .iter()
-            .map(|name| {
-                let p = read_names
+        // a column's position in the masked batch: its own when the file
+        // carries it, else the NULL column `augment_batch` appends after
+        // the file's columns, in `missing` order
+        let base = physical_indices.len();
+        let null_columns = missing.len();
+        let resolve = |name: &str| match read_names.iter().position(|n| n == name) {
+            Some(p) => rank(read_field_indices[p]),
+            None => {
+                base + missing
                     .iter()
-                    .position(|n| n == name)
-                    .expect("projection ⊆ read set by construction");
-                rank(read_field_indices[p])
-            })
-            .collect();
+                    .position(|m| *m == name)
+                    .expect("absent name")
+            }
+        };
+        // projected column c -> its position in the masked batch
+        let column_indices: Vec<usize> = projection.iter().map(|name| resolve(name)).collect();
+        let null_schema = (null_columns > 0).then(|| {
+            // the masked batch's fields (the file's, in its order), then
+            // one all-NULL field of the column's own type per absent name
+            let optional = optional.expect("an absent column is one of the optional set");
+            let mut fields = Vec::with_capacity(base + null_columns);
+            for &index in &physical_indices {
+                fields.push(arrow_schema.field(index).clone());
+            }
+            for name in &missing {
+                fields.push(arrow::datatypes::Field::new(
+                    (*name).to_string(),
+                    optional.get(*name).expect("absent column").arrow.clone(),
+                    true,
+                ));
+            }
+            Arc::new(arrow::datatypes::Schema::new(fields))
+        });
 
         // 2b (doc 06 §1 step 6): compile the row-level filter against the
         // projection. Predicate fields outside the projection are dropped
@@ -2672,19 +2823,15 @@ impl ParquetRows {
             .filter(|f| !f.is_empty());
 
         // eq columns resolve within the masked batch too (they may be
-        // projected or internal-only)
-        let mut eq_col_indices = Vec::with_capacity(deletes.equality.len());
-        for eq in &deletes.equality {
-            let mut idxs = Vec::with_capacity(eq.columns.len());
-            for c in &eq.columns {
-                let pos = read_names
-                    .iter()
-                    .position(|n| n == c)
-                    .expect("eq column ⊆ read set by construction");
-                idxs.push(rank(read_field_indices[pos]));
-            }
-            eq_col_indices.push(idxs);
-        }
+        // projected or internal-only); one the file lacks meets NULL in
+        // every row, exactly as that row's value reads, so the delete
+        // matches what it would match in SQL (`col IS NULL` keys match,
+        // any other value does not)
+        let eq_col_indices = deletes
+            .equality
+            .iter()
+            .map(|eq| eq.columns.iter().map(|c| resolve(c)).collect())
+            .collect();
 
         let column_names = projection
             .iter()
@@ -2704,6 +2851,8 @@ impl ParquetRows {
             row_groups_pruned,
             row_groups_total,
             row_filter,
+            null_columns,
+            null_schema,
         })
     }
 
@@ -2780,6 +2929,8 @@ impl ParquetRows {
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
             eq_col_indices: Vec::new(),
+            null_columns: 0,
+            null_schema: None,
         })
     }
 
@@ -2814,11 +2965,50 @@ impl ParquetRows {
             return Ok(false);
         };
         let batch = batch.map_err(|error| self.stop_after_error(error))?;
+        let batch = if self.null_columns == 0 {
+            batch
+        } else {
+            match self.augment_batch(&batch) {
+                Ok(batch) => batch,
+                Err(error) => return Err(self.stop_after_error(error)),
+            }
+        };
         self.batch_start_abs += self.num_rows_in_current as u64;
         self.num_rows_in_current = batch.num_rows();
         self.current = Some(batch);
         self.row = 0;
         Ok(true)
+    }
+
+    /// Join the columns this file lacks to a decoded batch (schema
+    /// evolution, spec 05 §4): the file's own columns first, then one
+    /// all-NULL column of the column's type per absent name, in `missing`
+    /// order.
+    fn augment_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StorageError> {
+        let schema = self
+            .null_schema
+            .as_ref()
+            .filter(|schema| schema.fields().len() == batch.num_columns() + self.null_columns)
+            .ok_or_else(|| {
+                StorageError::Decode(format!(
+                    "parquet read: batch has {} columns where the file's schema promised {}",
+                    batch.num_columns(),
+                    self.null_schema
+                        .as_ref()
+                        .map_or(0, |schema| schema.fields().len() - self.null_columns)
+                ))
+            })?;
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+        columns.extend(batch.columns().iter().cloned());
+        columns.extend((batch.num_columns()..schema.fields().len()).map(|index| {
+            arrow::array::new_null_array(schema.field(index).data_type(), batch.num_rows())
+        }));
+        RecordBatch::try_new_with_options(
+            schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|error| StorageError::Decode(format!("parquet read: {error}")))
     }
 
     /// Advance to the next row across batch boundaries. `Ok(false)` means
@@ -3836,6 +4026,331 @@ mod tests {
         );
     }
 
+    /// Write `id` (long) and `val` (string) rows 1..=3 whose fields carry
+    /// the given Iceberg field IDs (`None` writes no IDs at all), then an
+    /// optional third string column.
+    fn write_evolution_file(
+        dir: &std::path::Path,
+        key: &str,
+        ids: Option<[i64; 2]>,
+        third: Option<(&str, Option<i64>)>,
+    ) {
+        let field = |name: &str, ty: DataType, id: Option<i64>| {
+            let mut field = Field::new(name, ty, true);
+            if let Some(id) = id {
+                field = field.with_metadata(std::collections::HashMap::from([(
+                    "PARQUET:field_id".into(),
+                    id.to_string(),
+                )]));
+            }
+            field
+        };
+        let mut fields = vec![
+            field("id", DataType::Int64, ids.map(|ids| ids[0])),
+            field("val", DataType::Utf8, ids.map(|ids| ids[1])),
+        ];
+        let mut columns: Vec<Arc<dyn arrow::array::Array>> = vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+        ];
+        if let Some((name, id)) = third {
+            fields.push(field(name, DataType::Utf8, id));
+            columns.push(Arc::new(StringArray::from(vec!["x", "y", "z"])));
+        }
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let file = std::fs::File::create(dir.join(key)).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn evolution_io(dir: &std::path::Path) -> StorageIo {
+        crate::storage::test_allow_local_stores();
+        StorageIo::open(
+            &parse_location(&format!("file://{}", dir.display())).unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Spec 05 §4 on the unscoped read path (#224): a file written before an
+    /// OPTIONAL column was added lacks it, and its rows read NULL for it —
+    /// through the per-row, batch and owned readers alike. A projection of
+    /// the absent column alone keeps the file's rows.
+    #[test]
+    fn optional_column_added_after_a_file_reads_null() {
+        use arrow::array::Array as _;
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let optional = BTreeMap::from([(
+            "extra".to_owned(),
+            OptionalColumn {
+                id: 3,
+                arrow: DataType::Utf8,
+            },
+        )]);
+        let open = || {
+            ParquetRows::open_with_field_ids(
+                &io,
+                "old.parquet",
+                &["id", "extra", "val"],
+                RowDeletes::default(),
+                None,
+                None,
+                Some(&optional),
+            )
+            .unwrap()
+        };
+        assert_eq!(open().column_names(), ["id", "extra", "val"]);
+
+        let mut rows = open();
+        for (i, val) in ["a", "b", "c"].into_iter().enumerate() {
+            assert!(rows.next().unwrap(), "row {i}");
+            assert_eq!(rows.value(0), CellValue::Int64(i as i64 + 1));
+            assert_eq!(
+                rows.value(1),
+                CellValue::Null,
+                "the absent column reads NULL"
+            );
+            assert_eq!(rows.value(2), CellValue::Str(val.into()));
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        let view = open().next_batch().unwrap().unwrap();
+        assert_eq!(view.rows, 3);
+        assert_eq!(view.live_idx, vec![0, 1, 2]);
+        assert_eq!(view.cols[0].kind, BatchKind::Int64);
+        assert_eq!(
+            view.cols[1].kind,
+            BatchKind::Text,
+            "NULLs of the column's own type"
+        );
+        assert_eq!(
+            view.cols[1].nulls,
+            vec![1, 1, 1],
+            "every row of the absent column is NULL"
+        );
+        assert!(view.cols[1].spans.iter().all(|span| span.len == 0));
+        assert_eq!(view.cols[2].kind, BatchKind::Text);
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("extra", DataType::Utf8, true),
+            Field::new("val", DataType::Utf8, true),
+        ]));
+        let batch = open().next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.column(1).data_type(), &DataType::Utf8);
+        assert_eq!((0..3).filter(|&r| batch.column(1).is_null(r)).count(), 3);
+        let val = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(val.value(1), "b");
+
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "old.parquet",
+            &["extra", "extra"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&optional),
+        )
+        .unwrap();
+        assert_eq!(rows.column_names(), ["extra", "extra"]);
+        for _ in 1..=3 {
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Null);
+            assert_eq!(rows.value(1), CellValue::Null);
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+    }
+
+    /// The NULL is proven, never assumed: without the table's optional
+    /// columns, for a column the schema does not list, or against a file
+    /// without field IDs (added later and renamed are indistinguishable by
+    /// name) the absent column stays the schema-drift error, and a rename
+    /// this path cannot resolve names the spelling it found.
+    #[test]
+    fn absent_column_without_proof_stays_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+        write_evolution_file(dir.path(), "idless.parquet", None, None);
+        write_evolution_file(
+            dir.path(),
+            "renamed.parquet",
+            Some([1, 2]),
+            Some(("extra_old", Some(3))),
+        );
+        let io = evolution_io(dir.path());
+        let optional = BTreeMap::from([(
+            "extra".to_owned(),
+            OptionalColumn {
+                id: 3,
+                arrow: DataType::Utf8,
+            },
+        )]);
+        let none: BTreeMap<String, OptionalColumn> = BTreeMap::new();
+        for (key, optional, why) in [
+            ("old.parquet", None, "no schema-evolution context"),
+            (
+                "old.parquet",
+                Some(&none),
+                "a column the schema does not list as optional",
+            ),
+            (
+                "idless.parquet",
+                Some(&optional),
+                "a file without field IDs",
+            ),
+        ] {
+            let Err(error) = ParquetRows::open_with_field_ids(
+                &io,
+                key,
+                &["id", "extra"],
+                RowDeletes::default(),
+                None,
+                None,
+                optional,
+            ) else {
+                panic!("{why}: an unproven absent column opened");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("column \"extra\" not in parquet schema"),
+                "{why}: {error}"
+            );
+        }
+        let Err(error) = ParquetRows::open_with_field_ids(
+            &io,
+            "renamed.parquet",
+            &["extra"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&optional),
+        ) else {
+            panic!("a renamed column read as NULL");
+        };
+        assert!(
+            error.to_string().contains("written as \"extra_old\""),
+            "{error}"
+        );
+    }
+
+    /// An equality delete keyed on a column this file lacks meets NULL in
+    /// every row (the Iceberg projection rule): a key value matches none of
+    /// them, a NULL key — `col IS NULL` — matches all; without the proof
+    /// the key stays an error rather than a silent skip.
+    #[test]
+    fn equality_delete_on_an_absent_optional_column_reads_null() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let optional = BTreeMap::from([(
+            "extra".to_owned(),
+            OptionalColumn {
+                id: 3,
+                arrow: DataType::Utf8,
+            },
+        )]);
+        let deleted = |value: CellValue, optional: Option<&BTreeMap<String, OptionalColumn>>| {
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["extra".into()],
+                values: vec![value],
+                sequence_number: 0,
+            });
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                "old.parquet",
+                &["id"],
+                deletes,
+                None,
+                None,
+                optional,
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            while rows.next().unwrap() {
+                let CellValue::Int64(id) = rows.value(0) else {
+                    panic!("id");
+                };
+                seen.push(id);
+            }
+            seen
+        };
+        assert_eq!(
+            deleted(CellValue::Str("x".into()), Some(&optional)),
+            vec![1, 2, 3],
+            "a value matches no NULL"
+        );
+        assert!(
+            deleted(CellValue::Null, Some(&optional)).is_empty(),
+            "a NULL key deletes every row of the file"
+        );
+        let mut deletes = RowDeletes::default();
+        deletes.equality.push(EqDeleteMatch {
+            columns: vec!["extra".into()],
+            values: vec![CellValue::Str("x".into())],
+            sequence_number: 0,
+        });
+        let Err(error) = ParquetRows::open_with_field_ids(
+            &io,
+            "old.parquet",
+            &["id"],
+            deletes,
+            None,
+            None,
+            None,
+        ) else {
+            panic!("an equality key the file lacks opened without proof");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("column \"extra\" not in parquet schema"),
+            "{error}"
+        );
+    }
+
+    /// A pushed predicate on the absent column meets an all-NULL column it
+    /// cannot compare: every row stays for the host's own re-check
+    /// (never-trust law).
+    #[test]
+    fn predicate_on_an_absent_optional_column_keeps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let optional = BTreeMap::from([(
+            "extra".to_owned(),
+            OptionalColumn {
+                id: 3,
+                arrow: DataType::Utf8,
+            },
+        )]);
+        let predicate = crate::scan::ScanPredicate::Eq {
+            field: "extra".into(),
+            value: serde_json::json!("x"),
+        };
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "old.parquet",
+            &["id", "extra"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&optional),
+        )
+        .unwrap();
+        let view = rows.next_batch().unwrap().unwrap();
+        assert_eq!(view.live_idx, vec![0, 1, 2]);
+    }
+
     /// TDD anchor (M1 slice 10): projected rows over object storage with
     /// NULL handling — the executor's per-task read path.
     #[test]
@@ -3927,6 +4442,7 @@ mod tests {
                 RowDeletes::default(),
                 None,
                 binding,
+                None,
             ) else {
                 panic!("empty projection accepted an unproven schema: {field_id:?}");
             };
@@ -6157,6 +6673,7 @@ mod pos_delete_applicability_tests {
             builder,
             &["id", "score"],
             RowDeletes::default(),
+            None,
             None,
             None,
         )

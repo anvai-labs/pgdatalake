@@ -121,6 +121,33 @@ we support rename since v2 field-IDs decouple name from data).
 sole schema truth; PG attnums are a view. Renaming a column in PG renames in
 Iceberg (field-ID preserved) — data files untouched.
 
+**Reads of files that predate a column (2026-12-09, #224).** Probing a grown
+remote schema (spec 22 §2.2) found the unscoped reader refusing the whole
+scan — `column "extra" not in parquet schema for projection …` — as soon as
+one live file predated a projected column. The unscoped read path (a
+`PreparedReadPlan` without a scope: every attached and staged table) now
+reads a projected column a file lacks as NULL, of the column's own type,
+when (1) the table's current schema lists the column as optional and
+without an initial default, and (2) the file's root fields all carry
+Iceberg field IDs and none carries the column's. Absence of a name proves
+nothing on its own: a file without field IDs cannot distinguish a column
+added later from one renamed, a file that carries the ID under another
+spelling is a rename this path does not resolve (reported with the spelling
+it found), and a required or defaulted column a file lacks stays the
+schema-drift error. An equality delete keyed on such an absent column
+meets NULL in every row of the file, as the format's projection rule says
+("the column value is read for older data files using normal projection
+rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
+row, any other value none. The bound path is unchanged: its admission
+refuses a table whose
+retained schemas differ in field IDs before any file opens (module 02), and
+materializing initial defaults stays open there. Pins: `cargo test --lib`
+(`optional_column_added_after_a_file_reads_null`,
+`absent_column_without_proof_stays_an_error`,
+`equality_delete_on_an_absent_optional_column_reads_null`,
+`predicate_on_an_absent_optional_column_keeps_rows`) and the CI fixture
+[`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py).
+
 ## 5. Defaults, nullability, constraints
 
 - Iceberg `required` ↔ PG `NOT NULL` — enforced.
