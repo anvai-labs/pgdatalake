@@ -190,9 +190,16 @@ the amendment where it changes one.
     name, descriptor and identity, and the drop stays local-only, as for any
     foreign table.
 14. **Commit order is pinned across OIDs**: the fixture runs the two-table
-    case over six pairs of foreign tables (the failing table second, then
-    first), so a hash-ordered commit cannot pass by the luck of one OID draw
-    (review round 1, finding 5).
+    case over six pairs of foreign tables in both write orders, the failing
+    table second each time (review round 1, finding 5). The entry hash
+    iterates buckets in index order and, within a bucket, in insertion order
+    (this tree's dynahash appends at the chain's tail), so for a pair in two
+    different buckets one write order disagrees with a hash-ordered commit,
+    and for a pair in one bucket both agree with it; with eight buckets a
+    pair catches the mutation with probability about 7/8 and six pairs miss
+    it only with probability about (1/8)^6. *(Amended 2026-12-09, review
+    round 2: the earlier wording claimed a hash-ordered commit "cannot pass
+    by the luck of one OID draw", which overstated the same-bucket case.)*
 
 ## 8. Follow-ups
 
@@ -203,3 +210,20 @@ the amendment where it changes one.
 - Rows are held in the transaction's memory until pre-commit, as on the
   managed cow path; a bounded-memory COPY needs the writer to accept a
   subtransaction-aware discard.
+
+## 9. Superseded
+
+The decisions this page replaced, with date and reason (RULES §7); the
+amended text stays in place with its dated note.
+
+| Decision | Superseded | By |
+|---|---|---|
+| Status "PROPOSAL — not implemented; the read-only refusal remains the contract for external tables" | 2026-12-08, #223 | The band landed and is qualified (F1–F11); read-only remains the contract for every table without `writable 'true'`. |
+| §2 "Callbacks": `BeginForeignInsert`/`EndForeignInsert` open and release the session | 2026-12-08, #223 | Core in this tree calls `BeginForeignModify` for a plain `INSERT`; both pairs run one begin, the session opens at the first staged row and the transaction callback releases it (§7 item 2). |
+| §2 "Commit content": a schema-id assertion on every commit | 2026-12-08, #223 | The unchanged writer asserts the schema id only on an overwrite; the append's snapshot carries the schema id resolved at open (§7 item 7). |
+| §2 "Conflict": bounded by `lakehouse.commit_retries` | 2026-12-08, #223 | The GUC does not exist in the code; the bound is pinned at 3 (§7 item 6). |
+| §2 "Release": the session owned by the executor's query context | 2026-12-08, #223 | The entry lives under `TopTransactionContext`; the transaction callback alone releases it (§7 item 2). |
+| §3 "INSERT into a table without `writable 'true'`: core `0A000`" | 2026-12-08, #223 | Raised by the begin hook with core's message, because `IsForeignRelUpdatable` reports the INSERT bit for every table to keep T6 (§7 item 1). |
+| §3 "schema different from the local definition → `08000` at first staging" | 2026-12-08, #223 | Names, format version and partitioning are checked; column types are not (§7 item 8, §8). |
+| §4: the F1–F11 table on this page | 2026-12-08, #223 | Moved into module 05's boundary-contract table next to T6 (§6). |
+| §7 item 14: a hash-ordered commit "cannot pass by the luck of one OID draw" | 2026-12-09, #225 | Same-bucket pairs iterate in insertion order and catch nothing; about 7/8 per pair, (1/8)^6 for six pairs. |
