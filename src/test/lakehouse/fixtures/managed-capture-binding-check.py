@@ -91,6 +91,15 @@ EXPECTED_RED = [
 ]
 
 
+def refused(db, statement, sqlstate, *words):
+    """The statement fails with `sqlstate` and its message names `words`."""
+    result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True, text=True,
+                            timeout=35, env=dict(os.environ, PGAPPNAME="ledger_check", PGCONNECT_TIMEOUT="5"))
+    assert result.returncode and f"ERROR:  {sqlstate}:" in result.stderr, (statement, result.stderr)
+    assert all(word in result.stderr for word in words), (statement, result.stderr)
+    return result.stderr
+
+
 def race_transition(db, role, staged, transition, release, retry=None):
     with (
         ThreadPoolExecutor(max_workers=1) as executor,
@@ -375,9 +384,11 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
     sql(db, claim(str(uuid.uuid4()), str(late), "events",
                   str(replacement.authority), str(replacement.table)), error="55000")
 
+    # id is NOT NULL so that the fingerprint guard below has a constraint to
+    # drop and a column to set; every row written here has an id.
     recreate = """
         DROP TABLE events;
-        CREATE TABLE events (id bigint) USING lakehouse WITH (write_mode='staged');
+        CREATE TABLE events (id bigint NOT NULL) USING lakehouse WITH (write_mode='staged');
     """
     # A reused name can still create an independent legacy relation.
     foreground(recreate + """
@@ -467,6 +478,161 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
         require_capture("reenrolled-schema", shaped_binding, [[78, "a\\bé"]])
         foreground("ALTER TABLE events ALTER COLUMN extra TYPE varchar(12);")
         foreground(write("INSERT INTO events VALUES (77, 'abc');"), error="55000")
+        assert not requests, requests
+
+        # A subcommand that changes a column the source fingerprint records
+        # (lakehouse.capture_source_columns) needs the fresh enrollment that
+        # a pending v3 tombstone forbids: ALTER COLUMN TYPE (a typmod change
+        # touches the catalog alone), SET and DROP NOT NULL, a NOT NULL
+        # constraint added or dropped, DROP EXPRESSION.  The ledger exists
+        # from 1.34, so the extension is updated first; the tombstone is then
+        # written as a superuser with the table's own binding.  With it
+        # pending each is refused ahead of the statement, by name, and a
+        # change that would rebuild the table meets this refusal first, not
+        # the access method's own.  What changes no fingerprinted field is
+        # not the guard's, tombstone or not.  Without a tombstone the typmod
+        # change passes as on the base, and the rebuild is the access
+        # method's refusal.
+        sql(db, "ALTER EXTENSION lakehouse UPDATE")
+        sql(db, f"""
+            INSERT INTO lakehouse.managed_v3_tombstones (relid, binding_id, authority_id,
+                table_uuid, parent_snapshot_id, data_file, data_sequence_number, row_position)
+            VALUES ('events'::regclass, '{shaped_binding.binding}', '{shaped_binding.authority}',
+                '{shaped_binding.table}', 1, convert_to('s3://fixture-bucket/shaped/data/x.parquet', 'UTF8'), 0, 0);
+        """)
+        assert sql(db, "SELECT conname FROM pg_constraint WHERE conrelid = 'events'::regclass"
+                       " AND contype = 'n'") == "events_id_not_null"
+        for statement in ("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20)",
+                          "ALTER TABLE ONLY events ALTER COLUMN extra TYPE varchar(20)",
+                          "ALTER TABLE events ALTER COLUMN id TYPE text",
+                          "ALTER TABLE events ALTER COLUMN id DROP NOT NULL",
+                          "ALTER TABLE ONLY events ALTER COLUMN id DROP NOT NULL",
+                          "ALTER TABLE events ALTER COLUMN extra SET NOT NULL",
+                          "ALTER TABLE events ADD CONSTRAINT events_extra_nn NOT NULL extra",
+                          "ALTER TABLE events DROP CONSTRAINT events_id_not_null"):
+            message = refused(db, statement, "0A000", "pending v3 tombstone", "fresh enrollment", '"public.events"')
+            assert "rebuilding" not in message and "no lakehouse identity" not in message, message
+        foreground("ALTER TABLE events ALTER COLUMN id SET DEFAULT 0;"
+                   " ALTER TABLE events DROP CONSTRAINT IF EXISTS nosuch;")
+        refused(db, "ALTER TABLE events ALTER COLUMN extra DROP EXPRESSION;", "55000",
+                "not a generated column")
+        # A no-op is not a change: SET NOT NULL, or a NOT NULL constraint
+        # added, on a column that is already NOT NULL leaves the fingerprint
+        # as it is and is core's to answer.
+        sql(db, "ALTER TABLE events ALTER COLUMN id SET NOT NULL;")
+        refused(db, "ALTER TABLE events ADD CONSTRAINT events_id_nn2 NOT NULL id;", "55000",
+                "already exists")
+        assert not requests, requests
+        # Attaching the table as a partition is the same trap: the fingerprint
+        # reads pg_class.relispartition and is NULL for a partition, so every
+        # read would fail with "source schema changed" until a fresh
+        # enrollment, which the tombstone forbids.  The statement names the
+        # parent; the relation examined is the one being attached.  A DEFAULT
+        # bound needs no validation scan (one could not run here: the attach
+        # makes the table a partition first, and the scan's binding check then
+        # refuses).  Refused for a heap and for a managed partitioned parent,
+        # and the table stays a plain table with a fingerprint.
+        sql(db, "CREATE TABLE events_pt (id bigint NOT NULL, extra varchar(12)) PARTITION BY RANGE (id);"
+                " CREATE TABLE events_mpt (id bigint NOT NULL, extra varchar(12)) PARTITION BY RANGE (id) USING lakehouse")
+        plain = ("SELECT relispartition, lakehouse.capture_source_columns('events'::regclass) IS NOT NULL"
+                 " FROM pg_class WHERE oid = 'events'::regclass")
+        assert sql(db, plain) == "f|t"
+        for parent in ("events_pt", "events_mpt"):
+            refused(db, f"ALTER TABLE {parent} ATTACH PARTITION events DEFAULT;", "0A000",
+                    "pending v3 tombstone", '"public.events"')
+        assert sql(db, plain) == "f|t"
+        # Two laws of the hook: only the owner sees a refusal, and only for a
+        # column the relation has.  For a role that owns neither the table nor
+        # the parent, for one that owns the parent but not the attached table,
+        # and for a missing column, core speaks first, as without the hook.
+        refused(db, f"SET ROLE {role}; ALTER TABLE events ALTER COLUMN id DROP NOT NULL;", "42501", "owner")
+        sql(db, f"GRANT CREATE ON SCHEMA public TO {role}; ALTER TABLE events_pt OWNER TO {role}")
+        refused(db, f"SET ROLE {role}; ALTER TABLE events_pt ATTACH PARTITION events DEFAULT;", "42501",
+                "owner of table events")
+        assert sql(db, plain) == "f|t"
+        sql(db, "DROP TABLE events_pt; DROP TABLE events_mpt;"
+                f" REVOKE CREATE ON SCHEMA public FROM {role}")
+        for statement in ("ALTER TABLE events ALTER COLUMN no_such_column TYPE text;",
+                          "ALTER TABLE events ALTER COLUMN no_such_column DROP NOT NULL;",
+                          "ALTER TABLE events ADD CONSTRAINT events_nope NOT NULL no_such_column;"):
+            message = refused(db, statement, "42703", "does not exist")
+            assert "tombstone" not in message, message
+        assert not requests, requests
+        # The guard decides the constraint's type: a CHECK and a FOREIGN KEY,
+        # the only other kinds a capture-bound table can hold (NOT VALID; a
+        # validated one needs the table scan the bound path refuses, an index
+        # the access method refuses), are added and dropped with the tombstone
+        # still pending.
+        sql(db, """
+            BEGIN;
+            CREATE TABLE events_heap (id bigint PRIMARY KEY);
+            ALTER TABLE events ADD CONSTRAINT events_check CHECK (id >= 0) NOT VALID;
+            ALTER TABLE events ADD CONSTRAINT events_fk FOREIGN KEY (id) REFERENCES events_heap (id) NOT VALID;
+            ALTER TABLE events DROP CONSTRAINT events_check;
+            ALTER TABLE events DROP CONSTRAINT events_fk;
+            ROLLBACK;
+        """)
+        assert sql(db, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'events'::regclass"
+                       " AND contype IN ('c', 'f')") == "0"
+        # A capture-bound table cannot hold a generated column, so DROP
+        # EXPRESSION's refusal cannot be reached today: enrollment refuses a
+        # table with one, adding one before enrollment meets the fixed-layout
+        # rule and after it the rebuild refusal, and SET EXPRESSION and DROP
+        # EXPRESSION of a plain column are core's error.
+        sql(db, "CREATE TABLE events_gen (id bigint, v bigint GENERATED ALWAYS AS (id + 1) STORED)"
+                " USING lakehouse WITH (write_mode='staged')")
+        sql(db, "ALTER TABLE events_gen ADD COLUMN w bigint GENERATED ALWAYS AS (id + 2) STORED",
+            error="0A000")
+        sql(db, f"""
+            SELECT lakehouse.enroll_managed_capture('events_gen'::regclass, 'fixture.events_gen',
+                'capture_catalog', '{shaped_binding.incarnation}', '{uuid.uuid4()}', 1, '{shaped_binding.authority}',
+                '{shaped_binding.table}', 's3://fixture-bucket/events_gen', 0, 0)
+        """, error="0A000")
+        sql(db, "DROP TABLE events_gen")
+        refused(db, "ALTER TABLE events ALTER COLUMN id SET EXPRESSION AS (id + 1);", "55000",
+                "not a generated column")
+        assert not requests, requests
+        # The same through an inheritance parent the statement recurses into.
+        sql(db, "CREATE TABLE events_parent (id bigint NOT NULL, extra varchar(12)) USING lakehouse"
+                " WITH (write_mode='staged'); ALTER TABLE events INHERIT events_parent")
+        refused(db, "ALTER TABLE events_parent ALTER COLUMN extra TYPE varchar(20)", "0A000",
+                "pending v3 tombstone", '"public.events"')
+        refused(db, "ALTER TABLE events_parent ALTER COLUMN id DROP NOT NULL", "0A000",
+                "pending v3 tombstone", '"public.events"')
+        assert not requests, requests
+        sql(db, "ALTER TABLE events NO INHERIT events_parent; DROP TABLE events_parent")
+        assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "1"
+        sql(db, "DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = 'events'::regclass")
+        # Without a tombstone each of the five behaves as on the base.  The
+        # two that change the table pass, and are rolled back; the two that
+        # add NOT NULL meet the validation scan's refusal (the binding lookup
+        # speaks first here, the fingerprint being stale since the typmod
+        # change above); DROP EXPRESSION of a plain column stays core's
+        # error, and a generated column still cannot be added.
+        assert sql(db, """
+            BEGIN;
+            ALTER TABLE events ALTER COLUMN id DROP NOT NULL;
+            SELECT attnotnull FROM pg_attribute WHERE attrelid = 'events'::regclass AND attname = 'id';
+            ROLLBACK;
+            BEGIN;
+            ALTER TABLE events DROP CONSTRAINT events_id_not_null;
+            SELECT attnotnull FROM pg_attribute WHERE attrelid = 'events'::regclass AND attname = 'id';
+            ROLLBACK;
+            SELECT attnotnull FROM pg_attribute WHERE attrelid = 'events'::regclass AND attname = 'id';
+        """) == "f\nf\nt"
+        for statement in ("ALTER TABLE events ALTER COLUMN extra SET NOT NULL",
+                          "ALTER TABLE events ADD CONSTRAINT events_extra_nn NOT NULL extra"):
+            message = refused(db, statement, "55000", "source schema changed")
+            assert "tombstone" not in message, message
+        refused(db, "ALTER TABLE events ALTER COLUMN extra DROP EXPRESSION;", "55000",
+                "not a generated column")
+        refused(db, "ALTER TABLE events ADD COLUMN g bigint GENERATED ALWAYS AS (id + 1) STORED;", "0A000",
+                "rebuilding a managed table")
+        assert not requests, requests
+        foreground("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20);")
+        refused(db, "SELECT id FROM events;", "55000", "source schema changed")
+        assert not requests, requests
+        refused(db, "ALTER TABLE events ALTER COLUMN id TYPE text;", "0A000", "rebuilding a managed table")
         assert not requests, requests
         if restart_dir:
             verify_restart(db, restart_dir)

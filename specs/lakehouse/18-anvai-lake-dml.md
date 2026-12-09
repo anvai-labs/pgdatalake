@@ -89,9 +89,12 @@ A file path and row ordinal identify an immutable physical row only for a specif
 Extension 1.34 adds a WAL-logged ledger for one pending DELETE per
 managed relation. A superuser can enable capture with
 `lakehouse.experimental_v3_delete` in a disposable session. It defaults
-to off. The writer needs an admitted read mapping and ordinary
-PostgreSQL DELETE privileges. The supported target is one
-already-published row at the enrolled, unpartitioned v3 main anchor.
+to off. The setting exists whatever the extension's version; in a
+database whose extension is still below 1.34 the ledger does not, and a
+matched DELETE is refused with `0A000` naming that version. The writer
+needs an admitted read mapping and ordinary PostgreSQL DELETE
+privileges. The supported target is one already-published row at the
+enrolled, unpartitioned v3 main anchor.
 Supported existing Iceberg deletes are Puffin deletion vectors.
 Operations that need an old row version stay gated: `DELETE RETURNING`,
 and any trigger on the table.
@@ -104,10 +107,26 @@ pending delete. A join that revisits the same target in one command
 counts it once. A statement that reaches a second physical target aborts
 as a unit. A concurrent or staged append and a binding transition cannot
 commit over the pending tombstone. Dropping the relation discards its
-pending tombstone with its capture state. While one is pending, ADD,
-RENAME and DROP COLUMN are refused ahead of the statement (`0A000`): the
-change needs a fresh enrollment, which a pending tombstone forbids. The
-experimental ledger is outside the append publisher's input.
+pending tombstone with its capture state. A `DROP TABLE` from a
+`REPEATABLE READ` transaction whose snapshot predates the tombstone's
+commit fails with the ledger's foreign-key error (`23503`), table and
+ledger intact, and a new transaction drops the relation. While one is
+pending, every subcommand that changes what the source fingerprint
+records is refused ahead of the statement (`0A000`): ADD, RENAME and
+DROP COLUMN, ALTER COLUMN TYPE, SET and DROP NOT NULL, a NOT NULL
+constraint added or dropped, DROP EXPRESSION, and ATTACH PARTITION,
+since the fingerprint is NULL for a partition
+(`pg_class.relispartition`). The change needs a fresh enrollment, which
+a pending tombstone forbids. A type change made in place (a typmod
+alone) changes the catalog only, and the fingerprint with it, so the
+table would read as "managed capture source schema changed" until one; a
+change that needs a rebuild meets this refusal before the access
+method's own. ALTER COLUMN TYPE is refused whatever the target type, the
+same type included: the hook would have to repeat core's conversion to
+tell them apart. A default, statistics, storage or identity change
+touches no fingerprinted field and is left alone, and so is SET NOT
+NULL, or a NOT NULL constraint added, on a column that is already NOT
+NULL. The experimental ledger is outside the append publisher's input.
 
 Rows and COUNT honor the original statement snapshot. Later commands in
 the deleting transaction and fresh sessions after commit hide one live
@@ -118,15 +137,26 @@ deletion vector before output, including under LIMIT. COUNT also checks
 the absolute coordinate in the live Parquet batches. A moved anchor or
 mismatched locator fails closed. Turning capture off still honors
 committed tombstones. Bound scans never run in parallel workers, and
-that is why a worker never has to consult the ledger.
+that is why a worker never has to consult the ledger. The leader reads
+the ledger on every scan of a capture-bound table, at a v2 anchor
+included, at the cost of one prepared query per scan. That read is not
+gated on the v3 anchor on purpose: a tombstone on a scan that is not at
+one is a state to refuse (`55000`), not to serve. ANALYZE samples honor
+a committed tombstone through the full row path. No fixture reaches the
+drain that skips the rows between two sampled blocks: it runs only when
+core's sampler skips a block, which happens only when its row target
+(300 times the statistics target, 30000 by default) is below the block
+count, and a managed table's block universe is capped at 1000 blocks,
+so at the default target every block is taken in order.
 
 The deleting transaction holds a share-row-exclusive lock on the
 relation until it ends: `INSERT`, `DELETE` and `ANALYZE` from other
 sessions wait for it, while `SELECT` reads the bag before the delete. An
 append that commits after the delete is refused at its commit until the
-tombstone is reconciled, under `READ COMMITTED` and under `REPEATABLE
-READ` alike. Only the capture's read-only probes read the latest
-snapshot; the ledger writes run under the transaction's own.
+ledger row is removed or the relation dropped, under `READ COMMITTED`
+and under `REPEATABLE READ` alike. Only the capture's read-only probes
+read the latest snapshot; the ledger writes run under the transaction's
+own.
 
 A committed tombstone survives a crash only once its WAL is flushed.
 With `synchronous_commit` on, the default, commit returns after the

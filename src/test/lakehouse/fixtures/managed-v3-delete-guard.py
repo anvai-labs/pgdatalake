@@ -86,29 +86,38 @@ def refused(db, statement, sqlstate, *words):
     assert result.returncode, (statement, result.stdout)
     assert f"ERROR:  {sqlstate}:" in result.stderr, (statement, result.stderr)
     assert all(word in result.stderr for word in words), (statement, result.stderr)
+    return result.stderr
 
 
 def exercise_local_delete(db, reader, binding, location, calls, route, restart, move_main):
-    assert sql(db, """
-        ALTER EXTENSION lakehouse UPDATE TO '1.33';
-        SET default_table_access_method = lakehouse;
-        ALTER EXTENSION lakehouse UPDATE;
-        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
-        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
-    """) == "heap"
     login = import_module("scoped-read-check").login
     base = ["10", "20", "20"]
     deleted = ["10", "20"]
     row_query = "SELECT score FROM managed ORDER BY score"
     count_query = "SELECT count(*) FROM managed"
+    target = f"({int(sql(db, 'SHOW block_size')) // 4},1)"
+    delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
+    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.33'")
+    # The setting exists whatever the extension's SQL version; the ledger it
+    # writes does not before 1.34.  That refusal names the version, not the
+    # anchor, and leaves the table as it was.
+    message = refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}",
+                      "0A000", "1.34")
+    assert "no triggers" not in message, message
+    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(base)
+    assert sql(db, "SELECT to_regclass('lakehouse.managed_v3_tombstones')") == ""
+    assert sql(db, """
+        SET default_table_access_method = lakehouse;
+        ALTER EXTENSION lakehouse UPDATE;
+        SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
+    """) == "heap"
     with login(db, "postgres") as writer, login(db, "postgres") as old, \
             login(db, "postgres") as stale:
         writer("SET lakehouse.experimental_v3_delete = on")
         old("SET lakehouse.experimental_v3_delete = on")
         writer(f"SET ROLE {reader}")
         old(f"SET ROLE {reader}")
-        target = f"({int(writer('SHOW block_size')[0]) // 4},1)"
-        delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
         # The old-row-version gate stays closed for any trigger on the table,
         # not only a row trigger on DELETE.  (Before the readers take their
         # snapshots: the drop below needs a lock their open transactions hold.)
@@ -168,8 +177,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         assert old(row_query) == base
         assert old(count_query) == ["3"]
         # An append from a transaction whose snapshot predates the delete's
-        # commit is refused when it commits, until the tombstone is
-        # reconciled: the capture's probes read the latest snapshot.
+        # commit is refused when it commits, until the ledger row is removed:
+        # the capture's probes read the latest snapshot.
         stale("INSERT INTO managed VALUES (99)")
         stale("COMMIT", "55000")
         assert stale(row_query) == deleted
@@ -183,7 +192,13 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         message = old("SELECT :'LAST_ERROR_MESSAGE'")
         assert message == ["managed v3 DELETE already has a pending tombstone"], message
         assert old(row_query) == base
+        # A DROP from this snapshot sees no tombstone to delete first, and the
+        # capture state's delete trips the ledger's foreign key: fail-closed,
+        # with the table and its ledger intact.  A new transaction drops it.
+        old("RESET ROLE; SET LOCAL lock_timeout = '250ms'; DROP TABLE managed", "23503")
         old("COMMIT")
+        assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "1"
+        old(f"SET ROLE {reader}")
         assert old(row_query) == deleted
         assert old(count_query) == ["2"]
 
@@ -233,14 +248,42 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     sql(db, f"SELECT lakehouse.revoke_managed_capture('managed', '{binding}', 1)", error="55000")
     # Column DDL on a capture-bound table needs a fresh enrollment, which the
     # pending tombstone forbids: refuse it ahead of the statement, with the
-    # table and its ledger unchanged. (Without a tombstone the DDL passes as
-    # on the base; managed-capture-binding-check.py holds that contract.)
+    # table and its ledger unchanged, and name the two ways out this slice
+    # has. (Without a tombstone the DDL passes as on the base;
+    # managed-capture-binding-check.py holds that contract and carries the
+    # typmod shape, which this column, a bigint, cannot spell.)
     for statement in ("ALTER TABLE managed ADD COLUMN x int",
                       "ALTER TABLE managed RENAME COLUMN score TO s",
-                      "ALTER TABLE managed DROP COLUMN score"):
-        refused(db, statement, "0A000", "tombstone")
+                      "ALTER TABLE managed DROP COLUMN score",
+                      "ALTER TABLE managed ALTER COLUMN score TYPE bigint"):
+        refused(db, statement, "0A000", "pending v3 tombstone",
+                "until the ledger row is removed or the relation is dropped")
         assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
         assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
+    # SET NOT NULL writes attnotnull before its validation scan, and that
+    # bound scan's binding check then trips on the change (55000 "source
+    # schema changed"), so it cannot land on a capture-bound table by itself.
+    # A validated CHECK (score IS NOT NULL) lets it skip the scan: that is the
+    # state in which it would land without the hook.  It takes an owner the
+    # bound scan admits -- a superuser never is (an operator-owned credential
+    # mapping) -- so the reader, who holds the read grant, takes the table.
+    sql(db, f"GRANT CREATE ON SCHEMA public TO {reader}; ALTER TABLE managed OWNER TO {reader}")
+    sql(db, f"""
+        SET ROLE {reader};
+        BEGIN;
+        ALTER TABLE managed ADD CONSTRAINT managed_score_nn CHECK (score IS NOT NULL) NOT VALID;
+        ALTER TABLE managed VALIDATE CONSTRAINT managed_score_nn;
+        COMMIT;
+    """)
+    assert sql(db, "SELECT convalidated FROM pg_constraint WHERE conrelid = 'managed'::regclass"
+                   " AND conname = 'managed_score_nn'") == "t"
+    # With the hook the refusal comes ahead of the statement; were it ever to
+    # pass, the script rolls it back, and the column stays nullable.
+    refused(db, f"SET ROLE {reader}; BEGIN; ALTER TABLE managed ALTER COLUMN score SET NOT NULL; ROLLBACK;",
+            "0A000", "pending v3 tombstone")
+    assert sql(db, "SELECT attnotnull FROM pg_attribute WHERE attrelid = 'managed'::regclass"
+                   " AND attname = 'score'") == "f"
+    sql(db, f"SET ROLE {reader}; ALTER TABLE managed DROP CONSTRAINT managed_score_nn")
     assert ledger() == expected
     assert sql(db, f"SELECT count(*) FROM {SEG}") == "0"
     assert sql(db, "SELECT count(*) FROM lakehouse.publication_attempts") == "0"
