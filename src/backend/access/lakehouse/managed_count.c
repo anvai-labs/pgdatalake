@@ -94,7 +94,7 @@ static bool count_exec_in_fallback = false;
  * discriminator quals of a multiply-referenced CTE into conditional
  * aggregation ( collapsing the 2^k self-join to a single scan + pivot).
  */
-bool		lakehouse_q4_pivot_enabled = true;
+static bool lakehouse_q4_pivot_enabled = true;
 
 static Oid	lh_am_oid_cache = InvalidOid;
 
@@ -1446,7 +1446,6 @@ q4_pivot_apply(Query *parse)
 				{
 					TargetEntry *a = lfirst_node(TargetEntry, lc3);
 					TargetEntry *b = lfirst_node(TargetEntry, lc4);
-					Aggref	   *aa = (Aggref *) a->expr;
 					Aggref	   *ba = (Aggref *) b->expr;
 					Oid			resolved;
 
@@ -1730,11 +1729,11 @@ q4_pivot_apply(Query *parse)
 			List	   *kept = NIL;
 			int			nexprs = 0; /* groupexprs positions seen */
 			int			keep_exprs = -1;
-			ListCell   *lc4;
+			ListCell   *lc6;
 
-			foreach(lc4, leaf->groupClause)
+			foreach(lc6, leaf->groupClause)
 			{
-				SortGroupClause *gc = lfirst_node(SortGroupClause, lc4);
+				SortGroupClause *gc = lfirst_node(SortGroupClause, lc6);
 				bool		is_disc = false;
 				ListCell   *lc5;
 
@@ -1812,16 +1811,15 @@ q4_pivot_apply(Query *parse)
 
 		/* append FILTERed agg clones: one per (key, agg) */
 		{
-			int			k = 0;
-			ListCell   *lc4;
+			int			k;
 			List	   *this_leaf_aggs = (List *) list_nth(ctx.leaf_aggs,
 														   leafno);
 
-			foreach(lc4, ctx.keys)
+			for (k = 0; k < list_length(ctx.keys); k++)
 			{
 				Node	   *cond_k = (Node *) list_nth(leaf_conds, k);
 				ListCell   *lc5;
-				int			i = 0;
+				int			j = 0;
 
 				/*
 				 * Clone THIS branch's own aggregates: resno positions are
@@ -1834,7 +1832,7 @@ q4_pivot_apply(Query *parse)
 					TargetEntry *agg_te = lfirst_node(TargetEntry, lc5);
 					Aggref	   *na = (Aggref *) copyObject(agg_te->expr);
 					TargetEntry *new_te;
-					char	   *nm = psprintf("lh_q4sum_%d_%d", k, i);
+					char	   *nm = psprintf("lh_q4sum_%d_%d", k, j);
 
 					na->aggfilter = (Expr *) cond_k;
 					new_te = makeTargetEntry((Expr *) na,
@@ -1865,9 +1863,8 @@ q4_pivot_apply(Query *parse)
 						ctx.new_names = lappend(ctx.new_names,
 												makeString(pstrdup(nm)));
 					}
-					i++;
+					j++;
 				}
-				k++;
 			}
 		}
 		leafno++;
@@ -2059,11 +2056,14 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 	 */
 	if (lakehouse_cte_stats_hook)
 	{
+		MemoryContext old_ctx;
+		List	   *entries;
+
 		entries_ctx = AllocSetContextCreate(CurrentMemoryContext,
 											"lakehouse cte ndv entries",
 											ALLOCSET_SMALL_SIZES);
-		MemoryContext old_ctx = MemoryContextSwitchTo(entries_ctx);
-		List	   *entries = collect_cte_ndv_entries(parse);
+		old_ctx = MemoryContextSwitchTo(entries_ctx);
+		entries = collect_cte_ndv_entries(parse);
 
 		MemoryContextSwitchTo(old_ctx);
 		lakehouse_cte_stats_hook_begin(entries, entries_ctx);
