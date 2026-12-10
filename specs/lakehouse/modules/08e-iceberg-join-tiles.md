@@ -47,7 +47,7 @@ by q35 and grouped matching sales by date key. Every arm returned the same
 91 key/count pairs as Trino 484, totaling 41,512 sales at SF1 and 413,940 at
 SF10. The fresh foreign tables had no collected ANALYZE samples. PostgreSQL
 chose a merge join at both scales. Turning on the existing hash-build hook
-left the merge plan's object traffic identical.
+left its fact-file count, GET count and response bytes unchanged.
 
 | Joined date-count query | SF1 fact files / object GETs | SF10 fact files / object GETs |
 |---|---:|---:|
