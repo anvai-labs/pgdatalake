@@ -2833,6 +2833,47 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
     }
 }
 
+/// Module 03, "the published base": the newest of `snapshot_ids_csv` by
+/// `main`'s ancestry, from one table load; 0 when none of them is in it,
+/// -1 on error (message in `err_buf`). The publisher names a relation's
+/// base by ancestry, never by the numeric order of ids.
+///
+/// # Safety
+/// `ws` must be a live handle; `snapshot_ids_csv` a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_write_newest_snapshot(
+    ws: *mut WriteSession,
+    snapshot_ids_csv: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i64 {
+    let ws_opt = unsafe { ws.as_ref() };
+    let Some(ws) = ws_opt else {
+        unsafe { set_err(err_buf, err_len, "write newest snapshot: NULL session") };
+        return -1;
+    };
+    let ids: Vec<i64> = unsafe { read_c_str(snapshot_ids_csv) }
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|part| part.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .collect();
+    if ids.is_empty() {
+        return 0;
+    }
+    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+    match ws
+        .client
+        .newest_snapshot(&ws.state, &ns_refs, &ws.table, &ids)
+    {
+        Ok(newest) => newest,
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &format!("lakehouse newest snapshot: {e}")) };
+            -1
+        }
+    }
+}
+
 /// Spec 15 §4.3.1 rule 4: after the commit, exactly one snapshot in `main`'s
 /// ancestry carries the session's marker; returns its id, or 0 with `err`
 /// set when the publication cannot be verified.
@@ -4043,6 +4084,108 @@ pub unsafe extern "C" fn pg_datalake_write_table_exists(
             Err(e) => Err(e.to_string()),
         }
     }));
+    let outcome = result.unwrap_or_else(|panic| {
+        let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = panic.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unexpected panic in pgdatalake-core".to_string()
+        };
+        Err(msg)
+    });
+    match outcome {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &e) };
+            -1
+        }
+    }
+}
+
+/// Module 03, "adopt the published base": the snapshot a staged table that
+/// has nothing of its own published may adopt — `main`'s head of the table.
+/// One table load answers both questions a restore leaves open. Returns 0
+/// and sets `*head_out` to the head snapshot id; 1 when the table has no
+/// snapshot (`*head_out` is 0); 2 when `main`'s ancestry carries a snapshot
+/// published from `ledger_id` that names a segment id above
+/// `ledger_max_segment`, the highest that ledger has produced — a logical
+/// dump carries the ledger identity and not the ledger, so a restored
+/// database's segment ids start again under the same identity, and rule 1
+/// would reconcile its next publish against that carrier: rotate the
+/// identity first (spec 15 §4.3.1); -1 on any error (message in
+/// `err_buf`). A NULL or empty `ledger_id` skips the carrier question (no
+/// identity armed: extension ≤ 1.31).
+///
+/// # Safety
+/// All non-null string pointers must be valid NUL-terminated C strings;
+/// `head_out`, when not NULL, must point to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_write_adoptable_head(
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    token: *const c_char,
+    namespace: *const c_char,
+    table: *const c_char,
+    ledger_id: *const c_char,
+    ledger_max_segment: i64,
+    head_out: *mut i64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    if !head_out.is_null() {
+        unsafe { *head_out = 0 };
+    }
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<i32, String> {
+            let cstr = |p: *const c_char| -> String {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                }
+            };
+            let (endpoint, warehouse, token, ns, table, ledger) = (
+                cstr(endpoint),
+                cstr(warehouse),
+                cstr(token),
+                cstr(namespace),
+                cstr(table),
+                cstr(ledger_id),
+            );
+            let ns_levels: Vec<String> = ns
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(std::string::ToString::to_string)
+                .collect();
+            let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
+            let rest = crate::catalog::rest::RestCatalog::new(
+                &endpoint,
+                Box::new(crate::catalog::rest::StaticToken(token)),
+            )
+            .map_err(|e| e.to_string())?;
+            rest.fetch_config((!warehouse.is_empty()).then_some(warehouse.as_str()))
+                .map_err(|e| e.to_string())?;
+            let loaded = rest
+                .load_table(&ns_refs, &table)
+                .map_err(|e| e.to_string())?;
+            let Some(md) = loaded.metadata.as_ref() else {
+                return Ok(1);
+            };
+            if !ledger.is_empty()
+                && crate::catalog::publication::carriers_ahead(md, &ledger, ledger_max_segment) > 0
+            {
+                return Ok(2);
+            }
+            let head = crate::catalog::publication::main_head(md);
+            if head == 0 {
+                return Ok(1);
+            }
+            if !head_out.is_null() {
+                unsafe { *head_out = head };
+            }
+            Ok(0)
+        }));
     let outcome = result.unwrap_or_else(|panic| {
         let msg = if let Some(s) = panic.downcast_ref::<&str>() {
             (*s).to_string()

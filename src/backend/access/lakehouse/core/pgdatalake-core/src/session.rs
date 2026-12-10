@@ -438,6 +438,19 @@ impl CatalogClient {
             .map_err(|e| crate::storage::StorageError::Config(e.to_string()))
     }
 
+    /// Module 03, "the published base": the newest of `ids` by `main`'s
+    /// ancestry, from one table load; 0 when none of them is in it.
+    pub fn newest_snapshot(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        ids: &[i64],
+    ) -> Result<i64, crate::storage::StorageError> {
+        let md = self.resolve_metadata(st, namespace, table)?;
+        Ok(crate::catalog::publication::newest_snapshot(&md, ids))
+    }
+
     /// Spec 15 §4.3.2 (#201): is this table a certified publication target
     /// (a snapshot on `main`'s ancestry stamped by the bound transport)?
     pub fn certified_transport_target(

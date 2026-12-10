@@ -405,7 +405,7 @@ def exercise(db, directory):
                 assert "08000" in str(e) and "the definition writes Int" in str(e), e
             assert len(posts) == 1, posts
             print(json.dumps({"case": "managed-write-type-check"}), flush=True)
-        # staged + published base (#164): readers pin max(published_snapshot_id),
+        # staged + published base (#164): readers pin the relation's published base (managed_tables.base_snapshot_id, else the largest published snapshot id),
         # so a ledger DELETE alone cannot hide published rows.  TRUNCATE deletes
         # the unpublished segments (MVCC) and, at PRE_COMMIT, overwrites THAT
         # base (pinned) and re-points the ledger's published rows at the new

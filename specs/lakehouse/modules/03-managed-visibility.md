@@ -380,15 +380,42 @@ pins what follows (CI):
   the published ones (pinned: `1,1,2,2,3`). **Publish every staged managed
   table before a logical dump** (`lakehouse.publish_table`): with nothing
   unpublished there is nothing to lose or duplicate.
-- **A re-attached staged table reads nothing until it publishes — and a
+- **A re-attached staged table read nothing until it published — and a
   publish with nothing staged is a no-op.** A staged table reads the
-  published base as of its own newest published segment
-  (`install_staged_read`, spec 15 §3.4), and the restored ledger has none,
-  so the table shows only its own writes; with nothing staged
+  published base its pointer names — `managed_tables.base_snapshot_id`
+  (extension 1.38: the publisher sets it at the end of every publish to the
+  snapshot it committed, or after a reconciliation-only cycle to the
+  newest of the carriers and the current base by ancestry; `adopt_base`
+  and a truncate move it too). An explicit pointer, because no rule over
+  the ledger's published segments orders them by publish time: segment ids
+  are minted at staging and need not commit in order (a lower id can be
+  published after a higher one), and snapshot ids are not ordered across
+  engines (this stack's legacy publish mints them from the clock, the
+  bound transports and other engines at random). Until 1.38 the rule was
+  the numerically largest published snapshot id, which hid a table's own
+  freshly published rows behind an adopted base that outnumbered them; a
+  relation without a pointer (published before 1.38 and not since, a
+  ledger written by hand, an installed SQL without the column) still falls
+  back to it (regress `managed_adopt_base` pins both: the pointer wins
+  over a larger id on another segment; without one the largest id is
+  read) — and the restored ledger had none, so the table showed only its
+  own writes; with nothing staged
   `publish_table` answers `(0, NULL, 'no change')` without touching the
-  catalog and moves nothing (pinned), so it takes one write and one
-  publish to move the base. A fresh staged table attached to an
-  already-populated remote table behaves the same way.
+  catalog and moves nothing (pinned), so it took one write and one publish
+  to move the base. A fresh staged table attached to an already-populated
+  remote table behaved the same way. **Adopt the published base
+  (extension 1.38):** `lakehouse.adopt_base(t)` writes a zero-row published
+  marker at the catalog's `main` head and returns that snapshot, and the
+  table reads its published rows at once — the re-attached table and a
+  fresh one alike (pinned; the CI dump/restore fixture also pins that a
+  publish itself records the pointer). For the table's owner; refused for a table with
+  capture state (it reads through its enrollment), for one that does not
+  read in the staged mode (nothing consults the ledger's base), without an
+  identity, while the table has unpublished staged rows (`publish_table`
+  moves the base itself), for a table with a time-travel pin, and under the
+  next point's condition — each with its SQLSTATE, message, DETAIL and
+  HINT pinned by regress `managed_adopt_base`; the enrolled table's refusal
+  by the capture-binding fixture.
 - **The ledger identity travels, and that loses the restored database's
   first publish.** The dump carries the source's ledger identity (the
   configuration sequence of spec 15 §4.3.1), and the restored database's
@@ -402,35 +429,43 @@ pins what follows (CI):
   earlier attempts does not travel either, so **rotate the identity after
   every logical restore, the source alive or not**:
   `SELECT lakehouse.ledger_identity_rotate();`. Rotated, the next publish
-  is the restored database's own (pinned).
+  is the restored database's own (pinned). `adopt_base` names the condition
+  (pinned): it is refused while the table's history carries a snapshot of
+  this database's ledger identity naming a segment id AHEAD of the ledger's
+  highest (`lakehouse.ledger_max_segment()`) — a live ledger never carries
+  one, its ids only grow; a restored one restarts below its own history.
+  The refusal is a reminder of the rule, not its substitute: a restored
+  ledger that has already staged as many segments as its earlier life
+  carried is not caught — nor one whose identity sequence ran past that
+  mark on rows that rolled back, since `ledger_max_segment()` reads the
+  sequence — and a carrier that retention pruned from the metadata is
+  invisible to it. **Rotation after every logical restore is the rule.**
 
-The procedure today: publish every staged managed table, record the
-attach rows, dump; after the restore rotate the ledger identity and
-re-attach each table. What it buys is safety, not a readable table: with
-nothing staged a publish is a no-op, so the table reads nothing until a
-write of its own is published (or until the second option below exists).
-Do not load the dump's COPY block by hand to "restore the rows" — that is
-the third bullet's loss or duplication.
+The procedure: publish every staged managed table, record the attach
+rows, dump; after the restore rotate the ledger identity
+(`lakehouse.ledger_identity_rotate()`), re-attach each table
+(`lakehouse.attach_table(t, 'ns.table', 'server')`), and adopt its base
+(`lakehouse.adopt_base(t)`) — the table then reads its published rows
+(pinned: the restored table reads `1,2` at once after its rotation).
+Before extension 1.38 the last step did not exist and the table read
+nothing until a write of its own was published. Do not load the dump's
+COPY block by hand to "restore the rows" — that is the third bullet's
+loss or duplication.
 
-**Open — for the owner (2026-12-09).** Each is small; the fixture is the
-baseline of the hazards, and each option shows against it with new steps:
+**Open — for the owner.** The second of the three options taken on
+2026-12-09 landed (above); two remain, each small, shown against the
+fixture's baseline with new steps:
 
 1. *The table identity travels with the table.* `attach_table` also records
    the remote name and the server name where `pg_dump` carries them — a
    reloption pair or a table comment — and
    `lakehouse.reattach_dumped_tables()` recreates the attach rows after a
    restore from what travelled, rotating the ledger identity first. Nothing
-   keyed by an OID survives a restore, so the row itself cannot.
-2. *Adopt the published base.* `lakehouse.adopt_base(regclass)` writes a
-   zero-row published marker at the catalog's `main` head — refused while
-   unpublished rows exist — so a re-attached table, or a fresh staged table
-   attached to an existing one, reads its published rows at once.
-3. *Publish before dumping*, as a documented step (above) or a
+   keyed by an OID survives a restore, so the row itself cannot. Until it
+   lands the attach rows are recorded by hand before the dump (the second
+   bullet).
+2. *Publish before dumping*, as a documented step (above) or a
    `publish_all` helper.
-
-Recommendation: 1 and 2 together, with the fixture as their acceptance —
-identity restored by a function, published rows read at once; 3 stays a
-documented step until a helper is asked for.
 
 ### Rescanning staged rows
 
