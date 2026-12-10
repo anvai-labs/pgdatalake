@@ -13,7 +13,7 @@ removal is deleting.
 | `LD000` / `LD001` | Not registered in `errcodes.txt`. |
 | Absent and version-mismatch read outcomes | Absent from `PgDatalakeReadStatus`. A missing object collapses into `ReadUnavailable`. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag; a ranged read cannot, and no profile requires a version proof. |
-| What a missing object raises | Path-dependent. `0A000` from the observe and prove-pending steps of managed cut install (`managed_read_status_error`), `55000` from its exact-plan step (`tableam.c`), `08000` from FDW planning (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`). |
+| What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW planning (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`). |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -24,10 +24,12 @@ base is not: an external expiry or compaction job can remove a file between
 the cut's selection and its last fetch.
 
 The contract covers the capture-bound managed cut. The plain managed base
-read — a managed table with no capture binding — opens published objects at
-scan begin, is parallel-capable (`tableam.c`), and has the same exposure; it
-is a separate slice, and the leader-only rule below does not protect it. An
-FDW pinned read selects a pin the same way and is a separate slice too.
+read — a managed table with no capture binding — opens its session and plan
+at scan begin and its data objects per task through the last fetch
+(`tableam.c`), is parallel-capable, and has the same exposure; it is a
+separate slice, and the leader-only rule below does not protect it. An FDW
+pinned read names its snapshot explicitly (`snapshot_id` or `FOR ... AS OF`),
+has the same exposure, and is a separate slice too.
 
 ## Why a lease row cannot be the hold
 
@@ -80,13 +82,15 @@ lock key.
 
 Acquire immediately after pin selection and before the first manifest,
 manifest-list, delete, deletion-vector or data open of the selected pin. One
-manifest read precedes selection: proving the pending head
-(`pg_datalake_managed_read_prove_pending`) opens a manifest to hash it, and
-that read is outside the hold. It is fail-closed — a missing or unreadable
-manifest refuses the proof and the cut raises `0A000` before any row — but it
-is not protected. Protecting it would mean locking the pending head's pin
-before proving it, which is a separate change; until then the exposure is a
-refused cut, never a wrong row.
+read precedes selection: proving the pending head
+(`pg_datalake_managed_read_prove_pending`) opens the pending head's manifest
+list to hash it, and that read is outside the hold. Its failure does not
+raise. A missing or unreadable manifest list makes the proof return unknown,
+the candidate is skipped, and the cut falls back to a compatible parent; if
+no parent is compatible, selection raises `55000` before any row. The
+exposure is a fallback cut or a refusal, never a wrong row. Protecting the
+read would mean locking the pending head's pin before proving it, which is a
+separate change.
 
 A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
@@ -124,7 +128,7 @@ contract does not require it.
 |---|---|---|
 | Hold | Shared transaction advisory lock on `(table_uuid, pin)`, acquired after pin selection | A conflict refuses that snapshot and its objects; the rest of the removal may proceed |
 | Proof | Provider precondition on the object's version at open | `retention_unproved` when a cut that must prove versions opens an object without a proof |
-| Loss | A positive observation of absence, or a definitive refusal of the version precondition | `retention_lost`, before any further row |
+| Loss | A positive observation of absence, a version mismatch, or a definitive refusal of the version precondition | `retention_lost`, before any further row |
 
 The read ABI must be able to say it. `PgDatalakeReadStatus` gains an absent
 member and a version-mismatch member; an object-storage 404 and a refused
@@ -150,9 +154,9 @@ that fails from an outage, a timeout or a permission error is one of those
 two, never `LD001`; only the provider's own refusal of the precondition is a
 retention error. If an implementation writes a lease row for observability
 and cannot, that is `55000`, never a retention error. Only a positive
-observation of absence, mismatch or refused precondition is a retention
-error, so a maintenance job cannot mistake an outage for permission to
-delete.
+observation of absence, mismatch or refused precondition is a
+`retention_lost` error — `retention_unproved` is the other one — so a
+maintenance job cannot mistake an outage for permission to delete.
 
 Which profiles must prove a version is a property of the storage profile,
 not of the SQL statement. No binding-record column carries it today and no
@@ -170,6 +174,7 @@ held and proved:
 | `pos_delete` | Delete application |
 | `eq_delete` | Delete application |
 | `dv` | Deletion-vector reads |
+| `manifest_list` | Planning and pruning |
 | `manifest` | Planning and pruning |
 
 The hold is keyed by the pin, so an object's kind does not change its key.
@@ -189,12 +194,14 @@ A removal for table `T` runs as one unit:
    path that can resurrect an enumerated object commits while the removal
    runs. The job is invoked for a table it can name, so the UUID is a job
    input; a job that cannot resolve it stops here, before reading anything.
-2. Read the table metadata at its current pointer, once. Walk the `snapshots`
-   array; for each snapshot read its manifest list; for each manifest list
-   read every manifest it references. The objects are the data paths, the
-   `pos_delete` and `eq_delete` paths, the deletion-vector references that
-   manifest entries carry, and the manifest and manifest-list paths
-   themselves.
+2. Read the table metadata at its current pointer, once, and require its
+   `table-uuid` to equal the UUID resolved in step 1. A mismatch means the
+   table was replaced under the name between the two steps; the job stops
+   before enumerating anything. Walk the `snapshots` array; for each
+   snapshot read its manifest list; for each manifest list read every
+   manifest it references. The objects are the data paths, the `pos_delete`
+   and `eq_delete` paths, the deletion-vector references that manifest
+   entries carry, and the manifest and manifest-list paths themselves.
 3. Take `retention_key(T, pin)` exclusively with `pg_try_advisory_xact_lock`
    for every snapshot the job intends to remove. A snapshot whose key it
    cannot take stays in the retained set; the job neither removes it nor any
@@ -223,39 +230,30 @@ it, and step 4 is where it is enforced.
 
 The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
-retained snapshot. A new object is referenced by no snapshot and is never
-enumerated, so an append cannot put one of its own objects in the removal's
-way. What can is a commit that makes an enumerated object referenced again,
-and that needs a snapshot based on something other than the current ref: the
-current ref is never expired, so its objects are always retained.
+retained snapshot; a prefix-listing orphan pass also deletes objects that no
+snapshot references. A new object is referenced by no snapshot and is never
+enumerated, so an append cannot put one of its own objects in a snapshot
+removal's way. What can is a commit that references an object in the
+removal's set: an enumerated object referenced again, or an unreferenced
+object an orphan pass is about to delete.
 
-`publication_key` is therefore held by every path that can name `T` and
-commit a snapshot: the bound publisher, compaction, `add_files`, migrate and
-restore. The timing is what matters. A path that can reference an object
-outside the current ref takes the key before it reads the objects it will
-reference, and re-reads the metadata after it acquires the key, because a
-removal may have committed while it waited. The bound publisher commits from
-the current ref and asserts it (`session.rs`), so its references are new or
-retained; it takes the key before its POST and needs no earlier read. Its
-source is the table's `table-uuid`: maintenance resolves it in step 1, the
-bound publisher carries it in its proposal, and a catalog-facing path
-resolves it from the table it commits to.
+`publication_key` is therefore held by a path only when the snapshot it
+commits references an object the current ref does not already reference:
+`add_files`, migrate, restore, and any writer based on a snapshot other than
+the current ref. Such a path takes the key before it reads the objects it
+will reference, and re-reads the metadata after it acquires the key, because
+a removal may have committed while it waited. Its source is the table's
+`table-uuid`, which the path resolves from the table it commits to.
 
-The legacy staged publisher and the FDW direct writer commit from the current
-ref, and their write sessions assert it at commit (`session.rs`,
-`AssertRefSnapshotId`). That is what keeps them from resurrecting a removable
-object, and it is the argument the contract rests on. Their C side has no
-table UUID to hash — the session resolves one internally and does not export
-it — so they take no publication key; that is a consequence, not the reason
-they are safe.
-
-The bound publisher's key lives in the dispatch worker. Its catalog POST runs
-outside any transaction (`managed_send.c` asserts `!IsTransactionState()`),
-so a transaction-level lock would be released before the POST. The dispatch
-worker takes the key at session level before its POST and releases it after
-the reply or an error; a crashed backend releases it at exit. The prepare
-worker takes none: its objects are new, an enumerated removal never sees
-them, and a prefix-listing orphan pass covers them with its grace period.
+A path that commits from the current ref — the bound publisher, the legacy
+staged publisher, the FDW direct writer and compaction — references only
+objects the current ref retains or objects it just wrote, so it takes no key
+and is safe by that argument. The current-ref assertion is what makes it
+true: the bound publisher builds `AssertRefSnapshotId` into its proposal
+(`catalog/commit.rs`), and the write sessions check the writer pin against
+the loaded base (`session.rs`). The criterion, not the path name, is what a
+new path must be checked against. None of the key-taking paths exists in the
+tree today; the obligation binds them when they land.
 
 A maintenance role needs no grant on any lakehouse object: the hold is a
 lock, not a row.
@@ -289,11 +287,12 @@ its locks — but no test in the tree covers a `WITH HOLD` cursor over a managed
 cut. This case is the test to add when the hold lands; it is not evidence
 today.
 
-Hold the publication key and start a removal that would delete an object
-referenced by a snapshot it is expiring and also by the snapshot a compaction
-is about to commit. The removal must wait or refuse, and the committed
-snapshot must be readable after both finish. A brand-new object is not in the
-removal's set and proves nothing.
+**Blocked.** Hold the publication key and start a removal that would delete
+an object a key-taking path — `add_files`, migrate or restore — is about to
+reference. The removal must wait or refuse, and the committed snapshot must
+be readable after both finish. No key-taking path exists today, so this case
+cannot run until one lands. A brand-new object is not in the removal's set
+and proves nothing.
 
 Break the enumeration: delete a manifest-list object, or make one manifest
 unreadable. The removal must refuse and delete nothing.
