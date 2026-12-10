@@ -1,10 +1,29 @@
 # Preference-driven Parquet read windows
 
-**Proposed decision contract.** A consumer chooses how to trade storage cost against latency. Module 02 owns the physical choice for a single authorized, pinned published scan. The existing opt-in switches and receipts are the experimental baselines. The first implementation can use a deterministic table of estimates.
+## PostgreSQL default and measurement evidence
+
+PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. The embedded Rust request starts at `Off` and lets its host choose a policy. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+
+The December 7 serial Garage/Lakekeeper sweep archives **10 configurations with 102 query IDs each**, one timing per ID per configuration. Across the standalone `off`, `auto` and `budgeted` cells, 98 IDs have identical recorded SHA-256 result digests. The following sums use those same 98 IDs in each column. Compute the illustrative request charge by applying the receipt's recorded rate of $0.00043 per 1,000 GETs to range and whole GETs together. All three cells report zero HEADs. The matrix omits transferred bytes, LIST counts and an independent result oracle. [Per-query flag-matrix receipt](fixtures/flag-matrix-receipts.json)
+
+| Matched cohort | Off | Auto | Budgeted |
+|---|---:|---:|---:|
+| Range GETs | 118,107 | 58,666 | 26,149 |
+| Whole GETs | 1,676 | 1,676 | 1,676 |
+| Estimated charge for recorded GETs, USD | 0.05151 | 0.02595 | 0.01196 |
+| Sum of query wall times, s | 2,130.80 | 1,342.51 | 977.10 |
+
+Against AUTO, budgeted used **53.9% fewer total GETs** and **27.2% less aggregate wall time**. The median *per-query* wall-time change was −2.4%. Of the 98 matched queries, 71 ran faster, 21 slower and six tied at the receipt's precision. Exclude q13, q30, q71 and q93 from the comparison because their AUTO and budgeted digests differ. The receipt does not establish why. Requalify those four with exact pins, repeated executions and a typed native PostgreSQL result before crediting them. The archive excludes q89 after a spill-space failure.
+
+The signed runs give independent checks on the policy's mechanism and results.
+
+- On pinned SF1, three completed trials per mode matched native PostgreSQL and the signed request recorder. For q7, AUTO → budgeted moved from 2,241 to 489 requests and 30.18 to 10.61 s median. For q18 it moved from 1,619 to 499 and 22.71 to 10.09 s. For q28 it moved from 1,663 to 550 and 26.29 to 13.65 s. All three transferred fewer body bytes. q9 and q35 had identical request and byte counts across these modes. [q7 and q18 trials](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [q28 and controls](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
+- The signed six-field aggregate reduced range GETs from 1,267 to 279 on SF1 and 12,530 to 2,555 on SF10. Within each scale the two completed arms had identical typed digests and examined the same row groups. Each scale's `LIMIT 1` pair also matched on requests and bytes. [Signed first-pull and full-drain pairs](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json)
+- SF10 q7 completed under budgeted with native parity. SF10 q28 matched native on a separate budgeted retry after the first attempt returned `08000` before any object request. Both extended AUTO runs reached the 240-second cap. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers set a policy explicitly. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers may override their request default of `Off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count
@@ -343,13 +362,11 @@ Use a separate output directory for an independent retry with
 This changes the native plan used for the result check. Timing comparisons
 use only the signed FDW arms.
 
-Qualify `budgeted` against the shipped `off` baseline and quantify its
-incremental effect against `auto`. For the eligible object-store cohort,
+Use explicit `off` to reproduce the historical baseline and `auto` to isolate the incremental effect of budgeted growth. Compare future candidates with the `budgeted` default on `lakehouse-dev`. For the eligible object-store cohort,
 require native result parity, lower completion latency and lower projected
 request charges within first-row, byte and memory limits. Price classified
 operations under the deployment tariff. Collect enough repeated samples
-before using tail thresholds. Cover held-out layouts, concurrent service,
-managed cuts and the stock reader before enabling their defaults. The
+before using tail thresholds. Collect separate receipts for held-out layouts, concurrent service, managed cuts and each host before extending the performance claim. The
 adaptive selector should use the host's transport, demand and remaining
 grants at the existing per-file gate. Unknown scope and ineligible geometry
 start with the ordinary reader.
@@ -476,7 +493,7 @@ executable arms at both scales. These runs hold the historical
 
 ## Superseded
 
-On 2026-12-04, the PostgreSQL packages changed their built-in growth
+PR #169 merged on 2026-12-06 and changed the PostgreSQL packages’ built-in growth
 default from `off` to `budgeted` and enabled zero-gap coalescing. The
 [bounded range contract](02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
 owns the 2 MiB later-file cap and exact retained payload charge. The

@@ -119,10 +119,8 @@ SET lakehouse.reuse_max_bytes = -1;
 RESET lakehouse.reuse_max_bytes;
 SHOW lakehouse.reuse_max_bytes;
 
--- Default qualification guard (12-cell matrix, 2026-12-07; receipts at
--- modules/fixtures/flag-matrix-receipts.json): budgeted is the measured
--- dominant mode (-54% GETs/API cost vs auto, -35% median wall; the off family
--- is strictly dominated at +107..+121% latency). Flipped by #169; this pins it.
+-- Pin the PostgreSQL default selected in #169. See module 02e for
+-- the digest-matched flag matrix and the signed SF1/SF10 controls.
 SHOW lakehouse.read_window_growth;
 
 -- Within-scan bounded range-window prefetch concurrency (default-off = 1,
