@@ -32,7 +32,7 @@ A format layer that cannot supply column metrics reports no file with metrics, a
 ## Conduct
 
 - **Fetch once per table per plan.** Statistics are held for one planning cycle in a memory context of their own, keyed by relation and snapshot selector, so a table referenced six times costs one fetch. The scan session is released as soon as its numbers are copied.
-- **Fail open.** An unreachable origin, a missing object or a missing user mapping (SQLSTATE classes 08 and `42704`) leaves the table with the statistics `recorded` would give. Anything else, a cancel in particular, is rethrown.
+- **Fail open.** An unreachable origin, a missing object or a missing user mapping (SQLSTATE classes 08 and `42704`) leaves the table with the statistics `recorded` would give. A typed unsupported result from the unfiltered estimate session also leaves the estimate unavailable. Required row scans, COUNT and explicit statistics inspection enforce their own admission checks. PostgreSQL privilege errors and pending cancellation propagate. Unscoped remote errors retain the legacy transport classification. A pending cancel during an unscoped origin call is checked when control returns to PostgreSQL.
 - **Decline** whole-row references, system columns, CTE and subquery outputs, sampled or security-barriered relations, inheritance parents, and bound or scoped attachments, which planning never contacts.
 - **Release under core's rule for `pg_statistic`.** A caller may read the values only if it may select every row of the column (`all_rows_selectable`); otherwise only leakproof operators see them. A column the caller may not reference is refused by the permission check itself, and behind a security-barrier view the base relation is checked as the view owner, as core checks it. The fetch itself runs with the calling user's server options and user mapping, as the scan will; a caller without a mapping plans on the recorded path.
 - **End with the cycle.** The planner hook wraps the cycle so that a planning error releases the statistics too; each caller receives a private copy of the tuple.
@@ -42,7 +42,7 @@ A format layer that cannot supply column metrics reports no file with metrics, a
 
 The hooks exist in a backend only once the library is loaded. With `shared_preload_libraries = 'lakehouse'` every backend has them from its first statement. Without it, `SET lakehouse.stats_source` succeeds as a placeholder and the first statement of a backend plans without either hook.
 
-The stock package compiles the provider, but no stock fixture exercises it yet: the stock face reads the table's `snapshot_id` option where the fork reads the query's selector. That fixture is a follow-up.
+The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-format inventory. The fixture loads the planner hooks before EXPLAIN. It checks recorded and dynamic statistics with both row-estimate modes, compares exact results to Trino, and counts object-store requests. With both optional providers enabled, a declined dynamic estimate triggers a single inventory fetch per planning cycle. [Mixed-format qualification](02f-file-reader-dispatch.md#mixed-format-inventory-and-planner-statistics)
 
 ## Observability
 

@@ -871,22 +871,15 @@ lakehouse_stats_get(Oid relid, const char *selector)
 
 		ExtractOptions(relid, GetUserId(), &opts);
 
-		/*
-		 * A bound or scoped table is served from its own ledger; planning
-		 * makes no request for it.
-		 */
-		if (opts.read_binding.expected_table_uuid == NULL &&
-			opts.read_binding.storage_root == NULL &&
-			opts.read_binding.catalog_prefix == NULL &&
-			opts.read_binding.s3_region == NULL)
+		session = lakehouse_TryOpenEstimateSession(&opts, selector);
+		if (session != NULL)
 		{
 			Relation	rel;
 			TupleDesc	tupdesc;
 			uint64		field_count;
 
-			session = lakehouse_OpenSession(&opts, selector);
-
 			/* Copy what the cycle keeps, then release the session. */
+			CHECK_FOR_INTERRUPTS();
 			rel = table_open(relid, NoLock);
 			tupdesc = RelationGetDescr(rel);
 			MemoryContextSwitchTo(lakehouse_stats_ctx);

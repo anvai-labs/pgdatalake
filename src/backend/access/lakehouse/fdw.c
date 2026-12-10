@@ -701,15 +701,9 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 	}
 }
 
-ScanSession *
-lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
-{
-	return lakehouse_OpenSessionWithProbe(opts, rte_selector, NULL);
-}
-
-ScanSession *
-lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
-							   bool (*read_interrupt) (void))
+static ScanSession *
+open_scan_session(LakehouseOptions *opts, const char *rte_selector,
+				  bool (*read_interrupt) (void), bool optional_estimate)
 {
 	char		errbuf[1024];
 	ScanSession *session;
@@ -717,12 +711,16 @@ lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
 	PgDatalakeReadStatus status;
 	const PgDatalakeReadBinding *binding = NULL;
 
-	lakehouse_origin_stats_prepare();
 	if (opts->read_binding.expected_table_uuid != NULL ||
 		opts->read_binding.storage_root != NULL ||
 		opts->read_binding.catalog_prefix != NULL ||
 		opts->read_binding.s3_region != NULL)
 		binding = &opts->read_binding;
+
+	/* Planning never contacts the origin of a scoped attachment. */
+	if (optional_estimate && binding != NULL)
+		return NULL;
+	lakehouse_origin_stats_prepare();
 
 	/*
 	 * Selector priority (slice 19): the query-level FOR ... AS OF pin wins
@@ -758,6 +756,13 @@ lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
 		/* A cancelled read returned without a native handle to release. */
 		if (read_interrupt != NULL)
 			CHECK_FOR_INTERRUPTS();
+		/* An unfiltered estimate can need a codec the real scan prunes. */
+		if (optional_estimate && status == ReadUnsupported)
+		{
+			ereport(DEBUG1,
+					(errmsg("lakehouse: optional estimate unavailable for unsupported Iceberg input")));
+			return NULL;
+		}
 		if (binding != NULL)
 		{
 			int			sqlstate = ERRCODE_CONNECTION_EXCEPTION;
@@ -800,6 +805,25 @@ lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
 				 errmsg("lakehouse: could not plan scan: %s", errbuf)));
 	}
 	return session;
+}
+
+ScanSession *
+lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
+{
+	return open_scan_session(opts, rte_selector, NULL, false);
+}
+
+ScanSession *
+lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
+							   bool (*read_interrupt) (void))
+{
+	return open_scan_session(opts, rte_selector, read_interrupt, false);
+}
+
+ScanSession *
+lakehouse_TryOpenEstimateSession(LakehouseOptions *opts, const char *rte_selector)
+{
+	return open_scan_session(opts, rte_selector, lakehouse_read_interrupted, true);
 }
 
 /*

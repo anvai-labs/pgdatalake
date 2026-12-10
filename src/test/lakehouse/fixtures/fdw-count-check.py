@@ -819,32 +819,64 @@ def check_mixed_format_pruning(db):
         assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {pin} {where}").splitlines() == expected
         sql(db, f"CREATE FOREIGN TABLE {name} (id bigint) SERVER lake "
                 f"OPTIONS (table '{db}.{name}', snapshot_id '{pin}')")
-        query = f"SELECT id FROM {name} {where}"
-        with observe_object_store() as (port, requests):
-            setup = (f"BEGIN; ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{port}'); "
-                     "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL lakehouse.cache_enabled = off;")
-            assert sql(db, f"{setup} {query}; ROLLBACK;").splitlines() == expected
-            plan = json.loads(sql(db, f"{setup} EXPLAIN (ANALYZE, FORMAT JSON) {query}; ROLLBACK;"))[0]["Plan"]
-            examined = plan["Iceberg files examined"]
-            pruned = plan["Iceberg files pruned"]
-            assert examined == len(paths) and pruned >= list(paths.values()).count("ORC"), plan
-            assert plan["Actual Rows"] == len(expected) and plan["Iceberg scan tasks"] == examined - pruned, plan
-            data_requests = [entry for entry in requests if urlsplit(entry[2]).path in paths]
-            assert {paths[urlsplit(entry[2]).path] for entry in data_requests} == {"PARQUET"}, requests
-            assert any(method == "GET" and 200 <= status < 300 and size > 0
-                       for _, method, _, _, status, _, size in data_requests), data_requests
-            # The exact negative key needs only ORC. The wider predicate admits
-            # both formats, so LIMIT must fail before it can return a Parquet row.
-            requests.clear()
-            for query in (f"SELECT count(*) FROM {name}", f"SELECT id FROM {name} WHERE id = -7",
-                          f"SELECT id FROM {name} WHERE id >= -7 LIMIT 1"):
-                sql(db, f"{setup} {query};", error="0A000")
-            assert all(urlsplit(entry[2]).path not in paths for entry in requests), requests
+        modes = (("recorded", "default"), ("dynamic", "default"),
+                 ("recorded", "metadata"), ("dynamic", "metadata"))
+        evidence = {}
+        for source, rows_mode in modes:
+            evidence[source, rows_mode] = check_mixed_format_mode(
+                db, name, paths, where, expected, source, rows_mode)
+        # Both optional providers request the same unfiltered inventory. Turning
+        # both on must not pay for a second failed estimate at this pin.
+        assert len({rows for rows, _ in evidence.values()}) == 1, evidence
+        assert evidence["dynamic", "metadata"] == evidence["dynamic", "default"], evidence
         sql(db, f"DROP FOREIGN TABLE {name}")
-        print(f"Mixed-format pin {pin}: {examined} data files, {pruned} pruned, "
-              f"two exact bigint rows, zero ORC object requests", flush=True)
+        print(json.dumps({"case": "mixed-format-promoted-bounds", "pin": str(pin),
+                          "rows": expected, "orc_data_requests": 0,
+                          "estimates": [{"stats_source": source, "plan_rows_mode": mode,
+                                         "plan_rows": rows, "planning_object_gets": len(gets)}
+                                        for (source, mode), (rows, gets) in evidence.items()]}), flush=True)
     finally:
         trino(f"DROP TABLE {table}")
+
+
+def check_mixed_format_mode(db, name, paths, where, expected, source, rows_mode):
+    query = f"SELECT id FROM {name} {where}"
+    module = "lakehouse" if os.environ.get("COUNT_FORK_SMOKE") == "1" else "anvai_lake_fdw"
+    with observe_object_store() as (port, requests):
+        # LOAD installs both planner hooks before the first statement referencing
+        # the table, including on stock PG where the library is not preloaded.
+        setup = (f"LOAD '{module}'; BEGIN; "
+                 f"ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{port}'); "
+                 f"SET LOCAL lakehouse.stats_source = '{source}'; "
+                 f"SET LOCAL lakehouse.plan_rows_mode = '{rows_mode}'; "
+                 "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL lakehouse.cache_enabled = off;")
+        explain = sql(db, f"{setup} EXPLAIN (FORMAT JSON) {query}; ROLLBACK;")
+        estimate = json.loads(explain)[0]["Plan"]["Plan Rows"]
+        assert all(urlsplit(entry[2]).path not in paths for entry in requests), requests
+        planned_gets = sorted(urlsplit(path).path for _, method, path, *_ in requests if method == "GET")
+        if (source, rows_mode) == ("recorded", "default"):
+            assert not requests, requests
+        else:
+            assert any(path.endswith(".avro") for path in planned_gets), planned_gets
+        requests.clear()
+        assert sql(db, f"{setup} {query}; ROLLBACK;").splitlines() == expected
+        plan = json.loads(sql(db, f"{setup} EXPLAIN (ANALYZE, FORMAT JSON) {query}; ROLLBACK;"))[0]["Plan"]
+        examined = plan["Iceberg files examined"]
+        pruned = plan["Iceberg files pruned"]
+        assert examined == len(paths) and pruned >= list(paths.values()).count("ORC"), plan
+        assert plan["Actual Rows"] == len(expected) and plan["Iceberg scan tasks"] == examined - pruned, plan
+        data_requests = [entry for entry in requests if urlsplit(entry[2]).path in paths]
+        assert {paths[urlsplit(entry[2]).path] for entry in data_requests} == {"PARQUET"}, requests
+        assert any(method == "GET" and 200 <= status < 300 and size > 0
+                   for _, method, _, _, status, _, size in data_requests), data_requests
+        # The exact negative key needs only ORC. The wider predicate admits
+        # both formats, so LIMIT must fail before it can return a Parquet row.
+        requests.clear()
+        for control in (f"SELECT count(*) FROM {name}", f"SELECT id FROM {name} WHERE id = -7",
+                        f"SELECT id FROM {name} WHERE id >= -7 LIMIT 1"):
+            sql(db, f"{setup} {control};", error="0A000")
+        assert all(urlsplit(entry[2]).path not in paths for entry in requests), requests
+    return estimate, planned_gets
 
 
 def check_serial_ref_movement(db, name, foreign_name, before, append, expected):
