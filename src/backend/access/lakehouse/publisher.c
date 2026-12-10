@@ -9,6 +9,7 @@
 
 #include "access/xact.h"
 #include "access/table.h"
+#include "access/relation.h"
 #include "catalog/namespace.h"
 #include "utils/acl.h"
 #include "commands/defrem.h"
@@ -27,7 +28,6 @@
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/snapmgr.h"
-#include "access/relation.h"
 
 #include "lakehouse_tableam.h"
 #include "pg_datalake_core.h"
@@ -1626,7 +1626,12 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 			{
 				/*
 				 * the extension owner may run the rotation; the caller may
-				 * not
+				 * not (ledger_identity_rotate carries no PUBLIC privilege:
+				 * revoked in 1.32). That revoke is bypassed here on this
+				 * branch only, where the ledger holds no segment and so no
+				 * carrier under its identity: a rotation there is harmless.
+				 * Do not loosen "no segment means a restored ledger" without
+				 * revisiting this.
 				 */
 				ret = internal_exec("managed_tables",
 									"SELECT lakehouse.ledger_identity_rotate()",

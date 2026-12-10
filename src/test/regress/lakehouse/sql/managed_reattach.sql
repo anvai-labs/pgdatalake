@@ -74,6 +74,11 @@ ALTER TABLE reattach_v SET SCHEMA reattach_s2;
 SELECT schema_name, table_name FROM lakehouse.managed_table_attachments
  WHERE table_name = 'reattach_v';
 
+-- A SET SCHEMA to the table's own schema is core's no-op: the record stays.
+ALTER TABLE reattach_s2.reattach_v SET SCHEMA reattach_s2;
+SELECT schema_name, table_name FROM lakehouse.managed_table_attachments
+ WHERE table_name = 'reattach_v';
+
 -- A renamed schema moves every record in it.
 ALTER SCHEMA reattach_s2 RENAME TO reattach_s3;
 SELECT schema_name, table_name FROM lakehouse.managed_table_attachments

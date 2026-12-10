@@ -383,8 +383,9 @@ pins what follows (CI):
   renamed table's new name, one call, the rotation, `adopt_base` with no
   refusal; regress `managed_reattach` (a hand-made restore, every skip, the
   RENAME/SET SCHEMA/schema rename — the last over a stale record under the
-  new name — a partitioned parent, a quoted name off the search path, a
-  temporary table, the drop). For a
+  new name — a SET SCHEMA to the table's own schema, which is core's no-op
+  and leaves the record, a partitioned parent, a quoted name off the
+  search path, a temporary table, the drop). For a
   dump taken before 1.39 the hand-made route stays:
   `lakehouse.attach_table(t, 'ns.table', 'server')` per table from the
   remote name and the server recorded outside the dump — and for a dump

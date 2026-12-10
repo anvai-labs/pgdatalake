@@ -1086,6 +1086,18 @@ lakehouse_ddl_identity_capture(Node *stmt, LakehouseIdentityTrack *track)
 			}
 			else
 			{
+				/*
+				 * a move to the table's own schema is core's no-op: nothing
+				 * changes, and the bookkeeping's stale-destination delete
+				 * would aim at the record's own name. (A rename to the
+				 * table's own name core refuses.)
+				 */
+				if (newschema == NULL ||
+					strcmp(track->schema, newschema) == 0)
+				{
+					lakehouse_ddl_close(rel);
+					return;
+				}
 				track->kind = IDENTITY_TABLE_SET_SCHEMA;
 				track->to = pstrdup(newschema);
 			}
