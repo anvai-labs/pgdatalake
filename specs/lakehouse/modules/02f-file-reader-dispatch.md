@@ -15,7 +15,77 @@ Anvai Lake admits published work at three boundaries. The host authorizes the st
 | Deletion vectors | Puffin | Supported within the reader profile |
 | Table metadata | JSON | Supported |
 
-The table format version determines the manifest layout. Apache specifies Avro for v1–v3 data manifests and v2–v3 delete manifests. Its reference reader opens v1–v3 manifest lists as Avro. Our v2/v3 reader follows that convention regardless of the table's row-data encoding. The upstream v4 draft specifies Parquet root and leaf manifests. Supporting v4 would require qualifying that metadata tree separately from the Parquet row reader. [Apache manifest formats](https://iceberg.apache.org/spec/#manifests) · [Apache manifest-list reader](https://github.com/apache/iceberg/blob/apache-iceberg-1.9.2/core/src/main/java/org/apache/iceberg/ManifestLists.java#L30-L37) · [Upstream version status](https://iceberg.apache.org/spec/#format-versioning)
+The admitted table version bounds the metadata layouts a reader may encounter. A snapshot or manifest can predate the table's latest upgrade. Apache specifies Avro for v1–v3 data manifests and v2–v3 delete manifests. Its reference reader opens v1–v3 manifest lists as Avro. Our v2/v3 reader follows that convention regardless of the table's row-data encoding. The upstream v4 draft specifies Parquet root and leaf manifests. Supporting v4 would require qualifying that metadata tree separately from the Parquet row reader. [Apache manifest formats](https://iceberg.apache.org/spec/#manifests) · [Apache manifest-list reader](https://github.com/apache/iceberg/blob/apache-iceberg-1.9.2/core/src/main/java/org/apache/iceberg/ManifestLists.java#L30-L37) · [Upstream version status](https://iceberg.apache.org/spec/#format-versioning)
+
+## Versioned metadata and shared physical decoding
+
+| Iceberg generation | Snapshot metadata written by this generation | Consequences for reading Parquet row data |
+|---|---|---|
+| v2, adopted | Table metadata JSON, an Avro manifest list and Avro data/delete manifests | Use field IDs, the file's partition spec and sequence numbers. Apply applicable position and equality deletes. |
+| v3, adopted | The same Avro tree carries additional lineage and deletion-vector information. Vectors live in Puffin blobs. Earlier manifests and position deletes can survive an upgrade. | Preserve original row positions. Resolve visibility and any requested lineage fields using inherited values and physical columns. Admit logical types and capabilities per reader profile. |
+| v4, draft | A newly written Parquet root can reference Parquet leaves, data files directly, or older Avro manifests. A v4 manifest can describe files from multiple partition specs. New DV references move to the corresponding data-file entry. | The proposed metadata topology needs independent qualification. Parquet encoding by itself establishes neither delete visibility nor support for a requested Iceberg type. |
+
+Partition evolution has its own IDs. A table can change partition transforms at
+the same format version and retain files written under an earlier spec. Bind
+a predicate using the spec that produced each partition tuple. A surviving
+row group still needs field-ID projection, type reconciliation and the exact
+host residual. A physical file position used by a position delete identifies
+a different concept from a v3 logical row ID that may survive rewrites.
+[Format versioning](https://iceberg.apache.org/spec/#format-versioning) ·
+[Partition evolution](https://iceberg.apache.org/spec/#partition-evolution) ·
+[Manifest formats](https://iceberg.apache.org/spec/#manifests) ·
+[Row lineage](https://iceberg.apache.org/spec/#row-lineage) ·
+[Delete formats](https://iceberg.apache.org/spec/#delete-formats)
+
+**Implemented boundary.** Rust resolves the table version during metadata
+admission. `scan::plan_snapshot` creates a `ManifestReadProfile` for that
+version and the admitted access mode. One Avro decoder serves v2/v3 lists
+and manifests. It checks an explicit writer version when opening each
+container and uses the embedded writer schema and enclosing list entry to
+interpret its records. A v3 table can consume a qualified v2 manifest. An
+unknown explicit version, or an explicit v3 writer tag under a v2 table, fails before
+entries are acted on. Historical files with an absent tag retain the existing
+schema checks and scoped fallback rules. An absent tag does not grant a new
+capability. The partitioned v3 SQL fixture pairs a v2-schema Avro data manifest
+with a v3 delete manifest and a Puffin vector, while the list uses v3.
+The physical reader still dispatches from the admitted entry's
+role and declared row format.
+
+**Performance contract.** Version selection consumes bytes already fetched
+for the metadata object. Keep version dispatch out of row and batch loops.
+Plan partition and file exclusion first, then footer exclusion and bounded
+reads of surviving columns. If decoded metadata is cached, scope reuse by
+authority, immutable object identity and interpretation context. Inherited
+snapshot/sequence/lineage values must be bound to the declaring parent.
+Report metadata fetches, bytes and decode time separately from fact-file I/O
+when qualifying a new implementation. Compare cold and warm reads at the
+same pin, including a broad predicate where pruning saves nothing.
+
+**Real upgrade control (Trino 484, stock PG19).** Trino created a v2 Parquet
+table, appended rows, upgraded it to v3 and appended again under partition
+spec 0. The upgraded snapshot used both v2 and v3 data manifests. The original
+Parquet object survived. For `WHERE grp = 20 ORDER BY id`, both readers
+returned ID `[2]` at the old pin and `[2, 3]` at the upgraded pin. Trino then
+evolved the table to identity partition spec 1 and appended two files with
+`grp=value` directory components. Both existing Parquet objects retained spec 0. V3
+manifests tracked all four files at the evolved pin. Trino returned `[2, 3, 5]`. The scoped PostgreSQL reader returned SQLSTATE
+`42501` during object admission. Its canonical S3 key profile excludes the
+equals sign. This layout needs a separate [scoped storage qualification](01-catalog-storage.md#bounded-observation-for-enrolled-reads).
+The transient table was removed after comparing all three pins.
+
+**Next implementation gates.** Keep the normalized scan task in the kernel.
+Qualify mixed-generation pins across partition evolution and deletes with
+an independent Iceberg reader. A future v4 tree reader must handle legacy
+children, direct root data entries, file-specific partition specs and path
+resolution under the authorized root before it can hand any task to the
+existing Parquet reader. Add capability-specific fixtures for lineage,
+encryption, logical types and delete rules as each is exposed. PostgreSQL
+owns SQL permissions, MVCC/managed overlays and optimizer decisions. Embedded
+Python and ProximaDB supply their own admission, visibility and budgets and
+can consume the same published Arrow stream. Each host needs its own parity
+receipt. [Catalog admission](01-catalog-storage.md) ·
+[Published host contract](02d-embedded-published-reader.md) ·
+[Range delivery](02c-parquet-range-delivery.md)
 
 ## Iceberg row-file interoperability
 
