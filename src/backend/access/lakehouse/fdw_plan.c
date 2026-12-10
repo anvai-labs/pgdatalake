@@ -946,7 +946,7 @@ append_json_string(StringInfo buf, const char *s)
  * must not call user-defined output functions.
  */
 static char *
-TranslateQual(Expr *expr, TupleDesc tupdesc)
+TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 {
 	OpExpr	   *op;
 	Var		   *var = NULL;
@@ -1021,6 +1021,13 @@ TranslateQual(Expr *expr, TupleDesc tupdesc)
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, var->varattno - 1);
 
 		if (attr->attisdropped)
+			return NULL;
+		if (bound_relid != 0 &&
+			(var->varlevelsup != 0 || (Index) var->varno != bound_relid ||
+			 var->vartype != attr->atttypid ||
+			 (var->vartype != INT4OID && var->vartype != INT8OID) ||
+			 (con->consttype != INT2OID && con->consttype != INT4OID && con->consttype != INT8OID) ||
+			 !lakehouse_safe_reader_predicate((Node *) op)))
 			return NULL;
 		attname = pstrdup(NameStr(attr->attname));
 	}
@@ -1103,6 +1110,9 @@ TranslateQual(Expr *expr, TupleDesc tupdesc)
 
 		initStringInfo(&buf);
 		append_json_string(&buf, attname);
+		if (bound_relid != 0)
+			return psprintf("{\"op\":\"%s\",\"field\":%s,\"type\":\"%s\",\"value\":%s}",
+							json_op, buf.data, var->vartype == INT8OID ? "long" : "int", value_buf);
 		return psprintf("{\"op\":\"%s\",\"field\":%s,\"value\":%s}",
 						json_op, buf.data, value_buf);
 	}
@@ -1153,7 +1163,7 @@ lakehouse_projection_attrs(Bitmapset *used_attrs)
  * CustomScan pushdown (spec 22 Slice 4).
  */
 char *
-lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses)
+lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index bound_relid)
 {
 	StringInfoData pred;
 	bool		first_pred = true;
@@ -1163,7 +1173,7 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses)
 	foreach(lc, scan_clauses)
 	{
 		Expr	   *expr = (Expr *) lfirst(lc);
-		char	   *clause = TranslateQual(expr, tupdesc);
+		char	   *clause = TranslateQual(expr, tupdesc, bound_relid);
 
 		if (clause != NULL)
 		{
@@ -1234,7 +1244,7 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
 	bms_free(used_attrs);
 
-	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses);
+	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, 0);
 	pfree(tupdesc);
 
 	/*

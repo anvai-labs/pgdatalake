@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::catalog::metadata::{FormatVersion, TableMetadata};
+use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, TableMetadata};
+use crate::scan::{predicate_from_json, ScanPredicate};
 
 mod ancestry;
 pub(crate) mod pending;
@@ -62,6 +63,39 @@ impl ManagedV3PartitionLayout {
         }
         specs.contains(&enrolled).then_some(Self::IdentityHistory)
     }
+}
+
+/// Bind a host's integer range hint to the certified schema. A missing field,
+/// type mismatch or unknown encoding falls back to the full published scan.
+/// Only file and row-group coverage may change. The host evaluates the SQL qual.
+pub(crate) fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
+    let json: serde_json::Value = serde_json::from_str(hint).ok()?;
+    let clauses = json.get("and")?.as_array()?;
+    if clauses.is_empty() {
+        return None;
+    }
+    let fields: BTreeMap<_, _> = schema
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), &f.r#type))
+        .collect();
+    let mut predicates = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let field = fields.get(clause.get("field")?.as_str()?)?;
+        if clause.get("and").is_some()
+            || clause.get("value")?.as_i64().is_none()
+            || !matches!(
+                (clause.get("type")?.as_str()?, field),
+                ("int", IcebergType::Int) | ("long", IcebergType::Long)
+            )
+        {
+            return None;
+        }
+        predicates.push(predicate_from_json(clause).ok()?);
+    }
+    Some(ScanPredicate::PruningOnly(Box::new(ScanPredicate::And(
+        predicates,
+    ))))
 }
 
 /// The enrolled remote ref and local capture lineage. A lineage spans

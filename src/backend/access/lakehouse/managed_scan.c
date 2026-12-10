@@ -73,6 +73,7 @@ typedef struct LakehouseManagedScanState
 	List	   *projection_attrs;
 	TableScanDesc scan;
 	bool		explain_only;
+	bool		cut_candidate;
 
 	/* parallel execution (spec 22 follow-up Slice 2) */
 	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
@@ -99,7 +100,8 @@ static CustomPath *lakehouse_managed_make_path(RelOptInfo *rel,
 											   Cost startup_cost,
 											   Cost total_cost,
 											   char *pred_json,
-											   List *projection_attrs);
+											   List *projection_attrs,
+											   bool cut_candidate);
 static void lakehouse_managed_confine_parallel(RelOptInfo *rel);
 static Size lakehouse_managed_estimate_dsm(CustomScanState *node,
 										   ParallelContext *pcxt);
@@ -164,6 +166,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	Cost		total_cost;
 	bool		narrows;
 	bool		parallel_ok;
+	bool		bound;
 
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
@@ -240,13 +243,11 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 		return;
 	}
 
-	/*
-	 * Capture-bound tables plan through install_managed_cut ->
-	 * pg_datalake_managed_read_plan_exact, which takes no pruning predicate,
-	 * so a pushed predicate would be ignored while EXPLAIN advertised it.
-	 * Decline the CustomScan for them (plain SeqScan keeps the bound cut).
-	 */
-	if (lakehouse_rel_is_capture_bound(rte->relid))
+	/* Bound paths can carry an integer candidate to the certified pin. */
+	bound = lakehouse_rel_is_capture_bound(rte->relid);
+	if (bound && (!lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
+				  root->parse->hasModifyingCTE || root->qual_security_level != 0 ||
+				  contain_volatile_functions((Node *) scan_clauses)))
 	{
 		bms_free(used_attrs);
 		list_free(scan_clauses);
@@ -257,13 +258,10 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	tupdesc = RelationGetDescr(pgrel);
 
 	/*
-	 * Staged-mode tables install their scan session on demand at the first
-	 * row (published base + unpublished delta, #149), so at plan time there
-	 * is no session to carry a pushed predicate and the EXPLAIN line would be
-	 * false. Keep them on the plain SeqScan; pushdown for the installed base
-	 * is a separate optimisation.
+	 * Only an enrolled table can transfer the candidate during cut selection.
+	 * The ordinary staged base-plus-delta scan still needs full coverage.
 	 */
-	if (lakehouse_rel_is_staged_write_mode(pgrel))
+	if (!bound && lakehouse_rel_is_staged_write_mode(pgrel))
 	{
 		table_close(pgrel, NoLock);
 		bms_free(used_attrs);
@@ -277,8 +275,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 			n_visible++;
 	}
 
-	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses);
-	projection_attrs = lakehouse_projection_attrs(used_attrs);
+	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, bound ? rti : 0);
+	projection_attrs = bound ? NIL : lakehouse_projection_attrs(used_attrs);
 	bms_free(used_attrs);
 	table_close(pgrel, NoLock);
 
@@ -293,7 +291,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	narrows = pred_json != NULL ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
-	parallel_ok = rel->consider_parallel && !root->parse->hasModifyingCTE;
+	parallel_ok = !bound && rel->consider_parallel && !root->parse->hasModifyingCTE;
 	if (!narrows && !parallel_ok)
 	{
 		list_free(scan_clauses);
@@ -317,7 +315,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	{
 		CustomPath *ppath = lakehouse_managed_make_path(rel, startup_cost,
 														total_cost, pred_json,
-														projection_attrs);
+														projection_attrs, false);
 
 		ppath->path.parallel_aware = true;
 		ppath->path.parallel_safe = true;
@@ -343,7 +341,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	if (narrows)
 	{
 		cpath = lakehouse_managed_make_path(rel, startup_cost, total_cost,
-											pred_json, projection_attrs);
+											pred_json, projection_attrs, bound);
 		add_path(rel, &cpath->path);
 	}
 
@@ -357,7 +355,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
  */
 static CustomPath *
 lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
-							char *pred_json, List *projection_attrs)
+							char *pred_json, List *projection_attrs, bool cut_candidate)
 {
 	CustomPath *cpath = makeNode(CustomPath);
 
@@ -374,8 +372,8 @@ lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
 	cpath->path.total_cost = total_cost;
 	cpath->flags = 0;
 	cpath->custom_paths = NIL;
-	cpath->custom_private = list_make2(makeString(pred_json ? pred_json : ""),
-									   projection_attrs);
+	cpath->custom_private = list_make3(makeString(pred_json ? pred_json : ""),
+									   projection_attrs, makeBoolean(cut_candidate));
 	cpath->methods = &lakehouse_managed_path_methods;
 	return cpath;
 }
@@ -465,6 +463,7 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 
 	state->pred_json = strVal(linitial(cscan->custom_private));
 	state->projection_attrs = (List *) lsecond(cscan->custom_private);
+	state->cut_candidate = boolVal(lthird(cscan->custom_private));
 	state->scan = NULL;
 	state->explain_only = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
 	state->shared = NULL;
@@ -490,7 +489,7 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 														  node->ss.ss_currentRelation,
 														  estate->es_snapshot,
 														  state->pred_json,
-														  state->projection_attrs);
+														  state->projection_attrs, state->cut_candidate);
 		state->plan_json = lakehouse_managed_export_plan(state);
 	}
 }
@@ -532,7 +531,7 @@ lakehouse_managed_scan_next(ScanState *node)
 														  node->ss_currentRelation,
 														  node->ps.state->es_snapshot,
 														  state->pred_json,
-														  state->projection_attrs);
+														  state->projection_attrs, state->cut_candidate);
 	}
 
 	if (!table_scan_getnextslot(state->scan, ForwardScanDirection, slot))
@@ -590,14 +589,20 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 	uint64		files_pruned = 0;
 
 	if (state->pred_json != NULL && state->pred_json[0] != '\0')
-		ExplainPropertyText("Lakehouse Pushdown", state->pred_json, es);
+		ExplainPropertyText(state->cut_candidate
+							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",
+							state->pred_json, es);
 	if (state->projection_attrs != NIL)
 		ExplainPropertyInteger("Lakehouse Projected Columns", NULL,
 							   list_length(state->projection_attrs), es);
 	if (es->analyze && state->scan != NULL)
 	{
-		lakehouse_managed_scan_explain_stats(state->scan, &tasks,
-											 &files_examined, &files_pruned);
+		bool		applied;
+
+		applied = lakehouse_managed_scan_explain_stats(state->scan, &tasks,
+													   &files_examined, &files_pruned);
+		if (state->cut_candidate)
+			ExplainPropertyBool("Lakehouse Cut Pruning Applied", applied, es);
 		ExplainPropertyInteger("Lakehouse Scan Tasks", NULL, (int64) tasks, es);
 		ExplainPropertyInteger("Lakehouse Files Examined", NULL,
 							   (int64) files_examined, es);

@@ -225,8 +225,8 @@ extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,
-														 List *projection_attrs);
-extern void lakehouse_managed_scan_explain_stats(TableScanDesc scan,
+														 List *projection_attrs, bool cut_candidate);
+extern bool lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 												 uint64 *tasks_out,
 												 uint64 *files_examined_out,
 												 uint64 *files_pruned_out);

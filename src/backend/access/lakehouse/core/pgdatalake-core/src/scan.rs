@@ -267,6 +267,8 @@ fn partition_matches(
     partition: &serde_json::Value,
     pred: &ScanPredicate,
 ) -> bool {
+    use crate::catalog::metadata::IcebergType;
+
     let Some(obj) = partition.as_object() else {
         return true; // unparseable partition: keep the file
     };
@@ -283,19 +285,24 @@ fn partition_matches(
             };
             // Float literals have no admitted rounding or comparison contract.
             if pf.transform != "identity"
-                || matches!(
-                    sf.r#type,
-                    crate::catalog::metadata::IcebergType::Float
-                        | crate::catalog::metadata::IcebergType::Double
-                )
+                || matches!(sf.r#type, IcebergType::Float | IcebergType::Double)
                 || value.as_number().is_some_and(|number| !number.is_i64())
             {
                 return true;
             }
-            match obj.get(&pf.name) {
-                Some(v) => v == value,
-                None => true, // null partition value: keep
+            let Some(member) = obj.get(&pf.name) else {
+                return true;
+            };
+            if matches!(sf.r#type, IcebergType::Int | IcebergType::Long) {
+                // The Avro field ID proves identity, but its payload must also
+                // represent a value of the enrolled integer type.
+                let (Some(actual), Some(expected)) = (member.as_i64(), value.as_i64()) else {
+                    return true;
+                };
+                return (sf.r#type == IcebergType::Int && i32::try_from(actual).is_err())
+                    || actual == expected;
             }
+            member == value
         }
         ScanPredicate::PruningOnly(inner) => partition_matches(spec, schema, partition, inner),
         ScanPredicate::And(preds) => preds
@@ -3016,6 +3023,33 @@ mod tests {
             matches!(err, StorageError::Decode(ref m) if m.contains("current schema")),
             "missing schema with predicate must be a loud decode error: {err}"
         );
+    }
+
+    #[test]
+    fn integer_identity_keeps_incomparable_partition_values() {
+        use crate::catalog::metadata::{PartitionSpec, Schema};
+        use serde_json::json;
+        let spec: PartitionSpec = serde_json::from_value(json!({"spec-id": 1, "fields": [
+            {"source-id": 1, "field-id": 1000, "name": "key", "transform": "identity"}
+        ]}))
+        .unwrap();
+        let pred = ScanPredicate::Eq {
+            field: "key".into(),
+            value: json!(25),
+        };
+        for ty in ["int", "long"] {
+            let schema: Schema = serde_json::from_value(json!({"type": "struct", "schema-id": 0,
+                "fields": [{"id": 1, "name": "key", "type": ty, "required": false}]
+            }))
+            .unwrap();
+            let keep = |member| partition_matches(&spec, &schema, &json!({"key": member}), &pred);
+            for unknown in [json!("25"), json!(25.0), json!(null), json!(u64::MAX)] {
+                assert!(keep(unknown));
+            }
+            assert!(keep(json!(25)));
+            assert!(!keep(json!(26)));
+            assert_eq!(keep(json!(i64::MAX)), ty == "int");
+        }
     }
 
     /// 13-review #4: identity-partition matching must prove the spec

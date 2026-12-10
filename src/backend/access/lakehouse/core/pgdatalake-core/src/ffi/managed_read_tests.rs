@@ -488,16 +488,22 @@ fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
                 assert_eq!(count, 0);
             }
         }
+        // Single unpartitioned enrollments need every task for tombstone lookup.
+        let hint = c"{\"and\":[{\"op\":\"eq\",\"field\":\"id\",\"type\":\"long\",\"value\":42}]}";
+        let mut applied = true;
         let session = unsafe {
-            pg_datalake_managed_read_plan_exact(
+            pg_datalake_managed_read_plan_exact_filtered(
                 &raw mut owner,
                 ANCHOR,
+                hint.as_ptr(),
+                &raw mut applied,
                 &raw mut status,
                 std::ptr::null_mut(),
                 0,
             )
         };
         assert!(owner.is_null());
+        assert!(!applied);
         if plan_selected {
             assert_eq!(status, PgDatalakeReadStatus::ReadOk);
             assert_eq!(
