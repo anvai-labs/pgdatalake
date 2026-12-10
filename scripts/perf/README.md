@@ -225,10 +225,16 @@ ranges of a scan that runs more than once. The face on which the scans of
 one statement share one walk is the reader-reuse smoke's unbound one
 (`src/test/lakehouse/fixtures/reader-reuse-smoke.py`).
 
-**Where it runs.** No run of this pair has been taken on a qualification
-rig: the tooling has run only against the reader-reuse smoke's loopback
-origin (emulator or fixture for the counters, local runtime for the rows;
-not a receipt). The run is to be taken on the named SF1 and SF10 profiles.
+**Where it runs.** The tooling's first runs were against the reader-reuse
+smoke's loopback origin (emulator or fixture for the counters, local runtime
+for the rows; not a receipt). On 2026-12-10 the pair ran on the LAN rig's
+SF10 and SF1 data, with the server on a WSL2 workstation and the three tables
+attached as bound tables at exact snapshots:
+[SF10 receipt](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-sf10.json),
+[SF1 receipt](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-sf1.json)
+and the [host record](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-host.json).
+That run carries the profile id `wsl2-dev`; a run on the `dataserver3`
+profile remains to be taken.
 Evidence follows RULES §10: against the fixture containers the counters and
 the latency are emulator or fixture class and the rows local runtime; on a
 local server, local runtime; only a run against a provider's own deployment

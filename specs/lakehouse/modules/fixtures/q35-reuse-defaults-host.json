@@ -1,0 +1,353 @@
+{
+  "record": "Server hardware and deployment record of two q35 reuse-defaults pair receipts (spec 19 section 6.4)",
+  "date_utc": "2026-12-10",
+  "profile_id": "wsl2-dev",
+  "profile_note": "The id names the WSL2 workstation class of spec 19 section 6.4. This host's observed hardware differs from that row's summary (laptop-class, few cores, 16-32Gi); the observations below are the record.",
+  "pair_receipts": {
+    "sf10": {
+      "file": "q35-reuse-defaults-sf10.json",
+      "sha256": "01241e35493222d11fd09e1fe2ac9d7d721e256f6f2c70f7841c855a61adb434",
+      "status": "PASS",
+      "started_utc": "2026-12-10T20:32:58Z",
+      "finished_utc": "2026-12-10T20:41:11Z",
+      "result_sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+      "plans_identical": true,
+      "head_predicate": "PASS",
+      "attempts_checked": {
+        "off": 6,
+        "defaults": 6
+      }
+    },
+    "sf1": {
+      "file": "q35-reuse-defaults-sf1.json",
+      "sha256": "afeaf4862c15b2876af6303046e5b0c4e8b27f2be3426bfa4f6c565a95e51e56",
+      "status": "PASS",
+      "started_utc": "2026-12-10T20:31:36Z",
+      "finished_utc": "2026-12-10T20:32:36Z",
+      "result_sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+      "plans_identical": true,
+      "head_predicate": "PASS",
+      "attempts_checked": {
+        "off": 6,
+        "defaults": 6
+      }
+    }
+  },
+  "artifact_under_test": {
+    "source_sha": "9bcd26425d08a29de9732c76569920d196a92aeb",
+    "package_sha256": "2d2c97102d4dd56dbbeb66774e7a5ffa7da0322b626baaf4b25d6d1bd47f3fca",
+    "package": "lakehouse.so of the build's install tree",
+    "buildtype": "release",
+    "optimization": "3",
+    "cc": "gcc 14.2.0",
+    "postgres": "PostgreSQL 20devel",
+    "lakehouse": "pgdatalake-core 0.1.0 (M0)",
+    "extension_version": "1.38",
+    "llvm_jit": "disabled"
+  },
+  "server_host": {
+    "kernel": "6.18.33.2-microsoft-standard-WSL2",
+    "os": "Ubuntu 24.04.4 LTS",
+    "wsl": "WSL2",
+    "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor",
+    "cpus_allowed": 16,
+    "mem_total_kib": 131905072,
+    "storage_class": "sda..sde Virtual Disk, ROTA 1 (as WSL2 reports its virtual disks; the physical device class is not visible from inside WSL2)"
+  },
+  "server_settings": {
+    "shared_preload_libraries": "lakehouse",
+    "listen": "unix socket only",
+    "shared_buffers": "128MB",
+    "work_mem": "4MB",
+    "jit": "off",
+    "max_parallel_workers_per_gather": "2 on the server; the runner pins 0 in both arms",
+    "lakehouse.stats_source": "recorded (the default)",
+    "analyze": "the three attachments of each profile were ANALYZEd by the benchmark role before the run",
+    "other_settings": "the server's defaults, recorded in each receipt under observed_settings"
+  },
+  "topology": {
+    "postgresql": "this WSL2 host, unix socket",
+    "catalog": "Lakekeeper on ds3 over the LAN, warehouse 'smoke'",
+    "object_store": "Garage on ds3 over the LAN, bucket 'warehouse'",
+    "route": "loopback TCP forwarders on the server host, 127.0.0.1:18181 to ds3:8181 for the catalog and 127.0.0.1:19000 to ds3:19000 for S3, because the bound read profile accepts cleartext only on https or a numeric loopback host (read_binding.rs, checked_endpoint). The bytes still cross the LAN in cleartext, as the rig's unbound server sends them. The object-store credentials are the rig's own; they are in no record.",
+    "ds3_hardware": "not observed from the server host in this run; spec 19 section 6.4 lists dataserver3 as 32c Xeon E5-2630L v3, 30Gi, 4x419G rotational RAID"
+  },
+  "dataset": {
+    "sf10": {
+      "namespace": "tpcds",
+      "tables": {
+        "catalog_sales": {
+          "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+          "snapshot_id": "1016580327535227548",
+          "data_files": 55,
+          "records": 14401261,
+          "reference_extract": {
+            "rows": 14401261,
+            "parquet_sha256": "0d5f46ad024d45d8d6f3ab6a8e4259502c78124125c292221252dfb98db4d2e2",
+            "parquet_bytes": 94708056,
+            "fields": [
+              [
+                "cs_sold_date_sk",
+                "int64"
+              ],
+              [
+                "cs_item_sk",
+                "int64"
+              ],
+              [
+                "cs_ext_discount_amt",
+                "decimal128(7, 2)"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "date_dim": {
+          "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+          "snapshot_id": "4331476042592330844",
+          "data_files": 1,
+          "records": 73049,
+          "reference_extract": {
+            "rows": 73049,
+            "parquet_sha256": "07a501f5af62e5716498faa9fb8578d152fb8793798ee93f7226bab33162af90",
+            "parquet_bytes": 1168507,
+            "fields": [
+              [
+                "d_date_sk",
+                "int64"
+              ],
+              [
+                "d_date",
+                "date32[day]"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "item": {
+          "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+          "snapshot_id": "3689458578731196815",
+          "data_files": 1,
+          "records": 102000,
+          "reference_extract": {
+            "rows": 102000,
+            "parquet_sha256": "59df857eb2f98aaaf9751d58f6dd6b1434b25def29ec4f1b30ddae58d3834b9e",
+            "parquet_bytes": 2375963,
+            "fields": [
+              [
+                "i_item_sk",
+                "int64"
+              ],
+              [
+                "i_item_id",
+                "string"
+              ],
+              [
+                "i_manufact_id",
+                "int64"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        }
+      }
+    },
+    "sf1": {
+      "namespace": "tpcds_sf1",
+      "tables": {
+        "catalog_sales": {
+          "uuid": "01a20b45-567b-72a1-b3c2-40cac1b22dc5",
+          "snapshot_id": "6059338192992041751",
+          "data_files": 6,
+          "records": 1441548,
+          "reference_extract": {
+            "rows": 1441548,
+            "parquet_sha256": "d6bfe2861e4a12bcf4cba420a28240b05902fa9a88ccb62f5e789742c7e4afc5",
+            "parquet_bytes": 8744993,
+            "fields": [
+              [
+                "cs_sold_date_sk",
+                "int64"
+              ],
+              [
+                "cs_item_sk",
+                "int64"
+              ],
+              [
+                "cs_ext_discount_amt",
+                "decimal128(7, 2)"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "date_dim": {
+          "uuid": "01a20b45-60c0-7247-9613-d66f4cfc22fd",
+          "snapshot_id": "242371473853207646",
+          "data_files": 1,
+          "records": 73049,
+          "reference_extract": {
+            "rows": 73049,
+            "parquet_sha256": "4ebbf8492946c073cdea3ace75d69f98b76f3e6c68c01ea35e5fbe2f0a69dc26",
+            "parquet_bytes": 1168591,
+            "fields": [
+              [
+                "d_date_sk",
+                "int64"
+              ],
+              [
+                "d_date",
+                "date32[day]"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "item": {
+          "uuid": "01a20b45-61a5-74df-a8cd-b28c9e9841e2",
+          "snapshot_id": "3190359019823815426",
+          "data_files": 1,
+          "records": 18000,
+          "reference_extract": {
+            "rows": 18000,
+            "parquet_sha256": "c0e157709ccd5f607ac282b30187e702ed088d788c032051782c463f3d29d4fb",
+            "parquet_bytes": 421105,
+            "fields": [
+              [
+                "i_item_sk",
+                "int64"
+              ],
+              [
+                "i_item_id",
+                "string"
+              ],
+              [
+                "i_manufact_id",
+                "int64"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        }
+      }
+    }
+  },
+  "reference_result": {
+    "sf10": {
+      "engine": "DuckDB 1.4.4: the shipped query text run verbatim over the pinned extracts",
+      "value": "241680.96",
+      "row_count": 1,
+      "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+      "cross_check": {
+        "postgresql_heap_decorrelated": {
+          "value": "241680.96",
+          "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+          "agree": true
+        },
+        "tracked_audit": {
+          "file": "specs/lakehouse/modules/fixtures/tpcds-hotspots/result-audit/sf10-lakekeeper-q35.json",
+          "pins_equal": true,
+          "value_equal": true,
+          "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781"
+        }
+      }
+    },
+    "sf1": {
+      "engine": "DuckDB 1.4.4: the shipped query text run verbatim over the pinned extracts",
+      "value": "16752.74",
+      "row_count": 1,
+      "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+      "cross_check": {
+        "postgresql_heap_decorrelated": {
+          "value": "16752.74",
+          "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+          "agree": true
+        },
+        "tracked_fixture": {
+          "file": "specs/lakehouse/modules/fixtures/q35-duckdb-comparison.json",
+          "note": "its oracle holds the same value and digest for the SF1 pins"
+        }
+      }
+    }
+  },
+  "arms": {
+    "sf10": {
+      "off": {
+        "samples": 5,
+        "median_seconds": 35.848311787005514,
+        "min_seconds": 35.63720572300372,
+        "max_seconds": 36.82006269200065,
+        "head_gets": 113,
+        "range_gets": 2016,
+        "whole_gets": 22,
+        "range_bytes": 189276616,
+        "stream_gets": 5,
+        "whole_bytes": 200775,
+        "stream_bytes": 5924,
+        "catalog_load_table_gets": 5,
+        "read_scopes_after_attempt": 0
+      },
+      "defaults": {
+        "samples": 5,
+        "median_seconds": 33.829253741001594,
+        "min_seconds": 33.62311015200976,
+        "max_seconds": 34.462573445009184,
+        "head_gets": 0,
+        "range_gets": 2016,
+        "whole_gets": 22,
+        "range_bytes": 189276616,
+        "stream_gets": 5,
+        "whole_bytes": 200775,
+        "stream_bytes": 5924,
+        "catalog_load_table_gets": 5,
+        "read_scopes_after_attempt": 0
+      }
+    },
+    "sf1": {
+      "off": {
+        "samples": 5,
+        "median_seconds": 4.342767245005234,
+        "min_seconds": 4.229385036000167,
+        "max_seconds": 5.4038496220018715,
+        "head_gets": 15,
+        "range_gets": 248,
+        "whole_gets": 10,
+        "range_bytes": 17770273,
+        "stream_gets": 5,
+        "whole_bytes": 49388,
+        "stream_bytes": 4246,
+        "catalog_load_table_gets": 5,
+        "read_scopes_after_attempt": 0
+      },
+      "defaults": {
+        "samples": 5,
+        "median_seconds": 4.0347989949950716,
+        "min_seconds": 3.8700752049917355,
+        "max_seconds": 4.946493723997264,
+        "head_gets": 0,
+        "range_gets": 248,
+        "whole_gets": 10,
+        "range_bytes": 17770273,
+        "stream_gets": 5,
+        "whole_bytes": 49388,
+        "stream_bytes": 4246,
+        "catalog_load_table_gets": 5,
+        "read_scopes_after_attempt": 0
+      }
+    }
+  },
+  "protocol": {
+    "runner": "scripts/perf/lakehouse_perf.py --suite tpcds --qualification-set q35-reuse-defaults --samples 5, one invocation per profile",
+    "warmup": "one unrecorded attempt per arm",
+    "order": "alternates between pairs, in one backend",
+    "cache_state": "after_warmup",
+    "timeout_seconds": 1200,
+    "role": "a login role that owns the attachments and can read both ledgers",
+    "host_load": "another session on this host held its builds and tests from before the first run until the second had ended; 1-minute load average before and after the SF10 run: 2.51 and 0.91"
+  },
+  "evidence": {
+    "class": "Local runtime (RULES section 10): PostgreSQL and the extension on the named local topology, reading the LAN rig's catalog and object store",
+    "request_counts": "the server's own ledgers, lakehouse.origin_stats() and lakehouse.request_stats(), per attempt since their reset: logical operations, not a wire capture",
+    "latency": "local runtime on a LAN, medians of five attempts after a warmup on one host; not a provider claim, and not comparable with another host or another route"
+  }
+}
