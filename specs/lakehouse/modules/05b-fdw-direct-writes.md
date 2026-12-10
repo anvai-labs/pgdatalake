@@ -160,7 +160,7 @@ the amendment where it changes one.
    stock package has it, and read at every append commit on both faces and
    by the publisher; overwrites never retry inside the writer. Pinned by the
    regress `gucs` test and the fixture's conflict case, which counts the
-   attempts at 1 and 0 retries.)*
+   attempts at the default, at 1 and at 0 retries.)*
 7. **The writer's append commit asserts the table UUID and the `main` ref**,
    and the schema id only for an overwrite. The appended snapshot carries the
    schema id resolved at open, which stays a valid schema of the table
