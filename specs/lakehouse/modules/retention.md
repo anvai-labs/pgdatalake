@@ -13,7 +13,7 @@ removal is deleting.
 | `LD000` / `LD001` | Not registered in `errcodes.txt`. |
 | Absent and version-mismatch read outcomes | Absent from `PgDatalakeReadStatus`. A missing object collapses into `ReadUnavailable`. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag; a ranged read cannot, and no profile requires a version proof. |
-| What a missing object raises | Path-dependent. `0A000` from managed cut install (`managed_read_status_error`), `08000` from FDW planning (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`). |
+| What a missing object raises | Path-dependent. `0A000` from the observe and prove-pending steps of managed cut install (`managed_read_status_error`), `55000` from its exact-plan step (`tableam.c`), `08000` from FDW planning (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`). |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -79,8 +79,14 @@ recorded as an accepted risk. The object list is observability, never the
 lock key.
 
 Acquire immediately after pin selection and before the first manifest,
-manifest-list, delete, deletion-vector or data open. Whatever precedes
-selection is covered by the catalog observation proof, not by this hold.
+manifest-list, delete, deletion-vector or data open of the selected pin. One
+manifest read precedes selection: proving the pending head
+(`pg_datalake_managed_read_prove_pending`) opens a manifest to hash it, and
+that read is outside the hold. It is fail-closed — a missing or unreadable
+manifest refuses the proof and the cut raises `0A000` before any row — but it
+is not protected. Protecting it would mean locking the pending head's pin
+before proving it, which is a separate change; until then the exposure is a
+refused cut, never a wrong row.
 
 A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
@@ -116,7 +122,7 @@ contract does not require it.
 
 | Concern | Mechanism | Failure |
 |---|---|---|
-| Hold | Shared transaction advisory lock on `(table_uuid, pin)`, acquired after pin selection | A maintenance conflict refuses the removal; it never deletes under a holder |
+| Hold | Shared transaction advisory lock on `(table_uuid, pin)`, acquired after pin selection | A conflict refuses that snapshot and its objects; the rest of the removal may proceed |
 | Proof | Provider precondition on the object's version at open | `retention_unproved` when a cut that must prove versions opens an object without a proof |
 | Loss | A positive observation of absence, or a definitive refusal of the version precondition | `retention_lost`, before any further row |
 
@@ -179,8 +185,10 @@ per-pin keys.
 
 A removal for table `T` runs as one unit:
 
-1. Take `publication_key(T)` exclusively, so no path that can resurrect an
-   enumerated object commits while the removal runs.
+1. Resolve the table UUID and take `publication_key(T)` exclusively, so no
+   path that can resurrect an enumerated object commits while the removal
+   runs. The job is invoked for a table it can name, so the UUID is a job
+   input; a job that cannot resolve it stops here, before reading anything.
 2. Read the table metadata at its current pointer, once. Walk the `snapshots`
    array; for each snapshot read its manifest list; for each manifest list
    read every manifest it references. The objects are the data paths, the
@@ -198,6 +206,10 @@ A removal for table `T` runs as one unit:
 6. Delete the marked objects second, holding every key until the deletions
    are done. A crash between 5 and 6 leaves orphans, never a listed snapshot
    over missing files.
+
+The maintenance transaction that owns the keys spans steps 1–6. Step 5 is
+the catalog commit; it does not end the lock-owning transaction, and the keys
+release only after step 6.
 
 An unreadable snapshot, manifest list or manifest refuses the whole removal.
 Absence is never inferred from a failed read: a 404, a timeout and a parse
@@ -218,16 +230,24 @@ and that needs a snapshot based on something other than the current ref: the
 current ref is never expired, so its objects are always retained.
 
 `publication_key` is therefore held by every path that can name `T` and
-commit a snapshot — the bound publisher, compaction, `add_files`, migrate
-and restore — whether or not that path can resurrect an object. A uniform
-obligation is auditable; a per-path argument is not. Its source is the
-table's `table-uuid`: maintenance reads it in step 2, the bound publisher
-carries it in its proposal, and a catalog-facing path resolves it from the
-table it commits to. The legacy staged publisher and the FDW direct writer
-cannot name `T` — their write sessions are opened from relation options and
-expose no table UUID — and they commit from the current ref, so they cannot
-resurrect a removable object. They take no publication key and are safe by
-that argument, not by a lock.
+commit a snapshot: the bound publisher, compaction, `add_files`, migrate and
+restore. The timing is what matters. A path that can reference an object
+outside the current ref takes the key before it reads the objects it will
+reference, and re-reads the metadata after it acquires the key, because a
+removal may have committed while it waited. The bound publisher commits from
+the current ref and asserts it (`session.rs`), so its references are new or
+retained; it takes the key before its POST and needs no earlier read. Its
+source is the table's `table-uuid`: maintenance resolves it in step 1, the
+bound publisher carries it in its proposal, and a catalog-facing path
+resolves it from the table it commits to.
+
+The legacy staged publisher and the FDW direct writer commit from the current
+ref, and their write sessions assert it at commit (`session.rs`,
+`AssertRefSnapshotId`). That is what keeps them from resurrecting a removable
+object, and it is the argument the contract rests on. Their C side has no
+table UUID to hash — the session resolves one internally and does not export
+it — so they take no publication key; that is a consequence, not the reason
+they are safe.
 
 The bound publisher's key lives in the dispatch worker. Its catalog POST runs
 outside any transaction (`managed_send.c` asserts `!IsTransactionState()`),
@@ -261,11 +281,13 @@ listed snapshot references it then.
 Expire the cut's own pin while its transaction is open. The removal must
 refuse that snapshot and leave its objects in place.
 
-**Regression guard, already green.** Fill a `WITH HOLD` cursor, let its
-transaction commit, then expire its pin and fetch to the end. Rows come from
-the tuplestore, no object is opened, and no error is raised.
-`PersistHoldablePortal` already fills the tuplestore at commit, so this case
-guards the lifecycle; it is not red today.
+**Unqualified.** Fill a `WITH HOLD` cursor, let its transaction commit, then
+expire its pin and fetch to the end. Rows come from the tuplestore, no object
+is opened, and no error is raised. The mechanism is sound —
+`PersistHoldablePortal` fills the tuplestore before the transaction releases
+its locks — but no test in the tree covers a `WITH HOLD` cursor over a managed
+cut. This case is the test to add when the hold lands; it is not evidence
+today.
 
 Hold the publication key and start a removal that would delete an object
 referenced by a snapshot it is expiring and also by the snapshot a compaction
