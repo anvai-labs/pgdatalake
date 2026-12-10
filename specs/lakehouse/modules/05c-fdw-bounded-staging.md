@@ -183,10 +183,10 @@ tables; any change to what a `COMMIT` asserts or to the commit bound.
 ## 6. Supersession record
 
 *Executed 2026-12-10 (#239):* 05b §8's last bullet is struck with its landed
-note, B1–B7 and B9–B11 sit in module 05's boundary-contract table next to F1–F11 with
-(B8 is the mutation list, recorded in #239's body)
-F2's parenthetical amended by a dated note, and spec 07 §2's commit
-protocol names the GUC.
+note, B1–B7 and B9–B11 (B8 is the mutation list, recorded in #239's body)
+sit in module 05's boundary-contract table next to F1–F11 with F2's
+parenthetical amended by a dated note, and spec 07 §2's commit protocol
+names the GUC.
 
 ## 7. Where the implementation departs from the design
 
