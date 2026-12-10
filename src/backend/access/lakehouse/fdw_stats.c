@@ -1,0 +1,1349 @@
+/*---------------------------------------------------------------------------
+ * Dynamic planner statistics for lakehouse foreign tables (spec 19 §6.5,
+ * stats tiering): the snapshot's own manifest metrics as the planner's
+ * statistics, read while planning.
+ *
+ * lakehouse.stats_source selects where planner statistics come from:
+ *
+ *   recorded (default)  pg_statistic, as ANALYZE wrote it. Planning makes no
+ *                       request to the table's origin.
+ *
+ *   dynamic             The snapshot's manifest metrics supply the row count,
+ *                       the null fraction, the minimum and maximum, and the
+ *                       distinct count where the bounds bound it tightly
+ *                       (dense integer and date columns). What they cannot
+ *                       supply — the distinct count of every other type, most
+ *                       common values, the shape of the distribution — comes
+ *                       from recorded statistics when they exist, otherwise
+ *                       from core's defaults. For what it supplies it is never
+ *                       stale: it is the metadata of the snapshot being planned.
+ *
+ * The statistics are a PLANNING INPUT ONLY (spec 19 §6.1 doctrine): they
+ * change estimates, never rows.
+ *
+ * Cost and lifecycle: one scan session per table per planning cycle, opened
+ * the way lakehouse_GetForeignRelSize's metadata mode opens one, copied into
+ * a memory context that dies when planning ends, and freed at once. The
+ * planner hook wraps the cycle so that a planning error cannot leak it.
+ *
+ * Failure contract: fail open. A table whose metadata cannot be read (origin
+ * unreachable, object gone, no user mapping) plans exactly as it does under
+ * `recorded`. Only those two error classes are swallowed; anything else, a
+ * cancel in particular, is rethrown.
+ *
+ * Security: the statistics are released under core's own rule for
+ * pg_statistic — vardata->acl_ok says whether the user may read every row of
+ * the column — and the fetch runs with the calling user's options, exactly as
+ * the scan will.
+ *---------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include <math.h>
+
+#include "access/htup_details.h"
+#include "access/table.h"
+#include "catalog/pg_statistic.h"
+#include "catalog/pg_type.h"
+#include "fmgr.h"
+#include "foreign/fdwapi.h"
+#include "foreign/foreign.h"
+#include "funcapi.h"
+#include "miscadmin.h"
+#include "nodes/pathnodes.h"
+#include "nodes/plannodes.h"
+#include "optimizer/planner.h"
+#include "parser/parsetree.h"
+#include "utils/acl.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/date.h"
+#include "utils/fmgroids.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/numeric.h"
+#include "utils/rel.h"
+#include "utils/selfuncs.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
+#include "utils/typcache.h"
+
+#include "lakehouse_fdw.h"
+
+/* Points in a histogram synthesized between the bounds (ANALYZE's default). */
+#define STATS_HISTOGRAM_POINTS 101
+/* 39 digits, a sign and the decimal point. */
+#define DECIMAL_TEXT_MAX 48
+
+typedef enum LakehouseStatsSource
+{
+	LAKEHOUSE_STATS_RECORDED = 0,
+	LAKEHOUSE_STATS_DYNAMIC = 1
+} LakehouseStatsSource;
+
+static int	lakehouse_stats_source = LAKEHOUSE_STATS_RECORDED;
+
+/*
+ * Wide integer arithmetic for bounds: Iceberg decimals reach 38 digits, which
+ * needs 128 bits. Where the compiler has none, a bound beyond int64 is simply
+ * not supplied.
+ */
+#ifdef HAVE_INT128
+typedef int128 StatInt;
+typedef uint128 StatUint;
+#else
+typedef int64 StatInt;
+typedef uint64 StatUint;
+#endif
+
+/*
+ * A decoded bound: an exact integer (most types, decimals unscaled) or a
+ * double, with the datum of the attribute's type it converts to.
+ */
+typedef struct StatBound
+{
+	bool		is_int;
+	StatInt		int_value;
+	double		float_value;
+	Datum		datum;
+} StatBound;
+
+/*
+ * One attribute's manifest statistics, copied out of the scan session. A
+ * field is matched to an attribute by exact name; `matched` says a field of
+ * that name reported metrics.
+ */
+typedef struct LakehouseAttrStats
+{
+	PgDatalakeColumnStats stat;
+	bool		matched;
+	/* The statistics tuple handed to the planner, built once per cycle. */
+	HeapTuple	tuple;
+	bool		tuple_built;
+	bool		tuple_ok;
+} LakehouseAttrStats;
+
+/* One table's statistics, held for one planning cycle. */
+typedef struct LakehouseRelStats
+{
+	Oid			relid;
+	char	   *selector;		/* NULL: the current snapshot */
+	bool		available;		/* the snapshot's metadata was read */
+	int64		rows;			/* the data files' record count */
+	int64		snapshot_id;
+	int			natts;
+	LakehouseAttrStats *attrs;	/* by attribute index */
+} LakehouseRelStats;
+
+static MemoryContext lakehouse_stats_ctx = NULL;
+static List *lakehouse_stats_memo = NIL;
+static List *lakehouse_stats_ours = NIL;	/* foreign tables confirmed ours */
+static int	lakehouse_stats_depth = 0;	/* nested planning cycles */
+static planner_hook_type prev_stats_planner_hook = NULL;
+static get_relation_stats_hook_type prev_stats_hook = NULL;
+static bool stats_provider_installed = false;
+
+void		lakehouse_stats_provider_init(void);
+bool		lakehouse_stats_dynamic(void);
+bool		lakehouse_stats_rel_rows(Oid relid, const char *selector,
+									 int64 *rows_out);
+
+static bool lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte,
+								 AttrNumber attnum, VariableStatData *vardata);
+static PlannedStmt *lakehouse_stats_planner(Query *parse,
+											const char *query_string,
+											int cursorOptions,
+											ParamListInfo boundParams,
+											ExplainState *es);
+static LakehouseRelStats *lakehouse_stats_get(Oid relid,
+											  const char *selector);
+static HeapTuple stats_form_tuple(Oid relid, AttrNumber attnum,
+								  Form_pg_attribute attr,
+								  const PgDatalakeColumnStats *c,
+								  HeapTuple recorded);
+
+bool
+lakehouse_stats_dynamic(void)
+{
+	return lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC &&
+		lakehouse_stats_ctx != NULL;
+}
+
+/*
+ * The selector of the snapshot the scan of this RTE reads: the fork's
+ * RangeTblEntry field. The stock package reads the table's own option.
+ */
+static const char *
+stats_rte_selector(RangeTblEntry *rte)
+{
+#ifndef LAKEHOUSE_STOCK_FDW
+	return rte->lakehouse_snapshot;
+#else
+	return NULL;
+#endif
+}
+
+/* ---------------------------------------------------------------------
+ * Decoding bounds
+ * ---------------------------------------------------------------------
+ */
+
+static bool
+stat_int_value(const PgDatalakeStatVal *v, StatInt * out)
+{
+	if (v->kind != 1)
+		return false;
+#ifdef HAVE_INT128
+	*out = ((StatInt) (int64) v->hi << 64) | (StatInt) (StatUint) v->lo;
+	return true;
+#else
+	if (v->hi == 0 && v->lo <= (uint64) PG_INT64_MAX)
+		*out = (StatInt) v->lo;
+	else if (v->hi == ~(uint64) 0 && (int64) v->lo < 0)
+		*out = (StatInt) v->lo;
+	else
+		return false;
+	return true;
+#endif
+}
+
+static bool
+stat_float_value(const PgDatalakeStatVal *v, double *out)
+{
+	if (v->kind == 2)
+	{
+		float4		f;
+		uint32		bits = (uint32) (v->lo & UINT64CONST(0xFFFFFFFF));
+
+		/* the bits sit in the low half of the word whatever the byte order */
+		memcpy(&f, &bits, sizeof(f));
+		*out = (double) f;
+		return isfinite(f);
+	}
+	if (v->kind == 3)
+	{
+		float8		d;
+
+		memcpy(&d, &v->lo, sizeof(d));
+		*out = d;
+		return isfinite(d);
+	}
+	return false;
+}
+
+/*
+ * Do the attribute's type and the field's Iceberg type describe the same
+ * ordering? A mismatch declines the bounds rather than guessing a cast.
+ */
+static bool
+stat_type_supported(Oid atttypid, int type_code)
+{
+	switch (atttypid)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+			return type_code == PG_DATALAKE_STAT_TYPE_INT ||
+				type_code == PG_DATALAKE_STAT_TYPE_LONG;
+		case FLOAT4OID:
+		case FLOAT8OID:
+			return type_code == PG_DATALAKE_STAT_TYPE_FLOAT ||
+				type_code == PG_DATALAKE_STAT_TYPE_DOUBLE;
+		case DATEOID:
+			return type_code == PG_DATALAKE_STAT_TYPE_DATE;
+		case TIMEOID:
+			return type_code == PG_DATALAKE_STAT_TYPE_TIME;
+		case TIMESTAMPOID:
+			return type_code == PG_DATALAKE_STAT_TYPE_TIMESTAMP ||
+				type_code == PG_DATALAKE_STAT_TYPE_TIMESTAMP_NANOS;
+		case TIMESTAMPTZOID:
+			return type_code == PG_DATALAKE_STAT_TYPE_TIMESTAMPTZ ||
+				type_code == PG_DATALAKE_STAT_TYPE_TIMESTAMPTZ_NANOS;
+		case NUMERICOID:
+			return type_code == PG_DATALAKE_STAT_TYPE_DECIMAL;
+		default:
+			return false;
+	}
+}
+
+/* The decimal string of an unscaled value with `scale` fraction digits. */
+static void
+decimal_text(StatInt unscaled, unsigned int scale, char *buf)
+{
+	char		digits[DECIMAL_TEXT_MAX];
+	int			ndigits = 0;	/* digits[i]: the digit of 10^i */
+	int			neg = unscaled < 0;
+	StatUint	mag = neg ? (StatUint) - (unscaled + 1) + 1 : (StatUint) unscaled;
+	int			pos = 0;
+
+	do
+	{
+		digits[ndigits++] = '0' + (int) (mag % 10);
+		mag /= 10;
+	} while (mag != 0);
+
+	if (neg)
+		buf[pos++] = '-';
+	if ((unsigned int) ndigits <= scale)
+	{
+		buf[pos++] = '0';
+		if (scale > 0)
+		{
+			buf[pos++] = '.';
+			for (unsigned int z = scale - ndigits; z > 0; z--)
+				buf[pos++] = '0';
+			for (int i = ndigits - 1; i >= 0; i--)
+				buf[pos++] = digits[i];
+		}
+	}
+	else
+	{
+		for (int i = ndigits - 1; i >= (int) scale; i--)
+			buf[pos++] = digits[i];
+		if (scale > 0)
+		{
+			buf[pos++] = '.';
+			for (int i = (int) scale - 1; i >= 0; i--)
+				buf[pos++] = digits[i];
+		}
+	}
+	buf[pos] = '\0';
+}
+
+/*
+ * An integer value in the field's Iceberg representation as a datum of the
+ * attribute's type: days since 1970 for a date, microseconds or nanoseconds
+ * since 1970 for a timestamp, microseconds since midnight for a time, the
+ * unscaled value of a decimal. A value the type cannot hold is refused.
+ */
+static bool
+stat_int_datum(Oid atttypid, int type_code, StatInt value, unsigned int scale,
+			   Datum *out)
+{
+	switch (atttypid)
+	{
+		case INT2OID:
+			if (value < (StatInt) PG_INT16_MIN || value > (StatInt) PG_INT16_MAX)
+				return false;
+			*out = Int16GetDatum((int16) value);
+			return true;
+		case INT4OID:
+			if (value < (StatInt) PG_INT32_MIN || value > (StatInt) PG_INT32_MAX)
+				return false;
+			*out = Int32GetDatum((int32) value);
+			return true;
+		case INT8OID:
+			if (value < (StatInt) PG_INT64_MIN || value > (StatInt) PG_INT64_MAX)
+				return false;
+			*out = Int64GetDatum((int64) value);
+			return true;
+		case DATEOID:
+			value += (StatInt) (UNIX_EPOCH_JDATE - POSTGRES_EPOCH_JDATE);
+			if (value < (StatInt) PG_INT32_MIN || value > (StatInt) PG_INT32_MAX ||
+				!IS_VALID_DATE((DateADT) value))
+				return false;
+			*out = DateADTGetDatum((DateADT) value);
+			return true;
+		case TIMEOID:
+			if (value < 0 || value > (StatInt) USECS_PER_DAY)
+				return false;
+			*out = TimeADTGetDatum((TimeADT) value);
+			return true;
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			if (type_code == PG_DATALAKE_STAT_TYPE_TIMESTAMP_NANOS ||
+				type_code == PG_DATALAKE_STAT_TYPE_TIMESTAMPTZ_NANOS)
+			{
+				/*
+				 * Nanoseconds to microseconds, rounded down: a lower bound
+				 * stays a lower bound, an upper one loses under a
+				 * microsecond.
+				 */
+				if (value < 0 && value % 1000 != 0)
+					value = value / 1000 - 1;
+				else
+					value = value / 1000;
+			}
+			value -= (StatInt) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) *
+				(StatInt) USECS_PER_DAY;
+			if (value < (StatInt) PG_INT64_MIN || value > (StatInt) PG_INT64_MAX ||
+				!IS_VALID_TIMESTAMP((Timestamp) value))
+				return false;
+			*out = TimestampGetDatum((Timestamp) value);
+			return true;
+		case NUMERICOID:
+			{
+				char		buf[DECIMAL_TEXT_MAX];
+
+				decimal_text(value, scale, buf);
+				*out = DirectFunctionCall3(numeric_in,
+										   CStringGetDatum(buf),
+										   ObjectIdGetDatum(InvalidOid),
+										   Int32GetDatum(-1));
+				return true;
+			}
+		default:
+			return false;
+	}
+}
+
+static bool
+stat_float_datum(Oid atttypid, double value, Datum *out)
+{
+	if (atttypid == FLOAT8OID)
+	{
+		if (!isfinite(value))
+			return false;
+		*out = Float8GetDatum(value);
+		return true;
+	}
+	if (atttypid == FLOAT4OID)
+	{
+		float4		f = (float4) value;
+
+		if (!isfinite(f))
+			return false;
+		*out = Float4GetDatum(f);
+		return true;
+	}
+	return false;
+}
+
+/* Decode one bound of an attribute whose type the field's type matches. */
+static bool
+stat_bound(Oid atttypid, int type_code, const PgDatalakeStatVal *v,
+		   unsigned int scale, StatBound *out)
+{
+	MemSet(out, 0, sizeof(StatBound));
+	if (v->kind == 1)
+	{
+		if (!stat_int_value(v, &out->int_value))
+			return false;
+		out->is_int = true;
+		return stat_int_datum(atttypid, type_code, out->int_value, scale,
+							  &out->datum);
+	}
+	if (v->kind == 2 || v->kind == 3)
+	{
+		if (!stat_float_value(v, &out->float_value))
+			return false;
+		return stat_float_datum(atttypid, out->float_value, &out->datum);
+	}
+	return false;
+}
+
+static bool
+stat_same(const PgDatalakeStatVal *a, const PgDatalakeStatVal *b)
+{
+	return a->kind == b->kind && a->lo == b->lo && a->hi == b->hi;
+}
+
+/*
+ * `n` values from the lower bound to the upper bound, evenly spaced: each
+ * lies between the bounds, and the first and last are the bounds. Integers
+ * step through an unsigned span, so a decimal's full range cannot overflow;
+ * floats are kept non-decreasing against rounding.
+ */
+static bool
+stat_histogram(Oid atttypid, int type_code, const StatBound *lower,
+			   const StatBound *upper, unsigned int scale,
+			   Datum *datums, int n)
+{
+	if (lower->is_int)
+	{
+		StatUint	span = (StatUint) upper->int_value - (StatUint) lower->int_value;
+		StatUint	step = span / (StatUint) (n - 1);
+		StatUint	rem = span % (StatUint) (n - 1);
+
+		for (int i = 0; i < n; i++)
+		{
+			StatInt		value;
+
+			if (i == n - 1)
+				value = upper->int_value;
+			else
+				value = (StatInt) ((StatUint) lower->int_value +
+								   step * (StatUint) i +
+								   rem * (StatUint) i / (StatUint) (n - 1));
+			if (!stat_int_datum(atttypid, type_code, value, scale,
+								&datums[i]))
+				return false;
+		}
+		return true;
+	}
+	else
+	{
+		double		previous = lower->float_value;
+
+		for (int i = 0; i < n; i++)
+		{
+			double		value;
+
+			if (i == n - 1)
+				value = upper->float_value;
+			else
+			{
+				value = lower->float_value +
+					(upper->float_value - lower->float_value) * (double) i /
+					(double) (n - 1);
+				if (value < previous)
+					value = previous;
+				previous = value;
+			}
+			if (!stat_float_datum(atttypid, value, &datums[i]))
+				return false;
+		}
+		return true;
+	}
+}
+
+/* ---------------------------------------------------------------------
+ * The statistics tuple
+ * ---------------------------------------------------------------------
+ */
+
+/* pg_statistic's own descriptor, which outlives any one planning cycle. */
+static TupleDesc
+pg_statistic_tupdesc(void)
+{
+	static TupleDesc cached = NULL;
+
+	if (cached == NULL)
+	{
+		Relation	rel = table_open(StatisticRelationId, AccessShareLock);
+		MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+
+		cached = CreateTupleDescCopy(RelationGetDescr(rel));
+		MemoryContextSwitchTo(oldcxt);
+		table_close(rel, AccessShareLock);
+	}
+	return cached;
+}
+
+/*
+ * An array of `n` values of `elmtype`, in the current context. Every type
+ * whose bounds are supplied is passed by value or is a varlena, so the
+ * datums are already in the representation the array holds.
+ */
+static ArrayType *
+stat_array(Oid elmtype, Datum *datums, int n)
+{
+	TypeCacheEntry *typcache = lookup_type_cache(elmtype, 0);
+
+	return construct_array(datums, n, elmtype, typcache->typlen,
+						   typcache->typbyval, typcache->typalign);
+}
+
+/* "stakind3" -> 3; 0 for any other suffix. */
+static int
+stats_slot_number(const char *suffix)
+{
+	if (suffix[0] >= '1' && suffix[0] <= '5' && suffix[1] == '\0')
+		return suffix[0] - '0';
+	return 0;
+}
+
+/*
+ * Build the pg_statistic tuple the planner reads for one attribute, in the
+ * current memory context, with every column set (selfuncs reads the varlena
+ * columns of every slot).
+ *
+ * The manifest metrics of `c` supply what they cover completely; anything
+ * else comes from the recorded tuple when there is one: the null fraction
+ * when some file reports no null count, the distinct count of types the
+ * bounds cannot bound, and the most common values and histogram ANALYZE
+ * sampled.
+ */
+static HeapTuple
+stats_form_tuple(Oid relid, AttrNumber attnum, Form_pg_attribute attr,
+				 const PgDatalakeColumnStats *c, HeapTuple recorded)
+{
+	TupleDesc	tupdesc = pg_statistic_tupdesc();
+	int			natt = tupdesc->natts;
+	Datum	   *values = palloc0(sizeof(Datum) * natt);
+	bool	   *nulls = palloc0(sizeof(bool) * natt);
+	double		nullfrac = 0.0;
+	bool		have_nullfrac = false;
+	double		ndistinct = 0.0;
+	bool		have_ndistinct = false;
+	int64		value_count = c->record_count;
+	StatBound	lower,
+				upper;
+	bool		have_bounds = false;
+	bool		single_valued = false;
+	int16		kinds[STATISTIC_NUM_SLOTS] = {0};
+	Oid			ops[STATISTIC_NUM_SLOTS] = {0};
+	Oid			colls[STATISTIC_NUM_SLOTS] = {0};
+	Datum		numbers[STATISTIC_NUM_SLOTS] = {0};
+	Datum		slot_values[STATISTIC_NUM_SLOTS] = {0};
+	AttStatsSlot recorded_mcv,
+				recorded_hist;
+	bool		have_recorded_mcv = false,
+				have_recorded_hist = false;
+	int32		width;
+	HeapTuple	tup;
+
+	/*
+	 * Null fraction: exact when every file reports a null count. Some writers
+	 * count nulls in value_counts, so the non-null count is the smaller of
+	 * the value count and what the record count leaves.
+	 */
+	if (c->record_count > 0 && c->files > 0 &&
+		c->files_with_null_counts == c->files)
+	{
+		int64		non_null = c->values;
+
+		if (non_null > c->record_count - c->nulls)
+			non_null = c->record_count - c->nulls;
+		if (non_null < 0)
+			non_null = 0;
+		nullfrac = (double) (c->record_count - non_null) /
+			(double) c->record_count;
+		have_nullfrac = true;
+		value_count = non_null;
+	}
+	if (!have_nullfrac && recorded != NULL)
+		nullfrac = ((Form_pg_statistic) GETSTRUCT(recorded))->stanullfrac;
+
+	/* Bounds: exact when every file reports both, decodable for the type. */
+	if (stat_type_supported(attr->atttypid, c->type_code) && c->files > 0 &&
+		c->files_with_bounds == c->files && c->lower.kind != 0 &&
+		c->upper.kind != 0 &&
+		stat_bound(attr->atttypid, c->type_code, &c->lower, c->scale, &lower) &&
+		stat_bound(attr->atttypid, c->type_code, &c->upper, c->scale, &upper))
+	{
+		have_bounds = true;
+		single_valued = stat_same(&c->lower, &c->upper);
+	}
+
+	/*
+	 * The distinct count: the bounds bound it exactly for a dense integer or
+	 * date column (every value of the range present), so it is the smaller of
+	 * the range and the number of values; any other single-valued column has
+	 * one. The rest keep the recorded count, if any: boolean bounds are not
+	 * decoded, so a boolean column is among them.
+	 */
+	if (have_bounds)
+	{
+		switch (attr->atttypid)
+		{
+			case INT2OID:
+			case INT4OID:
+			case INT8OID:
+			case DATEOID:
+				{
+					StatUint	span = (StatUint) upper.int_value -
+						(StatUint) lower.int_value;
+					StatUint	nvalues =
+						(StatUint) (value_count > 1 ? value_count : 1);
+
+					/*
+					 * The range is span + 1 values; form it only where it
+					 * stays below the cap, since span + 1 overflows for a
+					 * full-width int8 and would read as "unknown".
+					 */
+					ndistinct = (double) (span < nvalues ? span + 1 : nvalues);
+					have_ndistinct = true;
+				}
+				break;
+			default:
+				if (single_valued)
+				{
+					ndistinct = 1.0;
+					have_ndistinct = true;
+				}
+				break;
+		}
+	}
+	if (!have_ndistinct && recorded != NULL)
+	{
+		ndistinct = ((Form_pg_statistic) GETSTRUCT(recorded))->stadistinct;
+		have_ndistinct = ndistinct != 0.0;
+	}
+
+	/*
+	 * The slots. A single-valued column has its one value as its only most
+	 * common value; otherwise the recorded most common values stand, since
+	 * manifest metrics know nothing about which values are common.
+	 */
+	if (have_bounds && single_valued)
+	{
+		Datum		mcv_numbers[1];
+
+		kinds[0] = STATISTIC_KIND_MCV;
+		ops[0] = lookup_type_cache(attr->atttypid, TYPECACHE_EQ_OPR)->eq_opr;
+		colls[0] = attr->attcollation;
+		mcv_numbers[0] = Float4GetDatum(1.0f - (float4) nullfrac);
+		numbers[0] = PointerGetDatum(construct_array_builtin(mcv_numbers, 1,
+															 FLOAT4OID));
+		slot_values[0] = PointerGetDatum(stat_array(attr->atttypid,
+													&lower.datum, 1));
+	}
+	else if (recorded != NULL &&
+			 get_attstatsslot(&recorded_mcv, recorded, STATISTIC_KIND_MCV,
+							  InvalidOid,
+							  ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	{
+		Datum	   *mcv_numbers = palloc(sizeof(Datum) *
+										 recorded_mcv.nnumbers);
+
+		for (int i = 0; i < recorded_mcv.nnumbers; i++)
+			mcv_numbers[i] = Float4GetDatum(recorded_mcv.numbers[i]);
+		kinds[0] = STATISTIC_KIND_MCV;
+		ops[0] = recorded_mcv.staop;
+		colls[0] = recorded_mcv.stacoll;
+		numbers[0] =
+			PointerGetDatum(construct_array_builtin(mcv_numbers,
+													recorded_mcv.nnumbers,
+													FLOAT4OID));
+		slot_values[0] =
+			PointerGetDatum(stat_array(recorded_mcv.valuetype,
+									   recorded_mcv.values,
+									   recorded_mcv.nvalues));
+		have_recorded_mcv = true;
+	}
+
+	/*
+	 * The synthesized histogram spreads the non-null values evenly between
+	 * the bounds, so it stands for the whole non-null population and is built
+	 * only when no recorded most common values take a share of it: a
+	 * histogram must exclude the MCV values (pg_statistic's rule), and beside
+	 * a recorded MCV list the recorded histogram is the one shaped that way.
+	 * A single-valued column needs no histogram.
+	 */
+	if (have_bounds && !single_valued && !have_recorded_mcv)
+	{
+		TypeCacheEntry *typcache = lookup_type_cache(attr->atttypid,
+													 TYPECACHE_LT_OPR);
+
+		if (OidIsValid(typcache->lt_opr))
+		{
+			Datum	   *hist = palloc(sizeof(Datum) * STATS_HISTOGRAM_POINTS);
+
+			if (stat_histogram(attr->atttypid, c->type_code, &lower, &upper,
+							   c->scale, hist, STATS_HISTOGRAM_POINTS))
+			{
+				kinds[1] = STATISTIC_KIND_HISTOGRAM;
+				ops[1] = typcache->lt_opr;
+				colls[1] = attr->attcollation;
+				numbers[1] =
+					PointerGetDatum(construct_empty_array(FLOAT4OID));
+				slot_values[1] =
+					PointerGetDatum(stat_array(attr->atttypid, hist,
+											   STATS_HISTOGRAM_POINTS));
+			}
+			pfree(hist);
+		}
+	}
+	if (kinds[1] == 0 && recorded != NULL &&
+		get_attstatsslot(&recorded_hist, recorded, STATISTIC_KIND_HISTOGRAM,
+						 InvalidOid, ATTSTATSSLOT_VALUES))
+	{
+		kinds[1] = STATISTIC_KIND_HISTOGRAM;
+		ops[1] = recorded_hist.staop;
+		colls[1] = recorded_hist.stacoll;
+		numbers[1] = PointerGetDatum(construct_empty_array(FLOAT4OID));
+		slot_values[1] =
+			PointerGetDatum(stat_array(recorded_hist.valuetype,
+									   recorded_hist.values,
+									   recorded_hist.nvalues));
+		have_recorded_hist = true;
+	}
+
+	if (recorded != NULL)
+		width = ((Form_pg_statistic) GETSTRUCT(recorded))->stawidth;
+	else
+		width = get_typavgwidth(attr->atttypid, attr->atttypmod);
+
+	for (int i = 0; i < natt; i++)
+	{
+		const char *name = NameStr(TupleDescAttr(tupdesc, i)->attname);
+		int			slot;
+
+		if (strcmp(name, "starelid") == 0)
+			values[i] = ObjectIdGetDatum(relid);
+		else if (strcmp(name, "staattnum") == 0)
+			values[i] = Int16GetDatum(attnum);
+		else if (strcmp(name, "stainherit") == 0)
+			values[i] = BoolGetDatum(false);
+		else if (strcmp(name, "stanullfrac") == 0)
+			values[i] = Float4GetDatum((float4) nullfrac);
+		else if (strcmp(name, "stawidth") == 0)
+			values[i] = Int32GetDatum(width);
+		else if (strcmp(name, "stadistinct") == 0)
+			values[i] = Float4GetDatum((float4) ndistinct);
+		else if (strncmp(name, "stakind", 7) == 0 &&
+				 (slot = stats_slot_number(name + 7)) > 0)
+			values[i] = Int16GetDatum(kinds[slot - 1]);
+		else if (strncmp(name, "staop", 5) == 0 &&
+				 (slot = stats_slot_number(name + 5)) > 0)
+			values[i] = ObjectIdGetDatum(ops[slot - 1]);
+		else if (strncmp(name, "stacoll", 7) == 0 &&
+				 (slot = stats_slot_number(name + 7)) > 0)
+			values[i] = ObjectIdGetDatum(colls[slot - 1]);
+		else if (strncmp(name, "stanumbers", 10) == 0 &&
+				 (slot = stats_slot_number(name + 10)) > 0)
+			values[i] = numbers[slot - 1] != 0 ?
+				numbers[slot - 1] :
+				PointerGetDatum(construct_empty_array(FLOAT4OID));
+		else if (strncmp(name, "stavalues", 9) == 0 &&
+				 (slot = stats_slot_number(name + 9)) > 0)
+			values[i] = slot_values[slot - 1] != 0 ?
+				slot_values[slot - 1] :
+				PointerGetDatum(construct_empty_array(ANYELEMENTOID));
+		else if (recorded != NULL)
+			values[i] = heap_getattr(recorded, i + 1, tupdesc, &nulls[i]);
+		else
+		{
+			Form_pg_attribute col = TupleDescAttr(tupdesc, i);
+
+			/*
+			 * A column this code does not know by name: zero is right for a
+			 * fixed-width by-value column, but a NULL pointer would crash
+			 * syscache for a by-reference one, so refuse loudly.
+			 */
+			if (col->attlen <= 0 || !col->attbyval)
+				elog(ERROR,
+					 "lakehouse: unrecognized pg_statistic column \"%s\"",
+					 NameStr(col->attname));
+		}
+	}
+
+	tup = heap_form_tuple(tupdesc, values, nulls);
+
+	if (have_recorded_mcv)
+		free_attstatsslot(&recorded_mcv);
+	if (have_recorded_hist)
+		free_attstatsslot(&recorded_hist);
+	pfree(values);
+	pfree(nulls);
+	return tup;
+}
+
+/* ---------------------------------------------------------------------
+ * The planning-cycle memo
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * The statistics of one table at one snapshot, fetched at most once per
+ * planning cycle. A table whose metadata cannot be read is remembered as
+ * unavailable, so the cycle does not retry it.
+ */
+static LakehouseRelStats *
+lakehouse_stats_get(Oid relid, const char *selector)
+{
+	LakehouseRelStats *volatile entry;
+	MemoryContext optcxt;
+	MemoryContext oldcxt;
+	ScanSession *volatile session = NULL;
+	ListCell   *lc;
+
+	if (lakehouse_stats_ctx == NULL)
+		return NULL;
+
+	foreach(lc, lakehouse_stats_memo)
+	{
+		LakehouseRelStats *known = (LakehouseRelStats *) lfirst(lc);
+
+		if (known->relid == relid &&
+			((known->selector == NULL && selector == NULL) ||
+			 (known->selector != NULL && selector != NULL &&
+			  strcmp(known->selector, selector) == 0)))
+			return known;
+	}
+
+	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+	entry = (LakehouseRelStats *) palloc0(sizeof(LakehouseRelStats));
+	entry->relid = relid;
+	entry->selector = selector != NULL ? pstrdup(selector) : NULL;
+	lakehouse_stats_memo = lappend(lakehouse_stats_memo, entry);
+
+	/* The options carry credentials: they live in a context of their own. */
+	optcxt = AllocSetContextCreate(lakehouse_stats_ctx,
+								   "lakehouse statistics options",
+								   ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(optcxt);
+	PG_TRY();
+	{
+		LakehouseOptions opts;
+
+		ExtractOptions(relid, GetUserId(), &opts);
+
+		/*
+		 * A bound or scoped table is served from its own ledger; planning
+		 * makes no request for it.
+		 */
+		if (opts.read_binding.expected_table_uuid == NULL &&
+			opts.read_binding.storage_root == NULL &&
+			opts.read_binding.catalog_prefix == NULL &&
+			opts.read_binding.s3_region == NULL)
+		{
+			Relation	rel;
+			TupleDesc	tupdesc;
+			uint64		field_count;
+
+			session = lakehouse_OpenSession(&opts, selector);
+
+			/* Copy what the cycle keeps, then release the session. */
+			rel = table_open(relid, NoLock);
+			tupdesc = RelationGetDescr(rel);
+			MemoryContextSwitchTo(lakehouse_stats_ctx);
+			entry->rows = pg_datalake_scan_rows(session);
+			entry->snapshot_id = pg_datalake_scan_snapshot_id(session);
+			entry->natts = tupdesc->natts;
+			entry->attrs = (LakehouseAttrStats *)
+				palloc0(sizeof(LakehouseAttrStats) * Max(tupdesc->natts, 1));
+			field_count = pg_datalake_scan_field_count(session);
+			for (uint64 idx = 0; idx < field_count; idx++)
+			{
+				const char *name = pg_datalake_scan_field_name(session, idx);
+				int			a;
+
+				if (name == NULL)
+					continue;
+				for (a = 0; a < tupdesc->natts; a++)
+				{
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
+
+					if (!attr->attisdropped &&
+						namestrcmp(&attr->attname, name) == 0)
+						break;
+				}
+				if (a == tupdesc->natts)
+					continue;
+				if (!pg_datalake_scan_column_stats_v2(session, idx,
+													  &entry->attrs[a].stat))
+					continue;
+				entry->attrs[a].matched = true;
+			}
+			table_close(rel, NoLock);
+			pg_datalake_scan_free(session);
+			session = NULL;
+			entry->available = true;
+		}
+	}
+	PG_CATCH();
+	{
+		int			sqlstate = geterrcode();
+
+		if (session != NULL)
+			pg_datalake_scan_free(session);
+		MemoryContextSwitchTo(lakehouse_stats_ctx);
+		if (sqlstate != ERRCODE_CONNECTION_EXCEPTION &&
+			sqlstate != ERRCODE_UNDEFINED_OBJECT)
+			PG_RE_THROW();
+		FlushErrorState();
+		ereport(DEBUG1,
+				(errmsg("lakehouse: dynamic statistics of relation %u are unavailable (SQLSTATE %s)",
+						relid, unpack_sql_state(sqlstate))));
+	}
+	PG_END_TRY();
+
+	MemoryContextSwitchTo(lakehouse_stats_ctx);
+	MemoryContextDelete(optcxt);
+	MemoryContextSwitchTo(oldcxt);
+	return entry;
+}
+
+/* ---------------------------------------------------------------------
+ * get_relation_stats_hook
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * Is this foreign table served by this FDW? Loading the handler allocates
+ * and calls it, so the verdict is kept for the cycle.
+ */
+static bool
+stats_relation_ours(Oid relid)
+{
+	MemoryContext oldcxt;
+
+	if (list_member_oid(lakehouse_stats_ours, relid))
+		return true;
+	if (GetFdwRoutineByRelId(relid)->GetForeignRelSize !=
+		lakehouse_GetForeignRelSize)
+		return false;
+	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+	lakehouse_stats_ours = lappend_oid(lakehouse_stats_ours, relid);
+	MemoryContextSwitchTo(oldcxt);
+	return true;
+}
+
+/*
+ * The gate lakehouse_GetForeignRelSize applies to the row count: the
+ * relation is checked as the calling user, not as a view's owner.
+ */
+static bool
+stats_checked_as_caller(RelOptInfo *rel)
+{
+	return rel != NULL &&
+		(!OidIsValid(rel->userid) || rel->userid == GetUserId());
+}
+
+static bool
+lakehouse_stats_hook(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
+					 VariableStatData *vardata)
+{
+	LakehouseRelStats *entry;
+	LakehouseAttrStats *astat;
+	Relation	rel;
+	Form_pg_attribute attr;
+	Index		rti;
+
+	/*
+	 * The hook also runs for whole-row references (attnum 0), system columns,
+	 * CTE and subquery outputs, and sampled or security-barriered relations:
+	 * none of them is a column of ours. A relation checked as someone else (a
+	 * view's owner) is left to the recorded path, as the row count is.
+	 */
+	if (!lakehouse_stats_dynamic() ||
+		rte->rtekind != RTE_RELATION ||
+		rte->relkind != RELKIND_FOREIGN_TABLE ||
+		rte->inh || attnum <= 0 ||
+		rte->securityQuals != NIL || rte->tablesample != NULL ||
+		!stats_relation_ours(rte->relid) ||
+		!stats_checked_as_caller(vardata->rel))
+		goto decline;
+
+	entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
+	if (entry == NULL || !entry->available || attnum > entry->natts ||
+		!entry->attrs[attnum - 1].matched)
+		goto decline;
+	astat = &entry->attrs[attnum - 1];
+
+	rel = table_open(rte->relid, NoLock);
+	attr = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
+	if (attr->attisdropped)
+	{
+		table_close(rel, NoLock);
+		goto decline;
+	}
+
+	if (!astat->tuple_built)
+	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+		HeapTuple	recorded = SearchSysCache3(STATRELATTINH,
+											   ObjectIdGetDatum(rte->relid),
+											   Int16GetDatum(attnum),
+											   BoolGetDatum(false));
+
+		if (!HeapTupleIsValid(recorded))
+			recorded = NULL;
+		if (recorded != NULL || astat->stat.files > 0)
+		{
+			astat->tuple = stats_form_tuple(rte->relid, attnum, attr,
+											&astat->stat, recorded);
+			astat->tuple_ok = true;
+		}
+		astat->tuple_built = true;
+		if (recorded != NULL)
+			ReleaseSysCache(recorded);
+		MemoryContextSwitchTo(oldcxt);
+	}
+	table_close(rel, NoLock);
+
+	if (!astat->tuple_ok)
+		goto decline;
+
+	/*
+	 * A private copy per caller: a caller may replace its tuple and release
+	 * the original, and the cycle's template serves every caller of the
+	 * attribute.
+	 */
+	vardata->statsTuple = heap_copytuple(astat->tuple);
+	vardata->freefunc = heap_freetuple;
+
+	/*
+	 * Core's rule for pg_statistic: without SELECT on the column, or behind
+	 * securityQuals, only leakproof operators may read the values.
+	 */
+	rti = vardata->rel != NULL &&
+		vardata->rel->reloptkind == RELOPT_BASEREL ? vardata->rel->relid : 0;
+	if (rti == 0 || root->simple_rte_array[rti] != rte)
+		for (rti = 1; rti < root->simple_rel_array_size; rti++)
+			if (root->simple_rte_array[rti] == rte)
+				break;
+	vardata->acl_ok =
+		rti < root->simple_rel_array_size &&
+		all_rows_selectable(root, rti,
+							bms_make_singleton(attnum -
+											   FirstLowInvalidHeapAttributeNumber));
+	return true;
+
+decline:
+	if (prev_stats_hook != NULL)
+		return prev_stats_hook(root, rte, attnum, vardata);
+	return false;
+}
+
+/* ---------------------------------------------------------------------
+ * Planner hook: one memo per planning cycle
+ * ---------------------------------------------------------------------
+ */
+
+static void
+lakehouse_stats_begin(void)
+{
+	MemoryContext oldcxt;
+
+	/*
+	 * A nested planner() call inside the cycle shares the outer cycle's memo:
+	 * the context lives until the outermost cycle ends.
+	 */
+	if (lakehouse_stats_depth > 0)
+	{
+		lakehouse_stats_depth++;
+		return;
+	}
+	lakehouse_stats_ctx = AllocSetContextCreate(CurrentMemoryContext,
+												"lakehouse dynamic statistics",
+												ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
+	lakehouse_stats_memo = NIL;
+	lakehouse_stats_ours = NIL;
+	MemoryContextSwitchTo(oldcxt);
+	/* counted only once the context exists: an error above leaves no depth */
+	lakehouse_stats_depth = 1;
+}
+
+static void
+lakehouse_stats_end(void)
+{
+	if (lakehouse_stats_ctx == NULL || --lakehouse_stats_depth > 0)
+		return;
+	MemoryContextDelete(lakehouse_stats_ctx);
+	lakehouse_stats_ctx = NULL;
+	lakehouse_stats_memo = NIL;
+	lakehouse_stats_ours = NIL;
+	lakehouse_stats_depth = 0;
+}
+
+static PlannedStmt *
+lakehouse_stats_planner(Query *parse, const char *query_string,
+						int cursorOptions, ParamListInfo boundParams,
+						ExplainState *es)
+{
+	PlannedStmt *result = NULL;
+	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
+
+	if (active)
+		lakehouse_stats_begin();
+
+	PG_TRY();
+	{
+		if (prev_stats_planner_hook != NULL)
+			result = prev_stats_planner_hook(parse, query_string,
+											 cursorOptions, boundParams, es);
+		else
+			result = standard_planner(parse, query_string, cursorOptions,
+									  boundParams, es);
+	}
+	PG_FINALLY();
+	{
+		if (active)
+			lakehouse_stats_end();
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+/*
+ * The row count the metadata reports for a table in this planning cycle:
+ * what lakehouse_GetForeignRelSize uses under `dynamic`, so a table ANALYZE
+ * never touched is sized — for parallel scans too — from its snapshot.
+ */
+bool
+lakehouse_stats_rel_rows(Oid relid, const char *selector, int64 *rows_out)
+{
+	LakehouseRelStats *entry;
+
+	if (!lakehouse_stats_dynamic())
+		return false;
+	entry = lakehouse_stats_get(relid, selector);
+	if (entry == NULL || !entry->available)
+		return false;
+	*rows_out = entry->rows;
+	return true;
+}
+
+void
+lakehouse_stats_provider_init(void)
+{
+	static const struct config_enum_entry stats_source_options[] = {
+		{"recorded", LAKEHOUSE_STATS_RECORDED, false},
+		{"dynamic", LAKEHOUSE_STATS_DYNAMIC, false},
+		{NULL, 0, false}
+	};
+
+	if (stats_provider_installed)
+		return;
+	stats_provider_installed = true;
+
+	DefineCustomEnumVariable("lakehouse.stats_source",
+							 "Planner statistics of lakehouse foreign tables.",
+							 "\"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning; \"dynamic\" reads the snapshot's manifest metrics while planning and falls back to recorded statistics for what they cannot supply.",
+							 &lakehouse_stats_source,
+							 LAKEHOUSE_STATS_RECORDED,
+							 stats_source_options,
+							 PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+
+	prev_stats_hook = get_relation_stats_hook;
+	get_relation_stats_hook = lakehouse_stats_hook;
+	prev_stats_planner_hook = planner_hook;
+	planner_hook = lakehouse_stats_planner;
+}
+
+/* ---------------------------------------------------------------------
+ * lakehouse.column_stats_view(regclass)
+ * ---------------------------------------------------------------------
+ */
+
+typedef struct ColumnStatsViewRow
+{
+	NameData	attname;
+	Oid			atttypid;
+	PgDatalakeColumnStats stat;
+	char	   *lower;
+	char	   *upper;
+} ColumnStatsViewRow;
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_column_stats_view);
+
+/*
+ * What the dynamic provider sees for one foreign table: a row per attribute
+ * whose field reported manifest metrics, with the bounds rendered through the
+ * attribute's own output function. The session is read in the first call and
+ * released at once, so a consumer that stops early leaks nothing.
+ */
+Datum
+pg_lakehouse_column_stats_view(PG_FUNCTION_ARGS)
+{
+	FuncCallContext *funcctx;
+
+	if (SRF_IS_FIRSTCALL())
+	{
+		Oid			relid = PG_GETARG_OID(0);
+		MemoryContext oldcontext;
+		TupleDesc	tupdesc;
+		LakehouseOptions opts;
+		ScanSession *session;
+		Relation	rel;
+		TupleDesc	rtupdesc;
+		ColumnStatsViewRow *rows;
+		uint64		field_count;
+		int			nrows = 0;
+
+		funcctx = SRF_FIRSTCALL_INIT();
+		oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+
+		if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("return type of lakehouse.column_stats_view is not composite")));
+		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
+
+		/*
+		 * The counts and bounds describe the table's rows: only a caller who
+		 * may select them gets them, EXECUTE on the function notwithstanding.
+		 */
+		if (pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+			aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE,
+						   get_rel_name(relid));
+
+		ExtractOptions(relid, GetUserId(), &opts);
+		session = lakehouse_OpenSession(&opts, NULL);
+
+		/* The session is released whatever happens while its fields are read. */
+		PG_TRY();
+		{
+			rel = table_open(relid, AccessShareLock);
+			rtupdesc = RelationGetDescr(rel);
+			rows = (ColumnStatsViewRow *) palloc0(sizeof(ColumnStatsViewRow) *
+												  Max(rtupdesc->natts, 1));
+			field_count = pg_datalake_scan_field_count(session);
+			for (uint64 idx = 0; idx < field_count; idx++)
+			{
+				const char *name = pg_datalake_scan_field_name(session, idx);
+				ColumnStatsViewRow *row;
+				Form_pg_attribute attr = NULL;
+
+				for (int a = 0; a < rtupdesc->natts; a++)
+					if (name != NULL && !TupleDescAttr(rtupdesc, a)->attisdropped &&
+						namestrcmp(&TupleDescAttr(rtupdesc, a)->attname, name) == 0)
+						attr = TupleDescAttr(rtupdesc, a);
+				if (attr == NULL)
+					continue;
+				row = &rows[nrows];
+				if (!pg_datalake_scan_column_stats_v2(session, idx, &row->stat))
+					continue;
+				nrows++;
+				namestrcpy(&row->attname, NameStr(attr->attname));
+				row->atttypid = attr->atttypid;
+				if (row->stat.files > 0 &&
+					row->stat.files_with_bounds == row->stat.files &&
+					stat_type_supported(attr->atttypid, row->stat.type_code))
+				{
+					StatBound	bound;
+					Oid			typoutput;
+					bool		typisvarlena;
+
+					getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
+					if (stat_bound(attr->atttypid, row->stat.type_code,
+								   &row->stat.lower, row->stat.scale, &bound))
+						row->lower = OidOutputFunctionCall(typoutput, bound.datum);
+					if (stat_bound(attr->atttypid, row->stat.type_code,
+								   &row->stat.upper, row->stat.scale, &bound))
+						row->upper = OidOutputFunctionCall(typoutput, bound.datum);
+				}
+			}
+			table_close(rel, AccessShareLock);
+		}
+		PG_FINALLY();
+		{
+			pg_datalake_scan_free(session);
+		}
+		PG_END_TRY();
+		funcctx->user_fctx = rows;
+		funcctx->max_calls = nrows;
+		MemoryContextSwitchTo(oldcontext);
+	}
+
+	funcctx = SRF_PERCALL_SETUP();
+
+	if (funcctx->call_cntr < funcctx->max_calls)
+	{
+		ColumnStatsViewRow *rows = (ColumnStatsViewRow *) funcctx->user_fctx;
+		ColumnStatsViewRow *row = &rows[funcctx->call_cntr];
+		Datum		values[12];
+		bool		nulls[12] = {false};
+		HeapTuple	tuple;
+
+		values[0] = CStringGetTextDatum(NameStr(row->attname));
+		values[1] = ObjectIdGetDatum(row->atttypid);
+		values[2] = Int32GetDatum(row->stat.type_code);
+		values[3] = Int64GetDatum(row->stat.record_count);
+		values[4] = Int64GetDatum(row->stat.nulls);
+		values[5] = Int64GetDatum(row->stat.values);
+		values[6] = Int64GetDatum((int64) row->stat.files);
+		values[7] = Int64GetDatum((int64) row->stat.files_with_counts);
+		values[8] = Int64GetDatum((int64) row->stat.files_with_null_counts);
+		values[9] = Int64GetDatum((int64) row->stat.files_with_bounds);
+		if (row->lower != NULL)
+			values[10] = CStringGetTextDatum(row->lower);
+		else
+			nulls[10] = true;
+		if (row->upper != NULL)
+			values[11] = CStringGetTextDatum(row->upper);
+		else
+			nulls[11] = true;
+		tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
+		SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
+	}
+
+	SRF_RETURN_DONE(funcctx);
+}

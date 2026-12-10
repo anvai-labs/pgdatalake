@@ -176,6 +176,7 @@ _PG_init(void)
 	lakehouse_fdw_plan_guc_init();
 	lakehouse_analyze_guc_init();
 	lakehouse_fdw_install_planner_hook();
+	lakehouse_stats_provider_init();
 }
 #endif
 

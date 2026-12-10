@@ -96,6 +96,15 @@ SET lakehouse.reuse_metadata = 'root';
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;
 
+-- planner statistics source (module 06d): recorded by default; the two
+-- sources are the only spellings
+SHOW lakehouse.stats_source;
+SET lakehouse.stats_source = 'dynamic';
+SHOW lakehouse.stats_source;
+SET lakehouse.stats_source = 'local';
+RESET lakehouse.stats_source;
+SHOW lakehouse.stats_source;
+
 -- the store's byte cap: bytes, shown in the largest unit that divides it
 SHOW lakehouse.reuse_max_bytes;
 SET lakehouse.reuse_max_bytes = '32MB';

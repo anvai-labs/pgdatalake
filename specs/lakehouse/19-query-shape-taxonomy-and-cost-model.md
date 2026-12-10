@@ -373,8 +373,9 @@ and upper bounds). Contract:
   `min(values, record_count - nulls)`, clamped at zero, and cap any
   distinct count at `record_count`.
 
-The planner-facing provider that reads this export is a separate slice
-(§6.5 stats tiering); until it lands nothing reads the export.
+The planner statistics provider reads this export under
+`lakehouse.stats_source = dynamic`
+([module 06d](modules/06d-planner-statistics-sources.md)).
 
 Storage-op telemetry per scan (extends the #66 canary counters, recorded into query_stats): ListObjects count, GetObject count **by kind** (manifest-list, manifest, footer, data-range, DV), bytes per kind, latency p50/p90, **object storage tier** (from storage-class headers), and avoided-bytes/GETs vs the unpruned baseline. A per-deployment pricing table (GUC) turns counters into a cost-per-query currency alongside time — a Glacier range-GET prices retrieval fees and latency differently from Standard, which the L1 model must respect.
 
@@ -639,7 +640,8 @@ self-join planned as Nested Loop chains over multi-million-row inputs. The
 relsize slice grounds the cost model in Iceberg metadata:
 
 - `lakehouse.plan_rows_mode = default` uses PostgreSQL catalog estimates.
-  Ordinary planning and plain FDW EXPLAIN perform no origin I/O. For an
+  Under the default `lakehouse.stats_source = recorded`, ordinary planning
+  and plain FDW EXPLAIN perform no origin I/O. For an
   isolated profile, a superuser can opt into `metadata` for an unbound
   base foreign relation checked as the same role. This resolves the
   requested snapshot and sums checked manifest row counts per plan. A
@@ -696,9 +698,16 @@ relsize slice grounds the cost model in Iceberg metadata:
   (`fdw-analyze-visible-check.py`). Stats tiering per profile:
   metadata bounds compose NDV for integer-like columns (§4b
   filterability tiers) as the zero-IO approximation; explicit ANALYZE
-  samples for approximate statistics — the composed tier lands as its own
-  slice (its core export is specified in §4b; the planner provider is the
-  next slice).
+  samples for approximate statistics — the composed tier is the dynamic
+  statistics source (the §4b export, read while planning by
+  [module 06d](modules/06d-planner-statistics-sources.md)), selected by
+  `lakehouse.stats_source`, whose default stays `recorded` until the
+  per-backend memo lands. `dynamic` is a `USERSET` source by decision
+  ([module 06d](modules/06d-planner-statistics-sources.md)): it plans with
+  the calling user's own server options and user mapping, so no privilege
+  is crossed, and the operator-only `plan_rows_mode = metadata` remains
+  the calibrated sizing knob; under `dynamic` planning makes origin
+  requests, five per table per plan until the memo lands.
 - Local physical-cost tier (#111): complete samples publish the observed
   live cardinality. The page-equivalent estimate for an explicitly pinned,
   unscoped attachment includes independently rounded manifest data-file

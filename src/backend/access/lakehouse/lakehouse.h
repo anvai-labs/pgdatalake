@@ -75,6 +75,16 @@ extern void lakehouse_fdw_plan_guc_init(void);
 extern void lakehouse_analyze_guc_init(void);
 
 /*
+ * fdw_stats.c: the dynamic planner statistics provider (spec 19 §6.5, stats
+ * tiering), for both faces. Installed after the other planner hooks so its
+ * memo wraps the whole planning cycle.
+ */
+extern void lakehouse_stats_provider_init(void);
+extern bool lakehouse_stats_dynamic(void);
+extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
+									 int64 *rows_out);
+
+/*
  * lakehouse.commit_retries: commitTable attempts after the first for an
  * append commit on a requirement conflict (fdw_modify.c, both packages).
  */

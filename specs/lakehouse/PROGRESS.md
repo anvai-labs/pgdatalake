@@ -2,6 +2,22 @@
 
 ## Reader and planner performance
 
+The dynamic planner statistics provider landed (module 06d). Under
+`lakehouse.stats_source = dynamic` a lakehouse foreign table's statistics
+are read from the snapshot's manifest metrics while planning and fall back
+to recorded statistics for what they cannot supply; the default stays
+`recorded`. In its fixture a twenty-file table never analyzed estimates one
+day of twenty at 5,000 rows against the 1,000-row default, its nulls at a
+tenth, a dense integer value at a hundredth, and its semi, anti and inner
+joins estimated at 100,000, 1 and 100,000 rows against 500 on the default
+estimates (the anti join returns 0 rows);
+planning makes no request under `recorded` and one fetch of 2 catalog and
+22 object requests per table per plan under `dynamic` for its twenty
+files; a self-join on a sparse key estimates 100,000 rows, the distinct
+count capped at the values; a file committed
+after `ANALYZE` moves the estimate to 105,000 where the recording stays at
+100,000. [Module](modules/06d-planner-statistics-sources.md)
+
 The `ANALYZE` sampler samples across the whole table (spec 19 §6.5). The
 first sampler streamed whole files in random order and stopped after four
 times the target, so on a table of large date-ordered files its sample

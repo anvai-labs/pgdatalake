@@ -644,6 +644,34 @@ void
 lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 							Oid foreigntableid)
 {
+	/*
+	 * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
+	 * record count sizes the table, analyzed or not, so a table ANALYZE never
+	 * touched is sized for a parallel scan too. Same exclusions as the
+	 * operator's metadata mode below.
+	 */
+	if (lakehouse_stats_dynamic() &&
+		baserel->reloptkind == RELOPT_BASEREL &&
+		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
+		!parse_is_trivial_count(root->parse))
+	{
+		int64		rows;
+
+		if (lakehouse_stats_rel_rows(foreigntableid,
+									 query_snapshot_selector(root, baserel),
+									 &rows) &&
+			rows >= 0 && (double) rows <= lakehouse_plan_rows_max)
+		{
+			double		scaled = (double) rows * lakehouse_plan_rows_scale;
+
+			baserel->tuples = scaled;
+			baserel->pages = Max(1, (int) Min(scaled / 100.0,
+											  (double) INT_MAX));
+			set_baserel_size_estimates(root, baserel);
+			return;
+		}
+	}
+
 	/* Serving plans use the PostgreSQL catalog without origin I/O. */
 	if (baserel->tuples >= 0)
 	{
