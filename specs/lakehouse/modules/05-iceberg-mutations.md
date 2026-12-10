@@ -58,7 +58,7 @@ on the fork build and, with `--stock`, on the stock PG19 package.
 | F11 | Fragmentation canary | files and bytes produced per single-row transaction reported to the operator; the product doc's cost statement holds (five single-row transactions: five snapshots, five 927-byte data files, ten metadata objects) |
 
 The bounded-staging band ([module 05c](05c-fdw-bounded-staging.md), landed
-2026-12-09) is qualified by B1–B9 in the same fixture.
+2026-12-10) is qualified by B1–B11 in the same fixture.
 
 | # | Case | Asserts |
 |---|---|---|
