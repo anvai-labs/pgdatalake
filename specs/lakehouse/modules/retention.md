@@ -12,7 +12,7 @@ removal is deleting.
 | The hold | Not taken. `install_managed_cut` selects a pin and opens objects under no advisory lock. |
 | `LD000` / `LD001` | Not registered in `errcodes.txt`. |
 | Absent and version-mismatch read outcomes | Absent from `PgDatalakeReadStatus`. A missing object collapses into `ReadUnavailable`. |
-| A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag; a ranged read cannot, and no profile requires a version proof. |
+| A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
 | What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW planning (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`). |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
@@ -37,9 +37,10 @@ A row written inside the read transaction is invisible to a concurrent
 maintenance job until that transaction commits, and a release on `EndScan`
 deletes it before it commits. An ordinary `SELECT` inserts and deletes the
 row in one transaction, so no other transaction ever sees it. A held cursor
-makes it visible only after its first fetches. The codebase already records
-this constraint for publication: "a SQL function cannot commit mid-call"
-(`publisher.c`, `publication.rs`).
+is worse: its executor ends at commit, so an `EndScan` release deletes the
+row before the transaction that would make it visible commits. The codebase
+already records this constraint for publication: "a SQL function cannot
+commit mid-call" (`publisher.c`, `publication.rs`).
 
 ## The hold
 
@@ -80,22 +81,24 @@ is harmless because both hold it shared. Collisions are fail-safe and are
 recorded as an accepted risk. The object list is observability, never the
 lock key.
 
-Acquire immediately after pin selection and before the first manifest,
-manifest-list, delete, deletion-vector or data open of the selected pin. One
-read precedes selection: proving the pending head
-(`pg_datalake_managed_read_prove_pending`) opens the pending head's manifest
-list to hash it, and that read is outside the hold. Its failure does not
-raise. A missing or unreadable manifest list makes the proof return unknown,
-the candidate is skipped, and the cut falls back to a compatible parent; if
-no parent is compatible, selection raises `55000` before any row. The
-exposure is a fallback cut or a refusal, never a wrong row. Protecting the
-read would mean locking the pending head's pin before proving it, which is a
-separate change.
+Acquire immediately after pin selection and before the first open after it.
+Two reads precede selection and sit outside the hold: the observe step opens
+the metadata object and raises `0A000` if it is missing, and the pending-head
+proof (`pg_datalake_managed_read_prove_pending`) opens the pending head's
+manifest list. The proof's failure does not raise. A missing or unreadable
+manifest list makes the proof return unknown, the candidate is skipped, and
+the cut falls back to a compatible parent; if no parent is compatible,
+selection raises `55000` before any row. If the pending head is the selected
+pin, its manifest list was already opened by the proof. The exposure is a
+refused cut, a fallback cut or a proof read outside the hold, never a wrong
+row. Protecting the proof read would mean locking the pending head's pin
+before proving it, which is a separate change.
 
 A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
-indistinguishable from a lost object. A wait that times out raises the lock
-manager's `55P03`, which is retryable and is not a retention error.
+indistinguishable from a lost object. `lock_timeout` raises the lock manager's
+`55P03`; `statement_timeout` raises `57014`. Both are retryable and neither
+is a retention error.
 
 ## The selected-pin invariant
 
@@ -190,10 +193,11 @@ per-pin keys.
 
 A removal for table `T` runs as one unit:
 
-1. Resolve the table UUID and take `publication_key(T)` exclusively, so no
-   path that can resurrect an enumerated object commits while the removal
-   runs. The job is invoked for a table it can name, so the UUID is a job
-   input; a job that cannot resolve it stops here, before reading anything.
+1. Resolve the table UUID from the catalog and take `publication_key(T)`
+   exclusively, so no path that can resurrect an enumerated object commits
+   while the removal runs. The job is invoked for a table it can name; the
+   UUID is what the key needs, and a job that cannot resolve it stops here,
+   before enumerating anything.
 2. Read the table metadata at its current pointer, once, and require its
    `table-uuid` to equal the UUID resolved in step 1. A mismatch means the
    table was replaced under the name between the two steps; the job stops
@@ -206,10 +210,15 @@ A removal for table `T` runs as one unit:
    for every snapshot the job intends to remove. A snapshot whose key it
    cannot take stays in the retained set; the job neither removes it nor any
    object it references.
-4. Recompute the retained set as every listed snapshot minus the ones locked,
-   and mark for deletion only objects that no retained snapshot references.
-5. Commit the metadata removal first. A crash after it leaves unreferenced
-   objects, which a later orphan pass reclaims; nothing is lost.
+4. Recompute the retained set as every listed snapshot minus the ones whose
+   keys the job took, and mark for deletion only objects that no retained
+   snapshot references.
+5. Commit the metadata removal first, asserting the resolved table UUID and
+   the enumerated ref state in the commit (`catalog/commit.rs`,
+   `AssertTableUUID`). A table dropped and recreated under the same name
+   after step 2 fails that assertion and the job stops. A crash after the
+   commit leaves unreferenced objects, which a later orphan pass reclaims;
+   nothing is lost.
 6. Delete the marked objects second, holding every key until the deletions
    are done. A crash between 5 and 6 leaves orphans, never a listed snapshot
    over missing files.
@@ -224,9 +233,11 @@ failure all stop the job, and an operator who wants the removal reruns it
 against a readable catalog.
 
 Iceberg snapshots share data files, manifests, delete files and deletion
-vectors, so a per-pin key alone is not enough. The invariant is that an
-object is removed only when no snapshot the catalog still lists references
-it, and step 4 is where it is enforced.
+vectors, so a per-pin key alone is not enough. Within table `T`, the
+invariant is that an object is removed only when no snapshot `T` still lists
+references it, and step 4 is where it is enforced. A reference from another
+table is outside this protocol: `add_files` and migrate must take the source
+table's key as well, or refuse a cross-table reference.
 
 The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
@@ -238,22 +249,29 @@ removal's set: an enumerated object referenced again, or an unreferenced
 object an orphan pass is about to delete.
 
 `publication_key` is therefore held by a path only when the snapshot it
-commits references an object the current ref does not already reference:
+commits references an existing object the current ref does not retain:
 `add_files`, migrate, restore, and any writer based on a snapshot other than
-the current ref. Such a path takes the key before it reads the objects it
-will reference, and re-reads the metadata after it acquires the key, because
-a removal may have committed while it waited. Its source is the table's
+the current ref. A new object is not such an object, which is why an append
+takes no key. Such a path takes the key before it reads the objects it will
+reference, and re-reads the metadata after it acquires the key, because a
+removal may have committed while it waited. Its source is the table's
 `table-uuid`, which the path resolves from the table it commits to.
+
+A prefix-listing orphan pass is a removal too: it takes `publication_key(T)`
+for the whole pass, so a path about to reference an old unreferenced object
+serializes with it. The grace period protects new objects; the key protects
+old ones.
 
 A path that commits from the current ref — the bound publisher, the legacy
 staged publisher, the FDW direct writer and compaction — references only
-objects the current ref retains or objects it just wrote, so it takes no key
-and is safe by that argument. The current-ref assertion is what makes it
-true: the bound publisher builds `AssertRefSnapshotId` into its proposal
-(`catalog/commit.rs`), and the write sessions check the writer pin against
-the loaded base (`session.rs`). The criterion, not the path name, is what a
-new path must be checked against. None of the key-taking paths exists in the
-tree today; the obligation binds them when they land.
+objects the current ref retains or objects it just wrote, so it takes no
+`publication_key` and is safe by that argument. The current-ref assertion is
+what makes it true: every current-ref path asserts `AssertRefSnapshotId` at
+commit (`session.rs`), and the bound publisher's prepare step also checks
+the writer pin against the loaded base (`session.rs`,
+`prepare_staged_append`). The criterion, not the path name, is what a new
+path must be checked against. None of the key-taking paths exists in the tree
+today; the obligation binds them when they land.
 
 A maintenance role needs no grant on any lakehouse object: the hold is a
 lock, not a row.

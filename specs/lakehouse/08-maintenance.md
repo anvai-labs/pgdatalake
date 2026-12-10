@@ -213,7 +213,9 @@ selection is a flagged M5 extension on the writer, not part of optimize.
   (unless `force`), or a snapshot whose `(table_uuid, pin)` retention key it
   cannot take exclusively; a reading cut holds that key shared for its whole
   transaction ([retention](modules/retention.md)). No registry is consulted:
-  a registry row is not a hold.
+  a registry row is not a hold. The protection is cut-only — the plain
+  managed base read and the FDW pinned read hold no key and remain
+  unprotected until their slices land.
 - Compaction reads at the current snapshot, writes new files, commits
   atomically — the same optimistic protocol as DML (doc 07). A compaction that
   loses the commit race retries (up to 3) then reports; it never blocks user
