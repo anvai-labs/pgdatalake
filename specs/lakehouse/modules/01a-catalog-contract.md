@@ -33,6 +33,8 @@ The concrete starting point is `PublishedTable::new` plus `open` or `prepare`. T
 
 An enrollment can also select an immutable metadata file on local disk or in an object store. The [serverless attachment design](01b-serverless-catalog-attach.md) supplies the same admitted snapshot with zero REST catalog requests and defines an optional persistent name index.
 
+The host records which input the caller requested and when it may change. An exact publication survives a retry subject to retention and authorization. A named release binds a publisher revision. A current-source request consults the authoritative catalog. The [workload experiments](01c-embedded-workload-experiments.md) specify retry, multi-input and offline behavior for these selections.
+
 These signatures describe observable behavior. Implement with ordinary Rust modules and inject only the capabilities a caller uses. The profile is selected from trusted local configuration. An adapter can implement discovery alone, exact reads alone, or both. An added REST provider typically supplies routing, authentication and capability data to one REST implementation.
 
 | Interface | Inputs and result | Responsibility |

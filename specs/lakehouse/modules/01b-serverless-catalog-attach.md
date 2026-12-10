@@ -1,6 +1,6 @@
 # Embedded Iceberg reads with no always-on catalog
 
-**Proposed read-only profile.** A job that knows the exact metadata file and snapshot can open an Iceberg table in process. Put the table metadata, manifests, delete files and data on an existing filesystem or object store. Start with this mode for a single Python job. Add a small persistent index if jobs need shared names. Start a REST service on demand when clients actually need a REST catalog.
+**Proposed read-only profile.** A job with an approved exact metadata file and snapshot can open an Iceberg table in process. Put the table metadata, manifests, delete files and data on an existing filesystem or object store. Use a publisher's versioned index for shared release names. For a request for the source's current head or its live policy, consult the enrolled authority. An existing provider catalog can serve this path. The [workload experiments](01c-embedded-workload-experiments.md) give the selection rules, counterexamples and release gates.
 
 Today the public Anvai `PublishedTable` opens a bound catalog route with S3 access. Production storage refuses arbitrary `file://` input. A production embedded local-root adapter, static metadata resolver, Azure and GCS profiles, and a packaged Python binding are proposed work. PyIceberg already offers a read-only `StaticTable.from_metadata` API which can serve as an independent oracle. [Current reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs) · [Storage boundaries](../04-storage.md) · [PyIceberg static tables](https://py.iceberg.apache.org/api/)
 
@@ -45,7 +45,7 @@ Module 01 implements the `PublishedResolver` interface for an independently enro
 
 For an example, take a trusted job grant for `file:///data/orders/`, metadata `metadata/v1.metadata.json`, its SHA-256 and table UUID, and requested pin `"9007199254740993"`. The local adapter opens beneath the grant's directory handle, checks the metadata and reads the exact snapshot. The equivalent S3 enrollment can point to `s3://tenant-a/orders/metadata/v1.metadata.json` with an S3-scoped grant. Each metadata file must itself reference objects in its enrolled store. Moving the metadata file between roots does not relocate absolute file references.
 
-A missing required pin returns `pin_unavailable`. A UUID or digest mismatch invalidates the attachment (`changed_binding`). Missing or unreadable referenced objects fail the scan with the relevant storage error, including after partial delivery. Retrying never advances to another file or snapshot. Current-ref requests against direct descriptors are outside this profile. An operator seeking a current source head uses the authoritative runtime catalog or publishes a new verified descriptor.
+A missing required pin returns `pin_unavailable`. A UUID or digest mismatch invalidates the attachment (`changed_binding`). Missing or unreadable referenced objects fail the scan with the relevant storage error, including after partial delivery. Retrying never advances to another file or snapshot. Use the authoritative runtime catalog for a current-source request. A newly published descriptor identifies the specific publication the producer observed.
 
 ## Storage profiles
 
