@@ -1,7 +1,7 @@
 """Compare physical Iceberg v2 and v3 pins through PostgreSQL, Rust, and Trino."""
 import argparse
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from importlib import import_module
 import json
@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -549,6 +549,79 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
             s3.delete_file(key)
 
 
+def check_partition_evolution(rust_reader):
+    """Read Trino's real S3 keys at pins on both sides of partition evolution."""
+    db = "partition_" + uuid.uuid4().hex
+    table = f"iceberg.{db}.events"
+    with ExitStack() as stack:
+        sql("postgres", f"CREATE DATABASE {db}")
+        stack.callback(sql, "postgres", f"DROP DATABASE {db}")
+        scoped.trino(f"CREATE SCHEMA iceberg.{db}")
+        stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
+        scoped.trino(f"CREATE TABLE {table}(id bigint, grp bigint) WITH (format='PARQUET', format_version=2)")
+        stack.callback(scoped.trino, f"DROP TABLE {table}")
+
+        scoped.trino(f"INSERT INTO {table} VALUES (1,10), (2,20)")
+        parent = scoped.catalog_identity(db)[2]["metadata"]["current-snapshot-id"]
+        scoped.trino(f"ALTER TABLE {table} SET PROPERTIES format_version=3")
+        scoped.trino(f"INSERT INTO {table} VALUES (3,20), (4,30)")
+        upgraded = scoped.catalog_identity(db)[2]["metadata"]["current-snapshot-id"]
+        scoped.trino(f"ALTER TABLE {table} SET PROPERTIES partitioning=ARRAY['grp']")
+        scoped.trino(f"INSERT INTO {table} VALUES (5,20), (6,30)")
+        prefix, _, enrolled = scoped.catalog_identity(db)
+        md = enrolled["metadata"]
+        evolved = md["current-snapshot-id"]
+        assert len({parent, upgraded, evolved}) == 3 and len(md["partition-specs"]) == 2
+        catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
+        port, requests = stack.enter_context(import_module("fdw-count-check").observe_object_store())
+        storage = f"http://127.0.0.1:{port}"
+        sql(db, f"""
+            CREATE EXTENSION lakehouse;
+            CREATE SERVER enrolled FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{catalog}', catalog_prefix '{prefix}', warehouse 'smoke',
+                s3_endpoint '{storage}', s3_region 'us-east-1',
+                storage_root '{md["location"]}', expected_table_uuid '{md["table-uuid"]}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER enrolled OPTIONS
+                (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+        """)
+        for name, pin, expected in [("parent", parent, [2]), ("upgraded", upgraded, [2, 3]),
+                                    ("evolved", evolved, [2, 3, 5])]:
+            sql(db, f"""CREATE FOREIGN TABLE {name}(id bigint, grp bigint) SERVER enrolled
+                OPTIONS (table '{db}.events', snapshot_id '{pin}')""")
+            predicate = "WHERE grp = CAST(20 AS BIGINT) ORDER BY id"
+            ref = scoped.trino(f"SELECT id FROM {table} FOR VERSION AS OF {pin} {predicate}")
+            assert list(map(int, ref.splitlines())) == expected
+            opened = {}
+            for pruning in (["off", "on"] if pin == evolved else ["on"]):
+                requests.clear()
+                rows = sql(db, f"SET lakehouse.rowgroup_pruning={pruning}; SELECT id FROM {name} {predicate}")
+                assert list(map(int, rows.splitlines())) == expected
+                assert requests and all(r[4] in (200, 206) and r[5] for r in requests)
+                # Decode the HTTP request target once to compare the observed object keys.
+                paths = {unquote(urlsplit(r[2]).path) for r in requests
+                         if urlsplit(r[2]).path.endswith(".parquet")}
+                opened[pruning] = paths
+                print(json.dumps({"case": "partition-evolution-" + name, "pin": str(pin), "rows": expected,
+                                  "pruning": pruning, "parquet_objects_opened": len(paths),
+                                  "object_methods": dict(Counter(r[1] for r in requests)),
+                                  "object_response_bytes": sum(r[6] for r in requests)}))
+            if pin == evolved:
+                excluded = {path for path in opened["off"] if "/grp=30/" in path}
+                assert excluded and any("/grp=20/" in path for path in opened["on"]), opened
+                assert opened["on"] == opened["off"] - excluded, opened
+        if rust_reader:
+            fields = next(s["fields"] for s in md["schemas"] if s["schema-id"] == md["current-schema-id"])
+            id_field = next(f["id"] for f in fields if f["name"] == "id")
+            check_rust_query(rust_reader, {
+                "table_uuid": md["table-uuid"], "storage_root": md["location"], "catalog_endpoint": catalog,
+                "catalog_prefix": prefix, "object_endpoint": storage, "namespace": db, "snapshot_id": evolved,
+            }, 3, fields, {
+                "id": "evolved-full-scan", "projection": [id_field],
+                "expected": {"schema_field_ids": [id_field], "row_count": 6,
+                             "rows_unordered": [[i] for i in range(1, 7)]},
+            })
+
+
 def check_vector(vector, compare_trino=False, rust_reader=None, *, partitioned=False, dv_writer=None, managed_anchor=False):
     db = "embedded_" + uuid.uuid4().hex
     reader = f"{db}_reader" if managed_anchor else None
@@ -592,3 +665,6 @@ if __name__ == "__main__":
     check_vector(None, args.trino, rust_reader, dv_writer=args.dv_writer.resolve() if args.dv_writer else None,
                  managed_anchor=args.managed_anchor)
     check_vector(None, args.trino, rust_reader, partitioned=True)
+
+    if args.trino:
+        check_partition_evolution(rust_reader)

@@ -59,6 +59,38 @@ The first lookup profile reads fresh in-band Iceberg metadata. It verifies the t
 
 The provider reads the object only after the catalog evidence matches. The manifest-list URI must remain under both the catalog metadata location and the independently bound table root. `PublicationStorage` supplies that root, the scoped credentials and the object byte and time budgets. One cache-bypassing ranged GET requests at most the byte limit plus one probe byte. The adapter accepts only a complete object within the limit and streams its SHA-256 without retaining the body. The deadline covers the object request, retries and body. The worker integration owns binding resolution and immutable manifests and data. This lookup verifies the introducing snapshot and its manifest list. Full table-data qualification belongs to the worker and independent-reader smoke. Its outcomes are verified acceptance at an exact snapshot or unresolved. Transport errors leave the attempt unresolved for scheduling purposes. An inconclusive lookup never authorizes another send.
 
+## S3 object keys for published reads
+
+Under an independently enrolled S3 root, the Rust reader accepts literal
+`=` in a descendant object key. Trino's identity partition writer, for
+example, places Parquet files under `grp=20/`. The kernel hands the original
+key to the S3 client for signing. It reads partition values and their spec
+IDs from Iceberg metadata. The catalog prefix and enrolled root have their
+own component validation. Publication validates its destinations under its
+write contract. Object keys with percent escapes remain outside this read
+profile.
+
+The Trino 484 partition-evolution fixture creates a v2 table, upgrades to
+v3, then changes the partition spec before a new append. For `grp = 20`,
+the scoped stock PostgreSQL 19 reader and Trino returned IDs `[2]`,
+`[2, 3]` and `[2, 3, 5]` at the three respective pins. The embedded Rust
+reader returned the six expected IDs on a full scan of the final pin.
+
+| Identical predicate at the evolved pin | Parquet objects opened | Signed object GETs | Object response bytes |
+|---|---:|---:|---:|
+| Reader pruning off | 4 | 16 | 23,888 |
+| Reader pruning on | 3 | 13 | 23,539 |
+
+These are observed whole-query S3 reads from one paired run, including
+object metadata. Both arms use the new key admission. The difference
+measures the existing pruning path on this layout. The recorder excludes
+the REST catalog. The enabled
+arm opened the matching `grp=20` object and skipped the `grp=30` object.
+The regression checks exact rows and excluded object identities. Run it with
+`embedded-reader-fdw-check.py --trino` and supply `--rust-reader` to check
+the owned Arrow stream. [Published reader](02d-embedded-published-reader.md) ·
+[Physical reader and pruning](02f-file-reader-dispatch.md)
+
 ## Independent test package
 
 The commit transport now sends one POST per attempt and recognizes a requirement rejection from the typed catalog response. Redirects, ambiguous gateway failures and unusable success replies surface as unknown. Append planning can still retry a proven conflict. The standalone acceptance lookup is available. Bounded digest reads are integrated into the Rust lookup. Worker takeover and durable definitive rejection remain delivery items. [Catalog implementation and fault tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/catalog/commit.rs)

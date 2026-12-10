@@ -89,10 +89,16 @@ impl From<StorageError> for TaskOpenError {
 }
 
 pub(crate) fn valid_component(component: &str) -> bool {
+    canonical_component(component, false)
+}
+
+fn canonical_component(component: &str, allow_equals: bool) -> bool {
     !matches!(component, "" | "." | "..")
-        && component
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        && component.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b'_')
+                || (allow_equals && byte == b'=')
+        })
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
@@ -148,7 +154,9 @@ impl S3ReadRoot {
     fn relative_path<'a>(&self, uri: &'a str) -> Result<&'a str, StorageError> {
         uri.strip_prefix(&self.uri)
             .and_then(|tail| tail.strip_prefix('/'))
-            .filter(|tail| valid_path(tail))
+            // Equality signs are literal S3 key bytes. Iceberg partition
+            // values come from manifests and are never parsed from this key.
+            .filter(|tail| tail.split('/').all(|part| canonical_component(part, true)))
             .ok_or_else(|| {
                 StorageError::ReadDenied("object is outside the approved table root".into())
             })
@@ -1054,6 +1062,36 @@ mod tests {
         ] {
             assert!(matches!(
                 root.check_object(uri),
+                Err(StorageError::ReadDenied(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn scoped_reads_preserve_literal_partition_directories() {
+        let root = S3ReadRoot::parse("s3://bucket/warehouse/events".into()).unwrap();
+        for relative in [
+            "data/grp=20/file.parquet",
+            "data/year=2026/month=12/file.parquet",
+            "data/label=/file.parquet",
+            "data/label=a=b/file=1.parquet",
+        ] {
+            let uri = format!("{}/{relative}", root.uri());
+            let Location::S3 { bucket, key, .. } = root.object_location(&uri).unwrap() else {
+                panic!("expected an S3 object");
+            };
+            assert_eq!(bucket, "bucket");
+            assert_eq!(key, format!("warehouse/events/{relative}"));
+        }
+        assert!(!valid_path("warehouse/grp=20"));
+        assert!(S3ReadRoot::parse("s3://bucket/warehouse/grp=20".into()).is_err());
+        for relative in [
+            "data/grp=20/",
+            "data/grp=20//file.parquet",
+            "data/grp=2%30/file.parquet",
+        ] {
+            assert!(matches!(
+                root.check_object(&format!("{}/{relative}", root.uri())),
                 Err(StorageError::ReadDenied(_))
             ));
         }
