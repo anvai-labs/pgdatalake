@@ -13,7 +13,9 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
-from pyarrow import fs
+from pyarrow import fs, parquet as pq
+from avro.datafile import DataFileReader
+from avro.io import DatumReader
 
 from embedded_reader_fixture import (
     V3_CHILD, V3_GRANDCHILD, V3_PARENT, V3_PARTITIONED_UUID, V3_SCHEMA, V3_UUID, VECTOR_PATH,
@@ -143,16 +145,16 @@ def check_queries(db, vector, catalog_calls, route, compare_trino, rust_reader, 
         }))
 
 
-def enroll_grandchild(db, reader, binding):
+def enroll_managed_reader(db, reader, binding, columns, schema_id, spec_id, pin):
     binding_id = uuid.uuid4()
     sql(db, f"""
         CREATE SERVER managed_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{binding["catalog_endpoint"]}', warehouse 'smoke', s3_endpoint '{binding["object_endpoint"]}');
-        CREATE TABLE managed(score bigint) USING lakehouse WITH (write_mode='staged');
+        CREATE TABLE managed({columns}) USING lakehouse WITH (write_mode='staged');
         SELECT lakehouse.attach_table('managed', '{db}.events', 'managed_catalog');
         SELECT lakehouse.enroll_managed_capture_with_anchor('managed', '{db}.events', 'managed_catalog',
             '{uuid.uuid4()}', '{binding_id}', '{uuid.uuid4()}', '{binding["table_uuid"]}',
-            '{binding["storage_root"]}', 0, 0, {V3_GRANDCHILD});
+            '{binding["storage_root"]}', {schema_id}, {spec_id}, {pin});
         GRANT SELECT ON managed TO {reader};
         GRANT USAGE ON SCHEMA lakehouse TO {reader};
         CREATE SERVER reader FOREIGN DATA WRAPPER lakehouse_publication_credentials;
@@ -414,6 +416,14 @@ def check_write_observer(endpoint, calls):
         calls.clear()
 
 
+def fixture_s3(endpoint):
+    address = urlsplit(endpoint)
+    return fs.S3FileSystem(
+        endpoint_override=address.netloc, scheme=address.scheme, region="us-east-1",
+        access_key="lakehouse-test", secret_key="lakehouse-test-password",
+    )
+
+
 def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_writer=None, managed_reader=None):
     root = f"warehouse/{db}"
     location = "s3://" + root
@@ -425,11 +435,7 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
         table_uuid = vector["table"]["table_uuid"]
     pointer = f"{location}/{metadata.relative_to(local).as_posix()}"
     endpoint = os.getenv("LH_S3", "http://127.0.0.1:9000")
-    address = urlsplit(endpoint)
-    s3 = fs.S3FileSystem(
-        endpoint_override=address.netloc, scheme=address.scheme, region="us-east-1",
-        access_key="lakehouse-test", secret_key="lakehouse-test-password",
-    )
+    s3 = fixture_s3(endpoint)
     uploaded = set()
 
     def upload_new_files():
@@ -463,7 +469,7 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
                 auth = headers.get("Authorization", "")
                 if not auth.startswith("AWS4-HMAC-SHA256 Credential=lakehouse-test/"):
                     return 403, [], b""
-                return scoped.upstream(address.netloc, method, path, dict(headers))
+                return scoped.upstream(urlsplit(endpoint).netloc, method, path, dict(headers))
 
             object_origin = (scoped.recorder(load_object, record_all_methods=bool(managed_reader))
                              if vector is None else nullcontext(endpoint))
@@ -528,7 +534,7 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
                         sql(db, f"""CREATE FOREIGN TABLE grandchild(score bigint) SERVER enrolled
                                    OPTIONS (table '{db}.events', snapshot_id '{V3_GRANDCHILD}')""")
                         if managed_reader:
-                            enroll_grandchild(db, managed_reader, rust_binding)
+                            enroll_managed_reader(db, managed_reader, rust_binding, "score bigint", 0, 0, V3_GRANDCHILD)
                     sql(db, f"""
                         CREATE FOREIGN TABLE parent(score bigint) SERVER enrolled
                             OPTIONS (table '{db}.events', snapshot_id '{V3_PARENT}');
@@ -549,16 +555,151 @@ def run(db, vector, local, compare_trino, rust_reader, *, partitioned=False, dv_
             s3.delete_file(key)
 
 
-def check_partition_evolution(rust_reader):
+def live_file_entries(metadata, pin, s3):
+    def records(uri):
+        with s3.open_input_file(uri.removeprefix("s3://")) as source:
+            with DataFileReader(source, DatumReader()) as reader:
+                return list(reader)
+
+    snap = next(s for s in metadata["snapshots"] if s["snapshot-id"] == pin)
+    return [(manifest["partition_spec_id"], entry["data_file"])
+            for manifest in records(snap["manifest-list"])
+            for entry in records(manifest["manifest_path"]) if entry["status"] in (0, 1)]
+
+
+def evolved_delete_inventory(md, before, after, deleted):
+    """Locate the independently written rows and their file-relative positions."""
+    s3 = fixture_s3(os.getenv("LH_S3", "http://127.0.0.1:9000"))
+    parent_files = live_file_entries(md, before, s3)
+    child_files = live_file_entries(md, after, s3)
+    assert all(f["content"] == 0 for _, f in parent_files)
+
+    def data_inventory(entries):
+        return {(spec, f["file_path"]) for spec, f in entries if f["content"] == 0}
+
+    inventory = data_inventory(parent_files)
+    assert inventory == data_inventory(child_files)
+    physical = {}
+    for spec, uri in inventory:
+        with s3.open_input_file(uri.removeprefix("s3://")) as source:
+            rows = pq.ParquetFile(source).read(columns=["id", "grp"]).to_pylist()
+        for pos, row in enumerate(rows):
+            label = (row["id"], row["grp"])
+            assert label not in physical
+            physical[label] = (spec, uri, pos)
+    assert set(physical) == {(1, 10), (2, 20), (3, 20), (4, 30), (5, 20), (6, 30),
+                             (7, 30), (3, 30), (8, 30), (9, 40)}
+    targets = {(physical[label][0], physical[label][1]) for label in deleted}
+    assert len({spec for spec, _ in targets}) == 2
+    # Swapping the two one-row vectors must change the visible result.
+    offsets = {physical[label][2] for label in deleted}
+    assert len(offsets) == 2 and min(offsets) > 0, physical
+    delete_files = [(spec, f) for spec, f in child_files if f["content"] != 0]
+    assert len(delete_files) == 2
+    assert all(f["content"] == 1 and f["file_format"].upper() == "PUFFIN"
+               and f["record_count"] == 1 for _, f in delete_files)
+    assert {(spec, f["referenced_data_file"]) for spec, f in delete_files} == targets
+
+    return physical, {f["file_path"] for _, f in delete_files}
+
+
+def check_evolved_deletes(db, table, rust_reader, binding, requests):
+    # id=3 appears under both specs. (id,grp) labels one physical row
+    # unambiguously so the fixture can compare each survivor to its source.
+    scoped.trino(f"INSERT INTO {table} VALUES (7,30), (3,30), (8,30), (9,40)")
+    before = scoped.catalog_identity(db)[2]["metadata"]["current-snapshot-id"]
+    scoped.trino(f"DELETE FROM {table} WHERE id IN (2,8)")
+    enrolled = scoped.catalog_identity(db)[2]
+    md = enrolled["metadata"]
+    after = md["current-snapshot-id"]
+    deleted = {(2, 20), (8, 30)}
+    physical, vectors = evolved_delete_inventory(md, before, after, deleted)
+
+    def request_path(uri):
+        return "/" + uri.removeprefix("s3://")
+
+    data_paths = {request_path(uri) for _, uri, _ in physical.values()}
+    excluded = request_path(physical[9, 40][1])
+    puffins = {request_path(uri) for uri in vectors}
+    fields = next(s["fields"] for s in md["schemas"] if s["schema-id"] == md["current-schema-id"])
+    projected = [next(f["id"] for f in fields if f["name"] == n) for n in ("id", "grp")]
+    for name, pin, removed in [("before_delete", before, set()), ("after_delete", after, deleted)]:
+        expected = sorted(physical.keys() - removed)
+        reference = scoped.trino(f'SELECT id, grp, "$path" FROM {table} FOR VERSION AS OF {pin}')
+        reference_rows = sorted((int(a), int(b), uri) for a, b, uri in
+                                (line.split("\t") for line in reference.splitlines()))
+        assert reference_rows == [(a, b, physical[a, b][1]) for a, b in expected]
+        sql(db, f"""CREATE FOREIGN TABLE {name}(id bigint, grp bigint) SERVER enrolled
+            OPTIONS (table '{db}.events', snapshot_id '{pin}')""")
+        predicate = "WHERE grp BETWEEN 20::bigint AND 30::bigint"
+        qualified = [(a, b) for a, b in expected if 20 <= b <= 30]
+        expected_ids = [a for a, _ in qualified]
+        assert expected_ids.count(3) == 2
+        id_only = sql(db, f"SELECT id FROM {name} {predicate} ORDER BY id")
+        assert list(map(int, id_only.splitlines())) == expected_ids
+        for mode in ("off", "on"):
+            requests.clear()
+            result = sql(db, f"""SET lakehouse.rowgroup_pruning={mode};
+                SELECT id, grp FROM {name} {predicate} ORDER BY id, grp""")
+            actual = [tuple(map(int, line.split("|"))) for line in result.splitlines()]
+            assert actual == qualified
+            assert requests and all(r[4] in (200, 206) and r[5] for r in requests)
+            opened = {unquote(urlsplit(r[2]).path) for r in requests}
+            data_opened = {path for path in opened if path.endswith(".parquet")}
+            vectors_opened = {path for path in opened if path.endswith(".puffin")}
+            assert data_opened == (data_paths if mode == "off" else data_paths - {excluded}), data_opened
+            assert vectors_opened == (puffins if removed else set()), vectors_opened
+            print(json.dumps({"case": "evolved-" + name, "pin": str(pin), "pruning": mode,
+                              "ids": [a for a, _ in actual], "object_methods": dict(Counter(r[1] for r in requests)),
+                              "object_response_bytes": sum(r[6] for r in requests),
+                              "parquet_objects_opened": len(data_opened), "puffin_objects_opened": len(vectors_opened),
+                              "deleted_rows": [{"id": k[0], "spec_id": physical[k][0], "position": physical[k][2]}
+                                               for k in sorted(removed)]}))
+        if rust_reader:
+            check_rust_query(rust_reader, binding | {"snapshot_id": pin}, 3, fields, {
+                "id": name, "projection": projected, "expected": {"schema_field_ids": projected,
+                    "row_count": len(expected), "rows_unordered": expected}})
+    return enrolled
+
+
+def check_evolved_managed(db, reader, binding, enrolled, requests):
+    md = enrolled["metadata"]
+    pin = md["current-snapshot-id"]
+    enroll_managed_reader(db, reader, binding, "id bigint, grp bigint", md["current-schema-id"],
+                          md["default-spec-id"], pin)
+    pointer = "/" + enrolled["metadata-location"].removeprefix("s3://")
+    refused = import_module("managed-v3-delete-guard").refused
+    for segments in (0, 1):
+        if segments:
+            sql(db, "INSERT INTO managed VALUES (3, 25)")
+        assert int(sql(db, f"SELECT count(*) FROM {SEG} WHERE relid='managed'::regclass")) == segments
+        for statement in ("SELECT id, grp FROM managed", "SELECT count(*) FROM managed"):
+            requests.clear()
+            refused(db, f"SET ROLE {reader}; {statement}", "0A000", "unpartitioned spec")
+            assert requests and all(r[1] == "GET" and unquote(urlsplit(r[2]).path) == pointer
+                                    and r[4] in (200, 206) and r[5] for r in requests), requests
+            print(json.dumps({"case": "evolved-managed-refusal", "pin": str(pin), "statement": statement,
+                              "visible_segments": segments, "sqlstate": "0A000", "metadata_gets": len(requests),
+                              "object_response_bytes": sum(r[6] for r in requests)}))
+
+
+def check_partition_evolution(rust_reader, managed_anchor=False):
     """Read Trino's real S3 keys at pins on both sides of partition evolution."""
     db = "partition_" + uuid.uuid4().hex
     table = f"iceberg.{db}.events"
+    reader = f"{db}_reader" if managed_anchor else None
     with ExitStack() as stack:
-        sql("postgres", f"CREATE DATABASE {db}")
+        if reader:
+            sql("postgres", f"CREATE ROLE {reader}")
+            stack.callback(sql, "postgres", f"DROP ROLE {reader}")
+        options = " TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'" if reader else ""
+        sql("postgres", f"CREATE DATABASE {db}{options}")
         stack.callback(sql, "postgres", f"DROP DATABASE {db}")
         scoped.trino(f"CREATE SCHEMA iceberg.{db}")
         stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
-        scoped.trino(f"CREATE TABLE {table}(id bigint, grp bigint) WITH (format='PARQUET', format_version=2)")
+        # Sorting makes the two delete targets occupy distinct nonzero file positions.
+        scoped.trino(f"CREATE TABLE {table}(id bigint, grp bigint) "
+                     "WITH (format='PARQUET', format_version=2, sorted_by=ARRAY['id'])")
         stack.callback(scoped.trino, f"DROP TABLE {table}")
 
         scoped.trino(f"INSERT INTO {table} VALUES (1,10), (2,20)")
@@ -609,17 +750,20 @@ def check_partition_evolution(rust_reader):
                 excluded = {path for path in opened["off"] if "/grp=30/" in path}
                 assert excluded and any("/grp=20/" in path for path in opened["on"]), opened
                 assert opened["on"] == opened["off"] - excluded, opened
+        binding = {"table_uuid": md["table-uuid"], "storage_root": md["location"],
+                   "catalog_endpoint": catalog, "catalog_prefix": prefix,
+                   "object_endpoint": storage, "namespace": db}
         if rust_reader:
             fields = next(s["fields"] for s in md["schemas"] if s["schema-id"] == md["current-schema-id"])
             id_field = next(f["id"] for f in fields if f["name"] == "id")
-            check_rust_query(rust_reader, {
-                "table_uuid": md["table-uuid"], "storage_root": md["location"], "catalog_endpoint": catalog,
-                "catalog_prefix": prefix, "object_endpoint": storage, "namespace": db, "snapshot_id": evolved,
-            }, 3, fields, {
+            check_rust_query(rust_reader, binding | {"snapshot_id": evolved}, 3, fields, {
                 "id": "evolved-full-scan", "projection": [id_field],
                 "expected": {"schema_field_ids": [id_field], "row_count": 6,
                              "rows_unordered": [[i] for i in range(1, 7)]},
             })
+        enrolled = check_evolved_deletes(db, table, rust_reader, binding, requests)
+        if reader:
+            check_evolved_managed(db, reader, binding, enrolled, requests)
 
 
 def check_vector(vector, compare_trino=False, rust_reader=None, *, partitioned=False, dv_writer=None, managed_anchor=False):
@@ -646,7 +790,7 @@ if __name__ == "__main__":
     parser.add_argument("--rust-reader", type=Path, help="also compare the pins using the published_reader_fixture example")
     parser.add_argument("--dv-writer", type=Path, help="prepare a replacement DV using the Rust managed API")
     parser.add_argument("--managed-anchor", action="store_true",
-                        help="also compare the fork's managed SELECT and COUNT at the prepared v3 grandchild")
+                        help="also check the fork's managed SELECT and COUNT at single-spec and evolved v3 anchors")
     args = parser.parse_args()
     if args.managed_anchor and not (args.trino and args.rust_reader and args.dv_writer):
         parser.error("--managed-anchor requires --trino, --rust-reader and --dv-writer")
@@ -667,4 +811,4 @@ if __name__ == "__main__":
     check_vector(None, args.trino, rust_reader, partitioned=True)
 
     if args.trino:
-        check_partition_evolution(rust_reader)
+        check_partition_evolution(rust_reader, args.managed_anchor)
