@@ -473,6 +473,35 @@ input to the admitted scan. The matched q35 experiment used literal bounds.
 [Physical tile selection and host inputs](02d-embedded-published-reader.md#physical-tile-selection) ·
 [Measured q35 case](../21-cache-performance-plan.md#q35-wire-and-operator-comparison-with-duckdb)
 
+### Original-position receipt
+
+The kernel can prune flat Parquet groups on delete-bearing files while retaining
+their original row positions. The single-middle-group regression starts at row
+1,024. The discontiguous control uses three groups of 257 rows, two projected
+integer columns, three position-delete entries and three vector entries. The full
+and pruned arms apply the same residual and return the same 510 value/position
+tuples. The loopback range recorder measured only data GETs after the footer.
+
+| Coverage | Data GETs | Response bytes |
+|---|---:|---:|
+| All three groups | 6 | 14,352 |
+| Groups 0 and 2 | 4 | 9,568 |
+
+The scoped SQL fixture puts the only `score = 30` row at position 1 in the
+second file. PostgreSQL 19.0 examined three groups and pruned two at each of
+two pins. The parent returned `[30]` and the child with a deletion vector
+returned `[]`. Trino 484 reproduced both results on the same pins.
+The Rust wire receipt and the SQL cross-engine receipt measure different
+fixtures. Neither establishes an SF1/SF10 latency or billing delta.
+
+For workload qualification, select admitted delete-bearing files with multiple
+groups at both scales. Record paths by opaque fixture ID, pin, exact result bag,
+original positions in the reference fixture, groups considered and retained,
+whole-query GET/HEAD/LIST attempts, response bytes, and repeated first-row and
+completion latency. Include a full-coverage predicate as a control. Compare
+range policies only at equal surviving coverage. Managed overlays with local
+deletes need a separate same-cut identity and multiplicity comparison.
+
 ### Implementation gates in dependency order
 
 1. **Prove pruning in the kernel.** Use a Rust test producer for a strict
@@ -481,8 +510,9 @@ input to the admitted scan. The matched q35 experiment used literal bounds.
    completion, early close, unknown statistics and changed parameters.
    Compare the result bag against an exhaustive scan. Every surviving task
    appears once per scan and an incomplete domain retains the ordinary
-   coverage. Preserve existing guards for position deletes, nonempty deletion
-   vectors and consumers requiring absolute row identities.
+   coverage. When a file-level predicate reaches the Parquet cursor, use its
+   original-position contract for position deletes and deletion vectors. Any
+   host path exposing tuple identities still needs its own admission and tests.
 2. **Deliver a real build dependency.** Start with one backend on the stock
    and fork FDW. During a deliberately delayed build, observe zero probe
    data-file opens. Check EXPLAIN, LIMIT 0/1, cursor suspension, rescan with

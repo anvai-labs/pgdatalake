@@ -42,11 +42,12 @@ reader. A Python or Rust caller gets published visibility at its pin. Row filter
 enforced by the host remain that host's responsibility. Raw URLs, reused cache
 entries and a caller-supplied snapshot number cannot substitute for admission.
 
-File positions are file-absolute when used for position deletes, deletion vectors or
-COW identity. Skipping earlier row groups can change stream offsets. A host requesting
-physical identities needs a mapping to original row groups or a plan that preserves
-them. Keep unsupported identity-bearing plans closed. Use the existing per-handle
-storage cache, validated ranges, projection and the growth policy selected by the host.
+The shared Parquet reader derives file-absolute positions for position deletes,
+deletion vectors and COW identity from the original footer row groups. Each batch
+covers a contiguous interval even when Arrow packs several disjoint groups into a
+single decode. Owned batches compact the survivors after delete evaluation. The host
+must admit its own identity-bearing plan and manage its overlay. The reusable reader
+contract and physical tests are in [02](02-iceberg-reader.md#original-row-positions-after-parquet-pruning).
 
 The Rust adapter pulls one batch at a time. Allow one in-flight
 pull per stream. A returned array may outlive the cursor, so charge its retained
