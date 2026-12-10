@@ -37,7 +37,7 @@ default 64MB, in `pg_tmp`), deleted at commit/abort.
 ```
 PRE-COMMIT (at CommitTransaction):
   1. flush staged batches → Parquet data files / DV blobs in <location>/data
-     *(amended 2026-12-09: a direct append stages at most
+     *(amended 2026-12-10: a direct append stages at most
      `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
      the rest into the writer, one file per subtransaction run, discarding by
      subtransaction id on abort — module 05c)*

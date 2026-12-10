@@ -46,7 +46,7 @@ on the fork build and, with `--stock`, on the stock PG19 package.
 | # | Case | Asserts |
 |---|---|---|
 | F1 | `INSERT` then `COMMIT`, no concurrency | exact read-back through the FDW; pyarrow reads the same rows from the committed file; a foreign table pinned to the older snapshot still returns the original rows; one append snapshot, one file set |
-| F2 | `INSERT` then `ROLLBACK`; `INSERT` in a savepoint then `ROLLBACK TO` | no new snapshot; the committed append excludes the rolled-back rows; no object referenced by any snapshot (rows are staged C-side: an aborted transaction uploads nothing) *(amended 2026-12-09: true below `lakehouse.direct_stage_max_size`; a streamed append (module 05c) uploads a file per subtransaction run before the commit, and an aborted transaction leaves those files as orphans — B2)* |
+| F2 | `INSERT` then `ROLLBACK`; `INSERT` in a savepoint then `ROLLBACK TO` | no new snapshot; the committed append excludes the rolled-back rows; no object referenced by any snapshot (rows are staged C-side: an aborted transaction uploads nothing) *(amended 2026-12-10: true below `lakehouse.direct_stage_max_size`; a streamed append (module 05c) uploads a file per subtransaction run before the commit, and an aborted transaction leaves those files as orphans — B2)* |
 | F3 | `COPY FROM` across a batch boundary and a file-size boundary | one append snapshot each; rows exact; files respect the target file size; inserted counts match |
 | F4 | Concurrent writer moves `main` (compatible append) | rebased and committed once; a non-rebaseable change is `40001` with no partial state after `1 + lakehouse.commit_retries` attempts (default 3; 1 → two, 0 → one) |
 | F5 | `statement_timeout` while the writer opens the table, during a one-row and a multi-batch `COPY` | no snapshot; the next transaction stages and commits normally |
@@ -58,7 +58,8 @@ on the fork build and, with `--stock`, on the stock PG19 package.
 | F11 | Fragmentation canary | files and bytes produced per single-row transaction reported to the operator; the product doc's cost statement holds (five single-row transactions: five snapshots, five 927-byte data files, ten metadata objects) |
 
 The bounded-staging band ([module 05c](05c-fdw-bounded-staging.md), landed
-2026-12-09) is qualified by B1–B9 in the same fixture.
+2026-12-10) is qualified by B1–B7 and B9–B11 in the same fixture (B8 is
+the mutation list, recorded in #239's body).
 
 | # | Case | Asserts |
 |---|---|---|
