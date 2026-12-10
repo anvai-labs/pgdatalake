@@ -768,6 +768,29 @@ The loopback TableAM fixture uses two enrollments, one with each pin as head. Fo
 
 **Savepoint rollback.** A refused bound DELETE or a staged INSERT rolled back to a savepoint must leave the previous SELECT and COUNT readable in the same transaction. Both paths check the current enrollment and the live row and mutation state. An empty bookkeeping entry for the same binding can remain until transaction end. A surviving staged row still causes a new bound scan to refuse before origin access. A row cursor opened before a later local INSERT keeps its installed cut through its last fetch. The fixture checks both enrolled pins and targets only the second file's first row where two rows share the score 20. [Savepoint controls](../../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
+#### V3 evolved partition cut
+
+The fork fixture enrolls the current `main` snapshot and default spec of
+a Trino table with spec 0 and spec 1 files and an active deletion vector
+for each spec. A role with a read grant exercises both SELECT and COUNT,
+first with an empty ledger, then after a committed INSERT adds a local
+segment. Each statement refused the partition layout with SQLSTATE
+`0A000` after one signed metadata GET. Neither manifests nor data or
+delete payloads were opened. The spec check runs before the membership
+check. This result establishes the admission boundary in both ledger
+states. The existing single-spec fixture covers the independent visible
+segment refusal. [Evolved pin and published results](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding) ·
+[Managed fixture](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py)
+
+Qualify an empty-ledger evolved anchor first. Bind each file and its
+applicable deletes to its own spec in the shared planner, then compare
+managed SELECT and COUNT with the exact published survivors at the same
+pin. Admitting local segments additionally requires the ledger owner's
+membership proof under the original PostgreSQL statement snapshot.
+Exercise a local duplicate, concurrent commit and rescan before widening
+admission. Embedded hosts consume the published stream under their own
+visibility contract. [Published host contract](02d-embedded-published-reader.md)
+
 #### Published file scheduling after cut selection
 
 Once exact planning selects the compatible pin, the TableAM can overlap the
