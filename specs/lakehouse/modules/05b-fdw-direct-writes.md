@@ -245,7 +245,7 @@ the amendment where it changes one.
   and 7.)*
 - ~~Rows are held in the transaction's memory until pre-commit, as on the
   managed cow path; a bounded-memory COPY needs the writer to accept a
-  subtransaction-aware discard.~~ *(Designed and landed 2026-12-09:
+  subtransaction-aware discard.~~ *(Designed 2026-12-09 and landed 2026-12-10:
   [module 05c](05c-fdw-bounded-staging.md) — staged below
   `lakehouse.direct_stage_max_size` (256 MB by default), streamed into the
   writer above it, with files that never mix subtransactions and a discard

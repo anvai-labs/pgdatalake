@@ -1,12 +1,12 @@
 # FDW direct append: bounded staging (proposed design)
 
-**Status: IMPLEMENTED 2026-12-09** (`fdw_modify.c`'s streamed mode; the
+**Status: IMPLEMENTED 2026-12-10** (`fdw_modify.c`'s streamed mode; the
 writer's `pg_datalake_write_push_sub`, `pg_datalake_write_discard_from`
-and `pg_datalake_write_pending_rows`; qualified by B1–B11 of
+and `pg_datalake_write_pending_rows`; qualified by B1–B7 and B9–B11 of
 [fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)
-on the fork build and the stock PG19 package). *(Superseded 2026-12-09:
-this page opened as "PROPOSAL — design, not implemented" on the same day
-it was designed, #237; the design text below is kept as written, with the
+on the fork build and the stock PG19 package). *(Superseded 2026-12-10:
+this page opened as "PROPOSAL — design, not implemented" on 2026-12-09,
+the day it was designed, #237; the design text below is kept as written, with the
 implementation's departures noted in §7.)*
 
 **Read** [module 05b](05b-fdw-direct-writes.md) (the band this extends),
@@ -183,7 +183,8 @@ tables; any change to what a `COMMIT` asserts or to the commit bound.
 ## 6. Supersession record
 
 *Executed 2026-12-10 (#239):* 05b §8's last bullet is struck with its landed
-note, B1–B11 sit in module 05's boundary-contract table next to F1–F11 with
+note, B1–B7 and B9–B11 sit in module 05's boundary-contract table next to F1–F11 with
+(B8 is the mutation list, recorded in #239's body)
 F2's parenthetical amended by a dated note, and spec 07 §2's commit
 protocol names the GUC.
 
