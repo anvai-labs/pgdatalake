@@ -30,7 +30,7 @@ root before making a storage request. A cache-bypassing ranged read
 requires one complete metadata object within 8 MiB, with an independent
 four-second deadline covering the SDK request and body. Gzip expansion
 also stops at 8 MiB. The decoded object must match the enrolled table UUID
-and root and use Iceberg v2. The ceilings apply to this scoped profile
+and root and use an admitted table format version (v2 or v3). The ceilings apply to this scoped profile
 and can cause a provider-unavailable response for a large inventory.
 
 The internal `ReadBinding::observe` method returns the metadata with its
