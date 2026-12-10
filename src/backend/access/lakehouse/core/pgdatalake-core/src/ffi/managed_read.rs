@@ -89,7 +89,7 @@ impl ManagedReadObservation {
         Ok(())
     }
 
-    fn plan_exact(self, pin: i64) -> Result<ScanSession, ReadError> {
+    fn plan_exact(self, pin: i64, hint: &str) -> Result<(ScanSession, bool), ReadError> {
         if !self.pins.contains(&pin) {
             return Err(ReadError(
                 PgDatalakeReadStatus::ReadPinUnavailable,
@@ -103,8 +103,23 @@ impl ManagedReadObservation {
             ));
         }
         self.check_schema(pin)?;
-        let read = self.observed.plan_snapshot(pin, None)?.prepare_managed()?;
-        Ok(ScanSession::from_read_plan(read))
+        // A local v3 tombstone must resolve against the original full task
+        // inventory. V2 also has its own overlay contract. Keep those scans whole.
+        let predicate = if !hint.is_empty()
+            && self.v3_layout == Some(ManagedV3PartitionLayout::IdentityHistory)
+        {
+            self.observed
+                .metadata()
+                .current_schema()
+                .and_then(|schema| crate::managed_visibility::bind_integer_pruning(schema, hint))
+        } else {
+            None
+        };
+        let read = self
+            .observed
+            .plan_snapshot(pin, predicate.as_ref())?
+            .prepare_managed()?;
+        Ok((ScanSession::from_read_plan(read), predicate.is_some()))
     }
 }
 
@@ -278,10 +293,45 @@ pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
+    pg_datalake_managed_read_plan_exact_filtered(
+        owner,
+        pin,
+        ptr::null(),
+        ptr::null_mut(),
+        status_out,
+        err_buf,
+        err_len,
+    )
+}
+
+/// Consume a certified cut and optionally bind a typed pruning candidate.
+/// A declined candidate preserves the full scan and reports false.
+///
+/// # Safety
+/// Same owner and buffer contract as `pg_datalake_managed_read_plan_exact`.
+/// A non-null hint must be a NUL-terminated string. A non-null applied flag
+/// must be writable for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact_filtered(
+    owner: *mut *mut ManagedReadObservation,
+    pin: i64,
+    hint: *const c_char,
+    applied: *mut bool,
+    status_out: *mut PgDatalakeReadStatus,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut ScanSession {
     let result = std::panic::catch_unwind(|| {
+        if let Some(output) = applied.as_mut() {
+            *output = false;
+        }
         let observation = take_owner(owner)
             .ok_or_else(|| ReadError::unsupported("no managed read observation is available"))?;
-        observation.plan_exact(pin)
+        let (session, used) = observation.plan_exact(pin, &borrow_string(hint))?;
+        if let Some(output) = applied.as_mut() {
+            *output = used;
+        }
+        Ok(session)
     })
     .unwrap_or_else(|_| Err(runtime_error()));
     return_read_handle(result, status_out, err_buf, err_len)

@@ -149,7 +149,6 @@ extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions
 extern bool lakehouse_cache_enabled;
 extern bool lakehouse_join_key_pruning;
 extern bool lakehouse_read_coalescing;
-extern bool lakehouse_rowgroup_pruning;
 extern bool lakehouse_read_profile_enabled;
 extern int	lakehouse_read_window_growth;
 extern bool lakehouse_parallel_small_ranges;

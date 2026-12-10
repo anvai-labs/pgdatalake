@@ -2198,6 +2198,7 @@ typedef struct LakehouseTableScanDescData
 	struct ManagedReadObservation *read_observation;
 	ManagedReadAdmission admission;
 	bool		v3_local_delete_allowed;
+	bool		cut_pruning_applied;
 
 	/*
 	 * The relation's one committed managed v3 tombstone (spec 18, the ledger
@@ -2524,7 +2525,7 @@ static TableScanDesc
 lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 							ScanKey key, ParallelTableScanDesc pscan,
 							uint32 flags, const char *pred_json,
-							List *projection_attrs, bool plan_importer)
+							List *projection_attrs, bool plan_importer, bool cut_candidate)
 {
 	LakehouseTableScanDesc scan;
 	ListCell   *lc;
@@ -2664,8 +2665,8 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		}
 	}
 
-	/* Predicate pruning pushdown (spec 22 Slice 4). */
-	if (pred_json != NULL && pred_json[0] != '\0')
+	/* Cached plans must respect the binding and read contract at execution. */
+	if (scan->capture_bound == cut_candidate && pred_json != NULL && pred_json[0] != '\0')
 		scan->opts.predicate_json = pstrdup(pred_json);
 
 	/*
@@ -2700,7 +2701,7 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 					 ParallelTableScanDesc pscan, uint32 flags)
 {
 	return lakehouse_scan_begin_common(rel, snapshot, nkeys, key, pscan, flags,
-									   NULL, NIL, false);
+									   NULL, NIL, false, false);
 }
 
 /*
@@ -2711,11 +2712,11 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 TableScanDesc
 lakehouse_begin_managed_custom_scan(Relation rel, Snapshot snapshot,
 									const char *pred_json,
-									List *projection_attrs)
+									List *projection_attrs, bool cut_candidate)
 {
 	return lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs, false);
+									   projection_attrs, false, cut_candidate);
 }
 
 /*
@@ -2741,7 +2742,7 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 				 errmsg("lakehouse: the leader's scan plan can only be imported by a parallel worker")));
 	base = lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs, true);
+									   projection_attrs, true, false);
 	if (plan_json == NULL || plan_json[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2880,7 +2881,7 @@ lakehouse_export_scan_plan(TableScanDesc bscan, bool *has_session,
 	return copy;
 }
 
-void
+bool
 lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 									 uint64 *tasks_out,
 									 uint64 *files_examined_out,
@@ -2892,7 +2893,7 @@ lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 	*files_examined_out = 0;
 	*files_pruned_out = 0;
 	if (lscan == NULL)
-		return;
+		return false;
 	*tasks_out = lscan->task_count;
 	if (lscan->session != NULL)
 	{
@@ -2902,6 +2903,7 @@ lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 		*files_examined_out = before;
 		*files_pruned_out = (after < before) ? (before - after) : 0;
 	}
+	return lscan->cut_pruning_applied;
 }
 
 static void
@@ -4776,9 +4778,9 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
 	errbuf[0] = '\0';
-	scan->session = pg_datalake_managed_read_plan_exact(&scan->read_observation,
-														scan->cut_pin, &status,
-														errbuf, sizeof(errbuf));
+	scan->session = pg_datalake_managed_read_plan_exact_filtered(&scan->read_observation, scan->cut_pin,
+																 lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL,
+																 &scan->cut_pruning_applied, &status, errbuf, sizeof(errbuf));
 	if (scan->session == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),

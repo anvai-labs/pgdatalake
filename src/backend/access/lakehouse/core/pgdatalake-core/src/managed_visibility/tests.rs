@@ -5,6 +5,43 @@ const HEAD: i64 = 9_007_199_254_740_993;
 const FIRST: i64 = 9_007_199_254_740_992;
 const SECOND: i64 = FIRST + 1;
 
+#[test]
+fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
+    use serde_json::json;
+    let schema: Schema =
+        serde_json::from_value(json!({"type": "struct", "schema-id": 1, "fields": [
+            {"id": 1, "name": "grp", "type": "int", "required": false},
+            {"id": 2, "name": "id", "type": "long", "required": true}
+        ]}))
+        .unwrap();
+    let range = json!({"field": "grp", "type": "int", "op": "ge", "value": -2});
+    let equality = json!({"field": "id", "type": "long", "op": "eq", "value": i64::MAX});
+    let bind = |hint: serde_json::Value| bind_integer_pruning(&schema, &hint.to_string());
+    let bound = bind(json!({"and": [range, equality]})).unwrap();
+    assert_eq!(
+        bound,
+        ScanPredicate::PruningOnly(Box::new(ScanPredicate::And(vec![
+            predicate_from_json(&range).unwrap(),
+            predicate_from_json(&equality).unwrap(),
+        ])))
+    );
+    for (key, value) in [
+        ("field", json!("absent")),
+        ("type", json!("long")),
+        ("op", json!("unknown")),
+        ("value", json!("3")),
+        ("value", json!(3.5)),
+        ("value", json!(null)),
+        ("and", json!([])),
+    ] {
+        let mut invalid = range.clone();
+        invalid[key] = value;
+        assert!(bind(json!({"and": [equality, invalid]})).is_none());
+    }
+    assert!(bind(json!({"and": []})).is_none());
+    assert!(bind_integer_pruning(&schema, "{").is_none());
+}
+
 fn lineage() -> ManagedReadScope {
     ManagedReadScope {
         authority_id: Uuid::from_u128(1),

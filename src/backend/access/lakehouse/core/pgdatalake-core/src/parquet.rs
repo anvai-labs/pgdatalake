@@ -1904,6 +1904,9 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
             _ => None,
         }
     };
+    if ord(min, max)? == Ordering::Greater {
+        return None;
+    }
     match op {
         "eq" => {
             // v inside [min, max]
@@ -5202,6 +5205,16 @@ mod tests {
     /// predicate provably empty for group 1 (id >= 60) must skip it —
     /// `rows_open` returns only group 2's ids and reports 1 pruned group.
     /// A predicate every group could match reports 0.
+    #[test]
+    fn inverted_row_group_bounds_cannot_exclude_rows() {
+        for op in ["eq", "lt", "le", "gt", "ge"] {
+            assert_eq!(
+                rg_interval_satisfies(op, &RgVal::I(20), &RgVal::I(30), &RgVal::I(10)),
+                None
+            );
+        }
+    }
+
     #[test]
     fn row_group_stats_pruning_skips_and_counts() {
         use arrow::array::{Int64Array, StringArray};

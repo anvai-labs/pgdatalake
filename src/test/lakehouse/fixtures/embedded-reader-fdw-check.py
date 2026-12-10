@@ -662,6 +662,61 @@ def check_evolved_deletes(db, table, rust_reader, binding, requests):
     return enrolled
 
 
+def check_cut_pruning(db, role, template, requests, pin):
+    query = template.format("managed")
+    requests.clear()
+    plain = sql(db, role + "EXPLAIN (COSTS OFF) " + query)
+    assert "Lakehouse Cut Pruning Candidate" in plain and "Filter:" in plain, plain
+    assert not requests, requests
+
+    opened = {}
+    for source, mode in (("managed", "off"), ("after_delete", "on"), ("managed", "on")):
+        settings = f"SET lakehouse.rowgroup_pruning={mode}; "
+        requests.clear()
+        rows = sql(db, settings + (role if source == "managed" else "") + template.format(source))
+        assert rows.splitlines() == ["3", "3", "4", "5", "6", "7"]
+        assert requests and all(r[1] in ("GET", "HEAD") and r[4] in (200, 206) and r[5] for r in requests)
+        paths = {unquote(urlsplit(r[2]).path) for r in requests}
+        opened[source, mode] = {p for p in paths if p.endswith(".parquet")}
+        assert any(p.endswith(".puffin") for p in paths)
+        print(json.dumps({"case": "certified-cut-integer-pruning", "source": source, "pruning": mode,
+                          "pin": str(pin), "rows": rows.splitlines(), "parquet_objects": len(opened[source, mode]),
+                          "object_methods": dict(Counter(r[1] for r in requests)), "bytes": sum(r[6] for r in requests)}))
+    all_files = opened["managed", "off"]
+    survivors = opened["managed", "on"]
+    excluded = {p for p in all_files if "/grp=40/" in p}
+    assert excluded and survivors == all_files - excluded and survivors == opened["after_delete", "on"], opened
+
+    explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+    def candidate(plan):
+        def nodes(node):
+            yield node
+            for child in node.get("Plans", []):
+                yield from nodes(child)
+        scan, = [n for n in nodes(json.loads(plan)[0]["Plan"]) if "Lakehouse Cut Pruning Candidate" in n]
+        return scan
+
+    scan = candidate(sql(db, role + explain + query))
+    assert scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == len(excluded), scan
+    partial = "SELECT id FROM managed WHERE 20::smallint = grp AND id % 2 = 1 ORDER BY id"
+    assert sql(db, role + partial).splitlines() == ["3", "5"]
+    assert candidate(sql(db, role + explain + partial))["Lakehouse Cut Pruning Applied"]
+
+    with scoped.login(db, sql(db, "SELECT current_user")) as run:
+        run(role)
+        run("SET plan_cache_mode=force_generic_plan")
+        run("PREPARE fixed AS " + query)
+        run("EXECUTE fixed")
+        run("SET lakehouse.rowgroup_pruning=off")
+        scan = candidate("\n".join(run(explain + "EXECUTE fixed")))
+        assert not scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == 0, scan
+        assert run("EXECUTE fixed") == ["3", "3", "4", "5", "6", "7"]
+        run("SET lakehouse.rowgroup_pruning=on")
+        run("PREPARE param(bigint) AS SELECT id FROM managed WHERE grp=$1 ORDER BY id")
+        assert "Lakehouse Cut Pruning Candidate" not in "\n".join(run("EXPLAIN EXECUTE param(20)"))
+        assert run("EXECUTE param(20)") == ["3", "5"]
+
+
 def check_evolved_managed(db, reader, binding, enrolled, requests):
     md = enrolled["metadata"]
     pin = md["current-snapshot-id"]
@@ -695,6 +750,8 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
                           "rows": actual.splitlines(), "object_methods": dict(Counter(r[1] for r in requests)),
                           "object_response_bytes": sum(r[6] for r in requests)}))
 
+    check_cut_pruning(db, role, statements[1], requests, pin)
+
     sql(db, f"GRANT DELETE ON managed TO {reader}")
     refused(db, "SET lakehouse.experimental_v3_delete=on; " + role + "DELETE FROM managed WHERE id=3",
             "0A000", "unpartitioned")
@@ -707,7 +764,7 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
         (relid, binding_id, authority_id, table_uuid, parent_snapshot_id, data_file, data_sequence_number, row_position)
         SELECT relid, binding_id, authority_id, table_uuid, {pin}, convert_to('{target}', 'UTF8'), 1, 0
         FROM lakehouse.managed_capture_bindings WHERE relid='managed'::regclass;"""
-    for statement in (statements[0], statements[2]):
+    for statement in statements:
         refused(db, "BEGIN; " + seed + role + statement.format("managed"), "55000",
                 "tombstone requires a single enrolled unpartitioned spec")
     assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "0"
@@ -724,7 +781,7 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
         assert run("FETCH ALL FROM held_count") == ["8"]
         run("COMMIT")
     assert sql(db, f"SELECT count(*) FROM {SEG} WHERE relid='managed'::regclass") == "1"
-    for statement in (statements[0], statements[2]):
+    for statement in statements:
         requests.clear()
         refused(db, role + statement.format("managed"), "55000", "no compatible snapshot")
         assert requests and all(r[1] == "GET" and unquote(urlsplit(r[2]).path) == pointer

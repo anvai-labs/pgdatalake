@@ -812,12 +812,30 @@ GET. A granted experimental DELETE on the partitioned layout returned
 paths to refuse. [SQL parity and guard fixture](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py) ·
 [Local mutation contract](../18-anvai-lake-dml.md#experimental-local-delete-at-a-v3-anchor)
 
-The next performance gate is to pass a supported exact predicate to the
-kernel after PostgreSQL certifies the cut, retain the SQL residual, and
-compare returned rows and signed object coverage on the same pin. A
-visible-overlay implementation separately requires the ledger owner's
-membership proof under the original PostgreSQL snapshot. Exercise a local
-duplicate, concurrent commit and rescan before widening that admission.
+**Predicate transfer after certification.** PostgreSQL can offer a serial
+managed scan for static comparisons between an ordinary integer column and
+an integer constant in a read-only SELECT. It supplies the field name,
+expected Iceberg integer width, operator and exact value and retains the
+original SQL filter. Security barriers, volatile scan filters and generic
+parameter-only filters keep the ordinary path. Plain EXPLAIN shows a
+`Lakehouse Cut Pruning Candidate` without opening the origin. EXPLAIN ANALYZE
+reports whether the kernel accepted it and how many files were pruned.
+`lakehouse.rowgroup_pruning` must be on when planning the candidate and when
+installing the cut, including for a cached plan.
+
+The host-neutral kernel accepts these hints only for a certified empty v3 cut
+with an admitted identity-partition history. It binds every conjunct to the
+selected schema before pruning files or row groups. Unusable hints yield the
+full scan. Unknown integer partition values and inverted row-group bounds
+retain coverage. Single-unpartitioned v3 reads need the full inventory to
+resolve local tombstones. V2 reads keep their existing overlay semantics.
+The PostgreSQL host owns privileges, MVCC, and the SQL residual. The kernel
+owns physical coverage and the published delete masks. The existing unfiltered
+ABI remains available to callers. [Matched signed I/O receipt](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding)
+
+**Next admission gate.** A visible-overlay implementation requires the ledger
+owner's membership proof under the original PostgreSQL snapshot. Exercise a
+local duplicate, concurrent commit and rescan before widening that admission.
 [Published host contract](02d-embedded-published-reader.md)
 
 #### Published file scheduling after cut selection

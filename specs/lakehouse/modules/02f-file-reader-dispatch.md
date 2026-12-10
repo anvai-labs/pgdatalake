@@ -97,15 +97,24 @@ geometry check compares actual file coverage and rows so a future reader
 can combine requests. This case exercises whole-file exclusion. Pruning a
 row group *inside* a vector-bearing file has a separate ordinal control.
 
-**Managed reader at the delete pin.** With a certified empty ledger, the
-TableAM returns the same eight survivors and COUNT as the FDW. Its filtered
-scan currently evaluates the SQL residual after reading the admitted files.
-In the signed loopback fixture, full SELECT used 30 GETs on both paths
-and COUNT used 24 on both. The same filtered SELECT used 27 GETs on the
-FDW and 30 on the TableAM, with identical projected rows.
-The next performance gate is predicate transfer at the certified pin with
-measured file coverage. For visible local segments, prove duplicate rows,
-COUNT and rescans under one PostgreSQL snapshot before admitting an overlay. [Managed admission and visibility](03-managed-visibility.md#v3-evolved-partition-cut)
+**Managed reader at the delete pin.** The same pinned, signed loopback
+fixture compares the TableAM with pruning disabled, the TableAM with pruning
+enabled and the FDW. Each returned the ordered IDs `3, 3, 4, 5, 6, 7` and
+opened the published Puffin container.
+
+| Filtered SELECT at the same pin | Parquet objects opened | Signed GETs | Object response bytes |
+|---|---:|---:|---:|
+| Managed, pruning off | 6 | 30 | 50,030 |
+| Managed, pruning on | 5 | 27 | 49,681 |
+| FDW, pruning on | 5 | 27 | 49,681 |
+
+The managed path previously used 30 GETs for this filtered SELECT. After the
+empty-cut proof, its kernel can now skip the same `grp=40` file as the FDW.
+Full SELECT still used 30 GETs and COUNT used 24 on both paths in this run.
+Request counts include the signed table metadata, manifests and object
+payloads observed during each statement. File coverage and the row multiset
+are the repeatable gates. TPC-DS latency and cloud charges require separate
+workload measurements. [Managed admission and visibility](03-managed-visibility.md#v3-evolved-partition-cut)
 
 A future v4 tree reader must handle legacy
 children, direct root data entries, file-specific partition specs and path
