@@ -73,16 +73,23 @@ the subtransaction id that staged it. The session records the id of the
 rows in its buffer; when a row's id differs, the buffer is flushed first (a
 file tagged with the buffer's id) and the buffer continues under the new
 id. In streamed mode the rollover is by MEASURED bytes, not the estimate
-the plain push uses: the session sums the pushed rows' JSON lengths and
-flushes when that sum reaches `lakehouse.target_file_size`. The estimate
+the plain push uses: the session sums the buffered rows' JSON lengths and,
+before accepting a row that would carry the sum past
+`lakehouse.target_file_size`, flushes the buffer first (an empty buffer
+always takes the row). The estimate
 (`num_rows * last_avg_row_bytes`, seeded at 64 bytes per row and corrected
 only after the first flush — 05b §7 item 10) would let a fresh streamed
 session buffer `target / 64` rows whatever their width: two million 1 KB
 rows, two gigabytes, in the first file. The staged mode keeps the plain
-push and its estimate, so F3's rollover pin is unchanged. A streamed file
-is therefore at most the target in JSON bytes; its Parquet encoding is
-smaller by the compression ratio. Every flushed entry carries its
-subtransaction id beside its path.
+push and its estimate, so F3's rollover pin is unchanged. A streamed
+file's JSON bytes are therefore at most the target, except for a single row
+larger than the target, which has a file of its own. Its Parquet encoding
+is of the same order, not smaller: the writer does not compress by default,
+and a long incompressible text cell costs a four-byte length prefix in
+Parquet against three bytes of JSON punctuation, so a file of such cells
+exceeds the target by a few bytes per cell — the bound holds to within a
+small constant. Every flushed entry carries its subtransaction id beside
+its path.
 
 ### 3.3 Discard on subtransaction abort
 
@@ -154,7 +161,7 @@ and §7. External tables have no read-your-writes, streamed or not.
 | B4 | a released savepoint | `SAVEPOINT a; COPY; RELEASE a; SAVEPOINT b; COPY; ROLLBACK TO b` keeps a's rows and drops b's; a rollback to a savepoint taken before a drops a's rows too |
 | B5 | every streamed row rolled back | the pending count is zero: no snapshot, no commit request |
 | B6 | below the threshold | today's F2 byte for byte — one file across a savepoint boundary — and the staged path was taken |
-| B7 | the per-subtransaction file | in streamed mode the committed snapshot's data-file count equals the number of subtransaction runs that staged surviving rows |
+| B7 | the per-subtransaction file | in streamed mode, with each run below the file target, the committed snapshot's data-file count equals the number of subtransaction runs that staged surviving rows |
 | B8 | mutation checks | discard disabled → B3, B4, B5 fail; the per-id flush disabled → B3 fails (surviving rows lost with the buffer, or doomed rows committed); the staged-mode `PRE_COMMIT` push switched to the id-carrying push → B6 fails (two files); the measured rollover replaced by the estimate → B9 fails |
 | B9 | streamed rollover is by measured bytes | 300000 one-kilobyte rows with `lakehouse.target_file_size = 32768` and the staging threshold at its minimum → every committed file's JSON bytes are at most the target (about ten files), not one file of `target / 64` rows — the estimate's lag (05b §7 item 10) does not govern streamed mode |
 
@@ -172,7 +179,7 @@ tables; any change to what a `COMMIT` asserts or to the commit bound.
 ## 6. Supersession record
 
 When this lands: strike 05b §8's last bullet with a dated landed note, move
-B1–B8 into module 05's boundary-contract table next to F1–F11, amend that
+B1–B9 into module 05's boundary-contract table next to F1–F11, amend that
 table's F2 row — its parenthetical "rows are staged C-side: an aborted
 transaction uploads nothing" is true below the threshold only, and B2
 asserts uploaded orphans after a streamed abort — with a dated note, and
