@@ -28,9 +28,10 @@ read — a session-backed managed table with no capture binding, not a staged
 one, which installs at its first fetch — opens its session and plan at scan
 begin and its data objects per task through the last fetch (`tableam.c`),
 is parallel-capable, and has the same exposure; it is a separate slice, and
-the leader-only rule below does not protect it. An FDW
-pinned read names its snapshot explicitly (`snapshot_id` or `FOR ... AS OF`),
-has the same exposure, and is a separate slice too.
+the leader-only rule below does not protect it. An FDW read, pinned or
+unpinned, has the same exposure: a pinned one names its snapshot explicitly
+(`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current
+snapshot at plan time. Both are separate slices.
 
 ## Why a lease row cannot be the hold
 
@@ -69,6 +70,11 @@ capture-bound managed scan refuses to start inside a parallel statement
 (`tableam.c`). It binds any parallel managed read the hold is later extended
 to, and it must be taken before workers start.
 
+Advisory locks are local to a database: the lock tag carries `MyDatabaseId`
+(`lockfuncs.c`), so the effective key is `(database, table_uuid, pin)`. The
+removal job and the cuts it must exclude run in the same database; a removal
+in another database takes a different lock and excludes nothing.
+
 `retention_key(table_uuid, pin)` is the first 64 bits, big-endian, of
 `SHA-256(0x01 || table_uuid || pin_be64)`, with `table_uuid` the 16-byte
 Iceberg table UUID from the binding record and `pin` the signed 64-bit
@@ -95,7 +101,8 @@ cut has a pending head, the pending-head proof
 list. A proof that returns unknown does not raise: the candidate is skipped
 and the cut falls back to a compatible parent; if no parent is compatible,
 selection raises `55000` before any row. A proof that fails its ancestry
-check raises `55000` (`ReadChangedBinding` or `ReadPinUnavailable`); its
+check raises `55000` for a scope mismatch or an unavailable ancestry, and
+`0A000` for an invalid proof, an exceeded limit or no compatible pin; its
 manifest-read errors are caught and return unknown. If the pending head is
 the selected pin, its manifest list was already opened by the proof. The
 exposure is a refused cut, a fallback cut or a proof read outside the hold,
@@ -165,9 +172,10 @@ new hold, and it may succeed.
 
 An unknown object state must surface `08000`. A permission failure must
 surface `42501`: today the scoped FDW planning path does, the unscoped FDW
-attachment raises `08000`, the scan's task open raises `58030`, ANALYZE's
-raises `22000`, and the managed cut raises `0A000` at observe and `55000` at
-exact-plan, all of which the first slice must fix. A version-precondition
+attachment raises `08000`, the scan's task open raises `58030`, ANALYZE of a
+foreign table raises `22000` while a managed table's raises `58030`, and the
+managed cut raises `0A000` at observe and `55000` at exact-plan, all of which
+the first slice must fix. A version-precondition
 proof that fails from an outage, a timeout or a permission error is one of
 those two, never `LD001`; only the provider's own refusal of the precondition
 is a retention error. If an implementation writes a lease row for observability
@@ -231,8 +239,9 @@ A removal for table `T` runs as one unit:
    keys the job took, and mark for deletion only objects that no retained
    snapshot references.
 5. Commit the metadata removal first, asserting the resolved table UUID and
-   the enumerated ref state in the commit (`catalog/commit.rs`,
-   `AssertTableUUID` and `AssertRefSnapshotId`). A table dropped and
+   the `main` ref's snapshot ID in the commit (`catalog/commit.rs`,
+   `AssertTableUUID` and `AssertRefSnapshotId` on `main`); a forced removal of
+   a tagged snapshot also asserts that tag's ref. A table dropped and
    recreated under the same name between steps 2 and 5 fails that assertion
    and the job stops. An unknown commit outcome is not success: the job
    re-reads the table metadata to prove the removal committed before step 6,
@@ -271,10 +280,10 @@ in table-UUID order, so two opposite-direction paths cannot deadlock.
 The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
 retained snapshot; a prefix-listing orphan pass also deletes objects that no
-snapshot references. An object created after the enumeration is referenced by
-no snapshot and is never enumerated by the removal's snapshot walk, while an
-append that commits before step 2 is enumerated and retained, because its
-snapshot is not removed. What
+snapshot references. An object created after the enumeration is not in the
+removal's snapshot walk, so the removal never marks it, whatever later
+references it; an append that commits before step 2 is enumerated and
+retained, because its snapshot is not removed. What
 can race is
 a commit that references an object in the removal's set: an enumerated object
 referenced again, or an unreferenced object an orphan pass is about to
@@ -318,9 +327,11 @@ one lock on `retention_key(table_uuid, pin)` and none on any other retention
 key. A second session reading the same pin must not block.
 
 Delete one of those files from a job that does **not** take the key, and
-require `retention_lost` before the next row. A deleter that takes the key
-must refuse that snapshot and leave its objects in place; it may still remove
-other snapshots.
+require `retention_lost` before the next row.
+
+**Blocked.** A deleter that takes the key must refuse that snapshot and leave
+its objects in place; it may still remove other snapshots. The removal job is
+needed to run it.
 
 **Blocked.** Add a second pin that shares a data file with the first, then a
 third so the second is not the current ref. The removal clauses need the
@@ -377,5 +388,5 @@ precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
 The lock, delete-without-key, outage and denied-read cases are red today;
-the removal, `WITH HOLD` and profile cases are blocked. No lock is taken and
-the two codes are unregistered.
+the removal, `WITH HOLD`, key-ordering and profile cases are blocked. No lock
+is taken and the two codes are unregistered.
