@@ -18,20 +18,24 @@ deliberate:
      an extension table, no attach; the user mapping verbatim, as
      PostgreSQL dumps user mappings (secret included).
   3. restored into `mgr_dump_dst`: the COPY fails (`no lakehouse identity`,
-     one error), the table lands without an attach row and without rows, and
-     a scan or an INSERT on it is refused.
+     one error), the table lands without an attach row and without rows, a
+     scan or an INSERT on it is refused, and a dump of the restored database
+     fails at the table's COPY.
   4. `attach_table` again in `mgr_dump_dst`: the table reads NOTHING — a
      staged table reads the published base as of its own last publish, and
-     the restored ledger has none — until a write of its own; the staged row
-     3 is gone.
+     the restored ledger has none — and with nothing staged `publish_table`
+     is `(0,,"no change")` and moves nothing; the staged row 3 is gone.
   5. the dump carried the source's ledger identity (a configuration
      sequence), so the restored database publishes under the source's
-     identity with segment ids from 1 again: its first publish finds its
-     segment "already carried" by the source's snapshot, flips it to that
-     snapshot and emits nothing — the row is lost. Rotating the identity
-     (`lakehouse.ledger_identity_rotate()`, the fork rule of spec 15 §4.3.1)
-     first makes the next publish its own snapshot, and the table reads its
-     published rows.
+     identity with segment ids from 1 again: load the dump's COPY block
+     after re-attaching (the "restore the data in a second pass" route) and
+     publish, and rule 1 of spec 15 §4.3.1 finds the segment already
+     carried by the source's snapshot — flipped there, nothing emitted: the
+     loaded rows are LOST.
+  6. rotate the identity (`lakehouse.ledger_identity_rotate()`, the fork
+     rule of spec 15 §4.3.1): the same load published again is the restored
+     database's own snapshot — and the base rows the block carried are
+     DUPLICATED beside the published ones.
 
 Module 03 "Logical dump and restore" records the consequences and the
 procedure; the hazards it names are this fixture's assertions.
@@ -95,29 +99,29 @@ def main():
     schema = {"type": "struct", "schema-id": 0, "fields": [
         {"id": 1, "name": "id", "type": "long", "required": False},
         {"id": 2, "name": "val", "type": "string", "required": False}]}
-    conn = http.client.HTTPConnection(*CATALOG, timeout=20)
-    conn.request("POST", f"/catalog/v1/{prefix}/namespaces",
-                 json.dumps({"namespace": [ns], "properties": {}}),
-                 {"Content-Type": "application/json"})
-    reply = conn.getresponse()
-    status = reply.status
-    reply.read()
-    assert 200 <= status < 300, status
-    conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables",
-                 json.dumps({"name": "events", "schema": schema,
-                             "properties": {"format-version": "2"},
-                             "write": {"order": {"order-id": 0, "fields": []}}}),
-                 {"Content-Type": "application/json"})
-    reply = conn.getresponse()
-    status = reply.status
-    reply.read()
-    conn.close()
-    assert 200 <= status < 300, status
     try:
+        conn = http.client.HTTPConnection(*CATALOG, timeout=20)
+        conn.request("POST", f"/catalog/v1/{prefix}/namespaces",
+                     json.dumps({"namespace": [ns], "properties": {}}),
+                     {"Content-Type": "application/json"})
+        reply = conn.getresponse()
+        status = reply.status
+        reply.read()
+        assert 200 <= status < 300, status
+        conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables",
+                     json.dumps({"name": "events", "schema": schema,
+                                 "properties": {"format-version": "2"},
+                                 "write": {"order": {"order-id": 0, "fields": []}}}),
+                     {"Content-Type": "application/json"})
+        reply = conn.getresponse()
+        status = reply.status
+        reply.read()
+        conn.close()
+        assert 200 <= status < 300, status
         # 1. a staged managed table: two rows published, one staged
         for db in (SRC, DST):
             run(["dropdb", "--if-exists", db])
-        run(["createdb", SRC])
+        run(["createdb", "-T", "template0", SRC])
         psql(SRC, f"""
 CREATE EXTENSION IF NOT EXISTS lakehouse;
 CREATE FOREIGN DATA WRAPPER {ns} HANDLER lakehouse.lakehouse_fdw_handler;
@@ -155,7 +159,7 @@ SELECT count(*) FROM t_att;
         assert "s3_secret_key 'lakehouse-test-password'" in dump, \
             "pg_dump carries user-mapping options verbatim; if that changed, module 03 should say so"
         # 3. the restore: the table lands without identity or rows
-        run(["createdb", DST])
+        run(["createdb", "-T", "template0", DST])
         restored = run([os.getenv("PSQL", "psql"), "-X", "-q", "-d", DST], sql=dump, check=False)
         errors = [line for line in restored.stderr.splitlines() if line.startswith("ERROR")]
         assert len(errors) == 1 and "no lakehouse identity" in errors[0], restored.stderr[-600:]
@@ -164,26 +168,34 @@ SELECT count(*) FROM t_att;
         refused(psql(DST, "SELECT count(*) FROM t_att;", check=False), "no lakehouse identity")
         refused(psql(DST, "SET lakehouse.write_mode = 'staged'; INSERT INTO t_att VALUES (9, 'nine');",
                      check=False), "no lakehouse identity")
-        # 4. re-attached: nothing to read until a write of its own; the staged row is gone
+        # a dump of the restored database fails at the table's COPY too
+        unattached = run(["pg_dump", DST], check=False)
+        assert unattached.returncode != 0 and "no lakehouse identity" in unattached.stderr, unattached.stderr[-400:]
+        # 4. re-attached: nothing to read — and nothing staged, so a publish is a no-op
         psql(DST, f"SELECT lakehouse.attach_table('t_att'::regclass, '{table}', '{ns}_srv');")
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
-        assert q(DST, "SET lakehouse.write_mode = 'staged'; INSERT INTO t_att VALUES (10, 'ten');"
-                      "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "10"
-        # 5. the identity travelled: this publish reconciles row 10 away as already
-        # carried by the source's snapshot, and emits nothing
+        noop = q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);")
+        assert noop == '(0,,"no change")', noop
+        assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
+        # the dump's data, loaded in a second pass: the COPY block as text
+        load = ("SET lakehouse.write_mode = 'staged';\nCOPY public.t_att (id, val) FROM stdin;\n"
+                + "\n".join(rows) + "\n\\.\n")
+        # 5. under the carried identity the load is staged, then reconciled away: lost
+        psql(DST, load)
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2,3"
         source_snapshot = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);") == f"(1,{source_snapshot},published)"
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2"
         assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 1
-        # rotated, the restored database is another ledger: its publish is its own
+        # 6. rotated, the same load is the restored database's own snapshot: duplicated
         psql(DST, "SELECT lakehouse.ledger_identity_rotate();")
-        assert q(DST, "INSERT INTO t_att VALUES (11, 'eleven');"
-                      "SELECT lakehouse.publish_table('t_att'::regclass);").endswith(",published)")
-        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2,11"
+        psql(DST, load)
+        assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);").endswith(",published)")
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
         assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 2
         print("managed-dump-restore: the identity and the unpublished rows do not travel; the restored table "
-              "reads nothing until a write of its own; under the carried ledger identity its first publish is "
-              "reconciled away")
+              "reads nothing until a write of its own; data loaded after a restore is lost under the carried "
+              "ledger identity and duplicated once it is rotated")
         print("managed-dump-restore acceptance: ALL CHECKS PASSED")
     finally:
         for db in (SRC, DST):

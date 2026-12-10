@@ -361,8 +361,8 @@ pins what follows (CI):
   restored table fails — `managed table t has no lakehouse identity` — one
   error, and the table lands empty; a scan or an INSERT on it is refused
   the same way, and that error's DETAIL and HINT now say what happened and
-  what to run. A dump of a managed table that has lost its identity fails
-  at the same place.
+  what to run. A dump of the restored database fails at the table's COPY
+  the same way.
 - **The identity is re-made by hand.** `lakehouse.attach_table(t,
   'ns.table', 'server')` for each managed table, from the remote name and
   the server recorded outside the dump — before dumping, `SELECT
@@ -370,41 +370,50 @@ pins what follows (CI):
   pg_foreign_server s ON s.oid = m.serverid`. The server and its options
   come back with the dump; the mapping's credentials too, verbatim, so the
   dump text is as sensitive as they are.
-- **Unpublished staged rows are lost, or duplicated.** The dump carries
-  them in the COPY block, which the restore refuses; loading the data only
-  after re-attaching (two restore sections) stages them again — beside the
-  published base rows the same block carries, which the restored table
-  then shows twice and the next publish would append twice. **Publish
-  every staged managed table before a logical dump**
-  (`lakehouse.publish_table`): with nothing unpublished there is nothing to
-  lose or duplicate — the table restores empty, and shows its published
-  rows only after a publish of its own (two points down).
-- **A re-attached staged table reads nothing until it publishes.** A
-  staged table reads the published base as of its own newest published
-  segment (`install_staged_read`, spec 15 §3.4), and the restored ledger
-  has none, so the table shows only its own writes; one write and one
-  `publish_table` move the base. A fresh staged table attached to an
+- **The dump's rows are lost, or duplicated.** The dump carries the
+  published base beside the unpublished delta in one COPY block, which the
+  restore refuses. Loading that block only after re-attaching (a second
+  restore section, or by hand) stages all of it: published under the
+  carried identity it is reconciled away (the next point) and LOST;
+  published under a rotated identity it is the restored database's own
+  snapshot, and the base rows the block carried stand DUPLICATED beside
+  the published ones (pinned: `1,1,2,2,3`). **Publish every staged managed
+  table before a logical dump** (`lakehouse.publish_table`): with nothing
+  unpublished there is nothing to lose or duplicate.
+- **A re-attached staged table reads nothing until it publishes — and a
+  publish with nothing staged is a no-op.** A staged table reads the
+  published base as of its own newest published segment
+  (`install_staged_read`, spec 15 §3.4), and the restored ledger has none,
+  so the table shows only its own writes; with nothing staged
+  `publish_table` answers `(0, NULL, 'no change')` without touching the
+  catalog and moves nothing (pinned), so it takes one write and one
+  publish to move the base. A fresh staged table attached to an
   already-populated remote table behaves the same way.
 - **The ledger identity travels, and that loses the restored database's
   first publish.** The dump carries the source's ledger identity (the
   configuration sequence of spec 15 §4.3.1), and the restored database's
-  segment ids start at 1 again — so under the shared identity its first
-  `publish_table` finds its segment already carried by the source's
-  snapshot (rule 1 reconciles by ledger id and segment ids), flips it to
-  that snapshot and emits nothing: the row is gone, and the table reads
-  the source's published rows. This is the fork case spec 15 §4.3.1 names:
-  **rotate the restored database's identity** — `SELECT
-  lakehouse.ledger_identity_rotate();` — before it publishes, whenever the
-  source database (or any database carrying the same identity) still
-  publishes to the same remote tables; rotated, the next publish is the
-  restored database's own.
+  segment ids start at 1 again — so under the carried identity its first
+  `publish_table` finds its segment already carried by an earlier snapshot
+  of that identity (rule 1 reconciles by ledger id and segment ids), flips
+  it to that snapshot and emits nothing: the rows are gone (pinned: the
+  receipt names the earlier snapshot, the catalog keeps it, the table reads
+  its published rows). Spec 15 §4.3.1 names the fork case; a logical
+  restore widens it — the ledger that would hold this database's own
+  earlier attempts does not travel either, so **rotate the identity after
+  every logical restore, the source alive or not**:
+  `SELECT lakehouse.ledger_identity_rotate();`. Rotated, the next publish
+  is the restored database's own (pinned).
 
 The procedure today: publish every staged managed table, record the
-attach rows, dump; after the restore rotate the ledger identity, re-attach
-each table, and publish once to see the base again.
+attach rows, dump; after the restore rotate the ledger identity and
+re-attach each table. What it buys is safety, not a readable table: with
+nothing staged a publish is a no-op, so the table reads nothing until a
+write of its own is published (or until the second option below exists).
+Do not load the dump's COPY block by hand to "restore the rows" — that is
+the third bullet's loss or duplication.
 
-**Open — for the owner (2026-12-09).** Each is small, and the fixture is
-the red test any of them turns green:
+**Open — for the owner (2026-12-09).** Each is small; the fixture is the
+baseline of the hazards, and each option shows against it with new steps:
 
 1. *The table identity travels with the table.* `attach_table` also records
    the remote name and the server name where `pg_dump` carries them — a
