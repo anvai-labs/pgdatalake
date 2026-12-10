@@ -6,13 +6,16 @@ Anvai Lake admits published work at three boundaries. The host authorizes the st
 
 | Iceberg file role | Encoding | Reader status |
 |---|---|---|
-| Manifest list and manifest | Avro | Supported |
+| Manifest list and manifest (v2/v3) | Avro | Supported |
+| Root and leaf manifests (upstream v4 draft) | Parquet | **TBD** |
 | Table row data | Parquet | Supported |
-| Table row data | ORC | **TBD** · next qualification candidate |
+| Table row data | ORC | **TBD** · deferred |
 | Table row data | Avro and other encodings | **TBD** |
 | Position-delete and equality-delete rows | Parquet | Supported within the reader profile |
 | Deletion vectors | Puffin | Supported within the reader profile |
 | Table metadata | JSON | Supported |
+
+The table format version determines the manifest layout. Apache specifies Avro for v1–v3 data manifests and v2–v3 delete manifests. Its reference reader opens v1–v3 manifest lists as Avro. Our v2/v3 reader follows that convention regardless of the table's row-data encoding. The upstream v4 draft specifies Parquet root and leaf manifests. Supporting v4 would require qualifying that metadata tree separately from the Parquet row reader. [Apache manifest formats](https://iceberg.apache.org/spec/#manifests) · [Apache manifest-list reader](https://github.com/apache/iceberg/blob/apache-iceberg-1.9.2/core/src/main/java/org/apache/iceberg/ManifestLists.java#L30-L37) · [Upstream version status](https://iceberg.apache.org/spec/#format-versioning)
 
 ## Published read contract
 
@@ -34,7 +37,7 @@ Anvai Lake admits published work at three boundaries. The host authorizes the st
 
 Slice 1 is implemented. The decoder cursor is still Parquet-specific internally. Slice 2 can proceed independently of a new planner hook. A planner can qualify slice 3 for Parquet on its own schedule. A write codec additionally needs field-ID encoding, durable object descriptors and expected-base commit tests. [Mutation contract](05-iceberg-mutations.md)
 
-Iceberg permits ORC data files and Trino can write and independently read them for qualification. Put a future ORC decoder in the shared Rust kernel and exercise it through the PostgreSQL FDW. Reuse snapshot pinning, file pruning, delete applicability, cancellation and resource limits. Let the ORC reader own stripe and column-stream geometry. Qualify a bounded baseline scan before enabling stripe skipping, range batching or planner cost estimates for ORC. [Iceberg ORC requirements](https://iceberg.apache.org/spec/#orc) · [Trino Iceberg connector](https://trino.io/docs/current/connector/iceberg.html#requirements) · [ORC stripes](https://orc.apache.org/specification/ORCv1/#stripes)
+Near-term delivery prioritizes Parquet file pruning, bounded reads and planner costing. Its qualification can proceed with the existing Parquet reader. The ORC file in the mixed-format fixture exercises admission. If a workload calls for ORC rows, put the decoder in the shared Rust kernel and exercise it through the PostgreSQL FDW using Trino-written files. Reuse snapshot pinning, file pruning, delete applicability, cancellation and resource limits. Qualify a bounded baseline scan before enabling stripe skipping, range batching or planner cost estimates for ORC. [Parquet delivery gates](02c-parquet-range-delivery.md#implementation-gates-in-dependency-order) · [Iceberg ORC requirements](https://iceberg.apache.org/spec/#orc) · [ORC stripes](https://orc.apache.org/specification/ORCv1/#stripes)
 
 When the ORC data reader qualifies, extend the mixed-format fixture to read both files and compare the complete typed row bag and COUNT against Trino at the same pin. Keep the selective scan's zero-ORC-request check. Move the required-unsupported-codec checks to another declared format that the kernel cannot read. ORC delete-file decoding and writing each need their own qualification.
 
