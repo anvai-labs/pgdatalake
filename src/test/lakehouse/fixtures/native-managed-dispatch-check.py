@@ -207,6 +207,17 @@ def lost_authorization(db, role, call, read_retained):
     return retained
 
 
+@contextmanager
+def retain_dispatch_wal(db):
+    # pg_walinspect reads the same interval on both sides of crash recovery.
+    # The disposable database name is unique per case. Reserve before sampling its start LSN.
+    sql(db, f"SELECT pg_create_physical_replication_slot('{db}', true)")
+    try:
+        yield
+    finally:
+        sql(db, f"SELECT pg_drop_replication_slot('{db}')")
+
+
 def exercise(db, directory, role, lookup, *, lose_authorization, temporary):
     table = f"iceberg.{db}.events"
     restart.trino(f"CREATE TABLE {table} (id bigint) WITH (format_version=2)")
@@ -424,7 +435,8 @@ def main():
                 install_session_mappings(db, role, lookup)
             restart.trino(f"CREATE SCHEMA iceberg.{db}")
             try:
-                exercise(db, directory, role, lookup, lose_authorization=lose_authorization, temporary=temporary)
+                with retain_dispatch_wal(db):
+                    exercise(db, directory, role, lookup, lose_authorization=lose_authorization, temporary=temporary)
             finally:
                 restart.trino(f"DROP TABLE IF EXISTS iceberg.{db}.events; DROP SCHEMA iceberg.{db}")
         finally:
