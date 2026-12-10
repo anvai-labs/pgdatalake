@@ -376,8 +376,9 @@ pins what follows (CI):
   already holds segments is left alone with a WARNING naming the rotation).
   The record follows a table RENAME, a SET SCHEMA and a renamed schema (the
   DDL hook's bookkeeping after the statement; a stale record already under
-  the name a statement produces is replaced) and dies with the table (the
-  drop collector). A temporary table takes none: its namespace is the
+  the name a statement produces is replaced) and dies with the table, and
+  with a dropped schema, empty or not (the drop collector). The record
+  keeps the server's catalog name. A temporary table takes none: its namespace is the
   session's own and no table of it comes back with a dump. Pinned: the CI
   dump/restore fixture's second restore — the records in the dump under a
   renamed table's new name, one call, the rotation, `adopt_base` with no
@@ -385,7 +386,8 @@ pins what follows (CI):
   RENAME/SET SCHEMA/schema rename — the last over a stale record under the
   new name — a SET SCHEMA to the table's own schema, which is core's no-op
   and leaves the record, a partitioned parent, a quoted name off the
-  search path, a temporary table, the drop). For a
+  search path, a temporary table, a dropped schema, a server named past
+  its name's length, the drop). For a
   dump taken before 1.39 the hand-made route stays:
   `lakehouse.attach_table(t, 'ns.table', 'server')` per table from the
   remote name and the server recorded outside the dump — and for a dump

@@ -33,7 +33,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.39
+ 1.40
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -158,6 +158,17 @@ SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS attac
  attachments_dumped | public_exec 
 --------------------+-------------
  t                  | t
+(1 row)
+
+-- 1.40's follow-ups of the #247 reviews: the record table grants PUBLIC
+-- nothing, whatever the database's default privileges (the REVOKE keeps
+-- it so). The dropped-schema cleanup and the server's catalog name are
+-- pinned by regress managed_reattach.
+SELECT has_table_privilege('public', 'lakehouse.managed_table_attachments', 'SELECT') AS public_select,
+       has_table_privilege('public', 'lakehouse.managed_table_attachments', 'INSERT') AS public_insert;
+ public_select | public_insert 
+---------------+---------------
+ f             | f
 (1 row)
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.

@@ -1457,6 +1457,7 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 	Oid			srvid;
 	Relation	rel;
 	int			reattached = 0;
+	int			n_alloc;
 	int			n_records;
 	int64		max_segment = 0;
 	int			ret;
@@ -1481,16 +1482,19 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 		 * The tuple table lives only until the next SPI command, and the loop
 		 * runs many: copy every record's four values first.
 		 */
-		record_schema = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
-		record_table = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
-		record_identity = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
-		record_server = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
+		n_alloc = n_records > 0 ? n_records : 1;
+		record_schema = (char **) palloc0(sizeof(char *) * n_alloc);
+		record_table = (char **) palloc0(sizeof(char *) * n_alloc);
+		record_identity = (char **) palloc0(sizeof(char *) * n_alloc);
+		record_server = (char **) palloc0(sizeof(char *) * n_alloc);
 		for (int i = 0; i < n_records; i++)
 		{
-			record_schema[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1);
-			record_table[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
-			record_identity[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
-			record_server[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 4);
+			HeapTuple	tuple = SPI_tuptable->vals[i];
+
+			record_schema[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 1);
+			record_table[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
+			record_identity[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 3);
+			record_server[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 4);
 		}
 
 		for (int i = 0; i < n_records; i++)
@@ -1510,7 +1514,9 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 			 * the schema cannot own the table, and is told so below
 			 */
 			nspid = get_namespace_oid(schema_name, true);
-			relid = OidIsValid(nspid) ? get_relname_relid(table_name, nspid) : InvalidOid;
+			relid = InvalidOid;
+			if (OidIsValid(nspid))
+				relid = get_relname_relid(table_name, nspid);
 			if (!OidIsValid(relid))
 			{
 				ereport(WARNING,
