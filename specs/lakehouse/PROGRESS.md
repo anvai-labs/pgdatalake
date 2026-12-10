@@ -2,6 +2,24 @@
 
 ## Reader and planner performance
 
+The `ANALYZE` sampler samples across the whole table (spec 19 §6.5). The
+first sampler streamed whole files in random order and stopped after four
+times the target, so on a table of large date-ordered files its sample
+was the head of one file. On the TPC-DS SF10 rig that recorded 10
+distinct sale days for the 1,836 in `catalog_sales` and 13,300 distinct
+order numbers for its 1,600,000. Within `lakehouse.analyze_budget_mb`
+(new, default 64) the sample is now `targrows` positions drawn one per
+stratum of rows, each at an independent random point, so the whole table
+is covered in proportion to its rows, converting only those rows; beyond
+the
+budget, whole files spread across the table are read and sampled by
+reservoir. A table read to the end of every file with rows records its
+surviving row count exactly. Fixtures: twelve files of one day each record
+twelve days within the budget, an alternating column at half and half,
+and four days from both ends of the table
+under a budget of 40% of its bytes; a 1,500-row pinned table sampled at
+300 positions records its 1,499 surviving rows.
+
 The composed-manifest-bounds core export landed. The reader composes
 each field's manifest metrics over the pinned snapshot's data files and
 exports them with no data I/O (`pg_datalake_scan_rows`,

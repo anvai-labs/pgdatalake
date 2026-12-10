@@ -6851,6 +6851,9 @@ _PG_init(void)
 	/* spec 19 §6.5 (family E): planner relsize GUCs */
 	lakehouse_fdw_plan_guc_init();
 
+	/* spec 19 §6.5 (stats tiering): ANALYZE sampling budget */
+	lakehouse_analyze_guc_init();
+
 	/* spec 19 §6.5 (family C/E): CTE-output statistics hook */
 	lakehouse_cte_stats_hook_init();
 
