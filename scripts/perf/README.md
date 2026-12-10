@@ -168,7 +168,8 @@ python3 scripts/perf/lakehouse_perf.py --suite tpcds \
 The server's own values of the three reuse settings are recorded before any
 arm is set (`settings_before_any_arm`) and are never relied on. Both arms
 also set two things the same: `lakehouse.reuse_metadata = off`, as the
-reader-reuse smoke's default arm sets all three reuse settings, and
+reader-reuse smoke's `on` arm sets all three reuse settings (its `default`
+arm sets nothing), and
 `max_parallel_workers_per_gather = 0`, because the ledgers count one
 backend's requests and a parallel worker is a process of its own (spec 23
 §4). Every other session setting is the server's and is recorded. Before

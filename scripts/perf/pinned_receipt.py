@@ -57,7 +57,7 @@ REUSE_ARMS = {
 }
 REUSE_DIFFER_IN = tuple(REUSE_ARMS["off"])
 # Set the same in both arms: the third reuse setting, which the reader-reuse
-# smoke's default arm pins beside the other two, and the one backend the
+# smoke's `on` arm pins beside the other two, and the one backend the
 # ledgers count in (a parallel worker is a process of its own, spec 23 §4).
 REUSE_PINNED = {"lakehouse.reuse_metadata": "off", "max_parallel_workers_per_gather": "0"}
 REUSE_SETTINGS = tuple(sorted((*REUSE_DIFFER_IN, "lakehouse.reuse_metadata")))
