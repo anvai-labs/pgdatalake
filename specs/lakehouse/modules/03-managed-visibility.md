@@ -550,7 +550,9 @@ unknown result. Completeness includes prior capture generations in that
 lineage and source transactions the PostgreSQL reader cannot see. A provider
 can assert an empty set only by enumerating the snapshots the catalog still
 lists in that lineage and finding none that can contain the member. A window
-it cannot enumerate is unknown, never empty. Scope mismatch stops selection.
+it cannot enumerate is unknown, never empty. The enrollment anchor is the
+exception: its additions are asserted empty on the enrollment's own proof
+(`lakehouse--1.14--1.15.sql`), not by enumeration. Scope mismatch stops selection.
 Unknown membership or retention loss permits trying an earlier candidate only
 when its proof is complete.
 

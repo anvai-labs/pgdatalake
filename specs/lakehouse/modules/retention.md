@@ -136,9 +136,10 @@ contract does not require it.
 | Loss | A positive observation of absence, a version mismatch, or a definitive refusal of the version precondition | `retention_lost`, before any further row |
 
 The read ABI must be able to say it. `PgDatalakeReadStatus` gains an absent
-member and a version-mismatch member; an object-storage 404 and a refused
-version precondition map to them, while a catalog 404 stays
-`ReadCatalogNotFound`. Both map to `LD001`. Today a missing required object
+member and a version-mismatch member, appended so the existing C
+discriminants stay stable; an object-storage 404 and a refused version
+precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
+Both map to `LD001`. Today a missing required object
 collapses into `ReadUnavailable`, and what that raises depends on the path
 (see Status).
 
@@ -154,7 +155,9 @@ new hold, and it may succeed.
 | `retention_unproved` | `LD000` | A cut that must prove versions opens an object without a proof |
 | `retention_lost` | `LD001` | A required object is absent, its version differs, or the provider definitively refused the version precondition |
 
-An unknown object state is `08000`. A permission failure is `42501`. A proof
+An unknown object state is `08000`. A permission failure is `42501` on the
+FDW path; the managed cut maps `ReadDenied` to `0A000` today, which the first
+slice must fix. A proof
 that fails from an outage, a timeout or a permission error is one of those
 two, never `LD001`; only the provider's own refusal of the precondition is a
 retention error. If an implementation writes a lease row for observability
@@ -207,7 +210,9 @@ A removal for table `T` runs as one unit:
    snapshot read its manifest list; for each manifest list read every
    manifest it references. The objects are the data paths, the `pos_delete`
    and `eq_delete` paths, the deletion-vector references that manifest
-   entries carry, and the manifest and manifest-list paths themselves.
+   entries carry, and the manifest and manifest-list paths themselves. Every
+   path must lie under the table's location; a path outside it refuses the
+   whole removal.
 3. Take `retention_key(T, pin)` exclusively with `pg_try_advisory_xact_lock`
    for every snapshot the job intends to remove. A snapshot whose key it
    cannot take stays in the retained set; the job neither removes it nor any
@@ -218,10 +223,11 @@ A removal for table `T` runs as one unit:
 5. Commit the metadata removal first, asserting the resolved table UUID and
    the enumerated ref state in the commit (`catalog/commit.rs`,
    `AssertTableUUID` and `AssertRefSnapshotId`). A table dropped and
-   recreated under the same name
-   after step 2 fails that assertion and the job stops. A crash after the
-   commit leaves unreferenced objects, which a later orphan pass reclaims;
-   nothing is lost.
+   recreated under the same name after step 2 fails that assertion and the
+   job stops. An unknown commit outcome is not success: the job looks the
+   operation up before step 6, and an outcome it cannot prove aborts the
+   removal with the objects untouched. A crash after the commit leaves
+   unreferenced objects, which a later orphan pass reclaims; nothing is lost.
 6. Delete the marked objects second, holding every key until the deletions
    are done. A crash between 5 and 6 leaves orphans, never a listed snapshot
    over missing files.
@@ -229,6 +235,11 @@ A removal for table `T` runs as one unit:
 The maintenance transaction that owns the keys spans steps 1–6. Step 5 is
 the catalog commit; it does not end the lock-owning transaction, and the keys
 release only after step 6.
+
+An append that moves `main` between steps 2 and 5 fails the ref assertion and
+aborts the removal. That is safe — the marked objects are untouched — and the
+job retries from step 2. A removal that cannot make progress retries with
+backoff and surfaces the conflict.
 
 An unreadable snapshot, manifest list or manifest refuses the whole removal.
 Absence is never inferred from a failed read: a 404, a timeout and a parse
@@ -239,27 +250,33 @@ Iceberg snapshots share data files, manifests, delete files and deletion
 vectors, so a per-pin key alone is not enough. Within table `T`, the
 invariant is that an object is removed only when no snapshot `T` still lists
 references it, and step 4 is where it is enforced. A reference from another
-table is outside this protocol: `add_files` and migrate must take the source
-table's key as well, or refuse a cross-table reference. A path that takes
-more than one publication key takes them in table-UUID order, so two
-opposite-direction paths cannot deadlock.
+table is outside this protocol: `add_files` and migrate must refuse a
+cross-table reference. Taking the source table's key during the commit would
+only serialize a concurrent removal; a later removal on the source still
+enumerates its own snapshots and could delete the object, so the key is not a
+sufficient answer. A path that takes more than one publication key takes them
+in table-UUID order, so two opposite-direction paths cannot deadlock.
 
 The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
 retained snapshot; a prefix-listing orphan pass also deletes objects that no
 snapshot references. A new object is referenced by no snapshot and is never
 enumerated, so an append cannot put one of its own objects in a snapshot
-removal's way. What can is a commit that references an object in the
-removal's set: an enumerated object referenced again, or an unreferenced
-object an orphan pass is about to delete.
+removal's way — an object created after the enumeration is referenced by no
+snapshot and is never enumerated, while an append that commits before step 2
+is enumerated and retained, because its snapshot is not removed. What can is
+a commit that references an object in the removal's set: an enumerated object
+referenced again, or an unreferenced object an orphan pass is about to
+delete.
 
 `publication_key` is therefore held by a path only when the snapshot it
 commits references an existing object the current ref does not retain:
 `add_files`, migrate, restore, and any writer based on a snapshot other than
 the current ref. A new object is not such an object, which is why an append
 takes no key. Such a path takes the key before it reads the objects it will
-reference, and re-reads the metadata after it acquires the key, because a
-removal may have committed while it waited. Its source is the table's
+reference, and re-reads the metadata after it acquires the key, refusing if
+the object is no longer retained, because a removal may have committed while
+it waited. Its source is the table's
 `table-uuid`, which the path resolves from the table it commits to.
 
 A prefix-listing orphan pass is a removal too: it takes `publication_key(T)`
@@ -272,11 +289,12 @@ staged publisher, the FDW direct writer and compaction — references only
 objects the current ref retains or objects it just wrote, so it takes no
 `publication_key` and is safe by that argument. The current-ref assertion is
 what makes it true: every current-ref path asserts `AssertRefSnapshotId` at
-commit (`session.rs`), and the bound publisher's prepare step also checks
-the writer pin against the loaded base (`session.rs`,
-`prepare_staged_append`). The criterion, not the path name, is what a new
-path must be checked against. None of the key-taking paths exists in the tree
-today; the obligation binds them when they land.
+commit — the bound publisher builds it in `catalog/commit.rs`, and the write
+sessions assert the parent in `session.rs` — and the bound publisher's
+prepare step also checks the writer pin against the loaded base
+(`session.rs`, `prepare_staged_append`). The criterion, not the path name, is
+what a new path must be checked against. None of the key-taking paths exists
+in the tree today; the obligation binds them when they land.
 
 A maintenance role needs no grant on any lakehouse object: the hold is a
 lock, not a row.
@@ -325,6 +343,17 @@ enumeration exists today, so this case cannot run until it lands.
 Require a provider outage on the managed cut to surface `08000`, never a
 retention error. The FDW planning path already maps an outage to `08000`;
 the managed path is the red one.
+
+Require a denied object read to surface `42501`, never a retention error.
+Red today on the managed path, which raises `0A000`.
+
+**Blocked.** Replace the table under the same name between steps 2 and 5.
+The removal must stop at the ref assertion and delete nothing. The
+enumeration is needed to run it.
+
+**Blocked.** Run two key-taking paths in opposite directions across two
+tables. Both must take the keys in table-UUID order and complete without
+deadlock.
 
 **Blocked.** A profile that must prove a version raises `LD000` when it opens
 an object without a proof and `LD001` when the provider refuses the
