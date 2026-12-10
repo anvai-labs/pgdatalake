@@ -3,8 +3,9 @@
 **Owner** Module 03 owns the hold and the two refusals. Module 01 owns the
 provider proof. Module 08 makes expiry and compaction respect the hold.
 Module 04 must not publish a replacement that invalidates a held base.
-**Status** contract only. No hold is taken and no refusal is raised at this
-revision; the record table that exists is bookkeeping and protects nothing.
+**Status** contract only, and behind the code. No hold is taken, no refusal
+is raised, and `LD000`/`LD001` are not registered. The read ABI has no absent
+member, so a missing object surfaces as `58030` today.
 
 A managed cut selects an Iceberg pin and reads published base objects beside
 locally held overlay payloads. The overlay is protected by the ledger. The
@@ -43,6 +44,12 @@ Acquire immediately after pin selection and before the first manifest,
 manifest-list, delete, deletion-vector or data open. The metadata GET and
 the planning that precede selection are covered by the catalog observation
 proof, not by this hold.
+
+The pin is therefore retained from lock acquisition, not from selection. A
+deleter that wins the key in that window causes the cut to report
+`retention_lost` rather than read a missing object. That is fail-safe, and
+it is the honest statement: the window exists and cannot be closed without
+holding the key before the pin is known.
 
 The lease row, if written, is observability: it names what is held and for
 how long, and it must never be read as the hold itself.
@@ -114,9 +121,20 @@ is a lock, not a row.
 
 Iceberg snapshots share data files, manifests, delete files and deletion
 vectors, so a per-pin key alone is not enough. The invariant is that an
-object is removed only when no retained pin references it, and a cut's
-selected pin is retained for the cut's whole transaction. Maintenance
-therefore locks every referencing pin, not only the one it is expiring.
+object is removed only when no pin the catalog still lists references it.
+
+The list comes from the table metadata's `snapshots` array and each
+snapshot's manifest list, read under one consistent catalog observation. A
+"retained pin" is any snapshot the catalog lists, including older pins a cut
+may select. Maintenance needs no grant on any lakehouse object for this; it
+reads the catalog and the object store, which it already does.
+
+That enumeration races publication: the publisher serialises on a per-table
+advisory lock, not on the retention key, so a new snapshot can reference the
+object between the enumeration and the delete. Maintenance therefore takes
+the publisher's per-table advisory lock for the whole enumerate, try-lock and
+delete, and re-reads the metadata after locking; if the head moved it aborts
+and retries.
 
 ## Acceptance
 
@@ -136,5 +154,11 @@ Require a provider outage to surface `08000`, never a retention error, and a
 profile with `requires_object_version` set to refuse at install without a
 version.
 
-The local fixture clears `requires_object_version`, so its receipts say
-unleased. That is a property of the profile, not a pass for retention.
+`requires_object_version` does not exist yet: the binding record has no
+profile column and enrollment hardcodes `s3://`, so only the S3 profile can
+enroll today. Adding the column, threading it through enrollment and defining
+the profile source is part of the first implementation slice, and until it
+lands this contract makes no per-profile claim.
+
+The receipt contract has no "unleased" field. Either it gains one or the
+claim is dropped; this contract does not assert a field that does not exist.

@@ -683,7 +683,7 @@ The executor must copy selected payloads into scan-owned memory and verify
 SHA-256 of each copied payload against the sealed expected digest before
 emitting any row. Rescans use the retained copy. The C executor also needs
 to consume the shared [bounded observation](01-catalog-storage.md) and secure
-a retained object lease or equivalent provider proof. Reanchoring beyond retained history needs a
+the transaction-scoped hold of [retention](retention.md). Reanchoring beyond retained history needs a
 durable membership checkpoint.
 
 TableAM must additionally integrate own-command visibility and prove the whole
@@ -721,8 +721,8 @@ The retained scan state owns the immutable pin, the ordered overlay
 members, decoded readers and their resource lifetimes. Rescan rewinds its
 base and overlay readers without another catalog resolution or ledger
 selection. EndScan and the executor's error path release both. Portals
-continue using their installed cut across fetches. Object retention
-must protect the selected pin for the supported portal lifetime. Bound
+continue using their installed cut across fetches. The hold of [retention](retention.md) protects the selected pin for the executor's
+lifetime: through commit for `WITH HOLD`, after which fetches read the tuplestore. Bound
 COUNT continues to decline until it can preserve the same privileges,
 snapshot and cut. **Reconciled 2026-11-23:** bound COUNT keeps its
 ordinary aggregate — the executor's bound scan preserves all three, so
