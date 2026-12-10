@@ -10,6 +10,7 @@
 #include "access/xact.h"
 #include "access/table.h"
 #include "catalog/namespace.h"
+#include "utils/acl.h"
 #include "commands/defrem.h"
 #include "fmgr.h"
 #include "miscadmin.h"
@@ -423,6 +424,71 @@ flip_published(Oid relid, int64 snap, const char *ids_csv, int expected,
 						   " set — refusing to leave the ledger inconsistent.")));
 }
 
+/*
+ * Run a statement on one of the extension's internal tables as that
+ * table's owner: the ledger and managed_tables carry no privilege for
+ * PUBLIC, and a table's owner adopts (and, with the pointer it sets, is
+ * read back) without one -- the same local user switch the staged scan
+ * reads the ledger under. The caller has SPI connected; SPI_tuptable is
+ * the statement's until the next SPI command.
+ */
+static int
+internal_exec(const char *table, const char *sql, bool read_only)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+	volatile int ret = -1;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(capture_table_owner(table, false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	PG_TRY();
+	{
+		ret = SPI_execute(sql, read_only, 0);
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+	return ret;
+}
+
+/*
+ * The relation's PUBLISHED BASE (module 03): managed_tables.base_snapshot_id,
+ * the snapshot a staged read pins (install_staged_read) — the relation's
+ * newest published snapshot. An explicit pointer and not a rule over the
+ * ledger's published segments: segment ids are minted at staging and need
+ * not commit in order, snapshot ids are not ordered across engines (this
+ * stack's legacy publish mints them from the clock, the bound transports
+ * and other engines at random), so neither numbers the rows by publish
+ * time. Set at the end of every publish (the last committed snapshot, or
+ * after a reconciliation-only cycle the newest of the carriers and the
+ * current base by ancestry), by adopt_base (the head), and re-pointed by
+ * a truncate with every published row. The caller has SPI connected.
+ */
+static void
+set_published_base(Oid relid, int64 snapshot)
+{
+	int			ret;
+
+	/* an installed SQL without the column keeps the ledger's own rule */
+	if (!AttributeNumberIsValid(get_attnum(get_managed_tables_relid(),
+										   "base_snapshot_id")))
+		return;
+	ret = internal_exec("managed_tables",
+						psprintf("UPDATE lakehouse.managed_tables"
+								 " SET base_snapshot_id = %lld WHERE relid = %u",
+								 (long long) snapshot, (unsigned) relid),
+						false);
+	if (ret != SPI_OK_UPDATE)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not record the published base of relation %u",
+						(unsigned) relid)));
+}
+
 /* Comma-separated id list of `ids[0..n)` in a palloc'd string. */
 static char *
 seg_csv(const int64 *ids, int n)
@@ -579,6 +645,11 @@ restart:
 			char	   *ledger_id;
 			bool		marked;
 			bool		do_restart = false;
+			bool		emitted = false;
+			int64		base = 0;
+			int64	   *carriers = NULL;
+			int			n_carriers = 0;
+			bool		base_present;
 			int			n_claimed = 0;
 			int			n_remaining = 0;
 
@@ -713,6 +784,11 @@ restart:
 
 					if (gsnap < 0)
 						continue;	/* consumed by an earlier group */
+					/* the carriers this cycle flipped to, for the base */
+					if (carriers == NULL)
+						carriers = palloc(sizeof(int64) * n_found);
+					if (n_carriers == 0 || carriers[n_carriers - 1] != gsnap)
+						carriers[n_carriers++] = gsnap;
 					initStringInfo(&group);
 					for (int k = g; k < n_found; k++)
 					{
@@ -744,7 +820,41 @@ restart:
 				if (!reconciled[i])
 					remaining[n_remaining++] = i;
 			if (n_remaining == 0)
-				goto done;		/* everything was already published */
+			{
+				/*
+				 * everything was already published: the base is the newest of
+				 * the carriers this cycle flipped to and the current pointer
+				 * by ancestry -- a carrier may be older or newer than the
+				 * pointer (a lost flip of an earlier attempt, or of one that
+				 * landed after the last publish)
+				 */
+				if (n_carriers > 0)
+				{
+					int64		current;
+					int64	   *candidates;
+					int			n_candidates = n_carriers;
+
+					base = lakehouse_managed_base_pointer(relid, &base_present);
+					current = base_present ? base : 0;
+					base = 0;
+					candidates = (int64 *) palloc(sizeof(int64) * (n_carriers + 1));
+					memcpy(candidates, carriers, sizeof(int64) * n_carriers);
+					if (current > 0)
+						candidates[n_candidates++] = current;
+					base = pg_datalake_write_newest_snapshot(entry->ws,
+															 seg_csv(candidates,
+																	 n_candidates),
+															 errbuf, sizeof(errbuf));
+					if (base < 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_IO_ERROR),
+								 errmsg("lakehouse: publisher could not order the base"
+										" against its carriers: %s", errbuf)));
+					if (base > 0)
+						set_published_base(relid, base);
+				}
+				goto done;
+			}
 
 			/*
 			 * ---- rules 2-4: emit the remainder in marked batches ----
@@ -958,6 +1068,7 @@ restart:
 						flip_published(relid, snap_id, chunk, n_chunk, "ledger");
 						published_count += n_chunk;
 						snapshot_id = snap_id;
+						emitted = true;
 					}
 				}
 			}
@@ -969,6 +1080,13 @@ restart:
 			PG_END_TRY();
 			if (do_restart)
 				goto restart;
+
+			/*
+			 * the base is the last snapshot this cycle committed: built on
+			 * the head, it descends from every carrier reconciled above
+			 */
+			if (emitted)
+				set_published_base(relid, snapshot_id);
 		}
 	}
 done:
@@ -1095,4 +1213,203 @@ pg_lakehouse_publish_table(PG_FUNCTION_ARGS)
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
+}
+
+/*
+ * pg_lakehouse_adopt_base (module 03, "adopt the published base"): a staged
+ * table reads the published base as of its own newest published segment
+ * (install_staged_read), so one attached to an existing remote table, or
+ * re-attached after a logical restore, reads nothing until it publishes a
+ * row of its own. This adopts the remote table's head as that base
+ * (managed_tables.base_snapshot_id, beside a zero-row published marker)
+ * and moves nothing else. Refused while the table has unpublished legacy
+ * rows (publish_table moves the base itself),
+ * for a table with capture state (it reads through its enrollment), for a
+ * table that does not read in the staged mode (only a staged read consults
+ * the ledger's base), for a table with a time-travel pin (it reads the
+ * pin), and when the table's history carries a snapshot of this
+ * database's ledger identity naming a segment id AHEAD of the ledger's
+ * highest: a logical restore
+ * carries the identity and not the ledger, so the segment ids start again
+ * under it and rule 1 would reconcile the next publish against that
+ * carrier — rotate the identity first (spec 15 §4.3.1). Returns the
+ * adopted snapshot id.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_adopt_base);
+
+Datum
+pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
+{
+	Oid			relid;
+	Relation	rel;
+	LakehouseWriteEntry *entry;
+	char		errbuf[1024];
+	char	   *ledger_id;
+	bool		marked = false;
+	bool		isnull;
+	int64		max_segment;
+	int64		head = 0;
+	int			status;
+	int			ret;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("adopt_base requires a table")));
+	relid = PG_GETARG_OID(0);
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be owner of %s to adopt its published base",
+						get_rel_name(relid) ? get_rel_name(relid) : "?")));
+
+	rel = table_open(relid, AccessShareLock);
+	if (rel->rd_rel->relkind != RELKIND_RELATION ||
+		rel->rd_rel->relam != lakehouse_am_oid())
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("%s is not a lakehouse managed table",
+						RelationGetRelationName(rel))));
+	/* a table with capture state reads through its enrollment */
+	if (lakehouse_rel_is_capture_bound(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a capture-bound table reads through its enrollment")));
+	if (!lakehouse_rel_is_staged_write_mode(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("only a table read in the staged mode has a ledger base to adopt"),
+				 errhint("%s reads the catalog base directly in its write mode.",
+						 RelationGetRelationName(rel))));
+
+	/* identity and credentials, or the clean feature error with its hint */
+	entry = get_write_entry(rel);
+	if (entry->opts.snapshot_id != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a table with a time-travel pin reads the pinned snapshot"),
+				 errhint("Clear the pin (lakehouse.managed_tables.snapshot_id) first.")));
+
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	PG_TRY();
+	{
+		/*
+		 * the publish lock: adoption must not interleave with a publish
+		 * selecting and flipping this relation's segments
+		 */
+		SPI_execute(psprintf("SELECT pg_catalog.pg_advisory_xact_lock(%llu)",
+							 (unsigned long long) (unsigned) relid),
+					false, 0);
+		ret = internal_exec("lakehouse_delta_segments",
+							psprintf("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+									 " WHERE relid = %u AND NOT published%s",
+									 (unsigned) relid, legacy_segment_filter()),
+							true);
+		if (ret != SPI_OK_SELECT || SPI_processed != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not read the table's staged rows")));
+		{
+			int64		staged = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+															 SPI_tuptable->tupdesc, 1,
+															 &isnull));
+
+			if (staged > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot adopt a published base while the table has"
+								" unpublished staged rows (%lld)", (long long) staged),
+						 errhint("lakehouse.publish_table moves the base itself.")));
+		}
+
+		ledger_id = ledger_identity(&marked);
+
+		/*
+		 * the ledger's own high-water mark: a carrier of this identity AHEAD
+		 * of it in the table's history is a ledger restored without a
+		 * rotation (the identity travels by dump, the segment ids do not)
+		 */
+		max_segment = 0;
+		if (marked)
+		{
+			ret = SPI_execute("SELECT lakehouse.ledger_max_segment()", true, 1);
+			if (ret != SPI_OK_SELECT || SPI_processed != 1)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not read the ledger's highest segment id")));
+			max_segment = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+													  SPI_tuptable->tupdesc, 1,
+													  &isnull));
+			if (isnull)
+				max_segment = 0;
+		}
+		errbuf[0] = '\0';
+		status = pg_datalake_write_adoptable_head(entry->opts.endpoint,
+												  entry->opts.warehouse ? entry->opts.warehouse : "",
+												  entry->opts.token ? entry->opts.token : "",
+												  entry->opts.namespace,
+												  entry->opts.table,
+												  marked ? ledger_id : "",
+												  max_segment,
+												  &head, errbuf, sizeof(errbuf));
+		switch (status)
+		{
+			case 0:
+				break;
+			case 1:
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("the remote table has no snapshot to adopt"),
+						 errhint("lakehouse.publish_table creates it.")));
+				break;
+			case 2:
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("the remote table's history carries a segment of this"
+								" database's ledger ahead of its highest segment id"),
+						 errhint("A ledger restored without a rotation publishes into"
+								 " its own history. After a logical restore rotate the"
+								 " identity first: SELECT lakehouse.ledger_identity_rotate();")));
+				break;
+			default:
+				ereport(ERROR,
+						(errcode(ERRCODE_CONNECTION_EXCEPTION),
+						 errmsg("lakehouse: could not read the remote table's head: %s",
+								errbuf)));
+		}
+
+		/*
+		 * the adopted head is the relation's published base
+		 * (managed_tables.base_snapshot_id), and a zero-row published marker
+		 * keeps "this table has a base" true for every consumer that reads it
+		 * off the ledger: no payload to decode (published segments are never
+		 * read back), no rows for a count.
+		 */
+		ret = internal_exec("lakehouse_delta_segments",
+							psprintf("INSERT INTO lakehouse.lakehouse_delta_segments"
+									 " (relid, payload, row_count, published,"
+									 " published_snapshot_id)"
+									 " VALUES (%u, convert_to('[]', 'UTF8'), 0, true, %lld)",
+									 (unsigned) relid, (long long) head),
+							false);
+		if (ret != SPI_OK_INSERT)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not record the adopted base")));
+		set_published_base(relid, head);
+	}
+	PG_CATCH();
+	{
+		PopActiveSnapshot();
+		SPI_finish();
+		table_close(rel, AccessShareLock);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	PopActiveSnapshot();
+	SPI_finish();
+	table_close(rel, AccessShareLock);
+
+	PG_RETURN_INT64(head);
 }

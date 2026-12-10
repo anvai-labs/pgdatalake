@@ -202,7 +202,8 @@ none at `PRE_COMMIT` (`AssertRefSnapshotId`; a concurrent writer is `40001`).
 `DELETE` inside the truncating transaction (older snapshots keep them,
 `ROLLBACK` and `ROLLBACK TO SAVEPOINT` restore them, the publisher never
 selects them) and commits, at `PRE_COMMIT`, an overwrite of the catalog base
-readers pin to (spec 15 §3.4), proven against `max(published_snapshot_id)`
+readers pin to (spec 15 §3.4: `managed_tables.base_snapshot_id`, else the
+largest published snapshot id), proven against the same query's answer
 through `pg_datalake_write_matches_scan`; the ledger's published rows are then
 re-pointed at the new snapshot so readers follow. A catalog head past the
 ledger's base is `55000` (publication in flight). Mixing a truncate with

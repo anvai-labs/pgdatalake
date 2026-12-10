@@ -73,6 +73,15 @@ SELECT proname,
  WHERE pronamespace = 'lakehouse'::regnamespace
    AND proname = 'column_stats_view';
 
+-- 1.38's newest objects: adopt the remote table's head as a staged table's
+-- published base (module 03) and the ledger's highest segment id; the owner
+-- check is inside the function.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid IN ('lakehouse.adopt_base(regclass)'::regprocedure,
+               'lakehouse.ledger_max_segment()'::regprocedure)
+ ORDER BY proname;
+
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

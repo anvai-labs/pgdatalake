@@ -235,9 +235,16 @@ today; delta merges are append-only and cannot disturb file identity.
 row: `install_staged_read` reads, under the scan's REGISTERED snapshot (the
 managed cut's precedent — in READ COMMITTED a fresh snapshot taken at the first
 row would break cursor semantics and per-statement cross-table consistency),
-the newest snapshot the ledger shows as published for the relation
-(`max(published_snapshot_id)` over `lakehouse_delta_segments WHERE published AND
-authority_id IS NULL` — legacy publishes only, the publisher's own filter) and
+the relation's published base — `managed_tables.base_snapshot_id` since
+2026-12-10 (extension 1.38: an explicit pointer the publisher sets to the
+snapshot it committed, or after a reconciliation-only cycle to the newest of
+the carriers and the current base by ancestry; no rule over the published
+segments orders them by publish time, since segment ids are minted at
+staging and need not commit in order and snapshot ids are minted from the
+clock here and at random elsewhere). A relation without a pointer falls
+back to the pre-1.38 rule, `max(published_snapshot_id)` over
+`lakehouse_delta_segments WHERE published AND authority_id IS NULL` (legacy
+publishes only, the publisher's own filter), and
 the unpublished delta payloads, then opens the read session pinned to that
 snapshot (served first, then the own-writes overlay, then the delta). The base is
 the LEDGER's newest published snapshot, not the catalog's current one:

@@ -395,12 +395,10 @@ pub(crate) fn main_ancestry(
     md: &crate::catalog::metadata::TableMetadata,
 ) -> Vec<&crate::catalog::metadata::Snapshot> {
     use std::collections::HashMap;
-    let head = md
-        .refs
-        .get("main")
-        .filter(|r| r.kind == "branch")
-        .map(|r| r.snapshot_id)
-        .or(md.current_snapshot_id);
+    let head = match main_head(md) {
+        0 => None,
+        id => Some(id),
+    };
     let by_id: HashMap<i64, &crate::catalog::metadata::Snapshot> =
         md.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
     let mut out = Vec::new();
@@ -458,6 +456,60 @@ pub(crate) fn check_marker_on_base(
         }
     }
     Ok(())
+}
+
+/// Module 03, "adopt the published base" (2026-12-10): `main`'s head
+/// snapshot of `md`, or 0 when the table has none — the snapshot a staged
+/// table that has nothing of its own published adopts as its base. The
+/// same head [`main_ancestry`] walks from.
+#[must_use]
+pub fn main_head(md: &crate::catalog::metadata::TableMetadata) -> i64 {
+    md.refs
+        .get("main")
+        .filter(|r| r.kind == "branch")
+        .map(|r| r.snapshot_id)
+        .or(md.current_snapshot_id)
+        .unwrap_or(0)
+}
+
+/// The newest of `ids` by `main`'s ancestry (module 03, "the published
+/// base"): the first of them met walking from the head. Snapshot ids are
+/// not ordered across engines — minted from the clock by this stack's
+/// legacy publish, at random by the bound transports and other engines —
+/// so ancestry is the only order. 0 when none of them is in the ancestry.
+#[must_use]
+pub fn newest_snapshot(md: &crate::catalog::metadata::TableMetadata, ids: &[i64]) -> i64 {
+    main_ancestry(md)
+        .into_iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .find(|id| ids.contains(id))
+        .unwrap_or(0)
+}
+
+/// How many snapshots in `main`'s ancestry were published from `ledger_id`
+/// and name a segment id above `max_segment`, the highest segment id that
+/// ledger has produced. A live ledger never carries one: its ids only grow.
+/// A logical dump carries the ledger identity and not the ledger, so a
+/// restored database's segment ids start again under the same identity,
+/// and rule 1 would reconcile its next publish against a carrier ahead of
+/// it — the sign of a ledger restored without a rotation.
+#[must_use]
+pub fn carriers_ahead(
+    md: &crate::catalog::metadata::TableMetadata,
+    ledger_id: &str,
+    max_segment: i64,
+) -> usize {
+    main_ancestry(md)
+        .into_iter()
+        .filter(|snapshot| {
+            carrier_of(snapshot, ledger_id)
+                && snapshot.summary.get(SEGMENT_IDS_KEY).is_some_and(|ids| {
+                    LegacyMarker::parse_segment_ids(ids)
+                        .iter()
+                        .any(|id| *id > max_segment)
+                })
+        })
+        .count()
 }
 
 /// Is `snapshot` a carrier published from the ledger `ledger_id`? Markers
@@ -558,7 +610,9 @@ pub(crate) fn verify_marker(
 
 #[cfg(test)]
 mod legacy_marker_tests {
-    use super::{published_segments, verify_marker, LegacyMarker};
+    use super::{
+        carriers_ahead, main_head, newest_snapshot, published_segments, verify_marker, LegacyMarker,
+    };
     use crate::catalog::metadata::TableMetadata;
 
     /// 42 carries segments 1,2; 43 (child of 42) carries 2,3; main -> 43.
@@ -609,6 +663,65 @@ mod legacy_marker_tests {
             theirs,
             std::collections::BTreeMap::from([(1, 44), (5, 44), (6, 44)])
         );
+    }
+
+    /// Module 03, "adopt the published base": the head is `main`'s, else
+    /// the current snapshot, else none; a ledger's carriers ahead of its
+    /// highest segment id are counted over the whole ancestry, never
+    /// another ledger's, and a live ledger (every carried id produced) has
+    /// none.
+    #[test]
+    fn main_head_and_carriers_ahead_read_the_branch_history() {
+        let md = metadata();
+        assert_eq!(main_head(&md), 44);
+        // ledger L carried segments 1, 2 (snapshot 42) and 2, 3 (43)
+        assert_eq!(
+            carriers_ahead(&md, "L", 3),
+            0,
+            "a live ledger has none ahead"
+        );
+        assert_eq!(carriers_ahead(&md, "L", 1), 2);
+        assert_eq!(carriers_ahead(&md, "L", 2), 1);
+        assert_eq!(carriers_ahead(&md, "X", 0), 1);
+        assert_eq!(carriers_ahead(&md, "X", 6), 0);
+        assert_eq!(carriers_ahead(&md, "Q", 0), 0);
+        let mut branch = md.clone();
+        branch.refs.insert(
+            "main".into(),
+            crate::catalog::metadata::SnapshotRef {
+                snapshot_id: 42,
+                kind: "branch".into(),
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+            },
+        );
+        assert_eq!(main_head(&branch), 42);
+        assert_eq!(carriers_ahead(&branch, "L", 1), 1);
+        let mut none = metadata();
+        none.current_snapshot_id = None;
+        none.snapshots.clear();
+        assert_eq!(main_head(&none), 0);
+        assert_eq!(carriers_ahead(&none, "L", 0), 0);
+    }
+
+    /// Module 03, "the published base": the newest of a set is decided by
+    /// ancestry, never by the numeric order of ids — 43 is newer than 42
+    /// and both are newer than 41, whatever their size; a set with no
+    /// member in the ancestry has none.
+    #[test]
+    fn newest_snapshot_follows_the_ancestry_not_the_ids() {
+        let mut md = metadata();
+        // make the ids run against time: the oldest snapshot the largest
+        md.snapshots[0].snapshot_id = 900;
+        md.snapshots[1].parent_snapshot_id = Some(900);
+        md.snapshots[2].parent_snapshot_id = Some(md.snapshots[1].snapshot_id);
+        md.current_snapshot_id = Some(md.snapshots[2].snapshot_id);
+        assert_eq!(newest_snapshot(&md, &[900, 43, 44]), 44);
+        assert_eq!(newest_snapshot(&md, &[900, 43]), 43);
+        assert_eq!(newest_snapshot(&md, &[900]), 900);
+        assert_eq!(newest_snapshot(&md, &[900, 1, 2]), 900);
+        assert_eq!(newest_snapshot(&md, &[1, 2]), 0);
+        assert_eq!(newest_snapshot(&md, &[]), 0);
     }
 
     /// Rule 4: exactly one carrier with BOTH keys in ancestry.
