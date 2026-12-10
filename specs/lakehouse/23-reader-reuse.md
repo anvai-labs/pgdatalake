@@ -878,7 +878,16 @@ where the saving is, and where it is not:
 - **A statement that scans a table more than once** also loses the repeated
   walks, HEADs, footer ranges and data ranges. In the q9 plan of item 2,
   metadata is 24% of the requests with window growth on and 3% with it off
-  (spec 21 §5.2).
+  (spec 21 §5.2). That is where the scans of one statement share one
+  observation (§4). Two distinct scans of a bound table are the exception:
+  "Bound and scoped reads share per scan" (§4), and
+  [module 06b](modules/06b-scoped-read-handoff.md) says why: "Two bound
+  scans never share a handle", and "The only requests one handle can remove
+  are re-reads of an object the same scan already read". There the repeated
+  walks stay, and the statement loses the HEAD of each open and what a scan
+  it runs again would have asked for a second time. The pinned q35's tables
+  are bound, so the paired run of the defaults on the default plan can show
+  the HEAD and whatever a re-executed scan saves.
 
 The tooling for that paired run is in the tree:
 `scripts/perf/lakehouse_perf.py --qualification-set q35-reuse-defaults`

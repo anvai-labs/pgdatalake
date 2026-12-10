@@ -372,12 +372,14 @@ class PinnedReceiptTest(unittest.TestCase):
 REUSE_SETS = {"off": {"lakehouse.reuse_scope": "off", "lakehouse.skip_file_head": "off"},
               "defaults": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"}}
 REUSE_PINNED = {"lakehouse.reuse_metadata": "off", "max_parallel_workers_per_gather": "0"}
-# What an attempt's ledgers show: with skip_file_head off each open is a HEAD,
-# with it on none; the second arm's walk is served by the statement's handle.
+# What an attempt's ledgers show on the scripted backend: with skip_file_head
+# off each open is a HEAD, with it on none. The pair reads bound tables, where
+# two scans of one table share nothing (spec 23 §4; module 06b), so unless the
+# statement runs a scan again the arms agree on every other counter.
 ORIGIN = {"off": {"head_gets": 7, "whole_gets": 6, "whole_bytes": 4382, "range_gets": 52,
                   "range_bytes": 19073, "stream_gets": 0, "stream_bytes": 0},
-          "defaults": {"head_gets": 0, "whole_gets": 6, "whole_bytes": 4382, "range_gets": 45,
-                       "range_bytes": 17201, "stream_gets": 0, "stream_bytes": 0}}
+          "defaults": {"head_gets": 0, "whole_gets": 6, "whole_bytes": 4382, "range_gets": 52,
+                       "range_bytes": 19073, "stream_gets": 0, "stream_bytes": 0}}
 REQUESTS = {"catalog_config_gets": 3, "catalog_load_table_gets": 3, "catalog_list_gets": 0,
             "read_scopes": 0, "validate_gets": 0, "validated_reuses": 0,
             "invalidated_discards": 0, "auth_failures": 0}
