@@ -65,6 +65,14 @@ SELECT lakehouse.server_origin_stats_reset();
 SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, stream_gets, stream_bytes
   FROM lakehouse.server_origin_stats();
 
+-- 1.37's newest object: what the dynamic planner statistics provider sees
+-- for a foreign table (module 06d), restricted from PUBLIC.
+SELECT proname,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE pronamespace = 'lakehouse'::regnamespace
+   AND proname = 'column_stats_view';
+
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

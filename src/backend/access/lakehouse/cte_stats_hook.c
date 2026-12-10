@@ -93,7 +93,7 @@ make_fake_stats_tuple(AttrNumber attnum, float4 ndv)
 
 	natt = tupdesc->natts;
 	values = (Datum *) palloc0(sizeof(Datum) * natt);
-	nulls = (bool *) palloc(sizeof(bool) * natt);
+	nulls = (bool *) palloc0(sizeof(bool) * natt);
 
 	/*
 	 * Fill EVERY column: the fixed columns with sensible values, and the five

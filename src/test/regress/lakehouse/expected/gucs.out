@@ -282,6 +282,31 @@ SHOW lakehouse.reuse_metadata;
  off
 (1 row)
 
+-- planner statistics source (module 06d): recorded by default; the two
+-- sources are the only spellings
+SHOW lakehouse.stats_source;
+ lakehouse.stats_source 
+------------------------
+ recorded
+(1 row)
+
+SET lakehouse.stats_source = 'dynamic';
+SHOW lakehouse.stats_source;
+ lakehouse.stats_source 
+------------------------
+ dynamic
+(1 row)
+
+SET lakehouse.stats_source = 'local';
+ERROR:  invalid value for parameter "lakehouse.stats_source": "local"
+HINT:  Available values: recorded, dynamic.
+RESET lakehouse.stats_source;
+SHOW lakehouse.stats_source;
+ lakehouse.stats_source 
+------------------------
+ recorded
+(1 row)
+
 -- the store's byte cap: bytes, shown in the largest unit that divides it
 SHOW lakehouse.reuse_max_bytes;
  lakehouse.reuse_max_bytes 

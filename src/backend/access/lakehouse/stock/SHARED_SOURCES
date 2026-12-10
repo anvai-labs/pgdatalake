@@ -1,5 +1,6 @@
 fdw.c
 fdw_plan.c
+fdw_stats.c
 fdw_exec.c
 join_bound.c
 reader_admission.c

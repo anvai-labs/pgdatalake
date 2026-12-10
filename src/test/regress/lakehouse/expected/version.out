@@ -33,7 +33,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.36
+ 1.37
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -120,6 +120,18 @@ SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, stream_gets,
  head_gets | whole_gets | whole_bytes | range_gets | range_bytes | stream_gets | stream_bytes 
 -----------+------------+-------------+------------+-------------+-------------+--------------
          0 |          0 |           0 |          0 |           0 |           0 |            0
+(1 row)
+
+-- 1.37's newest object: what the dynamic planner statistics provider sees
+-- for a foreign table (module 06d), restricted from PUBLIC.
+SELECT proname,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE pronamespace = 'lakehouse'::regnamespace
+   AND proname = 'column_stats_view';
+      proname      | public_exec 
+-------------------+-------------
+ column_stats_view | f
 (1 row)
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.

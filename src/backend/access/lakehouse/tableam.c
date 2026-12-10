@@ -6896,6 +6896,7 @@ _PG_init(void)
 		 * an ordinary-aggregate fallback.
 		 */
 		install_lakehouse_count_exec();
+		lakehouse_stats_provider_init();
 		install_lakehouse_managed_scan();
 		install_lakehouse_managed_identity();
 		install_lakehouse_managed_ddl();
