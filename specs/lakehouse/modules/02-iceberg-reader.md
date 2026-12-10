@@ -6,7 +6,7 @@ For a new consumer start at [the embedded reader contract](02d-embedded-publishe
 
 For repeated dashboard work, use the [shared published reader and BI reuse contract](02a-bi-reuse.md).
 
-The [physical file reader contract](02f-file-reader-dispatch.md) defines dispatch for published scans and the gates for another codec or a format-aware planner path.
+The reader supports **Avro for Iceberg manifest lists and manifests** and **Parquet for data files**. Other row-data formats, including ORC and Avro, are **TBD**. The physical reader contract also lists delete-file support and the gates for adding a decoder or a planner path. [Current read support](02f-file-reader-dispatch.md#current-read-support)
 
 ## Implementation
 

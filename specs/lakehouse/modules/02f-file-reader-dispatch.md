@@ -2,12 +2,24 @@
 
 Anvai Lake admits published work at three boundaries. The host authorizes the statement and selects its visibility cut. The Iceberg planner binds the snapshot, field IDs, applicable deletes and surviving file inventory. The physical reader consumes an already authorized file handle. A future table protocol can supply a different inventory. A future row codec can consume entries in an Iceberg inventory. Each has its own qualification gate. [Architecture](../01-architecture.md) · [Admitted published work](02d-embedded-published-reader.md)
 
+## Current read support
+
+| Iceberg file role | Encoding | Reader status |
+|---|---|---|
+| Manifest list and manifest | Avro | Supported |
+| Table row data | Parquet | Supported |
+| Table row data | ORC | **TBD** · next qualification candidate |
+| Table row data | Avro and other encodings | **TBD** |
+| Position-delete and equality-delete rows | Parquet | Supported within the reader profile |
+| Deletion vectors | Puffin | Supported within the reader profile |
+| Table metadata | JSON | Supported |
+
 ## Published read contract
 
 | Input or decision | Owner and invariant |
 |---|---|
 | Table, pin, projection and visibility | The host supplies authority and all fields required by its residuals. The Iceberg layer resolves field IDs and deletes. PostgreSQL additionally owns RLS, MVCC and the managed overlay. File selection grants no credentials. [Catalog and storage](01-catalog-storage.md) · [Managed cut](03-managed-visibility.md) |
-| Physical representation | The manifest declares the row encoding independently of the URI suffix, storage scheme and Iceberg version. The shared Rust core selects a built-in reader for each admitted row file. Today Parquet reads data, position-delete rows and equality-delete rows. Avro decodes manifest lists and manifests. Table metadata is JSON. Puffin carries deletion vectors under the existing profile checks. Each role has its own decoder. [Iceberg reader](02-iceberg-reader.md) |
+| Physical representation | The manifest declares the row encoding independently of the URI suffix, storage scheme and Iceberg version. The shared Rust core selects a built-in reader for each admitted file according to its role. [Iceberg reader](02-iceberg-reader.md) |
 | Unsupported input | Reject an unknown required row codec before opening the inventory's data or delete payloads, including on the manifest COUNT path. Legacy admission covers selected tasks after existing pruning. Scoped v3 also validates declarations on live data pruned from the scan. Worker import checks the serialized task declarations locally. Metadata and manifests may already have been read. The legacy Iceberg profile routes Puffin by declaration, including historical entries with data content. Scoped v3 additionally requires position-delete content and validates the vector descriptor and referenced file. |
 | Resource and outcome | The decoder receives the admitted handle, cancellation, projection and applicable delete state. The current Parquet path owns footer lookahead, absolute row positions and window growth. PostgreSQL borrows batches. The Rust published API returns owned visible Arrow batches. A future host must demonstrate cancellation and release on its actual entry point. [Reader lifecycle](02d-embedded-published-reader.md) · [Retention and request accounting](02e-read-window-policy.md) |
 
@@ -21,6 +33,10 @@ Anvai Lake admits published work at three boundaries. The host authorizes the st
 | 4. Tune delivery and share results across hosts | Slice 3 and a completed, correct control | Prune before batching. Compare fixed coverage, actual requests by operation, bytes, first-row and completion latency and peak grants. Keep stable dimensions typed and optional codec/layout features in versioned event detail. Capture can be disabled. Qualify PostgreSQL FDW, managed cuts and each external binding separately. [Telemetry](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns) · [Embedded host gates](02d-embedded-published-reader.md#composing-the-reader-with-an-external-execution-engine) |
 
 Slice 1 is implemented. The decoder cursor is still Parquet-specific internally. Slice 2 can proceed independently of a new planner hook. A planner can qualify slice 3 for Parquet on its own schedule. A write codec additionally needs field-ID encoding, durable object descriptors and expected-base commit tests. [Mutation contract](05-iceberg-mutations.md)
+
+Iceberg permits ORC data files and Trino can write and independently read them for qualification. Put a future ORC decoder in the shared Rust kernel and exercise it through the PostgreSQL FDW. Reuse snapshot pinning, file pruning, delete applicability, cancellation and resource limits. Let the ORC reader own stripe and column-stream geometry. Qualify a bounded baseline scan before enabling stripe skipping, range batching or planner cost estimates for ORC. [Iceberg ORC requirements](https://iceberg.apache.org/spec/#orc) · [Trino Iceberg connector](https://trino.io/docs/current/connector/iceberg.html#requirements) · [ORC stripes](https://orc.apache.org/specification/ORCv1/#stripes)
+
+When the ORC data reader qualifies, extend the mixed-format fixture to read both files and compare the complete typed row bag and COUNT against Trino at the same pin. Keep the selective scan's zero-ORC-request check. Move the required-unsupported-codec checks to another declared format that the kernel cannot read. ORC delete-file decoding and writing each need their own qualification.
 
 ## Mixed-format inventory and planner statistics
 

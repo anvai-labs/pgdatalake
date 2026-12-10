@@ -15,11 +15,12 @@ This directory contains the design specifications for making this PostgreSQL for
 (`anvai-labs/pgdatalake`, tracking `postgres/postgres` master) a **native lakehouse**:
 query and manage open table-format tables (external tables that already live in a
 catalog, and internal managed tables whose on-disk format *is* the table format).
-**Apache Iceberg is the first and initially only FORMAT**, implemented on the
-format-generic `pgdatalake-core` Rust core; Delta, Parquet/Avro files are possible future format work. Other execution engines
-can consume the published reader through an adapter — hence the
-generic `lakehouse` SQL surface chosen up front (2026-11-19; see
-01-architecture.md, RULES.md §4).
+**Apache Iceberg is the supported table format.** The shared Rust reader reads **Avro
+manifest lists and manifests** and **Parquet data files**. ORC data files, Avro
+data files and other row-data readers are **TBD**. The kernel also reads Parquet
+delete files and Puffin deletion vectors within their supported profiles.
+Delta tables and standalone file sources remain future work. Other execution
+engines can consume the published reader through an adapter. [File-format support by role](modules/02f-file-reader-dispatch.md#current-read-support)
 
 See the [two public packages and managed publication diagrams](17-anvai-lake-product.md#two-packages-one-shared-reader) for the implemented surfaces, live evidence and remaining gates. The SQL below illustrates the design goals.
 
