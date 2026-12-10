@@ -208,18 +208,22 @@ protocol names the GUC.
 4. **A streamed entry's commit count is the writer's pending rows**, and
    the `PRE_PREPARE` refusal consults the same count; a staged entry keeps
    its `nrows`.
-5. **The switch is streamed from its first push, not its last.** A push
-   in the switch loop can fail catchably — the shared codec refuses a NaN
-   float or an infinite date when the row is rendered, an upload can fail,
-   a cancel can land — and the rows before the failure are in the writer
-   with their ids. With the flag set first, the subtransaction-abort
-   callback discards the aborted subtree's pushed rows by id and
-   `PRE_COMMIT` commits the writer's contents alone; the arrays, which
-   still describe rows not all in the writer, are never read again and are
-   freed by the callback. The loop pushes in staging order, so the rows it
-   did not reach belong to the failing statement, which the error aborts;
-   an outer subtransaction's rows were all pushed before any of the failing
-   statement's. Set after the loop instead (the first implementation), a
-   caught failure left the entry half-switched: rolled-back rows committed
-   and surviving rows committed twice — B10 pins both shapes (the first
-   review's blocker).
+5. **The switch is all or nothing.** A push in the switch loop can fail
+   catchably — the shared codec refuses a NaN float or an infinite date
+   when the row is rendered, an upload can fail, a cancel can land — and a
+   statement that recovers from that failure (an `EXCEPTION` block,
+   `ROLLBACK TO SAVEPOINT`) must find the entry exactly as it was. So the
+   failure path drops whatever the switch pushed (the session was empty
+   before it; uploaded files become orphans), returns the entry to staged
+   mode, and re-raises: the abort callback prunes the arrays by
+   subtransaction id as before, and `PRE_COMMIT` pushes the survivors
+   through the plain push — a NaN refused in the switch is refused again
+   there, loudly, as it always was; an outer row the codec refuses is
+   refused at `COMMIT`, never dropped from a committed transaction. The
+   first implementation set the streamed flag after the loop, so a caught
+   failure left the entry half-switched (rolled-back rows committed,
+   surviving rows twice — the first review's blocker); the second set it
+   before the loop without the reset, which would have silently lost the
+   outer rows a first-push failure left unpushed. B10 pins the first
+   failure's two shapes, B11 the second's (an outer NaN row rendered for
+   the first time by the switch an inner statement triggers).

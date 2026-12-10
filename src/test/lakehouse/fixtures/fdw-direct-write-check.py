@@ -896,8 +896,55 @@ def b10_switch_failure(c):
                      "WHERE score > 1000 OR score BETWEEN 101 AND 103") == "101,102,103,9999"
     assert sql(c.db, "SELECT count(*) FROM ev_wide WHERE score <= 12") == "0"
     assert len(c.snapshot_posts("events_wide")) == 1
-    assert sum(len(f) for _, f in data_files(c.origin, c.locations["events_wide"])) == 4
+    # the failed switch's file (the three outer rows, uploaded before the
+    # failure, then discarded) is an orphan; the commit references the
+    # second switch's two files — the outer rows (one subtransaction run)
+    # and the row after the rollback — four rows in all
+    referenced = referenced_data_files(c.origin, "events_wide") & uploaded_data_files(c.origin, c.locations["events_wide"])
+    assert len(referenced) == 2, referenced
+    assert sum(len(f) for p, f in data_files(c.origin, c.locations["events_wide"]) if p in referenced) == 4
+    assert sum(len(f) for _, f in data_files(c.origin, c.locations["events_wide"])) == 7
     c.report(case="b10-switch-failure-savepoint")
+
+
+def b11_switch_first_push(c):
+    """B11 (module 05c §7 item 5): the switch is all or nothing. An outer
+    row the codec refuses (a NaN float staged below the threshold) is
+    rendered for the first time by the switch an inner statement triggers;
+    the inner statement recovers, and the outer row's refusal comes back
+    loudly at COMMIT instead of the outer rows vanishing from a committed
+    transaction."""
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = '16kB'; "
+              "CREATE OR REPLACE FUNCTION b11_block() RETURNS void LANGUAGE plpgsql AS $$ "
+              "BEGIN "
+              "  BEGIN "
+              "    INSERT INTO ev_wide SELECT g, repeat('x', 1100), 1.5 FROM generate_series(201, 212) g; "
+              "  EXCEPTION WHEN feature_not_supported THEN NULL; "
+              "  END; "
+              "END $$; "
+              "BEGIN; "
+              "INSERT INTO ev_wide VALUES (200, repeat('x', 100), 'NaN'::float8); "
+              "SAVEPOINT s; SELECT b11_block(); RELEASE s; "
+              "INSERT INTO ev_wide VALUES (99999, 'after', 1.5); "
+              "COMMIT; RESET lakehouse.direct_stage_max_size",
+               error="0A000: lakehouse")  # the codec's NaN refusal, raised at COMMIT
+    assert c.origin["posts"] == [], c.origin["posts"]
+    assert sql(c.db, "SELECT count(*) FROM ev_wide "
+                     "WHERE score IN (200, 99999) OR score BETWEEN 201 AND 212") == "0"
+    # the control: the same outer row without the NaN commits everything once
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = '16kB'; "
+              "BEGIN; "
+              "INSERT INTO ev_wide VALUES (200, repeat('x', 100), 1.5); "
+              "SAVEPOINT s; SELECT b11_block(); RELEASE s; "
+              "INSERT INTO ev_wide VALUES (99999, 'after', 1.5); "
+              "COMMIT; RESET lakehouse.direct_stage_max_size")
+    assert sql(c.db, "SELECT string_agg(score::text, ',' ORDER BY score) FROM ev_wide "
+                     "WHERE score IN (200, 99999) OR score BETWEEN 201 AND 212") \
+        == ",".join(str(s) for s in [200] + list(range(201, 213)) + [99999])
+    assert len(c.snapshot_posts("events_wide")) == 1
+    c.report(case="b11-switch-first-push-refusal")
 
 
 def exercise(db, directory, stock):
@@ -975,6 +1022,7 @@ def exercise(db, directory, stock):
         f3_rollover(c, stock)
         b_cases(c, stock)
         b10_switch_failure(c)
+        b11_switch_first_push(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 

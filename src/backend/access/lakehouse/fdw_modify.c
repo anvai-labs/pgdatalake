@@ -437,20 +437,6 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 						 entry->relname, errbuf);
 			}
 
-			/*
-			 * A switch that failed midway leaves the staged arrays behind;
-			 * they are dead once the entry is streamed — free them here.
-			 */
-			if (entry->rows_cxt != NULL)
-			{
-				MemoryContextDelete(entry->rows_cxt);
-				entry->rows_cxt = NULL;
-				entry->values = NULL;
-				entry->isnull = NULL;
-				entry->subids = NULL;
-				entry->nrows = 0;
-				entry->capacity = 0;
-			}
 			continue;
 		}
 		for (i = 0; i < entry->nrows; i++)
@@ -960,19 +946,20 @@ lakehouse_fdw_stream_row(LakehouseFdwWriteEntry *entry, Datum *values, bool *isn
  * The staging threshold was crossed (module 05c): every staged row goes to
  * the writer with its recorded subtransaction id, so the discard on abort
  * stays exact for them, and the row copies are freed in one step. One-way
- * for the entry.
+ * for the entry once it has succeeded.
  *
- * The entry counts as streamed from BEFORE the first push: a push can fail
- * catchably (the shared codec refuses a NaN float or an infinite date at
- * render time, an upload can fail, a cancel can land), and the rows before
- * the failure are in the writer already, tagged with their ids. With the
- * flag set, the subtransaction-abort callback discards those of the aborted
- * subtree by id and PRE_COMMIT commits the writer's contents alone — the
- * arrays, still describing rows that are not all in the writer, are never
- * read again and are freed with the entry. The loop pushes in staging
- * order, so the rows it did not reach belong to the failing statement,
- * which the ERROR aborts; an outer subtransaction's rows were all pushed
- * before any of the failing statement's.
+ * The switch is all or nothing. A push can fail catchably — the shared
+ * codec refuses a NaN float or an infinite date when the row is rendered,
+ * an upload can fail, a cancel can land — and a statement that recovers
+ * from that failure (an EXCEPTION block, ROLLBACK TO SAVEPOINT) must find
+ * the entry exactly as it was: every row still staged, none in the writer.
+ * So the failure path drops whatever the switch pushed (the session was
+ * empty before it; the uploaded files become orphans) and returns the
+ * entry to staged mode before re-raising: the abort callback then prunes
+ * the arrays by subtransaction id, and PRE_COMMIT pushes the survivors
+ * through the plain push — a NaN refused here is refused again there,
+ * loudly, as it always was. Only a switch that pushed every row leaves
+ * the entry streamed.
  */
 static void
 lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
@@ -982,22 +969,39 @@ lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
 
 	lakehouse_fdw_open_write_session(entry);
 	entry->streamed = true;
-	for (i = 0; i < entry->nrows; i++)
+	PG_TRY();
 	{
-		char	   *row = lakehouse_fdw_render_row(entry,
-												   &entry->values[(size_t) i * entry->natts],
-												   &entry->isnull[(size_t) i * entry->natts]);
+		for (i = 0; i < entry->nrows; i++)
+		{
+			char	   *row = lakehouse_fdw_render_row(entry,
+													   &entry->values[(size_t) i * entry->natts],
+													   &entry->isnull[(size_t) i * entry->natts]);
+			char		errbuf[1024];
+
+			errbuf[0] = '\0';
+			if (!pg_datalake_write_push_sub(entry->ws, row, (uint32) entry->subids[i],
+											errbuf, sizeof(errbuf)))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_EXCEPTION),
+						 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
+								entry->relname, errbuf)));
+			pfree(row);
+		}
+	}
+	PG_CATCH();
+	{
 		char		errbuf[1024];
 
+		/* back to staged: nothing of this switch stays in the writer */
 		errbuf[0] = '\0';
-		if (!pg_datalake_write_push_sub(entry->ws, row, (uint32) entry->subids[i],
-										errbuf, sizeof(errbuf)))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_EXCEPTION),
-					 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
-							entry->relname, errbuf)));
-		pfree(row);
+		if (pg_datalake_write_discard_from(entry->ws, 1, errbuf, sizeof(errbuf)) < 0)
+			elog(WARNING, "lakehouse: could not drop the rows of a failed switch for foreign table \"%s\": %s",
+				 entry->relname, errbuf);
+		entry->streamed = false;
+		MemoryContextSwitchTo(old);
+		PG_RE_THROW();
 	}
+	PG_END_TRY();
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(entry->rows_cxt);
 	entry->rows_cxt = NULL;
