@@ -211,8 +211,9 @@ selection is a flagged M5 extension on the writer, not part of optimize.
   report lists paths + last-modified + estimated recoverability.
 - Snapshot expiry never expires the current ref snapshot, tagged snapshots
   (unless `force`), or a snapshot whose `(table_uuid, pin)` retention key it
-  cannot take exclusively; a reading cut holds that key shared for its whole
-  transaction ([retention](modules/retention.md)). No registry is consulted:
+  cannot take exclusively; a reading cut holds that key shared from
+  acquisition to the end of its transaction
+  ([retention](modules/retention.md)). No registry is consulted:
   a registry row is not a hold. The protection is cut-only — the plain
   managed base read and the FDW pinned read hold no key and remain
   unprotected until their slices land.

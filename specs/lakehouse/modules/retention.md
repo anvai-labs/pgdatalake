@@ -24,10 +24,11 @@ base is not: an external expiry or compaction job can remove a file between
 the cut's selection and its last fetch.
 
 The contract covers the capture-bound managed cut. The plain managed base
-read — a managed table with no capture binding — opens its session and plan
-at scan begin and its data objects per task through the last fetch
-(`tableam.c`), is parallel-capable, and has the same exposure; it is a
-separate slice, and the leader-only rule below does not protect it. An FDW
+read — a session-backed managed table with no capture binding, not a staged
+one, which installs at its first fetch — opens its session and plan at scan
+begin and its data objects per task through the last fetch (`tableam.c`),
+is parallel-capable, and has the same exposure; it is a separate slice, and
+the leader-only rule below does not protect it. An FDW
 pinned read names its snapshot explicitly (`snapshot_id` or `FOR ... AS OF`),
 has the same exposure, and is a separate slice too.
 
@@ -82,17 +83,18 @@ recorded as an accepted risk. The object list is observability, never the
 lock key.
 
 Acquire immediately after pin selection and before the first open after it.
-Two reads precede selection and sit outside the hold: the observe step opens
-the metadata object and raises `0A000` if it is missing, and the pending-head
-proof (`pg_datalake_managed_read_prove_pending`) opens the pending head's
-manifest list. The proof's failure does not raise. A missing or unreadable
-manifest list makes the proof return unknown, the candidate is skipped, and
-the cut falls back to a compatible parent; if no parent is compatible,
-selection raises `55000` before any row. If the pending head is the selected
-pin, its manifest list was already opened by the proof. The exposure is a
-refused cut, a fallback cut or a proof read outside the hold, never a wrong
-row. Protecting the proof read would mean locking the pending head's pin
-before proving it, which is a separate change.
+Selection can be preceded by two reads outside the hold: the observe step
+opens the metadata object and raises `0A000` if it is missing, and, when the
+cut has a pending head, the pending-head proof
+(`pg_datalake_managed_read_prove_pending`) opens the pending head's manifest
+list. A proof that returns unknown does not raise: the candidate is skipped
+and the cut falls back to a compatible parent; if no parent is compatible,
+selection raises `55000` before any row. A proof that errors does raise
+`0A000` (`tableam.c`, `managed_read_status_error`). If the pending head is
+the selected pin, its manifest list was already opened by the proof. The
+exposure is a refused cut, a fallback cut or a proof read outside the hold,
+never a wrong row. Protecting the proof read would mean locking the pending
+head's pin before proving it, which is a separate change.
 
 A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
@@ -215,7 +217,8 @@ A removal for table `T` runs as one unit:
    snapshot references.
 5. Commit the metadata removal first, asserting the resolved table UUID and
    the enumerated ref state in the commit (`catalog/commit.rs`,
-   `AssertTableUUID`). A table dropped and recreated under the same name
+   `AssertTableUUID` and `AssertRefSnapshotId`). A table dropped and
+   recreated under the same name
    after step 2 fails that assertion and the job stops. A crash after the
    commit leaves unreferenced objects, which a later orphan pass reclaims;
    nothing is lost.
@@ -237,7 +240,9 @@ vectors, so a per-pin key alone is not enough. Within table `T`, the
 invariant is that an object is removed only when no snapshot `T` still lists
 references it, and step 4 is where it is enforced. A reference from another
 table is outside this protocol: `add_files` and migrate must take the source
-table's key as well, or refuse a cross-table reference.
+table's key as well, or refuse a cross-table reference. A path that takes
+more than one publication key takes them in table-UUID order, so two
+opposite-direction paths cannot deadlock.
 
 The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
@@ -287,12 +292,13 @@ require `retention_lost` before the next row. A deleter that takes the key
 must refuse that snapshot and leave its objects in place; it may still remove
 other snapshots.
 
-Add a second pin that shares a data file with the first. Expiring the second
-pin while the first cut's transaction is open must succeed — it holds a
-different key — and must leave the shared file in place, because the first
-pin is still listed. The cut must read on to its last row. After the cut ends,
-expiring the first pin must succeed and delete the shared file, because no
-listed snapshot references it then.
+**Blocked.** Add a second pin that shares a data file with the first. The
+removal clauses need the enumeration: expiring the second pin while the first
+cut's transaction is open must succeed and leave the shared file in place,
+because the first pin is still listed; the cut must read on to its last row;
+and after the cut ends, expiring the first pin must delete the shared file,
+because no listed snapshot references it then. The lock clause is the first
+test's.
 
 Expire the cut's own pin while its transaction is open. The removal must
 refuse that snapshot and leave its objects in place.
@@ -305,22 +311,25 @@ its locks — but no test in the tree covers a `WITH HOLD` cursor over a managed
 cut. This case is the test to add when the hold lands; it is not evidence
 today.
 
-**Blocked.** Hold the publication key and start a removal that would delete
-an object a key-taking path — `add_files`, migrate or restore — is about to
-reference. The removal must wait or refuse, and the committed snapshot must
-be readable after both finish. No key-taking path exists today, so this case
-cannot run until one lands. A brand-new object is not in the removal's set
-and proves nothing.
+**Blocked.** Start a key-taking path — `add_files`, migrate or restore —
+that holds `publication_key` and is about to reference an object a removal
+would delete, then start the removal. The removal must wait or refuse, and
+the committed snapshot must be readable after both finish. No key-taking path
+exists today, so this case cannot run until one lands. A brand-new object is
+not in the removal's set and proves nothing.
 
-Break the enumeration: delete a manifest-list object, or make one manifest
-unreadable. The removal must refuse and delete nothing.
+**Blocked.** Break the enumeration: delete a manifest-list object, or make
+one manifest unreadable. The removal must refuse and delete nothing. No
+enumeration exists today, so this case cannot run until it lands.
 
-Require a provider outage to surface `08000`, never a retention error.
+Require a provider outage on the managed cut to surface `08000`, never a
+retention error. The FDW planning path already maps an outage to `08000`;
+the managed path is the red one.
 
 **Blocked.** A profile that must prove a version raises `LD000` when it opens
 an object without a proof and `LD001` when the provider refuses the
 precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
-The rest is red today: no lock is taken, the enumeration does not exist, and
-the two codes are unregistered.
+The rest is red today: no lock is taken and the two codes are unregistered.
+The enumeration is blocked, not red.

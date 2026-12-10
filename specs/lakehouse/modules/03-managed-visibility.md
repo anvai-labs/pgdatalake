@@ -447,8 +447,9 @@ pins what follows (CI):
   catalog and moves nothing (pinned), so it took one write and one publish
   to move the base. A fresh staged table attached to an already-populated
   remote table behaved the same way. **Adopt the published base
-  (extension 1.38):** `lakehouse.adopt_base(t)` writes a zero-row published
-  marker at the catalog's `main` head and returns that snapshot, and the
+  (extension 1.38):** `lakehouse.adopt_base(t)` records a zero-row published
+  marker whose snapshot is the catalog's `main` head — a local ledger row;
+  the catalog is only read — and returns that snapshot, and the
   table reads its published rows at once — the re-attached table and a
   fresh one alike (pinned; the CI dump/restore fixture also pins that a
   publish itself records the pointer, that a publish which only reconciles
