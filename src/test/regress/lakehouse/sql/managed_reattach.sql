@@ -215,6 +215,44 @@ DROP TABLE reattach_tmp2;
 SELECT count(*) AS tmp_attach_gone FROM lakehouse.managed_tables
  WHERE relid = (SELECT value::oid FROM reattach_probe WHERE name = 'oid tmp');
 
+-- A dropped schema takes the records that name it, with its tables or
+-- without: a record is a table's, and no table of that schema is left. A
+-- same-named record in another schema stays.
+CREATE SCHEMA reattach_s11;
+INSERT INTO lakehouse.managed_table_attachments
+    VALUES ('reattach_s11', 'no_such_table', 'ns.stale2', 'reattach_srv');
+DROP SCHEMA reattach_s11;
+SELECT count(*) AS empty_schema_records_gone FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.stale2';
+
+CREATE SCHEMA reattach_s12;
+CREATE TABLE reattach_s12.reattach_z (id int) USING lakehouse WITH (write_mode = 'staged');
+INSERT INTO lakehouse.managed_table_attachments
+    VALUES ('reattach_s12', 'reattach_v', 'ns.lookalike', 'reattach_srv');
+SELECT lakehouse.attach_table('reattach_s12.reattach_z', 'ns.z', 'reattach_srv');
+INSERT INTO reattach_probe
+ SELECT 'oid z', relid::bigint FROM lakehouse.managed_tables
+  WHERE relid = 'reattach_s12.reattach_z'::regclass;
+DROP SCHEMA reattach_s12 CASCADE;
+SELECT count(*) AS cascade_records_gone FROM lakehouse.managed_table_attachments
+ WHERE schema_name = 'reattach_s12';
+SELECT count(*) AS cascade_attach_rows_gone FROM lakehouse.managed_tables
+ WHERE relid = (SELECT value::oid FROM reattach_probe WHERE name = 'oid z');
+SELECT count(*) AS lookalike_kept FROM lakehouse.managed_table_attachments
+ WHERE schema_name = 'reattach_s3' AND table_name = 'reattach_v';
+
+-- The record keeps the server's catalog name: the lookup takes a name, so
+-- an argument longer than one is cut to it there, and the record holds what
+-- was found.
+CREATE SERVER lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll FOREIGN DATA WRAPPER lakehouse_fdw
+    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'wh');
+CREATE TABLE reattach_l (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('reattach_l', 'ns.long', repeat('l', 70));
+SELECT server_name = repeat('l', 63) AS catalog_name_kept, length(server_name) FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.long';
+DROP TABLE reattach_l CASCADE;
+DROP SERVER lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll;
+
 DROP TABLE reattach_s3.reattach_v, reattach_heap CASCADE;
 DROP SCHEMA reattach_s3;
 DROP USER MAPPING FOR CURRENT_USER SERVER reattach_srv;

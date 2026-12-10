@@ -1153,7 +1153,9 @@ lakehouse_ddl_identity_follow(const LakehouseIdentityTrack *track)
 			 * the same rule for every table the rename moves: a record
 			 * already under a destination name is a stale one (the
 			 * destination schema did not exist, so no table was in it) and
-			 * must not refuse the bookkeeping
+			 * must not refuse the bookkeeping. Core refuses a rename of a
+			 * schema to its own name, so the delete never meets the rows it
+			 * moves
 			 */
 			sql = psprintf("DELETE FROM lakehouse.managed_table_attachments"
 						   " WHERE schema_name = %s AND table_name IN"

@@ -90,6 +90,12 @@ SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS attac
        has_function_privilege('public', 'lakehouse.reattach_dumped_tables(text)'::regprocedure, 'EXECUTE') AS public_exec
   FROM pg_extension WHERE extname = 'lakehouse';
 
+-- 1.40's follow-ups of the #247 reviews: the record table grants PUBLIC
+-- nothing, whatever the database's default privileges (the REVOKE keeps
+-- it so). The dropped-schema cleanup and the server's catalog name are
+-- pinned by regress managed_reattach.
+SELECT has_table_privilege('public', 'lakehouse.managed_table_attachments', 'SELECT') AS public_select,
+       has_table_privilege('public', 'lakehouse.managed_table_attachments', 'INSERT') AS public_insert;
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;
