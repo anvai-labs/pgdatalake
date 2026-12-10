@@ -1,5 +1,8 @@
 import hashlib
+import io
 import json
+import re
+import sys
 import tempfile
 import unittest
 from datetime import date
@@ -14,6 +17,7 @@ from pinned_receipt import (
     TPCDS_TABLES,
     collect_pullup_samples,
     collect_pullup_statistics,
+    collect_reuse_samples,
     compare_result,
     load_oracle,
     result_digest,
@@ -362,6 +366,323 @@ class PinnedReceiptTest(unittest.TestCase):
         failed = samples(100) + [{"status": "TIMEOUT", "elapsed_seconds": 101}]
         self.assertEqual(summarize_samples(failed)["attempts"], 101)
         self.assertIsNone(summarize_samples(failed)["median_seconds"])
+
+
+# The reuse pair (spec 23 §9): both settings set off against the defaults.
+REUSE_SETS = {"off": {"lakehouse.reuse_scope": "off", "lakehouse.skip_file_head": "off"},
+              "defaults": {"lakehouse.reuse_scope": "statement", "lakehouse.skip_file_head": "on"}}
+REUSE_PINNED = {"lakehouse.reuse_metadata": "off", "max_parallel_workers_per_gather": "0"}
+# What an attempt's ledgers show: with skip_file_head off each open is a HEAD,
+# with it on none; the second arm's walk is served by the statement's handle.
+ORIGIN = {"off": {"head_gets": 7, "whole_gets": 6, "whole_bytes": 4382, "range_gets": 52,
+                  "range_bytes": 19073, "stream_gets": 0, "stream_bytes": 0},
+          "defaults": {"head_gets": 0, "whole_gets": 6, "whole_bytes": 4382, "range_gets": 45,
+                       "range_bytes": 17201, "stream_gets": 0, "stream_bytes": 0}}
+REQUESTS = {"catalog_config_gets": 3, "catalog_load_table_gets": 3, "catalog_list_gets": 0,
+            "read_scopes": 0, "validate_gets": 0, "validated_reuses": 0,
+            "invalidated_discards": 0, "auth_failures": 0}
+Q35_PLAN = {"Plan": {"Node Type": "Aggregate", "Total Cost": 41831.5, "Plans": [
+    {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 41830.3, "Plans": [
+        {"Node Type": "Foreign Scan", "Relation Name": "catalog_sales", "Alias": "catalog_sales"},
+        {"Node Type": "Foreign Scan", "Relation Name": "date_dim", "Alias": "date_dim"}]},
+    {"Node Type": "Foreign Scan", "Relation Name": "item", "Alias": "item"}]}, "Planning Time": 0.317}
+
+
+class ReuseCursor:
+    """One backend's answers to the statements of the reuse pair: each arm's
+    settings, the plans, and the ledgers of each attempt. `effective` is what
+    `current_setting` reports instead of what the arm set, `plans` a plain
+    plan other than the shared one, `origin` and `requests` what the nth
+    attempt of an arm reads from its ledgers."""
+
+    def __init__(self, effective=None, plans=None, origin=None, requests=None, pid=42):
+        self.effective, self.plans = effective or {}, plans or {}
+        self.origin = origin or (lambda arm, number: ORIGIN[arm])
+        self.requests = requests or (lambda arm, number: REQUESTS)
+        self.pid = pid
+        self.sets, self.resets, self.explains = [], [], []
+        self.reads = {}
+        self.query, self.values, self.arm = None, {}, None
+
+    def execute(self, query, params=None):
+        self.query = query
+        if query.startswith("SET LOCAL lakehouse."):
+            self.sets.append(query)
+            self.values = {name: value.strip("'") for name, value in
+                           re.findall(r"SET LOCAL (\S+) = ([^;]+);", query)}
+            self.arm = "defaults" if self.values["lakehouse.reuse_scope"] == "statement" else "off"
+        if query.startswith("EXPLAIN"):
+            self.explains.append(self.arm)
+        for ledger in ("origin_stats_reset()", "request_stats_reset()"):
+            if ledger in query:
+                self.resets.append(ledger)
+
+    def fetchone(self):
+        if self.query.startswith("EXPLAIN"):
+            plan = self.plans.get(self.arm, Q35_PLAN)
+            if "ANALYZE" in self.query:
+                return ([dict(plan, Plan=dict(plan["Plan"], **{"Actual Rows": 1}))],)
+            return ([plan],)
+        if "pg_backend_pid()" in self.query:
+            names = re.findall(r"current_setting\('([^']+)'\)", self.query)
+            return (self.pid, *(self.effective.get(name, self.values[name]) for name in names))
+        if "origin_stats()" in self.query:
+            self.reads[self.arm] = self.reads.get(self.arm, 0) + 1
+            return (dict(self.origin(self.arm, self.reads[self.arm])),)
+        if "request_stats()" in self.query:
+            return (dict(self.requests(self.arm, self.reads[self.arm])),)
+        raise AssertionError(self.query)
+
+
+class ReusePairReceiptTest(unittest.TestCase):
+    def test_cli_offers_the_reuse_set_beside_the_pullup_set(self):
+        with patch.dict("sys.modules", psycopg2=MagicMock()):
+            import lakehouse_perf
+        for selected, workload in (("q35-pullup", "shipped_tpcds_q35_pullup"),
+                                   ("q35-reuse-defaults", "shipped_tpcds_q35_reuse_defaults")):
+            argv = ["lakehouse_perf.py", "--suite", "tpcds", "--qualification-set", selected,
+                    "--fixture-schema", "pinned_bench", "--oracle", "oracle.json", "--receipt", "pair.json",
+                    "--source-sha", "0" * 40, "--package-sha256", "0" * 64, "--configuration", "fixture",
+                    "--profile-id", "fixture", "--samples", "5"]
+            with (self.subTest(set=selected), patch.object(sys, "argv", argv),
+                  patch("sys.stdout", new_callable=io.StringIO),
+                  patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
+                with self.assertRaises(SystemExit) as stop:
+                    lakehouse_perf.main()
+                self.assertEqual(stop.exception.code, 0)
+                args = run.call_args.args[1]
+                self.assertEqual((args.workload, args.queries),
+                                 (workload, str(lakehouse_perf.DEFAULT_SWEEP_QUERIES)))
+
+    def test_reuse_pair_alternates_arms_and_records_each_attempts_ledgers(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()) as run:
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 5, True, record,
+                                  capture_origin=True, capture_requests=True)
+            self.assertEqual(record["status"], "PASS")
+            self.assertEqual(run.call_count, 12)
+        # both arms are recorded, then the warmup, each pair and the analyzed plans alternate
+        order = [re.search(r"reuse_scope = '(\w+)'", statement)[1] for statement in cur.sets]
+        attempts = [arm for index in range(-1, 5)
+                    for arm in (("off", "defaults") if index % 2 == 0 else ("defaults", "off"))]
+        self.assertEqual(order[:2] + order[-2:], ["off", "statement"] * 2)
+        self.assertEqual([("statement" if arm == "defaults" else arm) for arm in attempts],
+                         order[2:-2])
+        for statement in cur.sets:
+            self.assertEqual(dict.fromkeys(re.findall(r"SET LOCAL (\S+) = ", statement)),
+                             dict.fromkeys(["lakehouse.reuse_scope", "lakehouse.skip_file_head",
+                                            "lakehouse.reuse_metadata", "max_parallel_workers_per_gather"]))
+        self.assertEqual(cur.resets, ["origin_stats_reset()", "request_stats_reset()"] * 12)
+        self.assertEqual(cur.explains, ["off", "defaults", "off", "defaults"])
+        self.assertEqual(record["backend_pid"], 42)
+        self.assertEqual(record["origin_counters"], "storage_operations")
+        self.assertEqual(record["request_ledger"], "catalog_requests")
+        self.assertIs(record["plans_identical"], True)
+        for mode, arm in record["arms"].items():
+            # the median follows five matched samples; p95 and p99 need 100
+            self.assertEqual(arm["summary"], {"attempts": 5, "matches": 5, "median_seconds": 1,
+                                              "p95_seconds": None, "p99_seconds": None})
+            self.assertIn("analyzed_plan", arm)
+            self.assertEqual(arm["warmup"]["settings"], dict(REUSE_SETS[mode], **REUSE_PINNED))
+            for observed in [arm["warmup"], *arm["samples"]]:
+                self.assertEqual(observed["origin"], ORIGIN[mode])
+                self.assertEqual(observed["requests"], REQUESTS)
+                self.assertEqual(observed["backend_pid"], 42)
+                self.assertEqual(observed["settings"], dict(REUSE_SETS[mode], **REUSE_PINNED))
+        self.assertEqual(record["head_predicate"]["status"], "PASS")
+        self.assertEqual(record["head_predicate"]["arms"],
+                         {"defaults": ["head_gets == 0", "range_gets >= 2"],
+                          "off": ["head_gets >= 1", "range_gets >= 2"]})
+        self.assertEqual(record["head_predicate"]["attempts_checked"], {"off": 6, "defaults": 6})
+        self.assertNotIn("failure", record)
+
+    def test_reuse_arm_fails_when_a_setting_does_not_take(self):
+        with patch("pinned_receipt.attempt", return_value={"status": "PASS"}) as run:
+            for name, value in (("lakehouse.reuse_scope", "statement"),
+                                ("lakehouse.skip_file_head", "on"),
+                                ("lakehouse.reuse_metadata", "validate"),
+                                ("max_parallel_workers_per_gather", "2")):
+                with self.subTest(setting=name), self.assertRaisesRegex(
+                        ValueError, "effective reuse settings"):
+                    collect_reuse_samples(ReuseCursor(effective={name: value}), "SELECT 1", {}, 1, False, {},
+                                          capture_origin=True, capture_requests=True)
+            run.assert_not_called()
+
+    def test_reuse_pair_fails_when_the_results_differ(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        mismatch = {"status": "RESULT_MISMATCH", "row_count": 1, "sha256": "0" * 64, "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", side_effect=[sample, mismatch, sample]):
+            record = {}
+            collect_reuse_samples(ReuseCursor(), "SELECT 1", {}, 3, False, record,
+                                  capture_origin=True, capture_requests=True)
+        self.assertEqual(record["status"], "FAIL")
+        self.assertEqual(record["arms"]["off"]["samples"], [sample])
+        self.assertEqual(record["arms"]["defaults"]["samples"], [mismatch])
+        self.assertIn("defaults arm, sample 1: RESULT_MISMATCH", record["failure"])
+        for arm in record["arms"].values():
+            self.assertNotIn("summary", arm)
+            self.assertNotIn("analyzed_plan", arm)
+
+    def test_reuse_pair_fails_when_the_head_predicate_does_not_hold(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        for mode, number, origin, violated in (
+                ("defaults", 2, dict(ORIGIN["defaults"], head_gets=1), ["head_gets == 0"]),
+                ("off", 1, dict(ORIGIN["off"], head_gets=0), ["head_gets >= 1"]),
+                ("off", 2, dict(ORIGIN["off"], range_gets=1), ["range_gets >= 2"])):
+            with self.subTest(mode=mode, origin=origin), patch(
+                    "pinned_receipt.attempt", side_effect=lambda *args: sample.copy()) as run:
+                cur = ReuseCursor(origin=lambda arm, n: origin if (arm, n) == (mode, number) else ORIGIN[arm])
+                record = {}
+                collect_reuse_samples(cur, "SELECT 1", {}, 3, False, record,
+                                      capture_origin=True, capture_requests=True)
+                self.assertEqual(record["status"], "FAIL")
+                self.assertLess(run.call_count, 6)
+                self.assertEqual(record["head_predicate"]["status"], "FAIL")
+                self.assertEqual(record["head_predicate"]["failed"],
+                                 {"arm": mode, "sample": number, "origin": origin, "violated": violated})
+                self.assertIn(f"{mode} arm, sample {number}: the HEAD predicate did not hold", record["failure"])
+                self.assertIn(", ".join(violated), record["failure"])
+                self.assertNotIn("summary", record["arms"]["off"])
+
+    def test_reuse_pair_fails_when_the_arms_sample_counts_differ(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        timeout = {"status": "TIMEOUT", "sqlstate": "57014", "elapsed_seconds": 1200}
+        with patch("pinned_receipt.attempt", side_effect=[sample] * 5 + [timeout]):
+            record = {}
+            collect_reuse_samples(ReuseCursor(), "SELECT 1", {}, 3, False, record,
+                                  capture_origin=True, capture_requests=True)
+        self.assertEqual(record["status"], "FAIL")
+        self.assertEqual(len(record["arms"]["off"]["samples"]), 3)
+        self.assertEqual(record["arms"]["defaults"]["samples"][-1], timeout)
+        self.assertIn("the arms' matched samples differ: off 3, defaults 2", record["failure"])
+        self.assertIn("defaults arm, sample 3: TIMEOUT", record["failure"])
+        for arm in record["arms"].values():
+            self.assertNotIn("summary", arm)
+
+    def test_reuse_pair_fails_when_the_plans_differ_but_not_on_planning_time(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", return_value=sample) as run:
+            costlier = dict(Q35_PLAN, Plan=dict(Q35_PLAN["Plan"], **{"Total Cost": 1.0}), **{"Planning Time": 9.9})
+            record = {}
+            collect_reuse_samples(ReuseCursor(plans={"defaults": costlier}), "SELECT 1", {}, 1, False, record,
+                                  capture_origin=True, capture_requests=True)
+            self.assertIs(record["plans_identical"], False)
+            self.assertEqual(record["status"], "FAIL")
+            self.assertIn("Plan.Total Cost", record["failure"])
+            run.assert_not_called()
+
+            # the planning time is a measurement of the run, not of the plan
+            record = {}
+            collect_reuse_samples(ReuseCursor(plans={"defaults": dict(Q35_PLAN, **{"Planning Time": 9.9})}),
+                                  "SELECT 1", {}, 1, False, record, capture_origin=True, capture_requests=True)
+            self.assertIs(record["plans_identical"], True)
+            self.assertEqual(record["status"], "PASS")
+
+    def test_reuse_pair_fails_when_a_scope_outlives_its_statement(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", return_value=sample) as run:
+            leaked = dict(REQUESTS, read_scopes=1)
+            cur = ReuseCursor(requests=lambda arm, n: leaked if (arm, n) == ("off", 2) else REQUESTS)
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 3, False, record,
+                                  capture_origin=True, capture_requests=True)
+            self.assertEqual(record["status"], "FAIL")
+            self.assertEqual(run.call_count, 4)
+            self.assertIn("off arm, sample 2: read_scopes 1", record["failure"])
+            self.assertNotIn("summary", record["arms"]["defaults"])
+
+    def test_reuse_pair_without_the_origin_ledger_cannot_check_its_predicate(self):
+        with patch("pinned_receipt.attempt", return_value={"status": "PASS", "elapsed_seconds": 1}) as run:
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 2, False, record,
+                                  capture_origin=False, capture_requests=False)
+            self.assertEqual(record["status"], "FAIL")
+            run.assert_not_called()
+            self.assertEqual(cur.resets, [])
+            self.assertEqual((record["origin_counters"], record["request_ledger"]), ("unavailable", "unavailable"))
+            self.assertEqual(record["head_predicate"]["status"], "not checked")
+            self.assertIn("lakehouse.origin_stats()", record["failure"])
+
+            # the request ledger alone may be missing: the predicate is the origin counters'
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 2, False, record,
+                                  capture_origin=True, capture_requests=False)
+            self.assertEqual(record["status"], "PASS")
+            self.assertEqual(record["request_ledger"], "unavailable")
+            self.assertEqual(cur.resets, ["origin_stats_reset()"] * 4)
+            self.assertNotIn("requests", record["arms"]["off"]["samples"][0])
+
+    def test_reuse_receipt_names_the_axis_and_the_settings_before_any_arm(self):
+        args = SimpleNamespace(source_sha="0" * 40, package_sha256="0" * 64,
+                               configuration="fixture", warmup=True, fixture_schema="fixture",
+                               workload="shipped_tpcds_q35_reuse_defaults", timeout=1, samples=5,
+                               oracle="unused", queries="unused", profile_id="fixture")
+        oracle = {"tables": {}, "queries": {"query35": {}}}
+        before = [("lakehouse.reuse_metadata", "off", "default"),
+                  ("lakehouse.reuse_scope", "statement", "default"),
+                  ("lakehouse.skip_file_head", "on", "default")]
+        for ledgers, capture in ((("exposed", "exposed"), (True, True)),
+                                 (("exposed", "not granted"), (True, False)),
+                                 (("absent", "exposed"), (False, True))):
+            with self.subTest(ledgers=ledgers):
+                conn = MagicMock()
+                cur = conn.cursor.return_value.__enter__.return_value
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ledgers]
+
+                def settings_rows():
+                    query, (requested,) = cur.execute.call_args.args
+                    self.assertIn("pg_settings", query)
+                    return [(name, "on") for name in ("lakehouse.agg_pullup",) if name in requested]
+
+                answers = iter([settings_rows, lambda: before])
+                cur.fetchall.side_effect = lambda: next(answers)()
+                calls = []
+
+                def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin,
+                                capture_requests):
+                    calls.append((capture_origin, capture_requests))
+                    record["status"] = "PASS"
+
+                output = StringIO()
+                with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query35": "SELECT 1"})),
+                      patch("pinned_receipt.preflight"),
+                      patch("pinned_receipt.collect_pullup_statistics", return_value={}),
+                      patch("pinned_receipt.collect_reuse_samples", side_effect=finish_pair)):
+                    self.assertTrue(write_receipt(lambda: conn, args, ("query35",), RuntimeError, output))
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(calls, [capture])
+                self.assertEqual(receipt["workload"], "shipped_tpcds_q35_reuse_defaults")
+                self.assertEqual(receipt["differ_in"], ["lakehouse.reuse_scope", "lakehouse.skip_file_head"])
+                self.assertEqual(receipt["arm_settings"],
+                                 {arm: dict(settings, **REUSE_PINNED) for arm, settings in REUSE_SETS.items()})
+                self.assertEqual(receipt["settings_before_any_arm"],
+                                 {name: {"setting": setting, "source": source} for name, setting, source in before})
+                self.assertEqual(receipt["ledgers"], {"lakehouse.origin_stats()": ledgers[0],
+                                                      "lakehouse.request_stats()": ledgers[1]})
+                self.assertEqual(receipt["observed_settings"]["lakehouse.agg_pullup"], "on")
+
+        # a server whose pg_settings lacks a reuse setting would echo a placeholder
+        conn = MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed", "exposed")]
+        cur.fetchall.side_effect = [[], before[1:]]
+        output = StringIO()
+        with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query35": "SELECT 1"})),
+              patch("pinned_receipt.preflight"),
+              patch("pinned_receipt.collect_pullup_statistics", return_value={}),
+              patch("pinned_receipt.collect_reuse_samples") as pair):
+            self.assertFalse(write_receipt(lambda: conn, args, ("query35",), RuntimeError, output))
+            pair.assert_not_called()
+            asked = [call.args for call in cur.execute.call_args_list
+                     if "source FROM pg_settings" in call.args[0]]
+            self.assertEqual(asked, [(
+                "SELECT name, setting, source FROM pg_settings WHERE name = ANY(%s) ORDER BY name",
+                (["lakehouse.reuse_metadata", "lakehouse.reuse_scope", "lakehouse.skip_file_head"],))])
+        self.assertIn("does not expose the reader reuse settings", json.loads(output.getvalue())["validation_error"])
 
 
 if __name__ == "__main__":

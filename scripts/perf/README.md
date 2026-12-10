@@ -144,6 +144,104 @@ qualification, attach a server hardware and deployment record linked by
 the pair receipt SHA-256. The q35 pair verifies the plans and results
 before the full-sweep cost-model fit. [Profile requirements](../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#64-measurement-matrix-multi-hardware-multi-scale)
 
+### Compare the two reuse defaults on q35
+
+Use the oracle of the q35 plan pair: the shipped `tpcds/queries99/query35.sql`
+over exactly three bound tables (`catalog_sales`, `date_dim`, `item`). The
+pair measures the two reader settings that are on by default
+([spec 23](../../specs/lakehouse/23-reader-reuse.md#9-the-defaults-2026-12-06) §9),
+both set off against both at their defaults, on the plan the server gives:
+the runner leaves `lakehouse.agg_pullup` alone and records its value.
+
+```sh
+python3 scripts/perf/lakehouse_perf.py --suite tpcds \
+    --qualification-set q35-reuse-defaults --fixture-schema pinned_bench \
+    --oracle q35-oracle.json --receipt q35-reuse-pair.json \
+    --source-sha "$PGDATALAKE_BUILD_SHA" --package-sha256 "$PGDATALAKE_PACKAGE_SHA256" \
+    --configuration "$PGDATALAKE_BENCHMARK_CONFIG" \
+    --profile-id "$PGDATALAKE_PROFILE_ID" --samples 5
+```
+
+**What the runner changes.** In every arm it sets the two settings with
+`SET LOCAL`: the `off` arm `lakehouse.reuse_scope = off` and
+`lakehouse.skip_file_head = off`, the `defaults` arm `statement` and `on`.
+The server's own values of the three reuse settings are recorded before any
+arm is set (`settings_before_any_arm`) and are never relied on. Both arms
+also set two things the same: `lakehouse.reuse_metadata = off`, as the
+reader-reuse smoke's default arm sets all three reuse settings, and
+`max_parallel_workers_per_gather = 0`, because the ledgers count one
+backend's requests and a parallel worker is a process of its own (spec 23
+§4). Every other session setting is the server's and is recorded. Before
+each attempt the runner reads the backend PID and the effective value of the
+four settings, and the pair fails if the backend or a setting changed.
+
+**What it checks.**
+
+- Result parity with the oracle in every attempt, the warmup included.
+- The plan of each arm, recorded before the first attempt. The receipt
+  states whether the two are identical (`plans_identical`) and the pair
+  stops when they are not. No reuse setting is a planner input (spec 23
+  I2): `reader_scope.c` and `fdw_plan.c` push each value into the reader
+  from its assign hook, the reader takes it when a statement starts or a
+  scan is prepared, and none is marked `GUC_EXPLAIN`, so `EXPLAIN
+  (SETTINGS)` does not list it either. The planning time, should the server
+  print one, is a measurement of the run and is set aside.
+- Each attempt's delta by request class from `lakehouse.origin_stats()`
+  (`head_gets`, `whole_gets`, `range_gets`, `stream_gets` and their bytes)
+  and from `lakehouse.request_stats()`, each since its reset before the
+  attempt, where the server exposes the ledger to the benchmark role
+  (`ledgers`).
+- The HEAD predicate, stated in the receipt, from what
+  `lakehouse.skip_file_head` does (spec 23 §5): the `defaults` arm sends no
+  HEAD while it opens a data file (`head_gets == 0`, `range_gets >= 2`: its
+  footer's two ranges), and the `off` arm sends one per open
+  (`head_gets >= 1`, `range_gets >= 2`). A violation is recorded under
+  `head_predicate.failed` with the counters, stops the pair and leaves the
+  record at FAIL without a summary; `failure` says what the pair saw.
+- Where the request ledger is exposed, `read_scopes == 0` after each
+  attempt: a scope ends with its statement (spec 23 §4).
+- The same number of matched samples in each arm, collected alternately in
+  one backend. The summary follows the q35 plan pair: median after five
+  matched samples, nearest-rank p95 and p99 after 100, and none when an
+  attempt failed.
+
+**What the receipt holds.** `workload` is `shipped_tpcds_q35_reuse_defaults`,
+`differ_in` names the two settings the arms differ in, `arm_settings` every
+setting each arm sets, and `ledgers` what the server exposed. The q35
+statistics coverage is recorded as the plan pair records it. Each arm holds
+its plan, one `EXPLAIN ANALYZE` after all timed attempts pass, and each
+sample with its elapsed time, `origin`, `requests`, `backend_pid` and
+`settings`.
+
+**Reading the ledgers on bound tables.** These tables are bound, and a bound
+scan shares within itself only: under the statement scope one scan opens one
+handle and reads its objects through it (spec 23 §4;
+[module 06b](../../specs/lakehouse/modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)),
+so a scan the statement runs again is served what it already read, while
+two scans of one table are not. The request ledger then shows the same
+catalog loads in both arms, and the arms differ in the HEADs and in the
+ranges of a scan that runs more than once. The face on which the scans of
+one statement share one walk is the reader-reuse smoke's unbound one
+(`src/test/lakehouse/fixtures/reader-reuse-smoke.py`).
+
+**Where it runs.** No run of this pair has been taken on a qualification
+rig: the tooling has run only against the reader-reuse smoke's loopback
+origin (emulator or fixture for the counters, local runtime for the rows;
+not a receipt). The run is to be taken on the named SF1 and SF10 profiles.
+Evidence follows RULES §10: against the fixture containers the counters and
+the latency are emulator or fixture class and the rows local runtime; on a
+local server, local runtime; only a run against a provider's own deployment
+is live-provider evidence, and a latency measured on an emulated origin is
+not a provider claim. The receipt cannot know the rig. It records the
+configuration and profile identifiers it is given; the host record supplies
+the rest.
+
+Without `lakehouse.origin_stats()` and its reset, absent or not granted to
+the benchmark role, the pair cannot check its HEAD predicate: it fails
+before the first attempt and says so. `lakehouse.request_stats()` and its
+reset are revoked from PUBLIC; a role they are not granted to gets the
+ledger recorded as unavailable (`not granted`) and the pair may pass.
+
 ## Scan microbench (fast, no full TPC-DS fixture needed)
 
 ```bash

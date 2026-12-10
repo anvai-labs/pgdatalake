@@ -880,6 +880,16 @@ where the saving is, and where it is not:
   metadata is 24% of the requests with window growth on and 3% with it off
   (spec 21 §5.2).
 
+The tooling for that paired run is in the tree:
+`scripts/perf/lakehouse_perf.py --qualification-set q35-reuse-defaults`
+pairs the pinned q35 with both settings set off against the defaults and
+holds each attempt to result parity, to one plan in both arms and to the
+HEAD the manifest-length open sends or saves
+([how it runs](../../scripts/perf/README.md#compare-the-two-reuse-defaults-on-q35));
+so far it has run only against the reader-reuse smoke's loopback origin. The
+paired run on the SF10 data remains to be taken, and nothing above rests on
+its outcome.
+
 What changes for a session that sets neither:
 
 - Every scan of a table inside one statement observes one snapshot (§4).

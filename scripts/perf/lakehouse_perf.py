@@ -41,7 +41,7 @@ from pathlib import Path
 
 import psycopg2
 
-from pinned_receipt import TPCDS_PINNED_SETS, run_pinned
+from pinned_receipt import TPCDS_PAIRED_WORKLOADS, TPCDS_PINNED_SETS, run_pinned
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -532,11 +532,11 @@ def main():
         if not args.profile_id:
             ap.error("--profile-id is required for receipts (spec 19 §6.4: "
                      "receipts without a hardware profile are not comparable)")
-        if args.qualification_set == "q35-pullup":
+        if args.qualification_set in TPCDS_PAIRED_WORKLOADS:
             if Path(args.queries).resolve() not in (DEFAULT_QUERIES, DEFAULT_SWEEP_QUERIES):
-                ap.error("q35-pullup requires the shipped TPC-DS query35.sql")
+                ap.error(f"{args.qualification_set} requires the shipped TPC-DS query35.sql")
             args.queries = str(DEFAULT_SWEEP_QUERIES)
-            args.workload = "shipped_tpcds_q35_pullup"
+            args.workload = TPCDS_PAIRED_WORKLOADS[args.qualification_set]
         else:
             args.workload = "shipped_tpcds_canaries" if Path(args.queries).resolve() == DEFAULT_QUERIES \
                 else "custom_exploratory"
