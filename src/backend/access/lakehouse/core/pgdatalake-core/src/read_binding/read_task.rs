@@ -2,7 +2,7 @@
 
 use super::{BoundSnapshotPlan, ReadError, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
-use crate::manifest::DataFile;
+use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
     GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth, SchemaColumn,
     ScopedFieldMode, ScopedFields,
@@ -297,6 +297,14 @@ impl PreparedReadPlan {
         &self.plan
     }
 
+    pub(crate) fn same_file_format(&self, first: usize, next: usize) -> bool {
+        self.plan.tasks[first]
+            .entry
+            .data_file
+            .file_format
+            .eq_ignore_ascii_case(&self.plan.tasks[next].entry.data_file.file_format)
+    }
+
     pub(crate) fn is_scoped(&self) -> bool {
         self.scope.is_some()
     }
@@ -411,18 +419,14 @@ impl PreparedReadPlan {
         } else {
             None
         };
-        match RowFileReader::resolve(&file.file_format).map_err(StorageError::Decode)? {
+        match RowFileReader::resolve(&file.file_format, DataContent::Data)
+            .map_err(StorageError::Decode)?
+        {
             RowFileReader::Parquet => {
                 if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
                     // The queue reads Parquet footers. Stop a speculative wave at
                     // the first task with a different physical encoding.
-                    let same_format = |next: usize| {
-                        self.plan.tasks[next]
-                            .entry
-                            .data_file
-                            .file_format
-                            .eq_ignore_ascii_case(&file.file_format)
-                    };
+                    let same_format = |next| self.same_file_format(index, next);
                     if let Some(mut footer) =
                         queue.take(index, end.min(self.plan.tasks.len()), same_format, open)?
                     {

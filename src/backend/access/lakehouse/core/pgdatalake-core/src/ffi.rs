@@ -796,13 +796,12 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
         s.tile_end = tile_from(&s.read.plan().tasks, index, ReadTileLimits::default())
             .map_or(index, |tile| tile.tasks.end);
     }
-    if index == 0 {
+    if index == 0 || index >= s.tile_end || !s.join_keeps_task(index) {
         1
     } else {
-        let end = (index..s.tile_end)
-            .find(|&i| !s.join_keeps_task(i))
-            .unwrap_or(s.tile_end);
-        s.file_open.requested(index, end) as u32
+        s.file_open.requested(index, s.tile_end, |next| {
+            s.join_keeps_task(next) && s.read.same_file_format(index, next)
+        }) as u32
     }
 }
 

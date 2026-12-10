@@ -1,6 +1,7 @@
 //! Physical decoders for Iceberg row files. Manifests and Puffin vectors
 //! have different roles and are admitted by the snapshot planner.
 
+use crate::manifest::DataContent;
 use crate::parquet::{ParquetRows, ScopedFields};
 use crate::storage::{StorageError, StorageIo};
 
@@ -12,9 +13,16 @@ pub(crate) enum RowFileReader {
 impl RowFileReader {
     /// Only the manifest declaration selects a reader. Avoid copying arbitrary
     /// manifest text into errors returned to SQL or an embedded host.
-    pub(crate) fn resolve(declared: &str) -> Result<Self, String> {
-        if declared.eq_ignore_ascii_case("parquet") {
-            return Ok(Self::Parquet);
+    pub(crate) fn resolve(declared: &str, role: DataContent) -> Result<Self, String> {
+        // Add a codec only for the roles whose field and ordinal contracts
+        // its decoder can deliver. Reading data does not qualify deletes.
+        match role {
+            DataContent::Data | DataContent::PositionDeletes | DataContent::EqualityDeletes
+                if declared.eq_ignore_ascii_case("parquet") =>
+            {
+                return Ok(Self::Parquet)
+            }
+            _ => (),
         }
         let label = ["AVRO", "ORC", "PUFFIN"]
             .into_iter()

@@ -1557,11 +1557,19 @@ fn worker_format_admission_uses_the_exported_inventory() {
     let read = fixture.plan(None).prepare().unwrap();
     let before = fixture.requests();
     let export = serde_json::to_value(read.to_export()).unwrap();
-    for (tasks, format) in [("tasks", "AVRO"), ("delete_tasks", "PUFFIN")] {
+    for (tasks, field, value) in [
+        ("tasks", "file_format", "AVRO"),
+        ("delete_tasks", "file_format", "PUFFIN"),
+        ("tasks", "content", "PositionDeletes"),
+        ("delete_tasks", "content", "Data"),
+    ] {
         let mut changed = export.clone();
-        changed["plan"][tasks][0]["entry"]["data_file"]["file_format"] = json!(format);
+        changed["plan"][tasks][0]["entry"]["data_file"][field] = json!(value);
         let result = PreparedReadPlan::from_export(serde_json::from_value(changed).unwrap());
-        assert!(result.is_err(), "worker accepted {format} for {tasks}");
+        assert!(
+            result.is_err(),
+            "worker accepted {field}={value} for {tasks}"
+        );
     }
     let mut admitted = export;
     admitted["plan"]["tasks"][0]["entry"]["data_file"]["file_format"] = json!("pArQuEt");

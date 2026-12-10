@@ -189,11 +189,19 @@ impl FileOpenQueue {
         }
     }
 
-    pub(crate) fn requested(&self, first: usize, end: usize) -> usize {
+    pub(crate) fn requested(
+        &self,
+        first: usize,
+        end: usize,
+        compatible: impl Fn(usize) -> bool,
+    ) -> usize {
         if first < self.next_wave_start || !self.ahead.is_empty() {
             return 1;
         }
-        end.saturating_sub(first).clamp(1, self.width)
+        let width = end.saturating_sub(first).clamp(1, self.width);
+        1 + (1..width)
+            .take_while(|&offset| compatible(first + offset))
+            .count()
     }
 
     pub(crate) fn stats(&self) -> FileOpenStats {
@@ -228,16 +236,16 @@ impl FileOpenQueue {
             self.reset();
         }
 
-        let end = end.min(first.saturating_add(self.width));
-        if first < self.next_wave_start || end.saturating_sub(first) < 2 {
+        let width = self.requested(first, end, compatible_footer);
+        if width < 2 {
             return Ok(None);
         }
-        let Some(demand_slot) = FooterSlot::claim(end - first) else {
+        let Some(demand_slot) = FooterSlot::claim(width) else {
             return Ok(None);
         };
         let mut lookahead = Vec::new();
-        for index in (first + 1..end).take_while(|&index| compatible_footer(index)) {
-            let Some(slot) = FooterSlot::claim(end - first) else {
+        for index in first + 1..first + width {
+            let Some(slot) = FooterSlot::claim(width) else {
                 break;
             };
             let Ok((io, key)) = resolve(index) else { break };
@@ -462,6 +470,8 @@ mod tests {
     #[test]
     fn footer_lookahead_stops_at_an_incompatible_file() {
         let mut queue = FileOpenQueue::new(3);
+        assert_eq!(queue.requested(0, 3, |next| next != 1), 1);
+        assert_eq!(queue.requested(0, 3, |next| next != 2), 2);
         let footer = queue
             .take(
                 0,

@@ -121,7 +121,10 @@ impl ScanPlan {
     /// rows, or manifest-only count can be consumed.
     pub(crate) fn validate_task_readers(&self, scoped: bool) -> Result<(), ReadError> {
         for task in &self.tasks {
-            RowFileReader::resolve(&task.entry.data_file.file_format)
+            if task.entry.data_file.content != DataContent::Data {
+                return Err(ReadError::unsupported("delete entry in the data inventory"));
+            }
+            RowFileReader::resolve(&task.entry.data_file.file_format, DataContent::Data)
                 .map_err(ReadError::unsupported)?;
         }
         for task in &self.delete_tasks {
@@ -133,7 +136,11 @@ impl ScanPlan {
             {
                 continue;
             }
-            RowFileReader::resolve(&file.file_format).map_err(ReadError::unsupported)?;
+            if file.content == DataContent::Data {
+                return Err(ReadError::unsupported("data entry in the delete inventory"));
+            }
+            RowFileReader::resolve(&file.file_format, file.content)
+                .map_err(ReadError::unsupported)?;
         }
         Ok(())
     }
@@ -147,7 +154,8 @@ impl ScanPlan {
             return self.validate_task_readers(true);
         };
         for file in data_files.values() {
-            RowFileReader::resolve(&file.file_format).map_err(ReadError::unsupported)?;
+            RowFileReader::resolve(&file.file_format, DataContent::Data)
+                .map_err(ReadError::unsupported)?;
         }
 
         let mut referenced = BTreeSet::new();
@@ -158,7 +166,8 @@ impl ScanPlan {
                 root.check_object(target)?;
             }
             if !file.file_format.eq_ignore_ascii_case("puffin") {
-                RowFileReader::resolve(&file.file_format).map_err(ReadError::unsupported)?;
+                RowFileReader::resolve(&file.file_format, file.content)
+                    .map_err(ReadError::unsupported)?;
                 if file.content_offset.is_some() || file.content_size_in_bytes.is_some() {
                     return Err(StorageError::Decode(
                         "only Puffin deletion vectors may declare a delete blob range".into(),
@@ -973,7 +982,8 @@ fn load_row_deletes_from_files(
             continue;
         }
 
-        let reader = RowFileReader::resolve(&file.file_format).map_err(StorageError::Decode)?;
+        let reader = RowFileReader::resolve(&file.file_format, file.content)
+            .map_err(StorageError::Decode)?;
         let (io, key) = open(&file.file_path)?;
         match file.content {
             DataContent::PositionDeletes => {
