@@ -268,6 +268,10 @@ def f1_f2(c):
     assert {"type": "assert-table-uuid", "uuid": str(c.uuid)} in reqs, reqs
     assert {"type": "assert-ref-snapshot-id", "ref": "main",
             "snapshot-id": HEAD} in reqs, reqs
+    # the append asserts the base's current schema id and the spec its files
+    # were written for, like an overwrite (module 05b §8)
+    assert {"type": "assert-current-schema-id", "current-schema-id": 0} in reqs, reqs
+    assert {"type": "assert-default-spec-id", "default-spec-id": 0} in reqs, reqs
     snaps = [u["snapshot"] for u in req["updates"] if u["action"] == "add-snapshot"]
     assert len(snaps) == 1 and snaps[0]["summary"]["operation"] == "append", req["updates"]
     assert int(snaps[0]["summary"]["added-data-files"]) == 1, snaps[0]["summary"]
@@ -382,17 +386,24 @@ def f4_conflict(c):
     assert sum(1 for s in mine if s["parent-snapshot-id"] == 7000001) == 1, mine
     c.report(case="f4-concurrent-append-rebased", posts=len(posts))
 
-    # every attempt conflicts: 40001, no snapshot, the data file is an orphan
+    # every attempt conflicts: 40001, no snapshot, the data file is an orphan;
+    # the bound is lakehouse.commit_retries (default 3) attempts after the first
     before = current_snapshot(c.origin, "events")
-    c.resets()
     c.origin["hooks"]["conflict_always"] = {"events"}
     try:
-        expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
-                     "40001", "direct append to foreign table \"ev\" failed")
+        # the GUC bounds the attempts after the first: the default 3 → four
+        # POSTs, one retry → two, zero → one
+        for setting, attempts in (("", 1 + 3), ("SET lakehouse.commit_retries = 1; ", 2),
+                                  ("SET lakehouse.commit_retries = 0; ", 1)):
+            c.resets()
+            expect_error(c.db, f"{setting}BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
+                         "40001", "direct append to foreign table \"ev\" failed")
+            posts = c.snapshot_posts("events")
+            assert len(posts) == attempts, (setting or "default", [p["requirements"] for p in posts])
     finally:
         c.origin["hooks"]["conflict_always"] = set()
     posts = c.snapshot_posts("events")
-    assert len(posts) == 1 + 3, [p["requirements"] for p in posts]
+    assert len(posts) == 1, [p["requirements"] for p in posts]
     assert current_snapshot(c.origin, "events") == before
     # the rows left PostgreSQL only as an orphan data file; no snapshot
     # references anything this transaction wrote

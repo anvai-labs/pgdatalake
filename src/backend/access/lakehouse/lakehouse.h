@@ -74,6 +74,13 @@ extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char
 extern void lakehouse_fdw_plan_guc_init(void);
 
 /*
+ * lakehouse.commit_retries: commitTable attempts after the first for an
+ * append commit on a requirement conflict (fdw_modify.c, both packages).
+ */
+extern int	lakehouse_commit_retries;
+extern void lakehouse_commit_guc_init(void);
+
+/*
  * reader_scope.c: the statement scope and its GUC, for both faces. A caller
  * opens its session with lakehouse_OpenSession wherever it runs: the core
  * gives it the statement's scope only while that statement is running it,

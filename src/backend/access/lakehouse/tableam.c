@@ -1002,7 +1002,9 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 						pfree(del.data);
 					}
 					else
-						loc = pg_datalake_write_commit(entry->ws, 3, errbuf, sizeof(errbuf));
+						loc = pg_datalake_write_commit(entry->ws,
+													   lakehouse_commit_retries,
+													   errbuf, sizeof(errbuf));
 					if (loc == NULL)
 						ereport(ERROR,
 								(errcode(lakehouse_commit_errcode(entry)),

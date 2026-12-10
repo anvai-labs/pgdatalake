@@ -869,7 +869,9 @@ restart:
 						int64		verified;
 
 						/* ONE append snapshot for the batch, under its marker */
-						loc = pg_datalake_write_commit(entry->ws, 3, errbuf, sizeof(errbuf));
+						loc = pg_datalake_write_commit(entry->ws,
+													   lakehouse_commit_retries,
+													   errbuf, sizeof(errbuf));
 						if (loc == NULL)
 						{
 							PgDatalakeCommitFailure failure =
