@@ -56,8 +56,8 @@ left the merge plan's object traffic identical.
 | Diagnostic hash, hook on | 4 / 32 | 20 / 86 |
 | Merge plus an exact, precomputed probe bound | 4 / 32 | 19 / 83 |
 
-Manifest bounds and footer bounds independently excluded 2/6 SF1 and 36/55
-SF10 files for the sealed date domain. The SF10 runtime hash opened one
+Separate checks of manifest and footer minima and maxima each classified
+2 of 6 SF1 files and 36 of 55 SF10 files as disjoint from the date domain. The SF10 runtime hash opened one
 more file than the literal control. The ordinary executor can request a probe
 row before the hash build completes. Attribute that extra open with an event
 before changing executor scheduling. GET totals include object metadata and

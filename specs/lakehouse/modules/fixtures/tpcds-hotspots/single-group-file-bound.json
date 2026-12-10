@@ -18,7 +18,7 @@
   "measurement": {
     "samples_per_arm": 1,
     "exactness": "Compared every ordered key/count tuple to Trino 484 FOR VERSION AS OF at both pins. SHA-256 over UTF-8 psql key|count rows in ascending key order separated by a newline without a trailing newline.",
-    "wire": "Count successful signed S3 GET and HEAD responses on the loopback object proxy across the whole SELECT. Include metadata and data. Exclude the REST catalog and Trino control. Fact file count is distinct catalog_sales Parquet paths observed. No object LIST or write is needed in this fixture.",
+    "wire": "Count successful signed S3 GET and HEAD responses on the loopback object proxy across the whole SELECT. Include metadata and data. Exclude the REST catalog and Trino control. Fact file count is distinct catalog_sales Parquet paths observed. The proxy records GET and HEAD by HTTP verb.",
     "time": "Monotonic client elapsed seconds including the psql process and connection. Arms ran sequentially using fresh PostgreSQL sessions. Cache state was uncontrolled. Use counts and per-arm times as diagnostics.",
     "explain": "Separate EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) executions at the same bindings. Only fact-scan properties relevant to the comparison are retained."
   },

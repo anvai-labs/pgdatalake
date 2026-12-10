@@ -495,7 +495,8 @@ The Rust wire receipt and the SQL cross-engine receipt measure different
 fixtures. Neither establishes an SF1/SF10 latency or billing delta.
 
 The current TPC-DS pins in two Lakekeeper test catalogs report zero delete
-files on all inspected tables (local SF1/SF10: 22/26 tables, LAN: 24/26).
+files on every inspected table. The local catalog covered 22 SF1 and 26
+SF10 tables. The LAN catalog covered 24 SF1 and 26 SF10 tables.
 Local `catalog_sales` has one group per file across all six SF1 and 55 SF10
 files. Those pins exercise pruning across files. Use a separate delete-bearing,
 multi-group fixture to qualify the new ordinal path at scale. The [join planning
