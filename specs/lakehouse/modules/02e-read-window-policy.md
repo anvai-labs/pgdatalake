@@ -2,7 +2,7 @@
 
 ## PostgreSQL default and measurement evidence
 
-Use `lakehouse.read_window_growth=budgeted` as the PostgreSQL default. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. The embedded Rust request starts at `Off` and lets its host choose a policy. Work on a preference-driven selector builds on this shipped policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. The embedded Rust request starts at `Off` and lets its host choose a policy. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
 
 The December 7 serial Garage/Lakekeeper sweep archives **10 configurations with 102 query IDs each**, one timing per ID per configuration. Across the standalone `off`, `auto` and `budgeted` cells, 98 IDs have identical recorded SHA-256 result digests. The following sums use those same 98 IDs in each column. Compute the illustrative request charge by applying the receipt's recorded rate of $0.00043 per 1,000 GETs to range and whole GETs together. All three cells report zero HEADs. The matrix omits transferred bytes, LIST counts and an independent result oracle. [Per-query flag-matrix receipt](fixtures/flag-matrix-receipts.json)
 
@@ -19,7 +19,7 @@ The signed runs give independent checks on the policy's mechanism and results.
 
 - On pinned SF1, three completed trials per mode matched native PostgreSQL and the signed request recorder. For q7, AUTO → budgeted moved from 2,241 to 489 requests and 30.18 to 10.61 s median. For q18 it moved from 1,619 to 499 and 22.71 to 10.09 s. For q28 it moved from 1,663 to 550 and 26.29 to 13.65 s. All three transferred fewer body bytes. q9 and q35 had identical request and byte counts across these modes. [q7 and q18 trials](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [q28 and controls](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 - The signed six-field aggregate reduced range GETs from 1,267 to 279 on SF1 and 12,530 to 2,555 on SF10. Within each scale the two completed arms had identical typed digests and examined the same row groups. Each scale's `LIMIT 1` pair also matched on requests and bytes. [Signed first-pull and full-drain pairs](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json)
-- For SF10 q7 and q28, budgeted completed with native parity. Their extended AUTO runs were still executing at 240 seconds. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
+- SF10 q7 completed under budgeted with native parity. SF10 q28 matched native on a separate budgeted retry after the first attempt returned `08000` before any object request. Both extended AUTO runs reached the 240-second cap. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 
 ## Deterministic auto mode
 
@@ -362,7 +362,7 @@ Use a separate output directory for an independent retry with
 This changes the native plan used for the result check. Timing comparisons
 use only the signed FDW arms.
 
-Use explicit `off` to reproduce the historical baseline and `auto` to isolate the incremental effect of budgeted growth. Compare future candidates with the shipped PostgreSQL `budgeted` default. For the eligible object-store cohort,
+Use explicit `off` to reproduce the historical baseline and `auto` to isolate the incremental effect of budgeted growth. Compare future candidates with the `budgeted` default on `lakehouse-dev`. For the eligible object-store cohort,
 require native result parity, lower completion latency and lower projected
 request charges within first-row, byte and memory limits. Price classified
 operations under the deployment tariff. Collect enough repeated samples

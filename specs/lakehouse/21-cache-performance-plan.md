@@ -395,7 +395,7 @@ On the 98 query IDs with matching digests, budgeted reduced total GETs by
 53.9% and summed wall time by 27.2% versus AUTO. The median paired
 wall-time change was −2.4%. Four digest disagreements remain open.
 The pool and small-range flags retain separate parallel-scan qualification.
-The receipt has only the combined-flags cell under budgeted growth.
+Alongside standalone budgeted, the receipt has one budgeted cell with both flags enabled.
 [Default, controls and receipt scope](modules/02e-read-window-policy.md#postgresql-default-and-measurement-evidence)
 
 Admission uses
