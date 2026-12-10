@@ -2,6 +2,8 @@
 
 The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
 
+The [file-reader delivery sequence](modules/02f-file-reader-dispatch.md#delivery-dependencies) gates new file encodings on exact visible rows and resource bounds. A host planner can cost a qualified codec independently of work on a second encoding.
+
 Reader performance work follows two paths. The PostgreSQL extension validates
 query rewrites before any cost-based selection, and the Rust reader qualifies
 physical I/O policies before exposing them to embedded hosts. A future ML

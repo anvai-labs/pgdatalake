@@ -16,6 +16,7 @@ use crate::manifest::{
 };
 use crate::parquet::{ScopedFieldMode, ScopedFields};
 use crate::read_binding::{ReadError, S3ReadRoot};
+use crate::row_file::RowFileReader;
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -116,28 +117,37 @@ impl<'a> DeletionVectorDescriptor<'a> {
 }
 
 impl ScanPlan {
+    /// Validate the complete selected inventory before any delete payload,
+    /// rows, or manifest-only count can be consumed.
+    pub(crate) fn validate_task_readers(&self, scoped: bool) -> Result<(), ReadError> {
+        for task in &self.tasks {
+            RowFileReader::resolve(&task.entry.data_file.file_format)
+                .map_err(ReadError::unsupported)?;
+        }
+        for task in &self.delete_tasks {
+            let file = &task.entry.data_file;
+            if file.file_format.eq_ignore_ascii_case("puffin")
+                && (!scoped
+                    || (self.scoped_v3_data.is_some()
+                        && file.content == DataContent::PositionDeletes))
+            {
+                continue;
+            }
+            RowFileReader::resolve(&file.file_format).map_err(ReadError::unsupported)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_scoped_content(
         &self,
         format: FormatVersion,
         root: &S3ReadRoot,
     ) -> Result<(), ReadError> {
-        let parquet = |file_format: &str| {
-            if file_format.eq_ignore_ascii_case("parquet") {
-                Ok(())
-            } else {
-                Err(ReadError::unsupported(format!(
-                    "scoped Iceberg reader requires Parquet row files, found {file_format}"
-                )))
-            }
-        };
         let Some(data_files) = &self.scoped_v3_data else {
-            for task in self.tasks.iter().chain(&self.delete_tasks) {
-                parquet(&task.entry.data_file.file_format)?;
-            }
-            return Ok(());
+            return self.validate_task_readers(true);
         };
         for file in data_files.values() {
-            parquet(&file.file_format)?;
+            RowFileReader::resolve(&file.file_format).map_err(ReadError::unsupported)?;
         }
 
         let mut referenced = BTreeSet::new();
@@ -148,7 +158,7 @@ impl ScanPlan {
                 root.check_object(target)?;
             }
             if !file.file_format.eq_ignore_ascii_case("puffin") {
-                parquet(&file.file_format)?;
+                RowFileReader::resolve(&file.file_format).map_err(ReadError::unsupported)?;
                 if file.content_offset.is_some() || file.content_size_in_bytes.is_some() {
                     return Err(StorageError::Decode(
                         "only Puffin deletion vectors may declare a delete blob range".into(),
@@ -944,13 +954,12 @@ fn load_row_deletes_from_files(
         if puffin && plan.scoped_v3_data.is_some() {
             continue;
         }
-        let (io, key) = open(&file.file_path)?;
-
         // v3 deletion vectors: a PUFFIN-format delete file carries DV
         // blobs, each naming its referenced data file via a blob property;
         // positions apply unconditionally (i64::MAX sentinel sequence).
         // Application itself rides the position-delete machinery.
         if puffin {
+            let (io, key) = open(&file.file_path)?;
             let bytes = crate::cache::cached_get_bytes(&io, &key)?;
             for dv in crate::puffin::decode_dv_container(&bytes)? {
                 loaded
@@ -964,6 +973,8 @@ fn load_row_deletes_from_files(
             continue;
         }
 
+        let reader = RowFileReader::resolve(&file.file_format).map_err(StorageError::Decode)?;
+        let (io, key) = open(&file.file_path)?;
         match file.content {
             DataContent::PositionDeletes => {
                 // Iceberg's reserved IDs identify these columns independently
@@ -974,7 +985,7 @@ fn load_row_deletes_from_files(
                         ("pos".into(), (2_147_483_545, IcebergType::Long)),
                     ])
                 });
-                let mut rows = crate::parquet::ParquetRows::open_eager_with_field_ids(
+                let mut rows = reader.open_delete_rows(
                     &io,
                     &key,
                     fields.as_ref().map(|fields| ScopedFields {
@@ -1082,7 +1093,7 @@ fn load_row_deletes_from_files(
                         .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
                         .collect()
                 });
-                let mut rows = crate::parquet::ParquetRows::open_eager_with_field_ids(
+                let mut rows = reader.open_delete_rows(
                     &io,
                     &key,
                     fields

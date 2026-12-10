@@ -31,10 +31,10 @@ The [embedded published reader](modules/02d-embedded-published-reader.md) define
 
 **Decision D1 — single Rust core, two Postgres faces.**
 *(Naming amended 2026-11-19: the core is `pgdatalake-core` and the SQL surface
-(`lakehouse` schema/extension/TableAM) is format-generic, so Delta, Parquet,
-Avro and engine integrations (DataFusion, Polars) can reuse it; Iceberg is the
-first FORMAT value, not the product name. Iceberg-specific behavior below still
-describes the Iceberg format layer — other formats add sibling drivers.)*
+(`lakehouse` schema/extension/TableAM) is format-generic, so future table protocols such as Delta can add sibling drivers. Iceberg is the
+first table protocol. Physical row codecs such as Parquet operate below that
+boundary. Embedded hosts reuse authorized published work through the Rust reader.
+See the [file-reader contract and implementation gates](modules/02f-file-reader-dispatch.md).)*
 
 - **Managed tables** use a **Table Access Method** (`lakehouse` AM, registered like
   `heap` in `pg_am`, handler `lakehouse_tableam_handler()`). This gives native

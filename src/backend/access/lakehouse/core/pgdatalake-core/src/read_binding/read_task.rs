@@ -1,6 +1,6 @@
 //! Prepare projected data tasks from a selected snapshot and its read authority.
 
-use super::{BoundSnapshotPlan, S3ReadRoot, TaskOpenError};
+use super::{BoundSnapshotPlan, ReadError, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 use crate::parquet::{
@@ -9,6 +9,7 @@ use crate::parquet::{
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
+use crate::row_file::RowFileReader;
 use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
@@ -121,8 +122,9 @@ impl PreparedReadPlan {
         s3: S3Options,
         predicate: Option<ScanPredicate>,
         authority: ReadAuthority,
-    ) -> Result<Self, StorageError> {
-        Self::prepare(plan, schema, s3, predicate, None, authority)
+    ) -> Result<Self, ReadError> {
+        plan.validate_task_readers(false)?;
+        Ok(Self::prepare(plan, schema, s3, predicate, None, authority)?)
     }
 
     /// Serialize this prepared read for parallel workers.  The object-store
@@ -183,6 +185,9 @@ impl PreparedReadPlan {
             (None, None) => None,
             _ => return Err("plan import: the exported scope is incomplete".into()),
         };
+        e.plan
+            .validate_task_readers(scope.is_some())
+            .map_err(|e| e.1)?;
         Ok(Self {
             plan: e.plan,
             schema: e.schema,
@@ -406,21 +411,34 @@ impl PreparedReadPlan {
         } else {
             None
         };
-        if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
-            if let Some(mut footer) = queue.take(index, end.min(self.plan.tasks.len()), open)? {
-                footer.io = configure_io(footer.io, options);
-                return Ok(ParquetRows::open_with_footer(
-                    footer, projection, deletes, predicate, fields, columns,
-                )?);
+        match RowFileReader::resolve(&file.file_format).map_err(StorageError::Decode)? {
+            RowFileReader::Parquet => {
+                if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
+                    // The queue reads Parquet footers. Stop a speculative wave at
+                    // the first task with a different physical encoding.
+                    let same_format = |next: usize| {
+                        self.plan.tasks[next]
+                            .entry
+                            .data_file
+                            .file_format
+                            .eq_ignore_ascii_case(&file.file_format)
+                    };
+                    if let Some(mut footer) =
+                        queue.take(index, end.min(self.plan.tasks.len()), same_format, open)?
+                    {
+                        footer.io = configure_io(footer.io, options);
+                        return Ok(ParquetRows::open_with_footer(
+                            footer, projection, deletes, predicate, fields, columns,
+                        )?);
+                    }
+                }
+                let (io, key) = open(index)?;
+                let io = configure_io(io, options);
+                Ok(ParquetRows::open_with_field_ids(
+                    &io, &key, projection, deletes, predicate, fields, columns,
+                )?)
             }
         }
-
-        // Empty projection still needs the same visibility checks as any other scan.
-        let (io, key) = open(index)?;
-        let io = configure_io(io, options);
-        Ok(ParquetRows::open_with_field_ids(
-            &io, &key, projection, deletes, predicate, fields, columns,
-        )?)
     }
 }
 

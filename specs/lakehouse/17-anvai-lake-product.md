@@ -1,6 +1,6 @@
 # Anvai Lake core product and publication contract
 
-The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The proposed [in-process reader interface](modules/02d-embedded-published-reader.md) enables additional clients after host qualification. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
+The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The [in-process Rust reader](modules/02d-embedded-published-reader.md) exposes owned Arrow batches. Python and ProximaDB require their own host qualification. The [file-reader contract](modules/02f-file-reader-dispatch.md) defines the path from admitted physical formats to costed execution. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
 
 Anvai Lake has two public database packages. The stock PG19.0 pilot
 attaches existing published Iceberg tables through a read-only FDW.

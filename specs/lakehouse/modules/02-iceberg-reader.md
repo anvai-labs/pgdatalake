@@ -6,6 +6,8 @@ For a new consumer start at [the embedded reader contract](02d-embedded-publishe
 
 For repeated dashboard work, use the [shared published reader and BI reuse contract](02a-bi-reuse.md).
 
+The [physical file reader contract](02f-file-reader-dispatch.md) defines dispatch for published scans and the gates for another codec or a format-aware planner path.
+
 ## Implementation
 
 1. Resolve fields and delete keys by Iceberg ID, including historical schema and per-manifest partition spec. Preserve requested SQL slot order. Empty output projection can still require delete keys and physical row ordinals.
