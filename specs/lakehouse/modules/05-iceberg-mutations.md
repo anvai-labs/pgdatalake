@@ -70,6 +70,7 @@ The bounded-staging band ([module 05c](05c-fdw-bounded-staging.md), landed
 | B6 | below the threshold | the entry's rows context holds the staged rows; F2's one-file-across-a-savepoint case pins the staged commit |
 | B7 | streamed, three subtransaction runs below the file target (top, savepoint, top after `RELEASE`) | one snapshot, three data files, all referenced, 30000 rows |
 | B9 | 100000 one-kilobyte rows with `lakehouse.target_file_size = 32768`, streamed | four files (32875, 32864, 32864, 1397 rows), each within the target in JSON bytes — the estimate (64 bytes a row) would make one file; the stock package, without the GUC, skips the case |
+| B10 | a switch that fails catchably | the switch marks the entry streamed before its first push: a wide `INSERT` that crosses a 16 kB threshold and then hits the codec's NaN refusal, inside a PL/pgSQL `EXCEPTION` block, lands only the row after the block; the same failure inside a savepoint that is rolled back lands the outer rows once and the savepoint's rows never — with the flag set after the loop, rolled-back rows committed and the outer rows twice |
 
 ### Resolving a physical row during a PostgreSQL mutation
 

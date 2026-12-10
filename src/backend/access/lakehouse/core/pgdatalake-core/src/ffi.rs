@@ -3396,6 +3396,7 @@ unsafe fn commit_internal(
         Ok(Ok(crate::session::AppendOutcome::Committed(loc, snap_id))) => {
             ws.last_snapshot_id = snap_id;
             ws.flushed.clear();
+            ws.flushed_subids.clear();
             if let Ok(c) = std::ffi::CString::new(loc) {
                 c.into_raw()
             } else {
@@ -3415,6 +3416,7 @@ unsafe fn commit_internal(
             // landed; nothing was committed, the caller finalizes against `id`
             ws.last_snapshot_id = id;
             ws.flushed.clear();
+            ws.flushed_subids.clear();
             ws.last_commit_failure = PgDatalakeCommitFailure::AlreadyCommitted;
             unsafe {
                 set_err(
@@ -3430,6 +3432,7 @@ unsafe fn commit_internal(
             // this set. The staged files are orphans (never referenced);
             // restart with a fresh selection.
             ws.flushed.clear();
+            ws.flushed_subids.clear();
             ws.last_commit_failure = PgDatalakeCommitFailure::Overlap;
             unsafe {
                 set_err(

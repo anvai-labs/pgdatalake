@@ -551,7 +551,9 @@ def f7_refusals(c):
     # pins it in staged_insert): at the commit, before any request
     c.resets()
     c.sql("CREATE FOREIGN TABLE ev_nan (score bigint, f float8) SERVER fdwcat "
-          "OPTIONS (table '" + c.ns + ".events_nan', writable 'true')")
+          "OPTIONS (table '" + c.ns + ".events_nan', writable 'true'); "
+          "CREATE FOREIGN TABLE ev_wide (score bigint, label text, f float8) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events_wide', writable 'true')")
     expect_error(c.db, "INSERT INTO ev_nan VALUES (1, 'NaN'::float8)", "0A000",
                  "NaN is not supported")
     assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
@@ -844,9 +846,63 @@ def b_cases(c, stock):
         c.report(case="b9-measured-rollover", files=len(files), rows_per_file=sizes)
 
 
+def b10_switch_failure(c):
+    """B10 (module 05c §3.1): the switch to streamed mode is streamed from its
+    first push. A push can fail catchably — the shared codec refuses a NaN
+    float at render time, and the codec's refusal is only reached once the
+    row is rendered, which below the threshold happens at the switch or at
+    PRE_COMMIT. With the flag set before the first push, the aborted
+    statement's pushed rows are discarded by id and nothing is pushed
+    twice: read back only the rows that survived."""
+    def wide_insert(first, count):
+        """A statement whose rows are wide enough to cross a 16 kB staging
+        threshold while it runs, with a NaN float on its fourth row (the
+        codec refuses it only when the row is rendered)."""
+        return (f"INSERT INTO ev_wide SELECT g, repeat('x', 1100), "
+                f"CASE WHEN g = {first + 3} THEN 'NaN'::float8 ELSE 1.5 END "
+                f"FROM generate_series({first}, {first + count - 1}) g")
+
+    # a PL/pgSQL EXCEPTION block around the failing INSERT: the block's rows
+    # (three pushed before the refusal, the rest never pushed) all vanish,
+    # the row after the block lands, once
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = '16kB'; "
+              "CREATE OR REPLACE FUNCTION b10_block() RETURNS void LANGUAGE plpgsql AS $$ "
+              "BEGIN "
+              "  BEGIN "
+              f"    {wide_insert(1, 12)}; "
+              "  EXCEPTION WHEN feature_not_supported THEN NULL; "
+              "  END; "
+              "  INSERT INTO ev_wide VALUES (999, 'after', 1.5); "
+              "END $$; "
+              "BEGIN; SELECT b10_block(); COMMIT; RESET lakehouse.direct_stage_max_size")
+    assert sql(c.db, "SELECT string_agg(score::text, ',' ORDER BY score) FROM ev_wide") == "999"
+    assert len(c.snapshot_posts("events_wide")) == 1
+    assert sum(len(f) for _, f in data_files(c.origin, c.locations["events_wide"])) == 1
+    c.report(case="b10-switch-failure-exception-block")
+
+    # a SAVEPOINT around the failing INSERT, rolled back: the outer rows
+    # staged below the threshold were pushed by the switch before the
+    # failure and commit exactly once; the savepoint's rows never land
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = '16kB'; BEGIN; "
+              f"INSERT INTO ev_wide SELECT g, repeat('x', 100), 1.5 FROM generate_series(101, 103) g; "
+              "SAVEPOINT s;\n\\set ON_ERROR_STOP off\n"
+              f"{wide_insert(1, 12)};\n\\set ON_ERROR_STOP on\n"
+              "ROLLBACK TO s; "
+              "INSERT INTO ev_wide VALUES (9999, 'after', 1.5); "
+              "COMMIT; RESET lakehouse.direct_stage_max_size")
+    assert sql(c.db, "SELECT string_agg(score::text, ',' ORDER BY score) FROM ev_wide "
+                     "WHERE score > 1000 OR score BETWEEN 101 AND 103") == "101,102,103,9999"
+    assert sql(c.db, "SELECT count(*) FROM ev_wide WHERE score <= 12") == "0"
+    assert len(c.snapshot_posts("events_wide")) == 1
+    assert sum(len(f) for _, f in data_files(c.origin, c.locations["events_wide"])) == 4
+    c.report(case="b10-switch-failure-savepoint")
+
+
 def exercise(db, directory, stock):
     ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
-               "events_nan": uuid4()}
+               "events_nan": uuid4(), "events_wide": uuid4()}
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
@@ -854,7 +910,8 @@ def exercise(db, directory, stock):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0}[name]
+        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
+                "events_wide": 0}[name]
         if rows:
             materialize(d, locations[name], uid, 1, rows)
             for path in d.iterdir():
@@ -866,7 +923,11 @@ def exercise(db, directory, stock):
                         {"id": 2, "name": "d", "type": "date", "required": False}],
                      "events_nan": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
-                        {"id": 2, "name": "f", "type": "double", "required": False}]}.get(
+                        {"id": 2, "name": "f", "type": "double", "required": False}],
+                     "events_wide": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "label", "type": "string", "required": False},
+                        {"id": 3, "name": "f", "type": "double", "required": False}]}.get(
                             name, analyze.FIELDS)
             (d / "metadata.json").write_text(json.dumps({
                 "format-version": 2, "table-uuid": str(uid), "location": locations[name],
@@ -913,6 +974,7 @@ def exercise(db, directory, stock):
         f11_canary(c)
         f3_rollover(c, stock)
         b_cases(c, stock)
+        b10_switch_failure(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 

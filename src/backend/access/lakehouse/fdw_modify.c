@@ -436,6 +436,21 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 					elog(WARNING, "lakehouse: could not discard the rows of foreign table \"%s\" for an aborted subtransaction: %s",
 						 entry->relname, errbuf);
 			}
+
+			/*
+			 * A switch that failed midway leaves the staged arrays behind;
+			 * they are dead once the entry is streamed — free them here.
+			 */
+			if (entry->rows_cxt != NULL)
+			{
+				MemoryContextDelete(entry->rows_cxt);
+				entry->rows_cxt = NULL;
+				entry->values = NULL;
+				entry->isnull = NULL;
+				entry->subids = NULL;
+				entry->nrows = 0;
+				entry->capacity = 0;
+			}
 			continue;
 		}
 		for (i = 0; i < entry->nrows; i++)
@@ -946,6 +961,18 @@ lakehouse_fdw_stream_row(LakehouseFdwWriteEntry *entry, Datum *values, bool *isn
  * the writer with its recorded subtransaction id, so the discard on abort
  * stays exact for them, and the row copies are freed in one step. One-way
  * for the entry.
+ *
+ * The entry counts as streamed from BEFORE the first push: a push can fail
+ * catchably (the shared codec refuses a NaN float or an infinite date at
+ * render time, an upload can fail, a cancel can land), and the rows before
+ * the failure are in the writer already, tagged with their ids. With the
+ * flag set, the subtransaction-abort callback discards those of the aborted
+ * subtree by id and PRE_COMMIT commits the writer's contents alone — the
+ * arrays, still describing rows that are not all in the writer, are never
+ * read again and are freed with the entry. The loop pushes in staging
+ * order, so the rows it did not reach belong to the failing statement,
+ * which the ERROR aborts; an outer subtransaction's rows were all pushed
+ * before any of the failing statement's.
  */
 static void
 lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
@@ -954,6 +981,7 @@ lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
 	MemoryContext old = MemoryContextSwitchTo(entry->mcxt);
 
 	lakehouse_fdw_open_write_session(entry);
+	entry->streamed = true;
 	for (i = 0; i < entry->nrows; i++)
 	{
 		char	   *row = lakehouse_fdw_render_row(entry,
@@ -978,7 +1006,6 @@ lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
 	entry->subids = NULL;
 	entry->nrows = 0;
 	entry->capacity = 0;
-	entry->streamed = true;
 }
 
 /*

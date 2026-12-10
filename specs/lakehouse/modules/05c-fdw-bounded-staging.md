@@ -208,3 +208,18 @@ protocol names the GUC.
 4. **A streamed entry's commit count is the writer's pending rows**, and
    the `PRE_PREPARE` refusal consults the same count; a staged entry keeps
    its `nrows`.
+5. **The switch is streamed from its first push, not its last.** A push
+   in the switch loop can fail catchably — the shared codec refuses a NaN
+   float or an infinite date when the row is rendered, an upload can fail,
+   a cancel can land — and the rows before the failure are in the writer
+   with their ids. With the flag set first, the subtransaction-abort
+   callback discards the aborted subtree's pushed rows by id and
+   `PRE_COMMIT` commits the writer's contents alone; the arrays, which
+   still describe rows not all in the writer, are never read again and are
+   freed by the callback. The loop pushes in staging order, so the rows it
+   did not reach belong to the failing statement, which the error aborts;
+   an outer subtransaction's rows were all pushed before any of the failing
+   statement's. Set after the loop instead (the first implementation), a
+   caught failure left the entry half-switched: rolled-back rows committed
+   and surviving rows committed twice — B10 pins both shapes (the first
+   review's blocker).
