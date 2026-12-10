@@ -598,8 +598,15 @@ record and the full workload gates.
 
 | id | host | CPU | RAM | storage | character |
 |---|---|---|---|---|---|
-| wsl2-dev | WSL2 workstation (current dev box) | laptop-class, few cores | 16-32Gi | NVMe-class | fast-storage, CPU-bound at scale |
+| wsl2-dev | WSL2 workstation (current dev box) | 16c AMD Ryzen 9 7950X | 126Gi | virtual disks, ROTA 1 as WSL2 reports them; the physical class is not visible from inside WSL2 | fast-storage, CPU-bound at scale |
 | dataserver3 | singh.local server | 32c Xeon E5-2630L v3 @1.8GHz | 30Gi | 4x419G rotational RAID | many-cores, storage-latency-bound — the honest profile for object-store-heavy workloads |
+
+The `wsl2-dev` row's CPU, RAM and storage columns were rewritten on
+2026-12-10 from the [host record](modules/fixtures/q35-reuse-defaults-host.json)
+of the first receipts that carry the id. Until then the row read
+"laptop-class, few cores", "16-32Gi" and "NVMe-class", as written on
+2026-11-24; no receipt had used the id. A different WSL2 host joins as its
+own row.
 
 **Scale factors**: TPC-H/TPC-DS SF=1 and SF=10 minimum on every profile; SF=100
 on dataserver3 when disk headroom allows (SF1 exists to debug shapes, SF10 to

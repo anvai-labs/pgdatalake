@@ -2,7 +2,7 @@
   "record": "Server hardware and deployment record of two q35 reuse-defaults pair receipts (spec 19 section 6.4)",
   "date_utc": "2026-12-10",
   "profile_id": "wsl2-dev",
-  "profile_note": "The id names the WSL2 workstation class of spec 19 section 6.4. This host's observed hardware differs from that row's summary (laptop-class, few cores, 16-32Gi); the observations below are the record.",
+  "profile_note": "The id names the WSL2 workstation of spec 19 section 6.4. That row's CPU, RAM and storage columns were rewritten from these observations on 2026-12-10, by the owner's decision; until then they read laptop-class, few cores; 16-32Gi; NVMe-class.",
   "pair_receipts": {
     "sf10": {
       "file": "q35-reuse-defaults-sf10.json",
