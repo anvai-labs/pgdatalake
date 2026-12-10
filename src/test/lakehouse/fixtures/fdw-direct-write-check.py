@@ -847,13 +847,15 @@ def b_cases(c, stock):
 
 
 def b10_switch_failure(c):
-    """B10 (module 05c §3.1): the switch to streamed mode is streamed from its
-    first push. A push can fail catchably — the shared codec refuses a NaN
-    float at render time, and the codec's refusal is only reached once the
-    row is rendered, which below the threshold happens at the switch or at
-    PRE_COMMIT. With the flag set before the first push, the aborted
-    statement's pushed rows are discarded by id and nothing is pushed
-    twice: read back only the rows that survived."""
+    """B10 (module 05c §7 item 5): the switch to streamed mode is all or
+    nothing. A push in the switch can fail catchably — the shared codec
+    refuses a NaN float when the row is rendered, and below the threshold a
+    row is rendered for the first time at the switch or at PRE_COMMIT. On
+    failure the switch discards everything it pushed (uploaded files become
+    orphans), returns the entry to staged mode and re-raises: the abort
+    callback then prunes the staged arrays by subtransaction id, and
+    PRE_COMMIT pushes the survivors through the plain push. So a recovered
+    statement's rows never land and nothing is pushed twice."""
     def wide_insert(first, count):
         """A statement whose rows are wide enough to cross a 16 kB staging
         threshold while it runs, with a NaN float on its fourth row (the
