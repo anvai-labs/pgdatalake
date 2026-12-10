@@ -145,7 +145,9 @@ The read ABI must be able to say it. `PgDatalakeReadStatus` gains an absent
 member and a version-mismatch member, appended so the existing C
 discriminants stay stable; an object-storage 404 and a refused version
 precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
-Both map to `LD001`. Today a missing required object
+Both map to `LD001`. The observe step's metadata-object 404 is the exception:
+it maps to `ReadCatalogNotFound` and `0A000`, because it is the observation,
+not a held object. Today a missing required object
 collapses into `ReadUnavailable`, and what that raises depends on the path
 (see Status).
 
@@ -161,14 +163,14 @@ new hold, and it may succeed.
 | `retention_unproved` | `LD000` | A cut that must prove versions opens an object without a proof |
 | `retention_lost` | `LD001` | A required object is absent, its version differs, or the provider definitively refused the version precondition |
 
-An unknown object state is `08000`. A permission failure must surface
-`42501`: today the scoped FDW planning path does, the unscoped FDW attachment
-raises `08000`, the scan's task open raises `58030`, ANALYZE's raises `22000`,
-and the managed cut raises `0A000`, all of which the first slice must fix. A
-proof
-that fails from an outage, a timeout or a permission error is one of those
-two, never `LD001`; only the provider's own refusal of the precondition is a
-retention error. If an implementation writes a lease row for observability
+An unknown object state must surface `08000`. A permission failure must
+surface `42501`: today the scoped FDW planning path does, the unscoped FDW
+attachment raises `08000`, the scan's task open raises `58030`, ANALYZE's
+raises `22000`, and the managed cut raises `0A000` at observe and `55000` at
+exact-plan, all of which the first slice must fix. A version-precondition
+proof that fails from an outage, a timeout or a permission error is one of
+those two, never `LD001`; only the provider's own refusal of the precondition
+is a retention error. If an implementation writes a lease row for observability
 and cannot, that is `55000`, never a retention error. Only a positive
 observation of absence, mismatch or refused precondition is a
 `retention_lost` error — `retention_unproved` is the other one — so a
@@ -270,8 +272,9 @@ The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
 retained snapshot; a prefix-listing orphan pass also deletes objects that no
 snapshot references. An object created after the enumeration is referenced by
-no snapshot and is never enumerated, while an append that commits before
-step 2 is enumerated and retained, because its snapshot is not removed. What
+no snapshot and is never enumerated by the removal's snapshot walk, while an
+append that commits before step 2 is enumerated and retained, because its
+snapshot is not removed. What
 can race is
 a commit that references an object in the removal's set: an enumerated object
 referenced again, or an unreferenced object an orphan pass is about to
@@ -319,8 +322,9 @@ require `retention_lost` before the next row. A deleter that takes the key
 must refuse that snapshot and leave its objects in place; it may still remove
 other snapshots.
 
-**Blocked.** Add a second pin that shares a data file with the first. The
-removal clauses need the enumeration: expiring the second pin while the first
+**Blocked.** Add a second pin that shares a data file with the first, then a
+third so the second is not the current ref. The removal clauses need the
+enumeration: expiring the second pin while the first
 cut's transaction is open must succeed and leave the shared file in place,
 because the first pin is still listed; the cut must read on to its last row;
 and after the cut ends, expiring the first pin must delete the shared file,
@@ -332,8 +336,9 @@ open. A current-ref pin is refused by policy with no hold, so it proves
 nothing. The removal must refuse that snapshot and leave its objects in
 place. The removal job is needed to run it.
 
-**Blocked, and unqualified today.** Fill a `WITH HOLD` cursor, let its
-transaction commit, then expire its pin and fetch to the end. Rows come from
+**Blocked, and unqualified today.** Fill a `WITH HOLD` cursor over a pin that
+is not the current ref, let its transaction commit, then expire that pin and
+fetch to the end. Rows come from
 the tuplestore, no object is opened, and no error is raised. The mechanism
 is sound — `PersistHoldablePortal` fills the tuplestore before the
 transaction releases its locks — but no test in the tree covers a `WITH
