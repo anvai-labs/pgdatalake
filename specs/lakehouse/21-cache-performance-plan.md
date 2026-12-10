@@ -388,9 +388,17 @@ digests matched. The single-slot design failed the read-byte guard.
 
 The revised Rust owner retained one window per admitted chunk, keyed by
 the validated chunk end within the open file. This benchmark's FDW sampled
-`lakehouse.read_window_growth` at scan open with a built-in default of `off` at the time of this benchmark (flipped to `budgeted` by #169 on 2026-12-06; qualified 2026-12-07 by the 12-cell flag matrix — receipts at `modules/fixtures/flag-matrix-receipts.json` — on one serial single-worker rig, 102 paired queries per cell, q89 excluded as a config-independent spill failure: budgeted = -54% range GETs and -54% S3 API cost vs `auto` at -2% paired latency and -35% median wall; `auto` vs the off family = +107..+121% latency / +95% cost, so `off` is strictly dominated. `transport_pool` and `parallel_small_ranges` measured inert (within +/-1%) in single-worker serial scans under every growth mode and stay default-off pending parallel-scan qualification (#172 lane))
-and required the existing interruptible read entry point. See the
-[current policy and defaults](modules/02e-read-window-policy.md#deterministic-auto-mode). Admission uses
+`lakehouse.read_window_growth` at scan open. At the time it defaulted to `off`
+and required an interruptible read. PR #169 changed the PostgreSQL default to
+`budgeted` on 2026-12-06. The December 7 receipt contains ten configurations.
+On the 98 query IDs with matching digests, budgeted reduced total GETs by
+53.9% and summed wall time by 27.2% versus AUTO. The median paired
+wall-time change was −2.4%. Four digest disagreements remain open.
+The pool and small-range flags retain separate parallel-scan qualification.
+The receipt has only the combined-flags cell under budgeted growth.
+[Default, controls and receipt scope](modules/02e-read-window-policy.md#postgresql-default-and-measurement-evidence)
+
+Admission uses
 the effective Parquet projection including hidden equality-delete
 columns. More than four projected leaves or unproved chunk extents
 use the legacy path. There is no new scan descriptor or storage
