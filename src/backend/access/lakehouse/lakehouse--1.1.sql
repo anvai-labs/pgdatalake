@@ -74,7 +74,7 @@ CREATE TABLE lakehouse.managed_tables (
     identity     text NOT NULL,          -- iceberg 'namespace.table'
     serverid     oid NOT NULL,           -- FDW server: endpoint + mappings
     snapshot_id  text                    -- time-travel pin (slice 18)
-);
+) USING heap;
 
 CREATE FUNCTION lakehouse.attach_table(target regclass,
                                        identity text,
@@ -142,7 +142,7 @@ CREATE TABLE lakehouse.lakehouse_delta_segments (
     staged_at              timestamptz NOT NULL DEFAULT now(),
     published              boolean NOT NULL DEFAULT false,
     published_snapshot_id  bigint
-);
+) USING heap;
 CREATE INDEX lakehouse_delta_unpublished_idx
     ON lakehouse.lakehouse_delta_segments (relid, staged_at)
     WHERE NOT published;

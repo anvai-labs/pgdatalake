@@ -13,7 +13,7 @@ CREATE TABLE lakehouse.publication_attempts (
     proposal_digest      bytea NOT NULL CHECK (octet_length(proposal_digest) = 32),
     CHECK (expected_parent IS NULL OR
            (expected_parent > 0 AND expected_parent <> proposed_snapshot_id))
-);
+) USING heap;
 REVOKE ALL ON lakehouse.publication_attempts FROM PUBLIC;
 
 -- Scheduling decides when to transfer ownership. Every transition that

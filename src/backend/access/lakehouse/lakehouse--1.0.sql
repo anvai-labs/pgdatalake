@@ -74,7 +74,7 @@ CREATE TABLE lakehouse.managed_tables (
     identity     text NOT NULL,          -- iceberg 'namespace.table'
     serverid     oid NOT NULL,           -- FDW server: endpoint + mappings
     snapshot_id  text                    -- time-travel pin (slice 18)
-);
+) USING heap;
 
 CREATE FUNCTION lakehouse.attach_table(target regclass,
                                        identity text,

@@ -33,7 +33,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.40
+ 1.41
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -169,6 +169,18 @@ SELECT has_table_privilege('public', 'lakehouse.managed_table_attachments', 'SEL
  public_select | public_insert 
 ---------------+---------------
  f             | f
+(1 row)
+
+-- 1.41's extension-script hygiene: attach_table runs under a fixed
+-- search_path (it read pg_foreign_server unqualified, under the caller's)
+-- and refuses a temporary table (regress managed_reattach pins the
+-- refusal); every table the scripts create is heap, whatever the session's
+-- default access method (the install fixture pins it).
+SELECT coalesce(proconfig, '{}') AS attach_table_config
+  FROM pg_proc WHERE oid = 'lakehouse.attach_table(regclass, text, text)'::regprocedure;
+   attach_table_config    
+--------------------------
+ {search_path=pg_catalog}
 (1 row)
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.

@@ -25,7 +25,7 @@ CREATE TABLE lakehouse.column_stats (
     has_bounds         boolean NOT NULL,
     metrics_covered    boolean NOT NULL,
     tier               text NOT NULL
-);
+) USING heap;
 
 -- NOTE: composition is over the PLANNED (post-pruning) file subset, so
 -- tier is scan-dependent — the same (snapshot, field) can legitimately

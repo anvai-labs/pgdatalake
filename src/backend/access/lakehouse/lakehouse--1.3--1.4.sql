@@ -41,14 +41,14 @@ CREATE TABLE lakehouse.publication_claims (
     relid                oid NOT NULL,
     input_digest         bytea NOT NULL CHECK (octet_length(input_digest) = 32),
     verified_snapshot_id bigint
-);
+) USING heap;
 CREATE UNIQUE INDEX publication_open_target ON lakehouse.publication_claims
     (authority_id, table_uuid) WHERE verified_snapshot_id IS NULL;
 
 CREATE TABLE lakehouse.publication_members (
     seg_id       bigint PRIMARY KEY REFERENCES lakehouse.lakehouse_delta_segments,
     operation_id uuid NOT NULL REFERENCES lakehouse.publication_claims
-);
+) USING heap;
 CREATE INDEX publication_members_by_operation ON lakehouse.publication_members (operation_id, seg_id);
 REVOKE ALL ON lakehouse.publication_claims, lakehouse.publication_members FROM PUBLIC;
 

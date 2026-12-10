@@ -414,20 +414,20 @@ SELECT count(*) AS w_records_gone FROM lakehouse.managed_table_attachments
               0
 (1 row)
 
--- A temporary table takes no record: its namespace is gone with the session,
--- and a record would travel in every dump of the database.
+-- A temporary table takes no identity: it ends with its session, while the
+-- attach row and the rows staged for it would stay in the catalog, naming a
+-- relation that no longer exists.
 CREATE TEMP TABLE reattach_tmp (id int) USING lakehouse WITH (write_mode = 'staged');
 SELECT lakehouse.attach_table('reattach_tmp', 'ns.tmp', 'reattach_srv');
- attach_table 
---------------
- 
-(1 row)
-
+ERROR:  a temporary table cannot take a lakehouse identity
+DETAIL:  An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
+HINT:  Create the table as a regular table.
+CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 24 at RAISE
 SELECT count(*) AS tmp_attached FROM lakehouse.managed_tables
  WHERE relid = 'reattach_tmp'::regclass;
  tmp_attached 
 --------------
-            1
+            0
 (1 row)
 
 SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
@@ -437,23 +437,7 @@ SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
            0
 (1 row)
 
-ALTER TABLE reattach_tmp RENAME TO reattach_tmp2;
-SELECT count(*) AS tmp_records_after_rename FROM lakehouse.managed_table_attachments
- WHERE table_name LIKE 'reattach_tmp%';
- tmp_records_after_rename 
---------------------------
-                        0
-(1 row)
-
-INSERT INTO reattach_probe VALUES ('oid tmp', 'reattach_tmp2'::regclass::oid);
-DROP TABLE reattach_tmp2;
-SELECT count(*) AS tmp_attach_gone FROM lakehouse.managed_tables
- WHERE relid = (SELECT value::oid FROM reattach_probe WHERE name = 'oid tmp');
- tmp_attach_gone 
------------------
-               0
-(1 row)
-
+DROP TABLE reattach_tmp;
 -- A dropped schema takes the records that name it, with its tables or
 -- without: a record is a table's, and no table of that schema is left. A
 -- same-named record in another schema stays.
@@ -523,6 +507,25 @@ SELECT server_name = repeat('l', 63) AS catalog_name_kept, length(server_name) F
  t                 |     63
 (1 row)
 
+-- The function reads the catalog under its own search_path: a table named
+-- like the catalog's, ahead of pg_catalog in the caller's, hides nothing.
+CREATE TABLE pg_foreign_server (LIKE pg_catalog.pg_foreign_server);
+SET search_path = public, pg_catalog;
+SELECT lakehouse.attach_table('reattach_l', 'ns.shadow', repeat('l', 70));
+ attach_table 
+--------------
+ 
+(1 row)
+
+RESET search_path;
+SELECT count(*) AS attached_under_a_shadow FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_l'::regclass AND identity = 'ns.shadow';
+ attached_under_a_shadow 
+-------------------------
+                       1
+(1 row)
+
+DROP TABLE public.pg_foreign_server;
 DROP TABLE reattach_l CASCADE;
 DROP SERVER lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll;
 DROP TABLE reattach_s3.reattach_v, reattach_heap CASCADE;

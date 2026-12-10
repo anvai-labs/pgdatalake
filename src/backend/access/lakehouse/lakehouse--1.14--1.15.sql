@@ -5,7 +5,7 @@
 CREATE TABLE lakehouse.managed_read_anchors (
     binding_id uuid PRIMARY KEY REFERENCES lakehouse.managed_capture_bindings,
     snapshot_id bigint NOT NULL CHECK (snapshot_id > 0)
-);
+) USING heap;
 CREATE TRIGGER guard_managed_read_anchor
     BEFORE UPDATE OR DELETE ON lakehouse.managed_read_anchors
     FOR EACH ROW EXECUTE FUNCTION lakehouse.guard_publication_admission();

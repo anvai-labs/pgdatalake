@@ -199,21 +199,16 @@ DROP SCHEMA reattach_s8;
 SELECT count(*) AS w_records_gone FROM lakehouse.managed_table_attachments
  WHERE table_name = 'reattach_w';
 
--- A temporary table takes no record: its namespace is gone with the session,
--- and a record would travel in every dump of the database.
+-- A temporary table takes no identity: it ends with its session, while the
+-- attach row and the rows staged for it would stay in the catalog, naming a
+-- relation that no longer exists.
 CREATE TEMP TABLE reattach_tmp (id int) USING lakehouse WITH (write_mode = 'staged');
 SELECT lakehouse.attach_table('reattach_tmp', 'ns.tmp', 'reattach_srv');
 SELECT count(*) AS tmp_attached FROM lakehouse.managed_tables
  WHERE relid = 'reattach_tmp'::regclass;
 SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
  WHERE identity = 'ns.tmp';
-ALTER TABLE reattach_tmp RENAME TO reattach_tmp2;
-SELECT count(*) AS tmp_records_after_rename FROM lakehouse.managed_table_attachments
- WHERE table_name LIKE 'reattach_tmp%';
-INSERT INTO reattach_probe VALUES ('oid tmp', 'reattach_tmp2'::regclass::oid);
-DROP TABLE reattach_tmp2;
-SELECT count(*) AS tmp_attach_gone FROM lakehouse.managed_tables
- WHERE relid = (SELECT value::oid FROM reattach_probe WHERE name = 'oid tmp');
+DROP TABLE reattach_tmp;
 
 -- A dropped schema takes the records that name it, with its tables or
 -- without: a record is a table's, and no table of that schema is left. A
@@ -250,6 +245,15 @@ CREATE TABLE reattach_l (id int) USING lakehouse WITH (write_mode = 'staged');
 SELECT lakehouse.attach_table('reattach_l', 'ns.long', repeat('l', 70));
 SELECT server_name = repeat('l', 63) AS catalog_name_kept, length(server_name) FROM lakehouse.managed_table_attachments
  WHERE identity = 'ns.long';
+-- The function reads the catalog under its own search_path: a table named
+-- like the catalog's, ahead of pg_catalog in the caller's, hides nothing.
+CREATE TABLE pg_foreign_server (LIKE pg_catalog.pg_foreign_server);
+SET search_path = public, pg_catalog;
+SELECT lakehouse.attach_table('reattach_l', 'ns.shadow', repeat('l', 70));
+RESET search_path;
+SELECT count(*) AS attached_under_a_shadow FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_l'::regclass AND identity = 'ns.shadow';
+DROP TABLE public.pg_foreign_server;
 DROP TABLE reattach_l CASCADE;
 DROP SERVER lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll;
 

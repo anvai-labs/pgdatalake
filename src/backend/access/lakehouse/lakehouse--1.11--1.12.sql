@@ -8,7 +8,7 @@ CREATE TABLE lakehouse.publication_lookup_grants (
     mapping_id oid NOT NULL,
     expires_at timestamptz NOT NULL CHECK (isfinite(expires_at)),
     PRIMARY KEY (binding_id, worker_role)
-);
+) USING heap;
 REVOKE ALL ON lakehouse.publication_lookup_grants FROM PUBLIC;
 
 CREATE FUNCTION lakehouse.reconcile_managed_publication_lookup(op uuid, generation bigint)
