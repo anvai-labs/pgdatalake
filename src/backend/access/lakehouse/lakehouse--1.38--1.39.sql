@@ -10,13 +10,16 @@
 -- DDL hook (RENAME, SET SCHEMA, a renamed schema). A temporary table takes no
 -- record: its namespace is gone with the session, while a record would travel
 -- in every dump of the database and name a table no restore brings back.
+-- Heap whatever the session's default access method: an upgrade can run
+-- where default_table_access_method = lakehouse, and a managed table
+-- refuses this primary key (managed-v3-delete-guard-check pins it).
 CREATE TABLE lakehouse.managed_table_attachments (
     schema_name  text NOT NULL,
     table_name   text NOT NULL,
     identity     text NOT NULL,
     server_name  text,
     PRIMARY KEY (schema_name, table_name)
-);
+) USING heap;
 
 -- Every table attached before this version.
 INSERT INTO lakehouse.managed_table_attachments
