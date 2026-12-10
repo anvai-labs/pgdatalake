@@ -591,7 +591,9 @@ def evolved_delete_inventory(md, before, after, deleted):
                              (7, 30), (3, 30), (8, 30), (9, 40)}
     targets = {(physical[label][0], physical[label][1]) for label in deleted}
     assert len({spec for spec, _ in targets}) == 2
-    assert any(physical[label][2] > 0 for label in deleted), physical
+    # Swapping the two one-row vectors must change the visible result.
+    offsets = {physical[label][2] for label in deleted}
+    assert len(offsets) == 2 and min(offsets) > 0, physical
     delete_files = [(spec, f) for spec, f in child_files if f["content"] != 0]
     assert len(delete_files) == 2
     assert all(f["content"] == 1 and f["file_format"].upper() == "PUFFIN"
@@ -606,11 +608,11 @@ def check_evolved_deletes(db, table, rust_reader, binding, requests):
     # unambiguously so the fixture can compare each survivor to its source.
     scoped.trino(f"INSERT INTO {table} VALUES (7,30), (3,30), (8,30), (9,40)")
     before = scoped.catalog_identity(db)[2]["metadata"]["current-snapshot-id"]
-    scoped.trino(f"DELETE FROM {table} WHERE id IN (2,7)")
+    scoped.trino(f"DELETE FROM {table} WHERE id IN (2,8)")
     enrolled = scoped.catalog_identity(db)[2]
     md = enrolled["metadata"]
     after = md["current-snapshot-id"]
-    deleted = {(2, 20), (7, 30)}
+    deleted = {(2, 20), (8, 30)}
     physical, vectors = evolved_delete_inventory(md, before, after, deleted)
 
     def request_path(uri):
@@ -695,7 +697,7 @@ def check_partition_evolution(rust_reader, managed_anchor=False):
         stack.callback(sql, "postgres", f"DROP DATABASE {db}")
         scoped.trino(f"CREATE SCHEMA iceberg.{db}")
         stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
-        # Sorting the initial file gives id=2 a reproducible nonzero physical position.
+        # Sorting makes the two delete targets occupy distinct nonzero file positions.
         scoped.trino(f"CREATE TABLE {table}(id bigint, grp bigint) "
                      "WITH (format='PARQUET', format_version=2, sorted_by=ARRAY['id'])")
         stack.callback(scoped.trino, f"DROP TABLE {table}")

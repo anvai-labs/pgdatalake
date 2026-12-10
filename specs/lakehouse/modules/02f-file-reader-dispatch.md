@@ -78,7 +78,8 @@ drained all six rows. [Signed storage receipt](01-catalog-storage.md#s3-object-k
 removed a row from a spec 0 file and another from a spec 1 file. The Avro manifests kept
 the same six Parquet objects and named both targets in separate Puffin
 vector entries. The fixture reads the original Parquet rows with PyArrow
-to identify each row's file and zero-based position. Trino checks the
+to identify each row's file and zero-based position. The two target offsets
+differ so a swapped vector cannot produce the expected survivors. Trino checks the
 surviving values and file paths. The embedded Rust scan checks the
 complete bag of ten rows before deletion and eight afterward. The SQL
 predicate `grp BETWEEN 20 AND 30` retains two rows that project to `id=3`
@@ -87,7 +88,7 @@ under different specs. [Executable fixture](../../../src/test/lakehouse/fixtures
 | Published FDW scan, signed loopback | Filtered IDs in order | Parquet objects opened, pruning off → on | Object GETs, off → on |
 |---|---|---:|---:|
 | Before delete | 2, 3, 3, 4, 5, 6, 7, 8 | 6 → 5 | 23 → 20 |
-| After delete | 3, 3, 4, 5, 6, 8 | 6 → 5 | 30 → 27 |
+| After delete | 3, 3, 4, 5, 6, 7 | 6 → 5 | 30 → 27 |
 
 Both arms opened the referenced Puffin container at the delete pin. The
 saving came from skipping the `grp=40` data file. These fixture counts
