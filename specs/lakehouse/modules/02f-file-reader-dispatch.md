@@ -68,14 +68,15 @@ Parquet object survived. For `WHERE grp = 20 ORDER BY id`, both readers
 returned ID `[2]` at the old pin and `[2, 3]` at the upgraded pin. Trino then
 evolved the table to identity partition spec 1 and appended two files with
 `grp=value` directory components. Both existing Parquet objects retained spec 0. V3
-manifests tracked all four files at the evolved pin. Trino returned `[2, 3, 5]`. The scoped PostgreSQL reader returned SQLSTATE
-`42501` during object admission. Its canonical S3 key profile excludes the
-equals sign. This layout needs a separate [scoped storage qualification](01-catalog-storage.md#bounded-observation-for-enrolled-reads).
-The transient table was removed after comparing all three pins.
+manifests tracked all four files at the evolved pin. Trino returned
+`[2, 3, 5]`. The initial scoped PostgreSQL run stopped with SQLSTATE
+`42501` at the literal equals sign. After qualifying the descendant key
+grammar, PostgreSQL returned the same three IDs and the embedded Rust reader
+drained all six rows. [Signed storage receipt](01-catalog-storage.md#s3-object-keys-for-published-reads)
 
-**Next implementation gates.** Keep the normalized scan task in the kernel.
-Qualify mixed-generation pins across partition evolution and deletes with
-an independent Iceberg reader. A future v4 tree reader must handle legacy
+**Next implementation gates.** Combine partition evolution and applicable
+deletes in one pinned fixture. Compare exact surviving rows and original
+positions before qualifying the managed overlay at the same cut. A future v4 tree reader must handle legacy
 children, direct root data entries, file-specific partition specs and path
 resolution under the authorized root before it can hand any task to the
 existing Parquet reader. Add capability-specific fixtures for lineage,
