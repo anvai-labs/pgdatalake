@@ -80,6 +80,9 @@ extern void lakehouse_analyze_guc_init(void);
  * memo wraps the whole planning cycle.
  */
 extern void lakehouse_stats_provider_init(void);
+extern bool lakehouse_OptionsBindOrigin(const LakehouseOptions *opts);
+extern char *lakehouse_SelectorJson(const LakehouseOptions *opts,
+									const char *rte_selector);
 extern bool lakehouse_stats_dynamic(void);
 extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
 									 int64 *rows_out);

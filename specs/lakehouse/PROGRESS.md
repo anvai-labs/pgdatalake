@@ -12,8 +12,10 @@ tenth, a dense integer value at a hundredth, and its semi, anti and inner
 joins estimated at 100,000, 1 and 100,000 rows against 500 on the default
 estimates (the anti join returns 0 rows);
 planning makes no request under `recorded` and one fetch of 2 catalog and
-22 object requests per table per plan under `dynamic` for its twenty
-files; a self-join on a sparse key estimates 100,000 rows, the distinct
+22 object requests for its twenty files on a plan's first look, then 2
+and 0 while the catalog answers the same pointer (the backend's memo, in
+one backend: a commit makes the next look 2 and 23, then 2 and 0 again);
+a self-join on a sparse key estimates 100,000 rows, the distinct
 count capped at the values; a file committed
 after `ANALYZE` moves the estimate to 105,000 where the recording stays at
 100,000. [Module](modules/06d-planner-statistics-sources.md)

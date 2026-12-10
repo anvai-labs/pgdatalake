@@ -21,10 +21,15 @@
  * The statistics are a PLANNING INPUT ONLY (spec 19 §6.1 doctrine): they
  * change estimates, never rows.
  *
- * Cost and lifecycle: one scan session per table per planning cycle, opened
- * the way lakehouse_GetForeignRelSize's metadata mode opens one, copied into
- * a memory context that dies when planning ends, and freed at once. The
- * planner hook wraps the cycle so that a planning error cannot leak it.
+ * Cost and lifecycle: one statistics head per table per planning cycle,
+ * copied into a memory context that dies when planning ends and released at
+ * once. The head costs the catalog's configuration and load-table requests;
+ * metadata and the manifests are read only when the backend has no
+ * statistics for the pointer the catalog answers (module 06d: the core's
+ * per-backend memo, `lakehouse.stats_memo_tables` tables, first in first
+ * out, keyed by credential digests, table and selector; a commit moves the
+ * pointer, so a change is a miss by construction). The planner hook wraps
+ * the cycle so that a planning error cannot leak it.
  *
  * Failure contract: fail open. A table whose metadata cannot be read (origin
  * unreachable, object gone, no user mapping) plans exactly as it does under
@@ -83,6 +88,20 @@ typedef enum LakehouseStatsSource
 } LakehouseStatsSource;
 
 static int	lakehouse_stats_source = LAKEHOUSE_STATS_RECORDED;
+
+/* Keep in step with the core's DEFAULT_CAPACITY. */
+#define STATS_MEMO_DEFAULT_TABLES 64
+
+/* Tables whose statistics the backend's memo keeps; 0 keeps none. */
+extern int	lakehouse_stats_memo_tables;
+
+int			lakehouse_stats_memo_tables = STATS_MEMO_DEFAULT_TABLES;
+
+static void
+assign_stats_memo_tables(int value, void *extra)
+{
+	pg_datalake_stats_memo_capacity(value > 0 ? (uint32) value : 0);
+}
 
 /*
  * Wide integer arithmetic for bounds: Iceberg decimals reach 38 digits, which
@@ -827,6 +846,64 @@ stats_form_tuple(Oid relid, AttrNumber attnum, Form_pg_attribute attr,
  */
 
 /*
+ * The table's planner statistics through the core's statistics head: the
+ * two catalog requests, and the backend's memo when the catalog still
+ * answers the pointer the statistics were composed at. NULL, with a DEBUG1
+ * line, when the statistics would need an unsupported codec (an unfiltered
+ * estimate can need one the real scan prunes); an error otherwise, as a
+ * scan open reports one.
+ */
+static PgDatalakeStatsHead *
+stats_head_open(const LakehouseOptions *opts, const char *rte_selector)
+{
+	char		errbuf[1024];
+	PgDatalakeReadStatus status;
+	PgDatalakeStatsHead *head;
+	char	   *sel_json;
+
+	lakehouse_origin_stats_prepare();
+	sel_json = lakehouse_SelectorJson(opts, rte_selector);
+	errbuf[0] = '\0';
+	head = pg_datalake_stats_head_new(opts->endpoint,
+									  opts->warehouse,
+									  opts->token ? opts->token : "",
+									  opts->namespace,
+									  opts->table,
+									  opts->s3_endpoint,
+									  opts->s3_access_key,
+									  opts->s3_secret_key,
+									  sel_json,
+									  &status,
+									  errbuf,
+									  sizeof(errbuf));
+	if (head == NULL)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (status == ReadUnsupported)
+		{
+			ereport(DEBUG1,
+					(errmsg("lakehouse: statistics unavailable for unsupported Iceberg input: %s",
+							errbuf)));
+			return NULL;
+		}
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_EXCEPTION),
+				 errmsg("lakehouse: could not read the statistics of \"%s.%s\": %s",
+						opts->namespace, opts->table, errbuf)));
+	}
+	ereport(DEBUG1,
+			(errmsg("lakehouse: statistics of \"%s.%s\": %s (%lld rows, snapshot %lld, %s)",
+					opts->namespace, opts->table,
+					pg_datalake_stats_head_hit(head)
+					? "from the memo, no object read"
+					: "read from the origin",
+					(long long) pg_datalake_stats_head_rows(head),
+					(long long) pg_datalake_stats_head_snapshot(head),
+					pg_datalake_stats_head_location(head))));
+	return head;
+}
+
+/*
  * The statistics of one table at one snapshot, fetched at most once per
  * planning cycle. A table whose metadata cannot be read is remembered as
  * unavailable, so the cycle does not retry it.
@@ -837,7 +914,7 @@ lakehouse_stats_get(Oid relid, const char *selector)
 	LakehouseRelStats *volatile entry;
 	MemoryContext optcxt;
 	MemoryContext oldcxt;
-	ScanSession *volatile session = NULL;
+	PgDatalakeStatsHead *volatile head = NULL;
 	ListCell   *lc;
 
 	if (lakehouse_stats_ctx == NULL)
@@ -871,58 +948,65 @@ lakehouse_stats_get(Oid relid, const char *selector)
 
 		ExtractOptions(relid, GetUserId(), &opts);
 
-		session = lakehouse_TryOpenEstimateSession(&opts, selector);
-		if (session != NULL)
+		/*
+		 * A bound or scoped table is served from its own ledger; planning
+		 * makes no request for it.
+		 */
+		if (!lakehouse_OptionsBindOrigin(&opts))
 		{
-			Relation	rel;
-			TupleDesc	tupdesc;
-			uint64		field_count;
-
-			/* Copy what the cycle keeps, then release the session. */
-			CHECK_FOR_INTERRUPTS();
-			rel = table_open(relid, NoLock);
-			tupdesc = RelationGetDescr(rel);
-			MemoryContextSwitchTo(lakehouse_stats_ctx);
-			entry->rows = pg_datalake_scan_rows(session);
-			entry->snapshot_id = pg_datalake_scan_snapshot_id(session);
-			entry->natts = tupdesc->natts;
-			entry->attrs = (LakehouseAttrStats *)
-				palloc0(sizeof(LakehouseAttrStats) * Max(tupdesc->natts, 1));
-			field_count = pg_datalake_scan_field_count(session);
-			for (uint64 idx = 0; idx < field_count; idx++)
+			head = stats_head_open(&opts, selector);
+			if (head != NULL)
 			{
-				const char *name = pg_datalake_scan_field_name(session, idx);
-				int			a;
+				Relation	rel;
+				TupleDesc	tupdesc;
+				uint64		field_count;
 
-				if (name == NULL)
-					continue;
-				for (a = 0; a < tupdesc->natts; a++)
+				/* Copy what the cycle keeps, then release the head. */
+				CHECK_FOR_INTERRUPTS();
+				rel = table_open(relid, NoLock);
+				tupdesc = RelationGetDescr(rel);
+				MemoryContextSwitchTo(lakehouse_stats_ctx);
+				entry->rows = pg_datalake_stats_head_rows(head);
+				entry->snapshot_id = pg_datalake_stats_head_snapshot(head);
+				entry->natts = tupdesc->natts;
+				entry->attrs = (LakehouseAttrStats *)
+					palloc0(sizeof(LakehouseAttrStats) * Max(tupdesc->natts, 1));
+				field_count = pg_datalake_stats_head_field_count(head);
+				for (uint64 idx = 0; idx < field_count; idx++)
 				{
-					Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
+					const char *name = pg_datalake_stats_head_field_name(head, idx);
+					int			a;
 
-					if (!attr->attisdropped &&
-						namestrcmp(&attr->attname, name) == 0)
-						break;
+					if (name == NULL)
+						continue;
+					for (a = 0; a < tupdesc->natts; a++)
+					{
+						Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
+
+						if (!attr->attisdropped &&
+							namestrcmp(&attr->attname, name) == 0)
+							break;
+					}
+					if (a == tupdesc->natts)
+						continue;
+					if (!pg_datalake_stats_head_column_stats(head, idx,
+															 &entry->attrs[a].stat))
+						continue;
+					entry->attrs[a].matched = true;
 				}
-				if (a == tupdesc->natts)
-					continue;
-				if (!pg_datalake_scan_column_stats_v2(session, idx,
-													  &entry->attrs[a].stat))
-					continue;
-				entry->attrs[a].matched = true;
+				table_close(rel, NoLock);
+				pg_datalake_stats_head_free(head);
+				head = NULL;
+				entry->available = true;
 			}
-			table_close(rel, NoLock);
-			pg_datalake_scan_free(session);
-			session = NULL;
-			entry->available = true;
 		}
 	}
 	PG_CATCH();
 	{
 		int			sqlstate = geterrcode();
 
-		if (session != NULL)
-			pg_datalake_scan_free(session);
+		if (head != NULL)
+			pg_datalake_stats_head_free(head);
 		MemoryContextSwitchTo(lakehouse_stats_ctx);
 		if (sqlstate != ERRCODE_CONNECTION_EXCEPTION &&
 			sqlstate != ERRCODE_UNDEFINED_OBJECT)
@@ -1184,6 +1268,16 @@ lakehouse_stats_provider_init(void)
 							 stats_source_options,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
+
+	DefineCustomIntVariable("lakehouse.stats_memo_tables",
+							"Tables whose planner statistics this backend keeps.",
+							"A \"dynamic\" plan costs two catalog requests per table while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
+							&lakehouse_stats_memo_tables,
+							STATS_MEMO_DEFAULT_TABLES, 0, 65536,
+							PGC_USERSET, 0,
+							NULL, assign_stats_memo_tables, NULL);
+	/* The definition does not run the hook for the boot value. */
+	assign_stats_memo_tables(lakehouse_stats_memo_tables, NULL);
 
 	prev_stats_hook = get_relation_stats_hook;
 	get_relation_stats_hook = lakehouse_stats_hook;

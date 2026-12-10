@@ -1,0 +1,625 @@
+//! The per-backend memo of a table's planner statistics (module 06d):
+//! what a `dynamic` plan pays for.
+//!
+//! A plan needs the catalog's configuration and the table's load-table
+//! answer to know which snapshot it is planning: those two requests are the
+//! floor of every plan. Everything else the statistics take — metadata,
+//! the manifest list, the manifests — depends only on the
+//! `metadata-location` that answer names. So the statistics composed for
+//! one pointer are kept, keyed by the principal (catalog endpoint,
+//! warehouse and token; storage credentials, as digests, never the values),
+//! the table and the snapshot selector, and served again while the catalog
+//! answers the same pointer. A commit moves the pointer, so a change is a
+//! miss by construction.
+//!
+//! The pointer's path is the one name a writer may use again
+//! (`storage.rs`, `fetch_metadata`): a table dropped and recreated where
+//! metadata names are reused answers it for another table. So the entry
+//! also remembers the table's UUID, and is served only to the table the
+//! catalog's answer names, wherever the answer names it (it carries the
+//! metadata; a catalog that does not leaves the pointer to decide).
+//!
+//! The memo is bounded, first in first out; a capacity of zero keeps
+//! nothing, and every plan pays the full walk.
+//!
+//! What is served is what the scan session composes ([`crate::ffi::ScanSession`]):
+//! per schema field, the manifest metrics of the snapshot's planned data
+//! files ([`crate::stat_bounds`]).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
+
+use uuid::Uuid;
+
+use crate::catalog::metadata::Schema;
+use crate::reuse::scope;
+use crate::scan::ScanPlan;
+use crate::session::S3ClientOptions;
+use crate::stat_bounds::compose_column_stat;
+
+use crate::ffi::PgDatalakeColumnStats;
+
+/// Tables whose statistics one backend keeps unless configured otherwise.
+pub(crate) const DEFAULT_CAPACITY: usize = 64;
+
+/// A table's planner statistics at one catalog pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableStats {
+    /// The `metadata-location` the catalog answered when these were composed.
+    pub metadata_location: String,
+    /// The table the metadata at that pointer named. A table dropped and
+    /// recreated is another table, whatever pointer it answers.
+    pub table_uuid: Uuid,
+    pub snapshot_id: i64,
+    /// The data files' record count.
+    pub rows: i64,
+    /// Per schema field, in schema order: the field's name and its metrics.
+    pub fields: Vec<(String, PgDatalakeColumnStats)>,
+}
+
+/// Compose a table's statistics from a planned walk, as the scan session does.
+pub(crate) fn compose(
+    plan: &ScanPlan,
+    schema: &Schema,
+    metadata_location: String,
+    table_uuid: Uuid,
+) -> TableStats {
+    let files: Vec<&crate::manifest::DataFile> =
+        plan.tasks.iter().map(|t| &t.entry.data_file).collect();
+    let rows = plan.tasks.iter().fold(0i64, |sum, t| {
+        sum.saturating_add(t.entry.data_file.record_count)
+    });
+    let fields = schema
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), column_stats_c(f, rows, &files)))
+        .collect();
+    TableStats {
+        metadata_location,
+        table_uuid,
+        snapshot_id: plan.snapshot_id,
+        rows,
+        fields,
+    }
+}
+
+/// One field's metrics in the C representation, composed over `files`: what
+/// a scan session returns for the same planned data files. Both format
+/// through [`PgDatalakeColumnStats::from_stat`].
+pub(crate) fn column_stats_c(
+    field: &crate::catalog::metadata::Field,
+    record_count: i64,
+    files: &[&crate::manifest::DataFile],
+) -> PgDatalakeColumnStats {
+    PgDatalakeColumnStats::from_stat(
+        field,
+        compose_column_stat(files.iter().copied(), field.id, &field.r#type),
+        record_count,
+    )
+}
+
+/// The memo key of one table for one principal: the catalog (endpoint,
+/// warehouse, token), the storage credentials, the namespace levels, the
+/// table and the selector's JSON (empty for the current snapshot). Only the
+/// digest is kept.
+pub(crate) fn key(
+    endpoint: &str,
+    warehouse: &str,
+    token: &str,
+    s3: &S3ClientOptions,
+    namespace: &[&str],
+    table: &str,
+    selector_json: &str,
+) -> [u8; 32] {
+    scope::fingerprint(&[
+        endpoint,
+        warehouse,
+        token,
+        s3.endpoint.as_deref().unwrap_or(""),
+        s3.region.as_deref().unwrap_or(""),
+        s3.access_key_id.as_deref().unwrap_or(""),
+        s3.secret_access_key.as_deref().unwrap_or(""),
+        &namespace.join("\x1f"),
+        table,
+        selector_json,
+    ])
+}
+
+#[derive(Default)]
+struct Memo {
+    capacity: usize,
+    entries: HashMap<[u8; 32], TableStats>,
+    order: VecDeque<[u8; 32]>,
+}
+
+/// A lock is never unwrapped with a panic: nothing called across the FFI
+/// may unwind into C, and a poisoned lock only means another thread
+/// panicked while holding it — the map and its order stay usable.
+static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(|| {
+    Mutex::new(Memo {
+        capacity: DEFAULT_CAPACITY,
+        ..Default::default()
+    })
+});
+
+/// The statistics remembered for `key`, when they were composed at exactly
+/// this `pointer` and for this table. A `table_uuid` the catalog's answer
+/// names must be the one the metadata named then; an answer that names none
+/// leaves the pointer to decide.
+pub(crate) fn lookup(
+    key: &[u8; 32],
+    pointer: &str,
+    table_uuid: Option<Uuid>,
+) -> Option<TableStats> {
+    MEMO.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .get(key)
+        .filter(|stats| {
+            stats.metadata_location == pointer
+                && table_uuid.is_none_or(|uuid| uuid == stats.table_uuid)
+        })
+        .cloned()
+}
+
+/// Remember the statistics composed at `stats.metadata_location` for `key`,
+/// evicting the oldest entry first when the memo is full. A capacity of
+/// zero keeps nothing.
+pub(crate) fn remember(key: &[u8; 32], stats: TableStats) {
+    let mut memo = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if memo.capacity == 0 {
+        return;
+    }
+    if memo.entries.insert(*key, stats).is_none() {
+        memo.order.push_back(*key);
+    }
+    while memo.entries.len() > memo.capacity {
+        if let Some(oldest) = memo.order.pop_front() {
+            memo.entries.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+/// How many tables one backend keeps. Lowering it evicts the oldest first.
+pub(crate) fn set_capacity(capacity: usize) {
+    let mut memo = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.capacity = capacity;
+    while memo.entries.len() > memo.capacity {
+        if let Some(oldest) = memo.order.pop_front() {
+            memo.entries.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+/// A handle the C side reads a head's answer through; opaque in C, as a
+/// scan session is, and only ever held by pointer.
+pub struct PgDatalakeStatsHead {
+    /// The statistics came from the memo: no object was read.
+    pub hit: bool,
+    stats: TableStats,
+    names: Vec<std::ffi::CString>,
+    location: std::ffi::CString,
+}
+
+impl PgDatalakeStatsHead {
+    pub(crate) fn new(stats: TableStats, hit: bool) -> Self {
+        let names = stats
+            .fields
+            .iter()
+            .map(|(name, _)| std::ffi::CString::new(name.as_str()).unwrap_or_default())
+            .collect();
+        let location = std::ffi::CString::new(stats.metadata_location.as_str()).unwrap_or_default();
+        Self {
+            hit,
+            stats,
+            names,
+            location,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> &TableStats {
+        &self.stats
+    }
+
+    pub(crate) fn location(&self) -> &std::ffi::CString {
+        &self.location
+    }
+
+    pub(crate) fn name(&self, idx: usize) -> Option<&std::ffi::CStr> {
+        self.names.get(idx).map(std::ffi::CString::as_c_str)
+    }
+}
+
+/// How many tables' statistics are kept. The C side never asks: a plan
+/// learns a hit from its head.
+#[cfg(test)]
+pub(crate) fn len() -> usize {
+    MEMO.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .len()
+}
+
+/// Forget every table's statistics. No production caller: a backend's memo
+/// ends with the backend, and a capacity of zero empties it.
+#[cfg(test)]
+pub(crate) fn clear() {
+    let mut memo = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.entries.clear();
+    memo.order.clear();
+}
+
+/// The memo is process-wide: a test's capacity would race another test's
+/// remember, so every test that touches it holds this.
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reuse::test_origin::{
+        object_path, table_objects, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE, LIST,
+        MANIFEST, METADATA, METADATA_V2,
+    };
+
+    const UUID: Uuid = Uuid::from_u128(0x9c12_d441_03fe_11ed_8122_d358_e75d_12eb);
+
+    fn stats(pointer: &str, snapshot_id: i64) -> TableStats {
+        TableStats {
+            metadata_location: pointer.into(),
+            table_uuid: UUID,
+            snapshot_id,
+            rows: snapshot_id,
+            fields: Vec::new(),
+        }
+    }
+
+    fn memo(res: impl FnOnce(&mut Memo)) {
+        let mut guard = MEMO.lock().unwrap();
+        res(&mut guard);
+    }
+
+    /// Each test starts from a known capacity and nothing in the memo.
+    fn reset(capacity: usize) {
+        memo(|m| {
+            m.entries.clear();
+            m.order.clear();
+            m.capacity = capacity;
+        });
+    }
+
+    #[test]
+    fn serves_only_the_statistics_of_the_same_pointer() {
+        let _serial = test_serial();
+        reset(64);
+        let key = [1u8; 32];
+        remember(&key, stats("s3://b/metadata/v1.json", 42));
+        assert_eq!(
+            lookup(&key, "s3://b/metadata/v1.json", Some(UUID)),
+            Some(stats("s3://b/metadata/v1.json", 42))
+        );
+        assert_eq!(lookup(&key, "s3://b/metadata/v2.json", Some(UUID)), None);
+        assert_eq!(
+            lookup(&[2u8; 32], "s3://b/metadata/v1.json", Some(UUID)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_table_recreated_at_the_same_pointer_is_another_table() {
+        let _serial = test_serial();
+        reset(64);
+        let key = [12u8; 32];
+        let pointer = "s3://b/metadata/00000.metadata.json";
+        let (first, again) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        remember(
+            &key,
+            TableStats {
+                table_uuid: first,
+                ..stats(pointer, 1)
+            },
+        );
+        assert_eq!(
+            lookup(&key, pointer, Some(first)).map(|s| s.snapshot_id),
+            Some(1)
+        );
+        assert_eq!(
+            lookup(&key, pointer, Some(again)),
+            None,
+            "the pointer names another table now"
+        );
+        // An answer that names no table leaves the pointer to decide.
+        assert_eq!(lookup(&key, pointer, None).map(|s| s.snapshot_id), Some(1));
+    }
+
+    #[test]
+    fn evicts_the_oldest_table_first() {
+        let _serial = test_serial();
+        reset(2);
+        let (a, b, c) = ([3u8; 32], [4u8; 32], [5u8; 32]);
+        let p = "s3://b/metadata/v1.json";
+        remember(&a, stats(p, 1));
+        remember(&b, stats(p, 2));
+        remember(&c, stats(p, 3));
+        assert_eq!(len(), 2);
+        assert_eq!(lookup(&a, p, Some(UUID)), None);
+        assert_eq!(lookup(&b, p, Some(UUID)).map(|s| s.snapshot_id), Some(2));
+        assert_eq!(lookup(&c, p, Some(UUID)).map(|s| s.snapshot_id), Some(3));
+    }
+
+    #[test]
+    fn replacing_a_tables_statistics_keeps_its_place_in_line() {
+        let _serial = test_serial();
+        reset(2);
+        let (a, b) = ([6u8; 32], [7u8; 32]);
+        let (p1, p2) = ("s3://b/metadata/v1.json", "s3://b/metadata/v2.json");
+        remember(&a, stats(p1, 1));
+        remember(&b, stats(p1, 2));
+        // a's pointer moves: a is re-remembered, still the oldest in line
+        remember(&a, stats(p2, 3));
+        remember(&[8u8; 32], stats(p1, 4));
+        assert_eq!(
+            lookup(&a, p2, Some(UUID)).map(|s| s.snapshot_id),
+            None,
+            "a was evicted first"
+        );
+        assert_eq!(lookup(&b, p1, Some(UUID)).map(|s| s.snapshot_id), Some(2));
+    }
+
+    #[test]
+    fn a_capacity_of_zero_keeps_nothing() {
+        let _serial = test_serial();
+        reset(0);
+        let key = [9u8; 32];
+        remember(&key, stats("s3://b/metadata/v1.json", 1));
+        assert_eq!(lookup(&key, "s3://b/metadata/v1.json", Some(UUID)), None);
+        assert_eq!(len(), 0);
+        set_capacity(DEFAULT_CAPACITY);
+    }
+
+    #[test]
+    fn lowering_the_capacity_evicts_the_oldest_first() {
+        let _serial = test_serial();
+        reset(64);
+        let p = "s3://b/metadata/v1.json";
+        for i in 0..4u8 {
+            remember(&[10 + i; 32], stats(p, i64::from(i)));
+        }
+        set_capacity(2);
+        assert_eq!(len(), 2);
+        assert_eq!(lookup(&[10u8; 32], p, Some(UUID)), None);
+        assert_eq!(lookup(&[11u8; 32], p, Some(UUID)), None);
+        assert_eq!(
+            lookup(&[12u8; 32], p, Some(UUID)).map(|s| s.snapshot_id),
+            Some(2)
+        );
+        assert_eq!(
+            lookup(&[13u8; 32], p, Some(UUID)).map(|s| s.snapshot_id),
+            Some(3)
+        );
+        set_capacity(DEFAULT_CAPACITY);
+    }
+
+    #[test]
+    fn the_key_separates_principals_credentials_tables_and_selectors() {
+        let s3 = S3ClientOptions::default();
+        let base = key("http://c", "w", "t", &s3, &["a"], "ev", "");
+        assert_ne!(base, key("http://c", "w", "t2", &s3, &["a"], "ev", ""));
+        assert_ne!(
+            base,
+            key(
+                "http://c",
+                "w",
+                "t",
+                &s3,
+                &["a"],
+                "ev",
+                "{\"kind\":\"id\",\"value\":1}"
+            )
+        );
+        assert_ne!(base, key("http://c", "w", "t", &s3, &["a"], "ev2", ""));
+        assert_ne!(base, key("http://c", "w", "t", &s3, &["b"], "ev", ""));
+        let other = S3ClientOptions {
+            secret_access_key: Some("s".into()),
+            ..S3ClientOptions::default()
+        };
+        assert_ne!(base, key("http://c", "w", "t", &other, &["a"], "ev", ""));
+    }
+
+    /// A table whose unfiltered inventory holds a file the reader cannot
+    /// admit, as a mixed-format table's does: the head refuses it as the scan
+    /// open does — the inventory is validated before any manifest count is
+    /// consumed (module 02f) — and remembers nothing.
+    #[test]
+    fn an_inventory_the_reader_cannot_admit_leaves_no_statistics() {
+        let _serial = test_serial();
+        crate::storage::test_allow_local_stores();
+        memo(|m| {
+            m.entries.clear();
+            m.order.clear();
+            m.capacity = DEFAULT_CAPACITY;
+        });
+
+        // The reader admits Parquet data files: the fixture table's one
+        // data file becomes an ORC file, in its manifest and the list.
+        let mut objects = table_objects();
+        let mut entries =
+            crate::manifest::parse_manifest(&objects[&object_path(MANIFEST)]).unwrap();
+        entries[0].data_file.file_format = "orc".into();
+        let manifest = crate::snapshot_write::build_manifest_bytes_entries(&entries).unwrap();
+        let list = crate::manifest::parse_manifest_list(&objects[&object_path(LIST)]).unwrap();
+        let list: Vec<_> = list
+            .into_iter()
+            .map(|mut entry| {
+                if entry.manifest_path == MANIFEST {
+                    entry.manifest_length = manifest.len() as i64;
+                }
+                entry
+            })
+            .collect();
+        objects.insert(object_path(MANIFEST), manifest);
+        objects.insert(
+            object_path(LIST),
+            crate::snapshot_write::build_manifest_list_bytes(&list).unwrap(),
+        );
+
+        let origin = Origin::start(objects, METADATA);
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret");
+        let s3 = S3ClientOptions {
+            endpoint: Some(origin.endpoint.clone()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some(DEFAULT_KEY.into()),
+            secret_access_key: Some("secret".into()),
+            path_style: true,
+        };
+        let key = key(
+            &origin.endpoint,
+            DEFAULT_WAREHOUSE,
+            "",
+            &s3,
+            &["analytics"],
+            "events",
+            "",
+        );
+
+        let error = client
+            .stats_head(&["analytics"], "events", None, key)
+            .expect_err("an inventory the reader cannot admit gave statistics");
+        assert_eq!(
+            error.0,
+            crate::read_binding::PgDatalakeReadStatus::ReadUnsupported,
+            "{error:?}"
+        );
+        assert_eq!(len(), 0, "a refusal remembers nothing");
+    }
+
+    /// Against the mock origin: the first head reads metadata and the
+    /// manifests, for the table the metadata names; the second costs exactly
+    /// the two catalog requests; a moved pointer (another engine's commit) is
+    /// a miss that reads again.
+    #[test]
+    fn head_hits_on_an_unchanged_pointer_and_misses_on_a_commit() {
+        let _serial = test_serial();
+        crate::storage::test_allow_local_stores();
+        memo(|m| {
+            m.entries.clear();
+            m.order.clear();
+            m.capacity = DEFAULT_CAPACITY;
+        });
+        let origin = Origin::start(table_objects(), METADATA);
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret");
+        let s3 = S3ClientOptions {
+            endpoint: Some(origin.endpoint.clone()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some(DEFAULT_KEY.into()),
+            secret_access_key: Some("secret".into()),
+            path_style: true,
+        };
+        let key = key(
+            &origin.endpoint,
+            DEFAULT_WAREHOUSE,
+            "",
+            &s3,
+            &["analytics"],
+            "events",
+            "",
+        );
+
+        let mark = origin.mark();
+        let (first, hit) = client
+            .stats_head(&["analytics"], "events", None, key)
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(first.snapshot_id, 42);
+        assert_eq!(first.rows, 3);
+        assert_eq!(first.fields.len(), 1);
+        assert_eq!(first.fields[0].0, "id");
+        assert_eq!(first.fields[0].1.field_id, 1);
+        assert_eq!(first.fields[0].1.type_code, 2, "long");
+        // The fixture's manifest carries a record count and no column
+        // metrics: the composition leaves the field's counts and bounds
+        // empty, as it does for a scan session.
+        assert_eq!(first.fields[0].1.record_count, 3);
+        assert_eq!(first.fields[0].1.files, 1);
+        assert_eq!(first.fields[0].1.files_with_bounds, 0);
+        assert_eq!(first.fields[0].1.lower.kind, 0);
+        assert_eq!(first.metadata_location, METADATA);
+        // The table the metadata at the pointer named.
+        assert_eq!(first.table_uuid, UUID);
+        let walk = origin.since(mark);
+        assert!(
+            walk.iter().any(|served| served.path.contains("/metadata/")),
+            "the first head reads objects: {walk:?}"
+        );
+        // Kept for that table only: the same pointer is not another table's.
+        assert_eq!(lookup(&key, METADATA, Some(UUID)), Some(first.clone()));
+        assert_eq!(lookup(&key, METADATA, Some(Uuid::nil())), None);
+
+        let mark = origin.mark();
+        let (second, hit) = client
+            .stats_head(&["analytics"], "events", None, key)
+            .unwrap();
+        assert!(hit, "the pointer did not move");
+        assert_eq!(second, first);
+        let served = origin.since(mark);
+        assert_eq!(
+            served.len(),
+            2,
+            "configuration and load-table only: {served:?}"
+        );
+        assert!(
+            served.iter().all(|served| served.path.starts_with("/v1/")),
+            "no object read on a hit: {served:?}"
+        );
+        assert_eq!(
+            served
+                .iter()
+                .filter(|served| served.path.contains("/tables/events"))
+                .count(),
+            1,
+            "one load-table: {served:?}"
+        );
+        assert_eq!(
+            served
+                .iter()
+                .filter(|served| served.path.contains("/config"))
+                .count(),
+            1,
+            "one configuration: {served:?}"
+        );
+
+        // Another engine commits: the catalog answers another pointer.
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let (after, hit) = client
+            .stats_head(&["analytics"], "events", None, key)
+            .unwrap();
+        assert!(!hit, "a moved pointer is a miss");
+        assert_eq!(after.snapshot_id, 43);
+        assert_eq!(after.metadata_location, METADATA_V2);
+        assert_eq!(after.table_uuid, UUID, "the same table");
+
+        // And the memo now answers for the new pointer.
+        let mark = origin.mark();
+        let (again, hit) = client
+            .stats_head(&["analytics"], "events", None, key)
+            .unwrap();
+        assert!(hit);
+        assert_eq!(again, after);
+        assert_eq!(origin.since(mark).len(), 2);
+    }
+}

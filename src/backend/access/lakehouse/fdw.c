@@ -701,6 +701,35 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 	}
 }
 
+/*
+ * Does this table's definition bind it to a published base or scope its
+ * reads? Planning never contacts the origin of such an attachment.
+ */
+bool
+lakehouse_OptionsBindOrigin(const LakehouseOptions *opts)
+{
+	return opts->read_binding.expected_table_uuid != NULL ||
+		opts->read_binding.storage_root != NULL ||
+		opts->read_binding.catalog_prefix != NULL ||
+		opts->read_binding.s3_region != NULL;
+}
+
+/*
+ * Selector priority (slice 19): the query-level FOR ... AS OF pin wins
+ * over the table's snapshot_id option (a default), which falls back to
+ * the current snapshot (the empty string).
+ */
+char *
+lakehouse_SelectorJson(const LakehouseOptions *opts, const char *rte_selector)
+{
+	if (rte_selector != NULL && rte_selector[0] != '\0')
+		return lakehouse_BuildSelectorJson(rte_selector);
+	if (opts->snapshot_id != NULL)
+		return psprintf("{\"kind\":\"id\",\"value\":" INT64_FORMAT "}",
+						pg_strtoint64(opts->snapshot_id));
+	return pstrdup("");
+}
+
 static ScanSession *
 open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 				  bool (*read_interrupt) (void), bool optional_estimate)
@@ -711,10 +740,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 	PgDatalakeReadStatus status;
 	const PgDatalakeReadBinding *binding = NULL;
 
-	if (opts->read_binding.expected_table_uuid != NULL ||
-		opts->read_binding.storage_root != NULL ||
-		opts->read_binding.catalog_prefix != NULL ||
-		opts->read_binding.s3_region != NULL)
+	if (lakehouse_OptionsBindOrigin(opts))
 		binding = &opts->read_binding;
 
 	/* Planning never contacts the origin of a scoped attachment. */
@@ -722,18 +748,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 		return NULL;
 	lakehouse_origin_stats_prepare();
 
-	/*
-	 * Selector priority (slice 19): the query-level FOR ... AS OF pin wins
-	 * over the table's snapshot_id option (a default), which falls back to
-	 * the current snapshot.
-	 */
-	if (rte_selector != NULL && rte_selector[0] != '\0')
-		sel_json = lakehouse_BuildSelectorJson(rte_selector);
-	else if (opts->snapshot_id != NULL)
-		sel_json = psprintf("{\"kind\":\"id\",\"value\":" INT64_FORMAT "}",
-							pg_strtoint64(opts->snapshot_id));
-	else
-		sel_json = "";
+	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
 	errbuf[0] = '\0';
 	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,

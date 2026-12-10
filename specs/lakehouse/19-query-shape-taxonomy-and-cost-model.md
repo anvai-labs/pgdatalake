@@ -723,8 +723,9 @@ relsize slice grounds the cost model in Iceberg metadata:
   ([module 06d](modules/06d-planner-statistics-sources.md)): it plans with
   the calling user's own server options and user mapping, so no privilege
   is crossed, and the operator-only `plan_rows_mode = metadata` remains
-  the calibrated sizing knob; under `dynamic` planning makes origin
-  requests, five per table per plan until the memo lands.
+  the calibrated sizing knob; under `dynamic` planning makes two catalog
+  requests per table per plan, and reads metadata and the manifests once
+  per catalog pointer per backend ([module 06d](modules/06d-planner-statistics-sources.md)).
 - Local physical-cost tier (#111): complete samples publish the observed
   live cardinality. The page-equivalent estimate for an explicitly pinned,
   unscoped attachment includes independently rounded manifest data-file
