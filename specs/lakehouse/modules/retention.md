@@ -88,14 +88,15 @@ lock key.
 Acquire immediately after pin selection and before the first open after it.
 Selection can be preceded by two reads outside the hold: the observe step
 opens the metadata object and raises `0A000` if it is missing — that 404 is a
-failed observation, not a lost object, and maps to `ReadCatalogNotFound`, never
-to `LD001` — and, when the
+failed observation, not a lost object; today it is `ReadUnavailable`, and the
+first slice must keep it out of `LD001` — and, when the
 cut has a pending head, the pending-head proof
 (`pg_datalake_managed_read_prove_pending`) opens the pending head's manifest
 list. A proof that returns unknown does not raise: the candidate is skipped
 and the cut falls back to a compatible parent; if no parent is compatible,
-selection raises `55000` before any row. A proof that errors does raise
-`0A000` (`tableam.c`, `managed_read_status_error`). If the pending head is
+selection raises `55000` before any row. A proof that fails its ancestry
+check raises `55000` (`ReadChangedBinding` or `ReadPinUnavailable`); its
+manifest-read errors are caught and return unknown. If the pending head is
 the selected pin, its manifest list was already opened by the proof. The
 exposure is a refused cut, a fallback cut or a proof read outside the hold,
 never a wrong row. Protecting the proof read would mean locking the pending
@@ -162,8 +163,9 @@ new hold, and it may succeed.
 
 An unknown object state is `08000`. A permission failure must surface
 `42501`: today the scoped FDW planning path does, the unscoped FDW attachment
-raises `08000`, every task open raises `58030`, and the managed cut raises
-`0A000`, all of which the first slice must fix. A proof
+raises `08000`, the scan's task open raises `58030`, ANALYZE's raises `22000`,
+and the managed cut raises `0A000`, all of which the first slice must fix. A
+proof
 that fails from an outage, a timeout or a permission error is one of those
 two, never `LD001`; only the provider's own refusal of the precondition is a
 retention error. If an implementation writes a lease row for observability
@@ -230,9 +232,10 @@ A removal for table `T` runs as one unit:
    the enumerated ref state in the commit (`catalog/commit.rs`,
    `AssertTableUUID` and `AssertRefSnapshotId`). A table dropped and
    recreated under the same name between steps 2 and 5 fails that assertion
-   and the job stops. An unknown commit outcome is not success: the job looks
-   the operation up before step 6, and an outcome it cannot prove aborts the
-   removal with the objects untouched. A crash after the commit leaves
+   and the job stops. An unknown commit outcome is not success: the job
+   re-reads the table metadata to prove the removal committed before step 6,
+   and an outcome it cannot prove aborts the removal with the objects
+   untouched. A crash after the commit leaves
    unreferenced objects, which a later orphan pass reclaims; nothing is lost.
 6. Delete the marked objects second, holding every key until the deletions
    are done. A crash between 5 and 6 leaves orphans, never a listed snapshot
@@ -269,7 +272,7 @@ retained snapshot; a prefix-listing orphan pass also deletes objects that no
 snapshot references. An object created after the enumeration is referenced by
 no snapshot and is never enumerated, while an append that commits before
 step 2 is enumerated and retained, because its snapshot is not removed. What
-can is
+can race is
 a commit that references an object in the removal's set: an enumerated object
 referenced again, or an unreferenced object an orphan pass is about to
 delete.
@@ -290,16 +293,17 @@ serializes with it. The grace period protects new objects; the key protects
 old ones.
 
 A path that commits from the current ref — the bound publisher, the legacy
-staged publisher, the FDW direct writer and compaction — references only
-objects the current ref retains or objects it just wrote, so it takes no
+staged publisher, the FDW direct writer, and compaction when it exists —
+references only objects the current ref retains or objects it just wrote, so
+it takes no
 `publication_key` and is safe by that argument. The current-ref assertion is
 what makes it true: every current-ref path asserts `AssertRefSnapshotId` at
 commit — the bound publisher builds it in `catalog/commit.rs`, and the write
 sessions assert the parent in `session.rs` — and the bound publisher's
 prepare step also checks the writer pin against the loaded base
-(`session.rs`, `prepare_staged_append`). The criterion, not the path name, is
-what a new path must be checked against. None of the key-taking paths exists
-in the tree today; the obligation binds them when they land.
+(`catalog/commit.rs`, `prepare_staged_append`). The criterion, not the path
+name, is what a new path must be checked against. None of the key-taking
+paths exists in the tree today; the obligation binds them when they land.
 
 A maintenance role needs no grant on any lakehouse object: the hold is a
 lock, not a row.
@@ -328,13 +332,13 @@ open. A current-ref pin is refused by policy with no hold, so it proves
 nothing. The removal must refuse that snapshot and leave its objects in
 place. The removal job is needed to run it.
 
-**Unqualified.** Fill a `WITH HOLD` cursor, let its transaction commit, then
-expire its pin and fetch to the end. Rows come from the tuplestore, no object
-is opened, and no error is raised. The mechanism is sound —
-`PersistHoldablePortal` fills the tuplestore before the transaction releases
-its locks — but no test in the tree covers a `WITH HOLD` cursor over a managed
-cut. This case is the test to add when the hold lands; it is not evidence
-today.
+**Blocked, and unqualified today.** Fill a `WITH HOLD` cursor, let its
+transaction commit, then expire its pin and fetch to the end. Rows come from
+the tuplestore, no object is opened, and no error is raised. The mechanism
+is sound — `PersistHoldablePortal` fills the tuplestore before the
+transaction releases its locks — but no test in the tree covers a `WITH
+HOLD` cursor over a managed cut. This case is the test to add when the hold
+lands; it is not evidence today.
 
 **Blocked.** Start a key-taking path — `add_files`, migrate or restore —
 that holds `publication_key` and is about to reference an object a removal
@@ -367,6 +371,6 @@ an object without a proof and `LD001` when the provider refuses the
 precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
-The lock, outage and denied-read cases are red today; the removal and
-profile cases are blocked. No lock is taken and the two codes are
-unregistered.
+The lock, delete-without-key, outage and denied-read cases are red today;
+the removal, `WITH HOLD` and profile cases are blocked. No lock is taken and
+the two codes are unregistered.

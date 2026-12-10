@@ -943,7 +943,7 @@ and a bound cut is always admitted outside parallel mode. The parallel-aware
 CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
 where the identity lookup answers from the statement being started.
 Receipt:
-`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object lease of [retention](retention.md) still needs implementation and qualification; a portal that outlives its transaction reads the tuplestore and opens no object. Separate telemetry for compatibility refusal, origin timeout and oversized proof is unchanged by this slice.
+`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object hold of [retention](retention.md) still needs implementation and qualification; a portal that outlives its transaction reads the tuplestore and opens no object. Separate telemetry for compatibility refusal, origin timeout and oversized proof is unchanged by this slice.
 
 Use a v2 Lakekeeper table with parent pin `P` containing `[10]`. Hold one
 PostgreSQL snapshot before both source commits and another between them.
