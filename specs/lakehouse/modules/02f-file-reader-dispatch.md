@@ -61,6 +61,18 @@ Report metadata fetches, bytes and decode time separately from fact-file I/O
 when qualifying a new implementation. Compare cold and warm reads at the
 same pin, including a broad predicate where pruning saves nothing.
 
+**Real upgrade control (Trino 484, stock PG19).** Trino created a v2 Parquet
+table, appended rows, upgraded it to v3 and appended again under partition
+spec 0. The upgraded snapshot used both v2 and v3 data manifests. The original
+Parquet object survived. For `WHERE grp = 20 ORDER BY id`, both readers
+returned ID `[2]` at the old pin and `[2, 3]` at the upgraded pin. Trino then
+evolved the table to identity partition spec 1 and appended two files with
+`grp=value` directory components. The original files remained under spec 0.
+Trino returned `[2, 3, 5]`. The scoped PostgreSQL reader returned SQLSTATE
+`42501` during object admission. Its canonical S3 key profile excludes the
+equals sign. This layout needs a separate [scoped storage qualification](01-catalog-storage.md#bounded-observation-for-enrolled-reads).
+The transient table was removed after comparing all three pins.
+
 **Next implementation gates.** Keep the normalized scan task in the kernel.
 Qualify mixed-generation pins across partition evolution and deletes with
 an independent Iceberg reader. A future v4 tree reader must handle legacy
