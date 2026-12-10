@@ -222,6 +222,13 @@ the amendment where it changes one.
     round 2: the earlier wording claimed a hash-ordered commit "cannot pass
     by the luck of one OID draw", which overstated the same-bucket case.)*
 
+15. **Above `lakehouse.direct_stage_max_size` the rows stream into the
+    writer** (module 05c): one file per subtransaction run, discarded by
+    subtransaction id on abort, so F2's pruning stays exact and memory is
+    bounded by `lakehouse.target_file_size` to within a small constant
+    instead of the row count. Below the threshold everything above is
+    unchanged.
+
 ## 8. Follow-ups
 
 - ~~Compare column types at the first staged row against the Iceberg table's
@@ -236,13 +243,13 @@ the amendment where it changes one.
 - ~~`lakehouse.commit_retries` and `AssertCurrentSchemaId` on appends: writer
   changes that both faces take together.~~ *(Landed 2026-12-09: §7 items 6
   and 7.)*
-- Rows are held in the transaction's memory until pre-commit, as on the
+- ~~Rows are held in the transaction's memory until pre-commit, as on the
   managed cow path; a bounded-memory COPY needs the writer to accept a
-  subtransaction-aware discard. *(Designed 2026-12-09:
-  [module 05c](05c-fdw-bounded-staging.md) — staged below a threshold,
-  streamed into the writer above it, with files that never mix
-  subtransactions and a discard from a subtransaction id; a proposal, not
-  implemented: this bullet's contract holds until it lands.)*
+  subtransaction-aware discard.~~ *(Designed and landed 2026-12-09:
+  [module 05c](05c-fdw-bounded-staging.md) — staged below
+  `lakehouse.direct_stage_max_size` (256 MB by default), streamed into the
+  writer above it, with files that never mix subtransactions and a discard
+  from a subtransaction id; the managed cow path keeps its shape.)*
 
 ## 9. Superseded
 

@@ -62,6 +62,39 @@ SHOW lakehouse.commit_retries;
  3
 (1 row)
 
+-- the memory a direct append stages before streaming rows into the writer
+-- (module 05c); 0 streams from the first row
+SHOW lakehouse.direct_stage_max_size;
+ lakehouse.direct_stage_max_size 
+---------------------------------
+ 256MB
+(1 row)
+
+SET lakehouse.direct_stage_max_size = '1MB';
+SHOW lakehouse.direct_stage_max_size;
+ lakehouse.direct_stage_max_size 
+---------------------------------
+ 1MB
+(1 row)
+
+SET lakehouse.direct_stage_max_size = 0;
+SHOW lakehouse.direct_stage_max_size;
+ lakehouse.direct_stage_max_size 
+---------------------------------
+ 0
+(1 row)
+
+SET lakehouse.direct_stage_max_size = -1;
+ERROR:  -1 kB is outside the valid range for parameter "lakehouse.direct_stage_max_size" (0 kB .. 1048576 kB)
+SET lakehouse.direct_stage_max_size = '2GB';
+ERROR:  2097152 kB is outside the valid range for parameter "lakehouse.direct_stage_max_size" (0 kB .. 1048576 kB)
+RESET lakehouse.direct_stage_max_size;
+SHOW lakehouse.direct_stage_max_size;
+ lakehouse.direct_stage_max_size 
+---------------------------------
+ 256MB
+(1 row)
+
 -- session set/reset round-trip
 SET lakehouse.write_mode = 'staged';
 SHOW lakehouse.write_mode;

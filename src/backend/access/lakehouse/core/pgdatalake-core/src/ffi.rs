@@ -1860,6 +1860,16 @@ pub struct WriteSession {
     /// keys; this covers the data files).
     key_prefix: String,
     flushed: Vec<crate::snapshot_write::NewDataFile>,
+    /// The subtransaction id of the rows in each flushed file, parallel to
+    /// `flushed` (module 05c); 0 for files written through the plain push,
+    /// which never carries ids and is never discarded.
+    flushed_subids: Vec<u32>,
+    /// The subtransaction id of the rows currently in the buffer (0 = none
+    /// or untracked); a file never mixes ids.
+    buffer_subid: u32,
+    /// JSON bytes of the rows currently in the buffer — the measured
+    /// rollover of the id-carrying push (the plain push keeps its estimate).
+    buffered_json_bytes: i64,
     file_seq: usize,
     staged_rows: usize,
     /// P1 rollover threshold in bytes (0 = no rollover: single file per
@@ -2067,6 +2077,9 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         io,
         key_prefix,
         flushed: Vec::new(),
+        flushed_subids: Vec::new(),
+        buffer_subid: 0,
+        buffered_json_bytes: 0,
         file_seq: 0,
         staged_rows: 0,
         target_file_size_bytes: 0,
@@ -2077,6 +2090,23 @@ pub unsafe extern "C" fn pg_datalake_write_new(
         ledger_id: None,
     });
     Box::into_raw(ws)
+}
+
+/// Parse a row's JSON into the session's cells (`Ok(None)` for the empty
+/// string, which pushes nothing). The error text is ready for `err_buf`.
+fn parse_row_for(
+    ws: &WriteSession,
+    row_json: *const c_char,
+) -> Result<Option<Vec<crate::parquet::CellValue>>, String> {
+    let row = unsafe { std::ffi::CStr::from_ptr(row_json) }.to_string_lossy();
+    let parsed: serde_json::Value = match serde_json::from_str(&row) {
+        Ok(v) => v,
+        Err(e) => return Err(format!("write push: bad row json: {e}")),
+    };
+    match crate::writer::parse_row_json(&ws.columns, &parsed) {
+        Ok(c) => Ok(Some(c)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Push one row. Returns false + err message on arity/type mismatch.
@@ -2094,18 +2124,11 @@ pub unsafe extern "C" fn pg_datalake_write_push(
         unsafe { set_err(err_buf, err_len, "write push: NULL session") };
         return false;
     };
-    let row = unsafe { std::ffi::CStr::from_ptr(row_json) }.to_string_lossy();
-    let parsed: serde_json::Value = match serde_json::from_str(&row) {
-        Ok(v) => v,
+    let cells = match parse_row_for(ws, row_json) {
+        Ok(Some(c)) => c,
+        Ok(None) => return true,
         Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("write push: bad row json: {e}")) };
-            return false;
-        }
-    };
-    let cells = match crate::writer::parse_row_json(&ws.columns, &parsed) {
-        Ok(c) => c,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &e.to_string()) };
+            unsafe { set_err(err_buf, err_len, &e) };
             return false;
         }
     };
@@ -2135,6 +2158,161 @@ pub unsafe extern "C" fn pg_datalake_write_push(
             let m = panic_message(&panic);
             unsafe { set_err(err_buf, err_len, &format!("write push: {m}")) };
             false
+        }
+    }
+}
+
+/// Push one row tagged with the subtransaction id that staged it (module
+/// 05c, the FDW band's streamed mode). The buffer never mixes ids: a row
+/// whose id differs flushes the buffer first, so every file belongs to one
+/// subtransaction and can be discarded by id. In this mode the rollover is
+/// by MEASURED bytes — the buffered rows' JSON lengths — and flushes BEFORE
+/// accepting a row that would carry the sum past the target (an empty
+/// buffer always takes the row), so a file's JSON bytes are at most the
+/// target, except a single row larger than the target, which has a file of
+/// its own. Returns false + err message like the plain push.
+///
+/// # Safety
+/// `ws` must be a live handle; `row_json` a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_push_sub(
+    ws: *mut WriteSession,
+    row_json: *const c_char,
+    subid: u32,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    let Some(ws) = (unsafe { ws.as_mut() }) else {
+        unsafe { set_err(err_buf, err_len, "write push: NULL session") };
+        return false;
+    };
+    let cells = match parse_row_for(ws, row_json) {
+        Ok(Some(c)) => c,
+        Ok(None) => return true,
+        Err(e) => {
+            unsafe { set_err(err_buf, err_len, &e) };
+            return false;
+        }
+    };
+    let row_bytes = unsafe { std::ffi::CStr::from_ptr(row_json) }
+        .to_bytes()
+        .len() as i64;
+    // a file never mixes subtransactions
+    if ws.buffer_subid != 0 && ws.buffer_subid != subid {
+        if let Err(e) = flush_writer_buffer(ws) {
+            unsafe {
+                set_err(
+                    err_buf,
+                    err_len,
+                    &format!("write push: subtransaction rollover: {e}"),
+                );
+            }
+            return false;
+        }
+    }
+    ws.buffer_subid = subid;
+    // measured rollover: flush before the row that would cross the target
+    if ws.target_file_size_bytes > 0
+        && ws.writer.num_rows() > 0
+        && ws.buffered_json_bytes + row_bytes > ws.target_file_size_bytes
+    {
+        if let Err(e) = flush_writer_buffer(ws) {
+            unsafe {
+                set_err(
+                    err_buf,
+                    err_len,
+                    &format!("write push: measured rollover: {e}"),
+                );
+            }
+            return false;
+        }
+    }
+    // 13-review #8: consistent panic boundary — a Rust-side panic must
+    // surface as a loud error, never unwind into C.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws.writer.push(&cells))) {
+        Ok(Ok(())) => {
+            ws.staged_rows += 1;
+            ws.buffered_json_bytes += row_bytes;
+            true
+        }
+        Ok(Err(e)) => {
+            unsafe { set_err(err_buf, err_len, &e.to_string()) };
+            false
+        }
+        Err(panic) => {
+            let m = panic_message(&panic);
+            unsafe { set_err(err_buf, err_len, &format!("write push: {m}")) };
+            false
+        }
+    }
+}
+
+/// Discard every row staged for subtransactions with id `>= from_subid`
+/// (module 05c): their flushed files leave the session — the uploaded
+/// objects stay under the table location as orphans, never referenced by a
+/// snapshot — and the buffer is dropped when it belongs to one of them.
+/// Files written through the plain push (id 0) are never discarded.
+/// Returns the number of rows discarded, or -1 + err.
+///
+/// # Safety
+/// `ws` must be NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_discard_from(
+    ws: *mut WriteSession,
+    from_subid: u32,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i64 {
+    let Some(ws) = (unsafe { ws.as_mut() }) else {
+        unsafe { set_err(err_buf, err_len, "write discard: NULL session") };
+        return -1;
+    };
+    let mut discarded = 0i64;
+    let mut kept = Vec::new();
+    let mut kept_ids = Vec::new();
+    for (file, id) in ws
+        .flushed
+        .drain(..)
+        .zip(std::mem::take(&mut ws.flushed_subids))
+    {
+        if id >= from_subid {
+            discarded += file.record_count;
+        } else {
+            kept.push(file);
+            kept_ids.push(id);
+        }
+    }
+    ws.flushed = kept;
+    ws.flushed_subids = kept_ids;
+    if ws.buffer_subid != 0 && ws.buffer_subid >= from_subid {
+        discarded += ws.writer.num_rows() as i64;
+        match crate::writer::BatchWriter::new(ws.columns.clone()) {
+            Ok(fresh) => ws.writer = fresh,
+            Err(e) => {
+                unsafe { set_err(err_buf, err_len, &format!("write discard: {e}")) };
+                return -1;
+            }
+        }
+        ws.buffer_subid = 0;
+        ws.buffered_json_bytes = 0;
+        ws.staged_rows = 0;
+    }
+    discarded
+}
+
+/// Rows the session would commit right now: the records of its flushed
+/// files plus the rows in its buffer (0 for a NULL session). The C side
+/// commits only when this is above zero — the writer refuses an empty
+/// commit — and refuses PREPARE while it is.
+///
+/// # Safety
+/// `ws` must be NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_pending_rows(ws: *const WriteSession) -> i64 {
+    match unsafe { ws.as_ref() } {
+        None => 0,
+        Some(ws) => {
+            ws.flushed.iter().map(|f| f.record_count).sum::<i64>() + ws.writer.num_rows() as i64
         }
     }
 }
@@ -3130,7 +3308,9 @@ fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
         }
     }
     ws.flushed.push(file);
+    ws.flushed_subids.push(ws.buffer_subid);
     ws.staged_rows = 0;
+    ws.buffered_json_bytes = 0;
     Ok(())
 }
 
@@ -4439,6 +4619,194 @@ mod tests {
     /// captures the commitTable body: requirements pin the base, updates
     /// carry the `AddSnapshot` + `SetSnapshotRef`) -> the captured snapshot is
     /// merged into the on-disk metadata -> `pg_datalake_scan_new` reads OUR
+    /// A write session over a `file://` store behind a mock catalog that
+    /// answers the open (config, loadTable) and nothing else: the session
+    /// tests below push, roll and discard without committing.
+    fn open_session_for_session_tests(
+        dir: &std::path::Path,
+        fields_json: &str,
+        schema_json: &str,
+    ) -> *mut WriteSession {
+        crate::storage::test_allow_local_stores();
+        std::fs::create_dir_all(dir.join("table").join("metadata")).unwrap();
+        std::fs::create_dir_all(dir.join("table").join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("metadata")).unwrap();
+        let metadata_json = format!(
+            r#"{{"format-version": 2,
+                "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
+                "location": "file://{}/table",
+                "last-sequence-number": 0,
+                "schemas": [{{"type": "struct", "schema-id": 0, "fields": [{fields_json}]}}],
+                "current-schema-id": 0}}"#,
+            dir.display()
+        );
+        let md_path = dir.join("metadata").join("00000-x.metadata.json");
+        std::fs::write(&md_path, &metadata_json).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let md_path_srv = md_path.clone();
+        std::thread::spawn(move || {
+            // config, then loadTable
+            for _ in 0..2 {
+                let Some(req) = server.recv().ok() else {
+                    break;
+                };
+                let url = req.url().to_string();
+                let body = if url.contains("/v1/config") {
+                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
+                } else {
+                    format!(
+                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
+                        md_path_srv.display()
+                    )
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        let endpoint = CString::new(format!("http://{addr}")).unwrap();
+        let warehouse = CString::new("smoke").unwrap();
+        let namespace = CString::new("analytics").unwrap();
+        let table = CString::new("events").unwrap();
+        let schema_json = CString::new(schema_json).unwrap();
+        let mut err = [0 as c_char; 1024];
+        let ws = unsafe {
+            pg_datalake_write_new(
+                endpoint.as_ptr(),
+                warehouse.as_ptr(),
+                std::ptr::null(),
+                namespace.as_ptr(),
+                table.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                schema_json.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!ws.is_null(), "open: {}", {
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        ws
+    }
+
+    fn session_test_err(err: &[c_char]) -> String {
+        unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Module 05c: the id-carrying push flushes at every subtransaction-id
+    /// change (a file never mixes ids), tags each file with its id, and the
+    /// discard drops the files and the buffer of every id `>= from`, leaving
+    /// the others; the pending count follows.
+    #[test]
+    fn ffi_write_push_sub_flushes_at_id_change_and_discards_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_session_for_session_tests(
+            dir.path(),
+            r#"{"id": 1, "name": "id", "required": false, "type": "long"},
+               {"id": 2, "name": "label", "required": false, "type": "string"}"#,
+            r#"[{"name": "id", "type": "long"}, {"name": "label", "type": "string"}]"#,
+        );
+        let mut err = [0 as c_char; 1024];
+        // a target no test row reaches: only id changes flush
+        assert!(unsafe {
+            pg_datalake_write_set_target_file_size(ws, 1 << 20, err.as_mut_ptr(), err.len())
+        });
+        let mut push = |subid: u32, label: &str| {
+            let row = CString::new(format!(r#"[{subid},"{label}"]"#)).unwrap();
+            assert!(
+                unsafe {
+                    pg_datalake_write_push_sub(ws, row.as_ptr(), subid, err.as_mut_ptr(), err.len())
+                },
+                "{}",
+                session_test_err(&err)
+            );
+        };
+        push(1, "top-a");
+        push(2, "savepoint");
+        push(1, "top-b");
+        assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 3);
+        // every id change flushed: a file for top-a (id 1), a file for the
+        // savepoint's row (id 2); the buffer holds top-b under id 1
+        assert_eq!(session(ws).flushed.len(), 2);
+        assert_eq!(session(ws).flushed_subids[0], 1);
+        assert_eq!(session(ws).flushed_subids[1], 2);
+        assert_eq!(session(ws).buffer_subid, 1);
+        assert_eq!(session(ws).writer.num_rows(), 1);
+
+        // aborting the savepoint (id 2): its file goes, the rest stays
+        assert_eq!(
+            unsafe { pg_datalake_write_discard_from(ws, 2, err.as_mut_ptr(), err.len()) },
+            1
+        );
+        assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 2);
+        assert_eq!(session(ws).flushed.len(), 1);
+        assert_eq!(session(ws).buffer_subid, 1);
+
+        // a whole-top-level discard (id 1) empties the session
+        assert_eq!(
+            unsafe { pg_datalake_write_discard_from(ws, 1, err.as_mut_ptr(), err.len()) },
+            2
+        );
+        assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 0);
+        assert!(session(ws).flushed.is_empty());
+        assert_eq!(session(ws).buffer_subid, 0);
+        assert_eq!(
+            unsafe { pg_datalake_write_pending_rows(std::ptr::null()) },
+            0
+        );
+        unsafe { pg_datalake_write_free(ws) };
+    }
+
+    /// Module 05c: the id-carrying push rolls by MEASURED JSON bytes and
+    /// flushes BEFORE the row that would carry the sum past the target, so
+    /// 150-byte rows against a 200-byte target make one-row files — where
+    /// the plain push's estimate (64 bytes a row) would put three rows in
+    /// each.
+    #[test]
+    fn ffi_write_push_sub_rolls_by_measured_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_session_for_session_tests(
+            dir.path(),
+            r#"{"id": 1, "name": "id", "required": false, "type": "long"},
+               {"id": 2, "name": "label", "required": false, "type": "string"}"#,
+            r#"[{"name": "id", "type": "long"}, {"name": "label", "type": "string"}]"#,
+        );
+        let mut err = [0 as c_char; 1024];
+        assert!(unsafe {
+            pg_datalake_write_set_target_file_size(ws, 200, err.as_mut_ptr(), err.len())
+        });
+        let row = |i: i64| CString::new(format!("[{i},\"{}\"]", "a".repeat(145))).unwrap();
+        assert!(
+            row(1).as_bytes().len() > 100,
+            "two rows must exceed the 200-byte target"
+        );
+        assert!(row(1).as_bytes().len() < 200, "one row must fit the target");
+        for i in 1..=5 {
+            let r = row(i);
+            assert!(unsafe {
+                pg_datalake_write_push_sub(ws, r.as_ptr(), 1, err.as_mut_ptr(), err.len())
+            });
+        }
+        // four one-row files, the fifth row in the buffer
+        assert_eq!(session(ws).flushed.len(), 4);
+        for file in &session(ws).flushed {
+            assert_eq!(file.record_count, 1);
+        }
+        assert_eq!(session(ws).writer.num_rows(), 1);
+        assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 5);
+        unsafe { pg_datalake_write_free(ws) };
+    }
+
+    /// The session behind a live pointer, for the tests' field checks.
+    fn session<'a>(ws: *mut WriteSession) -> &'a WriteSession {
+        unsafe { &*ws }
+    }
+
     /// OWN written rows back. Write->commit->read, full circle, no
     /// external engine.
     #[test]

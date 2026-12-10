@@ -37,6 +37,10 @@ default 64MB, in `pg_tmp`), deleted at commit/abort.
 ```
 PRE-COMMIT (at CommitTransaction):
   1. flush staged batches → Parquet data files / DV blobs in <location>/data
+     *(amended 2026-12-09: a direct append stages at most
+     `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
+     the rest into the writer, one file per subtransaction run, discarding by
+     subtransaction id on abort — module 05c)*
   2. build Iceberg commit: AppendFiles / OverwriteFiles / (Eq)DeleteFiles
      + requirements [AssertRefSnapshotId(main, base_snapshot)]
   3. commitTable via catalog, retry ≤ lakehouse.commit_retries w/ backoff

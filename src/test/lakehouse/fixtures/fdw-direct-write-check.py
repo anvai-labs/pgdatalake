@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Thread
 from uuid import uuid4
 
@@ -207,6 +207,48 @@ def data_files(origin, location):
     prefix = "/" + location.split("://", 1)[1] + "/data/"
     return [(path, rows_of(origin["objects"][path]))
             for path, _ in origin["puts"] if path.startswith(prefix)]
+
+
+def avro_records(data):
+    """The records of one Avro document held in memory (manifest or list)."""
+    from avro.datafile import DataFileReader
+    from avro.io import DatumReader
+
+    with NamedTemporaryFile(suffix=".avro") as f:
+        f.write(data)
+        f.flush()
+        with open(f.name, "rb") as fo:
+            with DataFileReader(fo, DatumReader()) as reader:
+                return list(reader)
+
+
+def referenced_data_files(origin, table):
+    """The data files (object-store paths) the table's current snapshot's
+    manifests reference."""
+    md = json.loads(origin["state"][table]["metadata"])
+    if md["current-snapshot-id"] is None:
+        return set()
+    snap = next(s for s in md["snapshots"]
+                if s["snapshot-id"] == md["current-snapshot-id"])
+    listing = avro_records(origin["objects"]["/" + snap["manifest-list"].split("://", 1)[1]])
+    files = set()
+    for entry in listing:
+        manifest = origin["objects"]["/" + entry["manifest_path"].split("://", 1)[1]]
+        for rec in avro_records(manifest):
+            files.add("/" + rec["data_file"]["file_path"].split("://", 1)[1])
+    return files
+
+
+def uploaded_data_files(origin, location):
+    return {"/" + path.lstrip("/") for path, _ in origin["puts"]
+            if path.startswith("/" + location.split("://", 1)[1] + "/data/")}
+
+
+def context_bytes(db, name):
+    """total_bytes of one backend memory context in a fresh session (0 if absent)."""
+    got = sql(db, "SELECT coalesce((SELECT total_bytes FROM pg_backend_memory_contexts "
+                  f"WHERE name = '{name}'), 0)")
+    return int(got)
 
 
 def current_snapshot(origin, table):
@@ -644,6 +686,164 @@ def f11_canary(c):
              metadata_objects=len([1 for p, _ in c.origin["puts"] if "/metadata/" in p]))
 
 
+def b_cases(c, stock):
+    """Module 05c: bounded staging. Below lakehouse.direct_stage_max_size the
+    rows are staged as before (B6); above it they stream into the writer,
+    one file per subtransaction run, discardable by subtransaction id."""
+    location = c.locations["events"]
+
+    # B6: below the threshold (the default) the rows are staged in the
+    # transaction's memory: the entry's rows context holds them; and F2's
+    # one-file-across-a-savepoint case already pins the staged commit.
+    c.resets()
+    got = sql(c.db, "BEGIN; INSERT INTO ev VALUES (60001, 'b6'); "
+                    f"SELECT total_bytes > 0 FROM pg_backend_memory_contexts WHERE name = 'lakehouse FDW rows'; "
+                    "ROLLBACK")
+    assert got == "t", got
+    assert c.origin["posts"] == [], c.origin["posts"]
+
+    # B1: a COPY past the threshold streams: the entry's context stays small
+    # once the COPY is done (the rows are in the writer), and every row lands
+    # in one snapshot.
+    c.resets()
+    before = int(sql(c.db, "SELECT count(*) FROM ev"))
+    n = 200000
+    lines = "".join(f"{700000 + g}\tb1-{g}\n" for g in range(n))
+    got = sql(c.db, f"SET lakehouse.direct_stage_max_size = '1MB'; "
+                    f"BEGIN; COPY ev FROM STDIN;\n{lines}\\.\n"
+                    "SELECT name || ':' || total_bytes FROM pg_backend_memory_contexts "
+                    "WHERE name IN ('lakehouse FDW write', 'lakehouse FDW rows') ORDER BY name; "
+                    "COMMIT; RESET lakehouse.direct_stage_max_size")
+    # the rows context is gone; the entry's own context holds bookkeeping only
+    got_lines = got.splitlines()
+    rows_ctx = [x for x in got_lines if x.startswith("lakehouse FDW rows:")]
+    entry_bytes = int(next(x for x in got_lines if x.startswith("lakehouse FDW write:")).split(":")[1])
+    assert rows_ctx == [], got
+    assert entry_bytes < 1024 * 1024, got
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, len(posts)
+    assert int(sql(c.db, "SELECT count(*) FROM ev")) == before + n
+    files = data_files(c.origin, location)
+    assert sum(len(f) for _, f in files) == n, [len(f) for _, f in files]
+    # the snapshot carries every earlier file too: this commit's files are
+    # all referenced
+    assert {p for p, _ in files} <= referenced_data_files(c.origin, "events")
+    c.report(case="b1-streamed-copy", rows=n, entry_context_bytes=entry_bytes, files=len(files))
+
+    # B2: streamed rows, ROLLBACK: no snapshot; the uploaded objects are
+    # orphans (never referenced)
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; "
+              "BEGIN; INSERT INTO ev VALUES (910001, 'b2'); SAVEPOINT s; INSERT INTO ev VALUES (910002, 'b2'); "
+              "ROLLBACK; RESET lakehouse.direct_stage_max_size")
+    assert c.origin["posts"] == [], c.origin["posts"]
+    assert len(uploaded_data_files(c.origin, location)) == 1, c.origin["puts"]
+    assert sql(c.db, "SELECT count(*) FROM ev WHERE score IN (910001, 910002)") == "0"
+    c.report(case="b2-streamed-rollback", orphans=1)
+
+    # B3: streamed rows, ROLLBACK TO: the committed snapshot holds the first
+    # and third statements only; the savepoint's file was uploaded and is
+    # unreferenced
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; BEGIN; "
+              "INSERT INTO ev VALUES (921001, 'b3-a'), (921002, 'b3-a'), (921003, 'b3-a'); "
+              "SAVEPOINT s; INSERT INTO ev VALUES (922011, 'b3-b'), (922012, 'b3-b'); "
+              "SAVEPOINT s2; INSERT INTO ev VALUES (922021, 'b3-b2'); "
+              "ROLLBACK TO s; "
+              "INSERT INTO ev VALUES (923101, 'b3-c'), (923102, 'b3-c'), (923103, 'b3-c'); "
+              "COMMIT; RESET lakehouse.direct_stage_max_size")
+    assert sql(c.db, "SELECT string_agg(score::text, ',' ORDER BY score) FROM ev WHERE score BETWEEN 921001 AND 923999") \
+        == "921001,921002,921003,923101,923102,923103"
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, len(posts)
+    referenced = referenced_data_files(c.origin, "events")
+    uploaded = uploaded_data_files(c.origin, location)
+    # A's file, the savepoint's file, C's file were uploaded; only A's and C's
+    # are referenced
+    orphan = uploaded - referenced
+    assert len(orphan) == 1, (uploaded, referenced)
+    orphan_rows = rows_of(c.origin["objects"][next(iter(orphan))])
+    assert sorted(r[0] for r in orphan_rows) == [922011, 922012], orphan_rows
+    referenced_now = {p for p in referenced if p in uploaded}
+    assert sum(len(rows_of(c.origin["objects"][p])) for p in referenced_now) == 6
+    c.report(case="b3-streamed-savepoint-rollback", orphans=1)
+
+    # B4: a released savepoint's rows stay; a rollback to a savepoint taken
+    # before them drops them too
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; BEGIN; "
+              "INSERT INTO ev VALUES (931001, 'b4-t0'); SAVEPOINT a; INSERT INTO ev VALUES (932011, 'b4-a1'); "
+              "RELEASE a; SAVEPOINT b; INSERT INTO ev VALUES (933021, 'b4-b1'); ROLLBACK TO b; "
+              "INSERT INTO ev VALUES (934101, 'b4-t1'); COMMIT; RESET lakehouse.direct_stage_max_size")
+    assert sql(c.db, "SELECT string_agg(score::text, ',' ORDER BY score) FROM ev WHERE score BETWEEN 931001 AND 934999") \
+        == "931001,932011,934101"
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; BEGIN; SAVEPOINT s_outer; "
+              "INSERT INTO ev VALUES (935001, 'b4-t0'); SAVEPOINT a; INSERT INTO ev VALUES (936011, 'b4-a1'); "
+              "RELEASE a; ROLLBACK TO s_outer; COMMIT; RESET lakehouse.direct_stage_max_size")
+    assert sql(c.db, "SELECT count(*) FROM ev WHERE score BETWEEN 935001 AND 936999") == "0"
+    assert c.origin["posts"] == [], c.origin["posts"]
+    c.report(case="b4-released-savepoint")
+
+    # B5: every streamed row rolled back: the pending count is zero, so no
+    # snapshot and no commit request — with and without an uploaded orphan
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; BEGIN; SAVEPOINT s; "
+              "INSERT INTO ev VALUES (941001, 'b5'), (941002, 'b5'); ROLLBACK TO s; COMMIT; "
+              "RESET lakehouse.direct_stage_max_size")
+    assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
+    c.resets()
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; BEGIN; SAVEPOINT s; "
+              "INSERT INTO ev VALUES (942001, 'b5'), (942002, 'b5'); SAVEPOINT s2; "
+              "INSERT INTO ev VALUES (942011, 'b5'); ROLLBACK TO s; COMMIT; "
+              "RESET lakehouse.direct_stage_max_size")
+    assert c.origin["posts"] == [] and len(uploaded_data_files(c.origin, location)) == 1, (c.origin["posts"], c.origin["puts"])
+    assert sql(c.db, "SELECT count(*) FROM ev WHERE score BETWEEN 941000 AND 942999") == "0"
+    c.report(case="b5-all-streamed-rows-rolled-back")
+
+    # B7: in streamed mode each subtransaction run below the file target is
+    # its own file, in one snapshot (top, savepoint, top again after RELEASE)
+    c.resets()
+    runs = ["".join(f"{960000 + g}\tb7-{g}\n" for g in range(r * 10000, (r + 1) * 10000)) for r in range(3)]
+    sql(c.db, "SET lakehouse.direct_stage_max_size = 0; BEGIN; "
+              f"COPY ev FROM STDIN;\n{runs[0]}\\.\nSAVEPOINT s; COPY ev FROM STDIN;\n{runs[1]}\\.\nRELEASE s; "
+              f"COPY ev FROM STDIN;\n{runs[2]}\\.\nCOMMIT; RESET lakehouse.direct_stage_max_size")
+    posts = c.snapshot_posts("events")
+    assert len(posts) == 1, len(posts)
+    snap = next(u["snapshot"] for u in posts[0]["updates"] if u["action"] == "add-snapshot")
+    assert int(snap["summary"]["added-data-files"]) == 3, snap["summary"]
+    assert int(snap["summary"]["added-records"]) == 30000, snap["summary"]
+    assert len(referenced_data_files(c.origin, "events") & uploaded_data_files(c.origin, location)) == 3
+    assert sql(c.db, "SELECT count(*) FROM ev WHERE score BETWEEN 960000 AND 989999") == "30000"
+    c.report(case="b7-file-per-subtransaction-run", files=3)
+
+    # B9: streamed mode rolls by MEASURED bytes — one-kilobyte rows against
+    # the 32 MB target make files of at most 32768 rows (about four), where
+    # the plain push's estimate (64 bytes a row) would make one file. The
+    # stock package has no lakehouse.target_file_size GUC.
+    if not stock:
+        c.resets()
+        n9 = 100000
+        pad = "k" * 1000
+        row_len = [len(f'[1000000,"b9-{g}-{pad}"]') for g in (0, n9 - 1)]
+        assert 1000 < min(row_len) and max(row_len) < 1100, row_len
+        lines = "".join(f"{1000000 + g}\tb9-{g}-{pad}\n" for g in range(n9))
+        sql(c.db, "SET lakehouse.direct_stage_max_size = 0; SET lakehouse.target_file_size = 32768; "
+                  f"BEGIN; COPY ev FROM STDIN;\n{lines}\\.\nCOMMIT; "
+                  "RESET lakehouse.target_file_size; RESET lakehouse.direct_stage_max_size")
+        posts = c.snapshot_posts("events")
+        assert len(posts) == 1, len(posts)
+        snap = next(u["snapshot"] for u in posts[0]["updates"] if u["action"] == "add-snapshot")
+        files = data_files(c.origin, location)
+        sizes = [len(f) for _, f in files]
+        assert int(snap["summary"]["added-data-files"]) == len(files) == 4, (snap["summary"], sizes)
+        # a file's JSON bytes stay within the target: rows x the SHORTEST row
+        # length is a lower bound on its JSON bytes
+        assert max(sizes) * min(row_len) <= 32768 * 1024, (max(sizes), row_len)
+        assert sum(sizes) == n9, sizes
+        c.report(case="b9-measured-rollover", files=len(files), rows_per_file=sizes)
+
+
 def exercise(db, directory, stock):
     ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4()}
@@ -712,6 +912,7 @@ def exercise(db, directory, stock):
         f10_two_tables(c)
         f11_canary(c)
         f3_rollover(c, stock)
+        b_cases(c, stock)
     print("fdw-direct-write: all cases green", flush=True)
 
 

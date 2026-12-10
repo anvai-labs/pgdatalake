@@ -67,6 +67,7 @@
 #include "lakehouse_rowcodec.h"
 
 int			lakehouse_commit_retries = 3;
+int			lakehouse_direct_stage_max_size = 256 * 1024;
 
 /*
  * lakehouse.commit_retries (spec 07 §2 step 3): commitTable attempts after
@@ -86,6 +87,23 @@ lakehouse_commit_guc_init(void)
 							&lakehouse_commit_retries,
 							3, 0, 20,
 							PGC_USERSET, 0, NULL, NULL, NULL);
+}
+
+/*
+ * lakehouse.direct_stage_max_size (module 05c): how much a direct append
+ * stages in the transaction's memory before it streams the rows into the
+ * writer (which bounds them by lakehouse.target_file_size, one file per
+ * subtransaction run). kB; 0 streams from the first row.
+ */
+void
+lakehouse_stage_guc_init(void)
+{
+	DefineCustomIntVariable("lakehouse.direct_stage_max_size",
+							"Memory a direct append may stage in the transaction before streaming rows into the writer.",
+							"Zero streams from the first row. Streamed appends write one file per subtransaction run.",
+							&lakehouse_direct_stage_max_size,
+							256 * 1024, 0, 1024 * 1024,
+							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
 }
 
 /* Rows per ExecForeignBatchInsert call from COPY and batched INSERT. */
@@ -121,11 +139,24 @@ typedef struct LakehouseFdwWriteEntry
 	Oid			role;			/* the mapping owner every row is staged for */
 	uint64		seq;			/* creation order: the commit order */
 	WriteSession *ws;			/* opened at the first staged row */
-	Datum	   *values;			/* nrows × natts, datumCopy'd into mcxt */
+
+	/*
+	 * Staged mode (module 05b): the rows and their copies live in this child
+	 * of mcxt until PRE_COMMIT, so the switch to streamed mode can free them
+	 * in one step and the staging threshold can be read off the context.
+	 */
+	MemoryContext rows_cxt;
+	Datum	   *values;			/* nrows × natts, datumCopy'd into rows_cxt */
 	bool	   *isnull;
 	SubTransactionId *subids;	/* the subxact that staged each row */
 	int			nrows;
 	int			capacity;
+
+	/*
+	 * Streamed mode (module 05c): the rows went to the writer as they
+	 * arrived, tagged with their subtransaction id, and the arrays are gone.
+	 */
+	bool		streamed;
 } LakehouseFdwWriteEntry;
 
 static HTAB *fdw_write_entries = NULL;
@@ -146,6 +177,12 @@ static LakehouseFdwWriteEntry *lakehouse_fdw_find_entry(Relation rel);
 static void lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry);
 static void lakehouse_fdw_stage_slot(LakehouseFdwWriteEntry *entry,
 									 TupleTableSlot *slot);
+static char *lakehouse_fdw_render_row(LakehouseFdwWriteEntry *entry, Datum *values,
+									  bool *isnull);
+static void lakehouse_fdw_stream_row(LakehouseFdwWriteEntry *entry, Datum *values,
+									 bool *isnull);
+static void lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry);
+static void lakehouse_fdw_take_row(LakehouseFdwWriteEntry *entry, TupleTableSlot *slot);
 
 /*
  * SQLSTATE of the writer's LAST commit failure (the managed path's
@@ -206,7 +243,10 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 		hash_seq_init(&seq, fdw_write_entries);
 		while ((entry = hash_seq_search(&seq)) != NULL)
 		{
-			if (entry->nrows > 0)
+			if (entry->streamed
+				? (entry->ws != NULL &&
+				   pg_datalake_write_pending_rows(entry->ws) > 0)
+				: entry->nrows > 0)
 			{
 				pending = true;
 				hash_seq_term(&seq);
@@ -262,47 +302,43 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 			int			i;
 
 			entry = entries[e];
+			int64		nrows;
 
-			/* No row survived the subtransaction pruning: no snapshot. */
-			if (entry->ws == NULL || entry->nrows == 0)
-				continue;
-
-			for (i = 0; i < entry->nrows; i++)
+			if (entry->streamed)
 			{
-				MemoryContext old = MemoryContextSwitchTo(entry->mcxt);
-				StringInfoData row;
-				int			k;
-				bool		first_col = true;
-
-				initStringInfo(&row);
-				appendStringInfoChar(&row, '[');
-				for (k = 0; k < entry->natts; k++)
+				/*
+				 * The rows are in the writer already (module 05c); a
+				 * transaction whose streamed rows were all rolled back has
+				 * nothing to commit and makes no request.
+				 */
+				if (entry->ws == NULL ||
+					pg_datalake_write_pending_rows(entry->ws) == 0)
+					continue;
+				nrows = pg_datalake_write_pending_rows(entry->ws);
+			}
+			else
+			{
+				/* No row survived the subtransaction pruning: no snapshot. */
+				if (entry->ws == NULL || entry->nrows == 0)
+					continue;
+				nrows = entry->nrows;
+				for (i = 0; i < entry->nrows; i++)
 				{
-					Form_pg_attribute attr = TupleDescAttr(entry->tupdesc, k);
+					MemoryContext old = MemoryContextSwitchTo(entry->mcxt);
+					char	   *row = lakehouse_fdw_render_row(entry,
+															   &entry->values[(size_t) i * entry->natts],
+															   &entry->isnull[(size_t) i * entry->natts]);
 
-					/*
-					 * Dropped attributes are in neither the schema nor the
-					 * row.
-					 */
-					if (attr->attisdropped)
-						continue;
-					if (!first_col)
-						appendStringInfoChar(&row, ',');
-					lakehouse_append_cell_json(&row, attr,
-											   entry->values[(size_t) i * entry->natts + k],
-											   entry->isnull[(size_t) i * entry->natts + k]);
-					first_col = false;
+					errbuf[0] = '\0';
+					if (!pg_datalake_write_push(entry->ws, row, errbuf,
+												sizeof(errbuf)))
+						ereport(ERROR,
+								(errcode(ERRCODE_DATA_EXCEPTION),
+								 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
+										entry->relname, errbuf)));
+					pfree(row);
+					MemoryContextSwitchTo(old);
 				}
-				appendStringInfoChar(&row, ']');
-				errbuf[0] = '\0';
-				if (!pg_datalake_write_push(entry->ws, row.data, errbuf,
-											sizeof(errbuf)))
-					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
-							 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
-									entry->relname, errbuf)));
-				pfree(row.data);
-				MemoryContextSwitchTo(old);
 			}
 
 			errbuf[0] = '\0';
@@ -327,8 +363,8 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 						 0));
 			}
 			pg_datalake_write_commit_result_free(loc);
-			elog(DEBUG1, "lakehouse: direct append committed to foreign table \"%s\": %d rows, snapshot " INT64_FORMAT,
-				 entry->relname, entry->nrows,
+			elog(DEBUG1, "lakehouse: direct append committed to foreign table \"%s\": " INT64_FORMAT " rows, snapshot " INT64_FORMAT,
+				 entry->relname, nrows,
 				 pg_datalake_write_last_snapshot_id(entry->ws));
 			if (committed.len > 0)
 				appendStringInfoString(&committed, ", ");
@@ -381,6 +417,27 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 		int			w = 0;
 		int			i;
 
+		if (entry->streamed)
+		{
+			/*
+			 * Module 05c: the rows are in the writer, one file per
+			 * subtransaction run; the aborted subtree's files leave the
+			 * session as orphans and its buffer is dropped. No ERROR may be
+			 * raised from an abort callback: a failure (only a buffer that
+			 * cannot be re-created) is reported and left to the commit.
+			 */
+			if (entry->ws != NULL)
+			{
+				char		errbuf[1024];
+
+				errbuf[0] = '\0';
+				if (pg_datalake_write_discard_from(entry->ws, mySubid, errbuf,
+												   sizeof(errbuf)) < 0)
+					elog(WARNING, "lakehouse: could not discard the rows of foreign table \"%s\" for an aborted subtransaction: %s",
+						 entry->relname, errbuf);
+			}
+			continue;
+		}
 		for (i = 0; i < entry->nrows; i++)
 		{
 			if (entry->subids[i] >= mySubid)
@@ -745,11 +802,17 @@ lakehouse_fdw_write_entry(Relation rel, Oid checked_role)
 	entry->role = role;
 	entry->seq = fdw_write_next_seq++;
 	entry->ws = NULL;
+	entry->rows_cxt = AllocSetContextCreate(entry->mcxt,
+											"lakehouse FDW rows",
+											(Size) ALLOCSET_DEFAULT_MINSIZE,
+											(Size) ALLOCSET_DEFAULT_INITSIZE,
+											(Size) ALLOCSET_DEFAULT_MAXSIZE);
 	entry->values = NULL;
 	entry->isnull = NULL;
 	entry->subids = NULL;
 	entry->nrows = 0;
 	entry->capacity = 0;
+	entry->streamed = false;
 	MemoryContextSwitchTo(old);
 	return entry;
 }
@@ -828,6 +891,121 @@ lakehouse_fdw_grow(void *old, Size width, int count)
 	return old == NULL ? palloc(size) : repalloc(old, size);
 }
 
+/*
+ * One staged row as the typed row-JSON the writer parses (the codec shared
+ * with the managed path); palloc'd in the caller's context.
+ */
+static char *
+lakehouse_fdw_render_row(LakehouseFdwWriteEntry *entry, Datum *values, bool *isnull)
+{
+	StringInfoData row;
+	int			k;
+	bool		first_col = true;
+
+	initStringInfo(&row);
+	appendStringInfoChar(&row, '[');
+	for (k = 0; k < entry->natts; k++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(entry->tupdesc, k);
+
+		/* Dropped attributes are in neither the schema nor the row. */
+		if (attr->attisdropped)
+			continue;
+		if (!first_col)
+			appendStringInfoChar(&row, ',');
+		lakehouse_append_cell_json(&row, attr, values[k], isnull[k]);
+		first_col = false;
+	}
+	appendStringInfoChar(&row, ']');
+	return row.data;
+}
+
+/*
+ * Streamed mode: one row straight to the writer, tagged with the
+ * subtransaction that staged it (module 05c).
+ */
+static void
+lakehouse_fdw_stream_row(LakehouseFdwWriteEntry *entry, Datum *values, bool *isnull)
+{
+	char	   *row = lakehouse_fdw_render_row(entry, values, isnull);
+	char		errbuf[1024];
+
+	errbuf[0] = '\0';
+	if (!pg_datalake_write_push_sub(entry->ws, row,
+									(uint32) GetCurrentSubTransactionId(),
+									errbuf, sizeof(errbuf)))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_EXCEPTION),
+				 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
+						entry->relname, errbuf)));
+	pfree(row);
+}
+
+/*
+ * The staging threshold was crossed (module 05c): every staged row goes to
+ * the writer with its recorded subtransaction id, so the discard on abort
+ * stays exact for them, and the row copies are freed in one step. One-way
+ * for the entry.
+ */
+static void
+lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry)
+{
+	int			i;
+	MemoryContext old = MemoryContextSwitchTo(entry->mcxt);
+
+	lakehouse_fdw_open_write_session(entry);
+	for (i = 0; i < entry->nrows; i++)
+	{
+		char	   *row = lakehouse_fdw_render_row(entry,
+												   &entry->values[(size_t) i * entry->natts],
+												   &entry->isnull[(size_t) i * entry->natts]);
+		char		errbuf[1024];
+
+		errbuf[0] = '\0';
+		if (!pg_datalake_write_push_sub(entry->ws, row, (uint32) entry->subids[i],
+										errbuf, sizeof(errbuf)))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("lakehouse: could not stage row for foreign table \"%s\": %s",
+							entry->relname, errbuf)));
+		pfree(row);
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(entry->rows_cxt);
+	entry->rows_cxt = NULL;
+	entry->values = NULL;
+	entry->isnull = NULL;
+	entry->subids = NULL;
+	entry->nrows = 0;
+	entry->capacity = 0;
+	entry->streamed = true;
+}
+
+/*
+ * Take one row: staged below the threshold (the default), streamed into the
+ * writer once the entry's rows outgrow lakehouse.direct_stage_max_size —
+ * from the first row when it is 0.
+ */
+static void
+lakehouse_fdw_take_row(LakehouseFdwWriteEntry *entry, TupleTableSlot *slot)
+{
+	if (entry->streamed)
+	{
+		lakehouse_fdw_stream_row(entry, slot->tts_values, slot->tts_isnull);
+		return;
+	}
+	if (lakehouse_direct_stage_max_size == 0)
+	{
+		lakehouse_fdw_switch_to_streamed(entry);
+		lakehouse_fdw_stream_row(entry, slot->tts_values, slot->tts_isnull);
+		return;
+	}
+	lakehouse_fdw_stage_slot(entry, slot);
+	if (entry->rows_cxt->mem_allocated >
+		(Size) lakehouse_direct_stage_max_size * 1024)
+		lakehouse_fdw_switch_to_streamed(entry);
+}
+
 static void
 lakehouse_fdw_stage_slot(LakehouseFdwWriteEntry *entry, TupleTableSlot *slot)
 {
@@ -844,7 +1022,7 @@ lakehouse_fdw_stage_slot(LakehouseFdwWriteEntry *entry, TupleTableSlot *slot)
 	{
 		int			newcap = entry->capacity == 0 ? 64 : entry->capacity * 2;
 
-		old = MemoryContextSwitchTo(entry->mcxt);
+		old = MemoryContextSwitchTo(entry->rows_cxt);
 		entry->values = (Datum *)
 			lakehouse_fdw_grow(entry->values, sizeof(Datum) * entry->natts, newcap);
 		entry->isnull = (bool *)
@@ -855,7 +1033,7 @@ lakehouse_fdw_stage_slot(LakehouseFdwWriteEntry *entry, TupleTableSlot *slot)
 		MemoryContextSwitchTo(old);
 	}
 
-	old = MemoryContextSwitchTo(entry->mcxt);
+	old = MemoryContextSwitchTo(entry->rows_cxt);
 	entry->subids[entry->nrows] = GetCurrentSubTransactionId();
 	for (j = 0; j < entry->natts; j++)
 	{
@@ -892,7 +1070,7 @@ lakehouse_ExecForeignInsert(EState *estate, ResultRelInfo *rinfo,
 	 */
 	CHECK_FOR_INTERRUPTS();
 	slot_getallattrs(slot);
-	lakehouse_fdw_stage_slot(entry, slot);
+	lakehouse_fdw_take_row(entry, slot);
 	return slot;
 }
 
@@ -911,7 +1089,7 @@ lakehouse_ExecForeignBatchInsert(EState *estate, ResultRelInfo *rinfo,
 	for (i = 0; i < *numSlots; i++)
 	{
 		slot_getallattrs(slots[i]);
-		lakehouse_fdw_stage_slot(entry, slots[i]);
+		lakehouse_fdw_take_row(entry, slots[i]);
 	}
 	return slots;
 }
