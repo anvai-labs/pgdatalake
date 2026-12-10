@@ -329,6 +329,24 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
                             "fdw_scoped_s3_attempts": fdw_attempts,
                             "managed_scoped_s3_attempts": managed_attempts,
                             "managed_count_scoped_s3_attempts": count_attempts}
+        if not partitioned and name in ("parent", "child"):
+            # Only b's second group qualifies. Its sole row is live at the
+            # parent and deleted at file position 1 by the child's vector.
+            query = f"SELECT score FROM {name} WHERE score = 30"
+            live = [30] if name == "parent" else []
+            rows = [int(v) for v in sql(db, query).splitlines()]
+            assert rows == live, (name, rows)
+            check_reads(pin)
+            plan = json.loads(sql(db, f"EXPLAIN (ANALYZE, FORMAT JSON) {query}"))[0]["Plan"]
+            examined = plan["Iceberg row groups examined"]
+            pruned = plan["Iceberg row groups pruned"]
+            assert (examined, pruned) == (3, 2), (name, plan)
+            check_reads(pin)
+            if compare_trino:
+                trino_rows = [int(v) for v in scoped.trino(
+                    f"SELECT score FROM {external} WHERE score = 30").splitlines()]
+                assert trino_rows == live, (name, trino_rows)
+            receipt |= {"score_30": rows, "row_groups_examined": examined, "row_groups_pruned": pruned}
         if partitioned:
             filtered = [score for score in expected if score == 20]
             rows = json.loads(sql(db, f"""

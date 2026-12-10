@@ -1,0 +1,177 @@
+{
+  "source_commit": "81f85e8bbde361775cf66a2e806d86a68b86fe81",
+  "date_utc": "2026-12-10",
+  "scope": "Published, pinned Iceberg reads through scoped PostgreSQL 19.0 stock FDW on local Lakekeeper/S3-compatible storage. This two-table date join isolates q35 date-key geometry. The existing hash-build optimization predates the ordinal fix.",
+  "sql": "SELECT d.d_date_sk, count(*) FROM catalog_sales s JOIN date_dim d ON s.cs_sold_date_sk = d.d_date_sk WHERE d.d_date BETWEEN DATE '2001-03-09' AND DATE '2001-06-07' GROUP BY d.d_date_sk ORDER BY d.d_date_sk",
+  "bindings": "Both foreign tables have explicit snapshot_id, expected table UUID and storage root. Fresh private foreign tables without ANALYZE.",
+  "common_settings": {
+    "max_parallel_workers_per_gather": 0,
+    "lakehouse.rowgroup_pruning": "on"
+  },
+  "arm_settings": {
+    "off": "Ordinary path search. lakehouse.join_key_pruning=off.",
+    "on": "Ordinary path search. lakehouse.join_key_pruning=on.",
+    "literal": "Ordinary path search, hook off. Add AND s.cs_sold_date_sk BETWEEN 2451978 AND 2452068. Both endpoints derived from all qualifying date keys at the pinned date snapshot.",
+    "hash_off": "Disable enable_mergejoin and enable_nestloop for this control. lakehouse.join_key_pruning=off.",
+    "hash_on": "Use the same diagnostic hash settings. lakehouse.join_key_pruning=on."
+  },
+  "measurement": {
+    "samples_per_arm": 1,
+    "exactness": "Compared every ordered key/count tuple to Trino 484 FOR VERSION AS OF at both pins. SHA-256 over UTF-8 psql key|count rows in ascending key order separated by a newline without a trailing newline.",
+    "wire": "Count successful signed S3 GET and HEAD responses on the loopback object proxy across the whole SELECT. Include metadata and data. Exclude the REST catalog and Trino control. Fact file count is distinct catalog_sales Parquet paths observed. The proxy records GET and HEAD by HTTP verb.",
+    "time": "Monotonic client elapsed seconds including the psql process and connection. Arms ran sequentially using fresh PostgreSQL sessions. Cache state was uncontrolled. Use counts and per-arm times as diagnostics.",
+    "explain": "Separate EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) executions at the same bindings. Only fact-scan properties relevant to the comparison are retained."
+  },
+  "scales": {
+    "sf1": {
+      "namespace": "tpcds_sf1",
+      "catalog_sales_snapshot": "6059338192992041751",
+      "date_dim_snapshot": "242371473853207646",
+      "date_domain": [
+        2451978,
+        2452068
+      ],
+      "date_build_rows": 91,
+      "sales_data_files": 6,
+      "sales_row_groups": 6,
+      "manifest_files_disjoint": 2,
+      "footer_groups_disjoint": 2,
+      "rows_joined": 41512,
+      "result_keys": 91,
+      "result_sha256": "fa0a94bae9aeaccb1b5e74c65091e3eeddf9e931eb974a6ac6c43152f1b35b61",
+      "arms": {
+        "off": {
+          "plan": "Merge Join",
+          "fact_files_opened": 6,
+          "get": 38,
+          "head": 0,
+          "response_bytes": 670411,
+          "one_run_seconds": 1.494
+        },
+        "on": {
+          "plan": "Merge Join",
+          "fact_files_opened": 6,
+          "get": 38,
+          "head": 0,
+          "response_bytes": 670411,
+          "one_run_seconds": 1.429,
+          "fact_scan_explain": {
+            "Plan Rows": 1000,
+            "Actual Rows": 1441548.0,
+            "Actual Loops": 1,
+            "Iceberg row groups examined": 6,
+            "Iceberg row groups pruned": 0
+          }
+        },
+        "literal": {
+          "plan": "Merge Join",
+          "fact_files_opened": 4,
+          "get": 32,
+          "head": 0,
+          "response_bytes": 639926,
+          "one_run_seconds": 1.07
+        },
+        "hash_off": {
+          "plan": "Hash Join",
+          "fact_files_opened": 6,
+          "get": 38,
+          "head": 0,
+          "response_bytes": 670411,
+          "one_run_seconds": 1.351
+        },
+        "hash_on": {
+          "plan": "Hash Join",
+          "fact_files_opened": 4,
+          "get": 32,
+          "head": 0,
+          "response_bytes": 639926,
+          "one_run_seconds": 1.08,
+          "fact_scan_explain": {
+            "Plan Rows": 1000,
+            "Actual Rows": 1081100.0,
+            "Actual Loops": 1,
+            "Iceberg row groups examined": 4,
+            "Iceberg row groups pruned": 0,
+            "Iceberg completed join bound": true,
+            "Iceberg files skipped by join": 2
+          }
+        }
+      }
+    },
+    "sf10": {
+      "namespace": "tpcds",
+      "catalog_sales_snapshot": "1016580327535227548",
+      "date_dim_snapshot": "4331476042592330844",
+      "date_domain": [
+        2451978,
+        2452068
+      ],
+      "date_build_rows": 91,
+      "sales_data_files": 55,
+      "sales_row_groups": 55,
+      "manifest_files_disjoint": 36,
+      "footer_groups_disjoint": 36,
+      "rows_joined": 413940,
+      "result_keys": 91,
+      "result_sha256": "1be12ef5272cee3fe06b78b8281b9dcb0fbe9b34fdfd9ee8d867adabc3cd9891",
+      "arms": {
+        "off": {
+          "plan": "Merge Join",
+          "fact_files_opened": 55,
+          "get": 191,
+          "head": 0,
+          "response_bytes": 1528220,
+          "one_run_seconds": 10.201
+        },
+        "on": {
+          "plan": "Merge Join",
+          "fact_files_opened": 55,
+          "get": 191,
+          "head": 0,
+          "response_bytes": 1528220,
+          "one_run_seconds": 10.058,
+          "fact_scan_explain": {
+            "Plan Rows": 1000,
+            "Actual Rows": 14401261.0,
+            "Actual Loops": 1,
+            "Iceberg row groups examined": 55,
+            "Iceberg row groups pruned": 0
+          }
+        },
+        "literal": {
+          "plan": "Merge Join",
+          "fact_files_opened": 19,
+          "get": 83,
+          "head": 0,
+          "response_bytes": 951661,
+          "one_run_seconds": 3.556
+        },
+        "hash_off": {
+          "plan": "Hash Join",
+          "fact_files_opened": 55,
+          "get": 191,
+          "head": 0,
+          "response_bytes": 1528220,
+          "one_run_seconds": 9.304
+        },
+        "hash_on": {
+          "plan": "Hash Join",
+          "fact_files_opened": 20,
+          "get": 86,
+          "head": 0,
+          "response_bytes": 968562,
+          "one_run_seconds": 3.861,
+          "fact_scan_explain": {
+            "Plan Rows": 1000,
+            "Actual Rows": 5304390.0,
+            "Actual Loops": 1,
+            "Iceberg row groups examined": 20,
+            "Iceberg row groups pruned": 0,
+            "Iceberg completed join bound": true,
+            "Iceberg files skipped by join": 35
+          }
+        }
+      }
+    }
+  }
+}

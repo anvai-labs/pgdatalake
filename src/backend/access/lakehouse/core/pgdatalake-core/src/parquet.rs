@@ -28,6 +28,7 @@ use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
 mod group_ranges;
+mod row_positions;
 pub(crate) use group_ranges::{GroupReadPolicy, GROUP_PREFETCH_OFF};
 
 // A stream fetches one window at a time. It never speculates past the
@@ -2262,6 +2263,7 @@ type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + 
 
 enum BatchSource {
     Reading(BatchReader),
+    Pruned(BatchReader, row_positions::SelectedRows),
     Exhausted,
     Failed(StorageError),
 }
@@ -2707,23 +2709,17 @@ impl ParquetRows {
         let row_groups_total = builder.metadata().num_row_groups();
         let mut single_selected_group = (row_groups_total == 1).then_some(0);
         let mut row_groups_pruned = 0usize;
+        let mut selected_rows = None;
         let builder = if let Some(pred) = predicate {
-            // Position deletes are FILE-ABSOLUTE row positions (slice 20):
-            // with_row_groups changes the reader's STREAM positions, so a
-            // tombstone could miss its row (deleted rows surface) or hit
-            // an innocent one (live rows vanish) — round-4 review B1,
-            // live-verified repro. Equality deletes are value-based and
-            // survive pruning. Conservative gate: prune only while no
-            // position deletes exist for the file.
-            let deletes_safe = deletes.positions.is_empty()
-                && deletes
-                    .deletion_vector
-                    .as_ref()
-                    .is_none_or(|bitmap| bitmap.is_empty());
             let md = builder.metadata();
-            let flat = deletes_safe
-                && md.num_row_groups() > 0
-                && arrow_schema.fields().len() == md.row_group(0).columns().len();
+            let flat = md.num_row_groups() > 0
+                && arrow_schema.fields().len() == md.row_group(0).columns().len()
+                && md
+                    .file_metadata()
+                    .schema_descr()
+                    .columns()
+                    .iter()
+                    .all(|column| column.path().parts().len() == 1 && column.max_rep_level() == 0);
             if flat {
                 let mut names = logical_names;
                 if binding.is_some() {
@@ -2746,6 +2742,7 @@ impl ParquetRows {
                 };
                 row_groups_pruned = md.num_row_groups() - keep.len();
                 if row_groups_pruned > 0 {
+                    selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
                     builder.with_row_groups(keep)
                 } else {
                     builder
@@ -2881,7 +2878,10 @@ impl ParquetRows {
             .collect();
         Ok(Self {
             num_rows_in_current: 0,
-            batches: BatchSource::Reading(batches),
+            batches: match selected_rows {
+                Some(rows) => BatchSource::Pruned(batches, rows),
+                None => BatchSource::Reading(batches),
+            },
             current: None,
             row: 0,
             column_names,
@@ -2984,7 +2984,7 @@ impl ParquetRows {
     /// Release input and decoded buffers when the host has terminated its cursor.
     pub(crate) fn discard_batches(&mut self) {
         self.current = None;
-        if matches!(self.batches, BatchSource::Reading(_)) {
+        if !matches!(self.batches, BatchSource::Failed(_)) {
             self.batches = BatchSource::Exhausted;
         }
     }
@@ -2996,17 +2996,24 @@ impl ParquetRows {
     }
 
     fn advance_batch(&mut self) -> Result<bool, StorageError> {
-        let batch = match &mut self.batches {
-            BatchSource::Reading(batches) => batches.next(),
+        let next = match &mut self.batches {
+            BatchSource::Reading(batches) => batches.next().transpose().map(|batch| {
+                batch.map(|batch| {
+                    (
+                        self.batch_start_abs + self.num_rows_in_current as u64,
+                        batch,
+                    )
+                })
+            }),
+            BatchSource::Pruned(batches, rows) => rows.next_batch(batches),
             BatchSource::Exhausted => return Ok(false),
             BatchSource::Failed(error) => return Err(error.clone()),
         };
-        let Some(batch) = batch else {
+        let Some((start, batch)) = next.map_err(|error| self.stop_after_error(error))? else {
             self.batches = BatchSource::Exhausted;
             self.current = None;
             return Ok(false);
         };
-        let batch = batch.map_err(|error| self.stop_after_error(error))?;
         let batch = if self.null_columns == 0 {
             batch
         } else {
@@ -3015,7 +3022,7 @@ impl ParquetRows {
                 Err(error) => return Err(self.stop_after_error(error)),
             }
         };
-        self.batch_start_abs += self.num_rows_in_current as u64;
+        self.batch_start_abs = start;
         self.num_rows_in_current = batch.num_rows();
         self.current = Some(batch);
         self.row = 0;
@@ -4972,19 +4979,8 @@ mod tests {
         assert!(!rows.next().unwrap());
     }
 
-    /// TDD anchor (M1 slice 21, conformance gate): date, time, and binary
-    /// cells decode to PostgreSQL-input-compatible TEXT — ISO dates,
-    /// `HH:MM:SS.ffffff` times, `\x`-prefixed bytea hex (previously raw
-    /// integers / bare hex that the type input functions reject).
-    /// Round-4 review B1 repro: row-group pruning must NOT run when the
-    /// file has position deletes (tombstones are FILE-ABSOLUTE; pruned
-    /// groups shift the reader's stream positions). Two directions:
-    /// a tombstone targeting a row in a KEPT group must still delete it,
-    /// and a tombstone targeting a row in what WOULD have been the pruned
-    /// group must not delete an innocent row. The conservative gate keeps
-    /// all row groups whenever positions exist.
     #[test]
-    fn row_group_pruning_disabled_with_position_deletes() {
+    fn row_group_pruning_preserves_position_deletes() {
         use arrow::array::{Int64Array, StringArray};
         use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use parquet::arrow::ArrowWriter;
@@ -5032,45 +5028,86 @@ mod tests {
             value: serde_json::json!(60),
         };
 
-        // direction A: tombstone {55} targets id 56 in the KEPT region —
-        // with the gate, no pruning runs, the delete applies exactly, and
-        // id 56 does NOT leak
-        let mut rd = RowDeletes::default();
-        rd.positions.insert(55);
-        let mut rows =
-            ParquetRows::open_with_deletes(&io, "rgd.parquet", &["id"], rd, Some(&ge60)).unwrap();
-        assert_eq!(
-            rows.row_groups_pruned, 0,
-            "gate: no pruning with pos deletes"
-        );
-        let mut got = Vec::new();
-        while rows.next().unwrap() {
-            match rows.value(0) {
-                CellValue::Int64(v) => got.push(v),
-                other => panic!("unexpected {other:?}"),
+        // Position 65 deletes id 66 in the retained group. Position 15
+        // belongs to the skipped group and must never alias that same id.
+        for position in [65, 15] {
+            let deletes = RowDeletes {
+                positions: [position].into(),
+                ..RowDeletes::default()
+            };
+            let mut rows =
+                ParquetRows::open_with_deletes(&io, "rgd.parquet", &["id"], deletes, Some(&ge60))
+                    .unwrap();
+            assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (2, 1));
+            let mut got = Vec::new();
+            while let Some(batch) = rows.next_batch().unwrap() {
+                for row in batch.live_idx {
+                    got.push((
+                        batch.start_abs + u64::from(row),
+                        batch.cols[0].i64s[row as usize],
+                    ));
+                }
             }
+            let expected: Vec<_> = (59..100)
+                .filter(|i| *i != position)
+                .map(|i| (i, i as i64 + 1))
+                .collect();
+            assert_eq!(got, expected);
         }
-        assert_eq!(got.len(), 99, "exactly id 56 is deleted");
-        assert!(!got.contains(&56));
+    }
 
-        // direction B: tombstone {5} targets id 6 in what WOULD have been
-        // the pruned group — the gate keeps the group, so id 6 survives
-        // pruning (the delete itself still applies: id 6 is absent)
-        let mut rd = RowDeletes::default();
-        rd.positions.insert(5);
+    /// A struct with one physical leaf can have the same number of
+    /// top-level fields and leaf chunks as a flat file.
+    #[test]
+    fn single_leaf_struct_stays_on_full_row_group_coverage() {
+        use arrow::array::{ArrayRef, Int64Array, StructArray};
+        use arrow::datatypes::{DataType, Field};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let id: ArrayRef = Arc::new(Int64Array::from(vec![0, 1, 2, 3]));
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("inner", DataType::Int64, false)),
+            id.clone(),
+        )]);
+        let batch =
+            RecordBatch::try_from_iter([("id", id), ("s", Arc::new(nested) as ArrayRef)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("nested.parquet")).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
+        .unwrap();
+        let pred = crate::scan::ScanPredicate::Ge {
+            field: "id".into(),
+            value: 2.into(),
+        };
+        let deletes = RowDeletes {
+            positions: [2].into(),
+            ..RowDeletes::default()
+        };
         let mut rows =
-            ParquetRows::open_with_deletes(&io, "rgd.parquet", &["id"], rd, Some(&ge60)).unwrap();
-        assert_eq!(rows.row_groups_pruned, 0);
+            ParquetRows::open_with_deletes(&io, "nested.parquet", &["id"], deletes, Some(&pred))
+                .unwrap();
+        assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (2, 0));
         let mut got = Vec::new();
-        while rows.next().unwrap() {
-            match rows.value(0) {
-                CellValue::Int64(v) => got.push(v),
-                other => panic!("unexpected {other:?}"),
+        while let Some(batch) = rows.next_batch().unwrap() {
+            for row in batch.live_idx {
+                got.push((
+                    batch.start_abs + u64::from(row),
+                    batch.cols[0].i64s[row as usize],
+                ));
             }
         }
-        assert_eq!(got.len(), 99, "exactly id 6 is deleted");
-        assert!(!got.contains(&6));
-        assert!(got.contains(&56), "the would-be-pruned row survives");
+        assert_eq!(got, [(3, 3)]);
     }
 
     #[test]
@@ -5430,7 +5467,7 @@ mod pos_delete_applicability_tests {
         let mut rows =
             ParquetRows::open_with_deletes(&io, "rg.parquet", &[], deletes, Some(&predicate))
                 .unwrap();
-        assert_eq!(rows.row_groups_pruned, 0);
+        assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (2, 1));
         let mut positions = Vec::new();
         while let Some(batch) = rows.next_batch().unwrap() {
             assert!(batch.cols.is_empty());
@@ -5441,7 +5478,7 @@ mod pos_delete_applicability_tests {
                     .map(|row| batch.start_abs + u64::from(row)),
             );
         }
-        assert_eq!(positions, [1, 3]);
+        assert_eq!(positions, [3]);
 
         let invalid = RowDeletes {
             deletion_vector: Some(Arc::new([4].into())),
@@ -6746,7 +6783,7 @@ mod pos_delete_applicability_tests {
         use parquet::file::properties::WriterProperties;
 
         let id = Arc::new(Int64Array::from_iter_values(
-            (0..1024).chain(2048..3072).chain(1024..2048),
+            (0..257).chain(514..771).chain(257..514),
         ));
         let batch = RecordBatch::try_from_iter([
             ("id", id.clone() as arrow::array::ArrayRef),
@@ -6754,7 +6791,7 @@ mod pos_delete_applicability_tests {
         ])
         .unwrap();
         let properties = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(1024))
+            .set_max_row_group_row_count(Some(257))
             .build();
         let mut writer =
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -6770,29 +6807,75 @@ mod pos_delete_applicability_tests {
         io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
         let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
             field: "id".into(),
-            value: 2048.into(),
+            value: 514.into(),
         }));
-        let mut rows = ParquetRows::open_internal(
-            &io,
-            "data",
-            &["id", "score"],
-            RowDeletes::default(),
-            Some(&pred),
-            Box::leak(Box::new(BlockCache::new(0))),
-            None,
-        )
-        .unwrap();
-        assert_eq!(rows.row_groups_pruned, 1);
-        let after_footer = fixture.ranges().len();
-        for id in 0..2048 {
-            assert!(rows.next().unwrap());
-            assert_eq!(rows.value(0), CellValue::Int64(id));
-            assert_eq!(rows.value(1), CellValue::Int64(id));
-        }
-        assert!(!rows.next().unwrap());
-        assert!(fixture.ranges()[after_footer..]
-            .iter()
-            .all(|read| read.end <= skipped.start || read.start >= skipped.end));
+        // All three groups fit in one Arrow batch. The same delete state and
+        // residual are applied to full coverage and to the first and last groups.
+        let scan = |predicate: Option<&ScanPredicate>| {
+            let deletes = RowDeletes {
+                positions: [3, 260, 518].into(),
+                deletion_vector: Some(Arc::new([4, 261, 519].into())),
+                ..RowDeletes::default()
+            };
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["id", "score"],
+                deletes,
+                predicate,
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let after_footer = fixture.ranges().len();
+            let mut result = Vec::new();
+            while let Some(batch) = rows.next_batch().unwrap() {
+                for row in batch.live_idx {
+                    let index = row as usize;
+                    let id = batch.cols[0].i64s[index];
+                    if id < 514 {
+                        result.push((
+                            batch.start_abs + u64::from(row),
+                            id,
+                            batch.cols[1].i64s[index],
+                        ));
+                    }
+                }
+            }
+            (
+                result,
+                rows.row_groups_pruned,
+                fixture.ranges()[after_footer..].to_vec(),
+            )
+        };
+        let (control, full_pruned, full_reads) = scan(None);
+        let (observed, pruned, reads) = scan(Some(&pred));
+        let expected: Vec<_> = (0..257)
+            .chain(514..771)
+            .filter(|pos| ![3, 4, 518, 519].contains(pos))
+            .map(|pos| {
+                let id = if pos < 257 { pos } else { pos - 257 } as i64;
+                (pos, id, id)
+            })
+            .collect();
+        assert_eq!((full_pruned, pruned), (0, 1));
+        assert_eq!(control, expected);
+        assert_eq!(observed, expected);
+        let overlaps =
+            |read: &std::ops::Range<usize>| read.start < skipped.end && skipped.start < read.end;
+        assert!(full_reads.iter().any(overlaps));
+        assert!(reads.iter().all(|read| !overlaps(read)));
+        let bytes = |ranges: &[std::ops::Range<usize>]| {
+            ranges.iter().map(std::ops::Range::len).sum::<usize>()
+        };
+        eprintln!(
+            "post-footer data ranges: full={} GETs/{} bytes, pruned={} GETs/{} bytes",
+            full_reads.len(),
+            bytes(&full_reads),
+            reads.len(),
+            bytes(&reads)
+        );
+        assert!(bytes(&reads) < bytes(&full_reads));
     }
 
     #[test]
@@ -6824,12 +6907,15 @@ mod pos_delete_applicability_tests {
         .unwrap();
         assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (3, 2));
         let before = fixture.ranges().len();
-        for key in 1024..2048 {
-            assert!(rows.next().unwrap());
-            assert_eq!(rows.value(0), CellValue::Int64(key));
-            assert_eq!(rows.value(1), CellValue::Int64(key));
-        }
-        assert!(!rows.next().unwrap());
+        let batch = rows.next_batch().unwrap().unwrap();
+        assert_eq!(
+            batch.start_abs, 1024,
+            "first original row of the middle group"
+        );
+        assert_eq!(batch.live_idx.len(), 1024);
+        assert_eq!(batch.cols[0].i64s, (1024..2048).collect::<Vec<_>>());
+        assert_eq!(batch.cols[1].i64s, batch.cols[0].i64s);
+        assert!(rows.next_batch().unwrap().is_none());
         let expected = start as usize..(end_start + end_size) as usize;
         assert_eq!(&fixture.ranges()[before..], std::slice::from_ref(&expected));
     }

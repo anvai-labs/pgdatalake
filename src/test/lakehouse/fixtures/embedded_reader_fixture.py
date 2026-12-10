@@ -124,11 +124,11 @@ def parquet_schema(fields):
     )
 
 
-def write_parquet(path, fields, rows):
+def write_parquet(path, fields, rows, *, row_group_size=None):
     schema = parquet_schema(fields)
     columns = [[row[index] for row in rows] for index in range(len(schema))]
     table = pa.Table.from_arrays(columns, schema=schema)
-    pq.write_table(table, path, compression="NONE", store_schema=False)
+    pq.write_table(table, path, compression="NONE", store_schema=False, row_group_size=row_group_size)
 
 
 def write_stream(root, stream):
@@ -339,7 +339,7 @@ def materialize_v3(root, location, *, partitioned=False):
 
     a, b = data_dir / "a.parquet", data_dir / "b.parquet"
     write_parquet(a, V3_SCHEMA, [(10,), (10 if partitioned else 20,)])
-    write_parquet(b, V3_SCHEMA, [(20,), (20 if partitioned else 30,)])
+    write_parquet(b, V3_SCHEMA, [(20,), (20 if partitioned else 30,)], row_group_size=1)
     partition_spec = V3_PARTITION_SPEC if partitioned else []
     score_by_path = {uri(a): 10, uri(b): 20}
 

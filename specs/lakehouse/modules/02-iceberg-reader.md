@@ -23,6 +23,12 @@ For scoped equality deletes, the manifest `equality_ids` select key fields and p
 
 For an explicit scoped FDW pin with schema history, use the schema identified by the selected snapshot for projection, manifest pruning and delete keys. This profile admits top-level renames and reorders for boolean, int, long and string fields with identical IDs, types and requiredness across the retained schemas. Require Parquet root IDs and all expected types when each data file opens, including for empty projection. Require matching physical IDs and types for equality keys. Schema additions, drops and promotions fail before manifest access. Supporting these changes requires typed missing-column defaults, type promotion and retention of dropped equality keys. *(2026-12-09)* The unscoped path reads an added optional column as NULL when a file's field IDs prove the file predates it ([spec 05 §4](../05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim)); this profile's refusal is unchanged. A streaming statement that encounters a bad footer in a later file reports failure after any earlier output. [Iceberg column projection](https://iceberg.apache.org/spec/#column-projection)
 
+### Original row positions after Parquet pruning
+
+For an admitted flat Parquet file, exact footer statistics can exclude a row group even when the file has Iceberg position deletes or a nonempty deletion vector. The shared Rust cursor computes the start of each retained group from row counts of **all** preceding groups in the original file. It coalesces adjacent retained row intervals. When a decoded Arrow batch spans a skipped interval, the cursor splits it at that boundary using shared Arrow buffers. Each exported batch therefore has one contiguous physical origin. A C consumer recovers a surviving row's zero-based file position as `start_abs + live_idx[k]`. A scan that keeps every group uses its sequential cursor.
+
+Delete applicability is resolved at the pinned task. The host keeps its exact residual and its own admission and overlay checks. Nested or repeated fields keep full row-group coverage under this flat-schema rule. The embedded output and lifetime contract is in [02d](02d-embedded-published-reader.md). Physical receipts and the next range-delivery gates are in [02c](02c-parquet-range-delivery.md#original-position-receipt).
+
 ## Independent test package
 
 For changes to the Parquet range scheduler, start with the

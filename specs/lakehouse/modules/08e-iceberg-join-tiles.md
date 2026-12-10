@@ -39,6 +39,40 @@ Nested Loop
 
 Each of the eight foreign scans ran once. Two dimension scans recorded a rescan callback and each opened one file. The three fact scans recorded zero such callbacks. The candidate returned the same typed one-row result as the SF10 hash control and used precisely the same 139 HEADs, 15,432 range reads, 31 whole reads and 405,975,384 bytes. It finished in 191.95 s versus 207.20 s for the earlier hash control. Each ran once. The evidence confirms that ordinary planning can produce one-pass remote access while retaining nested loops. The comparison gives no reliable latency winner, and the capped ordinary SF10 arm gives no completed cost comparison. No production estimator supplied these counts. [Candidate, sensitivity arms and control events](fixtures/tpcds-join-cardinality/scale-plan-replay.zip)
 
+## File pruning on single-group files
+
+On two local Lakekeeper pins, `catalog_sales` has one Parquet group per file.
+A stock PG19 diagnostic joined sales to the same 91-day date interval used
+by q35 and grouped matching sales by date key. Every arm returned the same
+91 key/count pairs as Trino 484, totaling 41,512 sales at SF1 and 413,940 at
+SF10. The fresh foreign tables had no collected ANALYZE samples. PostgreSQL
+chose a merge join at both scales. Turning on the existing hash-build hook
+left its fact-file count, GET count and response bytes unchanged.
+
+| Joined date-count query | SF1 fact files / object GETs | SF10 fact files / object GETs |
+|---|---:|---:|
+| Ordinary merge, hook off or on | 6 / 38 | 55 / 191 |
+| Diagnostic hash, hook off | 6 / 38 | 55 / 191 |
+| Diagnostic hash, hook on | 4 / 32 | 20 / 86 |
+| Merge plus an exact, precomputed probe bound | 4 / 32 | 19 / 83 |
+
+Separate checks of manifest and footer minima and maxima each classified
+2 of 6 SF1 files and 36 of 55 SF10 files as disjoint from the date domain. The SF10 runtime hash opened one
+more file than the literal control. The ordinary executor can request a probe
+row before the hash build completes. Attribute that extra open with an event
+before changing executor scheduling. GET totals include object metadata and
+data responses on the signed recorder. Wall times have one observation per arm.
+[Query, snapshot pins, wire counts, bytes and EXPLAIN evidence](fixtures/tpcds-hotspots/single-group-file-bound.json)
+
+Next compare the same shapes after ANALYZE and on broad or unclustered
+domains. Give PostgreSQL a kernel estimate of eligible files, required build
+work and expected request/byte savings during ordinary path comparison. The
+adapter owns join order, sort costs, first-row semantics and permission checks.
+A merge-join candidate that consumes a sealed domain needs an explicit build
+dependency or an already-available bound. Preserve the exact SQL join in
+every candidate. Compare bounded read batching only after matching the
+surviving file and row-group set. [Physical pruning contract](02c-parquet-range-delivery.md#original-position-receipt)
+
 ## Qualification of budgeted read windows
 
 On the signed SF1 and SF10 pinned store-sales scans, AUTO and `budgeted`
