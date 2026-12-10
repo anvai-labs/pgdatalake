@@ -317,21 +317,16 @@ enum BoundVal {
     Str(String),
 }
 
-/// Decode a parquet-stat bound bytes slice per the iceberg field type.
+/// Decode a per-file manifest bound using the current Iceberg field type.
 /// Unsupported types -> None (field is never bounds-pruned, conservative).
 fn decode_bound(bytes: &[u8], ty: &crate::catalog::metadata::IcebergType) -> Option<BoundVal> {
     use crate::catalog::metadata::IcebergType as IT;
-    let le_i64 =
-        |b: &[u8]| -> Option<i64> { b.try_into().ok().map(|a: [u8; 8]| i64::from_le_bytes(a)) };
-    let le_i32 = |b: &[u8]| -> Option<i64> {
-        b.try_into()
-            .ok()
-            .map(|a: [u8; 4]| i64::from(i32::from_le_bytes(a)))
-    };
     Some(match ty {
-        IT::Int => BoundVal::Int(le_i32(bytes)?),
-        IT::Long | IT::Timestamp | IT::Timestamptz => BoundVal::Int(le_i64(bytes)?),
-        IT::String => BoundVal::Str(String::from_utf8_lossy(bytes).into_owned()),
+        IT::Int | IT::Long => BoundVal::Int(crate::stat_bounds::decode_integer_bound(bytes, ty)?),
+        IT::Timestamp | IT::Timestamptz => {
+            BoundVal::Int(i64::from_le_bytes(bytes.try_into().ok()?))
+        }
+        IT::String => BoundVal::Str(std::str::from_utf8(bytes).ok()?.to_owned()),
         _ => return None,
     })
 }
@@ -391,14 +386,24 @@ pub(crate) fn bounds_keep(
     ) {
         return true;
     }
-    let lower = data_file
-        .lower_bounds
-        .get(&f.id)
-        .and_then(|b| decode_bound(b, &f.r#type));
-    let upper = data_file
-        .upper_bounds
-        .get(&f.id)
-        .and_then(|b| decode_bound(b, &f.r#type));
+    // One reported endpoint can prove exclusion. A present but unreadable
+    // endpoint or an inverted interval makes this field's metrics unreliable.
+    let decode = |raw: Option<&Vec<u8>>| {
+        raw.map(|b| decode_bound(b, &f.r#type).ok_or(()))
+            .transpose()
+    };
+    let (Ok(lower), Ok(upper)) = (
+        decode(data_file.lower_bounds.get(&f.id)),
+        decode(data_file.upper_bounds.get(&f.id)),
+    ) else {
+        return true;
+    };
+    if upper
+        .as_ref()
+        .is_some_and(|hi| cmp_bound(lower.as_ref(), hi) == Some(CmpOrd::Greater))
+    {
+        return true;
+    }
     let (ScanPredicate::Eq { value, .. }
     | ScanPredicate::Lt { value, .. }
     | ScanPredicate::Le { value, .. }
@@ -3264,6 +3269,16 @@ mod tests {
         assert!(bounds_keep(&in_bounds.data_file, &id_schema, &pred));
         assert!(!bounds_keep(&above.data_file, &id_schema, &pred));
         assert!(bounds_keep(&no_bounds.data_file, &id_schema, &pred));
+
+        // A four-byte upper bound on a long still excludes 50. Missing
+        // lower bounds are legal. Corrupt or inverted pairs cannot prune.
+        let mut old = no_bounds.data_file.clone();
+        old.upper_bounds.insert(1, (-7_i32).to_le_bytes().to_vec());
+        assert!(!bounds_keep(&old, &id_schema, &pred));
+        old.lower_bounds.insert(1, vec![0xff]);
+        assert!(bounds_keep(&old, &id_schema, &pred));
+        old.lower_bounds.insert(1, 10_i64.to_le_bytes().to_vec());
+        assert!(bounds_keep(&old, &id_schema, &pred));
 
         // gt 150: above keeps (upper 900 > 150), in-bounds drops (upper 100 < 150)
         let pred = ScanPredicate::Gt {

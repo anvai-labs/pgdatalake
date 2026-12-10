@@ -591,15 +591,12 @@ planner_metadata_rows(Oid foreigntableid, const char *selector, int64 *rows_out)
 	PG_TRY();
 	{
 		ExtractOptions(foreigntableid, GetUserId(), &opts);
-		if (opts.read_binding.expected_table_uuid == NULL &&
-			opts.read_binding.storage_root == NULL &&
-			opts.read_binding.catalog_prefix == NULL &&
-			opts.read_binding.s3_region == NULL)
+		CHECK_FOR_INTERRUPTS();
+		session = lakehouse_TryOpenEstimateSession(&opts, selector);
+		if (session != NULL)
 		{
 			uint64		tasks;
 
-			CHECK_FOR_INTERRUPTS();
-			session = lakehouse_OpenSession(&opts, selector);
 			CHECK_FOR_INTERRUPTS();
 			tasks = pg_datalake_scan_task_count(session);
 			available = true;
@@ -645,13 +642,15 @@ void
 lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 							Oid foreigntableid)
 {
+	bool		dynamic = lakehouse_stats_dynamic();
+
 	/*
 	 * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
 	 * record count sizes the table, analyzed or not, so a table ANALYZE never
 	 * touched is sized for a parallel scan too. Same exclusions as the
 	 * operator's metadata mode below.
 	 */
-	if (lakehouse_stats_dynamic() &&
+	if (dynamic &&
 		baserel->reloptkind == RELOPT_BASEREL &&
 		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
 		!parse_is_trivial_count(root->parse))
@@ -680,7 +679,8 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 		return;
 	}
 
-	if (lakehouse_plan_rows_mode == PLAN_ROWS_METADATA && superuser() &&
+	/* Both optional estimates would fetch the same unfiltered inventory. */
+	if (!dynamic && lakehouse_plan_rows_mode == PLAN_ROWS_METADATA && superuser() &&
 		baserel->reloptkind == RELOPT_BASEREL &&
 		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
 		!parse_is_trivial_count(root->parse))

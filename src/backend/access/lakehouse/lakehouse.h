@@ -133,6 +133,10 @@ extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
 												   const char *rte_selector,
 												   bool (*read_interrupt) (void));
 
+/* Optional planner input. NULL for scoped attachments or unsupported inventory. */
+extern ScanSession *lakehouse_TryOpenEstimateSession(LakehouseOptions *opts,
+													 const char *rte_selector);
+
 extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
 
 /*
