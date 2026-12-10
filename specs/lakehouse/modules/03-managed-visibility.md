@@ -197,8 +197,8 @@ against that:
   certified publication path, whose contract on a changed source shape is a
   fresh enrollment (`managed-capture-binding-check.py`: after an
   `ADD COLUMN` an INSERT under the new shape is refused `55000` and nothing
-  is captured, and a read under the changed layout fails with `source
-  schema changed` until the fresh enrollment) — no file under a changed
+  is captured, and so is a read, `55000` `managed capture source schema
+  changed`, until the fresh enrollment) — no file under a changed
   shape is published, or read, on the bound path without that approval.
 - **Segments written under an older layout read padded.** A row that
   predates an appended column is a prefix of the column list, so the decoder
@@ -434,14 +434,20 @@ pins what follows (CI):
   marker at the catalog's `main` head and returns that snapshot, and the
   table reads its published rows at once — the re-attached table and a
   fresh one alike (pinned; the CI dump/restore fixture also pins that a
-  publish itself records the pointer). For the table's owner; refused for a table with
+  publish itself records the pointer, that a publish which only reconciles
+  leaves it at the carrier it reconciled, and that a lost flip — the ledger
+  calling an emitted segment unpublished again, the pointer a snapshot
+  behind — is repaired by the next publish, which emits nothing). For the table's owner; refused for a table with
   capture state (it reads through its enrollment), for one that does not
   read in the staged mode (nothing consults the ledger's base), without an
   identity, while the table has unpublished staged rows (`publish_table`
   moves the base itself), for a table with a time-travel pin, and under the
   next point's condition — each with its SQLSTATE, message, DETAIL and
   HINT pinned by regress `managed_adopt_base`; the enrolled table's refusal
-  by the capture-binding fixture.
+  by the capture-binding fixture; the two that need the catalog — a remote
+  table without a snapshot (`0A000`) and the carried identity's carriers
+  ahead (`55000`, its hint naming the rotation) — by the dump/restore
+  fixture, by SQLSTATE.
 - **The ledger identity travels, and that loses the restored database's
   first publish.** The dump carries the source's ledger identity (the
   configuration sequence of spec 15 §4.3.1), and the restored database's

@@ -469,6 +469,9 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
                    "ALTER TABLE events ADD COLUMN extra varchar(9); COMMIT;", error="55000")
         assert seal([[77]]) is None
         foreground("ALTER TABLE events ADD COLUMN extra varchar(9);")
+        # ... and so is a read: the binding approved the old column list, and
+        # a scan would project the table's columns onto a shape it never saw
+        foreground("SELECT count(*) FROM events;", error="55000")
         foreground(write("INSERT INTO events VALUES (77, 'abc');"), error="55000")
         assert seal([[77, "abc"]]) is None
         sql(db, revoke(final_binding))
