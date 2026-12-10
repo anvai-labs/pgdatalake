@@ -128,6 +128,75 @@ receipt. [Catalog admission](01-catalog-storage.md) ·
 [Published host contract](02d-embedded-published-reader.md) ·
 [Range delivery](02c-parquet-range-delivery.md)
 
+## Managed cut pruning at SF1 and SF10
+
+The qualification fixture copies one row per pinned `catalog_sales` row into
+a temporary Iceberg v3 Parquet table. It projects the item key and quantity and
+partitions by an integer sales-date band (`cs_sold_date_sk / 91`, with NULL in
+band −1). SF1 and SF10 use their respective Lakekeeper source snapshots. The
+original sales tables remain unpartitioned v2. This exercises the managed
+scan below a grouped aggregate on a deliberately partitioned layout. Q35's
+join, decorrelation and grouping plan have a separate qualification.
+
+Within each scale, managed pruning off, managed pruning on and FDW pruning on
+read the same generated snapshot under the same effective PostgreSQL reader.
+For each band predicate, Trino computes the ordered groups, row counts,
+non-null quantity counts and integer sums independently on the pinned source
+and copy. PostgreSQL must reproduce every group. Trino's file paths also
+identify precisely which Parquet objects can contain a match.
+
+Each arm first runs an untimed EXPLAIN ANALYZE. Six timed rounds then use all
+six orders of the three arms. Each timing uses a fresh PostgreSQL backend,
+serial scans and JIT off. The client clock covers query execution and fetching
+the grouped rows. The signed loopback proxy counts object response bodies
+including metadata and manifests. Lakekeeper REST calls are outside that
+counter. TCP_NODELAY is enabled on the recorder's client-facing socket.
+The fixture checks the same effective reader, serial event scope, successful
+GET/HEAD counts and exact Parquet GET paths. Each receipt includes the
+untimed plans, raw samples, reader settings and digest of `lakehouse.so` in
+the fixture's local PostgreSQL installation. A replay creates a fresh v3 pin
+from the retained source snapshot. [Reproduction fixture](../../../src/test/lakehouse/fixtures/managed-cut-pruning-scale.py)
+
+The following medians use 108 measured statements across the two scales.
+Arrows compare the managed scan with pruning off and on. The pruned FDW
+matched managed-on file coverage, GET counts and response bytes in every
+sample. MB are decimal. Only GETs were observed during the measured statements.
+[SF1 samples and plans](fixtures/managed-cut-pruning-sf1.json) ·
+[SF10 samples and plans](fixtures/managed-cut-pruning-sf10.json)
+
+| Scale | Date bands | Matching rows | Parquet files | Signed GETs | Object MB | Managed client seconds | FDW client seconds |
+|---|---|---:|---:|---:|---:|---:|---:|
+| SF1 | one | 72,518 | 22 → 1 | 246 → 17 | 3.67 → 0.20 | 0.540 → 0.075 | 0.055 |
+| SF1 | five | 333,341 | 22 → 5 | 246 → 58 | 3.67 → 0.87 | 0.630 → 0.231 | 0.175 |
+| SF1 | all | 1,441,548 | 22 → 22 | 246 → 246 | 3.67 → 3.67 | 1.047 → 0.953 | 0.692 |
+| SF10 | one | 729,796 | 22 → 1 | 349 → 19 | 37.47 → 1.88 | 2.482 → 0.264 | 0.201 |
+| SF10 | five | 3,322,718 | 22 → 5 | 349 → 83 | 37.47 → 8.84 | 3.605 → 1.579 | 0.966 |
+| SF10 | all | 14,401,261 | 22 → 22 | 349 → 349 | 37.47 → 37.47 | 8.248 → 7.452 | 4.143 |
+
+**Planner implication.** The SF10 one-band filter avoided 330 of 349 GETs
+and reduced median client latency by 89.4%. The five-band filter avoided
+266 GETs and reduced latency by 56.2%. The all-band filter had the same
+object cost in all three arms, although the managed on/off plans had different
+latencies. Cost a candidate using its expected surviving files and bytes.
+A fixed percentage discount for every integer predicate would credit the
+all-band plan with savings the object store never delivered.
+
+**Next measurement.** On the SF10 all-band control, the pruned managed path
+took 7.452 s and the FDW took 4.143 s at identical object coverage. Compare
+admission, range delivery, decoding and PostgreSQL slot production on that
+geometry before changing batch sizes or planner CPU costs. These timings
+include waits. The current samples do not apportion that difference among
+those operations. Visible local segments require the separate membership
+and rescan controls in the [managed visibility contract](03-managed-visibility.md#v3-evolved-partition-cut).
+
+On the disposable smoke rig, with the fork's binaries on `PATH` and `PGHOST`,
+`PGPORT` and `PGUSER` set, these commands replay the recorded source pins.
+
+```sh
+python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf1 --source-pin 6059338192992041751 --output /tmp/cut-sf1.json
+python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf10 --source-pin 1016580327535227548 --output /tmp/cut-sf10.json
+```
+
 ## Iceberg row-file interoperability
 
 Reviewed 2026-12-10. Parquet is the product's row-data target. Every connector below documents a Parquet path. Four managed query services document Parquet as their supported Iceberg data format. Several other connectors default to Parquet and also offer ORC. These are connector capabilities and defaults. Establish actual customer demand from workload inventories before scheduling another reader.

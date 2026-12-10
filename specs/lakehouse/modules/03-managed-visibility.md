@@ -835,6 +835,11 @@ The PostgreSQL host owns privileges, MVCC, and the SQL residual. The kernel
 owns physical coverage and the published delete masks. The existing unfiltered
 ABI remains available to callers. [Matched signed I/O receipt](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding)
 
+The scale qualification checks an equality, a five-band range and a range
+covering every file at both SF1 and SF10. Use the all-file control when costing
+a bound, since a valid candidate can leave physical coverage unchanged.
+[Managed cut scale qualification](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10)
+
 **Next admission gate.** A visible-overlay implementation requires the ledger
 owner's membership proof under the original PostgreSQL snapshot. Exercise a
 local duplicate, concurrent commit and rescan before widening that admission.
