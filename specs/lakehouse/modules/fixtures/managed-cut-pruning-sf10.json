@@ -1,0 +1,1079 @@
+{
+  "scale": "sf10",
+  "rounds": 6,
+  "proxy_tcp_nodelay": true,
+  "effective_scan_settings": {
+    "max_parallel_workers_per_gather": 0,
+    "jit": "off",
+    "telemetry": "on",
+    "telemetry_storage_attempts": "on"
+  },
+  "script_sha256": "f92b57f5718c2d46c7fbc8eb566c3336ebc135ee71e364594481b5758b39cf2b",
+  "local_client_install_module_sha256": "8fd6eb03e3ef2e4f268a7098e2f90cd644b9fed4b332455b7e73d0ea2f0d3ec0",
+  "reader_settings": {
+    "lakehouse.cache_enabled": "on",
+    "lakehouse.file_open_concurrency": "1",
+    "lakehouse.file_open_server_limit": "4",
+    "lakehouse.read_coalescing": "on",
+    "lakehouse.read_window_growth": "budgeted",
+    "lakehouse.reuse_max_bytes": "67108864",
+    "lakehouse.reuse_metadata": "off",
+    "lakehouse.skip_file_head": "on",
+    "lakehouse.transport_pool": "off"
+  },
+  "v3_schema_id": 0,
+  "v3_spec_id": 0,
+  "source": "tpcds.catalog_sales",
+  "source_uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+  "source_pin": "1016580327535227548",
+  "v3_uuid": "01a26237-47a3-7264-887a-42b60e877276",
+  "v3_pin": "5248589945771510315",
+  "source_rows": 14401261,
+  "v3_files": 22,
+  "identity_values": 22,
+  "postgres": "20devel",
+  "extension": "1.39",
+  "trino": "484",
+  "shapes": {
+    "one_band": {
+      "predicate": "grp = 26942",
+      "selected_rows": 729796,
+      "result_groups": 17,
+      "selected_files": 1,
+      "result_sha256": "1f2cd8b5b1043aeca7d546629d4a3c8d66ef2c4c81530c46de905e7285196d6e",
+      "plans": {
+        "managed_off": {
+          "Node Type": "Seq Scan",
+          "Filter": "(grp = 26942)"
+        },
+        "managed_on": {
+          "Node Type": "Custom Scan",
+          "Custom Plan Provider": "LakehouseManagedScan",
+          "Filter": "(grp = 26942)",
+          "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+          "Lakehouse Cut Pruning Applied": true,
+          "Lakehouse Scan Tasks": 1,
+          "Lakehouse Files Examined": 22,
+          "Lakehouse Files Pruned": 21
+        },
+        "fdw_on": {
+          "Node Type": "Foreign Scan",
+          "Filter": "(grp = 26942)",
+          "Iceberg rescan calls": 0,
+          "Iceberg row groups examined": 1,
+          "Iceberg row groups pruned": 0,
+          "Lakehouse table": "cut_scale_6f906c4042a545f4.events",
+          "Lakehouse endpoint": "http://127.0.0.1:8181/catalog",
+          "Iceberg files examined": 22,
+          "Iceberg files pruned": 21,
+          "Iceberg scan tasks": 1,
+          "Iceberg rows (parquet metadata)": 729796,
+          "Iceberg cache hits": 0,
+          "Iceberg cache misses": 18,
+          "Iceberg cache fetched bytes": 1878045,
+          "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap."
+        }
+      },
+      "samples": [
+        {
+          "round": 1,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 2504.541,
+          "server_ms": 2497.292,
+          "executor_active_ms": 2495.906216,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 1,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "client_ms": 261.903,
+          "server_ms": 254.635,
+          "executor_active_ms": 253.386752,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 1,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "row_groups_examined": 1,
+          "row_groups_pruned": 0,
+          "client_ms": 203.944,
+          "server_ms": 200.927,
+          "executor_active_ms": 199.793077,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 2,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 2487.218,
+          "server_ms": 2481.087,
+          "executor_active_ms": 2479.360419,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 2,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "row_groups_examined": 1,
+          "row_groups_pruned": 0,
+          "client_ms": 200.061,
+          "server_ms": 196.893,
+          "executor_active_ms": 196.013361,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 2,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "client_ms": 260.258,
+          "server_ms": 254.133,
+          "executor_active_ms": 252.768623,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 3,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "client_ms": 260.088,
+          "server_ms": 252.637,
+          "executor_active_ms": 251.065491,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 3,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 2471.896,
+          "server_ms": 2466.207,
+          "executor_active_ms": 2464.961771,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 3,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "row_groups_examined": 1,
+          "row_groups_pruned": 0,
+          "client_ms": 203.226,
+          "server_ms": 200.163,
+          "executor_active_ms": 199.115536,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 4,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "client_ms": 265.344,
+          "server_ms": 258.003,
+          "executor_active_ms": 256.750334,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 4,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "row_groups_examined": 1,
+          "row_groups_pruned": 0,
+          "client_ms": 197.624,
+          "server_ms": 194.521,
+          "executor_active_ms": 193.493414,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 4,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 2477.789,
+          "server_ms": 2471.952,
+          "executor_active_ms": 2470.661446,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "row_groups_examined": 1,
+          "row_groups_pruned": 0,
+          "client_ms": 201.037,
+          "server_ms": 197.887,
+          "executor_active_ms": 196.868327,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 5,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 2484.341,
+          "server_ms": 2476.843,
+          "executor_active_ms": 2475.532914,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "client_ms": 265.189,
+          "server_ms": 259.39,
+          "executor_active_ms": 257.967371,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 6,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "row_groups_examined": 1,
+          "row_groups_pruned": 0,
+          "client_ms": 201.483,
+          "server_ms": 198.487,
+          "executor_active_ms": 197.465283,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 6,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 19
+          },
+          "bytes": 1879182,
+          "parquet_files": 1,
+          "client_ms": 265.858,
+          "server_ms": 259.105,
+          "executor_active_ms": 257.866618,
+          "storage_attempts": 19,
+          "whole_gets": 2,
+          "range_gets": 17
+        },
+        {
+          "round": 6,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 2479.84,
+          "server_ms": 2473.575,
+          "executor_active_ms": 2472.325146,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        }
+      ],
+      "medians": {
+        "managed_off": {
+          "client_ms": 2482.0905000000002,
+          "server_ms": 2475.209,
+          "storage_attempts": 349.0,
+          "bytes": 37466586.0,
+          "parquet_files": 22.0
+        },
+        "managed_on": {
+          "client_ms": 263.54600000000005,
+          "server_ms": 256.31899999999996,
+          "storage_attempts": 19.0,
+          "bytes": 1879182.0,
+          "parquet_files": 1.0
+        },
+        "fdw_on": {
+          "client_ms": 201.26,
+          "server_ms": 198.187,
+          "storage_attempts": 19.0,
+          "bytes": 1879182.0,
+          "parquet_files": 1.0
+        }
+      }
+    },
+    "five_bands": {
+      "predicate": "grp BETWEEN 26940 AND 26944",
+      "selected_rows": 3322718,
+      "result_groups": 85,
+      "selected_files": 5,
+      "result_sha256": "e20952d3ca960270c00166aace969622a8fcd074bebd121b3e7ca476831ca8f1",
+      "plans": {
+        "managed_off": {
+          "Node Type": "Seq Scan",
+          "Filter": "((grp >= 26940) AND (grp <= 26944))"
+        },
+        "managed_on": {
+          "Node Type": "Custom Scan",
+          "Custom Plan Provider": "LakehouseManagedScan",
+          "Filter": "((grp >= 26940) AND (grp <= 26944))",
+          "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"ge\",\"field\":\"grp\",\"type\":\"long\",\"value\":26940},{\"op\":\"le\",\"field\":\"grp\",\"type\":\"long\",\"value\":26944}]}",
+          "Lakehouse Cut Pruning Applied": true,
+          "Lakehouse Scan Tasks": 5,
+          "Lakehouse Files Examined": 22,
+          "Lakehouse Files Pruned": 17
+        },
+        "fdw_on": {
+          "Node Type": "Foreign Scan",
+          "Filter": "((grp >= 26940) AND (grp <= 26944))",
+          "Iceberg rescan calls": 0,
+          "Iceberg row groups examined": 5,
+          "Iceberg row groups pruned": 0,
+          "Lakehouse table": "cut_scale_6f906c4042a545f4.events",
+          "Lakehouse endpoint": "http://127.0.0.1:8181/catalog",
+          "Iceberg files examined": 22,
+          "Iceberg files pruned": 17,
+          "Iceberg scan tasks": 5,
+          "Iceberg rows (parquet metadata)": 3322718,
+          "Iceberg cache hits": 0,
+          "Iceberg cache misses": 82,
+          "Iceberg cache fetched bytes": 8839559,
+          "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap."
+        }
+      },
+      "samples": [
+        {
+          "round": 1,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 3589.686,
+          "server_ms": 3572.388,
+          "executor_active_ms": 3571.021505,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 1,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "client_ms": 1573.932,
+          "server_ms": 1558.711,
+          "executor_active_ms": 1557.302393,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 1,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "row_groups_examined": 5,
+          "row_groups_pruned": 0,
+          "client_ms": 972.232,
+          "server_ms": 969.376,
+          "executor_active_ms": 968.291248,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 2,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 3639.585,
+          "server_ms": 3625.017,
+          "executor_active_ms": 3623.493036,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 2,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "row_groups_examined": 5,
+          "row_groups_pruned": 0,
+          "client_ms": 953.141,
+          "server_ms": 948.784,
+          "executor_active_ms": 947.692281,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 2,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "client_ms": 1581.929,
+          "server_ms": 1567.105,
+          "executor_active_ms": 1565.864203,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 3,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "client_ms": 1604.88,
+          "server_ms": 1588.616,
+          "executor_active_ms": 1587.260437,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 3,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 3603.252,
+          "server_ms": 3587.683,
+          "executor_active_ms": 3586.062486,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 3,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "row_groups_examined": 5,
+          "row_groups_pruned": 0,
+          "client_ms": 1001.923,
+          "server_ms": 998.518,
+          "executor_active_ms": 997.48029,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 4,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "client_ms": 1586.572,
+          "server_ms": 1570.904,
+          "executor_active_ms": 1569.631141,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 4,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "row_groups_examined": 5,
+          "row_groups_pruned": 0,
+          "client_ms": 1015.537,
+          "server_ms": 1012.209,
+          "executor_active_ms": 1011.053011,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 4,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 3633.449,
+          "server_ms": 3618.929,
+          "executor_active_ms": 3617.690901,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "row_groups_examined": 5,
+          "row_groups_pruned": 0,
+          "client_ms": 958.932,
+          "server_ms": 954.509,
+          "executor_active_ms": 953.427182,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 5,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 3568.884,
+          "server_ms": 3554.397,
+          "executor_active_ms": 3553.006573,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "client_ms": 1576.544,
+          "server_ms": 1560.772,
+          "executor_active_ms": 1559.344636,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 6,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "row_groups_examined": 5,
+          "row_groups_pruned": 0,
+          "client_ms": 957.841,
+          "server_ms": 955.075,
+          "executor_active_ms": 954.026702,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 6,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 83
+          },
+          "bytes": 8840696,
+          "parquet_files": 5,
+          "client_ms": 1574.505,
+          "server_ms": 1558.335,
+          "executor_active_ms": 1556.976992,
+          "storage_attempts": 83,
+          "whole_gets": 2,
+          "range_gets": 81
+        },
+        {
+          "round": 6,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 3606.913,
+          "server_ms": 3591.08,
+          "executor_active_ms": 3589.588361,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        }
+      ],
+      "medians": {
+        "managed_off": {
+          "client_ms": 3605.0825,
+          "server_ms": 3589.3815,
+          "storage_attempts": 349.0,
+          "bytes": 37466586.0,
+          "parquet_files": 22.0
+        },
+        "managed_on": {
+          "client_ms": 1579.2365,
+          "server_ms": 1563.9385,
+          "storage_attempts": 83.0,
+          "bytes": 8840696.0,
+          "parquet_files": 5.0
+        },
+        "fdw_on": {
+          "client_ms": 965.582,
+          "server_ms": 962.2255,
+          "storage_attempts": 83.0,
+          "bytes": 8840696.0,
+          "parquet_files": 5.0
+        }
+      }
+    },
+    "all_bands": {
+      "predicate": "grp BETWEEN -1 AND 26952",
+      "selected_rows": 14401261,
+      "result_groups": 374,
+      "selected_files": 22,
+      "result_sha256": "e48fa7ed8d428d87debe32a8d6668c944c5d516f3d229a8600a583f77931451d",
+      "plans": {
+        "managed_off": {
+          "Node Type": "Seq Scan",
+          "Filter": "((grp >= '-1'::integer) AND (grp <= 26952))"
+        },
+        "managed_on": {
+          "Node Type": "Custom Scan",
+          "Custom Plan Provider": "LakehouseManagedScan",
+          "Filter": "((grp >= '-1'::integer) AND (grp <= 26952))",
+          "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"ge\",\"field\":\"grp\",\"type\":\"long\",\"value\":-1},{\"op\":\"le\",\"field\":\"grp\",\"type\":\"long\",\"value\":26952}]}",
+          "Lakehouse Cut Pruning Applied": true,
+          "Lakehouse Scan Tasks": 22,
+          "Lakehouse Files Examined": 22,
+          "Lakehouse Files Pruned": 0
+        },
+        "fdw_on": {
+          "Node Type": "Foreign Scan",
+          "Filter": "((grp >= '-1'::integer) AND (grp <= 26952))",
+          "Iceberg rescan calls": 0,
+          "Iceberg row groups examined": 22,
+          "Iceberg row groups pruned": 0,
+          "Lakehouse table": "cut_scale_6f906c4042a545f4.events",
+          "Lakehouse endpoint": "http://127.0.0.1:8181/catalog",
+          "Iceberg files examined": 22,
+          "Iceberg scan tasks": 22,
+          "Iceberg rows (parquet metadata)": 14401261,
+          "Iceberg cache hits": 0,
+          "Iceberg cache misses": 348,
+          "Iceberg cache fetched bytes": 37465449,
+          "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap."
+        }
+      },
+      "samples": [
+        {
+          "round": 1,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 8160.656,
+          "server_ms": 8110.049,
+          "executor_active_ms": 8108.423044,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 1,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 7240.588,
+          "server_ms": 7189.243,
+          "executor_active_ms": 7187.752057,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 1,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "row_groups_examined": 22,
+          "row_groups_pruned": 0,
+          "client_ms": 4006.579,
+          "server_ms": 4003.682,
+          "executor_active_ms": 4002.642198,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 2,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 8150.741,
+          "server_ms": 8095.994,
+          "executor_active_ms": 8094.710713,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 2,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "row_groups_examined": 22,
+          "row_groups_pruned": 0,
+          "client_ms": 4087.13,
+          "server_ms": 4082.744,
+          "executor_active_ms": 4081.597704,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 2,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 7339.981,
+          "server_ms": 7287.895,
+          "executor_active_ms": 7286.590101,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 3,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 7490.202,
+          "server_ms": 7439.194,
+          "executor_active_ms": 7437.584411,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 3,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 8317.351,
+          "server_ms": 8266.075,
+          "executor_active_ms": 8264.703679,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 3,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "row_groups_examined": 22,
+          "row_groups_pruned": 0,
+          "client_ms": 4176.903,
+          "server_ms": 4173.617,
+          "executor_active_ms": 4172.391337,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 4,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 7414.404,
+          "server_ms": 7361.991,
+          "executor_active_ms": 7360.59984,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 4,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "row_groups_examined": 22,
+          "row_groups_pruned": 0,
+          "client_ms": 4125.157,
+          "server_ms": 4120.792,
+          "executor_active_ms": 4119.669206,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 4,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 8201.201,
+          "server_ms": 8147.912,
+          "executor_active_ms": 8146.377828,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "row_groups_examined": 22,
+          "row_groups_pruned": 0,
+          "client_ms": 4234.858,
+          "server_ms": 4229.092,
+          "executor_active_ms": 4227.936793,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 8392.965,
+          "server_ms": 8343.132,
+          "executor_active_ms": 8341.706009,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 5,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 7587.061,
+          "server_ms": 7533.244,
+          "executor_active_ms": 7531.291998,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 6,
+          "arm": "fdw_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "row_groups_examined": 22,
+          "row_groups_pruned": 0,
+          "client_ms": 4160.627,
+          "server_ms": 4157.205,
+          "executor_active_ms": 4156.118634,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 6,
+          "arm": "managed_on",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 7491.523,
+          "server_ms": 7439.141,
+          "executor_active_ms": 7437.701591,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        },
+        {
+          "round": 6,
+          "arm": "managed_off",
+          "methods": {
+            "GET": 349
+          },
+          "bytes": 37466586,
+          "parquet_files": 22,
+          "client_ms": 8294.889,
+          "server_ms": 8242.296,
+          "executor_active_ms": 8240.899579,
+          "storage_attempts": 349,
+          "whole_gets": 2,
+          "range_gets": 347
+        }
+      ],
+      "medians": {
+        "managed_off": {
+          "client_ms": 8248.044999999998,
+          "server_ms": 8195.104,
+          "storage_attempts": 349.0,
+          "bytes": 37466586.0,
+          "parquet_files": 22.0
+        },
+        "managed_on": {
+          "client_ms": 7452.303,
+          "server_ms": 7400.566,
+          "storage_attempts": 349.0,
+          "bytes": 37466586.0,
+          "parquet_files": 22.0
+        },
+        "fdw_on": {
+          "client_ms": 4142.892,
+          "server_ms": 4138.9985,
+          "storage_attempts": 349.0,
+          "bytes": 37466586.0,
+          "parquet_files": 22.0
+        }
+      }
+    }
+  }
+}

@@ -182,12 +182,15 @@ def scoped_transport_sql(db, pin, port, table, remote_table="events"):
 
 
 @contextmanager
-def observe_object_store():
+def observe_object_store(*, tcp_nodelay=False):
     requests = []
     s3 = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
 
     class ObjectStore(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Timed loopback runs write headers and body separately. Avoid a
+        # delayed-ACK wait on small responses on the client-facing socket.
+        disable_nagle_algorithm = tcp_nodelay
 
         def do_GET(self):
             self.relay()
