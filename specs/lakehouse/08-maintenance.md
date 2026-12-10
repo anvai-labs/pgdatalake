@@ -210,8 +210,10 @@ selection is a flagged M5 extension on the writer, not part of optimize.
   deleted. **This is the one operation that can destroy data if wrong**; dry-run
   report lists paths + last-modified + estimated recoverability.
 - Snapshot expiry never expires the current ref snapshot, tagged snapshots
-  (unless `force`), or snapshots referenced by in-progress Postgres transactions
-  (checked against the local `pg_lakehouse_table` pinned-snapshot registry).
+  (unless `force`), or a snapshot whose `(table_uuid, pin)` retention key it
+  cannot take exclusively; a reading cut holds that key shared for its whole
+  transaction ([retention](modules/retention.md)). No registry is consulted:
+  a registry row is not a hold.
 - Compaction reads at the current snapshot, writes new files, commits
   atomically — the same optimistic protocol as DML (doc 07). A compaction that
   loses the commit race retries (up to 3) then reports; it never blocks user

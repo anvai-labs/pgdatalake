@@ -8,6 +8,8 @@
 
 The scheduler considers size or oldest committed segment age. The initial target is 128 MiB per file with 32 MiB–4 GiB configurable bounds, and a proposed 60-second default age target (experimental 20 seconds, proposed range 5–300 seconds). A time-triggered flush can emit a smaller file. Cap each claim by bytes, rows and segment count. Wake after commit and use a bounded periodic recovery scan. Do not hold a SQL transaction across unbounded network waits.
 
+Publication holds `publication_key(table_uuid)` exclusively from before it writes the first object the new snapshot will reference until the catalog reply returns, so a removal's enumerate, try-lock and delete cannot interleave with a snapshot that starts referencing an object ([retention](retention.md)). The legacy staged publisher's `pg_advisory_xact_lock(relid)` must move to that key in the same slice: `relid` is a local OID, the binding's durable identity is `table_uuid`, and a removal that enumerates by the latter does not exclude a publisher that locks the former. The bound publisher takes the key at session level, because its catalog POST runs outside any transaction.
+
 | Persistent stage | Transition and rule |
 |---|---|
 | Eligible | Persist an exact claim and stable operation ID before uploading files. Record table UUID/ref and membership digest. |
