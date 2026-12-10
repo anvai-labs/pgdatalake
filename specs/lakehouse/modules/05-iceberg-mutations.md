@@ -46,7 +46,7 @@ on the fork build and, with `--stock`, on the stock PG19 package.
 | # | Case | Asserts |
 |---|---|---|
 | F1 | `INSERT` then `COMMIT`, no concurrency | exact read-back through the FDW; pyarrow reads the same rows from the committed file; a foreign table pinned to the older snapshot still returns the original rows; one append snapshot, one file set |
-| F2 | `INSERT` then `ROLLBACK`; `INSERT` in a savepoint then `ROLLBACK TO` | no new snapshot; the committed append excludes the rolled-back rows; no object referenced by any snapshot (rows are staged C-side: an aborted transaction uploads nothing) |
+| F2 | `INSERT` then `ROLLBACK`; `INSERT` in a savepoint then `ROLLBACK TO` | no new snapshot; the committed append excludes the rolled-back rows; no object referenced by any snapshot (rows are staged C-side: an aborted transaction uploads nothing) *(amended 2026-12-09: true below `lakehouse.direct_stage_max_size`; a streamed append (module 05c) uploads a file per subtransaction run before the commit, and an aborted transaction leaves those files as orphans — B2)* |
 | F3 | `COPY FROM` across a batch boundary and a file-size boundary | one append snapshot each; rows exact; files respect the target file size; inserted counts match |
 | F4 | Concurrent writer moves `main` (compatible append) | rebased and committed once; a non-rebaseable change is `40001` with no partial state after `1 + lakehouse.commit_retries` attempts (default 3; 1 → two, 0 → one) |
 | F5 | `statement_timeout` while the writer opens the table, during a one-row and a multi-batch `COPY` | no snapshot; the next transaction stages and commits normally |
@@ -56,6 +56,22 @@ on the fork build and, with `--stock`, on the stock PG19 package.
 | F9 | Packaging | unmodified PostgreSQL 19 PGXS build and the fork build both compile and link; `pg_dump`/restore of a writable table round-trips the option and no secret; the T6 control still passes on a non-writable table |
 | F10 | Two writable tables in one transaction, second commit fails | the first table's snapshot is committed (spec 07 §4's documented boundary for independent commit systems); reported with the table names for repair; the order is first-write order across six pairs of tables, and a failure at the first table commits nothing |
 | F11 | Fragmentation canary | files and bytes produced per single-row transaction reported to the operator; the product doc's cost statement holds (five single-row transactions: five snapshots, five 927-byte data files, ten metadata objects) |
+
+The bounded-staging band ([module 05c](05c-fdw-bounded-staging.md), landed
+2026-12-09) is qualified by B1–B9 in the same fixture.
+
+| # | Case | Asserts |
+|---|---|---|
+| B1 | `COPY` of 200000 rows with `lakehouse.direct_stage_max_size = '1MB'`, the entry's contexts queried inside the transaction | the rows context is gone and the entry's own context stays under the threshold (512 kB observed); one snapshot; every row in the committed file (pyarrow) and in the read-back |
+| B2 | streamed rows, `ROLLBACK` | no snapshot; the uploaded file is an orphan; no row |
+| B3 | streamed rows, `ROLLBACK TO` a savepoint | the committed snapshot holds the first and third statements only (six rows); exactly one uploaded file — the savepoint's, two rows — is unreferenced |
+| B4 | a released savepoint | `RELEASE` then `ROLLBACK TO` a later savepoint keeps the released rows and drops the later ones; a rollback to a savepoint taken before a released one drops its rows too, leaving nothing to commit |
+| B5 | every streamed row rolled back | the pending count is zero: no snapshot and no request, with and without an uploaded orphan |
+| B6 | below the threshold | the entry's rows context holds the staged rows; F2's one-file-across-a-savepoint case pins the staged commit |
+| B7 | streamed, three subtransaction runs below the file target (top, savepoint, top after `RELEASE`) | one snapshot, three data files, all referenced, 30000 rows |
+| B9 | 100000 one-kilobyte rows with `lakehouse.target_file_size = 32768`, streamed | four files (32875, 32864, 32864, 1397 rows), each within the target in JSON bytes — the estimate (64 bytes a row) would make one file; the stock package, without the GUC, skips the case |
+| B10 | a switch that fails catchably | the switch is all or nothing: a wide `INSERT` that crosses a 16 kB threshold and then hits the codec's NaN refusal, inside a PL/pgSQL `EXCEPTION` block, lands only the row after the block; the same failure inside a savepoint that is rolled back lands the outer rows once (the failed switch's uploaded file is an orphan) and the savepoint's rows never — with the streamed flag set after the loop, rolled-back rows committed and the outer rows twice |
+| B11 | a switch whose first push fails on an outer row | an outer row the codec refuses (a NaN staged below the threshold, rendered for the first time by the switch an inner statement triggers) comes back loudly at `COMMIT` after the inner statement recovers — the transaction aborts, no request, no row — where a switch that stayed streamed would have committed without the outer rows; the control without the NaN commits every row once |
 
 ### Resolving a physical row during a PostgreSQL mutation
 

@@ -1,9 +1,13 @@
 # FDW direct append: bounded staging (proposed design)
 
-**Status: PROPOSAL — design, not implemented.** Until it lands, module 05b's
-contract holds as written: a direct append holds its rows in the
-transaction's memory until pre-commit, and a large `COPY` costs memory in
-proportion to its rows. Nothing here changes a released behavior.
+**Status: IMPLEMENTED 2026-12-09** (`fdw_modify.c`'s streamed mode; the
+writer's `pg_datalake_write_push_sub`, `pg_datalake_write_discard_from`
+and `pg_datalake_write_pending_rows`; qualified by B1–B9 of
+[fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)
+on the fork build and the stock PG19 package). *(Superseded 2026-12-09:
+this page opened as "PROPOSAL — design, not implemented" on the same day
+it was designed, #237; the design text below is kept as written, with the
+implementation's departures noted in §7.)*
 
 **Read** [module 05b](05b-fdw-direct-writes.md) (the band this extends),
 [module 05](05-iceberg-mutations.md) and [spec 07 §2](../07-transactions.md#2-commit-protocol-managed-write-single-table).
@@ -178,10 +182,48 @@ tables; any change to what a `COMMIT` asserts or to the commit bound.
 
 ## 6. Supersession record
 
-When this lands: strike 05b §8's last bullet with a dated landed note, move
-B1–B9 into module 05's boundary-contract table next to F1–F11, amend that
-table's F2 row — its parenthetical "rows are staged C-side: an aborted
-transaction uploads nothing" is true below the threshold only, and B2
-asserts uploaded orphans after a streamed abort — with a dated note, and
-add the GUC to spec 07 §2's note on the commit protocol. Until then 05b's
-text is the contract.
+*Executed 2026-12-09:* 05b §8's last bullet is struck with its landed
+note, B1–B9 sit in module 05's boundary-contract table next to F1–F11 with
+F2's parenthetical amended by a dated note, and spec 07 §2's commit
+protocol names the GUC.
+
+## 7. Where the implementation departs from the design
+
+1. **The staging threshold is read off the rows' own context.** The staged
+   rows and their copies live in a child of the entry's context
+   ("lakehouse FDW rows"); its `mem_allocated` is the measure, and the
+   switch frees the rows by deleting that context in one step. The
+   entry's own context ("lakehouse FDW write") keeps the descriptor, the
+   identity and the bookkeeping — B1 observes 512 kB of it after a
+   200000-row `COPY` (the row strings rendered at the switch are palloc'd
+   there and freed; an allocset keeps its blocks).
+2. **The GUC is `lakehouse.direct_stage_max_size`, 0 to 1 GB in kB.** It is
+   registered with the band's other shared settings, so the stock package
+   has it; the stock package has no `lakehouse.target_file_size`, so B9's
+   case is skipped there.
+3. **A discard failure is reported, not raised.** The subtransaction-abort
+   callback may not raise an ERROR; the only failure the discard knows (a
+   buffer that cannot be re-created) is logged as a WARNING and left to
+   the commit.
+4. **A streamed entry's commit count is the writer's pending rows**, and
+   the `PRE_PREPARE` refusal consults the same count; a staged entry keeps
+   its `nrows`.
+5. **The switch is all or nothing.** A push in the switch loop can fail
+   catchably — the shared codec refuses a NaN float or an infinite date
+   when the row is rendered, an upload can fail, a cancel can land — and a
+   statement that recovers from that failure (an `EXCEPTION` block,
+   `ROLLBACK TO SAVEPOINT`) must find the entry exactly as it was. So the
+   failure path drops whatever the switch pushed (the session was empty
+   before it; uploaded files become orphans), returns the entry to staged
+   mode, and re-raises: the abort callback prunes the arrays by
+   subtransaction id as before, and `PRE_COMMIT` pushes the survivors
+   through the plain push — a NaN refused in the switch is refused again
+   there, loudly, as it always was; an outer row the codec refuses is
+   refused at `COMMIT`, never dropped from a committed transaction. The
+   first implementation set the streamed flag after the loop, so a caught
+   failure left the entry half-switched (rolled-back rows committed,
+   surviving rows twice — the first review's blocker); the second set it
+   before the loop without the reset, which would have silently lost the
+   outer rows a first-push failure left unpushed. B10 pins the first
+   failure's two shapes, B11 the second's (an outer NaN row rendered for
+   the first time by the switch an inner statement triggers).

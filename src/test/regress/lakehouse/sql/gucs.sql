@@ -21,6 +21,17 @@ SET lakehouse.commit_retries = -1;
 SET lakehouse.commit_retries = 21;
 RESET lakehouse.commit_retries;
 SHOW lakehouse.commit_retries;
+-- the memory a direct append stages before streaming rows into the writer
+-- (module 05c); 0 streams from the first row
+SHOW lakehouse.direct_stage_max_size;
+SET lakehouse.direct_stage_max_size = '1MB';
+SHOW lakehouse.direct_stage_max_size;
+SET lakehouse.direct_stage_max_size = 0;
+SHOW lakehouse.direct_stage_max_size;
+SET lakehouse.direct_stage_max_size = -1;
+SET lakehouse.direct_stage_max_size = '2GB';
+RESET lakehouse.direct_stage_max_size;
+SHOW lakehouse.direct_stage_max_size;
 
 -- session set/reset round-trip
 SET lakehouse.write_mode = 'staged';

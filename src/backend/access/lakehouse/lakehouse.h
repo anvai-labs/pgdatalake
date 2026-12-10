@@ -82,6 +82,14 @@ extern int	lakehouse_commit_retries;
 extern void lakehouse_commit_guc_init(void);
 
 /*
+ * lakehouse.direct_stage_max_size (kB): memory a direct append stages in
+ * the transaction before streaming rows into the writer; 0 streams from
+ * the first row (module 05c).
+ */
+extern int	lakehouse_direct_stage_max_size;
+extern void lakehouse_stage_guc_init(void);
+
+/*
  * reader_scope.c: the statement scope and its GUC, for both faces. A caller
  * opens its session with lakehouse_OpenSession wherever it runs: the core
  * gives it the statement's scope only while that statement is running it,
