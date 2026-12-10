@@ -1,5 +1,7 @@
 # Embedded published Iceberg reader
 
+For Python, PostgreSQL and native hosts, the proposed [catalog admission boundary](01a-catalog-contract.md#repository-and-package-boundaries) supplies the same scoped input to this reader. Each host owns authentication, residual evaluation and batch lifetime at its boundary.
+
 The public Rust interface opens one authorized, serial scan of a published
 Iceberg snapshot. The work packages below identify the supported Rust profile
 and the pending host integrations. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).

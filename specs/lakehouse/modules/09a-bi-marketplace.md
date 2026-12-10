@@ -1,5 +1,7 @@
 # Read-only BI pools and marketplace channels
 
+Use the [catalog profile research](09b-catalog-integration-profiles.md) when choosing a pilot. Offer discovery for a qualified definition source and enable reads only for an enrolled, separately qualified execution profile. The [repository boundary and delivery order](01a-catalog-contract.md#repository-and-package-boundaries) keep marketplace fulfillment in the downstream operator.
+
 Deploy stock PostgreSQL with the public FDW wherever the tenant or Anvai Lake
 can install the required extension. Expose a standard, read-only PostgreSQL
 endpoint near the enrolled Iceberg object store. Each reader serves the

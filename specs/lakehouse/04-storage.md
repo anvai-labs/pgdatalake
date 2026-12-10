@@ -137,7 +137,7 @@ the table's own location root and the store surface is constrained:
   in — and the opt-in API is test-only (`cfg(test)`), so the shipped
   binary structurally cannot open local paths. Explicit local-store
   deployments arrive with the M3 storage-profile work as a real
-  operator-facing option.
+  operator-facing option. The proposed [serverless attach profile](modules/01b-serverless-catalog-attach.md) would accept a directory capability from a trusted local host and enforce it on all descendants.
 - **Static S3 credentials are REQUIRED.** The ambient provider chain
   (env vars, IMDS probes) is removed: missing keys are a loud config
   error pointing at the user mapping — never a silent instance-role

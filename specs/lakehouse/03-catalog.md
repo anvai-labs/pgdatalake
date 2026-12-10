@@ -2,7 +2,8 @@
 
 The tier table below describes protocol design goals. Advertised operations require a [profile receipt](modules/09-cloud-profiles.md). For ambiguous commit outcomes use the [single-send recovery contract](modules/04a-publisher-recovery.md).
 
-The catalog is the source of truth for table existence, schema, and current
+For discovered provider-native tables and indexes, use the proposed [source precedence and table-definition contract](modules/01a-catalog-contract.md#portable-table-definition-and-source-of-truth). For a published Iceberg table, its enrolled
+catalog is the source of truth for table existence, schema, and current
 snapshot. Postgres keeps only a **cache** of it (relcache entry per attached
 table), never authoritative metadata, with one exception: managed tables carry a
 `pg_lakehouse_table` row so a dropped/renamed Postgres table can be reconciled
@@ -62,8 +63,7 @@ only where its authentication, routing or protocol semantics require it.
 
 ## 3. Namespace ↔ Postgres mapping
 
-- Iceberg `namespace` levels: Glue/REST-generic have multi-level; Unity has 3
-  (catalog.schema.table). Postgres has schema.table.
+- Iceberg REST identifiers carry namespace components. Glue places a single namespace below a possibly nested catalog. Unity's three-part name is catalog, schema and table. PostgreSQL exposes schema and table. [Glue namespace routing](https://docs.aws.amazon.com/glue/latest/dg/connect-glu-iceberg-rest.html)
 - Rule: **the last namespace level maps to the Postgres schema**; higher levels are
   folded into the catalog's `namespace_prefix` option
   (`namespace_prefix 'analytics'` → always within that namespace).
@@ -92,3 +92,7 @@ only where its authentication, routing or protocol semantics require it.
 | Catalog unreachable at commit time | Ambiguous direct completion returns `40003`. A staged send with unknown disposition stays lookup-only; retain the intent and its objects |
 | Remote table deleted under us | `loadTable` 404 → rel marked invalid; SELECT errors `iceberg_table_dropped`, DDL hint to re-attach |
 | Schema drift by another engine | On next metadata load: if schema is *compatible* (additive), transparently adapted; if incompatible (type narrowed / column dropped that we use) → ERROR with diff printout |
+
+## Superseded
+
+2026-12-10. Section 3 previously described Glue as supporting multiple Iceberg namespace levels. AWS defines the nesting at the catalog level. Preserve both component sequences when mapping a discovered table into PostgreSQL. [AWS Glue route mapping](https://docs.aws.amazon.com/glue/latest/dg/connect-glu-iceberg-rest.html)
