@@ -22,6 +22,11 @@ enum Case {
     DuplicateSchema,
     SiblingPin,
     Partitioned,
+    EvolvedSpec,
+    DuplicateSpec,
+    AbsentDefaultSpec,
+    UnknownPartitionSource,
+    UnqualifiedTransform,
     WrongSpec,
     MissingSpec,
     Advanced,
@@ -106,7 +111,13 @@ fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
                 metadata["current-snapshot-id"] = json!(ANCHOR);
                 metadata["refs"]["main"]["snapshot-id"] = json!(ANCHOR);
             }
-            let fields = if matches!(case, Case::Partitioned) {
+            let fields = if matches!(
+                case,
+                Case::Partitioned
+                    | Case::EvolvedSpec
+                    | Case::UnknownPartitionSource
+                    | Case::UnqualifiedTransform
+            ) {
                 json!([{"field-id": 1000, "source-id": 1, "name": "id", "transform": "identity"}])
             } else {
                 json!([])
@@ -122,6 +133,24 @@ fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
             }
         }
         match case {
+            Case::EvolvedSpec | Case::DuplicateSpec => {
+                let historical = if matches!(case, Case::DuplicateSpec) {
+                    7
+                } else {
+                    0
+                };
+                metadata["partition-specs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"spec-id": historical, "fields": []}));
+            }
+            Case::AbsentDefaultSpec => metadata["partition-specs"][0]["spec-id"] = json!(0),
+            Case::UnknownPartitionSource => {
+                metadata["partition-specs"][0]["fields"][0]["source-id"] = json!(99);
+            }
+            Case::UnqualifiedTransform => {
+                metadata["partition-specs"][0]["fields"][0]["transform"] = json!("bucket[16]");
+            }
             Case::MissingSchemaId => {
                 metadata["schemas"][0]
                     .as_object_mut()
@@ -286,10 +315,13 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
 }
 
 #[test]
-fn v3_anchor_requires_an_exact_main_stable_schema_and_enrolled_unpartitioned_spec() {
+fn v3_anchor_requires_exact_main_stable_schema_and_unambiguous_enrolled_specs() {
     for case in [
         Case::Advanced,
-        Case::Partitioned,
+        Case::DuplicateSpec,
+        Case::AbsentDefaultSpec,
+        Case::UnknownPartitionSource,
+        Case::UnqualifiedTransform,
         Case::WrongSpec,
         Case::MissingSpec,
         Case::MissingSchema,
@@ -309,6 +341,31 @@ fn v3_anchor_requires_an_exact_main_stable_schema_and_enrolled_unpartitioned_spe
         };
         assert!(owner.is_null());
         assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn identity_partition_anchors_admit_reads_without_granting_local_deletes() {
+    for case in [Case::Drop, Case::Partitioned, Case::EvolvedSpec] {
+        let (endpoint, worker) = provider(case, true);
+        let req = request(&endpoint);
+        let mut status = PgDatalakeReadStatus::ReadUnavailable;
+        let mut owner = unsafe {
+            pg_datalake_managed_read_observe(
+                &raw const req,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+        assert!(unsafe { pg_datalake_managed_read_is_v3_anchor(owner) });
+        assert_eq!(
+            unsafe { pg_datalake_managed_read_allows_local_v3_delete(owner) },
+            matches!(case, Case::Drop)
+        );
+        unsafe { pg_datalake_managed_read_observation_drop(&raw mut owner) };
         worker.join().unwrap();
     }
 }

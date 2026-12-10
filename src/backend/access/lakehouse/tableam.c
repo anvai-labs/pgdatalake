@@ -2197,7 +2197,7 @@ typedef struct LakehouseTableScanDescData
 	int			n_overlay_row_counts;
 	struct ManagedReadObservation *read_observation;
 	ManagedReadAdmission admission;
-	bool		v3_anchor;
+	bool		v3_local_delete_allowed;
 
 	/*
 	 * The relation's one committed managed v3 tombstone (spec 18, the ledger
@@ -3821,11 +3821,9 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
  * commit, and resolve its durable file identity to a task in this scan
  * before output.
  *
- * Deliberately not gated on scan->v3_anchor: the read costs one prepared
- * SPI statement per scan descriptor on every capture-bound relation, and
- * a pending tombstone on a scan that is not at a v3 anchor is an
- * inconsistent state the check below refuses (55000) rather than serving
- * the row.  Gating would turn that refusal into a silent serve.
+ * Check the ledger for every capture-bound scan. A pending tombstone on a
+ * layout outside the local DELETE profile is inconsistent state (55000).
+ * Skipping this check could silently return the wrong rows.
  */
 static void
 load_managed_v3_tombstone(LakehouseTableScanDesc scan)
@@ -3873,7 +3871,11 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 				if (isnull)
 					elog(ERROR, "managed v3 tombstone has an incomplete locator");
 			}
-			if (!scan->v3_anchor || scan->cut_pin != DatumGetInt64(values[3]) ||
+			if (!scan->v3_local_delete_allowed)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed v3 tombstone requires a single enrolled unpartitioned spec")));
+			if (scan->cut_pin != DatumGetInt64(values[3]) ||
 				memcmp(&scan->admission.binding, DatumGetUUIDP(values[0]), sizeof(pg_uuid_t)) != 0 ||
 				memcmp(&scan->admission.authority, DatumGetUUIDP(values[1]), sizeof(pg_uuid_t)) != 0 ||
 				memcmp(&scan->admission.table_uuid, DatumGetUUIDP(values[2]), sizeof(pg_uuid_t)) != 0)
@@ -4110,7 +4112,8 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		managed_read_status_error(status, errbuf,
 								  "managed read could not observe the enrolled catalog");
 	scan->read_observation = observation;
-	scan->v3_anchor = v3_anchor = pg_datalake_managed_read_is_v3_anchor(observation);
+	v3_anchor = pg_datalake_managed_read_is_v3_anchor(observation);
+	scan->v3_local_delete_allowed = pg_datalake_managed_read_allows_local_v3_delete(observation);
 	scan->cut_proved = false;
 
 	pin_count = (int) pg_datalake_managed_read_pin_count(observation);
@@ -5139,11 +5142,11 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 				 errmsg("managed v3 DELETE requires extension version 1.34 or later"),
 				 errdetail("The ledger lakehouse.managed_v3_tombstones does not exist in this database: its extension is still below the version that created it."),
 				 errhint("ALTER EXTENSION lakehouse UPDATE;")));
-	if (!scan->v3_anchor || !scan->cut_installed ||
+	if (!scan->v3_local_delete_allowed || !scan->cut_installed ||
 		rel->trigdesc != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("managed v3 DELETE requires an enrolled v3 anchor with no triggers")));
+				 errmsg("managed v3 DELETE requires a single enrolled unpartitioned v3 spec with no triggers")));
 	decode_lakehouse_tid_for_dml(tid, &task, &position);
 	if (!pg_datalake_scan_resolve_row(scan->session, task, position, &row) ||
 		row.parent_snapshot_id != scan->cut_pin ||

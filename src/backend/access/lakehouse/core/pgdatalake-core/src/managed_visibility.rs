@@ -1,15 +1,68 @@
 //! Select the published snapshot and local overlay for one managed append read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::catalog::metadata::{FormatVersion, TableMetadata};
 
 mod ancestry;
 pub(crate) mod pending;
 
 pub use ancestry::{ManagedAncestry, ManagedCatalogObservation};
 pub use pending::{PendingHeadAttempt, SealedPendingMember};
+
+/// Partition layouts qualified for reading an exact v3 anchor with empty membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedV3PartitionLayout {
+    SingleUnpartitioned,
+    IdentityHistory,
+}
+
+impl ManagedV3PartitionLayout {
+    /// Classify the partition declarations after the host has certified a stable schema.
+    /// This grants no visibility. Manifest decoding checks each selected file's partition tuple.
+    #[must_use]
+    pub(crate) fn for_enrollment(metadata: &TableMetadata, enrolled: i32) -> Option<Self> {
+        if metadata.format_version != FormatVersion::V3
+            || enrolled < 0
+            || metadata.default_partition_spec_id != Some(enrolled)
+        {
+            return None;
+        }
+        if matches!(metadata.partition_specs.as_slice(), [spec] if spec.spec_id == enrolled && spec.fields.is_empty())
+        {
+            return Some(Self::SingleUnpartitioned);
+        }
+        let schema = metadata.current_schema()?;
+        let fields: BTreeSet<_> = schema.fields.iter().map(|field| field.id).collect();
+        let mut specs = BTreeSet::new();
+        let mut sources_by_field = BTreeMap::new();
+        for spec in &metadata.partition_specs {
+            if spec.spec_id < 0 || !specs.insert(spec.spec_id) {
+                return None;
+            }
+            let mut names = BTreeSet::new();
+            let mut sources = BTreeSet::new();
+            for field in &spec.fields {
+                if field.transform != "identity"
+                    || !fields.contains(&field.source_id)
+                    || field.field_id <= 0
+                    || field.name.is_empty()
+                    || !names.insert(&field.name)
+                    || !sources.insert(field.source_id)
+                    || sources_by_field
+                        .insert(field.field_id, field.source_id)
+                        .is_some_and(|source| source != field.source_id)
+                {
+                    return None;
+                }
+            }
+        }
+        specs.contains(&enrolled).then_some(Self::IdentityHistory)
+    }
+}
 
 /// The enrolled remote ref and local capture lineage. A lineage spans
 /// capture binding generations while its incarnation and remote scope agree.

@@ -669,18 +669,68 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
                           md["default-spec-id"], pin)
     pointer = "/" + enrolled["metadata-location"].removeprefix("s3://")
     refused = import_module("managed-v3-delete-guard").refused
-    for segments in (0, 1):
-        if segments:
-            sql(db, "INSERT INTO managed VALUES (3, 25)")
-        assert int(sql(db, f"SELECT count(*) FROM {SEG} WHERE relid='managed'::regclass")) == segments
-        for statement in ("SELECT id, grp FROM managed", "SELECT count(*) FROM managed"):
-            requests.clear()
-            refused(db, f"SET ROLE {reader}; {statement}", "0A000", "unpartitioned spec")
-            assert requests and all(r[1] == "GET" and unquote(urlsplit(r[2]).path) == pointer
-                                    and r[4] in (200, 206) and r[5] for r in requests), requests
-            print(json.dumps({"case": "evolved-managed-refusal", "pin": str(pin), "statement": statement,
-                              "visible_segments": segments, "sqlstate": "0A000", "metadata_gets": len(requests),
-                              "object_response_bytes": sum(r[6] for r in requests)}))
+    statements = (
+        "SELECT id, grp FROM {} ORDER BY id, grp",
+        "SELECT id FROM {} WHERE grp BETWEEN 20::bigint AND 30::bigint ORDER BY id",
+        "SELECT count(*) FROM {}",
+    )
+    requests.clear()
+    role = f"SET ROLE {reader}; "
+    assert "managed_count_cut" in sql(db, role + "EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM managed")
+    assert not requests, requests
+    settings = "SET lakehouse.rowgroup_pruning=on; "
+    for statement in statements:
+        requests.clear()
+        expected = sql(db, settings + statement.format("after_delete"))
+        fdw_methods = dict(Counter(r[1] for r in requests))
+        fdw_bytes = sum(r[6] for r in requests)
+        requests.clear()
+        actual = sql(db, settings + role + statement.format("managed"))
+        assert actual == expected, (statement, expected, actual)
+        assert requests and all(r[1] in ("GET", "HEAD") and r[4] in (200, 206) and r[5] for r in requests)
+        opened = {unquote(urlsplit(r[2]).path) for r in requests}
+        assert pointer in opened and any(path.endswith(".puffin") for path in opened), opened
+        print(json.dumps({"case": "evolved-managed-empty-cut", "pin": str(pin), "statement": statement.format("managed"),
+                          "fdw_object_methods": fdw_methods, "fdw_object_response_bytes": fdw_bytes,
+                          "rows": actual.splitlines(), "object_methods": dict(Counter(r[1] for r in requests)),
+                          "object_response_bytes": sum(r[6] for r in requests)}))
+
+    sql(db, f"GRANT DELETE ON managed TO {reader}")
+    refused(db, "SET lakehouse.experimental_v3_delete=on; " + role + "DELETE FROM managed WHERE id=3",
+            "0A000", "unpartitioned")
+    assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "0"
+
+    # A restored ledger row on this read-only layout must fail closed on both paths.
+    # The real target belongs to the v2 parent file that remains live at this pin.
+    target = scoped.trino(f'SELECT "$path" FROM iceberg.{db}.events FOR VERSION AS OF {pin} WHERE id = 1')
+    seed = f"""INSERT INTO lakehouse.managed_v3_tombstones
+        (relid, binding_id, authority_id, table_uuid, parent_snapshot_id, data_file, data_sequence_number, row_position)
+        SELECT relid, binding_id, authority_id, table_uuid, {pin}, convert_to('{target}', 'UTF8'), 1, 0
+        FROM lakehouse.managed_capture_bindings WHERE relid='managed'::regclass;"""
+    for statement in (statements[0], statements[2]):
+        refused(db, "BEGIN; " + seed + role + statement.format("managed"), "55000",
+                "tombstone requires a single enrolled unpartitioned spec")
+    assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "0"
+
+    # First fetch happens after another backend commits a duplicate ID. Both
+    # cursors use their DECLARE snapshots. Fresh statements see the new segment.
+    with scoped.login(db, sql(db, "SELECT current_user")) as run:
+        run(role)
+        run("BEGIN ISOLATION LEVEL READ COMMITTED")
+        run("DECLARE held_rows NO SCROLL CURSOR FOR " + statements[1].format("managed"))
+        run("DECLARE held_count NO SCROLL CURSOR FOR " + statements[2].format("managed"))
+        sql(db, "INSERT INTO managed VALUES (3, 25)")
+        assert run("FETCH ALL FROM held_rows") == ["3", "3", "4", "5", "6", "7"]
+        assert run("FETCH ALL FROM held_count") == ["8"]
+        run("COMMIT")
+    assert sql(db, f"SELECT count(*) FROM {SEG} WHERE relid='managed'::regclass") == "1"
+    for statement in (statements[0], statements[2]):
+        requests.clear()
+        refused(db, role + statement.format("managed"), "55000", "no compatible snapshot")
+        assert requests and all(r[1] == "GET" and unquote(urlsplit(r[2]).path) == pointer
+                                and r[4] in (200, 206) and r[5] for r in requests), requests
+        print(json.dumps({"case": "evolved-managed-visible-segment", "pin": str(pin), "statement": statement.format("managed"),
+                          "visible_segments": 1, "sqlstate": "55000", "metadata_gets": len(requests)}))
 
 
 def check_partition_evolution(rust_reader, managed_anchor=False):
