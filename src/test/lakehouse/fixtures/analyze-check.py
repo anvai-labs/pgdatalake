@@ -41,12 +41,13 @@ def main():
           "WITH (format_version = 2)")
     trino(f"INSERT INTO {table} "
           "SELECT x, CAST(x % 7 AS varchar) FROM UNNEST(sequence(1, 5000)) u(x)")
-    # multi-task, reservoir-exercising table: 15 INSERTs = 15 data files =
-    # 15 scan tasks; 150k total rows > 4x default targrows (120k) so the
-    # reservoir replacement branch runs across task boundaries. (The
-    # single-batch 5000-row table exits the sampler before batch
-    # exhaustion and cannot catch advance bugs — it pins selectivity
-    # only.) Trino caps sequence() at 10k entries, hence 10k per INSERT.
+    # multi-task table: 15 INSERTs = 15 data files = 15 scan tasks, well
+    # within lakehouse.analyze_budget_mb, so the stratified sampler spreads
+    # its 30k positions across all fifteen tasks. (The single-batch
+    # 5000-row table holds one task only — it pins selectivity, not the
+    # advance across tasks. The reservoir branch is the budget-limited
+    # mode's, pinned by fdw-analyze-spread-check.py.) Trino caps sequence()
+    # at 10k entries, hence 10k per INSERT.
     trino(f"CREATE TABLE {big} (id bigint, grp varchar) "
           "WITH (format_version = 2)")
     for part in range(15):
@@ -99,8 +100,8 @@ def main():
             sql(name, "ANALYZE dead_events",
                 error="08000: lakehouse")
 
-            # multi-task + reservoir: ANALYZE over 5 tasks / 150k rows;
-            # selectivity must still reflect the real 7-distinct NDV
+            # multi-task stratified sample: ANALYZE over 15 tasks / 150k
+            # rows; selectivity must still reflect the real 7-distinct NDV
             sql(name, "CREATE FOREIGN TABLE events_big (id bigint, "
                       "grp varchar) SERVER s "
                       f"OPTIONS (table '{ns}.events_big');")
@@ -112,7 +113,7 @@ def main():
             assert r2 and 17000 <= r2[0] <= 26000, r2
 
             print(f'{{"case": "analyze", "ndv_selectivity_rows": {r[0]}, '
-                  f'"reservoir_rows": {r2[0]}}}',
+                  f'"multitask_rows": {r2[0]}}}',
                   flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")

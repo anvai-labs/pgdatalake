@@ -304,6 +304,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/agg-pullup-check.py
           python3 src/test/lakehouse/fixtures/relsize-check.py
           python3 src/test/lakehouse/fixtures/analyze-check.py
+          python3 src/test/lakehouse/fixtures/fdw-analyze-spread-check.py
           python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$pg_bin" \
             --module "$("$pg_bin/pg_config" --pkglibdir)/lakehouse.so" --server-limit 6
           python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino --managed-anchor \

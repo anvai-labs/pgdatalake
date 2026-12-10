@@ -1,4 +1,12 @@
-"""Check complete and budget-limited FDW ANALYZE on delete-bearing pins."""
+"""Check FDW ANALYZE on delete-bearing pins.
+
+ANALYZE reads every file of the table to its end, so reltuples is the
+surviving row count at the pin whether the sample covers every row
+(complete, fragmented) or is 300 positions of a larger table (sampled,
+one row in five). A table no larger than the sample is taken whole, every
+position on its own row: all 100 distinct values of a 100-row table are
+recorded (whole).
+"""
 
 import importlib
 import json
@@ -60,6 +68,32 @@ def check_table(db, local, remote, physical, deleted, data_files, expected_estim
     return {"pin": str(pin), "physical_rows": physical, "live_rows": live,
             "catalog_rows": estimate, "data_files": data_files, "data_bytes": sum(sizes),
             "catalog_pages": pages, "manifest_pages": manifest_pages}
+
+
+def check_whole(db):
+    """A table no larger than the sample is taken whole, one position per
+    row: the histogram of the 100 unique ids is the ids themselves."""
+    pin = int(trino(f"""SELECT snapshot_id FROM iceberg.{db}."whole$history"
+                       ORDER BY made_current_at DESC LIMIT 1"""))
+    sql(db, f"""
+        CREATE FOREIGN TABLE whole (id bigint, seq bigint) SERVER lake
+            OPTIONS (table '{db}.whole', snapshot_id '{pin}');
+        SET default_statistics_target = 100;
+        ANALYZE whole;
+    """)
+    histogram, tuples, ndistinct = sql(db, """
+        SELECT s.histogram_bounds::text, c.reltuples::bigint, s.n_distinct::text
+        FROM pg_stats s
+        JOIN pg_class c ON c.relname = s.tablename
+        JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = s.schemaname
+        WHERE s.tablename = 'whole' AND s.attname = 'id'
+    """).split("|")
+    expected = "{" + ",".join(str(n) for n in range(1, 101)) + "}"
+    assert histogram == expected, (pin, histogram)
+    assert int(tuples) == 100, (pin, tuples)
+    assert float(ndistinct) == -1.0, (pin, ndistinct)
+    return {"pin": str(pin), "rows": int(tuples), "histogram_first": 1,
+            "histogram_last": 100}
 
 
 def plan_offline(db, tables, offline, catalog_requests, object_requests):
@@ -128,11 +162,12 @@ def main():
     small = f"iceberg.{db}.small"
     large = f"iceberg.{db}.large"
     fragmented = f"iceberg.{db}.fragmented"
+    whole = f"iceberg.{db}.whole"
     catalog = os.environ.get("LH_CATALOG", "http://127.0.0.1:8181/catalog")
     storage = os.environ.get("LH_S3", "http://127.0.0.1:9000")
     trino(f"CREATE SCHEMA iceberg.{db}")
     try:
-        for table in (small, large, fragmented):
+        for table in (small, large, fragmented, whole):
             trino(f"CREATE TABLE {table} (id bigint, seq bigint) WITH (format_version = 2)")
         trino(f"INSERT INTO {small} VALUES (10,1), (20,2), (20,3), (30,4)")
         trino(f"DELETE FROM {small} WHERE seq = 3")
@@ -142,6 +177,7 @@ def main():
         trino(f"INSERT INTO {fragmented} VALUES (20,2)")
         trino(f"INSERT INTO {fragmented} VALUES (30,4)")
         trino(f"DELETE FROM {fragmented} WHERE seq = 3")
+        trino(f"INSERT INTO {whole} SELECT n, n FROM UNNEST(sequence(1, 100)) AS t(n)")
 
         sql("postgres", f"CREATE DATABASE {db}")
         try:
@@ -161,20 +197,23 @@ def main():
                 tables = {
                     "complete": check_table(db, "complete", "small", 4, 1, 1, 3),
                     "fragmented": check_table(db, "fragmented", "fragmented", 4, 1, 3, 3),
-                    "bounded": check_table(db, "bounded", "large", 1500, 1, 1, 1500),
+                    "sampled": check_table(db, "sampled", "large", 1500, 1, 1, 1499),
                     "floating": check_table(db, "floating", "fragmented", 4, 1, 3, 3, pinned=False),
                 }
+                whole_stats = check_whole(db)
                 plan_offline(db, tables, offline, catalog_requests, object_requests)
                 planning_counts = (len(catalog_requests), len(object_requests))
                 cursor = check_cursor_pin(db, tables["complete"]["pin"])
                 print(json.dumps({"case": "fdw-analyze-visible", **tables,
                                   "planning_catalog_requests": planning_counts[0],
                                   "planning_object_requests": planning_counts[1],
+                                  "whole": whole_stats,
                                   "cursor": cursor,
                                   "pg": sql(db, "SHOW server_version_num")}))
         finally:
             sql("postgres", f"DROP DATABASE {db} WITH (FORCE)")
     finally:
+        trino(f"DROP TABLE IF EXISTS {whole}")
         trino(f"DROP TABLE IF EXISTS {fragmented}")
         trino(f"DROP TABLE IF EXISTS {large}")
         trino(f"DROP TABLE IF EXISTS {small}")

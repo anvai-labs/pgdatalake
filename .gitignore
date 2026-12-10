@@ -44,3 +44,5 @@ lib*.pc
 /tmp_install/
 /portlock/
 .claude/settings.local.json
+# Python bytecode of the fixture and script directories
+__pycache__/
