@@ -1,9 +1,8 @@
-//! Manifest-list / manifest Avro readers (Iceberg spec, specs/lakehouse/
-//! 06-execution.md scan planning). Slice 5: manifest-list entries.
+//! Decode Iceberg Avro manifest lists and manifests into scan-planning records.
 
-//! Manifest-list / manifest Avro readers (Iceberg spec, specs/lakehouse/
-//! 06-execution.md scan planning). Slice 5: manifest-list entries. Manifest
-//! (data-file) records land with the scan-planning slice.
+mod read_profile;
+use read_profile::AvroManifestVersion;
+pub(crate) use read_profile::ManifestReadProfile;
 
 use apache_avro::{Reader as AvroReader, Schema as AvroSchema};
 use serde::{Deserialize, Serialize};
@@ -49,8 +48,8 @@ pub struct ManifestListEntry {
     pub manifest_path: String,
     pub manifest_length: i64,
     pub partition_spec_id: i32,
-    /// v2: 0 = data, 1 = position deletes, 2 = equality deletes (None for
-    /// v1 files). Needed to carry manifests forward across snapshots.
+    /// Manifest content: 0 = data, 1 = deletes (absent in v1).
+    /// Individual delete entries identify their delete representation.
     pub content: Option<i32>,
     pub added_snapshot_id: i64,
     pub added_files_count: Option<i64>,
@@ -69,21 +68,23 @@ pub struct ManifestListEntry {
 /// schema; we validate it against the spec shape rather than trusting the
 /// embedded schema blindly (metadata fuzz target, doc 10 §4).
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
-    parse_manifest_list_impl(bytes, false)
-}
-
-pub(crate) fn parse_manifest_list_without_encryption(
-    bytes: &[u8],
-) -> Result<Vec<ManifestListEntry>, StorageError> {
-    parse_manifest_list_impl(bytes, true)
+    parse_manifest_list_impl(bytes, None, false)
 }
 
 fn parse_manifest_list_impl(
     bytes: &[u8],
+    table_version: Option<FormatVersion>,
     reject_key_metadata: bool,
 ) -> Result<Vec<ManifestListEntry>, StorageError> {
     let reader = AvroReader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest-list avro: {e}")))?;
+    AvroManifestVersion::read(
+        reader
+            .user_metadata()
+            .get("format-version")
+            .map(Vec::as_slice),
+        table_version,
+    )?;
     validate_schema(reader.writer_schema())?;
     let mut out = Vec::new();
     for value in reader {
@@ -313,57 +314,39 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 /// unknown extra fields are ignored. Legacy callers without a manifest list
 /// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
-    parse_manifest_impl(bytes, None).map(|(entries, _)| entries)
-}
-
-/// The containing manifest-list entry supplies the committed snapshot ID
-/// for nullable `snapshot_id` fields in v2 and v3 manifests. The second
-/// result indicates whether partition fields were bound by ID.
-pub(crate) fn parse_manifest_with_list_entry(
-    bytes: &[u8],
-    list_entry: &ManifestListEntry,
-    partition_spec: &PartitionSpec,
-    table_format: FormatVersion,
-) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
-    parse_manifest_impl(
-        bytes,
-        Some(ManifestScope {
-            list_entry,
-            partition_spec,
-            table_format,
-        }),
-    )
+    parse_manifest_impl(bytes, None, None).map(|(entries, _)| entries)
 }
 
 struct ManifestScope<'a> {
     list_entry: &'a ManifestListEntry,
     partition_spec: &'a PartitionSpec,
-    table_format: FormatVersion,
 }
 
 fn parse_manifest_impl(
     bytes: &[u8],
+    table_version: Option<FormatVersion>,
     scope: Option<ManifestScope<'_>>,
 ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
-    let file_schema = validate_manifest_schema(reader.writer_schema())?;
     let metadata = reader.user_metadata();
-    let manifest_format = metadata.get("format-version").map(Vec::as_slice);
+    let version = AvroManifestVersion::read(
+        metadata.get("format-version").map(Vec::as_slice),
+        table_version,
+    )?;
+    let file_schema = validate_manifest_schema(reader.writer_schema())?;
+    let v3 = table_version == Some(FormatVersion::V3);
     let partition_fields = match &scope {
-        Some(scope) if scope.table_format == FormatVersion::V3 || manifest_format != Some(b"1") => {
-            let require_ids =
-                scope.table_format == FormatVersion::V3 || manifest_format == Some(b"2");
+        Some(scope) if v3 || version != AvroManifestVersion::V1 => {
+            let require_ids = v3 || version == AvroManifestVersion::V2;
             partition_field_names(file_schema, scope.partition_spec, require_ids)?
         }
         _ => None,
     };
-    let allow_opaque = scope
-        .as_ref()
-        .is_some_and(|scope| scope.table_format == FormatVersion::V2);
+    let allow_opaque = table_version == Some(FormatVersion::V2);
     let added_snapshot = match scope {
         // V1 manifests require explicit snapshot IDs.
-        Some(_) if manifest_format == Some(b"1") => None,
+        Some(_) if version == AvroManifestVersion::V1 => None,
         Some(scope) => Some(scope.list_entry.added_snapshot_id),
         None => metadata
             .get("added-snapshot-id")
@@ -930,6 +913,46 @@ mod tests {
         assert_eq!(e.added_rows_count, Some(100));
     }
 
+    #[test]
+    fn manifest_list_admits_historical_headers_and_rejects_unknown_or_newer_versions() {
+        use apache_avro::{types::Record, Writer};
+
+        let schema = AvroSchema::parse_str(MANIFEST_LIST_SCHEMA_V2).unwrap();
+        for (header, v2_ok, v3_ok) in [
+            (None, true, true),
+            (Some(&b"2"[..]), true, true),
+            (Some(&b"3"[..]), false, true),
+            (Some(&b"4"[..]), false, false),
+            (Some(&b""[..]), false, false),
+        ] {
+            let mut writer = Writer::new(&schema, Vec::new());
+            if let Some(header) = header {
+                writer
+                    .add_user_metadata("format-version".into(), header)
+                    .unwrap();
+            }
+            let mut record = Record::new(&schema).unwrap();
+            record.put("manifest_path", "s3://bucket/table/m.avro");
+            record.put("manifest_length", 11_i64);
+            record.put("partition_spec_id", 0_i32);
+            record.put("added_snapshot_id", 7_i64);
+            writer.append(record).unwrap();
+            let bytes = writer.into_inner().unwrap();
+            for scoped in [false, true] {
+                for (table, ok) in [(FormatVersion::V2, v2_ok), (FormatVersion::V3, v3_ok)] {
+                    let result = ManifestReadProfile::new(table, scoped).list(&bytes);
+                    if ok {
+                        assert_eq!(result.unwrap()[0].added_snapshot_id, 7);
+                    } else {
+                        assert!(
+                            matches!(result, Err(StorageError::Decode(message)) if message.contains("manifest format-version"))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// TDD anchor (M1 slice 6): a manifest Avro (embedded writer schema,
     /// per-table partition struct) parses into `ManifestEntry` records with
     /// data-file stats — the inputs to scan planning (doc 06 §2).
@@ -1175,14 +1198,10 @@ mod tests {
             fields: vec![],
         };
         assert_eq!(
-            parse_manifest_with_list_entry(
-                &avro_bytes,
-                &list_entry,
-                &partition_spec,
-                FormatVersion::V3
-            )
-            .unwrap()
-            .0[0]
+            ManifestReadProfile::new(FormatVersion::V3, true)
+                .entries(&avro_bytes, &list_entry, &partition_spec)
+                .unwrap()
+                .0[0]
                 .snapshot_id,
             11
         );
@@ -1266,13 +1285,9 @@ mod tests {
             matches!(err, StorageError::Decode(_)),
             "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
         );
-        let err = parse_manifest_with_list_entry(
-            &avro_bytes,
-            &list_entry,
-            &partition_spec,
-            FormatVersion::V3,
-        )
-        .unwrap_err();
+        let err = ManifestReadProfile::new(FormatVersion::V3, true)
+            .entries(&avro_bytes, &list_entry, &partition_spec)
+            .unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))
         );

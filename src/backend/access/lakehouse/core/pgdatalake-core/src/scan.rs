@@ -11,8 +11,7 @@ use crate::catalog::metadata::{
     FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
 };
 use crate::manifest::{
-    parse_manifest, parse_manifest_list, parse_manifest_list_without_encryption,
-    parse_manifest_with_list_entry, DataContent, DataFile, ManifestEntry, ManifestEntryStatus,
+    DataContent, DataFile, ManifestEntry, ManifestEntryStatus, ManifestReadProfile,
 };
 use crate::parquet::{ScopedFieldMode, ScopedFields};
 use crate::read_binding::{ReadError, S3ReadRoot};
@@ -696,11 +695,8 @@ pub(crate) fn plan_snapshot(
     // fetch.
     let list_bytes = crate::reuse::validate::read(&list_io, &list_key)?;
     let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
-    let list_entries = if scoped_v3 {
-        parse_manifest_list_without_encryption(&list_bytes)?
-    } else {
-        parse_manifest_list(&list_bytes)?
-    };
+    let manifests = ManifestReadProfile::new(md.format_version, bound_root.is_some());
+    let list_entries = manifests.list(&list_bytes)?;
 
     // 13-review #4: with a predicate and no current schema (corrupt
     // metadata), planning errors loudly — a per-file `continue` here would
@@ -760,12 +756,7 @@ pub(crate) fn plan_snapshot(
         check_read_object(&mle.manifest_path, &md.location, bound_root)?;
         let (io, key) = authority.open(&mle.manifest_path, s3, bound_root)?;
         let bytes = crate::reuse::validate::read(&io, &key)?;
-        let (entries, can_prune_by_partition) = if bound_root.is_some() {
-            parse_manifest_with_list_entry(&bytes, mle, spec, md.format_version)?
-        } else {
-            // Legacy unscoped planning matches partition names directly.
-            (parse_manifest(&bytes)?, true)
-        };
+        let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
         for e in entries {
             if e.status == ManifestEntryStatus::Deleted {
                 if let Some(paths) = &mut legacy_tombstones {
@@ -1449,12 +1440,35 @@ mod scoped_v3_delete_tests {
     }
 
     #[test]
+    fn manifest_writer_version_is_checked_against_the_table() {
+        for (table, header) in [
+            (FormatVersion::V2, &b"3"[..]),
+            (FormatVersion::V3, &b"4"[..]),
+            (FormatVersion::V3, &b"unexpected"[..]),
+        ] {
+            let result = plan_fixture_manifest(
+                table,
+                partitioned_manifest([Some(1000), Some(1001)], Some(header)),
+                &partition_fields(),
+                None,
+            );
+            assert!(
+                matches!(result, Err(StorageError::Decode(message)) if message.contains("manifest format-version"))
+            );
+        }
+    }
+
+    #[test]
     fn scoped_partition_pruning_uses_ids_when_identity_and_bucket_names_swap() {
         let predicate = ScanPredicate::Eq {
             field: "score".into(),
             value: serde_json::json!(20),
         };
-        for (format, avro_version) in [(FormatVersion::V2, b"2"), (FormatVersion::V3, b"3")] {
+        for (format, avro_version) in [
+            (FormatVersion::V2, b"2"),
+            (FormatVersion::V3, b"2"),
+            (FormatVersion::V3, b"3"),
+        ] {
             let plan = plan_fixture_manifest(
                 format,
                 partitioned_manifest([Some(1000), Some(1001)], Some(avro_version)),
@@ -1743,7 +1757,7 @@ mod scoped_v3_delete_tests {
         let manifest = include_bytes!(
             "../tests/fixtures/v3_dv_trino/metadata/c8f3429c-a643-49d5-bb73-b60412927f83-m0.avro"
         );
-        let entry = parse_manifest(manifest)
+        let entry = crate::manifest::parse_manifest(manifest)
             .unwrap()
             .into_iter()
             .next()
@@ -1839,7 +1853,7 @@ mod scoped_v3_delete_tests {
         use std::sync::{Arc, Mutex};
         use tiny_http::{Header, Method, Response, Server};
 
-        let entry = parse_manifest(include_bytes!(
+        let entry = crate::manifest::parse_manifest(include_bytes!(
             "../tests/fixtures/v3_dv_trino/metadata/c8f3429c-a643-49d5-bb73-b60412927f83-m0.avro"
         ))
         .unwrap()

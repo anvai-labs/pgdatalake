@@ -4,6 +4,11 @@ Use the [per-cloud adapter contracts](09-cloud-profiles.md) for authority, crede
 
 **Read** [shared contracts](00-integration-contracts.md). **Own** Rust `catalog/`, `storage.rs`, `cache.rs` and the remote table resolution/commit portions of `session.rs`. Reuse its existing client for Lakekeeper. The SQL package owns mapping selection, the reader owns interpretation of Iceberg files, and the publisher owns durable retry decisions.
 
+The admitted table identity, snapshot and table format version feed the
+kernel's [versioned metadata reader](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding).
+Manifest writer versions and historical partition specs are resolved when
+the kernel traverses the authorized snapshot.
+
 ## Implementation
 
 1. Resolve catalog configuration, scoped credentials and table binding. Validate the table UUID and ref at the execution boundary. Return a supported profile, metadata identity and concrete snapshot or explicit empty state. Support exact ID and ref selectors. Implement timestamp selectors with historical current-snapshot transitions and an explicit failure when history is insufficient.
