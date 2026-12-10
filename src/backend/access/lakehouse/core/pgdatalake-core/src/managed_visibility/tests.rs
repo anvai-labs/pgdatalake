@@ -297,6 +297,29 @@ mod provider_ancestry {
     }
 
     #[test]
+    fn identity_partition_fields_can_be_renamed_but_cannot_change_source() {
+        let mut table = metadata(&lineage());
+        table.format_version = FormatVersion::V3;
+        table.default_partition_spec_id = Some(2);
+        table.schemas = serde_json::from_value(serde_json::json!([{
+            "type": "struct", "schema-id": 0,
+            "fields": [{"id": 1, "name": "id", "required": true, "type": "long"},
+                       {"id": 2, "name": "grp", "required": true, "type": "long"}]
+        }]))
+        .unwrap();
+        table.partition_specs = serde_json::from_value(serde_json::json!([
+            {"spec-id": 1, "fields": [{"source-id": 1, "field-id": 1000, "name": "old", "transform": "identity"}]},
+            {"spec-id": 2, "fields": [{"source-id": 1, "field-id": 1000, "name": "new", "transform": "identity"}]}
+        ])).unwrap();
+        assert_eq!(
+            ManagedV3PartitionLayout::for_enrollment(&table, 2),
+            Some(ManagedV3PartitionLayout::IdentityHistory)
+        );
+        table.partition_specs[1].fields[0].source_id = 2;
+        assert_eq!(ManagedV3PartitionLayout::for_enrollment(&table, 2), None);
+    }
+
+    #[test]
     fn follows_exact_provider_parent_links_and_rejects_sibling_or_reversed_candidates() {
         let scope = lineage();
         let metadata = metadata(&scope);

@@ -762,7 +762,7 @@ manifest request. V2 allows a later same-handle pending-head proof.
 PostgreSQL still owns original-snapshot ledger visibility, payload and
 object retention, statement-wide correctness and all runtime activation.
 
-**V3 anchor admission.** The observation must identify the enrolled pin as both the current snapshot and the explicit `main` branch. The selected snapshot and current schema must identify the sole enrolled schema. The sole partition spec must match the enrollment, be declared as the default and have zero fields. Before exact planning, the ledger owner must select that single pin with complete empty membership and no segments visible under the original PostgreSQL snapshot. A pending append edge or a sibling cannot qualify. The scoped planner admits supported Parquet data and selected Puffin vectors. Parquet position/equality deletes produce a refusal before their payloads are opened. [Native ABI tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/managed_read_tests.rs)
+**V3 anchor admission.** The observation must identify the enrolled pin as both the current snapshot and the explicit `main` branch. The selected snapshot and current schema must identify the sole enrolled schema. The declared default partition spec must match the enrollment. The shared Rust kernel admits histories of unpartitioned and identity specs under the stable schema. The local tombstone path requires a single unpartitioned spec. Before exact planning, the ledger owner must select that single pin with complete empty membership and no segments visible under the original PostgreSQL snapshot. A pending append edge or a sibling cannot qualify. The scoped planner admits supported Parquet data and selected Puffin vectors. Parquet position/equality deletes produce a refusal before their payloads are opened. [Native ABI tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/managed_read_tests.rs)
 
 The loopback TableAM fixture uses two enrollments, one with each pin as head. For the admitted reader, SELECT returned four rows at the parent and three at the child. COUNT agreed at each pin. Each COUNT opened both data files, and only the child required the Puffin container. A changed head failed after one catalog GET and one metadata GET. Under READ COMMITTED, two cursors declared before another backend committed a bound INSERT kept their original statement snapshots on first fetch. The row cursor and COUNT cursor agreed at 4 or 3 for their enrolled pin. Fresh SELECT and COUNT saw the local segment and returned `55000`. Removing required `b.parquet` made COUNT return `58030` even at the delete-free parent. The insert capture and native v2 publication protocol predate this reader. Managed v3 append or mutation overlays require their own membership and visibility rules. [SQL anchor fixture](../../../src/test/lakehouse/fixtures/managed-v3-delete-guard.py)
 
@@ -770,26 +770,34 @@ The loopback TableAM fixture uses two enrollments, one with each pin as head. Fo
 
 #### V3 evolved partition cut
 
-The fork fixture enrolls the current `main` snapshot and default spec of
-a Trino table with spec 0 and spec 1 files and an active deletion vector
-for each spec. A role with a read grant exercises both SELECT and COUNT,
-first with an empty ledger, then after a committed INSERT adds a local
-segment. Each statement refused the partition layout with SQLSTATE
-`0A000` after one signed metadata GET. Neither manifests nor data or
-delete payloads were opened. The spec check runs before the membership
-check. This result establishes the admission boundary in both ledger
-states. The existing single-spec fixture covers the independent visible
-segment refusal. [Evolved pin and published results](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding) ·
-[Managed fixture](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py)
+The operator enrolls the current `main` pin and its default spec. Rust
+checks the spec IDs, identity source bindings and partition field IDs at
+metadata admission. The scoped Iceberg planner resolves each manifest's
+own historical spec and each Puffin vector's target. PostgreSQL retains
+ownership of grants, the original statement snapshot and the membership
+proof. A read at this pin requires complete empty membership and zero
+visible append segments. [Partition layout contract](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding) ·
+[Kernel implementation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/managed_visibility.rs)
 
-Qualify an empty-ledger evolved anchor first. Bind each file and its
-applicable deletes to its own spec in the shared planner, then compare
-managed SELECT and COUNT with the exact published survivors at the same
-pin. Admitting local segments additionally requires the ledger owner's
-membership proof under the original PostgreSQL statement snapshot.
-Exercise a local duplicate, concurrent commit and rescan before widening
-admission. Embedded hosts consume the published stream under their own
-visibility contract. [Published host contract](02d-embedded-published-reader.md)
+On a Trino-written table with spec 0 and identity spec 1, the managed
+reader returned the same eight survivors as the pinned FDW. Filtered
+SELECT preserved both rows projecting to `id=3`, and the managed COUNT
+plan returned eight. Both row and COUNT execution read the published
+Puffin container. Cursors declared before a concurrent local INSERT
+returned the original filtered rows and COUNT on first fetch after commit.
+With that new segment visible to subsequent statements, fresh SELECT and COUNT returned `55000` after one signed table-metadata
+GET. A granted experimental DELETE on the partitioned layout returned
+`0A000`. A local tombstone present on that layout must cause both read
+paths to refuse. [SQL parity and guard fixture](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py) ·
+[Local mutation contract](../18-anvai-lake-dml.md#experimental-local-delete-at-a-v3-anchor)
+
+The next performance gate is to pass a supported exact predicate to the
+kernel after PostgreSQL certifies the cut, retain the SQL residual, and
+compare returned rows and signed object coverage on the same pin. A
+visible-overlay implementation separately requires the ledger owner's
+membership proof under the original PostgreSQL snapshot. Exercise a local
+duplicate, concurrent commit and rescan before widening that admission.
+[Published host contract](02d-embedded-published-reader.md)
 
 #### Published file scheduling after cut selection
 

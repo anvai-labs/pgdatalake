@@ -11,7 +11,7 @@ use super::{
 use crate::catalog::metadata::FormatVersion;
 use crate::managed_visibility::{
     ManagedAncestry, ManagedCatalogObservation, ManagedPinCandidate, ManagedReadError,
-    ManagedReadScope, PinMembership,
+    ManagedReadScope, ManagedV3PartitionLayout, PinMembership,
 };
 use crate::read_binding::{BoundReadObservation, ReadBinding, ReadError};
 use crate::session::S3ClientOptions;
@@ -41,6 +41,7 @@ pub struct ManagedReadObservation {
     scope: ManagedReadScope,
     anchor_snapshot_id: i64,
     enrolled_schema_id: i64,
+    v3_layout: Option<ManagedV3PartitionLayout>,
     v3_anchor_selected: bool,
     pins: Vec<i64>,
 }
@@ -161,21 +162,24 @@ unsafe fn observe(
         scope,
         anchor_snapshot_id: request.anchor_snapshot_id,
         enrolled_schema_id: request.enrolled_schema_id,
+        v3_layout: None,
         v3_anchor_selected: false,
         pins: Vec::new(),
     };
     owner.pins = owner.certify_ancestry()?.pins().to_vec();
     if owner.is_v3_anchor() {
         owner.check_schema(owner.anchor_snapshot_id)?;
-        let metadata = owner.observed.metadata();
-        if request.enrolled_spec_id < 0
-            || metadata.default_partition_spec_id != Some(request.enrolled_spec_id)
-            || !matches!(metadata.partition_specs.as_slice(), [spec] if spec.spec_id == request.enrolled_spec_id && spec.fields.is_empty())
-        {
-            return Err(ReadError::unsupported(
-                "managed v3 requires the enrolled unpartitioned spec",
-            ));
-        }
+        owner.v3_layout = Some(
+            ManagedV3PartitionLayout::for_enrollment(
+                owner.observed.metadata(),
+                request.enrolled_spec_id,
+            )
+            .ok_or_else(|| {
+                ReadError::unsupported(
+                    "managed v3 requires an enrolled unpartitioned or identity partition layout",
+                )
+            })?,
+        );
     }
     Ok(owner)
 }
@@ -216,6 +220,20 @@ pub unsafe extern "C" fn pg_datalake_managed_read_is_v3_anchor(
     observation
         .as_ref()
         .is_some_and(ManagedReadObservation::is_v3_anchor)
+}
+
+/// Whether this layout supports the local v3 tombstone reader and capture path.
+/// The host must also certify the cut and enforce its mutation and visibility rules.
+///
+/// # Safety
+/// A non-null observation must be live in this process for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_managed_read_allows_local_v3_delete(
+    observation: *const ManagedReadObservation,
+) -> bool {
+    observation
+        .as_ref()
+        .is_some_and(|owner| owner.v3_layout == Some(ManagedV3PartitionLayout::SingleUnpartitioned))
 }
 
 /// Count certified pins from newest to the enrolled anchor.

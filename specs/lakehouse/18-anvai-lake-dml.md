@@ -94,7 +94,10 @@ database whose extension is still below 1.34 the ledger does not, and a
 matched DELETE is refused with `0A000` naming that version. The writer
 needs an admitted read mapping and ordinary PostgreSQL DELETE
 privileges. The supported target is one already-published row at the
-enrolled, unpartitioned v3 main anchor.
+enrolled v3 main anchor with a single unpartitioned spec. Managed SELECT
+and COUNT can also consume identity-partition histories once the host
+certifies the empty cut. [Evolved read admission](modules/03-managed-visibility.md#v3-evolved-partition-cut)
+
 Supported existing Iceberg deletes are Puffin deletion vectors.
 Operations that need an old row version stay gated: `DELETE RETURNING`,
 and any trigger on the table.

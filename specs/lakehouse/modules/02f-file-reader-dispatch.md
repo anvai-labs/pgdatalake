@@ -97,10 +97,15 @@ geometry check compares actual file coverage and rows so a future reader
 can combine requests. This case exercises whole-file exclusion. Pruning a
 row group *inside* a vector-bearing file has a separate ordinal control.
 
-**Next implementation gates.** First qualify the managed empty-ledger cut
-at this evolved pin. Then compare published and local duplicate rows under
-one PostgreSQL statement snapshot, including COUNT and rescans, before
-admitting a visible overlay. [Managed admission and visibility](03-managed-visibility.md#v3-evolved-partition-cut)
+**Managed reader at the delete pin.** With a certified empty ledger, the
+TableAM returns the same eight survivors and COUNT as the FDW. Its filtered
+scan currently evaluates the SQL residual after reading the admitted files.
+In the signed loopback fixture, full SELECT used 30 GETs on both paths
+and COUNT used 24 on both. The same filtered SELECT used 27 GETs on the
+FDW and 30 on the TableAM, with identical projected rows.
+The next performance gate is predicate transfer at the certified pin with
+measured file coverage. For visible local segments, prove duplicate rows,
+COUNT and rescans under one PostgreSQL snapshot before admitting an overlay. [Managed admission and visibility](03-managed-visibility.md#v3-evolved-partition-cut)
 
 A future v4 tree reader must handle legacy
 children, direct root data entries, file-specific partition specs and path

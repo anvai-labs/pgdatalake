@@ -93,6 +93,7 @@ include = [
     "ManagedReadObservation",
     "pg_datalake_managed_read_observe",
     "pg_datalake_managed_read_is_v3_anchor",
+    "pg_datalake_managed_read_allows_local_v3_delete",
     "pg_datalake_managed_read_pin_count",
     "pg_datalake_managed_read_pin_at",
     "pg_datalake_managed_read_plan_exact",
