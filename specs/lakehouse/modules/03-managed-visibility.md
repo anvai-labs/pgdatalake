@@ -343,6 +343,86 @@ crash — under assertions `pfree called with invalid pointer` inside the
 validation scan; in a release build a segfault on the next statement — and
 the three unrefused statements above.
 
+### Logical dump and restore (2026-12-09, probed)
+
+A managed table's identity is a row of `lakehouse.managed_tables` keyed by
+the table's OID, its unpublished staged rows are rows of
+`lakehouse.lakehouse_delta_segments`, and a logical dump carries neither:
+extension tables are not dumped unless marked as configuration, and only
+the ledger identity sequence is. What `pg_dump` carries for the table is
+its definition — the access method set around `CREATE TABLE`, its
+reloptions — and a COPY of what a scan returns, the published base beside
+the unpublished delta; and, by PostgreSQL's rule for user mappings, every
+option of each mapping verbatim, the secret included. The fixture
+[`managed-dump-restore-check.py`](../../../src/test/lakehouse/fixtures/managed-dump-restore-check.py)
+pins what follows (CI):
+
+- **The restore refuses the table's rows.** `COPY … FROM stdin` into the
+  restored table fails — `managed table t has no lakehouse identity` — one
+  error, and the table lands empty; a scan or an INSERT on it is refused
+  the same way, and that error's DETAIL and HINT now say what happened and
+  what to run. A dump of a managed table that has lost its identity fails
+  at the same place.
+- **The identity is re-made by hand.** `lakehouse.attach_table(t,
+  'ns.table', 'server')` for each managed table, from the remote name and
+  the server recorded outside the dump — before dumping, `SELECT
+  relid::regclass, identity, srvname FROM lakehouse.managed_tables m JOIN
+  pg_foreign_server s ON s.oid = m.serverid`. The server and its options
+  come back with the dump; the mapping's credentials too, verbatim, so the
+  dump text is as sensitive as they are.
+- **Unpublished staged rows are lost, or duplicated.** The dump carries
+  them in the COPY block, which the restore refuses; loading the data only
+  after re-attaching (two restore sections) stages them again — beside the
+  published base rows the same block carries, which the restored table
+  then shows twice and the next publish would append twice. **Publish
+  every staged managed table before a logical dump**
+  (`lakehouse.publish_table`): with nothing unpublished there is nothing to
+  lose or duplicate — the table restores empty, and shows its published
+  rows only after a publish of its own (two points down).
+- **A re-attached staged table reads nothing until it publishes.** A
+  staged table reads the published base as of its own newest published
+  segment (`install_staged_read`, spec 15 §3.4), and the restored ledger
+  has none, so the table shows only its own writes; one write and one
+  `publish_table` move the base. A fresh staged table attached to an
+  already-populated remote table behaves the same way.
+- **The ledger identity travels, and that loses the restored database's
+  first publish.** The dump carries the source's ledger identity (the
+  configuration sequence of spec 15 §4.3.1), and the restored database's
+  segment ids start at 1 again — so under the shared identity its first
+  `publish_table` finds its segment already carried by the source's
+  snapshot (rule 1 reconciles by ledger id and segment ids), flips it to
+  that snapshot and emits nothing: the row is gone, and the table reads
+  the source's published rows. This is the fork case spec 15 §4.3.1 names:
+  **rotate the restored database's identity** — `SELECT
+  lakehouse.ledger_identity_rotate();` — before it publishes, whenever the
+  source database (or any database carrying the same identity) still
+  publishes to the same remote tables; rotated, the next publish is the
+  restored database's own.
+
+The procedure today: publish every staged managed table, record the
+attach rows, dump; after the restore rotate the ledger identity, re-attach
+each table, and publish once to see the base again.
+
+**Open — for the owner (2026-12-09).** Each is small, and the fixture is
+the red test any of them turns green:
+
+1. *The table identity travels with the table.* `attach_table` also records
+   the remote name and the server name where `pg_dump` carries them — a
+   reloption pair or a table comment — and
+   `lakehouse.reattach_dumped_tables()` recreates the attach rows after a
+   restore from what travelled, rotating the ledger identity first. Nothing
+   keyed by an OID survives a restore, so the row itself cannot.
+2. *Adopt the published base.* `lakehouse.adopt_base(regclass)` writes a
+   zero-row published marker at the catalog's `main` head — refused while
+   unpublished rows exist — so a re-attached table, or a fresh staged table
+   attached to an existing one, reads its published rows at once.
+3. *Publish before dumping*, as a documented step (above) or a
+   `publish_all` helper.
+
+Recommendation: 1 and 2 together, with the fixture as their acceptance —
+identity restored by a function, published rows read at once; 3 stays a
+documented step until a helper is asked for.
+
 ### Rescanning staged rows
 
 A serial TableAM rescan rewinds the current file cursor and both staged

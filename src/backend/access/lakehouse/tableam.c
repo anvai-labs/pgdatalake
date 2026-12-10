@@ -1744,10 +1744,11 @@ get_write_entry(Relation rel)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("managed table %s has no lakehouse identity",
 						RelationGetRelationName(rel)),
-				 errdetail("Managed DDL wiring arrives with the next slice; "
-						   "for now attach one explicitly."),
+				 errdetail("A managed table reads and writes through the "
+						   "identity lakehouse.attach_table records for it; a "
+						   "logical restore does not carry that row."),
 				 errhint("SELECT lakehouse.attach_table('%s'::regclass, "
-						 "'namespace.table_name', endpoint => '...');",
+						 "'namespace.table_name', 'server_name');",
 						 RelationGetRelationName(rel))));
 
 	/*
@@ -2592,10 +2593,11 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("managed table %s has no lakehouse identity",
 							RelationGetRelationName(rel)),
-					 errdetail("Managed DDL wiring arrives with M2 slice 27; "
-							   "for now attach one explicitly."),
+					 errdetail("A managed table reads and writes through the "
+							   "identity lakehouse.attach_table records for it; "
+							   "a logical restore does not carry that row."),
 					 errhint("SELECT lakehouse.attach_table('%s'::regclass, "
-							 "'namespace.table_name', endpoint => '...');",
+							 "'namespace.table_name', 'server_name');",
 							 RelationGetRelationName(rel))));
 		}
 	}
