@@ -276,7 +276,7 @@ get_delta_segments_relid(void)
 	return get_lakehouse_table_relid("lakehouse_delta_segments", &cached);
 }
 
-static Oid
+Oid
 get_managed_tables_relid(void)
 {
 	static Oid	cached_relid = InvalidOid;
@@ -469,6 +469,68 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 		}
 	}
 	return found;
+}
+
+/*
+ * The relation's published-base pointer, managed_tables.base_snapshot_id
+ * (extension 1.38): the snapshot a staged read pins. *present is false
+ * when the installed SQL has no such column (a binary newer than the
+ * extension) or the relation has no attach row; the pointer is 0 when it
+ * is NULL (a relation published before 1.38 and not since). Either way the
+ * caller falls back to the ledger's own record. A heap scan like
+ * ExtractManagedIdentity: the attach table carries no privilege for the
+ * table's owner.
+ */
+int64
+lakehouse_managed_base_pointer(Oid relid, bool *present)
+{
+	Relation	mt;
+	TableScanDesc scan;
+	TupleTableSlot *slot;
+	AttrNumber	attnum;
+	int64		base = 0;
+	bool		found = false;
+
+	*present = false;
+	mt = table_open(get_managed_tables_relid(), AccessShareLock);
+	attnum = get_attnum(RelationGetRelid(mt), "base_snapshot_id");
+	if (!AttributeNumberIsValid(attnum))
+	{
+		/* an installed SQL without the column: the ledger's record decides */
+		table_close(mt, AccessShareLock);
+		return 0;
+	}
+
+	/*
+	 * A private registered copy of the current snapshot, as
+	 * ExtractManagedIdentity scans: the scan registers and releases its own,
+	 * and the statement's registration is untouched.
+	 */
+	PushCopiedSnapshot(ActiveSnapshotSet()
+					   ? GetActiveSnapshot()
+					   : GetTransactionSnapshot());
+	slot = MakeSingleTupleTableSlot(RelationGetDescr(mt),
+									table_slot_callbacks(mt));
+	scan = table_beginscan(mt, GetActiveSnapshot(), 0, NULL, 0);
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool		isnull;
+		Datum		v = slot_getattr(slot, 1, &isnull);
+
+		if (!isnull && DatumGetObjectId(v) == relid)
+		{
+			v = slot_getattr(slot, attnum, &isnull);
+			base = isnull ? 0 : DatumGetInt64(v);
+			found = true;
+			break;
+		}
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	table_endscan(scan);
+	table_close(mt, AccessShareLock);
+	PopActiveSnapshot();
+	*present = found;
+	return base;
 }
 
 /* ---------------- managed-write state (M2 slice 27b) ---------------- */
@@ -3420,9 +3482,17 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
  * install_staged_read (spec 15 §3.4, #149): the legacy staged read = published
  * base + unpublished delta, installed at the first getnextslot.
  *
- * The base is the NEWEST snapshot the ledger shows as published for this
- * relation — max(published_snapshot_id) — read UNDER THE SAME pushed
- * registered snapshot as the delta payloads, never the catalog's head:
+ * The base is the relation's newest published snapshot, its pointer
+ * managed_tables.base_snapshot_id (set by the publisher, adopt_base and a
+ * truncate; extension 1.38 gave every relation that had published one) —
+ * read UNDER THE SAME pushed registered snapshot as the delta payloads,
+ * never the catalog's head. A relation published before 1.38 and not
+ * since, or a ledger written by hand, has no pointer (NULL): then, and
+ * only then, the numerically largest published snapshot id stands in (the
+ * pre-1.38 rule, right while every id came from this stack's clock). No
+ * rule over the published segments themselves holds: segment ids are
+ * minted at staging and need not commit in order, and snapshot ids are
+ * not ordered across engines:
  * publish_staged_core commits the catalog snapshot and flips the ledger rows
  * in one transaction, so a reader whose PG snapshot predates the flip but
  * whose catalog contact sees the new snapshot would read those rows twice (in
@@ -3447,13 +3517,14 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	int64		base = 0;
+	bool		present;
 	bool		pinned = scan->opts.snapshot_id != NULL;
 
 	scan->staged_installed = true;
 
 	if (!pinned)
 	{
-		int			ret;
+		int			ret = -1;
 		Oid			save_userid;
 		int			save_sec_context;
 
@@ -3471,20 +3542,29 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		PushActiveSnapshot(scan->rs_base.rs_snapshot);
 		PG_TRY();
 		{
-			ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
-									   " FROM lakehouse.lakehouse_delta_segments"
-									   " WHERE relid = %u AND published"
-									   " AND authority_id IS NULL",
-									   (unsigned) relid),
-							  true, 0);
-			if (ret == SPI_OK_SELECT && SPI_processed == 1)
+			base = lakehouse_managed_base_pointer(relid, &present);
+			if (!present || base == 0)
 			{
-				bool		isnull;
-				Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
-											  SPI_tuptable->tupdesc, 1, &isnull);
+				/*
+				 * no pointer: an installed SQL without the column, or nothing
+				 * recorded yet -- the ledger's own record decides
+				 */
+				base = 0;
+				ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
+										   " FROM lakehouse.lakehouse_delta_segments"
+										   " WHERE relid = %u AND published"
+										   " AND authority_id IS NULL",
+										   (unsigned) relid),
+								  true, 0);
+				if (ret == SPI_OK_SELECT && SPI_processed == 1)
+				{
+					bool		isnull;
+					Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+												  SPI_tuptable->tupdesc, 1, &isnull);
 
-				if (!isnull)
-					base = DatumGetInt64(d);
+					if (!isnull)
+						base = DatumGetInt64(d);
+				}
 			}
 			load_delta_segments_in_snapshot(scan, tupdesc);
 		}
@@ -5434,8 +5514,8 @@ lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel)
 
 /*
  * The newest snapshot the ledger shows as PUBLISHED for this relation — the
- * same query install_staged_read uses to pick the base.  0 = nothing
- * published.
+ * same choice install_staged_read makes (the relation's pointer, else the
+ * largest published snapshot id).  0 = nothing published.
  */
 static int64
 lakehouse_published_base(Relation rel)
@@ -5443,9 +5523,14 @@ lakehouse_published_base(Relation rel)
 	Oid			save_userid;
 	int			save_sec_context;
 	int64		base = 0;
+	bool		present;
 	volatile int ret_v = -1;
 	SPIPlanPtr	plan;
 	StringInfoData sql;
+
+	base = lakehouse_managed_base_pointer(RelationGetRelid(rel), &present);
+	if (present && base > 0)
+		return base;
 
 	initStringInfo(&sql);
 	appendStringInfo(&sql,
@@ -5502,9 +5587,10 @@ lakehouse_published_base(Relation rel)
 }
 
 /*
- * Re-point the ledger's published rows from `from_base` to `to_base` after a
- * truncate's overwrite committed, so install_staged_read follows the
- * truncate instead of pinning the immutable old base forever.
+ * Re-point the ledger's published rows, and the relation's base pointer,
+ * from `from_base` to `to_base` after a truncate's overwrite committed, so
+ * install_staged_read follows the truncate instead of pinning the
+ * immutable old base forever.
  */
 static void
 lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
@@ -5525,6 +5611,22 @@ lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: could not re-point the published base of relation %u",
 						(unsigned) relid)));
+	if (AttributeNumberIsValid(get_attnum(get_managed_tables_relid(),
+										  "base_snapshot_id")))
+		ret = lakehouse_ledger_exec(rel,
+									psprintf("UPDATE lakehouse.managed_tables"
+											 " SET base_snapshot_id = %lld"
+											 " WHERE relid = %u AND base_snapshot_id = %lld",
+											 (long long) to_base,
+											 (unsigned) relid,
+											 (long long) from_base),
+									false, false);
+
+	if (ret != SPI_OK_UPDATE)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not re-point the published base of relation %u",
+						(unsigned) relid)));
 }
 
 /*
@@ -5533,14 +5635,15 @@ lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
  * commit", doc 09).  ROLLBACK never reaches here, so a rolled-back truncate
  * leaves the catalog untouched.
  *
- * expected_base > 0 (staged tables): readers pin max(published_snapshot_id)
+ * expected_base > 0 (staged tables): readers pin the pointer's snapshot
  * (#164), so the scan that enumerates the files is opened AT that base and
  * one pg_datalake_write_matches_scan proves the write session loaded the
  * same base — a single catalog load.  A catalog head past it means a
  * publisher is mid-flight and deleting it would remove rows readers cannot
  * see yet: refuse.  An empty base is a no-op (heap TRUNCATE of an empty
  * table succeeds).  After the commit the ledger's published rows are
- * re-pointed at the new (empty) snapshot so install_staged_read follows.
+ * re-pointed at the new (empty) snapshot and the pointer moved with them,
+ * so install_staged_read follows.
  *
  * Uses the entry's own tupdesc: the relation may have been dropped later in
  * this transaction, and a commit callback must not open it.

@@ -494,6 +494,10 @@ def exercise(db, adapter, baseline, endpoint, requests, catalog_replies, role, r
         # change passes as on the base, and the rebuild is the access
         # method's refusal.
         sql(db, "ALTER EXTENSION lakehouse UPDATE")
+        # adopt_base (module 03, extension 1.38) has nothing to give a bound
+        # table: it reads through its enrollment, refused before any request
+        refused(db, "SELECT lakehouse.adopt_base('events');", "0A000", "enrollment")
+        assert not requests, requests
         sql(db, f"""
             INSERT INTO lakehouse.managed_v3_tombstones (relid, binding_id, authority_id,
                 table_uuid, parent_snapshot_id, data_file, data_sequence_number, row_position)

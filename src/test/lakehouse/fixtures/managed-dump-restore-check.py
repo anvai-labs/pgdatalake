@@ -36,6 +36,14 @@ deliberate:
      rule of spec 15 §4.3.1): the same load published again is the restored
      database's own snapshot — and the base rows the block carried are
      DUPLICATED beside the published ones.
+  7. `lakehouse.adopt_base` (extension 1.38) is the readable-table step: it
+     adopts the remote head as the table's base (managed_tables
+     .base_snapshot_id, beside a zero-row published marker) — refused while
+     the table's history carries the carried identity (before the
+     rotation), returning the head once rotated, so the table reads its
+     published rows without a publish of its own; a fresh staged table
+     attached to the existing remote table reads nothing until the same
+     call. The publish itself records that pointer (step 1 pins it).
 
 Module 03 "Logical dump and restore" records the consequences and the
 procedure; the hazards it names are this fixture's assertions.
@@ -139,6 +147,11 @@ INSERT INTO t_att VALUES (3, 'three');
 SELECT count(*) FROM t_att;
 """)
         assert q(SRC, "SELECT count(*) FROM t_att;") == "3"
+        # the publish recorded the base a staged read pins (extension 1.38):
+        # managed_tables.base_snapshot_id names the head it published to
+        head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
+        assert q(SRC, "SELECT base_snapshot_id FROM lakehouse.managed_tables"
+                      " WHERE relid = 't_att'::regclass;") == str(head)
         # 2. the dump: the table, its rows as a scan returns them, nothing of its identity
         dump = run(["pg_dump", SRC]).stdout
         create = re.search(r"CREATE TABLE public\.t_att \(.*?;\n", dump, re.S)
@@ -177,6 +190,12 @@ SELECT count(*) FROM t_att;
         noop = q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);")
         assert noop == '(0,,"no change")', noop
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
+        # 7. adopting the base needs the rotation first: the carried identity's
+        # carrier sits in the table's history
+        r = psql(DST, "SELECT lakehouse.adopt_base('t_att'::regclass);", check=False)
+        assert r.returncode != 0 and "ahead of its highest segment id" in r.stderr \
+            and "ledger_identity_rotate" in r.stderr, r.stderr
+        assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
         # the dump's data, loaded in a second pass: the COPY block as text
         load = ("SET lakehouse.write_mode = 'staged';\nCOPY public.t_att (id, val) FROM stdin;\n"
                 + "\n".join(rows) + "\n\\.\n")
@@ -189,13 +208,29 @@ SELECT count(*) FROM t_att;
         assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 1
         # 6. rotated, the same load is the restored database's own snapshot: duplicated
         psql(DST, "SELECT lakehouse.ledger_identity_rotate();")
+        # 7. ... and rotated, the head is adoptable: the published rows read at once
+        assert q(DST, "SELECT lakehouse.adopt_base('t_att'::regclass);") == str(source_snapshot)
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2"
         psql(DST, load)
         assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);").endswith(",published)")
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
         assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 2
+        # a fresh staged table attached to the existing remote table: nothing, then
+        # its published rows once it adopts the head
+        psql(DST, f"""
+CREATE TABLE t_fresh (id bigint, val text) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
+""")
+        assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_fresh;") == "<none>"
+        head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
+        assert q(DST, "SELECT lakehouse.adopt_base('t_fresh'::regclass);") == str(head)
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_fresh;") == "1,1,2,2,3"
+        assert q(DST, "SELECT published, row_count, payload::text FROM lakehouse.lakehouse_delta_segments"
+                      " WHERE relid = 't_fresh'::regclass;") == "t|0|\\x5b5d"
         print("managed-dump-restore: the identity and the unpublished rows do not travel; the restored table "
               "reads nothing until a write of its own; data loaded after a restore is lost under the carried "
-              "ledger identity and duplicated once it is rotated")
+              "ledger identity and duplicated once it is rotated; adopt_base, after the rotation, makes the "
+              "published rows read at once")
         print("managed-dump-restore acceptance: ALL CHECKS PASSED")
     finally:
         for db in (SRC, DST):

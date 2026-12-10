@@ -185,6 +185,16 @@ extern bool lakehouse_has_pending_v3_tombstone(Relation rel);
 extern bool lakehouse_ddl_running_alter_table(void);
 extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
 extern LakehouseWriteEntry *get_write_entry(Relation rel);
+
+extern Oid	get_managed_tables_relid(void);
+
+/*
+ * The relation's published-base pointer (managed_tables.base_snapshot_id,
+ * extension 1.38): the snapshot a staged read pins; 0 when NULL. *present
+ * is false when the installed SQL has no such column or the relation has
+ * no attach row: the ledger's own record decides then.
+ */
+extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name, bool missing_ok);
