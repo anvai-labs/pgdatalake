@@ -794,6 +794,59 @@ def check_unsupported_row_format(db):
         trino(f"DROP TABLE {relation}")
 
 
+def check_mixed_format_pruning(db):
+    # The ORC manifest keeps four-byte bounds after the field becomes a long.
+    # The adjacent wide values also catch accidental double comparisons.
+    name = "mixed_promotion"
+    table = f"iceberg.{db}.{name}"
+    key = 9007199254740993
+    trino(f"CREATE TABLE {table} WITH (format='ORC', format_version=2) AS SELECT INTEGER '-7' AS id")
+    try:
+        trino(f"ALTER TABLE {table} ALTER COLUMN id SET DATA TYPE bigint")
+        trino(f"ALTER TABLE {table} SET PROPERTIES format = 'PARQUET'")
+        trino(f"INSERT INTO {table} VALUES ({key - 1}), ({key}), ({key}), (NULL)")
+        _, _, enrolled = import_module("scoped-read-check").catalog_identity(db, name)
+        pin = enrolled["metadata"]["current-snapshot-id"]
+        files = trino(f'SELECT file_format, file_path FROM iceberg.{db}."{name}$files"').splitlines()
+        paths = {}
+        for row in files:
+            fmt, path = row.split("\t")
+            uri = urlsplit(path)
+            paths["/" + uri.netloc + uri.path] = fmt.upper()
+        assert set(paths.values()) == {"ORC", "PARQUET"}, files
+        expected = [str(key), str(key)]
+        where = f"WHERE id > {key - 1}"
+        assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {pin} {where}").splitlines() == expected
+        sql(db, f"CREATE FOREIGN TABLE {name} (id bigint) SERVER lake "
+                f"OPTIONS (table '{db}.{name}', snapshot_id '{pin}')")
+        query = f"SELECT id FROM {name} {where}"
+        with observe_object_store() as (port, requests):
+            setup = (f"BEGIN; ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{port}'); "
+                     "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL lakehouse.cache_enabled = off;")
+            assert sql(db, f"{setup} {query}; ROLLBACK;").splitlines() == expected
+            plan = json.loads(sql(db, f"{setup} EXPLAIN (ANALYZE, FORMAT JSON) {query}; ROLLBACK;"))[0]["Plan"]
+            examined = plan["Iceberg files examined"]
+            pruned = plan["Iceberg files pruned"]
+            assert examined == len(paths) and pruned >= list(paths.values()).count("ORC"), plan
+            assert plan["Actual Rows"] == len(expected) and plan["Iceberg scan tasks"] == examined - pruned, plan
+            data_requests = [entry for entry in requests if urlsplit(entry[2]).path in paths]
+            assert {paths[urlsplit(entry[2]).path] for entry in data_requests} == {"PARQUET"}, requests
+            assert any(method == "GET" and 200 <= status < 300 and size > 0
+                       for _, method, _, _, status, _, size in data_requests), data_requests
+            # The exact negative key needs only ORC. The wider predicate admits
+            # both formats, so LIMIT must fail before it can return a Parquet row.
+            requests.clear()
+            for query in (f"SELECT count(*) FROM {name}", f"SELECT id FROM {name} WHERE id = -7",
+                          f"SELECT id FROM {name} WHERE id >= -7 LIMIT 1"):
+                sql(db, f"{setup} {query};", error="0A000")
+            assert all(urlsplit(entry[2]).path not in paths for entry in requests), requests
+        sql(db, f"DROP FOREIGN TABLE {name}")
+        print(f"Mixed-format pin {pin}: {examined} data files, {pruned} pruned, "
+              f"two exact bigint rows, zero ORC object requests", flush=True)
+    finally:
+        trino(f"DROP TABLE {table}")
+
+
 def check_serial_ref_movement(db, name, foreign_name, before, append, expected):
     query = f"SELECT id FROM {foreign_name}"
     with advance_ref_after_load(db, name, append) as (endpoint, loads):
@@ -900,6 +953,7 @@ def main():
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
             check_unsupported_row_format(db)
+            check_mixed_format_pruning(db)
             check_scan_measurement_settings(db)
             check_aggregate_projection(db, parent)
             check_empty_filtered_batch(db, parent)

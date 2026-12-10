@@ -59,6 +59,18 @@ impl StatVal {
     }
 }
 
+/// Decode an Iceberg integer metric using the current field type. A long
+/// can still have four-byte signed bounds from before an int-to-long promotion.
+pub(crate) fn decode_integer_bound(bytes: &[u8], ty: &IcebergType) -> Option<i64> {
+    match (ty, bytes.len()) {
+        (IcebergType::Int | IcebergType::Long, 4) => {
+            Some(i64::from(i32::from_le_bytes(bytes.try_into().ok()?)))
+        }
+        (IcebergType::Long, 8) => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
+        _ => None,
+    }
+}
+
 /// Read `width` little-endian bytes as a signed value (two's complement).
 fn le_signed(bytes: &[u8], width: usize) -> Option<i128> {
     if bytes.len() != width {
@@ -92,12 +104,10 @@ fn be_signed(bytes: &[u8]) -> Option<i128> {
 /// code does not interpret, a wrong length, or a non-finite float bound.
 pub fn decode_stat_bound(bytes: &[u8], ty: &IcebergType) -> Option<StatVal> {
     match ty {
-        IcebergType::Int | IcebergType::Date => le_signed(bytes, 4).map(StatVal::Int),
-        IcebergType::Long => match bytes.len() {
-            8 => le_signed(bytes, 8).map(StatVal::Int),
-            4 => le_signed(bytes, 4).map(StatVal::Int),
-            _ => None,
-        },
+        IcebergType::Int | IcebergType::Long => {
+            decode_integer_bound(bytes, ty).map(|value| StatVal::Int(i128::from(value)))
+        }
+        IcebergType::Date => le_signed(bytes, 4).map(StatVal::Int),
         IcebergType::Time => le_signed(bytes, 8).map(StatVal::Int),
         IcebergType::Timestamp | IcebergType::Timestamptz => match bytes.len() {
             8 => le_signed(bytes, 8).map(StatVal::Int),
