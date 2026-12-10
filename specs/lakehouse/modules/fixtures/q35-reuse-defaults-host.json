@@ -242,7 +242,9 @@
         "postgresql_heap_decorrelated": {
           "value": "241680.96",
           "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
-          "agree": true
+          "agree": true,
+          "sql": "with threshold as (\n    select cs_item_sk, 1.3 * avg(cs_ext_discount_amt) as threshold\n    from catalog_sales join date_dim on d_date_sk = cs_sold_date_sk\n    where d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n    group by cs_item_sk)\nselect sum(cs_ext_discount_amt) as \"excess discount amount\"\nfrom catalog_sales\njoin item on i_item_sk = cs_item_sk\njoin date_dim on d_date_sk = cs_sold_date_sk\njoin threshold on threshold.cs_item_sk = item.i_item_sk\nwhere i_manufact_id = 722\n  and d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n  and cs_ext_discount_amt > threshold.threshold\nlimit 100",
+          "note": "a cross-check of the value, not the reference: heap tables of this build without indexes, loaded from the same extracts. On them the shipped text plans as a correlated SubPlan per outer row and had not finished after ten minutes at SF10, so the equivalent form above states the threshold per item as a grouped aggregate joined once"
         },
         "tracked_audit": {
           "file": "specs/lakehouse/modules/fixtures/tpcds-hotspots/result-audit/sf10-lakekeeper-q35.json",
@@ -261,11 +263,22 @@
         "postgresql_heap_decorrelated": {
           "value": "16752.74",
           "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
-          "agree": true
+          "agree": true,
+          "sql": "with threshold as (\n    select cs_item_sk, 1.3 * avg(cs_ext_discount_amt) as threshold\n    from catalog_sales join date_dim on d_date_sk = cs_sold_date_sk\n    where d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n    group by cs_item_sk)\nselect sum(cs_ext_discount_amt) as \"excess discount amount\"\nfrom catalog_sales\njoin item on i_item_sk = cs_item_sk\njoin date_dim on d_date_sk = cs_sold_date_sk\njoin threshold on threshold.cs_item_sk = item.i_item_sk\nwhere i_manufact_id = 722\n  and d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n  and cs_ext_discount_amt > threshold.threshold\nlimit 100",
+          "note": "a cross-check of the value, not the reference: heap tables of this build without indexes, loaded from the same extracts. On them the shipped text plans as a correlated SubPlan per outer row and had not finished after ten minutes at SF10, so the equivalent form above states the threshold per item as a grouped aggregate joined once"
         },
         "tracked_fixture": {
           "file": "specs/lakehouse/modules/fixtures/q35-duckdb-comparison.json",
-          "note": "its oracle holds the same value and digest for the SF1 pins"
+          "pins": {
+            "catalog_sales": "9007199254741221",
+            "date_dim": "9007199254741222",
+            "item": "9007199254741223"
+          },
+          "pins_equal": false,
+          "value_equal": true,
+          "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+          "digest_equal": true,
+          "note": "a different copy of the SF1 data at other pins: it corroborates the value across datasets and is not same-pin evidence"
         }
       }
     }

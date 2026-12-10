@@ -933,9 +933,9 @@ medians of five after a warmup, not a provider claim. The bound read profile
 accepts cleartext only on https or a numeric loopback host and the rig is
 cleartext on the LAN, so the server reached the rig's catalog and object
 store through loopback TCP forwarders on the same host. The run shows what
-the third bullet of item 4 says of two distinct scans of a bound table: the
-repeated walks stay and the statement loses the HEAD of each open. No scan
-runs again in this plan, so there was nothing else to save.
+the second bullet of the list above says of two distinct scans of a bound
+table: the repeated walks stay and the statement loses the HEAD of each
+open. No scan runs again in this plan, so there was nothing else to save.
 
 What changes for a session that sets neither:
 
