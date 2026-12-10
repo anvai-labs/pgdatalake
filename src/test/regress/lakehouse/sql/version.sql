@@ -82,6 +82,14 @@ SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
                'lakehouse.ledger_max_segment()'::regprocedure)
  ORDER BY proname;
 
+-- 1.39's newest objects: the tables' identities by name, a configuration
+-- table pg_dump carries (extconfig), and the function that rebuilds the
+-- attach rows from it after a restore; EXECUTE is PUBLIC and the owner
+-- check is per table.
+SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS attachments_dumped,
+       has_function_privilege('public', 'lakehouse.reattach_dumped_tables(text)'::regprocedure, 'EXECUTE') AS public_exec
+  FROM pg_extension WHERE extname = 'lakehouse';
+
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

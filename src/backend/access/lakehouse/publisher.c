@@ -9,6 +9,7 @@
 
 #include "access/xact.h"
 #include "access/table.h"
+#include "access/relation.h"
 #include "catalog/namespace.h"
 #include "utils/acl.h"
 #include "commands/defrem.h"
@@ -1412,4 +1413,258 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 	table_close(rel, AccessShareLock);
 
 	PG_RETURN_INT64(head);
+}
+
+/*
+ * pg_lakehouse_reattach_dumped_tables (module 03, "the table identity
+ * travels with the table"): after a logical restore, rebuild every managed
+ * table's attach row from the by-name record the dump carried
+ * (lakehouse.managed_table_attachments), for the tables the caller owns.
+ * Nothing keyed by an OID survives a restore; the record is keyed by name.
+ * Each record whose table is in this database, of this access method and
+ * without an attach row is attached to its identity and server (an explicit
+ * server argument overrides every record's); a record whose table is
+ * missing, is not a managed table or is not the caller's is skipped with a
+ * WARNING. Returns the number re-attached.
+ *
+ * The ledger identity (spec 15 §4.3.1) travels by dump too, and the ledger
+ * does not: a restored database's segment ids start again under the source's
+ * identity, and its first publish would be reconciled away against the
+ * source's carriers (module 03, "Logical dump and restore"). So the identity
+ * is rotated here when at least one table was re-attached and the ledger has
+ * produced no segment (lakehouse.ledger_max_segment() = 0: a restored
+ * ledger, never a live one); a ledger that already holds segments is left
+ * alone with a WARNING naming the rotation.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_reattach_dumped_tables);
+
+Datum
+pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
+{
+	char	   *server_override = PG_ARGISNULL(0) ? NULL :
+		text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *schema_name;
+	char	   *table_name;
+	char	   *identity;
+	char	   *server_name;
+	char	   *srvname;
+	char	  **record_schema;
+	char	  **record_table;
+	char	  **record_identity;
+	char	  **record_server;
+	Oid			relid;
+	Oid			nspid;
+	Oid			srvid;
+	Relation	rel;
+	int			reattached = 0;
+	int			n_records;
+	int64		max_segment = 0;
+	int			ret;
+
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	PG_TRY();
+	{
+		ret = internal_exec("managed_table_attachments",
+							"SELECT schema_name, table_name, identity,"
+							" coalesce(server_name, '')"
+							" FROM lakehouse.managed_table_attachments"
+							" ORDER BY schema_name, table_name",
+							true);
+		if (ret != SPI_OK_SELECT)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not read the tables' identity records")));
+		n_records = (int) SPI_processed;
+
+		/*
+		 * The tuple table lives only until the next SPI command, and the loop
+		 * runs many: copy every record's four values first.
+		 */
+		record_schema = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
+		record_table = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
+		record_identity = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
+		record_server = (char **) palloc0(sizeof(char *) * (n_records > 0 ? n_records : 1));
+		for (int i = 0; i < n_records; i++)
+		{
+			record_schema[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1);
+			record_table[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
+			record_identity[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
+			record_server[i] = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 4);
+		}
+
+		for (int i = 0; i < n_records; i++)
+		{
+			schema_name = record_schema[i];
+			table_name = record_table[i];
+			identity = record_identity[i];
+			server_name = record_server[i];
+			if (schema_name == NULL || table_name == NULL || identity == NULL)
+				continue;
+			srvname = server_override != NULL ? server_override :
+				(server_name[0] != '\0' ? server_name : NULL);
+
+			/*
+			 * the table, by name: a restore gives it a new OID. A catalog
+			 * lookup with no schema-USAGE check -- a caller who cannot see
+			 * the schema cannot own the table, and is told so below
+			 */
+			nspid = get_namespace_oid(schema_name, true);
+			relid = OidIsValid(nspid) ? get_relname_relid(table_name, nspid) : InvalidOid;
+			if (!OidIsValid(relid))
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: no table %s.%s in this database;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				continue;
+			}
+			rel = relation_open(relid, AccessShareLock);
+			if ((rel->rd_rel->relkind != RELKIND_RELATION &&
+				 rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE) ||
+				rel->rd_rel->relam != lakehouse_am_oid())
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: %s.%s is not a lakehouse managed table;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				relation_close(rel, AccessShareLock);
+				continue;
+			}
+			relation_close(rel, AccessShareLock);
+
+			/* already attached: the record has nothing to add, whoever asks */
+			ret = internal_exec("managed_tables",
+								psprintf("SELECT 1 FROM lakehouse.managed_tables"
+										 " WHERE relid = %u",
+										 (unsigned) relid),
+								true);
+			if (ret != SPI_OK_SELECT)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not read the attach rows")));
+			if (SPI_processed > 0)
+				continue;
+
+			if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: must be owner of %s.%s to re-attach it;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				continue;
+			}
+
+			if (srvname == NULL)
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: the identity record of %s.%s names no"
+								" server; give reattach_dumped_tables one",
+								schema_name, table_name)));
+				continue;
+			}
+			ret = SPI_execute(psprintf("SELECT oid FROM pg_catalog.pg_foreign_server"
+									   " WHERE srvname OPERATOR(pg_catalog.=) (%s)::pg_catalog.name",
+									   quote_literal_cstr(srvname)),
+							  true, 1);
+			if (ret != SPI_OK_SELECT || SPI_processed != 1)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("server \"%s\" does not exist", srvname),
+						 errhint("The dump carries its CREATE SERVER; restore the"
+								 " whole dump, or name another server.")));
+			{
+				bool		srv_isnull;
+
+				srvid = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0],
+													   SPI_tuptable->tupdesc, 1,
+													   &srv_isnull));
+			}
+
+			ret = internal_exec("managed_tables",
+								psprintf("INSERT INTO lakehouse.managed_tables"
+										 " (relid, identity, serverid, snapshot_id)"
+										 " VALUES (%u, %s, %u, NULL)"
+										 " ON CONFLICT (relid) DO NOTHING",
+										 (unsigned) relid,
+										 quote_literal_cstr(identity),
+										 (unsigned) srvid),
+								false);
+			if (ret != SPI_OK_INSERT)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not re-attach %s.%s",
+								schema_name, table_name)));
+
+			/*
+			 * ON CONFLICT DO NOTHING: an attach that another session landed
+			 * between the check above and this INSERT is not this call's
+			 * work, and is not reported as one
+			 */
+			if (SPI_processed == 1)
+				reattached++;
+		}
+
+		if (reattached > 0)
+		{
+			bool		max_isnull;
+
+			/*
+			 * the ledger identity travels by dump and the ledger does not: a
+			 * ledger that never produced a segment is a restored one, and
+			 * publishes under the source's carriers otherwise
+			 */
+			ret = SPI_execute("SELECT lakehouse.ledger_max_segment()", true, 1);
+			if (ret != SPI_OK_SELECT || SPI_processed != 1)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not read the ledger's highest segment id")));
+			max_segment = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+													  SPI_tuptable->tupdesc, 1,
+													  &max_isnull));
+			if (max_isnull || max_segment == 0)
+			{
+				/*
+				 * the extension owner may run the rotation; the caller may
+				 * not (ledger_identity_rotate carries no PUBLIC privilege:
+				 * revoked in 1.32). That revoke is bypassed here on this
+				 * branch only, where the ledger holds no segment and so no
+				 * carrier under its identity: a rotation there is harmless.
+				 * Do not loosen "no segment means a restored ledger" without
+				 * revisiting this.
+				 */
+				ret = internal_exec("managed_tables",
+									"SELECT lakehouse.ledger_identity_rotate()",
+									false);
+				if (ret != SPI_OK_SELECT)
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: could not rotate the ledger identity")));
+				ereport(NOTICE,
+						(errmsg("lakehouse: re-attached %d table(s) and rotated the"
+								" ledger identity: a restored database publishes as a"
+								" new ledger",
+								reattached)));
+			}
+			else
+				ereport(WARNING,
+						(errmsg("lakehouse: re-attached %d table(s); the ledger already"
+								" holds segments, so its identity is not rotated",
+								reattached)),
+						errhint("If this database was restored from a dump, run"
+								" lakehouse.ledger_identity_rotate() before it"
+								" publishes."));
+		}
+	}
+	PG_CATCH();
+	{
+		PopActiveSnapshot();
+		SPI_finish();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	PopActiveSnapshot();
+	SPI_finish();
+
+	PG_RETURN_INT32(reattached);
 }

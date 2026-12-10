@@ -33,7 +33,7 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 1.38
+ 1.39
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -147,6 +147,18 @@ SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
  adopt_base         | t
  ledger_max_segment | t
 (2 rows)
+
+-- 1.39's newest objects: the tables' identities by name, a configuration
+-- table pg_dump carries (extconfig), and the function that rebuilds the
+-- attach rows from it after a restore; EXECUTE is PUBLIC and the owner
+-- check is per table.
+SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS attachments_dumped,
+       has_function_privilege('public', 'lakehouse.reattach_dumped_tables(text)'::regprocedure, 'EXECUTE') AS public_exec
+  FROM pg_extension WHERE extname = 'lakehouse';
+ attachments_dumped | public_exec 
+--------------------+-------------
+ t                  | t
+(1 row)
 
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);

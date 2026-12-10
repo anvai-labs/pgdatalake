@@ -17,10 +17,10 @@ deliberate:
      THREE rows — the two published and the one staged — no COPY block for
      an extension table, no attach; the user mapping verbatim, as
      PostgreSQL dumps user mappings (secret included).
-  3. restored into `mgr_dump_dst`: the COPY fails (`no lakehouse identity`,
-     one error), the table lands without an attach row and without rows, a
-     scan or an INSERT on it is refused, and a dump of the restored database
-     fails at the table's COPY.
+  3. restored into `mgr_dump_dst`: each managed table's COPY fails
+     (`no lakehouse identity`), the tables land without attach rows and
+     without rows, a scan or an INSERT on them is refused, and a dump of the
+     restored database fails at the table's COPY.
   4. `attach_table` again in `mgr_dump_dst`: the table reads NOTHING — a
      staged table reads the published base as of its own last publish, and
      the restored ledger has none — and with nothing staged `publish_table`
@@ -36,6 +36,12 @@ deliberate:
      rule of spec 15 §4.3.1): the same load published again is the restored
      database's own snapshot — and the base rows the block carried are
      DUPLICATED beside the published ones.
+  8. The identity records travel by name (extension 1.39): the dump carries
+     `lakehouse.managed_table_attachments`, and a second restore gets its
+     attach rows back with one call, `lakehouse.reattach_dumped_tables()`,
+     which rotates the carried identity itself (a fresh ledger); the renamed
+     table's record follows its new name; `adopt_base` then reads the
+     published rows with no refusal.
   7. `lakehouse.adopt_base` (extension 1.38) is the readable-table step: it
      adopts the remote head as the table's base (managed_tables
      .base_snapshot_id, beside a zero-row published marker) — refused while
@@ -61,7 +67,7 @@ import subprocess
 import uuid
 
 CATALOG = ("127.0.0.1", 8181)
-SRC, DST = "mgr_dump_src", "mgr_dump_dst"
+SRC, DST, DST2 = "mgr_dump_src", "mgr_dump_dst", "mgr_dump_dst2"
 
 
 def rest(path, method="GET", body=None):
@@ -127,7 +133,7 @@ def main():
         conn.close()
         assert 200 <= status < 300, status
         # 1. a staged managed table: two rows published, one staged
-        for db in (SRC, DST):
+        for db in (SRC, DST, DST2):
             run(["dropdb", "--if-exists", db])
         run(["createdb", "-T", "template0", SRC])
         psql(SRC, f"""
@@ -140,6 +146,10 @@ CREATE USER MAPPING FOR CURRENT_USER SERVER {ns}_srv OPTIONS
     (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
 CREATE TABLE t_att (id bigint, val text) USING lakehouse WITH (write_mode = 'staged');
 SELECT lakehouse.attach_table('t_att'::regclass, '{table}', '{ns}_srv');
+-- a second table whose record follows a rename before the dump
+CREATE TABLE t_before (id bigint, val text) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('t_before'::regclass, '{table}', '{ns}_srv');
+ALTER TABLE t_before RENAME TO t_ren;
 SET lakehouse.write_mode = 'staged';
 INSERT INTO t_att VALUES (1, 'one'), (2, 'two');
 SELECT lakehouse.publish_table('t_att'::regclass);
@@ -154,6 +164,11 @@ SELECT count(*) FROM t_att;
                       " WHERE relid = 't_att'::regclass;") == str(head)
         # 2. the dump: the table, its rows as a scan returns them, nothing of its identity
         dump = run(["pg_dump", SRC]).stdout
+        # the dump carries the tables' identity records by name (a configuration
+        # table), the renamed table's under its new name
+        records = [line for line in dump.splitlines()
+                   if line in (f"public\tt_att\t{table}\t{ns}_srv", f"public\tt_ren\t{table}\t{ns}_srv")]
+        assert len(records) == 2 and "COPY lakehouse.managed_table_attachments " in dump, records
         create = re.search(r"CREATE TABLE public\.t_att \(.*?;\n", dump, re.S)
         assert create, "the managed table's definition is not in the dump"
         create = " ".join(create.group(0).split())
@@ -163,7 +178,8 @@ SELECT count(*) FROM t_att;
         methods = re.findall(r"^SET default_table_access_method = (\w+);", dump, re.M)
         assert methods == ["lakehouse"], methods
         copy_blocks = re.findall(r"^COPY (.+?) \(.+?\) FROM stdin;$", dump, re.M)
-        assert copy_blocks == ["public.t_att"], copy_blocks
+        # the tables' rows, and the identity records pg_dump carries for them
+        assert copy_blocks == ["lakehouse.managed_table_attachments", "public.t_att", "public.t_ren"], copy_blocks
         block = re.search(r"^COPY public\.t_att \(.+?\) FROM stdin;\n(.*?)^\\\.$", dump, re.S | re.M)
         rows = [line for line in block.group(1).splitlines() if line]
         assert rows == ["1\tone", "2\ttwo", "3\tthree"], rows
@@ -227,13 +243,35 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_fresh;") == "1,1,2,2,3"
         assert q(DST, "SELECT published, row_count, payload::text FROM lakehouse.lakehouse_delta_segments"
                       " WHERE relid = 't_fresh'::regclass;") == "t|0|\\x5b5d"
+        # The one-call restore (extension 1.39): a second restore, the records
+        # carried, no hand-made identity. reattach_dumped_tables rebuilds the
+        # attach rows by name -- the renamed table's under its new name -- and
+        # rotates the carried identity itself (the ledger produced nothing);
+        # adopt_base then reads the published rows, with no refusal.
+        run(["createdb", "-T", "template0", DST2])
+        restored2 = run([os.getenv("PSQL", "psql"), "-X", "-q", "-d", DST2], sql=dump, check=False)
+        errors2 = [line for line in restored2.stderr.splitlines() if line.startswith("ERROR")]
+        assert len(errors2) == 1, restored2.stderr[-600:]
+        carried = q(SRC, "SELECT lakehouse.ledger_identity();")
+        assert q(DST2, "SELECT lakehouse.ledger_identity();") == carried
+        r = psql(DST2, "SELECT lakehouse.reattach_dumped_tables();")
+        assert r.stdout.strip() == "2", (r.stdout, r.stderr)
+        assert "re-attached 2 table(s) and rotated the ledger identity" in r.stderr, r.stderr
+        assert q(DST2, "SELECT count(*) FROM lakehouse.managed_tables;") == "2"
+        assert q(DST2, "SELECT string_agg(table_name, ',' ORDER BY table_name) FROM lakehouse.managed_table_attachments;") == "t_att,t_ren"
+        assert q(DST2, "SELECT lakehouse.ledger_identity();") != carried
+        assert q(DST2, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_ren;") == "<none>"
+        head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
+        assert q(DST2, "SELECT lakehouse.adopt_base('t_ren'::regclass);") == str(head)
+        assert q(DST2, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_ren;") == "1,1,2,2,3"
         print("managed-dump-restore: the identity and the unpublished rows do not travel; the restored table "
               "reads nothing until a write of its own; data loaded after a restore is lost under the carried "
               "ledger identity and duplicated once it is rotated; adopt_base, after the rotation, makes the "
-              "published rows read at once")
+              "published rows read at once; the identity records travel by name, and one call re-attaches "
+              "and rotates")
         print("managed-dump-restore acceptance: ALL CHECKS PASSED")
     finally:
-        for db in (SRC, DST):
+        for db in (SRC, DST, DST2):
             run(["dropdb", "--if-exists", db], check=False)
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true", "DELETE")
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}", "DELETE")

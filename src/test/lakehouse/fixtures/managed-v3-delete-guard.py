@@ -110,8 +110,10 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         SET default_table_access_method = lakehouse;
         ALTER EXTENSION lakehouse UPDATE;
         SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
-        WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass
-    """) == "heap"
+        WHERE c.oid IN ('lakehouse.managed_v3_tombstones'::regclass,
+                        'lakehouse.managed_table_attachments'::regclass)
+        ORDER BY 1
+    """) == "heap\nheap"
     with login(db, "postgres") as writer, login(db, "postgres") as old, \
             login(db, "postgres") as stale:
         writer("SET lakehouse.experimental_v3_delete = on")
