@@ -1062,12 +1062,22 @@ lakehouse_ddl_identity_capture(Node *stmt, LakehouseIdentityTrack *track)
 
 		if (rel == NULL)
 			return;
+
+		/*
+		 * a temporary table carries no by-name record (attach_table writes
+		 * none): its namespace is the session's own
+		 */
+		if (RelationGetForm(rel)->relpersistence == RELPERSISTENCE_TEMP)
+		{
+			lakehouse_ddl_close(rel);
+			return;
+		}
 		if ((RelationGetForm(rel)->relkind == RELKIND_RELATION ||
 			 RelationGetForm(rel)->relkind == RELKIND_PARTITIONED_TABLE) &&
 			lakehouse_ddl_is_managed(rel))
 		{
-			track->schema = pstrdup(get_namespace_name_or_temp(
-															   rel->rd_rel->relnamespace));
+			track->schema = pstrdup(get_namespace_name(
+													   rel->rd_rel->relnamespace));
 			track->name = pstrdup(RelationGetRelationName(rel));
 			if (newname != NULL)
 			{
@@ -1126,6 +1136,20 @@ lakehouse_ddl_identity_follow(const LakehouseIdentityTrack *track)
 						   quote_literal_cstr(track->name));
 			break;
 		case IDENTITY_SCHEMA_RENAME:
+
+			/*
+			 * the same rule for every table the rename moves: a record
+			 * already under a destination name is a stale one (the
+			 * destination schema did not exist, so no table was in it) and
+			 * must not refuse the bookkeeping
+			 */
+			sql = psprintf("DELETE FROM lakehouse.managed_table_attachments"
+						   " WHERE schema_name = %s AND table_name IN"
+						   " (SELECT table_name FROM lakehouse.managed_table_attachments"
+						   " WHERE schema_name = %s)",
+						   quote_literal_cstr(track->to),
+						   quote_literal_cstr(track->schema));
+			(void) lakehouse_internal_exec("managed_table_attachments", sql, false);
 			sql = psprintf("UPDATE lakehouse.managed_table_attachments"
 						   " SET schema_name = %s WHERE schema_name = %s",
 						   quote_literal_cstr(track->to),

@@ -1595,7 +1595,14 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 						(errcode(ERRCODE_IO_ERROR),
 						 errmsg("lakehouse: could not re-attach %s.%s",
 								schema_name, table_name)));
-			reattached++;
+
+			/*
+			 * ON CONFLICT DO NOTHING: an attach that another session landed
+			 * between the check above and this INSERT is not this call's
+			 * work, and is not reported as one
+			 */
+			if (SPI_processed == 1)
+				reattached++;
 		}
 
 		if (reattached > 0)

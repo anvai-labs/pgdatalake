@@ -375,12 +375,16 @@ pins what follows (CI):
   when the ledger has produced no segment (a restored one; a ledger that
   already holds segments is left alone with a WARNING naming the rotation).
   The record follows a table RENAME, a SET SCHEMA and a renamed schema (the
-  DDL hook's bookkeeping after the statement) and dies with the table (the
-  drop collector). Pinned: the CI dump/restore fixture's second restore —
-  the records in the dump under a renamed table's new name, one call, the
-  rotation, `adopt_base` with no refusal; regress `managed_reattach` (a
-  hand-made restore, every skip, the RENAME/SET SCHEMA/schema rename, a
-  partitioned parent, a quoted name off the search path, the drop). For a
+  DDL hook's bookkeeping after the statement; a stale record already under
+  the name a statement produces is replaced) and dies with the table (the
+  drop collector). A temporary table takes none: its namespace is the
+  session's own and no table of it comes back with a dump. Pinned: the CI
+  dump/restore fixture's second restore — the records in the dump under a
+  renamed table's new name, one call, the rotation, `adopt_base` with no
+  refusal; regress `managed_reattach` (a hand-made restore, every skip, the
+  RENAME/SET SCHEMA/schema rename — the last over a stale record under the
+  new name — a partitioned parent, a quoted name off the search path, a
+  temporary table, the drop). For a
   dump taken before 1.39 the hand-made route stays:
   `lakehouse.attach_table(t, 'ns.table', 'server')` per table from the
   remote name and the server recorded outside the dump — and for a dump

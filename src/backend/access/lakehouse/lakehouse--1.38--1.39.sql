@@ -7,7 +7,9 @@
 -- keyed by NAME, in a configuration table pg_dump carries, and
 -- lakehouse.reattach_dumped_tables() rebuilds the attach rows from it after a
 -- restore. Names are kept current by attach_table, the drop collector and the
--- DDL hook (RENAME, SET SCHEMA, a renamed schema).
+-- DDL hook (RENAME, SET SCHEMA, a renamed schema). A temporary table takes no
+-- record: its namespace is gone with the session, while a record would travel
+-- in every dump of the database and name a table no restore brings back.
 CREATE TABLE lakehouse.managed_table_attachments (
     schema_name  text NOT NULL,
     table_name   text NOT NULL,
@@ -24,6 +26,7 @@ SELECT n.nspname, c.relname, m.identity, s.srvname
   JOIN pg_catalog.pg_class c ON c.oid = m.relid
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   LEFT JOIN pg_catalog.pg_foreign_server s ON s.oid = m.serverid
+ WHERE c.relpersistence <> 't'
 ON CONFLICT DO NOTHING;
 
 SELECT pg_catalog.pg_extension_config_dump('lakehouse.managed_table_attachments', '');
@@ -40,6 +43,7 @@ DECLARE
     srv oid;
     schema text;
     name text;
+    is_temp boolean;
 BEGIN
     SELECT s.oid INTO srv FROM pg_foreign_server s
     WHERE s.srvname = server::name;
@@ -58,16 +62,21 @@ BEGIN
     -- the catalog's: a regclass renders a table off the search path
     -- schema-qualified, and a name that needs quoting quoted, and the
     -- record must find the table after a restore by its stored name.
-    SELECT n.nspname, c.relname INTO schema, name
+    -- A temporary table leaves no record (a temporary table is in the
+    -- session's own namespace, and no table of it comes back with a dump).
+    SELECT n.nspname, c.relname, n.oid = pg_catalog.pg_my_temp_schema()
+      INTO schema, name, is_temp
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
      WHERE c.oid = target;
-    INSERT INTO lakehouse.managed_table_attachments
-        (schema_name, table_name, identity, server_name)
-    VALUES (schema, name, identity, server::text)
-    ON CONFLICT (schema_name, table_name) DO UPDATE
-    SET identity = EXCLUDED.identity,
-        server_name = EXCLUDED.server_name;
+    IF NOT is_temp THEN
+        INSERT INTO lakehouse.managed_table_attachments
+            (schema_name, table_name, identity, server_name)
+        VALUES (schema, name, identity, server::text)
+        ON CONFLICT (schema_name, table_name) DO UPDATE
+        SET identity = EXCLUDED.identity,
+            server_name = EXCLUDED.server_name;
+    END IF;
 END $$;
 COMMENT ON FUNCTION lakehouse.attach_table(regclass, text, text) IS
     'attach a managed table to a remote table through an FDW server; the identity is recorded by OID (managed_tables) and by name (managed_table_attachments, which pg_dump carries)';

@@ -178,6 +178,38 @@ DROP TABLE reattach_pq CASCADE;
 SELECT count(*) AS pp_record_gone FROM lakehouse.managed_table_attachments
  WHERE identity = 'ns.pp';
 
+-- A stale record under the name a renamed schema takes (a partial restore
+-- left it) must not refuse the bookkeeping, as for a renamed table: the
+-- record that moves wins.
+INSERT INTO lakehouse.managed_table_attachments
+    VALUES ('reattach_s8', 'reattach_w', 'ns.stale', 'reattach_srv');
+CREATE SCHEMA reattach_s7;
+CREATE TABLE reattach_s7.reattach_w (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('reattach_s7.reattach_w', 'ns.w', 'reattach_srv');
+ALTER SCHEMA reattach_s7 RENAME TO reattach_s8;
+SELECT schema_name, table_name, identity FROM lakehouse.managed_table_attachments
+ WHERE table_name = 'reattach_w';
+DROP TABLE reattach_s8.reattach_w CASCADE;
+DROP SCHEMA reattach_s8;
+SELECT count(*) AS w_records_gone FROM lakehouse.managed_table_attachments
+ WHERE table_name = 'reattach_w';
+
+-- A temporary table takes no record: its namespace is gone with the session,
+-- and a record would travel in every dump of the database.
+CREATE TEMP TABLE reattach_tmp (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('reattach_tmp', 'ns.tmp', 'reattach_srv');
+SELECT count(*) AS tmp_attached FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_tmp'::regclass;
+SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.tmp';
+ALTER TABLE reattach_tmp RENAME TO reattach_tmp2;
+SELECT count(*) AS tmp_records_after_rename FROM lakehouse.managed_table_attachments
+ WHERE table_name LIKE 'reattach_tmp%';
+INSERT INTO reattach_probe VALUES ('oid tmp', 'reattach_tmp2'::regclass::oid);
+DROP TABLE reattach_tmp2;
+SELECT count(*) AS tmp_attach_gone FROM lakehouse.managed_tables
+ WHERE relid = (SELECT value::oid FROM reattach_probe WHERE name = 'oid tmp');
+
 DROP TABLE reattach_s3.reattach_v, reattach_heap CASCADE;
 DROP SCHEMA reattach_s3;
 DROP USER MAPPING FOR CURRENT_USER SERVER reattach_srv;
