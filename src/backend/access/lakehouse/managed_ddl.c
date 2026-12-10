@@ -1062,7 +1062,8 @@ lakehouse_ddl_identity_capture(Node *stmt, LakehouseIdentityTrack *track)
 
 		if (rel == NULL)
 			return;
-		if (RelationGetForm(rel)->relkind == RELKIND_RELATION &&
+		if ((RelationGetForm(rel)->relkind == RELKIND_RELATION ||
+			 RelationGetForm(rel)->relkind == RELKIND_PARTITIONED_TABLE) &&
 			lakehouse_ddl_is_managed(rel))
 		{
 			track->schema = pstrdup(get_namespace_name_or_temp(

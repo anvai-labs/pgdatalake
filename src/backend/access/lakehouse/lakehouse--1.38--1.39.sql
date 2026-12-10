@@ -39,6 +39,7 @@ RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     srv oid;
     schema text;
+    name text;
 BEGIN
     SELECT s.oid INTO srv FROM pg_foreign_server s
     WHERE s.srvname = server::name;
@@ -53,13 +54,17 @@ BEGIN
     SET identity = EXCLUDED.identity,
         serverid = EXCLUDED.serverid,
         snapshot_id = EXCLUDED.snapshot_id;
-    -- the same facts by name, for a logical dump (module 03)
-    schema = (SELECT n.nspname FROM pg_catalog.pg_class c
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-               WHERE c.oid = target);
+    -- the same facts by name, for a logical dump (module 03). The names are
+    -- the catalog's: a regclass renders a table off the search path
+    -- schema-qualified, and a name that needs quoting quoted, and the
+    -- record must find the table after a restore by its stored name.
+    SELECT n.nspname, c.relname INTO schema, name
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.oid = target;
     INSERT INTO lakehouse.managed_table_attachments
         (schema_name, table_name, identity, server_name)
-    VALUES (schema, target::text, identity, server::text)
+    VALUES (schema, name, identity, server::text)
     ON CONFLICT (schema_name, table_name) DO UPDATE
     SET identity = EXCLUDED.identity,
         server_name = EXCLUDED.server_name;

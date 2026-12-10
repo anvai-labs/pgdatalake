@@ -198,7 +198,8 @@ extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
 
 /*
  * One statement on an extension table as its owner, under a fresh snapshot;
- * the caller must not have SPI connected. Returns SPI_execute's status.
+ * connects SPI of its own (nested is fine) and leaves no result behind.
+ * Returns SPI_execute's status.
  */
 extern int	lakehouse_internal_exec(const char *table, const char *sql,
 									bool read_only);

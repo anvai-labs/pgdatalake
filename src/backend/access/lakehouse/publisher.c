@@ -1520,7 +1520,8 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 				continue;
 			}
 			rel = relation_open(relid, AccessShareLock);
-			if (rel->rd_rel->relkind != RELKIND_RELATION ||
+			if ((rel->rd_rel->relkind != RELKIND_RELATION &&
+				 rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE) ||
 				rel->rd_rel->relam != lakehouse_am_oid())
 			{
 				ereport(WARNING,

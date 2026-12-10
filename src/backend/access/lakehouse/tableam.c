@@ -5464,8 +5464,11 @@ lakehouse_ledger_exec(Relation rel, const char *sql, bool read_only, bool legacy
  * Run one statement on an extension table as that table's owner, under a
  * fresh non-historic snapshot (the discipline lakehouse_ledger_exec
  * documents): the ledger and managed_tables carry no privilege for PUBLIC,
- * and the DDL hook's bookkeeping must work for any statement's author. The
- * caller must NOT have SPI connected. Returns SPI_execute's status.
+ * and the DDL hook's bookkeeping must work for any statement's author.
+ * Connects SPI of its own — nested under a connected caller, which the
+ * hook routinely is (plpgsql EXECUTE, DO blocks) — and leaves no result
+ * behind: do not rely on SPI_tuptable across the call. Returns
+ * SPI_execute's status.
  */
 int
 lakehouse_internal_exec(const char *table, const char *sql, bool read_only)

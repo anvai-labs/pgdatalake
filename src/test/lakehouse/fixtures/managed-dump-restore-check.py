@@ -271,7 +271,7 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
               "and rotates")
         print("managed-dump-restore acceptance: ALL CHECKS PASSED")
     finally:
-        for db in (SRC, DST):
+        for db in (SRC, DST, DST2):
             run(["dropdb", "--if-exists", db], check=False)
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true", "DELETE")
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}", "DELETE")

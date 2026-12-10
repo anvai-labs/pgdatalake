@@ -379,12 +379,16 @@ pins what follows (CI):
   drop collector). Pinned: the CI dump/restore fixture's second restore —
   the records in the dump under a renamed table's new name, one call, the
   rotation, `adopt_base` with no refusal; regress `managed_reattach` (a
-  hand-made restore, every skip, the RENAME/SET SCHEMA/schema rename, the
-  drop). For a dump taken before 1.39 the hand-made route stays:
+  hand-made restore, every skip, the RENAME/SET SCHEMA/schema rename, a
+  partitioned parent, a quoted name off the search path, the drop). For a
+  dump taken before 1.39 the hand-made route stays:
   `lakehouse.attach_table(t, 'ns.table', 'server')` per table from the
-  remote name and the server recorded outside the dump. The server and its
-  options come back with the dump; the mapping's credentials too, verbatim,
-  so the dump text is as sensitive as they are.
+  remote name and the server recorded outside the dump — and for a dump
+  taken at 1.39 or later restored into a database whose extension is still
+  older, where the record's COPY fails, loudly, because its table does not
+  exist there: run `ALTER EXTENSION lakehouse UPDATE` before restoring.
+  The server and its options come back with the dump; the mapping's
+  credentials too, verbatim, so the dump text is as sensitive as they are.
 - **The dump's rows are lost, or duplicated.** The dump carries the
   published base beside the unpublished delta in one COPY block, which the
   restore refuses. Loading that block only after re-attaching (a second

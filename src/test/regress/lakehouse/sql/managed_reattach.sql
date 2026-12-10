@@ -145,6 +145,39 @@ SELECT count(*) AS records_left_for_dropped FROM lakehouse.managed_table_attachm
 SELECT count(*) AS attach_rows_left_for_dropped FROM lakehouse.managed_tables
  WHERE relid IN (SELECT value::oid FROM reattach_probe WHERE name LIKE 'oid %');
 
+-- The record's names are the catalog's: a table off the search path with
+-- a name that needs quoting is recorded under its own two names -- a
+-- regclass would have rendered it schema-qualified and quoted -- and
+-- re-attached by them.
+CREATE SCHEMA reattach_s9;
+CREATE TABLE reattach_s9."Odd Name" (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('reattach_s9."Odd Name"'::regclass, 'ns.odd', 'reattach_srv');
+SELECT schema_name, table_name, identity FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.odd';
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_s9."Odd Name"'::regclass;
+SELECT lakehouse.reattach_dumped_tables();
+SELECT m.identity FROM lakehouse.managed_tables m
+ WHERE m.relid = 'reattach_s9."Odd Name"'::regclass;
+DROP TABLE reattach_s9."Odd Name" CASCADE;
+DROP SCHEMA reattach_s9;
+SELECT count(*) AS odd_record_gone FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.odd';
+
+-- A partitioned managed table carries a record too: it follows a rename
+-- and it is re-attached.
+CREATE TABLE reattach_pp (id int) PARTITION BY RANGE (id) USING lakehouse;
+SELECT lakehouse.attach_table('reattach_pp'::regclass, 'ns.pp', 'reattach_srv');
+ALTER TABLE reattach_pp RENAME TO reattach_pq;
+SELECT table_name, identity FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.pp';
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_pq'::regclass;
+SELECT lakehouse.reattach_dumped_tables();
+SELECT count(*) AS pp_reattached FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_pq'::regclass;
+DROP TABLE reattach_pq CASCADE;
+SELECT count(*) AS pp_record_gone FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.pp';
+
 DROP TABLE reattach_s3.reattach_v, reattach_heap CASCADE;
 DROP SCHEMA reattach_s3;
 DROP USER MAPPING FOR CURRENT_USER SERVER reattach_srv;
