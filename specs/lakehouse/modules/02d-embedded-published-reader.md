@@ -45,7 +45,8 @@ entries and a caller-supplied snapshot number cannot substitute for admission.
 The shared Parquet reader derives file-absolute positions for position deletes,
 deletion vectors and COW identity from the original footer row groups. Each batch
 covers a contiguous interval even when Arrow packs several disjoint groups into a
-single decode. Owned batches compact the survivors after delete evaluation. The host
+single decode. A pending slice can keep one decoded Arrow batch alive across pulls.
+Owned batches compact the survivors after delete evaluation. The host
 must admit its own identity-bearing plan and manage its overlay. The reusable reader
 contract and physical tests are in [02](02-iceberg-reader.md#original-row-positions-after-parquet-pruning).
 

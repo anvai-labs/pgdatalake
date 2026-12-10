@@ -494,6 +494,14 @@ returned `[]`. Trino 484 reproduced both results on the same pins.
 The Rust wire receipt and the SQL cross-engine receipt measure different
 fixtures. Neither establishes an SF1/SF10 latency or billing delta.
 
+The current TPC-DS pins in two Lakekeeper test catalogs report zero delete
+files on all inspected tables (local SF1/SF10: 22/26 tables, LAN: 24/26).
+Local `catalog_sales` has one group per file across all six SF1 and 55 SF10
+files. Those pins exercise pruning across files. Use a separate delete-bearing,
+multi-group fixture to qualify the new ordinal path at scale. The [join planning
+receipt](08e-iceberg-join-tiles.md#file-pruning-on-single-group-files) measures the
+existing hash adapter and an ordinary merge plan on these local pins.
+
 For workload qualification, select admitted delete-bearing files with multiple
 groups at both scales. Record paths by opaque fixture ID, pin, exact result bag,
 original positions in the reference fixture, groups considered and retained,
