@@ -75,16 +75,21 @@ Iceberg table UUID from the binding record and `pin` the signed 64-bit
 snapshot ID. `publication_key(table_uuid)` uses the domain byte `0x02` and
 no pin. Both are used through the single-`bigint` advisory-lock functions.
 
-Two distinct pins can collide; so can a retention key and a publication key.
-A collision makes maintenance refuse or wait, never lets it delete a held
-object, and makes two cuts share a key they would not otherwise share, which
-is harmless because both hold it shared. Collisions are fail-safe and are
+Two distinct pins can collide; so can a retention key, a publication key and
+the legacy staged publisher's `pg_advisory_xact_lock(relid)`, which is a
+third key in the same single-`bigint` space. A collision makes maintenance
+refuse or wait, never lets it delete a held object, and makes two cuts share
+a key they would not otherwise share, which is harmless because both hold it
+shared. A collision with the relid key can block a publish or a removal; that
+is a liveness cost, not a safety one. Collisions are fail-safe and are
 recorded as an accepted risk. The object list is observability, never the
 lock key.
 
 Acquire immediately after pin selection and before the first open after it.
 Selection can be preceded by two reads outside the hold: the observe step
-opens the metadata object and raises `0A000` if it is missing, and, when the
+opens the metadata object and raises `0A000` if it is missing — that 404 is a
+failed observation, not a lost object, and maps to `ReadCatalogNotFound`, never
+to `LD001` — and, when the
 cut has a pending head, the pending-head proof
 (`pg_datalake_managed_read_prove_pending`) opens the pending head's manifest
 list. A proof that returns unknown does not raise: the candidate is skipped
@@ -155,9 +160,10 @@ new hold, and it may succeed.
 | `retention_unproved` | `LD000` | A cut that must prove versions opens an object without a proof |
 | `retention_lost` | `LD001` | A required object is absent, its version differs, or the provider definitively refused the version precondition |
 
-An unknown object state is `08000`. A permission failure is `42501` on the
-FDW path; the managed cut maps `ReadDenied` to `0A000` today, which the first
-slice must fix. A proof
+An unknown object state is `08000`. A permission failure must surface
+`42501`: today the scoped FDW planning path does, the unscoped FDW attachment
+raises `08000`, every task open raises `58030`, and the managed cut raises
+`0A000`, all of which the first slice must fix. A proof
 that fails from an outage, a timeout or a permission error is one of those
 two, never `LD001`; only the provider's own refusal of the precondition is a
 retention error. If an implementation writes a lease row for observability
@@ -223,9 +229,9 @@ A removal for table `T` runs as one unit:
 5. Commit the metadata removal first, asserting the resolved table UUID and
    the enumerated ref state in the commit (`catalog/commit.rs`,
    `AssertTableUUID` and `AssertRefSnapshotId`). A table dropped and
-   recreated under the same name after step 2 fails that assertion and the
-   job stops. An unknown commit outcome is not success: the job looks the
-   operation up before step 6, and an outcome it cannot prove aborts the
+   recreated under the same name between steps 2 and 5 fails that assertion
+   and the job stops. An unknown commit outcome is not success: the job looks
+   the operation up before step 6, and an outcome it cannot prove aborts the
    removal with the objects untouched. A crash after the commit leaves
    unreferenced objects, which a later orphan pass reclaims; nothing is lost.
 6. Delete the marked objects second, holding every key until the deletions
@@ -260,11 +266,10 @@ in table-UUID order, so two opposite-direction paths cannot deadlock.
 The enumeration races publication in one direction only. A removal deletes an
 object that was referenced by a snapshot it removed and is referenced by no
 retained snapshot; a prefix-listing orphan pass also deletes objects that no
-snapshot references. A new object is referenced by no snapshot and is never
-enumerated, so an append cannot put one of its own objects in a snapshot
-removal's way — an object created after the enumeration is referenced by no
-snapshot and is never enumerated, while an append that commits before step 2
-is enumerated and retained, because its snapshot is not removed. What can is
+snapshot references. An object created after the enumeration is referenced by
+no snapshot and is never enumerated, while an append that commits before
+step 2 is enumerated and retained, because its snapshot is not removed. What
+can is
 a commit that references an object in the removal's set: an enumerated object
 referenced again, or an unreferenced object an orphan pass is about to
 delete.
@@ -318,8 +323,10 @@ and after the cut ends, expiring the first pin must delete the shared file,
 because no listed snapshot references it then. The lock clause is the first
 test's.
 
-Expire the cut's own pin while its transaction is open. The removal must
-refuse that snapshot and leave its objects in place.
+**Blocked.** Expire a non-current pin the cut holds while its transaction is
+open. A current-ref pin is refused by policy with no hold, so it proves
+nothing. The removal must refuse that snapshot and leave its objects in
+place. The removal job is needed to run it.
 
 **Unqualified.** Fill a `WITH HOLD` cursor, let its transaction commit, then
 expire its pin and fetch to the end. Rows come from the tuplestore, no object
@@ -345,10 +352,10 @@ retention error. The FDW planning path already maps an outage to `08000`;
 the managed path is the red one.
 
 Require a denied object read to surface `42501`, never a retention error.
-Red today on the managed path, which raises `0A000`.
+Red today on every path except the scoped FDW planning path.
 
 **Blocked.** Replace the table under the same name between steps 2 and 5.
-The removal must stop at the ref assertion and delete nothing. The
+The removal must stop at the table-UUID assertion and delete nothing. The
 enumeration is needed to run it.
 
 **Blocked.** Run two key-taking paths in opposite directions across two
@@ -360,5 +367,6 @@ an object without a proof and `LD001` when the provider refuses the
 precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
-The rest is red today: no lock is taken and the two codes are unregistered.
-The enumeration is blocked, not red.
+The lock, outage and denied-read cases are red today; the removal and
+profile cases are blocked. No lock is taken and the two codes are
+unregistered.
