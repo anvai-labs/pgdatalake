@@ -43,10 +43,12 @@ version and the admitted access mode. One Avro decoder serves v2/v3 lists
 and manifests. It checks an explicit writer version when opening each
 container and uses the embedded writer schema and enclosing list entry to
 interpret its records. A v3 table can consume a qualified v2 manifest. An
-unknown explicit version, or v3 metadata under a v2 table, fails before
+unknown explicit version, or an explicit v3 writer tag under a v2 table, fails before
 entries are acted on. Historical files with an absent tag retain the existing
 schema checks and scoped fallback rules. An absent tag does not grant a new
-capability. The physical reader still dispatches from the admitted entry's
+capability. The partitioned v3 SQL fixture pairs a v2-schema Avro data manifest
+with a v3 delete manifest and a Puffin vector, while the list uses v3.
+The physical reader still dispatches from the admitted entry's
 role and declared row format.
 
 **Performance contract.** Version selection consumes bytes already fetched

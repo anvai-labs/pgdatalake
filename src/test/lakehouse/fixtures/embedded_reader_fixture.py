@@ -375,14 +375,17 @@ def materialize_v3(root, location, *, partitioned=False):
 
     def manifest(name, pin, sequence, content, files, first_row_id, *, removed=None):
         path = metadata_dir / f"{name}.avro"
-        avro_schema = manifest_schema
+        # A v3 snapshot can carry a data manifest written before upgrade.
+        # Use the actual v2 schema as well as its writer tag for that arm.
+        writer_version = 2 if partitioned and content == 0 else 3
+        avro_schema = MANIFEST_SCHEMA if writer_version == 2 else manifest_schema
         if partitioned:
             # Both manifests use the same partition IDs. The data manifest's
             # physical names are swapped, while the delete manifest uses the spec names.
             identity_name, bucket_name = (
                 ("score_value", "score_bucket") if content else ("score_bucket", "score_value")
             )
-            avro_schema = deepcopy(manifest_schema)
+            avro_schema = deepcopy(avro_schema)
             partition = next(field for field in avro_schema["fields"][-1]["type"]["fields"]
                              if field["name"] == "partition")
             partition["type"]["fields"] = [
@@ -402,7 +405,7 @@ def materialize_v3(root, location, *, partitioned=False):
                             "file_sequence_number": original_sequence, "data_file": removed_file})
         write_avro(path, avro_schema, {
             "schema": json.dumps(schema), "schema-id": "0", "partition-spec": json.dumps(partition_spec),
-            "partition-spec-id": "0", "format-version": "3", "content": "deletes" if content else "data",
+            "partition-spec-id": "0", "format-version": str(writer_version), "content": "deletes" if content else "data",
         }, entries)
         return {"manifest_path": uri(path), "manifest_length": path.stat().st_size,
                 "partition_spec_id": 0, "content": content, "sequence_number": sequence,
