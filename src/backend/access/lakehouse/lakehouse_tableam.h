@@ -195,6 +195,13 @@ extern Oid	get_managed_tables_relid(void);
  * no attach row: the ledger's own record decides then.
  */
 extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
+
+/*
+ * One statement on an extension table as its owner, under a fresh snapshot;
+ * the caller must not have SPI connected. Returns SPI_execute's status.
+ */
+extern int	lakehouse_internal_exec(const char *table, const char *sql,
+									bool read_only);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name, bool missing_ok);

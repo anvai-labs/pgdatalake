@@ -247,7 +247,8 @@ jobs:
           # restore makes of it (spec 22 §2.2, module 03): identity and
           # unpublished rows do not travel; the carried ledger identity
           # loses a publish until rotated; adopt_base (1.38) makes the
-          # re-attached table read its published rows at once
+          # re-attached table read its published rows at once; the identity
+          # records travel by name and one call re-attaches and rotates (1.39)
           python3 src/test/lakehouse/fixtures/managed-dump-restore-check.py
           # legacy publish protocol (spec 15 §4.3.1, #150): lost reply, a
           # growing set, the no-Conflict window, two ledgers on one remote

@@ -363,13 +363,28 @@ pins what follows (CI):
   the same way, and that error's DETAIL and HINT now say what happened and
   what to run. A dump of the restored database fails at the table's COPY
   the same way.
-- **The identity is re-made by hand.** `lakehouse.attach_table(t,
-  'ns.table', 'server')` for each managed table, from the remote name and
-  the server recorded outside the dump — before dumping, `SELECT
-  relid::regclass, identity, srvname FROM lakehouse.managed_tables m JOIN
-  pg_foreign_server s ON s.oid = m.serverid`. The server and its options
-  come back with the dump; the mapping's credentials too, verbatim, so the
-  dump text is as sensitive as they are.
+- **The identity was re-made by hand — until it travelled by name
+  (extension 1.39).** The attach row is keyed by OID and no OID survives a
+  restore, so `attach_table` now writes the same facts by NAME as well, into
+  `lakehouse.managed_table_attachments`, a configuration table `pg_dump`
+  carries; `lakehouse.reattach_dumped_tables(server => NULL)` rebuilds the
+  attach rows from it after a restore — for the tables the caller owns, a
+  record skipped with a WARNING when its table is missing, not a managed
+  table or not the caller's, and the call refused as a whole when a record's
+  server does not exist — and ROTATES the carried ledger identity itself
+  when the ledger has produced no segment (a restored one; a ledger that
+  already holds segments is left alone with a WARNING naming the rotation).
+  The record follows a table RENAME, a SET SCHEMA and a renamed schema (the
+  DDL hook's bookkeeping after the statement) and dies with the table (the
+  drop collector). Pinned: the CI dump/restore fixture's second restore —
+  the records in the dump under a renamed table's new name, one call, the
+  rotation, `adopt_base` with no refusal; regress `managed_reattach` (a
+  hand-made restore, every skip, the RENAME/SET SCHEMA/schema rename, the
+  drop). For a dump taken before 1.39 the hand-made route stays:
+  `lakehouse.attach_table(t, 'ns.table', 'server')` per table from the
+  remote name and the server recorded outside the dump. The server and its
+  options come back with the dump; the mapping's credentials too, verbatim,
+  so the dump text is as sensitive as they are.
 - **The dump's rows are lost, or duplicated.** The dump carries the
   published base beside the unpublished delta in one COPY block, which the
   restore refuses. Loading that block only after re-attaching (a second
@@ -441,31 +456,28 @@ pins what follows (CI):
   sequence — and a carrier that retention pruned from the metadata is
   invisible to it. **Rotation after every logical restore is the rule.**
 
-The procedure: publish every staged managed table, record the attach
-rows, dump; after the restore rotate the ledger identity
-(`lakehouse.ledger_identity_rotate()`), re-attach each table
-(`lakehouse.attach_table(t, 'ns.table', 'server')`), and adopt its base
-(`lakehouse.adopt_base(t)`) — the table then reads its published rows
-(pinned: the restored table reads `1,2` at once after its rotation).
-Before extension 1.38 the last step did not exist and the table read
-nothing until a write of its own was published. Do not load the dump's
+The procedure: publish every staged managed table, dump; after the
+restore `SELECT lakehouse.reattach_dumped_tables();` — the attach rows
+rebuild by name and the carried identity rotates by itself while the
+ledger has produced nothing — then `lakehouse.adopt_base(t)` per table: it
+reads its published rows (pinned: the fixture's second restore, one call
+and no refusal). Before 1.39 the identity was re-made by hand after a
+manual rotation (`lakehouse.ledger_identity_rotate()`, then
+`lakehouse.attach_table(t, 'ns.table', 'server')` per table), and before
+1.38 the last step did not exist and the table read nothing until a write
+of its own was published. Do not load the dump's
 COPY block by hand to "restore the rows" — that is the third bullet's
 loss or duplication.
 
-**Open — for the owner.** The second of the three options taken on
-2026-12-09 landed (above); two remain, each small, shown against the
-fixture's baseline with new steps:
+**Open — for the owner.** Of the three options taken on 2026-12-09, two
+have landed — the published base adopted (extension 1.38, above) and the
+table identity travelling with the table (extension 1.39, the second
+bullet; the record is a configuration table keyed by name, since nothing
+keyed by an OID survives a restore). One remains, a documented step until
+a helper is asked for:
 
-1. *The table identity travels with the table.* `attach_table` also records
-   the remote name and the server name where `pg_dump` carries them — a
-   reloption pair or a table comment — and
-   `lakehouse.reattach_dumped_tables()` recreates the attach rows after a
-   restore from what travelled, rotating the ledger identity first. Nothing
-   keyed by an OID survives a restore, so the row itself cannot. Until it
-   lands the attach rows are recorded by hand before the dump (the second
-   bullet).
-2. *Publish before dumping*, as a documented step (above) or a
-   `publish_all` helper.
+1. *Publish before dumping* — with nothing unpublished there is nothing to
+   lose or duplicate (the third bullet) — or a `publish_all` helper.
 
 ### Rescanning staged rows
 

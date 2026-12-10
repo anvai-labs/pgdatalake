@@ -992,6 +992,150 @@ lakehouse_ddl_guard_rename(RenameStmt *stmt)
 										 true, stmt->relation->inh);
 }
 
+/*
+ * The by-name record of a managed table's identity (module 03,
+ * lakehouse.managed_table_attachments: what a logical dump carries of the
+ * attach row) is keyed by schema and table name, so a RENAME or a SET SCHEMA
+ * must carry it along, or the next dump records a table that no longer
+ * exists under that name. The old names are read before the statement (the
+ * hook holds no lock into core's own request) and the record is updated
+ * after it succeeded: the statement and its bookkeeping are one transaction.
+ * A renamed schema moves every record in it.
+ */
+typedef struct LakehouseIdentityTrack
+{
+	enum tracker_kind
+	{
+		IDENTITY_NONE,
+		IDENTITY_TABLE_RENAME,
+		IDENTITY_TABLE_SET_SCHEMA,
+		IDENTITY_SCHEMA_RENAME
+	}			kind;
+	char	   *schema;
+	char	   *name;
+	char	   *to;
+} LakehouseIdentityTrack;
+
+static void
+lakehouse_ddl_identity_capture(Node *stmt, LakehouseIdentityTrack *track)
+{
+	Oid			relid = InvalidOid;
+	const char *newname = NULL;
+	const char *newschema = NULL;
+
+	track->kind = IDENTITY_NONE;
+	if (IsA(stmt, RenameStmt))
+	{
+		RenameStmt *rename = (RenameStmt *) stmt;
+
+		if (rename->renameType == OBJECT_TABLE && rename->relation != NULL)
+		{
+			relid = RangeVarGetRelid(rename->relation, NoLock, true);
+			newname = rename->newname;
+		}
+		else if (rename->renameType == OBJECT_SCHEMA)
+		{
+			track->kind = IDENTITY_SCHEMA_RENAME;
+			track->schema = pstrdup(rename->subname);
+			track->to = pstrdup(rename->newname);
+			return;
+		}
+		else
+			return;
+	}
+	else if (IsA(stmt, AlterObjectSchemaStmt))
+	{
+		AlterObjectSchemaStmt *move = (AlterObjectSchemaStmt *) stmt;
+
+		if (move->objectType != OBJECT_TABLE || move->relation == NULL)
+			return;
+		relid = RangeVarGetRelid(move->relation, NoLock, true);
+		newschema = move->newschema;
+	}
+	else
+		return;
+
+	if (!OidIsValid(relid))
+		return;					/* IF EXISTS on a missing table: core's */
+	{
+		Relation	rel = lakehouse_ddl_open(relid);
+
+		if (rel == NULL)
+			return;
+		if (RelationGetForm(rel)->relkind == RELKIND_RELATION &&
+			lakehouse_ddl_is_managed(rel))
+		{
+			track->schema = pstrdup(get_namespace_name_or_temp(
+															   rel->rd_rel->relnamespace));
+			track->name = pstrdup(RelationGetRelationName(rel));
+			if (newname != NULL)
+			{
+				track->kind = IDENTITY_TABLE_RENAME;
+				track->to = pstrdup(newname);
+			}
+			else
+			{
+				track->kind = IDENTITY_TABLE_SET_SCHEMA;
+				track->to = pstrdup(newschema);
+			}
+		}
+		lakehouse_ddl_close(rel);
+	}
+}
+
+static void
+lakehouse_ddl_identity_follow(const LakehouseIdentityTrack *track)
+{
+	char	   *sql;
+
+	if (track->kind == IDENTITY_NONE)
+		return;
+
+	/*
+	 * Where the extension is not installed, or its SQL is older than the
+	 * by-name record, there is nothing to carry: the hook must not throw
+	 * there.
+	 */
+	if (!OidIsValid(get_relname_relid("managed_table_attachments",
+									  get_namespace_oid("lakehouse", true))))
+		return;
+	switch (track->kind)
+	{
+		case IDENTITY_TABLE_RENAME:
+		case IDENTITY_TABLE_SET_SCHEMA:
+
+			/*
+			 * a record already under the new name is a stale one (core
+			 * refused the second table of that name long ago): it must not
+			 * refuse the bookkeeping
+			 */
+			sql = psprintf("DELETE FROM lakehouse.managed_table_attachments"
+						   " WHERE schema_name = %s AND table_name = %s",
+						   quote_literal_cstr(track->kind == IDENTITY_TABLE_RENAME
+											  ? track->schema : track->to),
+						   quote_literal_cstr(track->kind == IDENTITY_TABLE_RENAME
+											  ? track->to : track->name));
+			(void) lakehouse_internal_exec("managed_table_attachments", sql, false);
+			sql = psprintf("UPDATE lakehouse.managed_table_attachments"
+						   " SET %s = %s"
+						   " WHERE schema_name = %s AND table_name = %s",
+						   track->kind == IDENTITY_TABLE_RENAME ? "table_name" : "schema_name",
+						   quote_literal_cstr(track->to),
+						   quote_literal_cstr(track->schema),
+						   quote_literal_cstr(track->name));
+			break;
+		case IDENTITY_SCHEMA_RENAME:
+			sql = psprintf("UPDATE lakehouse.managed_table_attachments"
+						   " SET schema_name = %s WHERE schema_name = %s",
+						   quote_literal_cstr(track->to),
+						   quote_literal_cstr(track->schema));
+			break;
+		default:
+			return;
+	}
+	(void) lakehouse_internal_exec("managed_table_attachments", sql, false);
+}
+
 static void
 lakehouse_ddl_process_utility(PlannedStmt *pstmt, const char *queryString,
 							  bool readOnlyTree, ProcessUtilityContext context,
@@ -1001,11 +1145,13 @@ lakehouse_ddl_process_utility(PlannedStmt *pstmt, const char *queryString,
 	bool		is_alter_table = IsA(pstmt->utilityStmt, AlterTableStmt);
 	bool		is_rebuild = is_alter_table ||
 		IsA(pstmt->utilityStmt, RefreshMatViewStmt);
+	LakehouseIdentityTrack track;
 
 	if (is_alter_table)
 		lakehouse_ddl_guard_alter_table((AlterTableStmt *) pstmt->utilityStmt);
 	if (IsA(pstmt->utilityStmt, RenameStmt))
 		lakehouse_ddl_guard_rename((RenameStmt *) pstmt->utilityStmt);
+	lakehouse_ddl_identity_capture(pstmt->utilityStmt, &track);
 
 	lakehouse_ddl_alter_table_depth += is_rebuild ? 1 : 0;
 	PG_TRY();
@@ -1016,6 +1162,8 @@ lakehouse_ddl_process_utility(PlannedStmt *pstmt, const char *queryString,
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 									params, queryEnv, dest, qc);
+		/* the statement succeeded: its by-name bookkeeping follows */
+		lakehouse_ddl_identity_follow(&track);
 	}
 	PG_FINALLY();
 	{

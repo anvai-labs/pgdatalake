@@ -1,0 +1,298 @@
+-- The table identity travels with the table (module 03): attach_table keeps
+-- the attach row's facts by NAME in a configuration table pg_dump carries, a
+-- restore's tables get their attach rows back from it with one call, and the
+-- by-name record follows a RENAME, a SET SCHEMA, a renamed schema and a
+-- drop.  The live restore is the CI fixture's (managed-dump-restore-check.py);
+-- here the restore's effect is made by hand: the attach rows deleted, the
+-- by-name record left as a dump would restore it.
+CREATE EXTENSION IF NOT EXISTS lakehouse;
+NOTICE:  extension "lakehouse" already exists, skipping
+CREATE SERVER reattach_srv FOREIGN DATA WRAPPER lakehouse_fdw
+    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'wh');
+CREATE USER MAPPING FOR CURRENT_USER SERVER reattach_srv OPTIONS (token 'owner-token');
+CREATE SERVER reattach_srv2 FOREIGN DATA WRAPPER lakehouse_fdw
+    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'wh2');
+-- attach_table records both: the attach row by OID, the record by name.
+CREATE TABLE reattach_t (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('reattach_t', 'ns.reattach_t', 'reattach_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+CREATE TABLE reattach_u (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('reattach_u', 'ns2.reattach_u', 'reattach_srv2');
+ attach_table 
+--------------
+ 
+(1 row)
+
+SELECT schema_name, table_name, identity, server_name
+  FROM lakehouse.managed_table_attachments
+ WHERE table_name LIKE 'reattach%' ORDER BY schema_name, table_name;
+ schema_name | table_name |    identity    |  server_name  
+-------------+------------+----------------+---------------
+ public      | reattach_t | ns.reattach_t  | reattach_srv
+ public      | reattach_u | ns2.reattach_u | reattach_srv2
+(2 rows)
+
+SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS carried_by_dump
+  FROM pg_extension WHERE extname = 'lakehouse';
+ carried_by_dump 
+-----------------
+ t
+(1 row)
+
+-- The ledger's identity, and a segment the ledger has produced (a restored
+-- database whose rows were loaded before the call: the rotation's other
+-- branch, since a ledger that holds segments is never rotated here).
+CREATE TEMP TABLE reattach_probe (name text, value bigint);
+INSERT INTO reattach_probe VALUES ('before', lakehouse.ledger_identity());
+SET lakehouse.write_mode = 'staged';
+INSERT INTO reattach_t VALUES (1);
+INSERT INTO reattach_probe VALUES ('segments', lakehouse.ledger_max_segment());
+-- The restore's effect, by hand: this table's attach row deleted, its
+-- by-name record left as a dump would restore it.
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_u'::regclass;
+SELECT count(*) FROM reattach_u;
+ERROR:  managed table reattach_u has no lakehouse identity
+DETAIL:  A managed table reads and writes through the identity lakehouse.attach_table records for it; a logical restore does not carry that row.
+HINT:  SELECT lakehouse.attach_table('reattach_u'::regclass, 'namespace.table_name', 'server_name');
+CONTEXT:  SQL statement "SELECT count(*) FROM public.reattach_u"
+-- One call: the record is attached with its own server, and the ledger's
+-- identity kept (it holds segments).  The tables of other tests are
+-- attached already and skipped silently.
+SELECT lakehouse.reattach_dumped_tables();
+WARNING:  lakehouse: re-attached 1 table(s); the ledger already holds segments, so its identity is not rotated
+HINT:  If this database was restored from a dump, run lakehouse.ledger_identity_rotate() before it publishes.
+ reattach_dumped_tables 
+------------------------
+                      1
+(1 row)
+
+INSERT INTO reattach_probe VALUES ('after', lakehouse.ledger_identity());
+SELECT m.identity, s.srvname FROM lakehouse.managed_tables m
+  JOIN pg_foreign_server s ON s.oid = m.serverid
+ WHERE m.relid = 'reattach_u'::regclass;
+    identity    |    srvname    
+----------------+---------------
+ ns2.reattach_u | reattach_srv2
+(1 row)
+
+SELECT a.value = b.value AS identity_kept, c.value > 0 AS segments_before
+  FROM reattach_probe a, reattach_probe b, reattach_probe c
+ WHERE a.name = 'after' AND b.name = 'before' AND c.name = 'segments';
+ identity_kept | segments_before 
+---------------+-----------------
+ t             | t
+(1 row)
+
+RESET lakehouse.write_mode;
+-- Already attached: nothing to do.
+SELECT lakehouse.reattach_dumped_tables();
+ reattach_dumped_tables 
+------------------------
+                      0
+(1 row)
+
+INSERT INTO reattach_probe VALUES ('again', lakehouse.ledger_identity());
+SELECT a.value = b.value AS identity_kept_again
+  FROM reattach_probe a, reattach_probe b
+ WHERE a.name = 'again' AND b.name = 'after';
+ identity_kept_again 
+---------------------
+ t
+(1 row)
+
+-- The record follows a RENAME.
+ALTER TABLE reattach_t RENAME TO reattach_v;
+SELECT schema_name, table_name FROM lakehouse.managed_table_attachments
+ WHERE table_name LIKE 'reattach%' ORDER BY table_name;
+ schema_name | table_name 
+-------------+------------
+ public      | reattach_u
+ public      | reattach_v
+(2 rows)
+
+SELECT string_agg(id::text, ',') FROM reattach_v;
+ string_agg 
+------------
+ 1
+(1 row)
+
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_v'::regclass;
+SELECT lakehouse.reattach_dumped_tables(NULL);
+WARNING:  lakehouse: re-attached 1 table(s); the ledger already holds segments, so its identity is not rotated
+HINT:  If this database was restored from a dump, run lakehouse.ledger_identity_rotate() before it publishes.
+ reattach_dumped_tables 
+------------------------
+                      1
+(1 row)
+
+SELECT count(*) AS reattached_after_rename FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_v'::regclass AND identity = 'ns.reattach_t';
+ reattached_after_rename 
+-------------------------
+                       1
+(1 row)
+
+-- The record follows a SET SCHEMA.
+CREATE SCHEMA reattach_s2;
+ALTER TABLE reattach_v SET SCHEMA reattach_s2;
+SELECT schema_name, table_name FROM lakehouse.managed_table_attachments
+ WHERE table_name = 'reattach_v';
+ schema_name | table_name 
+-------------+------------
+ reattach_s2 | reattach_v
+(1 row)
+
+-- A renamed schema moves every record in it.
+ALTER SCHEMA reattach_s2 RENAME TO reattach_s3;
+SELECT schema_name, table_name FROM lakehouse.managed_table_attachments
+ WHERE table_name = 'reattach_v';
+ schema_name | table_name 
+-------------+------------
+ reattach_s3 | reattach_v
+(1 row)
+
+-- A record whose table is not in this database (dropped elsewhere, or the
+-- dump restored without it): skipped with a WARNING, nothing re-attached,
+-- no rotation.
+INSERT INTO lakehouse.managed_table_attachments VALUES ('public', 'reattach_gone', 'ns.gone', 'reattach_srv');
+SELECT lakehouse.reattach_dumped_tables();
+WARNING:  lakehouse: no table public.reattach_gone in this database; its identity record is skipped
+ reattach_dumped_tables 
+------------------------
+                      0
+(1 row)
+
+INSERT INTO reattach_probe VALUES ('gone', lakehouse.ledger_identity());
+SELECT a.value = b.value AS identity_kept_after_skip
+  FROM reattach_probe a, reattach_probe b
+ WHERE a.name = 'gone' AND b.name = 'after';
+ identity_kept_after_skip 
+--------------------------
+ t
+(1 row)
+
+DELETE FROM lakehouse.managed_table_attachments WHERE table_name = 'reattach_gone';
+-- A record for a table that is not a managed table: skipped.
+CREATE TABLE reattach_heap (id int);
+INSERT INTO lakehouse.managed_table_attachments VALUES ('public', 'reattach_heap', 'ns.heap', 'reattach_srv');
+SELECT lakehouse.reattach_dumped_tables();
+WARNING:  lakehouse: public.reattach_heap is not a lakehouse managed table; its identity record is skipped
+ reattach_dumped_tables 
+------------------------
+                      0
+(1 row)
+
+SELECT count(*) AS heap_not_attached FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_heap'::regclass;
+ heap_not_attached 
+-------------------
+                 0
+(1 row)
+
+DELETE FROM lakehouse.managed_table_attachments WHERE table_name = 'reattach_heap';
+-- Not the table's owner: skipped, the attach row stays away.  A role that
+-- is not the owner calls the function for the owner's table.
+CREATE ROLE reattach_owner;
+CREATE TABLE reattach_owned (id int) USING lakehouse WITH (write_mode = 'staged');
+ALTER TABLE reattach_owned OWNER TO reattach_owner;
+INSERT INTO lakehouse.managed_table_attachments VALUES ('public', 'reattach_owned', 'ns.owned', 'reattach_srv');
+CREATE ROLE reattach_stranger;
+GRANT USAGE ON SCHEMA lakehouse TO reattach_stranger;
+SET ROLE reattach_stranger;
+SELECT lakehouse.reattach_dumped_tables();
+WARNING:  lakehouse: must be owner of public.reattach_owned to re-attach it; its identity record is skipped
+ reattach_dumped_tables 
+------------------------
+                      0
+(1 row)
+
+RESET ROLE;
+SELECT count(*) AS attach_rows_for_owned FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_owned'::regclass;
+ attach_rows_for_owned 
+-----------------------
+                     0
+(1 row)
+
+-- A record that names no server, with no argument: skipped.
+INSERT INTO lakehouse.managed_table_attachments VALUES ('public', 'reattach_u2', 'ns.u2', NULL);
+CREATE TABLE reattach_u2 (id int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.reattach_dumped_tables();
+WARNING:  lakehouse: the identity record of public.reattach_u2 names no server; give reattach_dumped_tables one
+WARNING:  lakehouse: re-attached 1 table(s); the ledger already holds segments, so its identity is not rotated
+HINT:  If this database was restored from a dump, run lakehouse.ledger_identity_rotate() before it publishes.
+ reattach_dumped_tables 
+------------------------
+                      1
+(1 row)
+
+SELECT count(*) AS attach_rows_for_noserver FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_u2'::regclass;
+ attach_rows_for_noserver 
+--------------------------
+                        0
+(1 row)
+
+-- A record whose server does not exist: the restore is incomplete, and the
+-- call refuses as a whole (nothing it did stands).
+INSERT INTO lakehouse.managed_table_attachments VALUES ('public', 'reattach_nosrv', 'ns.nosrv', 'reattach_missing');
+CREATE TABLE reattach_nosrv (id int) USING lakehouse WITH (write_mode = 'staged');
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_u'::regclass;
+SELECT lakehouse.reattach_dumped_tables();
+ERROR:  server "reattach_missing" does not exist
+HINT:  The dump carries its CREATE SERVER; restore the whole dump, or name another server.
+SELECT count(*) AS attach_rows_after_refusal FROM lakehouse.managed_tables
+ WHERE relid IN ('reattach_nosrv'::regclass, 'reattach_u'::regclass);
+ attach_rows_after_refusal 
+---------------------------
+                         0
+(1 row)
+
+-- A server argument overrides every record's server.
+DELETE FROM lakehouse.managed_table_attachments WHERE table_name = 'reattach_nosrv';
+SELECT lakehouse.reattach_dumped_tables('reattach_srv');
+WARNING:  lakehouse: re-attached 2 table(s); the ledger already holds segments, so its identity is not rotated
+HINT:  If this database was restored from a dump, run lakehouse.ledger_identity_rotate() before it publishes.
+ reattach_dumped_tables 
+------------------------
+                      2
+(1 row)
+
+SELECT s.srvname FROM lakehouse.managed_tables m JOIN pg_foreign_server s ON s.oid = m.serverid
+ WHERE m.relid IN ('reattach_u'::regclass, 'reattach_u2'::regclass) ORDER BY 1;
+   srvname    
+--------------
+ reattach_srv
+ reattach_srv
+(2 rows)
+
+-- A dropped table loses its record with its attach row (their OIDs kept,
+-- since the names stop resolving).
+INSERT INTO reattach_probe
+ SELECT 'oid ' || relid, relid::bigint FROM lakehouse.managed_tables
+ WHERE relid IN ('reattach_owned'::regclass, 'reattach_nosrv'::regclass, 'reattach_u2'::regclass, 'reattach_u'::regclass);
+DROP TABLE reattach_owned, reattach_nosrv, reattach_u2, reattach_u CASCADE;
+SELECT count(*) AS records_left_for_dropped FROM lakehouse.managed_table_attachments
+ WHERE table_name IN ('reattach_owned', 'reattach_nosrv', 'reattach_u2', 'reattach_u');
+ records_left_for_dropped 
+--------------------------
+                        0
+(1 row)
+
+SELECT count(*) AS attach_rows_left_for_dropped FROM lakehouse.managed_tables
+ WHERE relid IN (SELECT value::oid FROM reattach_probe WHERE name LIKE 'oid %');
+ attach_rows_left_for_dropped 
+------------------------------
+                            0
+(1 row)
+
+DROP TABLE reattach_s3.reattach_v, reattach_heap CASCADE;
+DROP SCHEMA reattach_s3;
+DROP USER MAPPING FOR CURRENT_USER SERVER reattach_srv;
+DROP SERVER reattach_srv, reattach_srv2 CASCADE;
+REVOKE USAGE ON SCHEMA lakehouse FROM reattach_stranger;
+DROP ROLE reattach_owner, reattach_stranger;

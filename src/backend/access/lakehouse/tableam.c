@@ -5440,10 +5440,8 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 static int
 lakehouse_ledger_exec(Relation rel, const char *sql, bool read_only, bool legacy_only)
 {
-	Oid			save_userid;
-	int			save_sec_context;
 	char	   *full;
-	volatile int ret_v = -1;
+	int			ret;
 
 	/* Append the legacy filter before ORDER BY / trailing clauses, if any. */
 	if (legacy_only)
@@ -5457,35 +5455,41 @@ lakehouse_ledger_exec(Relation rel, const char *sql, bool read_only, bool legacy
 	else
 		full = pstrdup(sql);
 
+	ret = lakehouse_internal_exec("lakehouse_delta_segments", full, read_only);
+	pfree(full);
+	return ret;
+}
+
+/*
+ * Run one statement on an extension table as that table's owner, under a
+ * fresh non-historic snapshot (the discipline lakehouse_ledger_exec
+ * documents): the ledger and managed_tables carry no privilege for PUBLIC,
+ * and the DDL hook's bookkeeping must work for any statement's author. The
+ * caller must NOT have SPI connected. Returns SPI_execute's status.
+ */
+int
+lakehouse_internal_exec(const char *table, const char *sql, bool read_only)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+	volatile int ret_v = -1;
+
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(capture_table_owner(table, false),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
 	{
-		/*
-		 * TRUNCATE is a write: under REPEATABLE READ the transaction snapshot
-		 * predates segments committed by others after it began, which the
-		 * DELETE must still remove (heap's TRUNCATE sees them too).  Use a
-		 * fresh, non-historic snapshot for the ledger statement; it is pushed
-		 * and popped here and never becomes the transaction snapshot.
-		 */
 		SPIPlanPtr	plan;
 		Snapshot	snap = GetLatestSnapshot();
 
 		SPI_connect();
-
-		/*
-		 * A plain SPI_execute would push its OWN GetTransactionSnapshot() on
-		 * top for a write, silently replacing the fresh snapshot above under
-		 * REPEATABLE READ — so the statement runs through
-		 * SPI_execute_snapshot with that snapshot.
-		 */
-		plan = SPI_prepare(full, 0, NULL);
+		plan = SPI_prepare(sql, 0, NULL);
 		if (plan == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_INTERNAL_ERROR),
-					 errmsg("lakehouse: could not prepare a ledger statement")));
+					 errmsg("lakehouse: could not prepare a statement on %s",
+							table)));
 		ret_v = SPI_execute_snapshot(plan, NULL, NULL, snap, InvalidSnapshot,
 									 read_only, true, 0);
 		SPI_finish();
