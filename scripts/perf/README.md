@@ -236,8 +236,11 @@ and the [host record](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-
 The bound read profile accepts cleartext only on https or a numeric loopback
 host and the rig is cleartext on the LAN, so that server reached the rig
 through loopback TCP forwarders on its own host; the host record says so.
-That run carries the profile id `wsl2-dev`; a run on the `dataserver3`
-profile remains to be taken.
+Those runs carry the profile id `wsl2-dev`. The same pair also ran on
+`dataserver3` itself, beside the catalog and the object store, read over
+the host's own loopback: [SF10 receipt](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-dataserver3-sf10.json),
+[SF1 receipt](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-dataserver3-sf1.json)
+and the [host record](../../specs/lakehouse/modules/fixtures/q35-reuse-defaults-dataserver3-host.json).
 Evidence follows RULES §10: against the fixture containers the counters and
 the latency are emulator or fixture class and the rows local runtime; on a
 local server, local runtime; only a run against a provider's own deployment
