@@ -16,8 +16,8 @@ This directory contains the design specifications for making this PostgreSQL for
 query and manage open table-format tables (external tables that already live in a
 catalog, and internal managed tables whose on-disk format *is* the table format).
 **Apache Iceberg is the supported table format.** The v2/v3 reader reads **Avro
-manifest lists and manifests** and **Parquet data files**. ORC data files, Avro
-data files and other row-data readers are **TBD**. The kernel also reads Parquet
+manifest lists and manifests** and **Parquet data files**. ORC row data is unsupported
+and outside the current roadmap. Avro data files and other row-data readers are **TBD**. The kernel also reads Parquet
 delete files and Puffin deletion vectors within their supported profiles.
 Delta tables and standalone file sources remain future work. Other execution
 engines can consume the published reader through an adapter. [File-format support by role](modules/02f-file-reader-dispatch.md#current-read-support)

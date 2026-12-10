@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import time
 from threading import Event, Thread
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -795,29 +795,35 @@ def check_unsupported_row_format(db):
 
 
 def check_mixed_format_pruning(db):
-    # The ORC manifest keeps four-byte bounds after the field becomes a long.
-    # The adjacent wide values also catch accidental double comparisons.
+    # Old and new Parquet files share a partition. Only their field metrics
+    # can rule out the int file after promotion to long.
     name = "mixed_promotion"
     table = f"iceberg.{db}.{name}"
     key = 9007199254740993
-    trino(f"CREATE TABLE {table} WITH (format='ORC', format_version=2) AS SELECT INTEGER '-7' AS id")
+    trino(f"CREATE TABLE {table} WITH (format='PARQUET', format_version=2, partitioning=ARRAY['p']) "
+          "AS SELECT INTEGER '-7' AS id, INTEGER '1' AS p")
     try:
+        inventory = f'iceberg.{db}."{name}$files"'
+        old_parquet = set(trino(f"SELECT file_path FROM {inventory}").splitlines())
         trino(f"ALTER TABLE {table} ALTER COLUMN id SET DATA TYPE bigint")
-        trino(f"ALTER TABLE {table} SET PROPERTIES format = 'PARQUET'")
-        trino(f"INSERT INTO {table} VALUES ({key - 1}), ({key}), ({key}), (NULL)")
+        trino(f"INSERT INTO {table} VALUES ({key - 1}, 1), ({key}, 1), ({key}, 1), (NULL, 1)")
+        # Avro row data is unsupported. An identity partition can exclude it
+        # even for writers that omit per-column metrics on Avro data files.
+        trino(f"ALTER TABLE {table} SET PROPERTIES format = 'AVRO'")
+        trino(f"INSERT INTO {table} VALUES (-8, 0)")
         _, _, enrolled = import_module("scoped-read-check").catalog_identity(db, name)
         pin = enrolled["metadata"]["current-snapshot-id"]
-        files = trino(f'SELECT file_format, file_path FROM iceberg.{db}."{name}$files"').splitlines()
+        files = trino(f"SELECT file_format, file_path FROM {inventory}").splitlines()
         paths = {}
         for row in files:
             fmt, path = row.split("\t")
             uri = urlsplit(path)
-            paths["/" + uri.netloc + uri.path] = fmt.upper()
-        assert set(paths.values()) == {"ORC", "PARQUET"}, files
+            paths["/" + uri.netloc + unquote(uri.path)] = "old Parquet" if path in old_parquet else fmt.upper()
+        assert set(paths.values()) == {"old Parquet", "PARQUET", "AVRO"}, files
         expected = [str(key), str(key)]
-        where = f"WHERE id > {key - 1}"
+        where = f"WHERE p = 1 AND id > {key - 1}"
         assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {pin} {where}").splitlines() == expected
-        sql(db, f"CREATE FOREIGN TABLE {name} (id bigint) SERVER lake "
+        sql(db, f"CREATE FOREIGN TABLE {name} (id bigint, p integer) SERVER lake "
                 f"OPTIONS (table '{db}.{name}', snapshot_id '{pin}')")
         modes = (("recorded", "default"), ("dynamic", "default"),
                  ("recorded", "metadata"), ("dynamic", "metadata"))
@@ -831,7 +837,7 @@ def check_mixed_format_pruning(db):
         assert evidence["dynamic", "metadata"] == evidence["dynamic", "default"], evidence
         sql(db, f"DROP FOREIGN TABLE {name}")
         print(json.dumps({"case": "mixed-format-promoted-bounds", "pin": str(pin),
-                          "rows": expected, "orc_data_requests": 0,
+                          "rows": expected, "pruned_data_file_requests": 0,
                           "estimates": [{"stats_source": source, "plan_rows_mode": mode,
                                          "plan_rows": rows, "planning_object_gets": len(gets)}
                                         for (source, mode), (rows, gets) in evidence.items()]}), flush=True)
@@ -852,7 +858,7 @@ def check_mixed_format_mode(db, name, paths, where, expected, source, rows_mode)
                  "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL lakehouse.cache_enabled = off;")
         explain = sql(db, f"{setup} EXPLAIN (FORMAT JSON) {query}; ROLLBACK;")
         estimate = json.loads(explain)[0]["Plan"]["Plan Rows"]
-        assert all(urlsplit(entry[2]).path not in paths for entry in requests), requests
+        assert all(unquote(urlsplit(entry[2]).path) not in paths for entry in requests), requests
         planned_gets = sorted(urlsplit(path).path for _, method, path, *_ in requests if method == "GET")
         if (source, rows_mode) == ("recorded", "default"):
             assert not requests, requests
@@ -863,19 +869,19 @@ def check_mixed_format_mode(db, name, paths, where, expected, source, rows_mode)
         plan = json.loads(sql(db, f"{setup} EXPLAIN (ANALYZE, FORMAT JSON) {query}; ROLLBACK;"))[0]["Plan"]
         examined = plan["Iceberg files examined"]
         pruned = plan["Iceberg files pruned"]
-        assert examined == len(paths) and pruned >= list(paths.values()).count("ORC"), plan
+        assert examined == len(paths) and pruned >= sum(role != "PARQUET" for role in paths.values()), plan
         assert plan["Actual Rows"] == len(expected) and plan["Iceberg scan tasks"] == examined - pruned, plan
-        data_requests = [entry for entry in requests if urlsplit(entry[2]).path in paths]
-        assert {paths[urlsplit(entry[2]).path] for entry in data_requests} == {"PARQUET"}, requests
+        data_requests = [entry for entry in requests if unquote(urlsplit(entry[2]).path) in paths]
+        assert {paths[unquote(urlsplit(entry[2]).path)] for entry in data_requests} == {"PARQUET"}, requests
         assert any(method == "GET" and 200 <= status < 300 and size > 0
                    for _, method, _, _, status, _, size in data_requests), data_requests
-        # The exact negative key needs only ORC. The wider predicate admits
+        # Partition zero needs only Avro. The wider predicate admits
         # both formats, so LIMIT must fail before it can return a Parquet row.
         requests.clear()
-        for control in (f"SELECT count(*) FROM {name}", f"SELECT id FROM {name} WHERE id = -7",
-                        f"SELECT id FROM {name} WHERE id >= -7 LIMIT 1"):
+        for control in (f"SELECT count(*) FROM {name}", f"SELECT id FROM {name} WHERE p = 0",
+                        f"SELECT id FROM {name} WHERE id >= -8 LIMIT 1"):
             sql(db, f"{setup} {control};", error="0A000")
-        assert all(urlsplit(entry[2]).path not in paths for entry in requests), requests
+        assert all(unquote(urlsplit(entry[2]).path) not in paths for entry in requests), requests
     return estimate, planned_gets
 
 
