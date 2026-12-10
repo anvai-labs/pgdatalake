@@ -865,9 +865,9 @@ An unweighted average of the five: 31% fewer requests, 31% less time at
 is not a provider claim.
 
 What it does not rest on: a paired run of the new defaults on the SF10
-data. That server was out of reach when the decision was taken, and the
-SF10 paired run remains to be taken. What the receipts of spec 21 do say is
-where the saving is, and where it is not:
+data. That server was out of reach when the decision was taken; the SF10
+paired run was taken later, on 2026-12-10, and is recorded below. What the
+receipts of spec 21 do say is where the saving is, and where it is not:
 
 - **A statement that scans a table once** has nothing repeated for the scope
   to remove. The SF10 guarded q9 opens each of its files once, with one HEAD
@@ -895,9 +895,47 @@ pairs the pinned q35 with both settings set off against the defaults and
 holds each attempt to result parity, to one plan in both arms and to the
 HEAD the manifest-length open sends or saves
 ([how it runs](../../scripts/perf/README.md#compare-the-two-reuse-defaults-on-q35));
-so far it has run only against the reader-reuse smoke's loopback origin. The
-paired run on the SF10 data remains to be taken, and nothing above rests on
-its outcome.
+until 2026-12-10 it had run only against the reader-reuse smoke's loopback
+origin. The paired run on the SF10 data was taken on that date, and nothing
+above rests on its outcome.
+
+**Taken, 2026-12-10.** The pair ran on the LAN rig's SF10 and SF1 data, with
+the server on a WSL2 workstation and the three tables attached as bound
+tables at exact snapshots: [SF10 receipt](modules/fixtures/q35-reuse-defaults-sf10.json),
+[SF1 receipt](modules/fixtures/q35-reuse-defaults-sf1.json) and the
+[host record](modules/fixtures/q35-reuse-defaults-host.json) that names the
+host, the build and the route. In both profiles the two arms recorded one
+plan and the reference result in every attempt, and the HEAD predicate held
+in all six attempts of each arm.
+
+The plan runs each of its five scans once (`lakehouse.agg_pullup` is on; the
+analyzed plans show one loop per scan in both arms), and `catalog_sales` and
+`date_dim` are each scanned twice. Two bound scans share nothing (§4), so
+the ledgers of the two arms differ in the HEADs alone: the same range,
+whole-object and stream GETs in either arm (2,016, 22 and 5 at SF10; 248, 10
+and 5 at SF1) and five catalog loads in either arm, one per scan. The
+defaults' whole effect on this statement is the HEAD of each open: one for
+each of the 55 files that each `catalog_sales` scan opens, one for each
+`date_dim` scan and one for `item` (six files per `catalog_sales` scan at
+SF1).
+
+| Profile | HEADs, off → defaults | Median off, s (min–max) | Median defaults, s (min–max) |
+|---|---:|---:|---:|
+| SF10 | 113 → 0 | 35.85 (35.64–36.82) | 33.83 (33.62–34.46) |
+| SF1 | 15 → 0 | 4.34 (4.23–5.40) | 4.03 (3.87–4.95) |
+
+The HEADs are 113 of the off arm's 2,156 origin requests at SF10 and 15 of
+278 at SF1, and the medians of five moved by 2.0 s (5.6%) and 0.31 s (7.1%):
+17.9 ms and 20.5 ms per HEAD, inside the 14 to 26 ms of item 1. The bytes
+read are the same in the two arms. This is local runtime on a LAN (RULES
+§10): the counts are the server's own ledgers per attempt and the times are
+medians of five after a warmup, not a provider claim. The bound read profile
+accepts cleartext only on https or a numeric loopback host and the rig is
+cleartext on the LAN, so the server reached the rig's catalog and object
+store through loopback TCP forwarders on the same host. The run shows what
+the second bullet of the list above says of two distinct scans of a bound
+table: the repeated walks stay and the statement loses the HEAD of each
+open. No scan runs again in this plan, so there was nothing else to save.
 
 What changes for a session that sets neither:
 
