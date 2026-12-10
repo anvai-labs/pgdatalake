@@ -17,6 +17,8 @@ mod managed_read;
 mod managed_read_tests;
 #[cfg(test)]
 mod physical_row_tests;
+#[cfg(test)]
+mod stat_tests;
 pub use managed_read::*;
 mod native_send;
 mod publication_material;
@@ -97,25 +99,12 @@ fn version_cstr() -> &'static CStr {
 /// An open planned scan; opaque handle owned by the C side, freed with
 /// `pg_datalake_scan_free`. File-path `CStrings` are precomputed so accessors
 /// return stable pointers for the session's lifetime.
-/// Composed per-column manifest statistics (spec 19 §4b): `value_counts`
-/// summed across planned files (an explicit UPPER bound — values repeat
-/// across files), null counts summed, bound presence, and metric
-/// coverage (every planned file reported `value_counts` for the field).
-#[derive(Clone, Copy, Default)]
-pub struct ColumnStat {
-    pub nulls: i64,
-    pub values: i64,
-    pub has_bounds: bool,
-    pub covered: bool,
-}
-
-/// Sum helper: entries or default (`clippy::items_after_statements`).
-fn column_stat_slot(
-    map: &mut std::collections::BTreeMap<i64, ColumnStat>,
-    id: i64,
-) -> &mut ColumnStat {
-    map.entry(id).or_default()
-}
+/// Composed per-column manifest statistics (spec 19 §4b and the planner
+/// statistics sources): `value_counts` and null counts summed across the
+/// planned data files, bound presence, metric coverage, and the table-wide
+/// lower/upper bounds with their own coverage. Composed by
+/// `stat_bounds::compose_column_stat`.
+pub type ColumnStat = crate::stat_bounds::ComposedColumnStat;
 
 static READ_GROUP_GAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(16 * 1024);
 static READ_GROUP_THRESHOLD: std::sync::atomic::AtomicI32 =
@@ -226,32 +215,26 @@ impl ScanSession {
     fn from_read_plan(read: PreparedReadPlan) -> Self {
         let plan = read.plan();
         let schema = read.schema();
-        let mut column_stats: std::collections::BTreeMap<i64, ColumnStat> =
-            std::collections::BTreeMap::new();
-        for t in &plan.tasks {
-            let df = &t.entry.data_file;
-            for (id, vc) in &df.value_counts {
-                let slot = column_stat_slot(&mut column_stats, *id);
-                slot.values = slot.values.saturating_add(*vc);
-            }
-            for (id, nc) in &df.null_value_counts {
-                let slot = column_stat_slot(&mut column_stats, *id);
-                slot.nulls = slot.nulls.saturating_add(*nc);
-            }
-            for (id, _) in df.lower_bounds.iter().chain(df.upper_bounds.iter()) {
-                column_stat_slot(&mut column_stats, *id).has_bounds = true;
-            }
-        }
-        // coverage = EVERY planned file reported value_counts for the
-        // field (the metric is optional per Iceberg; a sum over partial
-        // coverage is neither an upper bound nor a null floor)
-        for f in &schema.fields {
-            let covered = plan
-                .tasks
-                .iter()
-                .all(|t| t.entry.data_file.value_counts.contains_key(&f.id));
-            column_stat_slot(&mut column_stats, f.id).covered = covered;
-        }
+        // One entry per schema field, composed over the planned data files.
+        // Coverage (`covered`) = EVERY planned file reported `value_counts`
+        // for the field: the metric is optional per Iceberg, and a sum over
+        // partial coverage is neither an upper bound nor a null floor.
+        let data_files: Vec<&crate::manifest::DataFile> =
+            plan.tasks.iter().map(|t| &t.entry.data_file).collect();
+        let column_stats: std::collections::BTreeMap<i64, ColumnStat> = schema
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    f.id,
+                    crate::stat_bounds::compose_column_stat(
+                        data_files.iter().copied(),
+                        f.id,
+                        &f.r#type,
+                    ),
+                )
+            })
+            .collect();
         Self {
             file_open: FileOpenQueue::new(1),
             completed_visible_file: Arc::default(),
@@ -1032,6 +1015,146 @@ pub unsafe extern "C" fn pg_datalake_scan_column_stats(
         unsafe { *out_covered = stat.covered };
     }
     true
+}
+
+/// A decoded bound for the C side. `kind` is 0 when there is no bound; 1
+/// for an exact value (ints, dates in days, times in micros, timestamps in
+/// micros or nanos by field type, decimal unscaled values) carried in `lo`
+/// and `hi` as the low and high halves of a 128-bit two's complement value;
+/// 2 for a 32-bit float and 3 for a 64-bit float, whose IEEE bits are in
+/// `lo`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PgDatalakeStatVal {
+    pub kind: i32,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl From<Option<crate::stat_bounds::StatVal>> for PgDatalakeStatVal {
+    fn from(value: Option<crate::stat_bounds::StatVal>) -> Self {
+        use crate::stat_bounds::StatVal;
+        match value {
+            None => Self::default(),
+            Some(StatVal::Int(v)) => {
+                let bits = v as u128;
+                Self {
+                    kind: 1,
+                    lo: (bits & u128::from(u64::MAX)) as u64,
+                    hi: (bits >> 64) as u64,
+                }
+            }
+            Some(StatVal::F32(v)) => Self {
+                kind: 2,
+                lo: u64::from(v.to_bits()),
+                hi: 0,
+            },
+            Some(StatVal::F64(v)) => Self {
+                kind: 3,
+                lo: v.to_bits(),
+                hi: 0,
+            },
+        }
+    }
+}
+
+/// Table-wide manifest statistics of one field (spec 19, planner statistics
+/// sources): what the snapshot's metadata says without reading data.
+/// `lower`/`upper` are composed over the `files_with_bounds` files that
+/// reported both bounds; a caller that needs an exact bound requires
+/// `files_with_bounds == files`, one that needs exact null fractions
+/// requires `files_with_null_counts == files`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PgDatalakeColumnStats {
+    pub field_id: i64,
+    pub type_code: i32,
+    pub precision: u32,
+    pub scale: u32,
+    /// Sum of the data files' record counts.
+    pub record_count: i64,
+    pub nulls: i64,
+    pub values: i64,
+    pub files: u64,
+    pub files_with_counts: u64,
+    pub files_with_null_counts: u64,
+    pub files_with_bounds: u64,
+    pub lower: PgDatalakeStatVal,
+    pub upper: PgDatalakeStatVal,
+}
+
+impl ScanSession {
+    /// Table-wide statistics of field `idx` (an index into the session's
+    /// field list). `None` when `idx` is out of range.
+    fn column_stats_v2(&self, idx: usize) -> Option<PgDatalakeColumnStats> {
+        let field = self.read.schema().fields.get(idx)?;
+        let stat = self
+            .column_stats
+            .get(&field.id)
+            .copied()
+            .unwrap_or_default();
+        let (type_code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);
+        let record_count = self.read.plan().tasks.iter().fold(0i64, |sum, t| {
+            sum.saturating_add(t.entry.data_file.record_count)
+        });
+        Some(PgDatalakeColumnStats {
+            field_id: field.id,
+            type_code: type_code as i32,
+            precision,
+            scale,
+            record_count,
+            nulls: stat.nulls,
+            values: stat.values,
+            files: stat.files,
+            files_with_counts: stat.files_with_counts,
+            files_with_null_counts: stat.files_with_null_counts,
+            files_with_bounds: stat.files_with_bounds,
+            lower: stat.lower.into(),
+            upper: stat.upper.into(),
+        })
+    }
+}
+
+/// Sum of the record counts of the planned data files. 0 for a NULL session.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_rows(session: *mut ScanSession) -> i64 {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    s.read.plan().tasks.iter().fold(0i64, |sum, t| {
+        sum.saturating_add(t.entry.data_file.record_count)
+    })
+}
+
+/// Table-wide manifest statistics of field `idx`, written to `out`.
+/// Returns false and writes nothing when `session` is NULL, `idx` is out
+/// of range or `out` is NULL.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`;
+/// `out` must be valid for writing when this returns true.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_column_stats_v2(
+    session: *mut ScanSession,
+    idx: u64,
+    out: *mut PgDatalakeColumnStats,
+) -> bool {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return false;
+    };
+    let Ok(index) = usize::try_from(idx) else {
+        return false;
+    };
+    match s.column_stats_v2(index) {
+        Some(stats) if !out.is_null() => {
+            unsafe { *out = stats };
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The scan's pinned Iceberg snapshot id — the basis of the parallel

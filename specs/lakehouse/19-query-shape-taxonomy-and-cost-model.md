@@ -340,6 +340,42 @@ min/max values stay tenant-local (§4a); only the tier and aggregates are
 shareable. Family E's remedy uses the same composed cardinalities plus
 sampling, never a nonexistent Iceberg NDV field.
 
+**Composed manifest bounds (core export).** The reader composes every
+schema field's manifest metrics over the pinned snapshot's planned data
+files (`pgdatalake-core::stat_bounds`) and exports them with no data I/O:
+`pg_datalake_scan_rows` (summed record counts) and
+`pg_datalake_scan_column_stats_v2` (per field: type code and decimal
+shape, record count, summed null and value counts, the number of files
+reporting counts, null counts and both bounds, and the table-wide lower
+and upper bounds). Contract:
+
+- Bounds are composed only over files reporting both bounds, decoded per
+  the Iceberg single-value encodings with promotion by byte length (a
+  4-byte bound on a `long` field was an `int`, on `timestamp` a `date`,
+  on `double` a `float`); a bound on a date-promoted timestamp is
+  converted to the field's unit. Decimal bounds are big-endian two's
+  complement up to 16 bytes. A 4-byte bound on a `timestamptz` field is
+  accepted as the same date promotion although the spec's bounds
+  inference disallows it there: tolerance of input a conforming writer
+  cannot produce.
+- String, uuid, fixed, binary and boolean bounds are never decoded:
+  writers may truncate the first four, so an upper bound would not be an
+  upper bound; a boolean's bounds say no more than its two values. A
+  non-finite float bound (NaN or infinite) is refused; a wrong length is
+  refused, never guessed.
+- A file whose bounds are inverted contributes the range between them.
+- A bound is exact only when `files_with_bounds == files` and a null
+  fraction only when `files_with_null_counts == files`; partial values are
+  estimates, never pruning facts. The existing `has_bounds` and
+  `covered` keep their meaning (any bound reported; every file reported
+  `value_counts`, which holds vacuously when there is no file).
+- Some writers include nulls in `value_counts`: derive non-null values as
+  `min(values, record_count - nulls)`, clamped at zero, and cap any
+  distinct count at `record_count`.
+
+The planner-facing provider that reads this export is a separate slice
+(§6.5 stats tiering); until it lands nothing reads the export.
+
 Storage-op telemetry per scan (extends the #66 canary counters, recorded into query_stats): ListObjects count, GetObject count **by kind** (manifest-list, manifest, footer, data-range, DV), bytes per kind, latency p50/p90, **object storage tier** (from storage-class headers), and avoided-bytes/GETs vs the unpruned baseline. A per-deployment pricing table (GUC) turns counters into a cost-per-query currency alongside time — a Glacier range-GET prices retrieval fees and latency differently from Standard, which the L1 model must respect.
 
 ### 4c. Slice interdependencies (binding order)
@@ -629,7 +665,9 @@ relsize slice grounds the cost model in Iceberg metadata:
   multi-task advance + the reservoir branch. Stats tiering per profile:
   metadata bounds compose NDV for integer-like columns (§4b
   filterability tiers) as the zero-IO approximation; explicit ANALYZE
-  samples for approximate statistics — the composed tier lands as its own slice.
+  samples for approximate statistics — the composed tier lands as its own
+  slice (its core export is specified in §4b; the planner provider is the
+  next slice).
 - Local physical-cost tier (#111): complete samples publish the observed
   live cardinality. The page-equivalent estimate for an explicitly pinned,
   unscoped attachment includes independently rounded manifest data-file

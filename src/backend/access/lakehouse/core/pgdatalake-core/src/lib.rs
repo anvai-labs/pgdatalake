@@ -38,5 +38,6 @@ mod reuse;
 pub mod scan;
 pub mod session;
 pub mod snapshot_write;
+pub mod stat_bounds;
 pub mod storage;
 pub mod writer;
