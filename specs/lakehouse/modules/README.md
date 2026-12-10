@@ -17,6 +17,7 @@ Start with the module you are implementing and [the shared contracts](00-integra
 
 Cross-cutting module specs (owned by their work package, indexed here for
 discoverability): [BI reuse](02a-bi-reuse.md) (02),
+[physical file readers and planner dependencies](02f-file-reader-dispatch.md) (01/02/03/06/08),
 [Parquet range delivery](02c-parquet-range-delivery.md) (02/08),
 [embedded published reader and host adapters](02d-embedded-published-reader.md) (01/02/03/06/08),
 [capture binding](03b-managed-capture-binding.md) (03),

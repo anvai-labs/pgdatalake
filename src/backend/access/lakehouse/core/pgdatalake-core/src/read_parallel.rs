@@ -189,11 +189,19 @@ impl FileOpenQueue {
         }
     }
 
-    pub(crate) fn requested(&self, first: usize, end: usize) -> usize {
+    pub(crate) fn requested(
+        &self,
+        first: usize,
+        end: usize,
+        compatible: impl Fn(usize) -> bool,
+    ) -> usize {
         if first < self.next_wave_start || !self.ahead.is_empty() {
             return 1;
         }
-        end.saturating_sub(first).clamp(1, self.width)
+        let width = end.saturating_sub(first).clamp(1, self.width);
+        1 + (1..width)
+            .take_while(|&offset| compatible(first + offset))
+            .count()
     }
 
     pub(crate) fn stats(&self) -> FileOpenStats {
@@ -213,6 +221,7 @@ impl FileOpenQueue {
         &mut self,
         first: usize,
         end: usize,
+        compatible_footer: impl Fn(usize) -> bool,
         resolve: impl Fn(usize) -> Result<(StorageIo, String), StorageError>,
     ) -> Result<Option<PreparedFooter>, StorageError> {
         if let Some((index, _)) = self.ahead.front() {
@@ -227,16 +236,16 @@ impl FileOpenQueue {
             self.reset();
         }
 
-        let end = end.min(first.saturating_add(self.width));
-        if first < self.next_wave_start || end.saturating_sub(first) < 2 {
+        let width = self.requested(first, end, compatible_footer);
+        if width < 2 {
             return Ok(None);
         }
-        let Some(demand_slot) = FooterSlot::claim(end - first) else {
+        let Some(demand_slot) = FooterSlot::claim(width) else {
             return Ok(None);
         };
         let mut lookahead = Vec::new();
-        for index in first + 1..end {
-            let Some(slot) = FooterSlot::claim(end - first) else {
+        for index in first + 1..first + width {
+            let Some(slot) = FooterSlot::claim(width) else {
                 break;
             };
             let Ok((io, key)) = resolve(index) else { break };
@@ -457,6 +466,23 @@ mod tests {
     };
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn footer_lookahead_stops_at_an_incompatible_file() {
+        let mut queue = FileOpenQueue::new(3);
+        assert_eq!(queue.requested(0, 3, |next| next != 1), 1);
+        assert_eq!(queue.requested(0, 3, |next| next != 2), 2);
+        let footer = queue
+            .take(
+                0,
+                3,
+                |next| next != 1,
+                |_| panic!("opened across a codec boundary"),
+            )
+            .unwrap();
+        assert!(footer.is_none());
+        assert_eq!(queue.stats().lookahead_started, 0);
+    }
 
     /// A `file://` store that counts its HEADs. In `object_store` 0.14 a
     /// HEAD is `get_opts` asking for the headers only.

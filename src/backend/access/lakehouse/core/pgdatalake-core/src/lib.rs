@@ -35,6 +35,7 @@ mod read_task_tests;
 mod read_tile;
 mod retained_batch;
 mod reuse;
+mod row_file;
 pub mod scan;
 pub mod session;
 pub mod snapshot_write;

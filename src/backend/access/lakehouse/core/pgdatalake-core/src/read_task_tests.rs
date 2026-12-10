@@ -1511,6 +1511,73 @@ fn historical_deleted_entry_does_not_mask_readded_live_file() {
 }
 
 #[test]
+fn legacy_format_admission_precedes_delete_io_and_manifest_count() {
+    use crate::reuse::authority::ReadAuthority;
+    use crate::storage::S3Options;
+
+    let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::Available);
+    let read = fixture.plan(None).prepare().unwrap();
+    let before = fixture.requests();
+    // The objects are valid Parquet with .parquet names. The declaration on
+    // a later task must govern even a zero-column or early-stop consumer.
+    for (data, with_deletes) in [(true, true), (true, false), (false, true)] {
+        let mut plan = read.plan().clone();
+        if !with_deletes {
+            plan.delete_tasks.clear();
+        }
+        let tasks = if data {
+            &mut plan.tasks
+        } else {
+            &mut plan.delete_tasks
+        };
+        tasks.last_mut().unwrap().entry.data_file.file_format = "ORC".into();
+        let result = PreparedReadPlan::legacy_under(
+            plan,
+            read.schema().clone(),
+            S3Options {
+                endpoint: Some(fixture.endpoint.clone()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some("test-key".into()),
+                secret_access_key: Some("test-secret".into()),
+                path_style: true,
+            },
+            None,
+            ReadAuthority::PerOpen,
+        );
+        let error = result.err().expect("admitted an unsupported row codec");
+        assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported);
+        assert!(error.1.contains("ORC"));
+        assert_eq!(fixture.requests(), before);
+    }
+}
+
+#[test]
+fn worker_format_admission_uses_the_exported_inventory() {
+    let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::Available);
+    let read = fixture.plan(None).prepare().unwrap();
+    let before = fixture.requests();
+    let export = serde_json::to_value(read.to_export()).unwrap();
+    for (tasks, field, value) in [
+        ("tasks", "file_format", "AVRO"),
+        ("delete_tasks", "file_format", "PUFFIN"),
+        ("tasks", "content", "PositionDeletes"),
+        ("delete_tasks", "content", "Data"),
+    ] {
+        let mut changed = export.clone();
+        changed["plan"][tasks][0]["entry"]["data_file"][field] = json!(value);
+        let result = PreparedReadPlan::from_export(serde_json::from_value(changed).unwrap());
+        assert!(
+            result.is_err(),
+            "worker accepted {field}={value} for {tasks}"
+        );
+    }
+    let mut admitted = export;
+    admitted["plan"]["tasks"][0]["entry"]["data_file"]["file_format"] = json!("pArQuEt");
+    assert!(PreparedReadPlan::from_export(serde_json::from_value(admitted).unwrap()).is_ok());
+    assert_eq!(fixture.requests(), before);
+}
+
+#[test]
 fn scoped_parquet_profile_rejects_unsupported_live_content_before_file_reads() {
     for (manifest, format) in [("data.avro", "ORC"), ("deletes.avro", "PUFFIN")] {
         let mut objects = fixture_objects(Some(7));

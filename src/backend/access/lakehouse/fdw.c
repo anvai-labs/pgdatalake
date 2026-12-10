@@ -785,6 +785,10 @@ lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
 					(errcode(sqlstate),
 					 errmsg("lakehouse: could not resolve bound scan: %s", errbuf)));
 		}
+		if (status == ReadUnsupported)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: could not plan scan: %s", errbuf)));
 		if (sel_json[0] != '\0')
 			ereport(ERROR,
 					(errcode(ERRCODE_CONNECTION_EXCEPTION),

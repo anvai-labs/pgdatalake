@@ -781,6 +781,19 @@ def plan_scan(plan):
         return plan["Plans"][0]
     return plan
 
+def check_unsupported_row_format(db):
+    relation = f"iceberg.{db}.orc_input"
+    trino(f"CREATE TABLE {relation} WITH (format='ORC', format_version=2) AS SELECT BIGINT '7' AS id")
+    try:
+        assert trino(f"SELECT id FROM {relation}") == "7"
+        sql(db, f"CREATE FOREIGN TABLE orc_input (id bigint) SERVER lake OPTIONS (table '{db}.orc_input')")
+        for query in ("SELECT id FROM orc_input", "SELECT count(*) FROM orc_input"):
+            sql(db, query, error="0A000")
+        sql(db, "DROP FOREIGN TABLE orc_input")
+    finally:
+        trino(f"DROP TABLE {relation}")
+
+
 def check_serial_ref_movement(db, name, foreign_name, before, append, expected):
     query = f"SELECT id FROM {foreign_name}"
     with advance_ref_after_load(db, name, append) as (endpoint, loads):
@@ -886,6 +899,7 @@ def main():
                   (table '{db}.events', snapshot_id '{parent}');
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
+            check_unsupported_row_format(db)
             check_scan_measurement_settings(db)
             check_aggregate_projection(db, parent)
             check_empty_filtered_batch(db, parent)

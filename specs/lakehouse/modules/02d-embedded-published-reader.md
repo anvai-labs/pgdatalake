@@ -14,6 +14,8 @@ The proposed kernel design puts Iceberg scan costing, pruning and byte
 scheduling in `pgdatalake-core`. [Physical tile selection](#physical-tile-selection) ·
 [SQL rewrite qualification](README.md#reader-performance-and-planner-dependencies)
 
+The [physical file reader contract](02f-file-reader-dispatch.md) identifies the dispatch point shared with PostgreSQL and the evidence required to expose another codec to a host planner.
+
 ## Ownership and execution
 
 | Boundary | Producer → consumer | Contract |
@@ -44,7 +46,7 @@ File positions are file-absolute when used for position deletes, deletion vector
 COW identity. Skipping earlier row groups can change stream offsets. A host requesting
 physical identities needs a mapping to original row groups or a plan that preserves
 them. Keep unsupported identity-bearing plans closed. Use the existing per-handle
-storage cache, validated ranges, projection and default-off growth settings.
+storage cache, validated ranges, projection and the growth policy selected by the host.
 
 The Rust adapter pulls one batch at a time. Allow one in-flight
 pull per stream. A returned array may outlive the cursor, so charge its retained
@@ -245,8 +247,7 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   error ends the stream, drops the active reader and prepared plan, and all
   later pulls repeat the error without I/O. Previously delivered output keeps
   its owner. Clean EOF is sticky. To retry, establish a new authorized open.
-  Growth defaults to `off`; a host can request the shared `auto` or `on`
-  policy explicitly. Owned-output storage accounting is independent of
+  The embedded request defaults to `Off`. A host can also select `Auto`, `On` or `Budgeted`. Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
 
 The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy
@@ -303,9 +304,8 @@ so that authorization and the pin are checked again.
 
 The fork and stock FDW and the published base of a PostgreSQL managed cut
 use the same tile-boundary logic through the scan session ABI. Each cursor
-rewinds its existing inventory and releases lookahead on rescan. A future PostgreSQL worker scheduler
-depends on transferring the leader's authorized file inventory, including
-the empty-pin outcome. ProximaDB and Python still need to qualify their
+rewinds its existing inventory and releases lookahead on rescan. Parallel FDW workers already import the leader’s pinned inventory, including
+the empty-pin outcome, and supply their own storage credentials. [Parallel FDW contract](02-iceberg-reader.md#fdw-scan-ownership) ProximaDB and Python still need to qualify their
 Arrow handoff and host scheduling against this contract.
 
 ### Stream observations
