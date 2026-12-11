@@ -756,6 +756,53 @@ def exercise_evolved(db, table, child, history):
                       "counts": [3, 5]}), flush=True)
 
 
+def exercise_added_column(db, table, before, history):
+    """A table that evolved by ADDING an optional column (spec 05 §4, module
+    06b).  The bound read of the newer snapshot reads the rows written
+    before the column was added with NULL for it, and the older snapshot as
+    it was; a predicate on the column sees the same rows Trino does."""
+    trino(f"ALTER TABLE {table} ADD COLUMN note varchar")
+    trino(f"INSERT INTO {table} VALUES (50,7,'fifty')")
+    evolved = int(trino(history))
+    assert evolved != before
+    prefix, _, enrolled = catalog_identity(db)
+    md = enrolled["metadata"]
+    by_pin = {snapshot["snapshot-id"]: snapshot for snapshot in md["snapshots"]}
+    assert by_pin[before]["schema-id"] != by_pin[evolved]["schema-id"]
+    added = [field for field in md["schemas"] if field["schema-id"] == by_pin[evolved]["schema-id"]]
+    assert len(added) == 1 and any(field["name"] == "note" and not field.get("required")
+                                  for field in added[0]["fields"]), added
+    sql(db, f"""
+        CREATE FOREIGN TABLE before_add(seq integer, renamed_id bigint) SERVER evolved
+            OPTIONS (table '{db}.events', snapshot_id '{before}');
+        CREATE FOREIGN TABLE after_add(renamed_id bigint, seq integer, note varchar) SERVER evolved
+            OPTIONS (table '{db}.events', snapshot_id '{evolved}');
+    """)
+    older = "20|2\n30|4\n20|5\n40|6"
+    newer = "20|2|<NULL>\n30|4|<NULL>\n20|5|<NULL>\n40|6|<NULL>\n50|7|fifty"
+    trino_older = trino(f"SELECT renamed_id, seq FROM {table} FOR VERSION AS OF {before} "
+                        "WHERE renamed_id >= 20 ORDER BY seq")
+    assert trino_older.replace("\t", "|") == older, (before, trino_older)
+    trino_newer = trino(f"SELECT renamed_id, seq, coalesce(note, '<NULL>') FROM {table} "
+                        f"FOR VERSION AS OF {evolved} WHERE renamed_id >= 20 ORDER BY seq")
+    assert trino_newer.replace("\t", "|") == newer, (evolved, trino_newer)
+    assert sql(db, "SELECT renamed_id, seq FROM before_add WHERE renamed_id >= 20 ORDER BY seq") == older
+    assert sql(db, "SELECT renamed_id, seq, coalesce(note, '<NULL>') FROM after_add "
+                   "WHERE renamed_id >= 20 ORDER BY seq") == newer
+    # the rows the column's predicate keeps are Trino's, and only the newer
+    # file is asked for the column: a predicate on it prunes nothing the
+    # older files could answer
+    counts = []
+    for predicate in ("", "WHERE note IS NULL", "WHERE note = 'fifty'"):
+        expected = trino(f"SELECT count(*) FROM {table} FOR VERSION AS OF {evolved} {predicate}")
+        actual = sql(db, f"SELECT count(*) FROM after_add {predicate}")
+        assert actual == expected, (predicate, actual, expected)
+        counts.append(int(actual))
+    assert counts == [6, 5, 1], counts
+    print(json.dumps({"case": "historical-schema-add-column", "pins": [str(before), str(evolved)],
+                      "counts": counts}), flush=True)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the smoke requires Python assertions")
@@ -800,6 +847,7 @@ def main():
             exercise_tenants(db, parent, child, sibling, enrolled, catalog_identity(db, "events_old"),
                              args.tls_root_cert)
             exercise_evolved(db, table, child, history)
+            exercise_added_column(db, table, int(trino(history)), history)
             if args.tls_root_cert:
                 print(json.dumps({"check": "scoped_tls_scram", "refusals": ["hostname", "password", "cleartext"]}), flush=True)
         finally:

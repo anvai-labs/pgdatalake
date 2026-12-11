@@ -11,7 +11,7 @@ use crate::catalog::metadata::{
     FormatVersion, IcebergType, Schema, Snapshot, SnapshotSelector, TableMetadata,
 };
 use crate::catalog::rest::{RestError, ScopedCatalogReader};
-use crate::parquet::ScopedFieldMode;
+use crate::parquet::{AbsentFields, ScopedFieldMode};
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{
     fetch_metadata_bytes_bounded, Location, ReadCancellation, ReadInterrupt, ReadInterruptProbe,
@@ -280,6 +280,9 @@ pub(crate) struct BoundSnapshotPlan {
     /// when the statement shares (spec 23 §4), else a handle per object.
     authority: crate::reuse::authority::ReadAuthority,
     field_mode: ScopedFieldMode,
+    /// The expected field IDs a file may lack and read NULL: those the
+    /// table's retained schemas added after some of them were current.
+    absent: AbsentFields,
     predicate: Option<ScanPredicate>,
 }
 
@@ -468,17 +471,89 @@ fn snapshot_schema<'a>(
             ));
         }
         // Any file in this snapshot may have been written with another
-        // schema. A rename or reorder can preserve every physical key.
-        // Added, dropped, or promoted fields need separate read semantics.
+        // schema. A rename or reorder preserves every physical key. Schema
+        // IDs grow with time, so a field one schema has and another lacks
+        // was added or dropped between them, and which one is which is
+        // told by their order. A field an EARLIER schema lacks was added
+        // by this snapshot's time: the files written before it lack it and
+        // read NULL for it, so it must be optional and without an initial
+        // default. A field only a LATER schema has was added after this
+        // snapshot, and none of its files carries it. A field an earlier
+        // schema has and this one lacks was dropped, and is refused: the
+        // files written before the drop still carry it, and a delete keyed
+        // on it could not be resolved. A field two schemas share keeps its
+        // ID, type and requiredness.
         for historical in schemas.values() {
-            if fields_by_id(historical)? != expected {
+            let found = fields_by_id(historical)?;
+            let earlier = historical.schema_id < selected.schema_id;
+            for (id, (ty, required)) in &expected {
+                match found.get(id) {
+                    Some((other_type, other_required))
+                        if *other_type == *ty && *other_required == *required => {}
+                    Some(_) => return Err(ReadError::unsupported(
+                        "evolved bound reads require a field's type and requiredness to be stable",
+                    )),
+                    None if earlier => {
+                        let field = selected
+                            .fields
+                            .iter()
+                            .find(|field| field.id == *id)
+                            .expect("fields_by_id kept every field");
+                        // a default any retained schema carried for the
+                        // field counts too: the format lets a default be
+                        // set at the field's addition and never changed,
+                        // and a NULL read where that default stood would
+                        // be a wrong value
+                        let defaulted = field.initial_default.is_some()
+                            || schemas.values().any(|schema| {
+                                schema
+                                    .fields
+                                    .iter()
+                                    .any(|other| other.id == *id && other.initial_default.is_some())
+                            });
+                        if field.required || defaulted {
+                            return Err(ReadError::unsupported(
+                                "evolved bound reads require an added field to be optional and without an initial default",
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if earlier && found.keys().any(|id| !expected.contains_key(id)) {
                 return Err(ReadError::unsupported(
-                    "evolved bound reads require identical field IDs, types and requiredness",
+                    "evolved bound reads cannot read a snapshot whose schema dropped a field",
                 ));
             }
         }
     }
     Ok(selected)
+}
+
+/// The expected field IDs a file of this snapshot may lack (module 06b):
+/// those optional, without an initial default and of a type the reader
+/// carries, which a schema EARLIER than the snapshot's does not have. Their
+/// rows read NULL from a file written under such a schema (the scoped reads
+/// of [`crate::parquet`]). Empty for a table with one schema, and for a
+/// snapshot that predates every change.
+fn absent_fields(md: &TableMetadata, selected: &Schema) -> Result<AbsentFields, ReadError> {
+    let mut absent = AbsentFields::new();
+    for schema in &md.schemas {
+        if schema.schema_id >= selected.schema_id {
+            continue;
+        }
+        let found = fields_by_id(schema)?;
+        for field in &selected.fields {
+            if !found.contains_key(&field.id)
+                && !field.required
+                && field.initial_default.is_none()
+                && crate::writer::arrow_type(&field.r#type).is_ok()
+            {
+                absent.insert(field.id);
+            }
+        }
+    }
+    Ok(absent)
 }
 
 impl BoundReadObservation {
@@ -520,6 +595,7 @@ impl BoundReadObservation {
             ));
         }
         let schema = snapshot_schema(md, snapshot)?;
+        let absent = absent_fields(md, schema)?;
         // v3 always binds by physical ID, including files retained by an upgrade.
         let field_mode = if md.format_version == FormatVersion::V3 || md.schemas.len() > 1 {
             ScopedFieldMode::Evolved
@@ -566,6 +642,7 @@ impl BoundReadObservation {
             root: self.root,
             authority,
             field_mode,
+            absent,
             predicate: predicate.cloned(),
         })
     }
@@ -970,6 +1047,176 @@ mod tests {
                 panic!("historical pin without a compatible schema was accepted");
             };
             assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+        }
+    }
+
+    /// Module 06b, a bound read of a table that evolved (spec 05 §4). A
+    /// field an earlier schema lacks was added by the snapshot's time: it
+    /// is admitted when optional and without an initial default, and is the
+    /// one a file written before it may lack; required or defaulted so, it
+    /// is refused. A field only a later schema has was added after the
+    /// snapshot and does not concern it. A snapshot whose schema dropped a
+    /// field, and a field whose type or requiredness differs between two
+    /// schemas, are refused.
+    #[test]
+    fn bound_reads_admit_a_table_that_added_optional_fields() {
+        use serde_json::json;
+
+        // fixture builders: the value is embedded in the JSON they return
+        #[allow(clippy::needless_pass_by_value)]
+        fn metadata(schemas: serde_json::Value, selected: i64) -> TableMetadata {
+            serde_json::from_value(json!({
+                "format-version": 2,
+                "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+                "location": "s3://warehouse/ns/events",
+                "schemas": schemas,
+                "current-schema-id": 1,
+                "current-snapshot-id": 42,
+                "snapshots": [{
+                    "snapshot-id": 42, "timestamp-ms": 1000, "schema-id": selected,
+                    "manifest-list": "s3://warehouse/ns/events/metadata/untouchable.avro"
+                }]
+            }))
+            .unwrap()
+        }
+        #[allow(clippy::needless_pass_by_value)]
+        fn schema(id: i64, fields: serde_json::Value) -> serde_json::Value {
+            json!({"type": "struct", "schema-id": id, "fields": fields})
+        }
+        fn id() -> serde_json::Value {
+            json!({"id": 1, "name": "id", "required": true, "type": "long"})
+        }
+        fn label(required: bool) -> serde_json::Value {
+            json!({"id": 2, "name": "label", "required": required, "type": "string"})
+        }
+        fn label_as_long() -> serde_json::Value {
+            json!({"id": 2, "name": "label", "required": false, "type": "long"})
+        }
+        fn extra(required: bool, default: Option<&str>) -> serde_json::Value {
+            json!({"id": 3, "name": "extra", "required": required, "type": "string",
+                   "initial-default": default})
+        }
+        let earlier = json!([id(), label(false)]);
+        let optional = json!([id(), label(false), extra(false, None)]);
+
+        // the files written under the earlier schema lack field 3 and read
+        // NULL for it
+        let md = metadata(
+            json!([schema(0, earlier.clone()), schema(1, optional.clone())]),
+            1,
+        );
+        let snapshot = &md.snapshots[0];
+        let selected = snapshot_schema(&md, snapshot).expect("an added optional field is admitted");
+        assert_eq!(selected.schema_id, 1);
+        assert_eq!(absent_fields(&md, selected).unwrap(), BTreeSet::from([3]));
+
+        // the earlier snapshot is admitted as well, and has nothing to lack
+        let md = metadata(json!([schema(0, earlier.clone()), schema(1, optional)]), 0);
+        let snapshot = &md.snapshots[0];
+        let selected = snapshot_schema(&md, snapshot).expect("the earlier snapshot is admitted");
+        assert_eq!(selected.schema_id, 0);
+        assert!(absent_fields(&md, selected).unwrap().is_empty());
+
+        // a field only a later schema has was added after this snapshot:
+        // the earlier snapshot is admitted whatever that addition is
+        for later in [
+            json!([id(), label(false), extra(true, None)]),
+            json!([id(), label(false), extra(false, Some("x"))]),
+        ] {
+            let md = metadata(json!([schema(0, earlier.clone()), schema(1, later)]), 0);
+            let snapshot = &md.snapshots[0];
+            let selected = snapshot_schema(&md, snapshot)
+                .expect("a later addition does not concern this snapshot");
+            assert_eq!(selected.schema_id, 0);
+            assert!(absent_fields(&md, selected).unwrap().is_empty());
+        }
+
+        // an addition the snapshot's schema has must be optional and
+        // without an initial default
+        for addition in [extra(true, None), extra(false, Some("x"))] {
+            let md = metadata(
+                json!([
+                    schema(0, earlier.clone()),
+                    schema(1, json!([id(), label(false), addition]))
+                ]),
+                1,
+            );
+            let snapshot = &md.snapshots[0];
+            let Err(error) = snapshot_schema(&md, snapshot) else {
+                panic!("a required or defaulted addition was admitted");
+            };
+            assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+            assert!(
+                error.1.contains("optional and without an initial default"),
+                "{error:?}"
+            );
+        }
+
+        // a default any retained schema carried for the added field refuses
+        // it: the files written before it would read NULL where that
+        // default stood
+        let md = metadata(
+            json!([
+                schema(0, earlier.clone()),
+                schema(1, json!([id(), label(false), extra(false, None)])),
+                schema(2, json!([id(), label(false), extra(false, Some("x"))]))
+            ]),
+            1,
+        );
+        let snapshot = &md.snapshots[0];
+        let Err(error) = snapshot_schema(&md, snapshot) else {
+            panic!("an added field a later schema defaulted was admitted");
+        };
+        assert!(
+            error.1.contains("optional and without an initial default"),
+            "{error:?}"
+        );
+
+        // a snapshot whose schema dropped a field an earlier schema has is
+        // refused: files written before the drop carry it, and a delete
+        // keyed on it could not be resolved
+        let md = metadata(
+            json!([
+                schema(0, json!([id(), label(false), extra(false, None)])),
+                schema(1, earlier.clone())
+            ]),
+            1,
+        );
+        let snapshot = &md.snapshots[0];
+        let Err(error) = snapshot_schema(&md, snapshot) else {
+            panic!("a snapshot whose schema dropped a field was admitted");
+        };
+        assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+        assert!(error.1.contains("dropped a field"), "{error:?}");
+
+        // a field two schemas disagree on is refused for either snapshot
+        for (earlier, later) in [
+            (
+                earlier.clone(),
+                json!([id(), label(true), extra(false, None)]),
+            ),
+            (
+                json!([id(), label_as_long()]),
+                json!([id(), label(false), extra(false, None)]),
+            ),
+        ] {
+            for selected in [0, 1] {
+                let md = metadata(
+                    json!([schema(0, earlier.clone()), schema(1, later.clone())]),
+                    selected,
+                );
+                let snapshot = &md.snapshots[0];
+                let Err(error) = snapshot_schema(&md, snapshot) else {
+                    panic!("a changed field was admitted (schema {selected})");
+                };
+                assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+                assert!(
+                    error
+                        .1
+                        .contains("a field's type and requiredness to be stable"),
+                    "{error:?}"
+                );
+            }
         }
     }
 

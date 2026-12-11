@@ -2052,17 +2052,32 @@ pub(crate) enum ScopedFieldMode {
     Evolved,
 }
 
+/// The field IDs an evolved table added after some of its retained schemas:
+/// a file written under one of those lacks the field, and its rows read
+/// NULL for it ([`logical_parquet_names`]).
+pub(crate) type AbsentFields = BTreeSet<i64>;
+
+/// No expected ID may be missing: the binding of every read whose table did
+/// not evolve by adding fields.
+pub(crate) static NO_ABSENT_FIELDS: AbsentFields = BTreeSet::new();
+
 #[derive(Clone, Copy)]
 pub(crate) struct ScopedFields<'a> {
     pub(crate) fields: &'a IcebergFields,
     pub(crate) mode: ScopedFieldMode,
+    /// The expected IDs a file may lack. Empty unless the table's admission
+    /// found a retained schema without them (module 06b).
+    pub(crate) absent: &'a AbsentFields,
 }
 
 /// Return logical names in physical root order. Fully ID-less legacy files
 /// retain the name lookup only without an explicit Iceberg name mapping.
 /// Once IDs are present, an unknown physical field
 /// cannot satisfy a projection or supply pruning evidence by name. Evolved
-/// reads require every expected ID and its exact type, even for COUNT.
+/// reads require every expected ID and its exact type, even for COUNT —
+/// except an ID the table's admission found a retained schema without: a
+/// file written under that schema lacks the field, and its rows read NULL
+/// for it.
 fn logical_parquet_names<'a>(
     parquet: &parquet::schema::types::SchemaDescriptor,
     arrow: &'a arrow::datatypes::Schema,
@@ -2127,7 +2142,10 @@ fn logical_parquet_names<'a>(
         names.push(name);
     }
     if exact {
-        if let Some(id) = expected.keys().find(|id| !seen.contains(id)) {
+        if let Some(id) = expected
+            .keys()
+            .find(|id| !seen.contains(id) && !binding.absent.contains(id))
+        {
             return Err(StorageError::Decode(format!(
                 "evolved Parquet file is missing expected field ID {id}"
             )));
@@ -4061,6 +4079,7 @@ mod tests {
         let binding = Some(ScopedFields {
             fields: &fields,
             mode: ScopedFieldMode::Stable,
+            absent: &crate::parquet::NO_ABSENT_FIELDS,
         });
         let mut rows =
             ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
@@ -4242,6 +4261,160 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// Module 06b, a scoped read of a table that evolved by adding fields.
+    /// The admission names the IDs a file may lack (`ScopedFields::absent`),
+    /// and only those read NULL where a file lacks them; any other missing
+    /// expected ID is the refusal it was, even for COUNT.
+    #[test]
+    fn a_scoped_read_reads_null_only_for_the_fields_the_admission_named() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        write_evolution_file(
+            dir.path(),
+            "after.parquet",
+            Some([1, 2]),
+            Some(("extra", Some(3))),
+        );
+        let io = evolution_io(dir.path());
+        let fields: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+            ("extra".to_owned(), (3, IcebergType::String)),
+        ]);
+        let columns: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "extra".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(DataType::Utf8),
+                },
+            ),
+        ]);
+        let absent = BTreeSet::from([3]);
+        let projection = ["id", "val", "extra"];
+
+        // a file written before the field was added: its rows read NULL for it
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &projection,
+            RowDeletes::default(),
+            None,
+            Some(ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            }),
+            Some(&columns),
+        )
+        .unwrap();
+        for (row, (id, val)) in [(1, "a"), (2, "b"), (3, "c")].into_iter().enumerate() {
+            assert!(rows.next().unwrap(), "row {}", row + 1);
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Str(val.into()));
+            assert_eq!(rows.value(2), CellValue::Null);
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // a file written after the field was added carries it
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "after.parquet",
+            &projection,
+            RowDeletes::default(),
+            None,
+            Some(ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            }),
+            Some(&columns),
+        )
+        .unwrap();
+        assert!(rows.next().unwrap());
+        assert_eq!(rows.value(2), CellValue::Str("x".into()));
+
+        // COUNT over the old file is admitted
+        ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &[],
+            RowDeletes::default(),
+            None,
+            Some(ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            }),
+            Some(&columns),
+        )
+        .unwrap();
+
+        // without the admission's word the same file is refused, projection
+        // and COUNT alike
+        for projection in [&projection[..], &[][..]] {
+            let Err(error) = ParquetRows::open_with_field_ids(
+                &io,
+                "before.parquet",
+                projection,
+                RowDeletes::default(),
+                None,
+                Some(ScopedFields {
+                    fields: &fields,
+                    mode: ScopedFieldMode::Evolved,
+                    absent: &NO_ABSENT_FIELDS,
+                }),
+                Some(&columns),
+            ) else {
+                panic!("a file lacking a field the admission did not name was accepted");
+            };
+            assert!(
+                error.to_string().contains("missing expected field ID 3"),
+                "{error}"
+            );
+        }
+
+        // a field the admission did not name is refused, whichever else is
+        let gone: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("extra".to_owned(), (3, IcebergType::String)),
+            ("gone".to_owned(), (9, IcebergType::String)),
+        ]);
+        let Err(error) = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &["id", "extra", "gone"],
+            RowDeletes::default(),
+            None,
+            Some(ScopedFields {
+                fields: &gone,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            }),
+            None,
+        ) else {
+            panic!("a missing field outside the admission's word was accepted");
+        };
+        assert!(
+            error.to_string().contains("missing expected field ID 9"),
+            "{error}"
+        );
     }
 
     /// Spec 05 §4 on the unscoped read path (#224): a file written before an
@@ -4720,6 +4893,7 @@ mod tests {
         let binding = Some(ScopedFields {
             fields: &expected,
             mode: ScopedFieldMode::Evolved,
+            absent: &crate::parquet::NO_ABSENT_FIELDS,
         });
 
         for (field_id, why) in [
@@ -5956,6 +6130,7 @@ mod pos_delete_applicability_tests {
             Some(ScopedFields {
                 fields: &fields,
                 mode: ScopedFieldMode::Stable,
+                absent: &crate::parquet::NO_ABSENT_FIELDS,
             }),
         )
     }
@@ -5998,6 +6173,7 @@ mod pos_delete_applicability_tests {
                 Some(ScopedFields {
                     fields: &fields,
                     mode: ScopedFieldMode::Stable,
+                    absent: &crate::parquet::NO_ABSENT_FIELDS,
                 }),
             )
             .unwrap();

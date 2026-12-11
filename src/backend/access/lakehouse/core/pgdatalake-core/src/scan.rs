@@ -1004,6 +1004,7 @@ fn load_row_deletes_from_files(
                     fields.as_ref().map(|fields| ScopedFields {
                         fields,
                         mode: ScopedFieldMode::Stable,
+                        absent: &crate::parquet::NO_ABSENT_FIELDS,
                     }),
                 )?;
                 let names = rows.column_names().to_vec();
@@ -1112,7 +1113,11 @@ fn load_row_deletes_from_files(
                     fields
                         .as_ref()
                         .zip(field_mode)
-                        .map(|(fields, mode)| ScopedFields { fields, mode }),
+                        .map(|(fields, mode)| ScopedFields {
+                            fields,
+                            mode,
+                            absent: &crate::parquet::NO_ABSENT_FIELDS,
+                        }),
                 )?;
                 let names = rows.column_names();
                 let key_cols = match keys {
@@ -4135,6 +4140,7 @@ mod eq_delete_binding_tests {
                 Some(ScopedFields {
                     fields: &fields,
                     mode,
+                    absent: &crate::parquet::NO_ABSENT_FIELDS,
                 }),
                 None,
             )

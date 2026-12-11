@@ -40,13 +40,22 @@ schema. Multiple entries for the requested snapshot ID return `08000` before
 manifest access. A single-schema observation accepts a snapshot that omits `schema-id`
 and allows the legacy Parquet name lookup for fully untagged files. With schema
 history, the snapshot must identify a known schema. The planner admits
-top-level rename and reorder when each retained schema has the same IDs,
-requiredness and supported types, since the manifest can contain files written
-under different schemas. Failure to prove compatibility returns `0A000`
-before manifest access. A missing current schema, duplicate schema IDs, or
+top-level rename and reorder, since the manifest can contain files written
+under different schemas. It also admits a field an EARLIER schema lacks when
+the snapshot's schema has it optional and without an initial default, and no
+retained schema carries a default for it (spec 05 §4, 2026-12-11): the files written before it read NULL for it, and only
+those — the admission names the IDs a file may lack, and any other missing
+expected ID stays the file-open refusal it was. A field only a LATER schema
+has was added after that snapshot and does not concern it. In every case two
+schemas must agree on the ID, requiredness and supported type of each field
+they share, and a snapshot whose schema dropped a field is refused: files
+written before the drop still carry it, and a delete keyed on it could not be
+resolved. Failure to prove compatibility returns `0A000` before manifest
+access. A missing current schema, duplicate schema IDs, or
 ambiguous logical field names or IDs return `08000`. The evolved profile uses
 the selected schema for projection, pruning and delete keys and requires
-physical IDs and exact types in Parquet. A data file open failure returns
+physical IDs and exact types in Parquet for every field it has, save the
+ones the admission named as possibly absent. A data file open failure returns
 `58030`. Managed cuts require a single schema and explicit matching IDs for
 the snapshot and enrollment. [Iceberg snapshot fields](https://iceberg.apache.org/spec/#snapshots) · [Managed visibility](03-managed-visibility.md)
 

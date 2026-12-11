@@ -151,17 +151,31 @@ delete keyed on a column a file provably lacks meets NULL in every row of
 the file, as the format's projection rule says
 ("the column value is read for older data files using normal projection
 rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
-row, any other value none. The bound path is unchanged: its admission
-refuses a table whose retained schemas differ in field IDs before any file
-opens (module 02), and materializing initial defaults stays open on both
-paths — a defaulted column a file lacks still fails the scan. Pins:
+row, any other value none. **The bound path followed (2026-12-11).** Its
+admission refused a table whose retained schemas differed in any field, so
+one added optional column made every pinned read of the table fail. Now a
+field an EARLIER schema lacks — one the snapshot's schema added — is
+admitted when it is optional and without an initial default in every
+retained schema, and a file written before it reads NULL for it there as
+well; a field only a LATER
+schema has was added after that snapshot and does not concern it. A
+snapshot whose schema dropped a field (a delete keyed on it could not be
+resolved), and a field whose type or requiredness differs between two
+schemas, are still refused before any file opens (module 06b), and
+materializing initial defaults stays open on both paths — a defaulted
+column a file lacks still fails the scan. Pins:
 `cargo test --lib` (`optional_column_added_after_a_file_reads_null`,
 `absent_column_without_proof_stays_an_error`,
 `a_dropped_columns_name_does_not_stand_for_the_new_column`,
 `equality_delete_on_an_absent_optional_column_reads_null`,
 `predicate_on_an_absent_optional_column_keeps_rows`,
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
-`a_name_the_schema_does_not_carry_is_served_by_name`) and the CI fixture
+`a_name_the_schema_does_not_carry_is_served_by_name`; on the bound path
+`bound_reads_admit_a_table_that_added_optional_fields`,
+`a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
+the scoped-read fixture's `historical-schema-add-column` case in
+[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py))
+and the CI fixture
 [`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
 whose step 10 drops the column and re-adds it under a new ID.
 
