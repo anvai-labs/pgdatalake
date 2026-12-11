@@ -154,7 +154,8 @@ member and a version-mismatch member, appended so the existing C
 discriminants stay stable; an object-storage 404 and a refused version
 precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
 Both map to `LD001`. The observe step's metadata-object 404 is the exception:
-it maps to `ReadCatalogNotFound` and `0A000`, because it is the observation,
+it is an observation failure, so it stays `ReadUnavailable` and `0A000` and
+must never become `LD001`, because the metadata object is the observation,
 not a held object. Today a missing required object
 collapses into `ReadUnavailable`, and what that raises depends on the path
 (see Status).
@@ -291,15 +292,15 @@ a commit that references an object in the removal's set: an enumerated object
 referenced again, or an unreferenced object an orphan pass is about to
 delete.
 
-`publication_key` is therefore held by a path only when the snapshot it
-commits references an existing object the current ref does not retain:
-`add_files`, migrate, restore, and any writer based on a snapshot other than
-the current ref. A new object is not such an object, which is why an append
-takes no key. Such a path takes the key before it reads the objects it will
-reference, and re-reads the metadata after it acquires the key, refusing if
-the object is no longer retained, because a removal may have committed while
-it waited. Its source is the table's
-`table-uuid`, which the path resolves from the table it commits to.
+`publication_key` is therefore held by a path whose snapshot can reference
+an existing object the current ref does not retain: `add_files`, migrate,
+restore, and any writer based on a snapshot other than the current ref, which
+can reference its base's objects. A new object is not such an object, which
+is why an append takes no key. Such a path takes the key before it reads the
+objects it will reference, and re-reads the metadata after it acquires the
+key, refusing if the object is no longer retained, because a removal may have
+committed while it waited. Its source is the table's `table-uuid`, which the
+path resolves from the table it commits to.
 
 A prefix-listing orphan pass is a removal too: it takes `publication_key(T)`
 for the whole pass, so a path about to reference an old unreferenced object
@@ -342,8 +343,9 @@ require `retention_lost` before the next row.
 its objects in place; it may still remove other snapshots. The removal job is
 needed to run it.
 
-**Blocked.** Add a second pin that shares a data file with the first, then a
-third so the second is not the current ref. The removal clauses need the
+**Blocked.** Add a second pin that shares a data file with the first, then an
+append as a third so the second is not the current ref; the append carries
+the shared file's manifest into its own. The removal clauses need the
 enumeration: expiring the second pin while the first
 cut's transaction is open must succeed and leave the shared file in place,
 because the first pin is still listed; the cut must read on to its last row;
@@ -356,9 +358,9 @@ open. A current-ref pin is refused by policy with no hold, so it proves
 nothing. The removal must refuse that snapshot and leave its objects in
 place. The removal job is needed to run it.
 
-**Blocked, and unqualified today.** Fill a `WITH HOLD` cursor over a pin that
-is not the current ref, let its transaction commit, then expire that pin and
-fetch to the end. Rows come from
+**Unqualified.** Fill a `WITH HOLD` cursor over a pin that is not the
+current ref, let its transaction commit, then expire that pin and fetch to
+the end. Rows come from
 the tuplestore, no object is opened, and no error is raised. The mechanism
 is sound — `PersistHoldablePortal` fills the tuplestore before the
 transaction releases its locks — but no test in the tree covers a `WITH
@@ -381,7 +383,7 @@ retention error. The FDW scan start already maps an outage to `08000`; the
 managed path is the red one.
 
 Require a denied object read to surface `42501`, never a retention error.
-Red today on every path except the scoped FDW planning path.
+Red today on every path except the scoped FDW scan start.
 
 **Blocked.** Replace the table under the same name between steps 2 and 5.
 The removal must stop at the table-UUID assertion and delete nothing. The
@@ -397,5 +399,6 @@ precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
 The lock, delete-without-key, outage and denied-read cases are red today;
-the removal, `WITH HOLD`, key-ordering, key-taking-path and profile cases
-are blocked. No lock is taken and the two codes are unregistered.
+the removal, key-ordering, key-taking-path and profile cases are blocked,
+and `WITH HOLD` is unqualified but already green. No lock is taken and the
+two codes are unregistered.
