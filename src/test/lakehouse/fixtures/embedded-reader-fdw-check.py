@@ -796,6 +796,43 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
                           "visible_segments": 1, "sqlstate": "55000", "metadata_gets": len(requests)}))
 
 
+def check_v2_projection_host_domain():
+    db = "v2_domain_" + uuid.uuid4().hex[:12]
+    reader = db + "_reader"
+    table = f"iceberg.{db}.events"
+    with ExitStack() as stack:
+        sql("postgres", f"CREATE ROLE {reader}")
+        stack.callback(sql, "postgres", f"DROP ROLE {reader}")
+        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        stack.callback(sql, "postgres", f"DROP DATABASE {db}")
+        scoped.trino(f"CREATE SCHEMA iceberg.{db}")
+        stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
+        scoped.trino(f"CREATE TABLE {table} (id bigint, qty integer) "
+                     "WITH (format='PARQUET', format_version=2)")
+        stack.callback(scoped.trino, f"DROP TABLE {table}")
+        scoped.trino(f"INSERT INTO {table} VALUES (1,40000)")
+        prefix, _, enrollment = scoped.catalog_identity(db)
+        md = enrollment["metadata"]
+        assert md["format-version"] == 2
+        port, _ = stack.enter_context(import_module("fdw-count-check").observe_object_store())
+        binding = {
+            "catalog_endpoint": os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/"),
+            "catalog_prefix": prefix,
+            "object_endpoint": f"http://127.0.0.1:{port}",
+            "storage_root": md["location"],
+            "table_uuid": md["table-uuid"],
+        }
+        sql(db, "CREATE EXTENSION lakehouse")
+        enroll_managed_reader(db, reader, binding, "id bigint, qty smallint",
+                              md["current-schema-id"], md["default-spec-id"], md["current-snapshot-id"])
+        role = f"SET lakehouse.rowgroup_pruning=on; SET ROLE {reader}; "
+        query = "SELECT id FROM managed WHERE id > 0"
+        plan = json.loads(sql(db, role + "EXPLAIN (COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
+        assert plan["Lakehouse Cut Projection Candidate Columns"] == 1, plan
+        refused = import_module("managed-v3-delete-guard").refused
+        refused(db, role + query, "22003", "40000", "smallint")
+
+
 def check_partition_evolution(rust_reader, managed_anchor=False):
     """Read Trino's real S3 keys at pins on both sides of partition evolution."""
     db = "partition_" + uuid.uuid4().hex
@@ -925,3 +962,5 @@ if __name__ == "__main__":
 
     if args.trino:
         check_partition_evolution(rust_reader, args.managed_anchor)
+        if args.managed_anchor:
+            check_v2_projection_host_domain()

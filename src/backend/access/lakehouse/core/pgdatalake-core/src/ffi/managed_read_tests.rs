@@ -518,7 +518,9 @@ fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
                 (c"invalid", false),
             ] {
                 assert_eq!(
-                    unsafe { pg_datalake_scan_matches_row_schema(session, descriptor.as_ptr()) },
+                    unsafe {
+                        pg_datalake_managed_read_enable_projection(session, descriptor.as_ptr())
+                    },
                     matches
                 );
             }

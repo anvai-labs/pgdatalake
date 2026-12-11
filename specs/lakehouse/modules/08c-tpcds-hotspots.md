@@ -276,8 +276,8 @@ of 23 columns), six in q31 (four columns), and four in q48 (three columns).
 These counts identify plan nodes. At execution a branch can run zero or
 multiple times. [SF1 screen](fixtures/tpcds-hotspots/managed-projection-screen-sf1.json) · [SF1 full plans](fixtures/tpcds-hotspots/managed-projection-screen-sf1.plans.zip) · [SF10 screen](fixtures/tpcds-hotspots/managed-projection-screen-sf10.json) · [SF10 full plans](fixtures/tpcds-hotspots/managed-projection-screen-sf10.plans.zip)
 
-The shipped managed optimization requires a certified v3 cut, so none of
-these original v2 pins qualifies for narrowing under #270. Converting a
+The managed optimization originally required a certified v3 cut, so none
+of these original v2 pins qualified for narrowing under #270. Converting a
 table to v3 alone would also be insufficient for most candidate relations.
 Four of the five candidate relations carry user fields outside the current
 scoped v3 profile. For example, the 23-column `store_sales` schema includes
@@ -286,14 +286,11 @@ compatible set of types across its full descriptor. The scoped v3 reader current
 complete user schema against its supported field types before opening the
 file. [Kernel schema admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)
 
-Prioritize complete footer validation for a stable v2 schema before
-enabling projection on the fact paths. Qualify a repeated `store_sales`
-scan such as q31 on the actual pins. Include a missing or incompatible
-unselected field, delete obligations, overlay fallback, identical typed
-results and signed request counts. For the historical request top 20,
+The screen prioritized stable v2 footer validation and a repeated
+`store_sales` scan on the original pins. For the historical request top 20,
 the screen found zero fact candidates. Keep join pruning and repeated-scan
-costing on that track. Estimate a workload saving only after qualifying
-the affected scan and its share of statement cost. [Join tile gates](08e-iceberg-join-tiles.md#implementation-and-promotion-order)
+costing on that track. Estimate a workload saving after qualifying the
+affected scan and measuring its share of statement cost. [Join tile gates](08e-iceberg-join-tiles.md#implementation-and-promotion-order)
 
 ### Original q9 on a certified managed dimension
 
@@ -325,3 +322,42 @@ fixture `--scale`, `--before-port`, `--before-sha256`, `--module-sha256`,
 and an `--output` path. For `--pins`, pass a JSON object mapping
 `store_sales` and `reason` to the corresponding screen's snapshot IDs
 as unquoted integers. [Cluster setup](08f-shadow-estimates.md#paired-managed-projection-latency)
+
+### Original q31 on stable v2 managed cuts
+
+The stable v2 path verifies the complete row schema in each existing Parquet
+footer, then hands the selected fields to the same range scheduler the FDW
+uses. The PostgreSQL adapter still admits the cut and retains all predicates
+and aggregates, including the six DISTINCT states. This test compares the
+#270 full-width managed reader and the new managed reader on the original
+SF1 and SF10 Lakekeeper pins without rewriting the files. The managed
+arms save their output from the analyzed execution in a temporary heap
+table. The unwrapped original query on the PostgreSQL FDW provides the
+typed result reference. Both managed arms use the same `budgeted` read-window
+policy, one backend and a 900-second statement cap. [Admission contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut) · [Runtime fixture](../../../src/test/lakehouse/fixtures/ranked-managed-v2-projection.py)
+
+The fixture checks that all six planned fact scans execute once and the new
+reader applies four of 23 columns on every scan. It reconciles signed storage
+requests with the backend's telemetry and compares six NUMERIC averages and
+twelve BIGINT counts exactly against the pinned FDW. Each scale uses its
+own catalog UUID and snapshot from the ranked screen.
+
+| Scale | Row-group visits in each arm | GETs, full width → projected | Object response bytes, full width → projected | Observed executor seconds |
+|---|---:|---:|---:|---:|
+| SF1 | 48 | 7,092 → 1,320 (−81.4%) | 692,523,792 → 102,742,848 (−85.2%) | 57.07 → 12.63 |
+| SF10 | 438 | 65,586 → 11,880 (−81.9%) | 7,065,395,856 → 1,022,476,086 (−85.5%) | 635.48 → 129.13 |
+
+Both builds pruned zero row groups and issued zero HEADs. The projected
+managed reader matched the FDW's complete signed request fingerprint at
+each scale. The recorded times are one serial execution per arm on a
+signed loopback object-store proxy. They include the executor's temporary
+result materialization and give no latency distribution. All six fact
+scans still run. Sharing compatible repeated scans remains a separate
+opportunity for reducing the cost of q31 and similar shapes.
+[SF1 runtime receipt](fixtures/tpcds-hotspots/managed-runtime-q31-sf1.json) · [SF10 runtime receipt](fixtures/tpcds-hotspots/managed-runtime-q31-sf10.json) · [Repeat-scan costing](08e-iceberg-join-tiles.md#implementation-and-promotion-order)
+
+Replay with the two Linux cluster installations described in the paired
+latency spec. Use the candidate on `PGPORT` and pass `--scale`,
+`--before-port`, `--before-sha256`, `--after-sha256`, and `--output` to
+the runtime fixture. The fixture reads the retained snapshot IDs and
+table UUIDs from the ranked screen receipts. [Cluster setup](08f-shadow-estimates.md#paired-managed-projection-latency)

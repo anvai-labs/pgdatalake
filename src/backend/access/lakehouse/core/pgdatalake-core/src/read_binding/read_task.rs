@@ -337,6 +337,25 @@ impl PreparedReadPlan {
         &self.schema
     }
 
+    /// Require every logical field to be validated at file open before the
+    /// host uses a narrowed descriptor. The caller has checked the cut's
+    /// overlay state and matched its complete row descriptor to the pin.
+    pub(crate) fn enable_full_schema_projection(&mut self) -> bool {
+        let Some(scope) = &mut self.scope else {
+            return false;
+        };
+        if !self.plan.delete_tasks.is_empty() || !scope.absent.is_empty() {
+            return false;
+        }
+        match scope.field_mode {
+            ScopedFieldMode::Stable => scope.field_mode = ScopedFieldMode::StableFullSchema,
+            // ID-based binding already checks every field on this admitted pin.
+            ScopedFieldMode::StableFullSchema | ScopedFieldMode::Evolved => {}
+            ScopedFieldMode::StableWithNameMapping => return false,
+        }
+        true
+    }
+
     pub(crate) fn manifest_count_safe(&self) -> bool {
         self.plan.delete_tasks.is_empty()
             && self

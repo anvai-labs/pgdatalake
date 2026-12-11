@@ -337,19 +337,20 @@ pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact_filtered(
     return_read_handle(result, status_out, err_buf, err_len)
 }
 
-/// Whether the complete host row descriptor agrees with the selected pin.
-/// The ordinary scoped file reader resolves requested names to Iceberg IDs.
+/// Enable managed projection when the complete host row descriptor agrees
+/// with the pin and the prepared read can validate it at each file's footer.
 ///
 /// # Safety
-/// A non-null session must be live and the descriptor must be a NUL-terminated
-/// row schema in the same name/type JSON format as the managed overlay.
+/// A non-null session must be live, exclusively borrowed, and prepared by
+/// managed exact-pin admission. Call before opening files. The descriptor
+/// must be NUL-terminated JSON in the managed overlay's row schema format.
 #[no_mangle]
-pub unsafe extern "C" fn pg_datalake_scan_matches_row_schema(
-    session: *const ScanSession,
+pub unsafe extern "C" fn pg_datalake_managed_read_enable_projection(
+    session: *mut ScanSession,
     descriptor: *const c_char,
 ) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(session) = session.as_ref() else {
+        let Some(session) = session.as_mut() else {
             return false;
         };
         let Ok(columns) =
@@ -363,6 +364,7 @@ pub unsafe extern "C" fn pg_datalake_scan_matches_row_schema(
                 .iter()
                 .zip(columns)
                 .all(|(field, column)| field.name == column.name && field.r#type == column.ty)
+            && session.read.enable_full_schema_projection()
     }))
     .unwrap_or(false)
 }

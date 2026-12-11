@@ -1007,15 +1007,26 @@ path before accepting its candidate. Ordinary cut admission, grant checks
 and pin selection still run at execution.
 
 The TableAM delays building the candidate's slot map until the exact pin is
-selected. It narrows a v3 base when the selected inventory has no deletes,
-there is no local tombstone or selected overlay, and the complete visible
-PostgreSQL descriptor agrees with the pin's ordered names and Iceberg types.
-The shared reader resolves the selected names to physical fields under its
-existing footer identity rules. The slot map places the values at the original
-PostgreSQL attribute positions. The same admitted scan keeps that map on
-rewind. V2 cuts, overlays, deletes and an unproved descriptor use the ordinary
-full-width read and its error semantics. Whole-row and system-column references
-continue through the existing planner guards.
+selected. Narrowing requires a delete-free inventory, no local tombstone or
+selected overlay, and a complete PostgreSQL descriptor that agrees with the
+pin's ordered names and Iceberg types. The shared reader admits a v3 cut
+under its physical field ID rules or a stable v2 cut without an Iceberg
+name mapping. For v2, each opened Parquet footer proves every logical
+field's presence and type using the stable binding rules. The same footer
+supplies the projected ranges. A missing or incompatible field raises
+the existing schema error even when the query omits that field. The check
+reuses the existing name lookup for legacy files without field IDs.
+For v2 the host also checks that each omitted attribute can represent the
+pinned value domain. The initial PostgreSQL types for omitted attributes
+are boolean, integer, bigint and numeric with matching decimal precision
+and scale.
+
+The slot map places the values at their original PostgreSQL attribute
+positions and survives a rewind. Cuts with overlays, deletes or descriptors
+that disagree with the pin use the full-width read, as do v2 cuts with a
+name mapping or an omitted attribute outside the supported PostgreSQL types.
+Whole-row and system-column references continue through the existing planner
+guards.
 
 EXPLAIN reports the candidate column count at planning. EXPLAIN ANALYZE
 reports the applied count after execution. Zero means no narrowing was

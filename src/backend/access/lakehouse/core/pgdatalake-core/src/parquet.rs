@@ -2050,6 +2050,8 @@ pub(crate) enum ScopedFieldMode {
     Stable,
     StableWithNameMapping,
     Evolved,
+    /// Stable binding rules, with footer validation also covering omitted fields.
+    StableFullSchema,
 }
 
 /// The field IDs an evolved table added after some of its retained schemas:
@@ -2278,6 +2280,23 @@ fn validate_iceberg_type(
             "field {name:?} has incompatible physical type {physical} for Iceberg {logical:?}"
         )))
     }
+}
+
+fn validate_read_field(
+    name: &str,
+    ty: &arrow::datatypes::DataType,
+    binding: Option<ScopedFields<'_>>,
+) -> Result<(), StorageError> {
+    if !is_supported_arrow_type(ty) {
+        return Err(StorageError::Config(format!(
+            "column {name:?} has unsupported type {ty} in this reader; \
+             unsupported columns must not surface as NULL"
+        )));
+    }
+    if let Some(binding) = binding {
+        validate_iceberg_type(name, ty, binding.fields)?;
+    }
+    Ok(())
 }
 
 type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + Send>;
@@ -2621,14 +2640,20 @@ impl ParquetRows {
         // too: an unmatchable key type would make deletes never apply.
         for (i, name) in read_names.iter().enumerate() {
             let ty = arrow_schema.field(read_field_indices[i]).data_type();
-            if !is_supported_arrow_type(ty) {
-                return Err(StorageError::Config(format!(
-                    "column {name:?} has unsupported type {ty} in this reader; \
-                     unsupported columns must not surface as NULL"
-                )));
-            }
-            if let Some(binding) = binding {
-                validate_iceberg_type(name, ty, binding.fields)?;
+            validate_read_field(name, ty, binding)?;
+        }
+        if let Some(scope) = binding.filter(|scope| scope.mode == ScopedFieldMode::StableFullSchema)
+        {
+            for name in scope
+                .fields
+                .keys()
+                .filter(|name| !read_names.contains(name))
+            {
+                // With a stable schema, an omitted field must be present.
+                // Use the same field lookup as the full-width read.
+                let index = logical_field_index(name, &logical_names, parquet_schema, None)?
+                    .ok_or_else(|| absent_column(name, &logical_names))?;
+                validate_read_field(name, arrow_schema.field(index).data_type(), binding)?;
             }
         }
 
@@ -4878,6 +4903,65 @@ mod tests {
         );
 
         assert!(!rows.next().unwrap(), "exhausted");
+    }
+
+    #[test]
+    fn stable_full_schema_projection_checks_omitted_fields() {
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
+        .unwrap();
+        write_evolution_file(dir.path(), "with-ids.parquet", Some([1, 2]), None);
+        write_evolution_file(dir.path(), "without-ids.parquet", None, None);
+
+        for key in ["with-ids.parquet", "without-ids.parquet"] {
+            for (name, id, ty, failure) in [
+                ("val", 2, IcebergType::String, None),
+                (
+                    "absent",
+                    3,
+                    IcebergType::String,
+                    Some("not in parquet schema"),
+                ),
+                (
+                    "val",
+                    2,
+                    IcebergType::Long,
+                    Some("incompatible physical type"),
+                ),
+            ] {
+                let expected = IcebergFields::from([
+                    ("id".into(), (1, IcebergType::Long)),
+                    (name.into(), (id, ty)),
+                ]);
+                let result = ParquetRows::open_with_field_ids(
+                    &io,
+                    key,
+                    &["id"],
+                    RowDeletes::default(),
+                    None,
+                    Some(ScopedFields {
+                        fields: &expected,
+                        mode: ScopedFieldMode::StableFullSchema,
+                        absent: &NO_ABSENT_FIELDS,
+                    }),
+                    None,
+                );
+                match (result, failure) {
+                    (Ok(mut rows), None) => {
+                        assert!(rows.next().unwrap());
+                        assert_eq!(rows.value(0), CellValue::Int64(1));
+                    }
+                    (Err(error), Some(message)) => {
+                        assert!(error.to_string().contains(message), "{key}: {error}");
+                    }
+                    _ => panic!("{key}: unexpected result for {name}"),
+                }
+            }
+        }
     }
 
     #[test]
