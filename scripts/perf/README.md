@@ -147,6 +147,18 @@ qualification, attach a server hardware and deployment record linked by
 the pair receipt SHA-256. The q35 pair verifies the plans and results
 before the full-sweep cost-model fit. [Profile requirements](../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#64-measurement-matrix-multi-hardware-multi-scale)
 
+**Where it runs.** On 2026-12-11 the pair ran on the LAN rig's SF10 and SF1
+data with the server on a WSL2 workstation, and on dataserver3 itself beside
+the catalog and the object store, at one commit and the same pins:
+[SF10 receipt](../../specs/lakehouse/modules/fixtures/q35-pullup-sf10.json),
+[SF1 receipt](../../specs/lakehouse/modules/fixtures/q35-pullup-sf1.json),
+[dataserver3 SF10 receipt](../../specs/lakehouse/modules/fixtures/q35-pullup-dataserver3-sf10.json),
+[dataserver3 SF1 receipt](../../specs/lakehouse/modules/fixtures/q35-pullup-dataserver3-sf1.json)
+and the [host record](../../specs/lakehouse/modules/fixtures/q35-pullup-host.json).
+Evidence follows RULES §10 as the reuse pair's does below: local runtime, not
+a provider claim. This set records the origin ledger only, not the catalog
+request ledger, and pins no setting beside `lakehouse.agg_pullup`.
+
 ### Compare the two reuse defaults on q35
 
 Use the oracle of the q35 plan pair: the shipped `tpcds/queries99/query35.sql`

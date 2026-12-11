@@ -668,6 +668,32 @@ compare, SF100+ to trust).
    correctness only. Performance receipts come exclusively from the named
    profiles, cold-cache protocol documented per run.
 
+**The q35 planner pair, taken 2026-12-11.** `lakehouse.agg_pullup` off
+against on, on the shipped q35 over three bound tables at exact snapshots, in
+one backend with five samples per arm, on both host profiles and at both
+scales, at one commit (`bb950b63672`) and one set of snapshot ids:
+[host record](modules/fixtures/q35-pullup-host.json), which links all five
+receipts by SHA-256, the failed attempt kept below included. The rewrite
+changes no counted origin operation: in every pair the origin ledgers of
+the two arms are the same in every class. What it removes is the subplan's
+re-execution: with it off the analyzed plans run the correlated subplan 123
+times at SF10 and 17 at SF1, each time scanning `catalog_sales` again; with
+it on every scan runs once.
+
+| Scale | Host profile | HEADs per attempt (same in both arms) | Range / whole / stream GETs per attempt (same in both arms) | Median off, s (min–max) | Median on, s (min–max) |
+|---|---|---:|---:|---:|---:|
+| SF10 | wsl2-dev | 0 | 2,016 / 22 / 5 | 570.75 (528.31–580.26) | 35.73 (33.21–38.34) |
+| SF1 | wsl2-dev | 0 | 248 / 10 / 5 | 10.60 (10.33–11.13) | 4.21 (3.99–5.07) |
+| SF10 | dataserver3 | 0 | 2,016 / 22 / 5 | 1,418.71 (1,405.28–1,441.13) | 72.12 (70.73–72.51) |
+| SF1 | dataserver3 | 0 | 248 / 10 / 5 | 25.30 (24.75–26.65) | 7.85 (7.67–7.97) |
+
+Local runtime (RULES §10): the server's own ledgers per attempt and medians of
+five after a warmup; not a provider claim. The two hosts differ in more than
+hardware, since on `wsl2-dev` the store is reached over the LAN. The first
+SF10 attempt on `wsl2-dev` failed when a data-file GET could not reach the
+store for about a minute; its receipt is kept, and the record says what
+happened.
+
 ### 6.5 L1 seam — planner-visible foreign-table cardinality (landed 2026-11-26)
 
 The q4 profile (2026-11-26, both hardware profiles) exposed family E at its

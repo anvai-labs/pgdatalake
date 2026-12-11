@@ -66,9 +66,9 @@ test with a held response, exact projected ranges, and cancellation.
 Production-scale latency and the ProximaDB and Python adapters still need
 their own receipts. The plan selector is a separate dependency chain.
 The paired q35 canary captures exact pins, result parity, actual plan
-loops and effective settings. Next run the five-sample comparison on the
-named SF1 and SF10 profiles and collect the remaining labeled variants
-before fitting L1. L2 depends on L1 residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
+loops and effective settings. The five-sample comparison ran on 2026-12-11
+on both named host profiles at both scales (spec 19 §6.4); the remaining
+labeled variants are still to be collected before fitting L1. L2 depends on L1 residuals. [Owners and gates](modules/README.md#reader-performance-and-planner-dependencies)
 
 The initial opt-in continued row-group campaign passed the ds3 fixture
 matrix and kept exact results on the Garage/Lakekeeper SF1 canaries. The
@@ -112,13 +112,13 @@ wide scans. SF1 uses three paired samples. SF10 uses one per arm.
 
 ### Reader performance and host qualification status
 
-Three of eight tracked gates have landed (37.5%). This is a milestone count
+Four of eight tracked gates have landed (50%). This is a milestone count
 with equal weights. It does not estimate engineering hours or calendar time.
 
 ```text
-[DONE q35 attribution] --> [DONE grouped rewrite #141] --> [ACTIVE paired receipt #142]
-                                                                        |
-[ACTIVE P3 sweep and resilience] ---------------------------------------+--> [WAIT scale + selector fit]
+[DONE q35 attribution] --> [DONE grouped rewrite #141] --> [DONE paired receipt #142]
+                                                                      |
+[ACTIVE P3 sweep and resilience] -------------------------------------+--> [WAIT scale + selector fit]
 
 [DONE bounded opens #143] --+--> [WAIT ProximaDB tiles]
                             +--> [WAIT Python Arrow C Stream]
@@ -129,10 +129,13 @@ the published base of managed Iceberg cuts. Its local fault drills exercised
 cancellation, backend exit and rescan at the original pin. Its versioned
 40-file fixture measures about 2x speedup at width four with the same row bag
 and storage requests. The paired q35 receipt tooling is merged too (#142, on
-2026-12-07); its local smokes qualify the planned shapes, result parity and
-receipt collection. Named SF1/SF10 measurements remain open.
+2026-12-07). Its named SF1 and SF10 measurements were taken on 2026-12-11 on
+both host profiles, five samples per arm (spec 19 §6.4). The counted origin
+operations are the same either way; it cuts the median at SF10 from 570.8 s
+to 35.7 s on `wsl2-dev` and from 1,418.7 s to 72.1 s on `dataserver3`.
 [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
-[Paired q35 receipt tooling](https://github.com/anvai-labs/pgdatalake/pull/142)
+[Paired q35 receipt tooling](https://github.com/anvai-labs/pgdatalake/pull/142) ·
+[q35 pair host record](modules/fixtures/q35-pullup-host.json)
 
 The sweep digest update is locally verified. Stock PG19 and DuckDB agreed on
 a fixture with reversed result order, duplicate rows, NULL dates and exact
