@@ -654,7 +654,7 @@ mod v3_position_tests {
     fn scoped_plan(absent: AbsentFields) -> PreparedReadPlan {
         let mut prepared = plan();
         prepared.scope = Some(TaskScope {
-            root: S3ReadRoot::parse("s3://warehouse/ns/events".into()).unwrap(),
+            root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
             field_mode: ScopedFieldMode::Evolved,
             fields: BTreeMap::from([(
                 "id".to_owned(),
