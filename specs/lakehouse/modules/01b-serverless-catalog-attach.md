@@ -2,7 +2,7 @@
 
 **Proposed read-only profile.** A job with an approved exact metadata file and snapshot can open an Iceberg table in process. Put the table metadata, manifests, delete files and data on an existing filesystem or object store. Use a publisher's versioned index for shared release names. For a request for the source's current head or its live policy, consult the enrolled authority. An existing provider catalog can serve this path. The [workload experiments](01c-embedded-workload-experiments.md) give the selection rules, counterexamples and release gates.
 
-Today the public Anvai `PublishedTable` opens a bound catalog route with S3 access. Production storage refuses arbitrary `file://` input. A production embedded local-root adapter, static metadata resolver, Azure and GCS profiles, and a packaged Python binding are proposed work. PyIceberg already offers a read-only `StaticTable.from_metadata` API which can serve as an independent oracle. [Current reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs) · [Storage boundaries](../04-storage.md) · [PyIceberg static tables](https://py.iceberg.apache.org/api/)
+The public Rust reader has two entry points. `CatalogRunBinding` reopens a recorded pin through the enrolled REST and S3 endpoints. On Linux, `LocalRunBinding` reopens a recorded static pin through a directory supplied by the host. Both use the same visible-row planner and grant checks. Packaged Python, static S3, Azure and GCS each have separate qualification gates. [Local run binding](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/local_run.rs) · [Catalog replay](01d-run-input-foundation.md#direct-catalog-replay-on-the-reference-installation)
 
 ## Choose by the state the caller needs
 
@@ -62,7 +62,7 @@ Use write-once revision records and an alias pointer with a unique revision ID a
 
 ## Local interoperability result
 
-The [reproducible Python smoke](fixtures/static_attach_smoke.py) ran on 2026-12-10 with PyIceberg 0.10.0. A short-lived producer created two snapshots on disk using an in-memory catalog and exited. A fresh Python process received only attachment descriptors and read each metadata file directly. The parent returned `[10,20,20,null]`, the child returned `[10,20,20,30,null]`, and the parent selected from the child's metadata returned the original four rows. No catalog or database server was running for the reads. This verifies independent local table-format behavior. The proposed Anvai resolver, root enforcement, Python package and cloud profiles have their own gates.
+The [reproducible Python smoke](fixtures/static_attach_smoke.py) ran on 2026-12-10 with PyIceberg 0.10.0. A short-lived producer created two snapshots on disk using an in-memory catalog and exited. A fresh Python process received only attachment descriptors and read each metadata file directly. The parent returned `[10,20,20,null]`, the child returned `[10,20,20,30,null]`, and the parent selected from the child's metadata returned the original four rows. No catalog or database server was running for the reads. This independently checks snapshot selection with PyIceberg. The native smoke below exercises the public Rust reader.
 
 Run the smoke from the public repository root.
 
@@ -70,11 +70,42 @@ Run the smoke from the public repository root.
 uv run --no-project --with 'pyiceberg[sql-sqlite,pyarrow]==0.10.0' python specs/lakehouse/modules/fixtures/static_attach_smoke.py
 ```
 
+### Native Linux directory replay
+
+The host enrolls an open directory, the published table URI, UUID, exact metadata URI and SHA-256. Resolve each URI under that published prefix against the same directory descriptor. This lets an authorized export mount at a different local path when it preserves the complete relative layout. Only canonical ASCII path components are admitted in this profile. A host grant must authorize all rows and the complete retained graph for the duration of access.
+
+```text
+trusted host directory fd + published URI        committed request + record
+                      |                                     |
+                      +------ match enrollment and grant ---+
+                                            |
+                               verify stored metadata SHA-256
+                               check UUID, main ancestry, schema
+                                            |
+                     same module 02 planner as catalog replay
+                     manifest list -> manifests -> deletes -> data
+                                            |
+                                  module 02d Arrow batches
+```
+
+Linux `openat2` resolves each descendant beneath the enrolled handle and refuses symlinks and mount crossings. The adapter verifies a regular inode using an `O_PATH` descriptor. Range reads reopen that pinned inode through the host's procfs at `/proc/self/fd` and receive independent file offsets. The host must retain immutable contents. A descriptor pins an inode across a rename and cannot freeze writes made through another handle. Stored and expanded metadata each have an 8 MiB limit. The reader compares the stored digest before gzip decoding and plans from those exact bytes. [Directory storage adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/local_file.rs)
+
+The stock FDW, Trino and local reader share the module 02d v2 fixture with a renamed field, position deletes and equality deletes. The producer wrote references under `file:///published/orders` and exited. A fresh Python worker loaded the compiled Rust fixture in process and attached those references to the temporary export directory. Its seccomp filter terminated attempted network connects or message sends. The worker imported nullable Arrow field 7, closed the Rust reader, then recovered the row bag `[10,12,20,20,30,null]`. The 19 cases cover grant rotation, revoked and cancelled reads, compressed metadata identity and size, out-of-scope objects, linked data and delete files, and loss of the next data file after output. One additional Rust test replaces both the enrolled directory name and an opened file name. [Native fixture](../../../src/test/lakehouse/fixtures/local-run-arrow-check.py) · [FDW and Trino oracle](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py)
+
+Run on Linux with procfs, `libseccomp.so.2`, PyArrow 20 and avro-python3 1.10.2. The C Data callback is a qualification host. The public embedding API exercised here is Rust. Empty tables, alternate refs, a distributable Python wheel and hosted tenant grants each require their own evidence.
+
+```sh
+core=src/backend/access/lakehouse/core
+cargo build --locked --manifest-path "$core/Cargo.toml" --example local_run_arrow_fixture
+python3 src/test/lakehouse/fixtures/local-run-arrow-check.py \
+  "$core/target/debug/examples/liblocal_run_arrow_fixture.so"
+```
+
 ## Admission, cost and rollout
 
 Direct attach is appropriate for publisher-approved, raw-readable tables and approved offline exports. For a protected Horizon or Unity source, a discoverable path, copied pointer or service account cannot satisfy the effective viewer's policy. Use 06c protected output with its source-pin proof, expiry and copy permission. For offline use, define the grant's maximum lifetime and the retention of exported bytes. A disconnected job has no channel to observe immediate revocation. Profiles promising live revocation require an online authority and delivery checks. [Governed-read contract](06c-governed-published-read.md)
 
-1. **First implementation** adds the exact-file resolver to 01 and a trusted local-directory storage adapter. Reuse 02/02d with unchanged row, delete and lifetime rules. Generate the same fixture on disk and expose it via the reference REST profile under equivalent grants. Compare exact pin, schema, row bags, nulls and retained batches. Observe zero catalog network requests on the direct path. Start a fresh job with the same descriptor after the producer exits.
+1. **Linux direct replay** supports a retained, nonempty main snapshot with a host-supplied directory and direct grant. Keep the offline Arrow smoke and the reference SQL oracle on the same versioned vectors. Qualify grant expiry and packaging in each deployment host.
 2. **Then qualify S3, Azure Blob and GCS independently.** Exercise a missing file, changed digest/UUID, denied sibling root, non-retained snapshot, credential expiry, cancel after one batch and cold-cache requests. Publish per-profile evidence for each host. Measure metadata requests, storage requests/bytes, cold-open time and time to first visible batch.
 3. **Add aliases when names need persistence.** Test index replacement while a scan runs. The running scan stays at its original pin. A fresh job can resolve the new revision. Race two publishers and simulate a lost reply. Verify the alias never references a partial revision and retained pins remain readable for the stated lifetime.
 4. **Qualify on-demand hosting separately in anvailake.** Restore the durable catalog state, single-flight the cold start, wait for a real authorized exact-pin canary, and drain before idle shutdown. Record cold-start latency, concurrent waiters, retained state/backup cost, compute during idle and recovery after a failed activation. The local reader has no dependency on this orchestration.

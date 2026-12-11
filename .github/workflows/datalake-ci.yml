@@ -303,7 +303,7 @@ jobs:
             cd src/backend/access/lakehouse/core
             cargo build --locked --release --target-dir "$rust_target" \
               --example bound_publication_fixture --example published_reader_fixture --example catalog_run_fixture \
-              --example managed_deletion_vector_fixture
+              --example managed_deletion_vector_fixture --example local_run_arrow_fixture
           )
           python3 src/test/lakehouse/fixtures/bound-publication-restart.py \
             --restart-fixture "$PGHOST/data" --worker "$rust_target/release/examples/bound_publication_fixture" \
@@ -398,6 +398,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$RUNNER_TEMP/stock-pg19/bin" \
             --module "$(pg_config --pkglibdir)/anvai_lake_fdw.so" --server-limit 2
           examples="$PWD/build/src/backend/access/lakehouse/rust-target/release/examples"
+          python3 src/test/lakehouse/fixtures/local-run-arrow-check.py "$examples/liblocal_run_arrow_fixture.so"
           python3 src/test/lakehouse/fixtures/catalog-run-replay-check.py "$examples/catalog_run_fixture"
           python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino \
             --rust-reader "$examples/published_reader_fixture" --dv-writer "$examples/managed_deletion_vector_fixture"

@@ -4,6 +4,9 @@
 //! 23 §4). Hosts supply their transport fields and evaluate residual predicates.
 
 pub mod catalog_run;
+#[cfg(target_os = "linux")]
+pub mod local_run;
+pub mod run;
 
 use std::{
     collections::{BTreeMap, HashMap},

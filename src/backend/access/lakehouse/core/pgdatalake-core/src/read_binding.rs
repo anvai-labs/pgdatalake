@@ -105,25 +105,33 @@ pub(crate) fn valid_path(path: &str) -> bool {
     path.split('/').all(valid_component)
 }
 
-/// The approved directory is independent of the catalog response. Only
-/// canonical S3 paths are accepted so the check and the transport see the
-/// same bucket and key.
 #[derive(Clone)]
-pub(crate) struct S3ReadRoot {
+enum ReadBackend {
+    S3 {
+        bucket: String,
+        prefix: String,
+    },
+    #[cfg(target_os = "linux")]
+    Directory(Arc<std::fs::File>),
+}
+
+/// The transport is selected by the host. Catalog and plan-import paths can
+/// construct only the S3 variant. A local root requires an open directory.
+#[derive(Clone)]
+pub(crate) struct ScopedReadRoot {
     interrupt: Option<ReadInterrupt>,
     request_meter: Option<S3RequestMeter>,
     uri: String,
-    bucket: String,
-    prefix: String,
+    backend: ReadBackend,
 }
 
-impl S3ReadRoot {
-    /// The canonical `s3://bucket/prefix` root this scope was parsed from.
+impl ScopedReadRoot {
+    /// Canonical table URI under which Iceberg objects were published.
     pub(crate) fn uri(&self) -> &str {
         &self.uri
     }
 
-    pub(crate) fn parse(uri: String) -> Result<Self, ReadError> {
+    pub(crate) fn parse_s3(uri: String) -> Result<Self, ReadError> {
         let Some((bucket, prefix)) = uri.strip_prefix("s3://").and_then(|s| s.split_once('/'))
         else {
             return Err(ReadError::unsupported(
@@ -145,9 +153,28 @@ impl S3ReadRoot {
         Ok(Self {
             interrupt: None,
             request_meter: None,
-            bucket: bucket.to_owned(),
-            prefix: format!("{prefix}/"),
+            backend: ReadBackend::S3 {
+                bucket: bucket.to_owned(),
+                prefix: format!("{prefix}/"),
+            },
             uri,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local(uri: String, directory: std::fs::File) -> Result<Self, ReadError> {
+        if !uri.strip_prefix("file:///").is_some_and(valid_path)
+            || !directory.metadata().is_ok_and(|m| m.is_dir())
+        {
+            return Err(ReadError::unsupported(
+                "expected a canonical file URI and an enrolled directory handle",
+            ));
+        }
+        Ok(Self {
+            uri,
+            backend: ReadBackend::Directory(Arc::new(directory)),
+            interrupt: None,
+            request_meter: None,
         })
     }
 
@@ -176,10 +203,16 @@ impl S3ReadRoot {
     }
 
     pub(crate) fn object_location(&self, uri: &str) -> Result<Location, StorageError> {
-        Ok(Location::S3 {
-            bucket: self.bucket.clone(),
-            key: format!("{}{}", self.prefix, self.relative_path(uri)?),
-        })
+        match &self.backend {
+            ReadBackend::S3 { bucket, prefix } => Ok(Location::S3 {
+                bucket: bucket.clone(),
+                key: format!("{}{}", prefix, self.relative_path(uri)?),
+            }),
+            #[cfg(target_os = "linux")]
+            ReadBackend::Directory(_) => Err(StorageError::Config(
+                "S3 transport requires an enrolled S3 root".into(),
+            )),
+        }
     }
 
     /// One handle for reading the objects under this root (spec 23 §4): a
@@ -204,26 +237,29 @@ impl S3ReadRoot {
         s3: &S3Options,
         shared: Option<&StorageIo>,
     ) -> Result<(StorageIo, String), StorageError> {
-        let location = self.object_location(uri)?;
-        let Location::S3 { key, .. } = &location else {
-            unreachable!("validated S3 root");
-        };
+        let relative = self.relative_path(uri)?;
         if let Some(interrupt) = &self.interrupt {
             interrupt.check()?;
         }
-        let io = match shared {
-            Some(handle) => handle.clone(),
-            None => match &self.request_meter {
-                Some(meter) => StorageIo::open_bound_s3_metered(&location, s3, meter)?,
-                None => StorageIo::open_bound_s3(&location, s3)?,
-            },
+        let (io, key) = match &self.backend {
+            ReadBackend::S3 { prefix, .. } => {
+                let io = match shared {
+                    Some(handle) => handle.clone(),
+                    None => self.open_handle(uri, s3)?,
+                };
+                (io, format!("{prefix}{relative}"))
+            }
+            #[cfg(target_os = "linux")]
+            ReadBackend::Directory(directory) => {
+                crate::storage::local_file::open(directory, relative)?
+            }
         };
         let io = match &self.interrupt {
             Some(ReadInterrupt::Token(token)) => io.with_cancellation(token.clone()),
             Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
             None => io,
         };
-        Ok((io, key.clone()))
+        Ok((io, key))
     }
 }
 
@@ -254,7 +290,7 @@ pub(crate) fn checked_endpoint(value: &str, storage: bool) -> Result<String, Rea
 
 #[derive(Clone)]
 pub(crate) struct ReadBinding {
-    root: S3ReadRoot,
+    root: ScopedReadRoot,
     table_uuid: uuid::Uuid,
     catalog_prefix: String,
     region: String,
@@ -265,7 +301,7 @@ pub(crate) struct ReadBinding {
 /// Selection can inspect metadata before consuming the observation to plan an
 /// exact scan. Raw metadata alone cannot open a scoped reader.
 pub(crate) struct BoundReadObservation {
-    root: S3ReadRoot,
+    root: ScopedReadRoot,
     metadata: TableMetadata,
     s3: S3Options,
 }
@@ -275,7 +311,7 @@ pub(crate) struct BoundSnapshotPlan {
     plan: ScanPlan,
     s3: S3Options,
     schema: Schema,
-    root: S3ReadRoot,
+    root: ScopedReadRoot,
     /// What the scan's remaining objects open under: the scan's one handle
     /// when the statement shares (spec 23 §4), else a handle per object.
     authority: crate::reuse::authority::ReadAuthority,
@@ -616,6 +652,41 @@ impl BoundReadObservation {
         Ok(plan?)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_local(
+        mut root: ScopedReadRoot,
+        uri: &str,
+        uuid: uuid::Uuid,
+        digest: &str,
+        token: &ReadCancellation,
+    ) -> Result<Self, ReadError> {
+        use crate::catalog::publication::{hex_digest, sha256};
+        let s3 = S3Options::default();
+        root.interrupt = Some(ReadInterrupt::Token(token.clone()));
+        let (io, key) = root.open(uri, &s3)?;
+        let bytes = io.get_bytes_bounded_with_errors(
+            &key,
+            SCOPED_METADATA_BYTES as u64,
+            SCOPED_METADATA_DEADLINE,
+            BoundedReadErrors::Provider,
+        )?;
+        if hex_digest(sha256(&bytes)) != digest {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadChangedBinding,
+                "stored metadata digest differs".into(),
+            ));
+        }
+        let bytes = crate::storage::expand_metadata_bounded(bytes, SCOPED_METADATA_BYTES)?;
+        let metadata = parse_published_metadata(&bytes)?;
+        if metadata.table_uuid != uuid || metadata.location != root.uri() {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadChangedBinding,
+                "static table UUID or published root differs".into(),
+            ));
+        }
+        Ok(Self { root, metadata, s3 })
+    }
+
     pub(crate) fn metadata(&self) -> &TableMetadata {
         &self.metadata
     }
@@ -632,7 +703,7 @@ impl BoundReadObservation {
         self,
         snapshot_id: i64,
         schema_id: i32,
-        manifest_sha256: &str,
+        manifest_sha256: Option<&str>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         check_main_lineage(self.metadata(), snapshot_id)?;
         self.plan_checked(snapshot_id, None, Some((schema_id, manifest_sha256)))
@@ -642,7 +713,7 @@ impl BoundReadObservation {
         self,
         snapshot_id: i64,
         predicate: Option<&ScanPredicate>,
-        recorded: Option<(i32, &str)>,
+        recorded: Option<(i32, Option<&str>)>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         let md = self.metadata();
         let mut matches = md
@@ -686,7 +757,9 @@ impl BoundReadObservation {
         // scan opens one handle for its first object and reads every other
         // object through a clone of it. The observation that admitted it
         // read the metadata through a handle of its own and is not part of it.
-        let authority = if crate::reuse::scope::scan_shares() {
+        let authority = if matches!(self.root.backend, ReadBackend::S3 { .. })
+            && crate::reuse::scope::scan_shares()
+        {
             crate::reuse::authority::ReadAuthority::Scan {
                 handle: self.root.open_handle(&snapshot.manifest_list, &self.s3)?,
             }
@@ -702,7 +775,7 @@ impl BoundReadObservation {
                 predicate,
                 Some(crate::scan::SnapshotScope {
                     root: &self.root,
-                    manifest_sha256: recorded.map(|(_, hash)| hash),
+                    manifest_sha256: recorded.and_then(|(_, hash)| hash),
                 }),
                 &authority,
             ),
@@ -762,7 +835,7 @@ impl ReadBinding {
             ));
         }
         Ok(Self {
-            root: S3ReadRoot::parse(root)?,
+            root: ScopedReadRoot::parse_s3(root)?,
             table_uuid: uuid,
             catalog_prefix,
             region,
@@ -1169,7 +1242,7 @@ mod tests {
             }))
             .unwrap();
             let observation = BoundReadObservation {
-                root: S3ReadRoot::parse(ROOT.into()).unwrap(),
+                root: ScopedReadRoot::parse_s3(ROOT.into()).unwrap(),
                 metadata,
                 s3: S3Options::default(),
             };
@@ -1378,7 +1451,7 @@ mod tests {
         }))
         .unwrap();
         let observation = BoundReadObservation {
-            root: S3ReadRoot::parse(ROOT.into()).unwrap(),
+            root: ScopedReadRoot::parse_s3(ROOT.into()).unwrap(),
             metadata,
             s3: S3Options::default(),
         };
@@ -1409,7 +1482,7 @@ mod tests {
             }))
             .unwrap();
             let observation = BoundReadObservation {
-                root: S3ReadRoot::parse(ROOT.into()).unwrap(),
+                root: ScopedReadRoot::parse_s3(ROOT.into()).unwrap(),
                 metadata,
                 s3: S3Options::default(),
             };
@@ -1422,7 +1495,7 @@ mod tests {
 
     #[test]
     fn bound_storage_paths_have_one_canonical_identity() {
-        let root = S3ReadRoot::parse("s3://bucket/catalog/orders".to_owned()).unwrap();
+        let root = ScopedReadRoot::parse_s3("s3://bucket/catalog/orders".to_owned()).unwrap();
         assert_eq!(
             root.relative_path("s3://bucket/catalog/orders/metadata/abc.avro")
                 .unwrap(),
@@ -1446,7 +1519,7 @@ mod tests {
 
     #[test]
     fn scoped_reads_preserve_literal_partition_directories() {
-        let root = S3ReadRoot::parse("s3://bucket/warehouse/events".into()).unwrap();
+        let root = ScopedReadRoot::parse_s3("s3://bucket/warehouse/events".into()).unwrap();
         for relative in [
             "data/grp=20/file.parquet",
             "data/year=2026/month=12/file.parquet",
@@ -1461,7 +1534,7 @@ mod tests {
             assert_eq!(key, format!("warehouse/events/{relative}"));
         }
         assert!(!valid_path("warehouse/grp=20"));
-        assert!(S3ReadRoot::parse("s3://bucket/warehouse/grp=20".into()).is_err());
+        assert!(ScopedReadRoot::parse_s3("s3://bucket/warehouse/grp=20".into()).is_err());
         for relative in [
             "data/grp=20/",
             "data/grp=20//file.parquet",
@@ -1492,7 +1565,7 @@ mod tests {
         let manifest = format!("{ROOT}/metadata/manifest.avro");
 
         let before = crate::storage::test_remote_opens();
-        let mut root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let mut root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
         let handle = root.open_handle(&list, &s3).unwrap();
         assert!(handle.read_interrupt().is_none());
         let (list_io, list_key) = root.open_through(&list, &s3, Some(&handle)).unwrap();
@@ -1576,7 +1649,7 @@ mod tests {
             path_style: true,
         };
         let manifest = format!("{ROOT}/metadata/manifest.avro");
-        let mut root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let mut root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
         let authority = ReadAuthority::Scan {
             handle: root.open_handle(&manifest, &s3).unwrap(),
         };
@@ -1601,5 +1674,43 @@ mod tests {
             0,
             "a refused open opens nothing"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod local_attach_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn directory_grant_pins_root_and_regular_files_across_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let enrolled = temp.path().join("orders");
+        fs::create_dir(&enrolled).unwrap();
+        fs::write(enrolled.join("part"), b"original").unwrap();
+        let uri = "file:///warehouse/orders";
+        let root = ScopedReadRoot::local(uri.into(), fs::File::open(&enrolled).unwrap()).unwrap();
+        fs::rename(&enrolled, temp.path().join("retained")).unwrap();
+        fs::create_dir(&enrolled).unwrap();
+        fs::write(enrolled.join("part"), b"replacement").unwrap();
+        let opts = S3Options::default();
+        let (io, key) = root.open(&format!("{uri}/part"), &opts).unwrap();
+        let retained = temp.path().join("retained/part");
+        fs::remove_file(&retained).unwrap();
+        symlink(enrolled.join("part"), &retained).unwrap();
+        assert_eq!(io.get_range(&key, 0, 8).unwrap(), b"original");
+        symlink(&enrolled, temp.path().join("retained/link")).unwrap();
+        for object in [
+            format!("{uri}/part"),
+            format!("{uri}/link/part"),
+            format!("{uri}/../orders/part"),
+            format!("{uri}-other/part"),
+            "s3://warehouse/orders/part".into(),
+        ] {
+            assert!(
+                matches!(root.open(&object, &opts), Err(StorageError::ReadDenied(_))),
+                "{object}"
+            );
+        }
     }
 }

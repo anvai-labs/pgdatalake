@@ -1,6 +1,6 @@
 //! How a planned read opens the objects it reads (spec 23 §4).
 
-use crate::read_binding::S3ReadRoot;
+use crate::read_binding::ScopedReadRoot;
 use crate::scan::{open_read_object, open_read_object_through};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 
@@ -25,7 +25,7 @@ impl ReadAuthority {
         &self,
         uri: &str,
         s3: Option<&S3Options>,
-        root: Option<&S3ReadRoot>,
+        root: Option<&ScopedReadRoot>,
     ) -> Result<(StorageIo, String), StorageError> {
         match self {
             Self::PerOpen => open_read_object(uri, s3, root),
