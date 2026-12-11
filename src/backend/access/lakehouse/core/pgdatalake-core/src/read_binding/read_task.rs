@@ -4,8 +4,8 @@ use super::{BoundSnapshotPlan, ReadError, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
-    AbsentFields, GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth,
-    SchemaColumn, ScopedFieldMode, ScopedFields,
+    Absence, AbsentFields, CellValue, GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows,
+    ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
@@ -441,14 +441,21 @@ impl PreparedReadPlan {
                 .fields
                 .iter()
                 .map(|field| {
-                    // what a file that lacks the column reads for it: NULL
-                    // of the reader's type when the schema lets it be NULL
-                    // (optional, no initial default, a type the reader has),
-                    // else nothing — a refusal
-                    let absent = if field.required || field.initial_default.is_some() {
+                    // what a file that lacks the column reads for it: NULL of
+                    // the reader's type when the schema lets it be NULL
+                    // (optional, a type the reader has), the schema's
+                    // initial default when it has one this reader can
+                    // carry, else nothing — a refusal
+                    let absent = if field.required {
                         None
+                    } else if let Some(default) = &field.initial_default {
+                        materialize_default(&field.r#type, default)
+                            .zip(crate::writer::arrow_type(&field.r#type).ok())
+                            .map(|(value, ty)| Absence::Default(ty, value))
                     } else {
-                        crate::writer::arrow_type(&field.r#type).ok()
+                        crate::writer::arrow_type(&field.r#type)
+                            .ok()
+                            .map(Absence::Null)
                     };
                     (
                         field.name.clone(),
@@ -486,6 +493,37 @@ impl PreparedReadPlan {
                 )?)
             }
         }
+    }
+}
+
+/// The value an Iceberg `initial-default` names for a field of type `ty`
+/// (spec 05 §4): the value of the rows in files written before the field
+/// was added. The metadata carries a JSON value -- a number or a string
+/// for the numeric types, as the writers spell either. `None` for a type
+/// this reader does not carry a default for (date, time, timestamp,
+/// decimal, binary, uuid): such a column a file lacks stays the
+/// schema-drift error.
+fn materialize_default(
+    ty: &crate::catalog::metadata::IcebergType,
+    json: &serde_json::Value,
+) -> Option<CellValue> {
+    use crate::catalog::metadata::IcebergType as IT;
+    let number = || match json {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    };
+    match ty {
+        IT::Boolean => json.as_bool().map(CellValue::Bool),
+        IT::Int | IT::Long => match json {
+            serde_json::Value::Number(n) => n.as_i64(),
+            serde_json::Value::String(s) => s.parse::<i64>().ok(),
+            _ => None,
+        }
+        .map(CellValue::Int64),
+        IT::Float | IT::Double => number().filter(|f| f.is_finite()).map(CellValue::Float64),
+        IT::String => json.as_str().map(|s| CellValue::Str(s.to_owned())),
+        _ => None,
     }
 }
 
@@ -617,6 +655,68 @@ mod v3_position_tests {
             absent,
         });
         prepared
+    }
+
+    /// Spec 05 §4: an Iceberg `initial-default` becomes the value the rows
+    /// of files written before the field read, for every type the reader
+    /// carries a default for and in either spelling the writers use; a
+    /// type it does not, or a value that is not of the field's type, is
+    /// no default — the column stays the schema-drift error.
+    #[test]
+    fn an_initial_default_becomes_the_value_of_the_rows_that_predate_it() {
+        use crate::catalog::metadata::IcebergType as IT;
+        use serde_json::json;
+        for (ty, spellings, expected) in [
+            (IT::Boolean, vec![json!(true)], CellValue::Bool(true)),
+            (IT::Int, vec![json!(7), json!("7")], CellValue::Int64(7)),
+            (IT::Long, vec![json!(-9), json!("-9")], CellValue::Int64(-9)),
+            (
+                IT::Float,
+                vec![json!(0.5), json!("0.5")],
+                CellValue::Float64(0.5),
+            ),
+            (
+                IT::Double,
+                vec![json!(2.25), json!("2.25")],
+                CellValue::Float64(2.25),
+            ),
+            (
+                IT::String,
+                vec![json!("none")],
+                CellValue::Str("none".into()),
+            ),
+        ] {
+            for spelling in spellings {
+                assert_eq!(
+                    materialize_default(&ty, &spelling),
+                    Some(expected.clone()),
+                    "{ty:?} as {spelling}"
+                );
+            }
+        }
+        // not carried: temporal and exact types, a value of another type, a
+        // non-finite float
+        for (ty, spelling) in [
+            (IT::Date, json!(19700)),
+            (IT::Timestamp, json!("2024-01-01T00:00:00")),
+            (
+                IT::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!(1.5),
+            ),
+            (IT::String, json!(7)),
+            (IT::Long, json!("seven")),
+            (IT::Double, json!("NaN")),
+            (IT::Boolean, json!("true")),
+        ] {
+            assert_eq!(
+                materialize_default(&ty, &spelling),
+                None,
+                "{ty:?} as {spelling}"
+            );
+        }
     }
 
     /// Module 06b: the absent fields the admission named survive the export

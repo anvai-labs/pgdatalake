@@ -108,9 +108,10 @@ so casts and operator classes behave. This is additive Postgres-level machinery
 
 Allowed and transparent (both table kinds):
 - Add optional column (any position — Iceberg field-IDs make positions moot).
-- Add column with initial default (Iceberg v2 initial-default semantics) —
-  *not read yet: a scan projecting a defaulted column that a file lacks still
-  fails (2026-12-09, see below).*
+- Add column with initial default — a format-version-3 feature (the catalog
+  refuses a non-null default on a version-2 table) — read as the default from
+  the files written before the column (2026-12-11, see below), on the
+  unscoped path.
 - Widen int→long, float→double, decimal P widening.
 - Reorder columns.
 - Drop column (becomes hidden; data retained in old files).
@@ -161,9 +162,19 @@ well; a field only a LATER
 schema has was added after that snapshot and does not concern it. A
 snapshot whose schema dropped a field (a delete keyed on it could not be
 resolved), and a field whose type or requiredness differs between two
-schemas, are still refused before any file opens (module 06b), and
-materializing initial defaults stays open on both paths — a defaulted
-column a file lacks still fails the scan. Pins:
+schemas, are still refused before any file opens (module 06b).
+
+**Materializing initial defaults (2026-12-11).** The unscoped path reads a
+column the table's schema added with an `initial-default` as that default,
+never NULL, from a file written before the column — for boolean, int,
+long, float, double and string defaults, in either spelling the writers
+use (a JSON number or a string for the numeric types). An equality delete
+keyed on the column meets the default in every row of such a file, as it
+meets a stored value. A default of a type this reader does not carry (date,
+time, timestamp, decimal, binary, uuid), or a value not of the field's
+type, is no default: the column a file lacks stays the schema-drift error.
+The bound path still refuses a defaulted addition at admission (spec 14,
+row 8). Pins:
 `cargo test --lib` (`optional_column_added_after_a_file_reads_null`,
 `absent_column_without_proof_stays_an_error`,
 `a_dropped_columns_name_does_not_stand_for_the_new_column`,
@@ -171,6 +182,11 @@ column a file lacks still fails the scan. Pins:
 `predicate_on_an_absent_optional_column_keeps_rows`,
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
 `a_name_the_schema_does_not_carry_is_served_by_name`; on the bound path
+`a_defaulted_column_added_after_a_file_reads_the_default`,
+`an_initial_default_becomes_the_value_of_the_rows_that_predate_it`, the CI
+fixture [`initial-default-read-check.py`](../../src/test/lakehouse/fixtures/initial-default-read-check.py)
+(Trino writes a version-3 table, the REST API adds the defaulted column; the
+unscoped foreign table reads Trino's rows and counts); on the bound path
 `bound_reads_admit_a_table_that_added_optional_fields`,
 `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
 the scoped-read fixture's `historical-schema-add-column` case in
