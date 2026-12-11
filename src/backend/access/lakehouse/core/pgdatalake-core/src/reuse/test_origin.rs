@@ -281,7 +281,7 @@ impl Origin {
         self.revoked.store(revoked, Ordering::SeqCst);
     }
 
-    fn client_in(
+    pub(crate) fn client_in(
         &self,
         warehouse: &str,
         access_key: &str,

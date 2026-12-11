@@ -812,6 +812,56 @@ impl CatalogClient {
         ))
     }
 
+    /// The table's load-table answer with the storage options its config
+    /// merged: the two catalog requests every walk pays.
+    fn load(
+        &self,
+        namespace: &[&str],
+        table: &str,
+    ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
+    {
+        let config = match self
+            .statement_key
+            .and_then(|catalog| scope::config(&catalog))
+        {
+            Some(config) => config,
+            None => self
+                .rest
+                .fetch_config(Some(&self.warehouse))
+                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
+        };
+        if let Some(catalog) = self.statement_key {
+            scope::remember_config(catalog, config.clone(), self.rest.clone());
+        }
+        let lt = self
+            .rest
+            .load_table(namespace, table)
+            .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+        let s3 = self.s3_client.merged(&config);
+        Ok((lt, s3))
+    }
+
+    /// The table as this statement observed it, from a walk already loaded:
+    /// metadata.json read at the pointer, as `fetch_metadata` reads it.
+    fn observe_loaded(
+        lt: &crate::catalog::types::LoadTableResult,
+        s3: &S3Options,
+        key: Option<[u8; 32]>,
+    ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
+        let (io, location, authority) = scope::storage_handle(&lt.metadata_location, s3)?;
+        // metadata.json, the pointer's target (spec 23 §6): with the setting
+        // off a GET on every read, as `fetch_metadata` reads it; with
+        // `lakehouse.reuse_metadata = validate` the provider is asked, for
+        // one byte, before bytes an earlier statement stored are served.
+        let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
+        let md = crate::storage::parse_metadata(bytes)?;
+        let observation = Arc::new(scope::TableObservation::new(md, s3.clone(), authority));
+        if let Some(key) = key {
+            scope::remember_observation(key, Arc::clone(&observation));
+        }
+        Ok(observation)
+    }
+
     /// The table as this statement observed it: from the scope when an
     /// earlier scan left it there, else from a walk that leaves it there.
     fn observe(
@@ -840,42 +890,50 @@ impl CatalogClient {
         if let Some(observation) = key.as_ref().and_then(scope::observation) {
             return Ok(observation);
         }
+        let (lt, s3) = self.load(namespace, table)?;
+        Self::observe_loaded(&lt, &s3, key)
+    }
 
-        let config = match self
-            .statement_key
-            .and_then(|catalog| scope::config(&catalog))
-        {
-            Some(config) => config,
-            None => self
-                .rest
-                .fetch_config(Some(&self.warehouse))
-                .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?,
-        };
-        if let Some(catalog) = self.statement_key {
-            scope::remember_config(catalog, config.clone(), self.rest.clone());
+    /// The table's planner statistics for the snapshot `selector` names
+    /// (module 06d). The second element says whether they came from the
+    /// memo, which costs the two catalog requests and nothing else: the
+    /// memo serves only while the catalog answers the pointer they were
+    /// composed at, and names the same table wherever its answer names one.
+    /// Otherwise a walk reads metadata and the manifests, composes the
+    /// statistics, and remembers them under `key`.
+    ///
+    /// An inventory the reader cannot admit is refused as unsupported, and
+    /// nothing is remembered for it: the scan's own rule (`ScanPlan::
+    /// validate_task_readers`) applies before a manifest-only count may be
+    /// consumed (module 02f).
+    pub(crate) fn stats_head(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        selector: Option<&crate::catalog::metadata::SnapshotSelector>,
+        key: [u8; 32],
+    ) -> Result<(crate::stats_head::TableStats, bool), crate::read_binding::ReadError> {
+        // Outside the executor this scope ends with the call.
+        let _scope = scope::implicit();
+        let (lt, s3) = self.load(namespace, table)?;
+        // A catalog that carries the metadata in its answer names the table
+        // here; one that does not leaves the pointer to decide.
+        let table_uuid = lt.metadata.as_ref().map(|m| m.table_uuid);
+        if let Some(stats) = crate::stats_head::lookup(&key, &lt.metadata_location, table_uuid) {
+            return Ok((stats, true));
         }
-        let lt = self
-            .rest
-            .load_table(namespace, table)
-            .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
-
-        // v3 conformance (doc 14): the V0 loud gate is LIFTED (slice V1) —
-        // deletion vectors are decoded and applied (puffin.rs), so v3
-        // tables read correctly. Row lineage / schema defaults remain
-        // deferred-but-inert (they affect writers, not read correctness).
-        let s3 = self.s3_client.merged(&config);
-        let (io, location, authority) = scope::storage_handle(&lt.metadata_location, &s3)?;
-        // metadata.json, the pointer's target (spec 23 §6): with the setting
-        // off a GET on every read, as `fetch_metadata` reads it; with
-        // `lakehouse.reuse_metadata = validate` the provider is asked, for
-        // one byte, before bytes an earlier statement stored are served.
-        let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
-        let md = crate::storage::parse_metadata(bytes)?;
-        let observation = Arc::new(scope::TableObservation::new(md, s3, authority));
-        if let Some(key) = key {
-            scope::remember_observation(key, Arc::clone(&observation));
-        }
-        Ok(observation)
+        let observation = Self::observe_loaded(&lt, &s3, None)?;
+        let plan = observation.plan(selector, None)?;
+        plan.validate_task_readers(false)?;
+        let schema = observation.schema()?;
+        let stats = crate::stats_head::compose(
+            &plan,
+            &schema,
+            lt.metadata_location.clone(),
+            observation.table_uuid(),
+        );
+        crate::stats_head::remember(&key, stats.clone());
+        Ok((stats, false))
     }
 }
 

@@ -414,6 +414,15 @@ def exercise(db, parent, child, prefix, route, enrolled):
             object_requests.clear()
             sql(db, "SELECT id FROM no_pin", error="0A000")
             assert not catalog_requests and not object_requests
+
+            # Planning never contacts the origin of a scoped attachment, under
+            # dynamic statistics either (module 06d): the plan is made on the
+            # recorded estimates, and no catalog or object request is made.
+            catalog_requests.clear()
+            object_requests.clear()
+            sql(db, "SET lakehouse.stats_source = 'dynamic'; EXPLAIN SELECT id FROM child_rows")
+            assert not catalog_requests, catalog_requests
+            assert not object_requests, object_requests
             sql(db, "SELECT id FROM absent_pin", error="22023")
             assert catalog_requests == [("GET", route)], catalog_requests
             assert object_requests == [("GET", metadata_path)], object_requests

@@ -1,8 +1,10 @@
 use super::*;
 use crate::read_task_tests::with_retained_locator_plan;
 use crate::reuse::authority::ReadAuthority;
+use crate::reuse::test_origin::{table_objects, Origin, DEFAULT_KEY, DEFAULT_WAREHOUSE, METADATA};
 use crate::stat_bounds::{PgDatalakeStatType, StatVal};
 use crate::storage::S3Options;
+use std::ffi::{CStr, CString};
 use std::ptr;
 
 /// `pg_datalake_scan_column_stats_v2` and `pg_datalake_scan_rows` report the
@@ -171,4 +173,160 @@ fn stat_val_abi_carries_exact_values_and_float_bits() {
         (double.kind, double.lo, double.hi),
         (3, (-2.25f64).to_bits(), 0)
     );
+}
+
+/// The statistics head through its C boundary, against the mock origin: a
+/// miss reads objects and is remembered; a hit costs two catalog requests;
+/// every accessor tolerates NULL; a malformed selector is a typed refusal
+/// that sets the error buffer and writes no handle.
+#[test]
+fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
+    /// The C strings of one call; they only need to outlive it.
+    struct Args {
+        endpoint: CString,
+        warehouse: CString,
+        token: CString,
+        ns: CString,
+        table: CString,
+        s3: CString,
+        key: CString,
+        secret: CString,
+    }
+    impl Args {
+        fn new(origin: &Origin) -> Self {
+            let c = |s: &str| CString::new(s).unwrap();
+            Self {
+                endpoint: c(&origin.endpoint),
+                warehouse: c(DEFAULT_WAREHOUSE),
+                token: c(""),
+                ns: c("analytics"),
+                table: c("events"),
+                s3: c(&origin.endpoint),
+                key: c(DEFAULT_KEY),
+                secret: c("secret"),
+            }
+        }
+
+        fn open(
+            &self,
+            status: &mut PgDatalakeReadStatus,
+            err: &mut [std::ffi::c_char],
+            selector: Option<&CString>,
+        ) -> *mut PgDatalakeStatsHead {
+            unsafe {
+                pg_datalake_stats_head_new(
+                    self.endpoint.as_ptr(),
+                    self.warehouse.as_ptr(),
+                    self.token.as_ptr(),
+                    self.ns.as_ptr(),
+                    self.table.as_ptr(),
+                    self.s3.as_ptr(),
+                    self.key.as_ptr(),
+                    self.secret.as_ptr(),
+                    selector.map_or(ptr::null(), |s| s.as_ptr()),
+                    &raw mut *status,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            }
+        }
+    }
+
+    let _serial = crate::stats_head::test_serial();
+    crate::storage::test_allow_local_stores();
+    crate::stats_head::clear();
+    assert_eq!(crate::stats_head::len(), 0);
+    let origin = Origin::start(table_objects(), METADATA);
+    let args = Args::new(&origin);
+    let mut status = PgDatalakeReadStatus::ReadOk;
+    let mut err = [0 as std::ffi::c_char; 256];
+
+    let mark = origin.mark();
+    let head = args.open(&mut status, &mut err, None);
+    assert!(!head.is_null());
+    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+    assert!(!unsafe { pg_datalake_stats_head_hit(head) });
+    assert_eq!(unsafe { pg_datalake_stats_head_rows(head) }, 3);
+    assert_eq!(unsafe { pg_datalake_stats_head_snapshot(head) }, 42);
+    assert_eq!(unsafe { pg_datalake_stats_head_field_count(head) }, 1);
+    assert_eq!(
+        unsafe { CStr::from_ptr(pg_datalake_stats_head_field_name(head, 0)) }.to_bytes(),
+        b"id"
+    );
+    assert!(unsafe { pg_datalake_stats_head_field_name(head, 1) }.is_null());
+    assert_eq!(
+        unsafe { CStr::from_ptr(pg_datalake_stats_head_location(head)) }.to_bytes(),
+        METADATA.as_bytes()
+    );
+    let mut out = PgDatalakeColumnStats::default();
+    assert!(unsafe { pg_datalake_stats_head_column_stats(head, 0, &raw mut out) });
+    assert_eq!(
+        (out.field_id, out.type_code, out.record_count, out.files),
+        (1, 2, 3, 1)
+    );
+    assert!(!unsafe { pg_datalake_stats_head_column_stats(head, 1, &raw mut out) });
+    assert_eq!(
+        (out.field_id, out.record_count),
+        (1, 3),
+        "a refusal writes nothing"
+    );
+    assert!(!unsafe { pg_datalake_stats_head_column_stats(head, 0, ptr::null_mut()) });
+    assert!(
+        origin
+            .since(mark)
+            .iter()
+            .any(|served| served.path.contains("/metadata/")),
+        "a miss reads objects"
+    );
+    unsafe { pg_datalake_stats_head_free(head) };
+    assert_eq!(crate::stats_head::len(), 1);
+
+    let mark = origin.mark();
+    let head = args.open(&mut status, &mut err, None);
+    assert!(unsafe { pg_datalake_stats_head_hit(head) });
+    assert_eq!(unsafe { pg_datalake_stats_head_snapshot(head) }, 42);
+    let served = origin.since(mark);
+    assert_eq!(
+        served.len(),
+        2,
+        "configuration and load-table only: {served:?}"
+    );
+    unsafe { pg_datalake_stats_head_free(head) };
+
+    // NULL is refused everywhere without a soundness problem.
+    assert!(!unsafe { pg_datalake_stats_head_hit(ptr::null()) });
+    assert_eq!(unsafe { pg_datalake_stats_head_rows(ptr::null()) }, 0);
+    assert_eq!(unsafe { pg_datalake_stats_head_snapshot(ptr::null()) }, 0);
+    assert_eq!(
+        unsafe { pg_datalake_stats_head_field_count(ptr::null()) },
+        0
+    );
+    assert!(unsafe { pg_datalake_stats_head_field_name(ptr::null(), 0) }.is_null());
+    assert!(unsafe { pg_datalake_stats_head_location(ptr::null()) }.is_null());
+    assert!(!unsafe { pg_datalake_stats_head_column_stats(ptr::null(), 0, &raw mut out) });
+    unsafe { pg_datalake_stats_head_free(ptr::null_mut()) };
+
+    // A selector that is not JSON: a typed refusal, a message, no handle.
+    err[0] = 0;
+    let head = args.open(
+        &mut status,
+        &mut err,
+        Some(&CString::new("not json").unwrap()),
+    );
+    assert!(head.is_null());
+    assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
+    assert!(err[0] != 0, "the error buffer names the refusal");
+    assert_eq!(crate::stats_head::len(), 1, "a refusal remembers nothing");
+
+    // The capacity control: zero keeps nothing; the default is restored.
+    pg_datalake_stats_memo_capacity(0);
+    assert_eq!(crate::stats_head::len(), 0);
+    let head = args.open(&mut status, &mut err, None);
+    assert!(
+        !unsafe { pg_datalake_stats_head_hit(head) },
+        "nothing is kept to hit"
+    );
+    unsafe { pg_datalake_stats_head_free(head) };
+    assert_eq!(crate::stats_head::len(), 0);
+    pg_datalake_stats_memo_capacity(crate::stats_head::DEFAULT_CAPACITY as u32);
 }

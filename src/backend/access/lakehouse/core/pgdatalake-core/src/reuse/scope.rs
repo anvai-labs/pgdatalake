@@ -12,6 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::catalog::metadata::{Schema, SnapshotSelector, TableMetadata};
 use crate::catalog::rest::RestCatalog;
@@ -113,6 +114,11 @@ impl TableObservation {
 
     pub(crate) fn authority(&self) -> &ReadAuthority {
         &self.authority
+    }
+
+    /// The table the observed metadata names.
+    pub(crate) fn table_uuid(&self) -> Uuid {
+        self.metadata.table_uuid
     }
 }
 

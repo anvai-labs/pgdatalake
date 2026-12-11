@@ -401,8 +401,63 @@ def main():
                     "recorded": scan_rows(name, RECORDED, "SELECT id FROM skew WHERE v >= 500"),
                     "dynamic": scan_rows(name, DYNAMIC, "SELECT id FROM skew WHERE v >= 500")}
 
-                # A file added after ANALYZE: the metadata moves, the recording does not.
-                trino(f"INSERT INTO {wide} " + WIDE_ROWS.format(part=FILES, off=FILES * ROWS_PER_FILE))
+                # The backend's memo (module 06d). A plan's first look at a table
+                # reads metadata and the manifests; while the catalog answers the
+                # same pointer, the next plan costs the two catalog requests and
+                # reads nothing. One backend throughout: the memo is the backend's.
+                with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
+                    run(DYNAMIC)
+
+                    def ledger(plan_sql, expected, note):
+                        before = (len(catalog_requests), len(object_requests))
+                        run(plan_sql)
+                        got = (len(catalog_requests) - before[0],
+                               len(object_requests) - before[1])
+                        assert got == expected, (
+                            f"{note}: {got[0]} catalog and {got[1]} object "
+                            f"requests, expected {expected[0]} and {expected[1]}")
+
+                    one_table = "EXPLAIN SELECT p.k FROM pwide p"
+                    two_tables = one_table + " JOIN pdim ON pdim.item_sk = p.n"
+                    ledger(one_table, (2, 22), "a plan's first look reads the table")
+                    ledger(one_table, (2, 0), "the memo serves an unchanged pointer")
+                    ledger(two_tables, (4, 3), "two tables, one new to this backend")
+                    ledger(two_tables, (4, 0), "two tables served")
+                    receipt["memo_requests"] = {"first": [2, 22], "hit": [2, 0]}
+
+                    # The snapshot the table is at now, twenty files in.
+                    pinned = trino(f'SELECT snapshot_id FROM iceberg.{ns}."wide$history" '
+                                   'ORDER BY made_current_at DESC LIMIT 1').strip()
+
+                    # A commit moves the pointer: read again, then served.
+                    trino(f"INSERT INTO {wide} " + WIDE_ROWS.format(part=FILES, off=FILES * ROWS_PER_FILE))
+                    ledger(one_table, (2, 23), "a commit moves the pointer")
+                    ledger(one_table, (2, 0), "the memo serves the new pointer")
+                    receipt["memo_requests"].update(after_commit=[2, 23], hit_again=[2, 0])
+
+                    # A memo that keeps nothing: every plan reads.
+                    run("SET lakehouse.stats_memo_tables = 0")
+                    ledger(one_table, (2, 23), "a memo of zero tables keeps nothing")
+                    ledger(one_table, (2, 23), "and reads on every plan")
+                    run("SET lakehouse.stats_memo_tables = 64")
+
+                    # A pinned snapshot is its own entry: the table's snapshot_id
+                    # option selects that snapshot's statistics, the twenty files
+                    # it had, whatever the table is at now.
+                    run(f"CREATE FOREIGN TABLE pwide_at (k bigint, d date, n integer) "
+                        f"SERVER p OPTIONS (table '{ns}.wide', snapshot_id '{pinned}')")
+                    ledger("EXPLAIN SELECT k FROM pwide_at", (2, 22),
+                           "a pinned snapshot's first look reads its inventory")
+                    ledger("EXPLAIN SELECT k FROM pwide_at", (2, 0),
+                           "the memo serves the pinned snapshot too")
+                    text = "\n".join(run("EXPLAIN SELECT k FROM pwide_at"))
+                    match = re.search(r"Foreign Scan on \w+ [^\n]*rows=(\d+)", text)
+                    assert match, text
+                    assert int(match.group(1)) == ROWS, ("a pinned snapshot's rows", match.group(1), ROWS)
+                    receipt["memo_requests"].update(pinned=[2, 22], pinned_hit=[2, 0])
+                    receipt["pinned_rows"] = int(match.group(1))
+
+                # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
                 within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS + ROWS_PER_FILE, 0.001,
                        "rows after a commit")

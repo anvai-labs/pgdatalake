@@ -35,6 +35,7 @@ use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
 use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
+pub use crate::stats_head::PgDatalakeStatsHead;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -1064,7 +1065,7 @@ impl From<Option<crate::stat_bounds::StatVal>> for PgDatalakeStatVal {
 /// `files_with_bounds == files`, one that needs exact null fractions
 /// requires `files_with_null_counts == files`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PgDatalakeColumnStats {
     pub field_id: i64,
     pub type_code: i32,
@@ -1082,21 +1083,18 @@ pub struct PgDatalakeColumnStats {
     pub upper: PgDatalakeStatVal,
 }
 
-impl ScanSession {
-    /// Table-wide statistics of field `idx` (an index into the session's
-    /// field list). `None` when `idx` is out of range.
-    fn column_stats_v2(&self, idx: usize) -> Option<PgDatalakeColumnStats> {
-        let field = self.read.schema().fields.get(idx)?;
-        let stat = self
-            .column_stats
-            .get(&field.id)
-            .copied()
-            .unwrap_or_default();
+impl PgDatalakeColumnStats {
+    /// One field's table-wide statistics in the C representation: the
+    /// field's composed `ColumnStat`, its type's code and the record count
+    /// it stands for. A scan session and a statistics head both return
+    /// this.
+    pub(crate) fn from_stat(
+        field: &crate::catalog::metadata::Field,
+        stat: ColumnStat,
+        record_count: i64,
+    ) -> Self {
         let (type_code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);
-        let record_count = self.read.plan().tasks.iter().fold(0i64, |sum, t| {
-            sum.saturating_add(t.entry.data_file.record_count)
-        });
-        Some(PgDatalakeColumnStats {
+        Self {
             field_id: field.id,
             type_code: type_code as i32,
             precision,
@@ -1110,7 +1108,24 @@ impl ScanSession {
             files_with_bounds: stat.files_with_bounds,
             lower: stat.lower.into(),
             upper: stat.upper.into(),
-        })
+        }
+    }
+}
+
+impl ScanSession {
+    /// Table-wide statistics of field `idx` (an index into the session's
+    /// field list). `None` when `idx` is out of range.
+    fn column_stats_v2(&self, idx: usize) -> Option<PgDatalakeColumnStats> {
+        let field = self.read.schema().fields.get(idx)?;
+        let stat = self
+            .column_stats
+            .get(&field.id)
+            .copied()
+            .unwrap_or_default();
+        let record_count = self.read.plan().tasks.iter().fold(0i64, |sum, t| {
+            sum.saturating_add(t.entry.data_file.record_count)
+        });
+        Some(PgDatalakeColumnStats::from_stat(field, stat, record_count))
     }
 }
 
@@ -1169,6 +1184,200 @@ pub unsafe extern "C" fn pg_datalake_scan_snapshot_id(session: *mut ScanSession)
         Some(s) => s.read.plan().snapshot_id,
         None => 0,
     }
+}
+
+/// The planner statistics of one table at the snapshot `selector_json` names
+/// (`{"kind":"id","value":N}` as the scan open takes it; NULL or empty for
+/// the current snapshot), with the breadth of [`pg_datalake_scan_new`]'s
+/// arguments: catalog `endpoint`, `warehouse` and `token`; `namespace`
+/// levels joined by `.`; `table`; the storage endpoint and credentials.
+///
+/// The answer costs the catalog's configuration and load-table requests and
+/// nothing else while the catalog keeps answering the `metadata-location`
+/// the statistics were composed at (then `hit` is true): the statistics are
+/// kept per backend, keyed by digests of the credentials, the table and the
+/// selector ([`crate::stats_head`]). Otherwise metadata and the manifests
+/// are read once and the statistics are kept for the next plan.
+///
+/// NULL with `status_out` and `err_buf` set on a refusal, as a scan open
+/// reports one. Release with [`pg_datalake_stats_head_free`].
+///
+/// # Safety
+/// String arguments must be NULL or valid C strings; `status_out`, if not
+/// NULL, must be writable; `err_buf` must be NULL or valid for `err_len`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_new(
+    endpoint: *const c_char,
+    warehouse: *const c_char,
+    token: *const c_char,
+    namespace: *const c_char,
+    table: *const c_char,
+    s3_endpoint: *const c_char,
+    s3_access_key: *const c_char,
+    s3_secret_key: *const c_char,
+    selector_json: *const c_char,
+    status_out: *mut PgDatalakeReadStatus,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut PgDatalakeStatsHead {
+    let result = std::panic::catch_unwind(|| -> Result<PgDatalakeStatsHead, ReadError> {
+        let endpoint = unsafe { borrow_string(endpoint) };
+        let warehouse = unsafe { borrow_string(warehouse) };
+        let token = unsafe { borrow_string(token) };
+        let namespace = unsafe { borrow_string(namespace) };
+        let table = unsafe { borrow_string(table) };
+        let s3 = S3ClientOptions {
+            endpoint: Some(unsafe { borrow_string(s3_endpoint) }).filter(|s| !s.is_empty()),
+            region: None,
+            access_key_id: Some(unsafe { borrow_string(s3_access_key) }).filter(|s| !s.is_empty()),
+            secret_access_key: Some(unsafe { borrow_string(s3_secret_key) })
+                .filter(|s| !s.is_empty()),
+            path_style: true,
+        };
+        let sel_json = unsafe { borrow_string(selector_json) };
+        let selector = if sel_json.is_empty() {
+            None
+        } else {
+            let v: serde_json::Value = serde_json::from_str(&sel_json)
+                .map_err(|e| ReadError::unsupported(format!("snapshot selector JSON: {e}")))?;
+            Some(
+                serde_json::from_value::<crate::catalog::metadata::SnapshotSelector>(v)
+                    .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
+            )
+        };
+        let ns_levels: Vec<&str> = namespace.split('.').collect();
+        let key = crate::stats_head::key(
+            &endpoint, &warehouse, &token, &s3, &ns_levels, &table, &sel_json,
+        );
+        let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
+        let (stats, hit) = client.stats_head(&ns_levels, &table, selector.as_ref(), key)?;
+        Ok(PgDatalakeStatsHead::new(stats, hit))
+    });
+    let result = result.unwrap_or_else(|panic| {
+        let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = panic.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unexpected panic in pgdatalake-core".to_string()
+        };
+        Err(ReadError(
+            PgDatalakeReadStatus::ReadUnavailable,
+            format!("pgdatalake-core panic: {msg}"),
+        ))
+    });
+    unsafe { return_read_handle(result, status_out, err_buf, err_len) }
+}
+
+/// Release a statistics head. NULL is a no-op; the handle must not be used
+/// again.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_free(head: *mut PgDatalakeStatsHead) {
+    if !head.is_null() {
+        drop(unsafe { Box::from_raw(head) });
+    }
+}
+
+/// Did the head come from the memo, with no object read? False for NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_hit(head: *const PgDatalakeStatsHead) -> bool {
+    unsafe { head.as_ref() }.is_some_and(|h| h.hit)
+}
+
+/// The data files' record count; 0 for NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_rows(head: *const PgDatalakeStatsHead) -> i64 {
+    unsafe { head.as_ref() }.map_or(0, |h| h.stats().rows)
+}
+
+/// The snapshot the statistics describe; 0 for NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_snapshot(head: *const PgDatalakeStatsHead) -> i64 {
+    unsafe { head.as_ref() }.map_or(0, |h| h.stats().snapshot_id)
+}
+
+/// The catalog's `metadata-location` the statistics were composed at, valid
+/// while the head lives; NULL for NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_location(
+    head: *const PgDatalakeStatsHead,
+) -> *const c_char {
+    unsafe { head.as_ref() }.map_or(std::ptr::null(), |h| h.location().as_ptr())
+}
+
+/// Number of schema fields; 0 for NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_field_count(
+    head: *const PgDatalakeStatsHead,
+) -> u64 {
+    unsafe { head.as_ref() }.map_or(0, |h| h.stats().fields.len() as u64)
+}
+
+/// Name of schema field `idx`, valid while the head lives; NULL when out of
+/// range or head NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_field_name(
+    head: *const PgDatalakeStatsHead,
+    idx: u64,
+) -> *const c_char {
+    unsafe { head.as_ref() }
+        .and_then(|h| h.name(usize::try_from(idx).unwrap_or(usize::MAX)))
+        .map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
+}
+
+/// Write field `idx`'s metrics to `out`, the shape
+/// [`pg_datalake_scan_column_stats_v2`] writes. Returns false and writes
+/// nothing when the head is NULL, `idx` is out of range or `out` is NULL.
+///
+/// # Safety
+/// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`;
+/// `out` must be writable when this returns true.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_column_stats(
+    head: *const PgDatalakeStatsHead,
+    idx: u64,
+    out: *mut PgDatalakeColumnStats,
+) -> bool {
+    match unsafe { head.as_ref() } {
+        Some(h) if !out.is_null() => match usize::try_from(idx)
+            .ok()
+            .and_then(|i| h.stats().fields.get(i))
+        {
+            Some((_, stats)) => unsafe { out.write(*stats) },
+            None => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// How many tables' statistics this backend keeps (first in first out when
+/// full). Zero keeps nothing: every plan pays the full walk. Defaults to
+/// [`crate::stats_head::DEFAULT_CAPACITY`].
+#[no_mangle]
+pub extern "C" fn pg_datalake_stats_memo_capacity(capacity: u32) {
+    crate::stats_head::set_capacity(capacity as usize);
 }
 
 /// `record_count` of task `idx`; 0 when out of range or session NULL.
