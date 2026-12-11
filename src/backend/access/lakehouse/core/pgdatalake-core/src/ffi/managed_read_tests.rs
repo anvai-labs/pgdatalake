@@ -510,6 +510,18 @@ fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
                 unsafe { session.as_ref() }.unwrap().read.plan().snapshot_id,
                 ANCHOR
             );
+            for (descriptor, matches) in [
+                (cr#"[{"name":"id","type":"long"}]"#, true),
+                (cr#"[{"name":"id","type":"int"}]"#, false),
+                (cr#"[{"name":"other","type":"long"}]"#, false),
+                (c"[]", false),
+                (c"invalid", false),
+            ] {
+                assert_eq!(
+                    unsafe { pg_datalake_scan_matches_row_schema(session, descriptor.as_ptr()) },
+                    matches
+                );
+            }
             unsafe { pg_datalake_scan_free(session) };
         } else {
             assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);

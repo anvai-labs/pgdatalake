@@ -231,6 +231,6 @@ extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 extern bool lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 												 uint64 *tasks_out,
 												 uint64 *files_examined_out,
-												 uint64 *files_pruned_out);
+												 uint64 *files_pruned_out, int *projected_out);
 
 #endif							/* LAKEHOUSE_TABLEAM_H */

@@ -127,7 +127,8 @@ physical scan. LIMIT, repeated demand, a different metadata traversal, or a
 changed within-file predicate needs its own evidence. A candidate with a
 known set of retained groups can use the per-file shadow estimator when its
 physical leaves and group-local range boundaries are certified. A managed
-cut can transport more leaves than the SQL expression references. The next
+cut can transport more leaves than the SQL expression references when its
+[projection admission](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut) falls back. The next
 planner gate is to bind those physical facts locally before comparing paths.
 [Whole-file forecast](08f-shadow-estimates.md#whole-file-forecast-and-partial-demand) · [Manifest and row-group qualification](08f-shadow-estimates.md#manifest-traversal-and-within-file-coverage) · [Projected-range forecast](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)
 
