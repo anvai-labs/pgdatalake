@@ -227,3 +227,91 @@ the SF1 pin. Use the SF10 pin above for the second run.
 ```sh
 python3 src/test/lakehouse/fixtures/reader-coverage-geometry.py --scale sf1 --source-pin 6059338192992041751 --driver src/backend/access/lakehouse/core/target/release/examples/file_pass_forecast --output /tmp/coverage-sf1.json
 ```
+
+## Projected ranges after row-group pruning
+
+The per-file Rust estimator takes a parsed Parquet footer, physical leaf
+ordinals and a complete observation of successful range reads on the same
+immutable object. It reuses the decoder's chunk mapping. An observation
+qualifies when the data GETs cover every nonempty projected chunk exactly
+once and each GET contains whole, touching chunks in one group. The remaining
+GETs must cover the footer exactly. Splits, overlaps, extra bytes, requests
+crossing groups and incomplete traffic invalidate the calibration. The host
+checks response lengths and binds the observation to its authorization,
+visibility cut, table and snapshot, physical file, footer, projection, cache
+state and reader policy. [Kernel API](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_estimate/projected_range.rs)
+
+The summary stores one request/byte total per group and one for the footer.
+A forecast adds the footer once and visits each selected group once, using
+constant scratch space and no origin reads. Charge shared metadata once per
+verified traversal across the statement. Parsing or fetching a footer solely
+to estimate costs has a separate acquisition cost. The caller must certify
+complete consumption and stable group-local read behavior for the target.
+Partial demand, an empty or unknown group selection, changed projection or
+policy, and transport interactions across groups require ordinary costing.
+A full calibration under one policy alone cannot prove its boundaries will
+remain stable under a different selection.
+
+The signed statement control uses `lakehouse.stats_source=recorded` and
+checks the statistics source and memo capacity on every measured connection
+after setting the reader role. The enrolled FDW and bound managed cut fall
+outside the remote dynamic-statistics path. For an eligible unscoped FDW
+with `dynamic`, planning can issue additional catalog and object requests.
+A backend statistics-memo hit still validates the catalog pointer. Account
+for those requests separately before adding execution costs. This fixture
+requires the signed statement-wide object-store requests to reconcile with
+executor storage attempts. REST catalog calls are outside that meter. A memo
+hit supplies no evidence about the range boundaries, footer cache or manifest
+traversal at execution. [Planner statistics sources](06d-planner-statistics-sources.md)
+
+The signed SF1 and SF10 controls used an ordered, delete-free Parquet copy
+of pinned catalog sales. The fixture froze four group selections for each of
+two SQL projections on both the FDW and managed readers before running the
+held-out statements. PostgreSQL results matched both the pinned Trino source
+and copy. Group counts matched independent footer statistics. All 32
+forecasts matched the observed GETs, HEADs and response bytes. Independently
+replaying the corresponding calibration ranges reproduced each held-out
+Parquet request multiset and its successful response lengths. Each statement
+included four shared metadata GETs and two footer GETs. The table includes them. All had zero
+HEADs. Each cell reports GETs / response bytes for one statement.
+
+| Scale | Item predicate | Groups retained / examined | Three-column SQL, both readers | Two-column SQL, FDW | Two-column SQL, managed |
+|---|---|---:|---:|---:|---:|
+| SF1 | prefix | 5 / 9 | 21 / 95,437 | 16 / 58,103 | 21 / 95,437 |
+| SF1 | suffix | 5 / 9 | 21 / 92,125 | 16 / 55,933 | 21 / 92,125 |
+| SF1 | interior | 5 / 9 | 21 / 93,959 | 16 / 56,640 | 21 / 93,959 |
+| SF1 | point | 2 / 9 | 12 / 54,734 | 10 / 39,773 | 12 / 54,734 |
+| SF10 | prefix | 46 / 90 | 144 / 505,354 | 98 / 161,869 | 144 / 505,354 |
+| SF10 | suffix | 45 / 90 | 141 / 487,482 | 96 / 158,010 | 141 / 487,482 |
+| SF10 | interior | 33 / 90 | 105 / 378,906 | 72 / 132,551 | 105 / 378,906 |
+| SF10 | point | 2 / 90 | 12 / 78,020 | 10 / 63,087 | 12 / 78,020 |
+
+The SF1 prefix and suffix each retained five groups. Their different byte
+totals show why group counts alone miss part of the cost. On the two-column
+SF10 prefix, the bound managed reader transported all three physical leaves,
+including unused `qty`. The FDW transported `grp` and `item`. Both returned
+the same rows. On this layout the difference is one GET per retained group.
+The next serving qualification is to convey a typed required-field set to
+the certified managed cut. Include residual predicates, rechecks and any
+delete or overlay keys, preserve slot mapping across schema evolution, and
+exercise the full-width fallback when the cut cannot certify coverage.
+Compare both paths at identical SQL results and group coverage before using
+the estimate to rank paths. [Managed planner](../../../src/backend/access/lakehouse/managed_scan.c) · [Join tile dependencies](08e-iceberg-join-tiles.md)
+
+The comparison measures request geometry from one execution per cell on a
+signed loopback store. It establishes neither a latency distribution nor a
+deployed planner saving. The independent footer inspection cost two GETs
+and one HEAD per scale, outside each SQL statement. Reuse a footer already
+available under the host's admission and privacy policy. The diagnostic
+executable accepts local evidence and requires no PostgreSQL connection.
+Embedded Python and ProximaDB adapters still require independent integration
+qualification. [SF1 receipt](fixtures/projected-range-forecast-sf1.json) · [SF10 receipt](fixtures/projected-range-forecast-sf10.json)
+
+Build the driver with the workspace lockfile. Run this fixture from the
+repository root with the PostgreSQL, Trino and signed storage fixture
+configured. For SF10 use `--scale sf10 --source-pin 1016580327535227548`.
+
+```sh
+cargo build --locked --release --manifest-path src/backend/access/lakehouse/core/Cargo.toml --example projected_range_forecast
+python3 src/test/lakehouse/fixtures/projected-range-forecast.py --scale sf1 --source-pin 6059338192992041751 --driver src/backend/access/lakehouse/core/target/release/examples/projected_range_forecast --output /tmp/projected-sf1.json
+```

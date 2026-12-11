@@ -124,9 +124,12 @@ A candidate that preserves the calibrated projection and within-file coverage
 can use the shared whole-file forecast during qualification. Pass the surviving
 file ordinals after pruning. Account for one shared metadata traversal per
 physical scan. LIMIT, repeated demand, a different metadata traversal, or a
-changed within-file predicate needs its own evidence. The next planner gate
-is to bind these facts locally before comparing native paths.
-[Whole-file forecast](08f-shadow-estimates.md#whole-file-forecast-and-partial-demand) · [Manifest and row-group qualification](08f-shadow-estimates.md#manifest-traversal-and-within-file-coverage)
+changed within-file predicate needs its own evidence. A candidate with a
+known set of retained groups can use the per-file shadow estimator when its
+physical leaves and group-local range boundaries are certified. A managed
+cut can transport more leaves than the SQL expression references. The next
+planner gate is to bind those physical facts locally before comparing paths.
+[Whole-file forecast](08f-shadow-estimates.md#whole-file-forecast-and-partial-demand) · [Manifest and row-group qualification](08f-shadow-estimates.md#manifest-traversal-and-within-file-coverage) · [Projected-range forecast](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)
 
 ## Pricing and EXPLAIN
 

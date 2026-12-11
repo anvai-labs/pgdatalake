@@ -1081,7 +1081,7 @@ fn prepend_range(mut suffix: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
 
 /// Index physical chunks inside the data section. Keep the ordinary reader
 /// if a speculative read cannot stay inside a proved column chunk.
-fn projected_chunks_with_groups(
+pub(crate) fn projected_chunks_with_groups(
     metadata: &ParquetMetaData,
     projection: &ProjectionMask,
     data_end: u64,

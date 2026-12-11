@@ -581,3 +581,14 @@ opt-in 1 MiB later-file pair policy. Exact retained range charge and the
 surviving-slot reserve keep the previous per-file payload budget. The
 SF10 full scan reduced signed requests at the same byte coverage.
 Expanded pairs can transfer additional projected bytes in a partial scan.
+
+## Estimating surviving ranges
+
+After pruning, a shadow caller can price a known group selection from a
+previous complete pass whose physical projection and request boundaries
+match the reader. This adds each retained group's GETs and bytes to one
+footer cost. Calibration and shared metadata have separate charges. The
+SF1/SF10 controls qualify group-local reads on both PostgreSQL paths and
+identify a managed-cut projection opportunity. Wider or concurrent unions
+need their own qualification before a planner can price them this way.
+[Forecast contract and scale receipts](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)

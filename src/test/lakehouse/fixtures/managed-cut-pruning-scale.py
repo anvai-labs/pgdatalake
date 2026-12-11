@@ -44,10 +44,10 @@ def grouped(table, predicate):
             f"WHERE {predicate} GROUP BY grp, item % 17 ORDER BY grp, item_band NULLS LAST")
 
 
-def reference(table, predicate):
+def reference(table, predicate, *, query=grouped):
     # TSV writes SQL NULL as the literal NULL. Every other cell is an exact integer.
     return [tuple(None if x == "NULL" else int(x) for x in line.split("\t"))
-            for line in trino(grouped(table, predicate)).splitlines()]
+            for line in trino(query(table, predicate)).splitlines()]
 
 
 def capture(requests, *, allowed_files=None):
@@ -80,14 +80,18 @@ def configure_reader(cur, role, arm, profile=None):
     cur.execute("SET ROLE " + role)
 
 
-def sample(db, role, arm, predicate, expected, requests, expected_files, admin, explain=False, profile=None):
+def sample(db, role, arm, predicate, expected, requests, expected_files, admin, explain=False,
+           profile=None, *, query=grouped, expected_planner_settings=None):
     relation = "published" if arm == "fdw_on" else "managed"
-    statement = grouped(relation, predicate)
+    statement = query(relation, predicate)
     admin.execute("SELECT count(*) FROM lakehouse.query_stats")
     before, = admin.fetchone()
     with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur:
         conn.autocommit = True
         configure_reader(cur, role, arm, profile)
+        if expected_planner_settings is not None:
+            cur.execute("SELECT current_setting('lakehouse.stats_source'), current_setting('lakehouse.stats_memo_tables')")
+            assert cur.fetchone() == expected_planner_settings, "reader planning settings differ from calibration"
         requests.clear()
         if explain:
             options = "BUFFERS, COSTS ON" if profile is not None else "COSTS OFF"
@@ -445,7 +449,8 @@ def prepared_scale(scale, rounds, source_pin, profile_slots=False, split_files=N
             'lakehouse.read_window_growth',
             'lakehouse.file_open_concurrency', 'lakehouse.file_open_server_limit',
             'lakehouse.read_coalescing', 'lakehouse.skip_file_head',
-            'lakehouse.transport_pool', 'work_mem', 'default_statistics_target', 'enable_hashagg') ORDER BY name""")
+            'lakehouse.transport_pool', 'lakehouse.stats_source', 'lakehouse.stats_memo_tables',
+            'work_mem', 'default_statistics_target', 'enable_hashagg') ORDER BY name""")
         policy = dict(admin.fetchall())
         module = Path(subprocess.check_output(["pg_config", "--pkglibdir"], text=True).strip()) / "lakehouse.so"
         with module.open("rb") as binary:
