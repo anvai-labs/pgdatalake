@@ -41,3 +41,7 @@ row multiplicity, token and storage-key fixture labels, timings, provider
 403s, and catalog, object and forbidden-root request counts. A provider 403
 incurs a real request to the enrolled object. A PostgreSQL mapping refusal
 emits zero network requests.
+
+## Embedded Airflow example
+
+Run Python and single-user PostgreSQL against an exact Iceberg pin, with a local file profile and an optional Lakekeeper FDW comparison. [Setup and DAG](examples/airflow/README.md)

@@ -1,6 +1,6 @@
 # Catalog sources and adapter qualification
 
-**Research for the proposed read profiles, 2026-12-10.** A provider publishing an Iceberg REST endpoint gives us a protocol to test. The release unit is smaller than a vendor name. It identifies the catalog service and version, region, table class, representation, access mode, storage API, reader build and operation. The [catalog contract](01a-catalog-contract.md) defines how an adapter reports a table and opens a scan. Existing local results, including xCatalog, are recorded in [module 09](09-cloud-profiles.md#fdw-and-managed-cut-compatibility). Each new cell below starts at **NOT RUN**.
+**Research for the proposed read profiles, 2026-12-10.** A provider publishing an Iceberg REST endpoint gives us a protocol to test. The release unit is smaller than a vendor name. It identifies the catalog service and version, region, table class, representation, access mode, storage API, reader build and operation. The [catalog contract](01a-catalog-contract.md) defines how an adapter reports a table and opens a scan. Existing local results, including xCatalog, are recorded in [module 09](09-cloud-profiles.md#fdw-and-managed-cut-compatibility). The receipts below identify executed cells. Unexecuted operations stay open.
 
 ## Protocol and table authorities
 
@@ -43,6 +43,12 @@ Deliver the local embedded path and the official AWS Emulator Glue/S3 path first
 | ProximaDB xCatalog | Start from current `origin/develop`. Compare the producer's REST response and published metadata with the same reader at two retained pins. Reuse the scoped stock FDW evidence. [Existing interoperability controls](09-cloud-profiles.md#fdw-and-managed-cut-compatibility) | Validate each namespace response against the Iceberg REST wire contract. A missing namespace, missing table, expired pin and damaged metadata have distinct observable causes. Qualify the producer and reader together on any changed behavior. [Iceberg REST specification](https://iceberg.apache.org/rest-catalog-spec/) |
 
 A discovery receipt covers only the observed definitions. An exact-read receipt includes UUID, schema and field IDs, snapshot, metadata witness, typed row bag with duplicates and nulls, and the applicable refusal. The MVP handoff lists unexecuted cells explicitly. Real AWS IAM, Lake Formation, managed Databricks and marketplace billing have separate deployment gates.
+
+## Executed MVP examples
+
+The installed Python wheel on Linux returned Iceberg field 7 as nullable int64 at snapshot `9007199254740993` after the fixture publisher exited. AWS Emulator 1.0.580 served signed Glue GetTable and S3 reads for that pin in us-west-2 using its generated credentials and TLS CA. Both paths returned the six-row bag with a null and duplicated 20. The Glue smoke also exercised an ordinary external table, a foreign pointer, a revoked grant and a missing Glue record. [Reproduction](../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md)
+
+Apache Airflow OSS 3.1.8 ran a Python task, a single-user PostgreSQL task through file_fdw and a third single-user PostgreSQL task through the project's lakehouse_fdw against Lakekeeper and SeaweedFS. Each returned the same logical pin and row digest. A revoked local grant failed the offline SQL query. The offline and catalog copies have independent storage enrollment. This example qualifies local task execution and SQL row parity. [DAG, setup and boundaries](../../../src/test/lakehouse/examples/airflow/README.md)
 
 ## A reproducible profile receipt
 
