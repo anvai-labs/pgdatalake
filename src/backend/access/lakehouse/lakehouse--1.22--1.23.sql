@@ -25,7 +25,7 @@ CREATE TABLE lakehouse.table_stats (
     scan_tasks     integer,
     total_bytes    bigint,
     has_deletes    boolean
-);
+) USING heap;
 CREATE INDEX lakehouse_table_stats_rel_idx
     ON lakehouse.table_stats (relid, snapshot_id);
 REVOKE ALL ON lakehouse.table_stats FROM PUBLIC;

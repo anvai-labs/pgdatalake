@@ -378,15 +378,28 @@ pins what follows (CI):
   DDL hook's bookkeeping after the statement; a stale record already under
   the name a statement produces is replaced) and dies with the table, and
   with a dropped schema, empty or not (the drop collector). The record
-  keeps the server's catalog name. A temporary table takes none: its namespace is the
-  session's own and no table of it comes back with a dump. Pinned: the CI
+  keeps the server's catalog name. `attach_table` refuses a temporary table
+  (extension 1.41), by the relation's own persistence: a temporary table's
+  toast relation and another session's temporary table, named by its
+  namespace, are refused alike. It ends with its session, while an identity
+  — the attach row and the rows staged for it — would stay in the catalog,
+  and before 1.41 both outlived the table; a temporary table takes no
+  by-name record either. An identity named in `WITH` options is read by the
+  writer, not by `attach_table`, and that path does not refuse a temporary
+  table (a follow-up). The function reads the catalog under its own
+  `search_path`, and refuses by OID a relation the caller's `regclass` no
+  longer names. Every
+  table the extension's scripts create is heap, whatever the session's
+  default access method. Pinned: the CI
   dump/restore fixture's second restore — the records in the dump under a
   renamed table's new name, one call, the rotation, `adopt_base` with no
   refusal; regress `managed_reattach` (a hand-made restore, every skip, the
   RENAME/SET SCHEMA/schema rename — the last over a stale record under the
   new name — a SET SCHEMA to the table's own schema, which is core's no-op
   and leaves the record, a partitioned parent, a quoted name off the
-  search path, a temporary table, a dropped schema, a server named past
+  search path, a temporary table's refusal, a table named like the
+  catalog's ahead of `pg_catalog` in the caller's `search_path`, a dropped
+  schema, a server named past
   its name's length, the drop). For a
   dump taken before 1.39 the hand-made route stays:
   `lakehouse.attach_table(t, 'ns.table', 'server')` per table from the

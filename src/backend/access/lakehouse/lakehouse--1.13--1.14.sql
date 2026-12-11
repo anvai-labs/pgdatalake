@@ -10,7 +10,7 @@ CREATE TABLE lakehouse.publication_native_send_grants (
     approved_target jsonb NOT NULL CHECK (jsonb_typeof(approved_target) = 'object'
         AND octet_length(approved_target::text) <= 16384),
     PRIMARY KEY (binding_id, worker_role)
-);
+) USING heap;
 REVOKE ALL ON lakehouse.publication_native_send_grants FROM PUBLIC;
 
 -- The diagnostic uses the same bounded ledger locks as a prospective

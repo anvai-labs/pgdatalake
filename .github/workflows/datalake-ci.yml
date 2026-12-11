@@ -353,6 +353,10 @@ jobs:
           python3 src/test/lakehouse/fixtures/native-managed-dispatch-check.py --restart-fixture "$PGHOST/data"
           python3 src/test/lakehouse/fixtures/managed-cut-check.py \
             --worker "$rust_target/release/examples/bound_publication_fixture" --expect-runtime-red --native-lookup
+          # every table the extension's scripts create is heap, whatever the
+          # session's default access method: an install at the oldest version
+          # and the upgrade to the top under default_table_access_method = lakehouse
+          sh src/test/lakehouse/fixtures/extension-script-hygiene-check.sh
 
       - name: Fetch unmodified PostgreSQL 19.0 for stock package qualification
         uses: actions/checkout@v4

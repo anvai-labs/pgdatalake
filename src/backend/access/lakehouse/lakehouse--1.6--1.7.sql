@@ -21,7 +21,7 @@ CREATE TABLE lakehouse.managed_capture_bindings (
     source_columns jsonb NOT NULL,
     UNIQUE (incarnation_id, generation),
     UNIQUE (binding_id, relid, authority_id, table_uuid)
-);
+) USING heap;
 
 -- Presence means bound-required. Absence of an active binding means writes
 -- fail closed, including between revoke and replacement enrollment.
@@ -32,7 +32,7 @@ CREATE TABLE lakehouse.managed_capture_state (
     active_binding_id uuid REFERENCES lakehouse.managed_capture_bindings,
     CHECK ((incarnation_id IS NULL AND generation = 0 AND active_binding_id IS NULL)
            OR (incarnation_id IS NOT NULL AND generation > 0))
-);
+) USING heap;
 
 ALTER TABLE lakehouse.lakehouse_delta_segments
     ADD COLUMN capture_binding_id uuid,

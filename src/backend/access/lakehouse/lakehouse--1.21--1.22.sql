@@ -19,7 +19,7 @@ CREATE TABLE lakehouse.query_stats (
     rows           bigint,          -- DML rows; NULL for SELECT (v1)
     total_ms       double precision,
     foreign_scans  integer NOT NULL DEFAULT 0
-);
+) USING heap;
 CREATE INDEX lakehouse_query_stats_captured_idx
     ON lakehouse.query_stats (captured_at);
 REVOKE ALL ON lakehouse.query_stats FROM PUBLIC;
@@ -40,7 +40,7 @@ CREATE TABLE lakehouse.telemetry_consent (
     granted_by      name,
     granted_at      timestamptz,
     shared_at       timestamptz
-);
+) USING heap;
 REVOKE ALL ON lakehouse.telemetry_consent FROM PUBLIC;
 INSERT INTO lakehouse.telemetry_consent (id) VALUES (true);
 

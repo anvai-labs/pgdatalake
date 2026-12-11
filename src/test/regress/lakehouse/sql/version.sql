@@ -96,6 +96,14 @@ SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS attac
 -- pinned by regress managed_reattach.
 SELECT has_table_privilege('public', 'lakehouse.managed_table_attachments', 'SELECT') AS public_select,
        has_table_privilege('public', 'lakehouse.managed_table_attachments', 'INSERT') AS public_insert;
+
+-- 1.41's extension-script hygiene: attach_table runs under a fixed
+-- search_path (it read pg_foreign_server unqualified, under the caller's)
+-- and refuses a temporary table (regress managed_reattach pins the
+-- refusal); every table the scripts create is heap, whatever the session's
+-- default access method (the install fixture pins it).
+SELECT coalesce(proconfig, '{}') AS attach_table_config
+  FROM pg_proc WHERE oid = 'lakehouse.attach_table(regclass, text, text)'::regprocedure;
 -- Catalog visibility and SQL multiplicity are part of the shadow contract.
 CREATE TEMP TABLE shadow_fact(k bigint, label text);
 INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;

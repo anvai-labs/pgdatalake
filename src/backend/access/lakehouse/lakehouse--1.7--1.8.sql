@@ -7,7 +7,7 @@ CREATE TABLE lakehouse.publication_send_grants (
     catalog_prefix text NOT NULL,
     s3_region text NOT NULL,
     revoked boolean NOT NULL DEFAULT false
-);
+) USING heap;
 
 -- Existing claims and intents retain NULL admission references. Migration
 -- never infers authority to dispatch them from members or current enrollment.

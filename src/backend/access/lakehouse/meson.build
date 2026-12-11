@@ -114,7 +114,8 @@ install_data(
    'lakehouse--1.20--1.21.sql', 'lakehouse--1.21--1.22.sql', 'lakehouse--1.22--1.23.sql', 'lakehouse--1.23--1.24.sql', 'lakehouse--1.24--1.25.sql', 'lakehouse--1.25--1.26.sql',
    'lakehouse--1.26--1.27.sql', 'lakehouse--1.27--1.28.sql', 'lakehouse--1.28--1.29.sql', 'lakehouse--1.29--1.30.sql', 'lakehouse--1.30--1.31.sql', 'lakehouse--1.31--1.32.sql', 'lakehouse--1.32--1.33.sql', 'lakehouse--1.33--1.34.sql', 'lakehouse--1.34--1.35.sql', 'lakehouse--1.35--1.36.sql',
    'lakehouse--1.36--1.37.sql', 'lakehouse--1.37--1.38.sql',
-   'lakehouse--1.38--1.39.sql', 'lakehouse--1.39--1.40.sql'],
+   'lakehouse--1.38--1.39.sql', 'lakehouse--1.39--1.40.sql',
+   'lakehouse--1.40--1.41.sql'],
   install_dir: dir_data_extension,
 )
 

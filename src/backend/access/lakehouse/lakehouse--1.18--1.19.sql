@@ -13,7 +13,7 @@ CREATE TABLE lakehouse.managed_read_grants (
     expires_at timestamptz NOT NULL CHECK (isfinite(expires_at)),
     revoked boolean NOT NULL DEFAULT false,
     PRIMARY KEY (binding_id, reader_role)
-);
+) USING heap;
 REVOKE ALL ON lakehouse.managed_read_grants FROM PUBLIC;
 CREATE TRIGGER guard_managed_read_grant
     BEFORE UPDATE OR DELETE ON lakehouse.managed_read_grants
