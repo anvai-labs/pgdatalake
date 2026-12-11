@@ -1,0 +1,4505 @@
+{
+  "scale": "sf10",
+  "cohort": "ds3-auto",
+  "fixture_sha256": "5a53eb7e9de901f34b7c51388e6f6e3b49ee564bbf182826f597b4ba16e3dc67",
+  "server": {
+    "module_sha256": "17929bbae32484b6dd9ec3cc9586dca483d7e1f15a8e96c453c7ae67efa8ef41",
+    "cluster": "7717860234777407252",
+    "version": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit"
+  },
+  "settings": {
+    "lakehouse.rowgroup_pruning": "on",
+    "lakehouse.stats_source": "recorded",
+    "work_mem": "4096",
+    "jit": "off",
+    "max_parallel_workers_per_gather": "0"
+  },
+  "origin_calls_during_explain": 0,
+  "pins": {
+    "call_center": {
+      "uuid": "01a1f6c8-8d26-77d6-a9de-bdb7155318c5",
+      "pin": "4083824742173127210",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 31,
+      "type_counts": {
+        "date": 2,
+        "decimal(5, 2)": 2,
+        "long": 8,
+        "string": 19
+      }
+    },
+    "catalog_page": {
+      "uuid": "01a1f6c8-8f0d-7011-9377-b6d446aa936c",
+      "pin": "370344863866477970",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 9,
+      "type_counts": {
+        "long": 5,
+        "string": 4
+      }
+    },
+    "catalog_returns": {
+      "uuid": "01a1f6c8-8f63-7689-abd0-38d8c046fe0f",
+      "pin": "78187580099251117",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 27,
+      "type_counts": {
+        "decimal(7, 2)": 9,
+        "long": 18
+      }
+    },
+    "catalog_sales": {
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+      "pin": "1016580327535227548",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 34,
+      "type_counts": {
+        "decimal(7, 2)": 15,
+        "long": 19
+      }
+    },
+    "customer": {
+      "uuid": "01a1f6c8-aba8-72fc-8ebc-d6531a708138",
+      "pin": "4729625969012059599",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 18,
+      "type_counts": {
+        "int": 1,
+        "long": 9,
+        "string": 8
+      }
+    },
+    "customer_address": {
+      "uuid": "01a1f6c8-ad5c-749b-b3ec-353dfb341fa5",
+      "pin": "2302188698582503303",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 13,
+      "type_counts": {
+        "decimal(5, 2)": 1,
+        "long": 1,
+        "string": 11
+      }
+    },
+    "customer_demographics": {
+      "uuid": "01a1f6c8-ae0c-72f2-ae67-cb17927e626d",
+      "pin": "7804384206197382274",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 9,
+      "type_counts": {
+        "int": 1,
+        "long": 4,
+        "string": 4
+      }
+    },
+    "date_dim": {
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+      "pin": "4331476042592330844",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 28,
+      "type_counts": {
+        "date": 1,
+        "long": 16,
+        "string": 11
+      }
+    },
+    "household_demographics": {
+      "uuid": "01a1f6c8-af7e-72f1-8d9d-3756c09043f3",
+      "pin": "7174936470916228749",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 5,
+      "type_counts": {
+        "int": 1,
+        "long": 3,
+        "string": 1
+      }
+    },
+    "income_band": {
+      "uuid": "01a1f6c8-afba-723f-9b93-b08579d8d25b",
+      "pin": "7134245223515424962",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 3,
+      "type_counts": {
+        "int": 1,
+        "long": 2
+      }
+    },
+    "item": {
+      "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+      "pin": "3689458578731196815",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 22,
+      "type_counts": {
+        "date": 2,
+        "decimal(7, 2)": 2,
+        "long": 6,
+        "string": 12
+      }
+    },
+    "promotion": {
+      "uuid": "01a1f6c8-b0b3-73c6-b1d0-6ebd25ebd318",
+      "pin": "1331939337897206289",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 19,
+      "type_counts": {
+        "decimal(15, 2)": 1,
+        "long": 5,
+        "string": 13
+      }
+    },
+    "reason": {
+      "uuid": "01a1f6c8-b0ec-7252-af42-15885752c93f",
+      "pin": "2958194243440652317",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 3,
+      "type_counts": {
+        "long": 1,
+        "string": 2
+      }
+    },
+    "store": {
+      "uuid": "01a1f6c8-b123-764a-82cb-0e2b9b5541a2",
+      "pin": "2947563152956253264",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 29,
+      "type_counts": {
+        "date": 2,
+        "decimal(5, 2)": 2,
+        "long": 7,
+        "string": 18
+      }
+    },
+    "store_returns": {
+      "uuid": "01a1f6c8-b15f-7799-9d52-73f57c309323",
+      "pin": "6174734757306391082",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 20,
+      "type_counts": {
+        "decimal(7, 2)": 9,
+        "long": 11
+      }
+    },
+    "store_sales": {
+      "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7",
+      "pin": "4463670873295696396",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 23,
+      "type_counts": {
+        "decimal(7, 2)": 12,
+        "long": 11
+      }
+    },
+    "time_dim": {
+      "uuid": "01a1f6c8-d2f1-726a-8d1c-7788c7393d17",
+      "pin": "7071667606722235831",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 10,
+      "type_counts": {
+        "long": 5,
+        "string": 5
+      }
+    },
+    "warehouse": {
+      "uuid": "01a1f6c8-d363-720b-8746-8f93649a7b4c",
+      "pin": "2605855826461065131",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 14,
+      "type_counts": {
+        "decimal(5, 2)": 1,
+        "long": 2,
+        "string": 11
+      }
+    },
+    "web_page": {
+      "uuid": "01a1f6c8-d39a-71a8-ac5d-b4dd4c88d609",
+      "pin": "2820232633518758817",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 14,
+      "type_counts": {
+        "date": 2,
+        "int": 1,
+        "long": 7,
+        "string": 4
+      }
+    },
+    "web_returns": {
+      "uuid": "01a1f6c8-d3d5-77a9-890a-d65219671b60",
+      "pin": "8898703620189360826",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 24,
+      "type_counts": {
+        "decimal(7, 2)": 9,
+        "long": 15
+      }
+    },
+    "web_sales": {
+      "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd",
+      "pin": "9170420233320273276",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 34,
+      "type_counts": {
+        "decimal(7, 2)": 15,
+        "long": 19
+      }
+    },
+    "web_site": {
+      "uuid": "01a1f6c8-e0b6-7089-83ca-3116911eb1ad",
+      "pin": "5470357211137517483",
+      "version": 2,
+      "schema_id": 0,
+      "spec_id": 0,
+      "columns": 26,
+      "type_counts": {
+        "date": 2,
+        "decimal(5, 2)": 2,
+        "long": 5,
+        "string": 17
+      }
+    }
+  },
+  "catalog_tables_missing": [
+    "inventory",
+    "ship_mode"
+  ],
+  "queries": {
+    "4": {
+      "seconds_rank": 4,
+      "requests_rank": 9,
+      "object_bytes_rank": 9,
+      "historical_status": "ok",
+      "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+      "archived_fdw_scans": [
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer",
+          "customer_1"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "customer",
+          "customer_2"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "41704ac4a68dbf625d92a28c7fcb8cf3c9121d76c74931bab8c35a93781af23f"
+    },
+    "5": {
+      "seconds_rank": 33,
+      "requests_rank": 35,
+      "object_bytes_rank": 14,
+      "historical_status": "ok",
+      "sql_sha256": "bcc6c2aaee81ee3e80f239e87e9c8d9cb45a43674f47348b4f2623895a27e590",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "catalog_page",
+          "catalog_page"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "web_sales",
+          "web_sales_1"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "web_site",
+          "web_site"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_page",
+          "alias": "catalog_page",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_site",
+          "alias": "web_site",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "420645cbc22e57c2c3029e266029fb3e309d77e426d3c9cc50f1a33d42c1ad1e"
+    },
+    "7": {
+      "seconds_rank": 17,
+      "requests_rank": 13,
+      "object_bytes_rank": 31,
+      "historical_status": "ok",
+      "sql_sha256": "31f782ae0d0754ee6bc8bf8abe2d40c0b9433b60bd6d7a67cf0f9d10270991b6",
+      "archived_fdw_scans": [
+        [
+          "promotion",
+          "promotion"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer_demographics",
+          "customer_demographics"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_demographics",
+          "alias": "customer_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "promotion",
+          "alias": "promotion",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        }
+      ],
+      "plan_sha256": "c51dff103597a440525f86016f76added68fe9cd980da01d13ad0a857d01d8f8"
+    },
+    "9": {
+      "seconds_rank": 24,
+      "requests_rank": 32,
+      "object_bytes_rank": 12,
+      "historical_status": "ok",
+      "sql_sha256": "fb892473264a1981ca149891e465ff33e275bb0e429677f9a3d1a2d8762f7aaf",
+      "archived_fdw_scans": [
+        [
+          "reason",
+          "reason"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "store_sales",
+          "store_sales_2"
+        ],
+        [
+          "store_sales",
+          "store_sales_3"
+        ],
+        [
+          "store_sales",
+          "store_sales_4"
+        ],
+        [
+          "store_sales",
+          "store_sales_5"
+        ],
+        [
+          "store_sales",
+          "store_sales_6"
+        ],
+        [
+          "store_sales",
+          "store_sales_7"
+        ],
+        [
+          "store_sales",
+          "store_sales_8"
+        ],
+        [
+          "store_sales",
+          "store_sales_9"
+        ],
+        [
+          "store_sales",
+          "store_sales_10"
+        ],
+        [
+          "store_sales",
+          "store_sales_11"
+        ],
+        [
+          "store_sales",
+          "store_sales_12"
+        ],
+        [
+          "store_sales",
+          "store_sales_13"
+        ],
+        [
+          "store_sales",
+          "store_sales_14"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 1,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":1},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":20}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":1},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":20}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":1},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":20}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 1,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":21},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":40}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_4",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":21},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":40}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_5",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":21},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":40}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_6",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 1,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":41},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":60}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_7",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":41},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":60}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_8",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":41},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":60}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_9",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 1,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":61},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":80}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_10",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":61},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":80}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_11",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":61},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":80}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_12",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 1,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":81},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":100}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_13",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":81},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":100}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_14",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":81},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":100}]}"
+        },
+        {
+          "relation": "reason",
+          "alias": "reason",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 1,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"r_reason_sk\",\"type\":\"long\",\"value\":1}]}"
+        }
+      ],
+      "plan_sha256": "87d3a4f403381be5a83b003a77547371540573ac0e87ce0539a39409a89a2773"
+    },
+    "13": {
+      "seconds_rank": 12,
+      "requests_rank": 12,
+      "object_bytes_rank": 17,
+      "historical_status": "ok",
+      "sql_sha256": "79d2d7bc0d44d38da6f8fb8c843dd28cf3e0a960520ad919f124a6d10d6cf8a5",
+      "archived_fdw_scans": [
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "customer_demographics",
+          "customer_demographics"
+        ],
+        [
+          "household_demographics",
+          "household_demographics"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "household_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_demographics",
+          "alias": "customer_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        }
+      ],
+      "plan_sha256": "c04f5973c71fcd3c4d1f761fc23cef6164c38418f37125fe0caee734155bff15"
+    },
+    "14": {
+      "seconds_rank": null,
+      "requests_rank": null,
+      "object_bytes_rank": null,
+      "historical_status": "timeout",
+      "sql_sha256": "e6ade4090bb274de2b7bb55f587376379a81a6030194bb70c7ca2188873ca274",
+      "archived_fdw_scans": [
+        [
+          "item",
+          "item_3"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ],
+        [
+          "item",
+          "iss"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales_1"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "item",
+          "ics"
+        ],
+        [
+          "web_sales",
+          "web_sales_1"
+        ],
+        [
+          "date_dim",
+          "d3"
+        ],
+        [
+          "item",
+          "iws"
+        ],
+        [
+          "store_sales",
+          "store_sales_2"
+        ],
+        [
+          "date_dim",
+          "date_dim_3"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales_2"
+        ],
+        [
+          "date_dim",
+          "date_dim_4"
+        ],
+        [
+          "web_sales",
+          "web_sales_2"
+        ],
+        [
+          "date_dim",
+          "date_dim_5"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "item",
+          "item_1"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "item",
+          "item_2"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "item_3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "iss",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "ics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "iws",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_4",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_5",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":11}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":11}]}"
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":11}]}"
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "ff26f551d00929b75cf611b38cc3fc3a177efe6144567d60463fd7bd60a01a7c"
+    },
+    "15": {
+      "seconds_rank": null,
+      "requests_rank": null,
+      "object_bytes_rank": null,
+      "historical_status": "timeout",
+      "sql_sha256": "e96164f2dec49d80118e20cbc0dfbaafcee5ceb8c2b59abd5c0ca584ceeb85a7",
+      "archived_fdw_scans": [
+        [
+          "item",
+          "item_2"
+        ],
+        [
+          "store_sales",
+          "store_sales_2"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ],
+        [
+          "item",
+          "iss"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "item",
+          "ics"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "d3"
+        ],
+        [
+          "item",
+          "iws"
+        ],
+        [
+          "store_sales",
+          "store_sales_3"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_3"
+        ],
+        [
+          "web_sales",
+          "web_sales_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_4"
+        ],
+        [
+          "date_dim",
+          "date_dim_5"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "date_dim",
+          "date_dim_6"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "item",
+          "item_1"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "item_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "iss",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "ics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "iws",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_4",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"le\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_5",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2000},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":12},{\"op\":\"eq\",\"field\":\"d_dom\",\"type\":\"long\",\"value\":3}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_6",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":12},{\"op\":\"eq\",\"field\":\"d_dom\",\"type\":\"long\",\"value\":3}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "item_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "3460524da3645a82581466e830e2cbb59fec25fefa67fb7a2f946e5b453f8ee1"
+    },
+    "18": {
+      "seconds_rank": 7,
+      "requests_rank": 4,
+      "object_bytes_rank": 6,
+      "historical_status": "ok",
+      "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+      "archived_fdw_scans": [
+        [
+          "date_dim",
+          "d3"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "2b0117a859fe313912dbf47c9bdd67c66fcb25786197c46a5605f0f3e7b02f55"
+    },
+    "23": {
+      "seconds_rank": 50,
+      "requests_rank": 45,
+      "object_bytes_rank": 19,
+      "historical_status": "ok",
+      "sql_sha256": "818f3e4cf3cd9564e5a74ea81186cf227fc562eb7a0412eb90c50f3aab2d5dab",
+      "archived_fdw_scans": [
+        [
+          "inventory",
+          "inventory"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "missing_relation": "inventory"
+    },
+    "24": {
+      "seconds_rank": 15,
+      "requests_rank": 21,
+      "object_bytes_rank": 23,
+      "historical_status": "ok",
+      "sql_sha256": "e4f673594d5bb9f9a460a50a81f87c856d846d1c1e62c2dfac51538cb0957e95",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_3"
+        ],
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "customer",
+          "customer_1"
+        ],
+        [
+          "store_sales",
+          "store_sales_2"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2000},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":7}]}"
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2000},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":7}]}"
+        }
+      ],
+      "plan_sha256": "d6daa4fc3f57de12ed5f42edfca4db1b7c946d5352996693db655dea1d37b923"
+    },
+    "25": {
+      "seconds_rank": 14,
+      "requests_rank": 18,
+      "object_bytes_rank": 21,
+      "historical_status": "ok",
+      "sql_sha256": "25e8abe1533ac231e1a7aec04fd135c96c43e7a0def446cb4bdc81ac4dba856a",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_3"
+        ],
+        [
+          "customer",
+          "customer_2"
+        ],
+        [
+          "customer",
+          "customer_3"
+        ],
+        [
+          "store_sales",
+          "store_sales_2"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "customer",
+          "customer_1"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer_3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2000},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":7}]}"
+        },
+        {
+          "relation": "customer",
+          "alias": "customer_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2000},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":7}]}"
+        }
+      ],
+      "plan_sha256": "f085e1060fe77808e8a44c2b3ca016ca6b77655059e1bef4f2f169d6bacd8df6"
+    },
+    "28": {
+      "seconds_rank": 3,
+      "requests_rank": 1,
+      "object_bytes_rank": 2,
+      "historical_status": "ok",
+      "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+      "archived_fdw_scans": [
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ],
+        [
+          "date_dim",
+          "d3"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":4},{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999}]}"
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":4},{\"op\":\"le\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":10},{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999}]}"
+        },
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":4},{\"op\":\"le\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":10},{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999}]}"
+        }
+      ],
+      "plan_sha256": "74b7685cccb029f9717d9e47da0175bceecbf2b508aa1a5d7c163e2e5feb3259"
+    },
+    "30": {
+      "seconds_rank": 18,
+      "requests_rank": 14,
+      "object_bytes_rank": 32,
+      "historical_status": "ok",
+      "sql_sha256": "d7f84d4dabbe3e479892f4428c5d2b7e6fd856874c67c64cd81378f500db85d0",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer_demographics",
+          "customer_demographics"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_demographics",
+          "alias": "customer_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999}]}"
+        }
+      ],
+      "plan_sha256": "1bfa50675ee427b560665af420b52ebf7431798d0e13ae1207795e0084a9981f"
+    },
+    "31": {
+      "seconds_rank": 13,
+      "requests_rank": 24,
+      "object_bytes_rank": 8,
+      "historical_status": "ok",
+      "sql_sha256": "174903f0c58697e80691f5361810e6e5c8b11a9cd0c34e91abf5e014fc8755f4",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "store_sales",
+          "store_sales_2"
+        ],
+        [
+          "store_sales",
+          "store_sales_3"
+        ],
+        [
+          "store_sales",
+          "store_sales_4"
+        ],
+        [
+          "store_sales",
+          "store_sales_5"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":0},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":5}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":6},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":10}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":11},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":15}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":16},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":20}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_4",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":21},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":25}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_5",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 4,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":26},{\"op\":\"le\",\"field\":\"ss_quantity\",\"type\":\"long\",\"value\":30}]}"
+        }
+      ],
+      "plan_sha256": "04c25c7c2656d265384e678066d14eea2b63f6c06e78e51a5d2c347dfbfc2c04"
+    },
+    "35": {
+      "seconds_rank": 9,
+      "requests_rank": 15,
+      "object_bytes_rank": 4,
+      "historical_status": "ok",
+      "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+      "archived_fdw_scans": [
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"i_manufact_id\",\"type\":\"long\",\"value\":722}]}"
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "2312bb33537b71330849294687b8691752320568e8ab70b7bb18a3025646239f"
+    },
+    "42": {
+      "seconds_rank": 46,
+      "requests_rank": 38,
+      "object_bytes_rank": 15,
+      "historical_status": "ok",
+      "sql_sha256": "d3256e0dfae3786911262411b74ce5c62c18da952ede084a63933f67d183858e",
+      "archived_fdw_scans": [
+        [
+          "inventory",
+          "inventory"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "warehouse",
+          "warehouse"
+        ]
+      ],
+      "missing_relation": "inventory"
+    },
+    "43": {
+      "seconds_rank": 48,
+      "requests_rank": 39,
+      "object_bytes_rank": 16,
+      "historical_status": "ok",
+      "sql_sha256": "2fd71dd4a140d91f32fc02dcf02137eae173565f7819bfd335e9358a49ba2b79",
+      "archived_fdw_scans": [
+        [
+          "inventory",
+          "inventory"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "warehouse",
+          "warehouse"
+        ]
+      ],
+      "missing_relation": "inventory"
+    },
+    "45": {
+      "seconds_rank": 16,
+      "requests_rank": 10,
+      "object_bytes_rank": 47,
+      "historical_status": "ok",
+      "sql_sha256": "6a631cd4b3355678dbfad1f5ddccd491e5af2eb5a400e9e3ab2ed80c4085e07e",
+      "archived_fdw_scans": [
+        [
+          "item",
+          "i1"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "i1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"i_manufact_id\",\"type\":\"long\",\"value\":704},{\"op\":\"le\",\"field\":\"i_manufact_id\",\"type\":\"long\",\"value\":744}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "448686bbce6cacdbe2d48cfdfac0c09f68f813e52aeb2a7e0012f36b699244ad"
+    },
+    "48": {
+      "seconds_rank": 38,
+      "requests_rank": 36,
+      "object_bytes_rank": 11,
+      "historical_status": "ok",
+      "sql_sha256": "0ea87439b14020c55702f72df5d87f40a6122be4d7c5d0d027c8b98657b2bd8d",
+      "archived_fdw_scans": [
+        [
+          "item",
+          "i1"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "store_sales",
+          "ss1"
+        ],
+        [
+          "item",
+          "i2"
+        ],
+        [
+          "store_sales",
+          "store_sales_1"
+        ],
+        [
+          "store_sales",
+          "ss1_1"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "item",
+          "alias": "i1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"ss_store_sk\",\"type\":\"long\",\"value\":4}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "ss1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"ss_store_sk\",\"type\":\"long\",\"value\":4}]}"
+        },
+        {
+          "relation": "item",
+          "alias": "i2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"ss_store_sk\",\"type\":\"long\",\"value\":4}]}"
+        },
+        {
+          "relation": "store_sales",
+          "alias": "ss1_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"ss_store_sk\",\"type\":\"long\",\"value\":4}]}"
+        }
+      ],
+      "plan_sha256": "a651136cda7bee2ded7be1e4caa9356eb03ddac84bf6934d0cbce4baedd748d5"
+    },
+    "50": {
+      "seconds_rank": 26,
+      "requests_rank": 17,
+      "object_bytes_rank": 40,
+      "historical_status": "ok",
+      "sql_sha256": "504c8f86f87d0ef8a56ae187220d12aaa0f871756c28d76bec8330a32a1ad303",
+      "archived_fdw_scans": [
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "household_demographics",
+          "household_demographics"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "customer_address",
+          "current_addr"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_address",
+          "alias": "current_addr",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "household_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "cbc1807d54b5880345ed6c9c95267773be5d2e88637758e0b6a1b21078453d75"
+    },
+    "52": {
+      "seconds_rank": 22,
+      "requests_rank": 20,
+      "object_bytes_rank": 36,
+      "historical_status": "ok",
+      "sql_sha256": "8a930f6572320a7a0d9012016bbbefddac031b258c0787a55694005dfcfa46e9",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer_demographics",
+          "customer_demographics"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "store",
+          "store"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_demographics",
+          "alias": "customer_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001}]}"
+        }
+      ],
+      "plan_sha256": "4dc40204a8926496eaffaa819d487a91d58787688aa52554942078cf0daffd53"
+    },
+    "54": {
+      "seconds_rank": null,
+      "requests_rank": null,
+      "object_bytes_rank": null,
+      "historical_status": "timeout",
+      "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "date_dim",
+          "alias": "d1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2001},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":8}]}"
+        }
+      ],
+      "plan_sha256": "43bc2867933494e2ece9ee225a3d89363efb0ff4f30ef89d78face13cec57b01"
+    },
+    "58": {
+      "seconds_rank": 6,
+      "requests_rank": 5,
+      "object_bytes_rank": 5,
+      "historical_status": "ok",
+      "sql_sha256": "33b7fe6cde2a7a3a872b63f4ba16f2bac7674c6326d6adb15b9c4cc91e995c05",
+      "archived_fdw_scans": [
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "date_dim",
+          "date_dim_3"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "store",
+          "store"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":1}]}"
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_3",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":1}]}"
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":1},{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1999}]}"
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "85e0cc3364d8eb53196e691e5cd1827878a72fbf379ae21f617be75094a53916"
+    },
+    "68": {
+      "seconds_rank": 5,
+      "requests_rank": 3,
+      "object_bytes_rank": 3,
+      "historical_status": "ok",
+      "sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+      "archived_fdw_scans": [
+        [
+          "customer_demographics",
+          "cd1"
+        ],
+        [
+          "customer_demographics",
+          "cd2"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ],
+        [
+          "customer_address",
+          "ad1"
+        ],
+        [
+          "household_demographics",
+          "hd1"
+        ],
+        [
+          "promotion",
+          "promotion"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "customer_address",
+          "ad2"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "household_demographics",
+          "hd2"
+        ],
+        [
+          "income_band",
+          "ib1"
+        ],
+        [
+          "date_dim",
+          "d3"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "income_band",
+          "ib2"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "promotion",
+          "alias": "promotion",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "ad2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_demographics",
+          "alias": "cd1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "ad1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "d3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_demographics",
+          "alias": "cd2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "hd2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "income_band",
+          "alias": "ib2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "hd1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "income_band",
+          "alias": "ib1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "973e21653f4562883379c2181c7538264d50adff889340b09badba4d38e113fc"
+    },
+    "72": {
+      "seconds_rank": 20,
+      "requests_rank": 16,
+      "object_bytes_rank": 24,
+      "historical_status": "ok",
+      "sql_sha256": "ebf6db5c187aac37c60776bffbe1dba99e2d0fd12625d834160d8ed64694542b",
+      "archived_fdw_scans": [
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "household_demographics",
+          "household_demographics"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "customer_address",
+          "current_addr"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_address",
+          "alias": "current_addr",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "household_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"d_dom\",\"type\":\"long\",\"value\":1},{\"op\":\"le\",\"field\":\"d_dom\",\"type\":\"long\",\"value\":2}]}"
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "c29ddc1a63f1f4011ff138910e041307c3271fa74778d328777730b13a57bbdc"
+    },
+    "76": {
+      "seconds_rank": null,
+      "requests_rank": null,
+      "object_bytes_rank": null,
+      "historical_status": "timeout",
+      "sql_sha256": "0ba1e2ad1a09601b8e37988b7f599475a128951803c560fa6a5968059d7128ca",
+      "archived_fdw_scans": [
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "inventory",
+          "inventory"
+        ],
+        [
+          "customer_demographics",
+          "customer_demographics"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "d1"
+        ],
+        [
+          "household_demographics",
+          "household_demographics"
+        ],
+        [
+          "date_dim",
+          "d2"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "warehouse",
+          "warehouse"
+        ],
+        [
+          "date_dim",
+          "d3"
+        ],
+        [
+          "promotion",
+          "promotion"
+        ]
+      ],
+      "missing_relation": "inventory"
+    },
+    "79": {
+      "seconds_rank": 19,
+      "requests_rank": 11,
+      "object_bytes_rank": 22,
+      "historical_status": "ok",
+      "sql_sha256": "fe34dbec2f465ba39c4fbb981e69811ed388f1e30b2478f8229bce93ac7e9c13",
+      "archived_fdw_scans": [
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "item",
+          "item_1"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "item",
+          "item_2"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "e100ba9b739581b14a21f6bb3d57d7e24c1f6e01e0ef132b6755d7470221c7cb"
+    },
+    "81": {
+      "seconds_rank": 35,
+      "requests_rank": 40,
+      "object_bytes_rank": 18,
+      "historical_status": "ok",
+      "sql_sha256": "07fb4988cb0e3cddadec0c6cea53e5ac40ff5027ab60417c49534acf6d70693f",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "store",
+          "store_1"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_3"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_4"
+        ],
+        [
+          "web_page",
+          "web_page"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim_5"
+        ],
+        [
+          "web_page",
+          "web_page_1"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_3",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_page",
+          "alias": "web_page",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_4",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_page",
+          "alias": "web_page_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_5",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "36ceb4e171575fea410b861c216ec40e4d961e32507890e3e61ed282560523ba"
+    },
+    "82": {
+      "seconds_rank": 10,
+      "requests_rank": 8,
+      "object_bytes_rank": 20,
+      "historical_status": "ok",
+      "sql_sha256": "42a2eab479d0b986834b4f762412cff399cfa631052e389fe4a7859bb04906bc",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1998}]}"
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1998}]}"
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1998}]}"
+        }
+      ],
+      "plan_sha256": "081d513c354d9190e17812e1c7db269c266f0885f1b8e34da6d1fa0370d0564e"
+    },
+    "83": {
+      "seconds_rank": 27,
+      "requests_rank": 19,
+      "object_bytes_rank": 42,
+      "historical_status": "ok",
+      "sql_sha256": "c3fbde0ab4a2e2007ed8646f67fe4a5701a4836c1e8c329a045d7ff5f9919df4",
+      "archived_fdw_scans": [
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "household_demographics",
+          "household_demographics"
+        ],
+        [
+          "store",
+          "store"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "household_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_dow\",\"type\":\"long\",\"value\":1}]}"
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"ge\",\"field\":\"s_number_employees\",\"type\":\"long\",\"value\":200},{\"op\":\"le\",\"field\":\"s_number_employees\",\"type\":\"long\",\"value\":295}]}"
+        }
+      ],
+      "plan_sha256": "9be5333dc34e1d5c091a015e25f4efced8afeea40da7d2bdf95d96f12d304855"
+    },
+    "84": {
+      "seconds_rank": 11,
+      "requests_rank": 7,
+      "object_bytes_rank": 10,
+      "historical_status": "ok",
+      "sql_sha256": "3210c7b9423fe26cb7ca2a57c5c0ddf8ac3f6612fb115aec2e372ba0d71f95fb",
+      "archived_fdw_scans": [
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "item",
+          "item"
+        ],
+        [
+          "promotion",
+          "promotion"
+        ],
+        [
+          "store",
+          "store"
+        ],
+        [
+          "store_returns",
+          "store_returns"
+        ],
+        [
+          "catalog_sales",
+          "catalog_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_1"
+        ],
+        [
+          "item",
+          "item_1"
+        ],
+        [
+          "promotion",
+          "promotion_1"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "catalog_page",
+          "catalog_page"
+        ],
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim_2"
+        ],
+        [
+          "item",
+          "item_2"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ],
+        [
+          "web_site",
+          "web_site"
+        ],
+        [
+          "promotion",
+          "promotion_2"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "store_returns",
+          "alias": "store_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store",
+          "alias": "store",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "store_sales",
+          "alias": "store_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "promotion",
+          "alias": "promotion",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_page",
+          "alias": "catalog_page",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_sales",
+          "alias": "catalog_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "promotion",
+          "alias": "promotion_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_site",
+          "alias": "web_site",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "item",
+          "alias": "item_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "promotion",
+          "alias": "promotion_2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "1005ef42ac578863a1ae91e2814f7784b242a03396e2f80aa91b5fdaeab666cb"
+    },
+    "86": {
+      "seconds_rank": 53,
+      "requests_rank": 37,
+      "object_bytes_rank": 13,
+      "historical_status": "ok",
+      "sql_sha256": "e92bf2b577be880815cbdea0eeb806f9355c7794ab36caef6d81edeb7b6e6b21",
+      "archived_fdw_scans": [
+        [
+          "inventory",
+          "inventory"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "store_sales",
+          "store_sales"
+        ],
+        [
+          "item",
+          "item"
+        ]
+      ],
+      "missing_relation": "inventory"
+    },
+    "89": {
+      "seconds_rank": null,
+      "requests_rank": null,
+      "object_bytes_rank": null,
+      "historical_status": "timeout",
+      "sql_sha256": "ab5df9a565ae0794510f922553185ac91dd4b1c23783690f311253575a46384c",
+      "archived_fdw_scans": [
+        [
+          "web_sales",
+          "web_sales"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "customer_demographics",
+          "cd2"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "customer_demographics",
+          "cd1"
+        ],
+        [
+          "reason",
+          "reason"
+        ],
+        [
+          "web_page",
+          "web_page"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_demographics",
+          "alias": "cd1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "reason",
+          "alias": "reason",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_demographics",
+          "alias": "cd2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_page",
+          "alias": "web_page",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "web_sales",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 2,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":1998}]}"
+        }
+      ],
+      "plan_sha256": "7bc4f01e9f9b89704bed41687d073250be5e9f7db52f81b40e6272a843f3ec71"
+    },
+    "95": {
+      "seconds_rank": 2,
+      "requests_rank": 6,
+      "object_bytes_rank": 1,
+      "historical_status": "ok",
+      "sql_sha256": "884be07b6e6626952f8c03d5d4d59685098f199e3adb76a333592f9a022a4423",
+      "archived_fdw_scans": [
+        [
+          "customer_demographics",
+          "customer_demographics"
+        ],
+        [
+          "customer",
+          "customer"
+        ],
+        [
+          "household_demographics",
+          "household_demographics"
+        ],
+        [
+          "catalog_returns",
+          "catalog_returns"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "call_center",
+          "call_center"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "customer_demographics",
+          "alias": "customer_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer",
+          "alias": "customer",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "household_demographics",
+          "alias": "household_demographics",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "call_center",
+          "alias": "call_center",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "catalog_returns",
+          "alias": "catalog_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Custom Scan",
+          "provider": "LakehouseManagedScan",
+          "candidate_columns": 3,
+          "predicate": "{\"and\":[{\"op\":\"eq\",\"field\":\"d_year\",\"type\":\"long\",\"value\":2000},{\"op\":\"eq\",\"field\":\"d_moy\",\"type\":\"long\",\"value\":12}]}"
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "eb759316184a29fa3e9438c642884543e650fd7b4e15e7e60f6fbc0fae73bb80"
+    },
+    "98": {
+      "seconds_rank": 1,
+      "requests_rank": 2,
+      "object_bytes_rank": 7,
+      "historical_status": "ok",
+      "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+      "archived_fdw_scans": [
+        [
+          "web_sales",
+          "ws1"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "web_returns",
+          "wr1"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "web_sales",
+          "ws2"
+        ],
+        [
+          "web_site",
+          "web_site"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "web_sales",
+          "alias": "ws2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "wr1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "ws1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_site",
+          "alias": "web_site",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "06252d374164b4214e9996be429bf0267b52cf6baf4ccb89787293a90aea2e28"
+    },
+    "99": {
+      "seconds_rank": 8,
+      "requests_rank": 47,
+      "object_bytes_rank": 66,
+      "historical_status": "ok",
+      "sql_sha256": "3e2c1106f9429851af9eb920c4f33a4e9ba9aceb62de76f031546292dfb8906d",
+      "archived_fdw_scans": [
+        [
+          "web_sales",
+          "ws1_1"
+        ],
+        [
+          "web_sales",
+          "ws2"
+        ],
+        [
+          "web_sales",
+          "ws1"
+        ],
+        [
+          "customer_address",
+          "customer_address"
+        ],
+        [
+          "web_site",
+          "web_site"
+        ],
+        [
+          "date_dim",
+          "date_dim"
+        ],
+        [
+          "web_returns",
+          "web_returns"
+        ]
+      ],
+      "scans": [
+        {
+          "relation": "web_sales",
+          "alias": "ws1_1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "ws2",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_sales",
+          "alias": "ws1",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "customer_address",
+          "alias": "customer_address",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_returns",
+          "alias": "web_returns",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "date_dim",
+          "alias": "date_dim",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        },
+        {
+          "relation": "web_site",
+          "alias": "web_site",
+          "type": "Seq Scan",
+          "provider": null,
+          "candidate_columns": null,
+          "predicate": null
+        }
+      ],
+      "plan_sha256": "19a01d853c1c9e132d76480ceb10fa511a30aff8f69f46dabea188f0ebc84213"
+    }
+  }
+}

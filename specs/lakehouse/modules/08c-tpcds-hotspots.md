@@ -237,3 +237,91 @@ Use `plans/queryN.json` in the archive for original DuckDB EXPLAIN and all four 
 Keep legality, costing and read execution independently testable. PostgreSQL owns equivalence proofs, security barriers, row visibility, snapshot/parameter lifetimes and final result semantics. Where PG can enumerate an equivalent path, supply costs for first access, rescans, materializing a build, spill, projection and conservative overlap. Calibrate with scan invocation and row-count errors. Use the same portable Anvai Lake reader decision for Iceberg file/group selection and range scheduling in FDW, managed published reads, embedded Python and ProximaDB. Managed-overlay parity, concurrent budgets and external-engine bindings need their own tests. These FDW measurements qualify no production override or SF10 threshold. [Shared kernel selection contract](02d-embedded-published-reader.md#physical-tile-selection) · [Query telemetry and implementation gates](../21-cache-performance-plan.md)
 
 For training, attach the plan fingerprint, join type, estimated and actual rows per invocation, loops, build readiness, groups examined/pruned, separate request kinds, wire bytes, spill, elapsed time, completion and typed-result disposition to the measured action. Keep stable numeric dimensions in typed fields and version-specific operator or per-scan details in the nested event. Mark canceled latency right-censored and spend as observed-to-cancel. Exclude mismatched results from performance rewards. Train and validate across layouts, scales and query families with held-out pins. A file number or benchmark literal must never select a kernel or a PostgreSQL rewrite.
+
+## Ranked workload coverage of managed projection
+
+The DS3 AUTO cohort has 98 completed queries. The union of its separate top
+20 by latency, object requests and response bytes contains 31 query files.
+They account for 84.6% of completed statement-seconds, 84.7% of requests
+and 80.3% of bytes. We used the same 31 SQL files for both live scale
+inventories. SF10 tests coverage of those shapes and has no
+independently measured rank in this comparison. Five historical timeouts
+form a separate watchlist. [Cohort ranks](fixtures/tpcds-hotspots/sweeps.csv)
+
+For every query, the fixture checks the original SQL hash against the signed
+SF1 replay, records the foreign scans in its archived FDW plan, and obtains
+a new plain PostgreSQL EXPLAIN with locally enrolled managed relations. The
+new plans use serial execution and recorded statistics on fresh local
+relations. The fixture checks the running module against the #270 qualification
+build. These plans describe its choices under those settings. The
+archived replay and the ranking came from separate runs. Planning made
+zero requests to either configured adapter endpoint. Fixture setup used
+Lakekeeper to discover the pins. [Screen fixture](../../../src/test/lakehouse/fixtures/ranked-managed-projection.py)
+
+| Planner result for the 31 ranked files | Latency top 20 | Request top 20 | Byte top 20 | Distinct query files in the union |
+|---|---:|---:|---:|---|
+| At least one fact-scan projection candidate | 1 | 0 | 3 | q9, q31, q48 |
+| Candidates on dimensions only | 12 | 13 | 6 | q7, q13, q24, q25, q28, q30, q35, q45, q52, q58, q72, q82, q83, q95 |
+| Planned without a projection candidate | 7 | 7 | 7 | q4, q5, q18, q50, q68, q79, q81, q84, q98, q99 |
+| Missing inventory table | 0 | 0 | 4 | q23, q42, q43, q86 |
+
+Both catalogs supplied the same 22 table names, with independent UUIDs and
+pins per scale. All were Iceberg v2. Neither catalog supplied `inventory`
+or `ship_mode`. Of the five historical timeouts, q14, q15, q54 and q89
+planned with dimension candidates only. q76 requires `inventory`. The
+planner produced matching plan shapes at the two scales. Each scale has 49
+candidate scan nodes among the ranked completions and another 19 among the
+watchlist. The fact candidates are 15 `store_sales` nodes in q9 (one or two
+of 23 columns), six in q31 (four columns), and four in q48 (three columns).
+These counts identify plan nodes. At execution a branch can run zero or
+multiple times. [SF1 screen](fixtures/tpcds-hotspots/managed-projection-screen-sf1.json) · [SF1 full plans](fixtures/tpcds-hotspots/managed-projection-screen-sf1.plans.zip) · [SF10 screen](fixtures/tpcds-hotspots/managed-projection-screen-sf10.json) · [SF10 full plans](fixtures/tpcds-hotspots/managed-projection-screen-sf10.plans.zip)
+
+The shipped managed optimization requires a certified v3 cut, so none of
+these original v2 pins qualifies for narrowing under #270. Converting a
+table to v3 alone would also be insufficient for most candidate relations.
+Four of the five candidate relations carry user fields outside the current
+scoped v3 profile. For example, the 23-column `store_sales` schema includes
+12 decimal fields and `date_dim` includes a date. Only `reason` has a
+compatible set of types across its full descriptor. The scoped v3 reader currently validates the
+complete user schema against its supported field types before opening the
+file. [Kernel schema admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)
+
+Prioritize complete footer validation for a stable v2 schema before
+enabling projection on the fact paths. Qualify a repeated `store_sales`
+scan such as q31 on the actual pins. Include a missing or incompatible
+unselected field, delete obligations, overlay fallback, identical typed
+results and signed request counts. For the historical request top 20,
+the screen found zero fact candidates. Keep join pruning and repeated-scan
+costing on that track. Estimate a workload saving only after qualifying
+the affected scan and its share of statement cost. [Join tile gates](08e-iceberg-join-tiles.md#implementation-and-promotion-order)
+
+### Original q9 on a certified managed dimension
+
+We ran the original q9 SQL with the same pinned v2 `store_sales` foreign
+table on both builds. For `reason` we made one unpartitioned, delete-free
+v3 copy per scale and compared that same copy on the #268 and #270 readers.
+The fixture checks the complete copy in both directions with `EXCEPT ALL`.
+At each scale the original all-FDW PostgreSQL reference and both mixed
+executions returned exactly the same five typed NUMERIC values. SF1 had
+35 rows in the copy and SF10 had 75. [Original query](../../../scripts/perf/tpcds/queries99/query9.sql) · [Runtime fixture](../../../src/test/lakehouse/fixtures/ranked-managed-runtime.py)
+
+| Scale | Statement GETs, both builds | Statement response bytes, #268 → #270 | Parquet response bytes for `reason`, #268 → #270 | Statement bytes saved |
+|---|---:|---:|---:|---:|
+| SF1 | 896 | 58,441,418 → 58,440,878 | 1,085 → 545 | 540 |
+| SF10 | 7,706 | 579,433,796 → 579,433,148 | 1,246 → 598 | 648 |
+
+Each build issued three Parquet GETs for `reason` and zero statement HEADs.
+The #270 executor applied one of its three columns and visited the only
+row group. Ten of the 15 planned fact scans ran at each scale. The signed
+`store_sales` trace matched across builds, including 890 GETs at SF1 and
+7,700 at SF10. Executor attempt counts matched the observed object-store
+requests. This comparison isolates dimension projection on the mixed layout.
+It establishes no request-charge saving for q9 and supplies no paired latency
+estimate. [SF1 runtime receipt](fixtures/tpcds-hotspots/managed-runtime-q9-sf1.json) · [SF10 runtime receipt](fixtures/tpcds-hotspots/managed-runtime-q9-sf10.json)
+
+To replay, use the two Linux cluster installations described in the paired
+latency fixture, with the current build on `PGPORT`. Pass the runtime
+fixture `--scale`, `--before-port`, `--before-sha256`, `--module-sha256`,
+and an `--output` path. For `--pins`, pass a JSON object mapping
+`store_sales` and `reason` to the corresponding screen's snapshot IDs
+as unquoted integers. [Cluster setup](08f-shadow-estimates.md#paired-managed-projection-latency)
