@@ -172,7 +172,9 @@ use (a JSON number or a string for the numeric types). An equality delete
 keyed on the column meets the default in every row of such a file, as it
 meets a stored value. A default of a type this reader does not carry (date,
 time, timestamp, decimal, binary, uuid), or a value not of the field's
-type, is no default: the column a file lacks stays the schema-drift error.
+type — one the column cannot hold, as an int default beyond 32 bits or a
+float default beyond single precision — is no default: the column a file
+lacks stays the schema-drift error.
 The bound path still refuses a defaulted addition at admission (spec 14,
 row 8). Pins:
 `cargo test --lib` (`optional_column_added_after_a_file_reads_null`,

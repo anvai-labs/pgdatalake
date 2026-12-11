@@ -2130,7 +2130,7 @@ impl Absence {
             Absence::Default(DataType::Boolean, CellValue::Bool(b)) => {
                 Arc::new(BooleanArray::from(vec![Some(*b); rows]))
             }
-            Absence::Default(DataType::Int32, CellValue::Int64(v)) => {
+            Absence::Default(DataType::Int32, CellValue::Int64(v)) if i32::try_from(*v).is_ok() => {
                 Arc::new(Int32Array::from(vec![Some(*v as i32); rows]))
             }
             Absence::Default(DataType::Int64, CellValue::Int64(v)) => {

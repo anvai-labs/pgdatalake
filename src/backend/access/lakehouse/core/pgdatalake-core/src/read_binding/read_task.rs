@@ -501,8 +501,9 @@ impl PreparedReadPlan {
 /// was added. The metadata carries a JSON value -- a number or a string
 /// for the numeric types, as the writers spell either. `None` for a type
 /// this reader does not carry a default for (date, time, timestamp,
-/// decimal, binary, uuid): such a column a file lacks stays the
-/// schema-drift error.
+/// decimal, binary, uuid), and for a value that is not of the field's
+/// type -- a default the column's type cannot hold is no default: such a
+/// column a file lacks stays the schema-drift error.
 fn materialize_default(
     ty: &crate::catalog::metadata::IcebergType,
     json: &serde_json::Value,
@@ -513,15 +514,21 @@ fn materialize_default(
         serde_json::Value::String(s) => s.parse::<f64>().ok(),
         _ => None,
     };
+    let integer = || match json {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    };
     match ty {
         IT::Boolean => json.as_bool().map(CellValue::Bool),
-        IT::Int | IT::Long => match json {
-            serde_json::Value::Number(n) => n.as_i64(),
-            serde_json::Value::String(s) => s.parse::<i64>().ok(),
-            _ => None,
-        }
-        .map(CellValue::Int64),
-        IT::Float | IT::Double => number().filter(|f| f.is_finite()).map(CellValue::Float64),
+        IT::Int => integer()
+            .filter(|v| i32::try_from(*v).is_ok())
+            .map(CellValue::Int64),
+        IT::Long => integer().map(CellValue::Int64),
+        IT::Float => number()
+            .filter(|f| f.is_finite() && (*f as f32).is_finite())
+            .map(CellValue::Float64),
+        IT::Double => number().filter(|f| f.is_finite()).map(CellValue::Float64),
         IT::String => json.as_str().map(|s| CellValue::Str(s.to_owned())),
         _ => None,
     }
@@ -680,6 +687,8 @@ mod v3_position_tests {
                 vec![json!(2.25), json!("2.25")],
                 CellValue::Float64(2.25),
             ),
+            (IT::Float, vec![json!(3e38)], CellValue::Float64(3e38)),
+            (IT::Double, vec![json!(1e39)], CellValue::Float64(1e39)),
             (
                 IT::String,
                 vec![json!("none")],
@@ -695,8 +704,12 @@ mod v3_position_tests {
             }
         }
         // not carried: temporal and exact types, a value of another type, a
-        // non-finite float
+        // non-finite float, a value the column's type cannot hold (an int
+        // default beyond 32 bits, a float default beyond single precision)
         for (ty, spelling) in [
+            (IT::Int, json!(7_000_000_000_i64)),
+            (IT::Int, json!("7000000000")),
+            (IT::Float, json!(1e39)),
             (IT::Date, json!(19700)),
             (IT::Timestamp, json!("2024-01-01T00:00:00")),
             (
