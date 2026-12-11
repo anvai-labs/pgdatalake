@@ -42,8 +42,8 @@ and allows the legacy Parquet name lookup for fully untagged files. With schema
 history, the snapshot must identify a known schema. The planner admits
 top-level rename and reorder, since the manifest can contain files written
 under different schemas. It also admits a field an EARLIER schema lacks when
-the snapshot's schema has it optional and without an initial default (spec 05
-§4, 2026-12-11): the files written before it read NULL for it, and only
+the snapshot's schema has it optional and without an initial default, and no
+retained schema carries a default for it (spec 05 §4, 2026-12-11): the files written before it read NULL for it, and only
 those — the admission names the IDs a file may lack, and any other missing
 expected ID stays the file-open refusal it was. A field only a LATER schema
 has was added after that snapshot and does not concern it. In every case two

@@ -124,6 +124,15 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
+    /// Whether a file open carries the table's per-column schema (spec 05
+    /// §4): always on the unscoped path, and on a scoped read only when its
+    /// admission named fields a file may lack.
+    fn reads_column_schema(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_none_or(|scope| !scope.absent.is_empty())
+    }
+
     /// `legacy`, under the storage authority the table was observed with.
     pub(crate) fn legacy_under(
         plan: ScanPlan,
@@ -407,7 +416,7 @@ impl PreparedReadPlan {
         // NULL. A required column, or one with an initial default, is not
         // NULL where a file lacks it.
         let schema_columns: BTreeMap<String, SchemaColumn>;
-        let columns = if scope.is_none_or(|scope| !scope.absent.is_empty()) {
+        let columns = if self.reads_column_schema() {
             schema_columns = self
                 .schema
                 .fields
@@ -498,6 +507,7 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
 mod v3_position_tests {
     use super::*;
     use crate::scan::ScanPlan;
+    use std::collections::BTreeSet;
 
     const PLAIN: &str = "s3://warehouse/ns/events/data/a.parquet";
     const VECTORED: &str = "s3://warehouse/ns/events/data/b.parquet";
@@ -575,6 +585,50 @@ mod v3_position_tests {
             authority: ReadAuthority::PerOpen,
             skip_file_head: false,
         }
+    }
+
+    fn scoped_plan(absent: AbsentFields) -> PreparedReadPlan {
+        let mut prepared = plan();
+        prepared.scope = Some(TaskScope {
+            root: S3ReadRoot::parse("s3://warehouse/ns/events".into()).unwrap(),
+            field_mode: ScopedFieldMode::Evolved,
+            fields: BTreeMap::from([(
+                "id".to_owned(),
+                (1, crate::catalog::metadata::IcebergType::Long),
+            )]),
+            absent,
+        });
+        prepared
+    }
+
+    /// Module 06b: the absent fields the admission named survive the export
+    /// a parallel worker reassembles the read from, and decide which reads
+    /// carry the per-column schema.
+    #[test]
+    fn an_export_carries_the_absent_fields_and_an_import_rebuilds_them() {
+        let absent = BTreeSet::from([3]);
+        let exported = scoped_plan(absent.clone()).to_export();
+        assert_eq!(exported.absent, absent);
+        let imported = PreparedReadPlan::from_export(exported).unwrap();
+        let scope = imported
+            .scope
+            .as_ref()
+            .expect("the scope survived the export");
+        assert!(matches!(scope.field_mode, ScopedFieldMode::Evolved));
+        assert_eq!(scope.absent, absent);
+        assert!(imported.reads_column_schema());
+
+        // an export from before the field existed names nothing: the
+        // stricter direction, a file may lack no expected ID
+        let mut json = serde_json::to_value(scoped_plan(absent).to_export()).unwrap();
+        json.as_object_mut().unwrap().remove("absent");
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_value(json).unwrap()).unwrap();
+        assert!(imported.scope.as_ref().unwrap().absent.is_empty());
+        assert!(!imported.reads_column_schema());
+
+        // unscoped reads always carry the column schema
+        assert!(plan().reads_column_schema());
     }
 
     #[test]

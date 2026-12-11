@@ -499,7 +499,19 @@ fn snapshot_schema<'a>(
                             .iter()
                             .find(|field| field.id == *id)
                             .expect("fields_by_id kept every field");
-                        if field.required || field.initial_default.is_some() {
+                        // a default any retained schema carried for the
+                        // field counts too: the format lets a default be
+                        // set at the field's addition and never changed,
+                        // and a NULL read where that default stood would
+                        // be a wrong value
+                        let defaulted = field.initial_default.is_some()
+                            || schemas.values().any(|schema| {
+                                schema
+                                    .fields
+                                    .iter()
+                                    .any(|other| other.id == *id && other.initial_default.is_some())
+                            });
+                        if field.required || defaulted {
                             return Err(ReadError::unsupported(
                                 "evolved bound reads require an added field to be optional and without an initial default",
                             ));
@@ -1139,6 +1151,26 @@ mod tests {
                 "{error:?}"
             );
         }
+
+        // a default any retained schema carried for the added field refuses
+        // it: the files written before it would read NULL where that
+        // default stood
+        let md = metadata(
+            json!([
+                schema(0, earlier.clone()),
+                schema(1, json!([id(), label(false), extra(false, None)])),
+                schema(2, json!([id(), label(false), extra(false, Some("x"))]))
+            ]),
+            1,
+        );
+        let snapshot = &md.snapshots[0];
+        let Err(error) = snapshot_schema(&md, snapshot) else {
+            panic!("an added field a later schema defaulted was admitted");
+        };
+        assert!(
+            error.1.contains("optional and without an initial default"),
+            "{error:?}"
+        );
 
         // a snapshot whose schema dropped a field an earlier schema has is
         // refused: files written before the drop carry it, and a delete

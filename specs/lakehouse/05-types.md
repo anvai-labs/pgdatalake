@@ -155,8 +155,9 @@ row, any other value none. **The bound path followed (2026-12-11).** Its
 admission refused a table whose retained schemas differed in any field, so
 one added optional column made every pinned read of the table fail. Now a
 field an EARLIER schema lacks — one the snapshot's schema added — is
-admitted when it is optional and without an initial default, and a file
-written before it reads NULL for it there as well; a field only a LATER
+admitted when it is optional and without an initial default in every
+retained schema, and a file written before it reads NULL for it there as
+well; a field only a LATER
 schema has was added after that snapshot and does not concern it. A
 snapshot whose schema dropped a field (a delete keyed on it could not be
 resolved), and a field whose type or requiredness differs between two
