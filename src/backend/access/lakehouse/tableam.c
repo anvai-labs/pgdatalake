@@ -3156,6 +3156,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 						 errmsg("lakehouse: could not open task %llu (%s): %s",
 								(unsigned long long) scan->current_task,
 								file, errbuf)));
+			lakehouse_telemetry_managed_file_open(scan->rows);
 			scan->row_in_task = 0;
 			scan->cur_task_path = file;
 			scan->batch_valid = false;

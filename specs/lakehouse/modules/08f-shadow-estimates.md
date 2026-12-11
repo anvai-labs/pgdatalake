@@ -152,9 +152,8 @@ The independent manifest acquisition cost 136 GETs and 3 HEADs per scale,
 with 23,936 bytes at SF1 and 24,077 bytes at SF10.
 These requests would matter if a host opened manifests solely to forecast.
 Keep a scoped local summary or reuse already-required manifest work before
-considering a serving path. Next, test a layout where partition selection
-changes the set of manifests read, and vary row-group coverage inside surviving
-files. Both can break the shared-cost assumption exercised here.
+considering a serving path. The next qualification varies manifest traversal
+and row-group coverage inside one surviving file. [Measured outcomes](#manifest-traversal-and-within-file-coverage)
 [SF1 receipt](fixtures/managed-file-forecast-sf1.json) · [SF10 receipt](fixtures/managed-file-forecast-sf10.json)
 
 Build the fixture host in the Rust workspace, then run from the repository
@@ -164,4 +163,67 @@ source pin `1016580327535227548` for the larger input.
 ```sh
 cargo build --locked --release --manifest-path src/backend/access/lakehouse/core/Cargo.toml --example file_pass_forecast
 python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf1 --source-pin 6059338192992041751 --split-files src/backend/access/lakehouse/core/target/release/examples/file_pass_forecast --output /tmp/split-sf1.json
+```
+
+## Manifest traversal and within-file coverage
+
+The SF1 and SF10 controls use the same retained catalog-sales rows as the
+previous qualification. Two disjoint date-band appends produced two data
+manifests. Trino sorted each band by item and wrote Parquet groups of up to
+8,192 rows. Each comparison uses one pinned, delete-free v3 copy, one
+identity partition field, the same three projected columns and serial scans.
+Each query's ordered aggregate matched both the pinned Trino source and copy.
+
+For each host path the fixture calibrated on one complete pass, then froze
+three candidate forecasts before either selective query ran. The date-band
+candidate assumes the same metadata traversal and unchanged within-file
+coverage. A second candidate changes only the manifest set. A third retains
+the file ordinals and completes the query but adds an item bound inside each
+file. The shared kernel declined both changed physical scopes. The FDW and
+managed role bindings are checked separately. Each statement still passes its
+reader's ordinary admission and evaluates the exact SQL predicate.
+
+The independent metadata control reads the manifest list, then compares
+opening both data manifests with opening only the one whose identity bounds
+include the band. Both traversals located the same surviving file. This
+fixture restricts that comparison to a verified single spec with no deletes.
+The signed native traces show which manifests each serving reader actually
+opened. Manifest-list inspection, independent manifest reads and footer
+inspection each have separate receipts; they are outside the query's cost.
+
+| Scale | Pinned predicate | Matching rows | Row groups retained / examined | GETs | Origin response bytes |
+|---|---|---:|---:|---:|---:|
+| SF1 | date band | 72,518 | 9 / 9 | 33 | 145,858 |
+| SF1 | date band + item bound | 32,777 | 5 / 9 | 21 | 95,419 |
+| SF10 | date band | 729,796 | 90 / 90 | 276 | 924,508 |
+| SF10 | date band + item bound | 368,646 | 46 / 90 | 144 | 505,371 |
+
+Each row represents one execution per host path. Managed and FDW agreed on
+the signed request multisets, exact result, and groups examined and pruned.
+The whole-band forecast matched GETs and bytes on both scales. Adding the
+item bound retained the same Parquet file but changed the read ranges. Using
+the whole-file forecast for that candidate would overstate its cost.
+
+Both native paths read both manifests in all six query shapes across the two
+scales. One manifest GET per statement with the selected band was disjoint,
+carrying 9,091 bytes at SF1 and 11,628 bytes at SF10. The independent traversal of manifest
+objects alone went from two GETs and two HEADs to one GET and one HEAD.
+These counts describe two different transports. The native meter observed
+zero HEADs during the queries. A manifest skip in the serving reader still
+needs versioned summary admission, delete applicability, error semantics and
+identity checks on the authorized pin.
+
+For the next cost model, charge the shared traversal separately and score
+only the ranges that a reader can schedule inside the surviving files.
+A retained-group fraction alone cannot price footer reads, projected column
+chunks or range unions across groups. Keep the native fallback for an
+uncertified physical scope. This trial measures origin I/O on sorted copies;
+it supplies no workload-wide latency estimate.
+[SF1 receipt](fixtures/reader-coverage-geometry-sf1.json) · [SF10 receipt](fixtures/reader-coverage-geometry-sf10.json) · [Managed event semantics](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+To replay, build the same fixture driver as above. The command below uses
+the SF1 pin. Use the SF10 pin above for the second run.
+
+```sh
+python3 src/test/lakehouse/fixtures/reader-coverage-geometry.py --scale sf1 --source-pin 6059338192992041751 --driver src/backend/access/lakehouse/core/target/release/examples/file_pass_forecast --output /tmp/coverage-sf1.json
 ```

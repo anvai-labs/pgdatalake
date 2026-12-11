@@ -155,6 +155,8 @@ lakehouse_commit_errcode(LakehouseWriteEntry *entry)
 
 extern Oid	lakehouse_am_oid(void);
 extern void install_lakehouse_count_exec(void);
+struct RowsHandle;
+extern void lakehouse_telemetry_managed_file_open(struct RowsHandle *rows);
 extern void install_lakehouse_telemetry(void);
 extern MemoryContext lakehouse_executor_context(void);
 extern void install_lakehouse_scan_stats(void);

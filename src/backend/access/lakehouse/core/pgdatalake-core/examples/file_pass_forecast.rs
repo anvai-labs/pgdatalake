@@ -12,6 +12,8 @@ use serde::Deserialize;
 struct Target {
     demand: FileReadDemand,
     selected: Vec<usize>,
+    /// Omit when the candidate shares the full calibration binding.
+    scope: Option<FilePassScope>,
 }
 
 #[derive(Deserialize)]
@@ -42,7 +44,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let forecasts: BTreeMap<_, _> = c
         .targets
         .into_iter()
-        .map(|(name, t)| (name, summary.forecast(&c.scope, t.demand, &t.selected)))
+        .map(|(name, t)| {
+            let target = t.scope.as_ref().unwrap_or(&c.scope);
+            (name, summary.forecast(target, t.demand, &t.selected))
+        })
         .collect();
     serde_json::to_writer(io::stdout().lock(), &forecasts)?;
     Ok(())

@@ -358,6 +358,30 @@ def exercise(db, directory):
         """).splitlines()
         assert counts == ["1", "0", "1|t", "6", "0|0", "10", "4|t", "0"], counts
 
+        # A suspended scan must not inherit the intervening complete scan's
+        # file opens. Committed staged rows have no published-file handle.
+        since = sql(db, "SELECT clock_timestamp()")
+        sql(db, SERIAL + """
+            SET lakehouse.telemetry = on;
+            BEGIN;
+            DECLARE part CURSOR FOR SELECT score FROM events;
+            FETCH 1 FROM part;
+            SELECT sum(score) FROM events;
+            CLOSE part;
+            COMMIT;
+            SELECT sum(score) FROM evst;
+            SET lakehouse.telemetry = off;
+            SELECT sum(score) FROM events;
+        """)
+        events = sql(db, f"""SELECT reader_event->'coverage' FROM lakehouse.query_stats
+                             WHERE captured_at >= '{since}'::timestamptz""").splitlines()
+        published = [json.loads(e)["managed_published"] for e in events]
+        assert sorted((v["file_opens"], v["row_groups_examined"], v["row_groups_pruned"])
+                      for v in published) == [(0, 0, 0), (1, 1, 0), (files, files, 0)], published
+        assert all(v["source"] == "tableam_getnextslot" and v["scope"] == "backend_executor_calls"
+                   and not v["parallel_workers_included"] for v in published)
+        receipt["managed_published_cursor_isolation"] = True
+
         staged_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM evst")
         assert "Gather" not in staged_plan, staged_plan
         assert sql(db, PARALLEL + "SELECT count(*), sum(score) FROM evst") == "3|6"

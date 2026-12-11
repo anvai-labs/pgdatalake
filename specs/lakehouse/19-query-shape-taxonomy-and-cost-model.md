@@ -96,7 +96,8 @@ The fork's 1.28 extension records one versioned `reader_event jsonb` per
 captured execution in the private `lakehouse.query_stats` table. Capture
 defaults on under the existing admin policy and retention. The ordinary
 published FDW and managed TableAM scan both contribute backend I/O. The
-FDW additionally supplies file and row-group coverage. The stock FDW
+FDW supplies plan-node file and row-group coverage. The managed reader
+reports footer decisions for published files opened by the TableAM row cursor. The stock FDW
 exposes execution counters in EXPLAIN. Embedded callers can read typed
 file and group counts from the shared Rust plan and batch stream.
 
@@ -106,6 +107,25 @@ file and group counts from the shared Rust plan and batch stream.
 | Frequent shape and outcome projections | Six stored generated columns: `hash_joins integer`, `executor_active_ms double precision`, and bigint `origin_gets`, `origin_bytes`, `row_groups_examined`, `row_groups_pruned`. PostgreSQL computes them on insert from the event so row and payload agree. Training can scan these values without detoasting or parsing the JSON document. |
 | Variable geometry and policy | The v1 event groups `executor`, `origin`, `shape`, `coverage` and a `scans` array. Each scan carries its plan-node ID, projected field counts by fixed/variable width and nullability, estimated plan width, window policy, opened file sizes from manifests, task counts, groups, and requested/peak granted open concurrency and grant waits. A nullable join-bound record describes build completion, observed keys and whether completion preceded first probe demand. |
 | Retain history on Iceberg | The tenant archive takes the same six ordinary scalar columns plus `reader_event text` (UTF-8 JSON). Long training scans can project those physical Parquet columns. Upgrade both the managed table and its enrolled Iceberg schema. Existing archives can drain historical scalar-only rows. New events stay in the local retention window until the complete archive schema is available. The operator share function refuses the private raw-event archive. |
+
+**Managed row-group coverage.** The optional `coverage.managed_published`
+object records `file_opens`, `row_groups_examined` and `row_groups_pruned`.
+One `tableam_getnextslot` claim of a published file handle counts once. Groups
+examined is the number in the opened footer, and groups pruned is the number
+excluded by the reader. A cursor that returns one row can account for that
+file's entire footer. Reopening a file on rescan counts again. Speculative
+opens never claimed by the cursor, staged rows, row-version lookups and
+separate COUNT paths are outside this source.
+
+The scope is the leader's active executor calls, including nested work.
+Between FETCH calls a suspended cursor accumulates nothing. Overlapping nested
+execution records can include the same work. Worker counts are excluded and
+`parallel_workers_included` is false. On a captured managed relation, zero
+means the cursor recorded no such work. A missing object gives no measurement.
+The existing generated row-group columns continue to describe FDW plan nodes.
+The managed fields live in JSONB and use the same telemetry switch and
+retention as the rest of the event.
+[Paired managed and FDW qualification](modules/08f-shadow-estimates.md#manifest-traversal-and-within-file-coverage)
 
 **Interpretation.** `executor_active_ms` is elapsed wall time inside the
 leader's ExecutorStart, Run and Finish calls, including nested work.
