@@ -258,16 +258,18 @@ A removal for table `T` runs as one unit:
    entries carry, and the manifest and manifest-list paths themselves. Every
    path must lie under the table's location; a path outside it refuses the
    whole removal.
-3. Exclude the current enrollment anchor, read from the binding records, and
-   every pin the certified chain names, read from the metadata in step 2; the
-   job neither locks nor removes them.
+3. Exclude the current ref and every tagged snapshot (`08-maintenance`), the
+   current enrollment anchor from the binding records, and every pin the
+   certified chain names from the metadata in step 2; the job neither locks
+   nor removes them.
    Take `retention_key(T, pin)` exclusively with
    `pg_try_advisory_xact_lock` for every remaining snapshot it intends to
    remove. A snapshot whose key it cannot take stays in the retained set; the
    job neither removes it nor any object it references.
 4. Recompute the retained set as every listed snapshot minus the ones whose
-   keys the job took, and mark for deletion only objects that no retained
-   snapshot references.
+   keys the job took, tracked by snapshot identity rather than key value so a
+   hash collision with an excluded pin cannot drop it, and mark for deletion
+   only objects that no retained snapshot references.
 5. Commit the metadata removal first, asserting the resolved table UUID and
    the `main` ref's snapshot ID in the commit (`catalog/commit.rs`,
    `AssertTableUUID` and `AssertRefSnapshotId` on `main`); a forced removal of
@@ -372,7 +374,7 @@ key. A second session reading the same pin must not block.
 
 Declare a cursor, savepoint, fetch once, roll back to the savepoint, then
 fetch again. The cut must still hold `retention_key`: the lock is owned by
-the top transaction or re-taken per fetch. Red today, because no lock is
+the top transaction, not re-taken per fetch. Red today, because no lock is
 taken at all.
 
 Delete one of those files from a job that does **not** take the key, and
@@ -388,9 +390,9 @@ enrollment — so it is not the current ref and not a chain pin. The removal
 clauses need the enumeration: expiring the second pin while the first cut's
 transaction is open must succeed and leave the shared file in place, because
 the first pin is still listed; the cut must read on to its last row; and
-after the cut ends, expiring the first pin must delete the shared file,
-because no listed snapshot references it then. The lock clause is the first
-test's.
+after the cut ends and a re-enrollment moves the chain past it, expiring the
+first pin must delete the shared file, because no listed snapshot references
+it then. The lock clause is the first test's.
 
 **Blocked.** Re-enroll so the cut's pin leaves the chain, then expire that
 pin while the cut's transaction is open. The removal must refuse that
@@ -399,9 +401,9 @@ pin still in the chain is refused by the chain rule with no hold, and a
 current-ref pin by policy, so neither proves anything. The removal job is
 needed to run it.
 
-**Unqualified.** Fill a `WITH HOLD` cursor over a pin that is not the
-current ref, let its transaction commit, then expire that pin and fetch to
-the end. Rows come from
+**Unqualified.** Re-enroll so the cursor's pin leaves the chain, fill a
+`WITH HOLD` cursor over it, let its transaction commit, then expire that pin
+and fetch to the end. Rows come from
 the tuplestore, no object is opened, and no error is raised. The mechanism
 is sound — `PersistHoldablePortal` fills the tuplestore before the
 transaction releases its locks — but no test in the tree covers a `WITH
@@ -421,8 +423,8 @@ enumeration exists today, so this case cannot run until it lands.
 
 Require a provider outage to surface `08000`, never a retention error. Red
 today on the managed path, on the FDW task open, on a row read and on
-ANALYZE; the FDW scan start is the only path that already maps an outage to
-`08000`.
+ANALYZE; the FDW scan start and FDW statistics planning already map an
+outage to `08000`, though the latter suppresses it.
 
 Require a denied object read to surface `42501`, never a retention error.
 Red today on every path except the scoped FDW scan start; the pending-head
