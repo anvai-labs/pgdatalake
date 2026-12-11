@@ -53,7 +53,7 @@ impl LocalRunBinding<'_> {
             limits,
             self.enrollment.generation,
             move || authorize(self),
-            |token| {
+            |token, _| {
                 Ok(BoundReadObservation::observe_local(
                     self.table.root.clone(),
                     self.metadata_uri,

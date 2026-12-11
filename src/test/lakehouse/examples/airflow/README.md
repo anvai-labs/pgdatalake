@@ -24,7 +24,7 @@ fixture publisher -> approved pin, request and committed record on disk
 
 ## Run the example
 
-Use Python 3.12 and a non-root Linux account. Install PostgreSQL with the `file_fdw` contrib module. For the live profile also install the project's `lakehouse` extension into the same PostgreSQL installation. The repository's managed build includes both. Stock PostgreSQL 19 supports the [PGXS build](../../../../backend/access/lakehouse/stock/README.md).
+Use Python 3.12 and a non-root Linux account. Install PostgreSQL with the `file_fdw` contrib module. For the live profile also install the project's `lakehouse` extension into the same PostgreSQL installation. The example ran on stock PostgreSQL 19.0 and the managed 20devel build. The managed build includes both extensions. Stock PostgreSQL 19 supports the [PGXS build](../../../../backend/access/lakehouse/stock/README.md).
 
 From the repository root:
 
@@ -44,6 +44,7 @@ python src/test/lakehouse/examples/airflow/run_demo.py
 To exercise the project extension against the repository's local catalog and S3 fixtures, bring up the [reference stack](../../README.md) with its `smoke` warehouse, then run:
 
 ```sh
+make lakehouse-up
 python src/test/lakehouse/examples/airflow/run_demo.py --lakekeeper
 ```
 

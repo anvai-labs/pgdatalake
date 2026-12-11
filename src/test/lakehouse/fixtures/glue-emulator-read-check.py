@@ -86,6 +86,21 @@ def exercise(ready, directory):
         else:
             raise AssertionError(label)
 
+    # Lose access while GetTable is in flight. The missing object makes any
+    # attempted storage read observable via the provider's NotFound error.
+    missing = dict(definition, Parameters={"table_type": "ICEBERG", "metadata_location": ROOT + "/missing"})
+    glue.update_table(CatalogId=account, DatabaseName="sales", TableInput=missing)
+    completed_lookups = []
+    def expire_after_lookup(**_kwargs):
+        completed_lookups.append(True)
+    event = "after-call.glue.GetTable"
+    glue.meta.events.register(event, expire_after_lookup)
+    try:
+        refused("revoked_after_lookup_before_storage", PermissionError,
+                lambda: None if completed_lookups else 1)
+        assert len(completed_lookups) == 1
+    finally:
+        glue.meta.events.unregister(event, expire_after_lookup)
     glue.update_table(CatalogId=account, DatabaseName="sales", TableInput=dict(definition, Parameters={}))
     refused("ordinary_external_table", ValueError)
     foreign = dict(definition, Parameters={"table_type": "ICEBERG", "metadata_location": f"s3://{BUCKET}/sibling/missing"})

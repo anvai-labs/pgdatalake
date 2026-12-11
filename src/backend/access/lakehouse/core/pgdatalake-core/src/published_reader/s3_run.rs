@@ -55,9 +55,9 @@ impl S3PublishedTable {
             limits,
             enrollment.generation,
             authorize,
-            |token| {
+            |token, check_grant| {
                 let uri = resolve_metadata()?;
-                token.check()?;
+                check_grant()?;
                 let options = S3Options {
                     endpoint: Some(self.endpoint.clone()),
                     region: Some(self.region.clone()),

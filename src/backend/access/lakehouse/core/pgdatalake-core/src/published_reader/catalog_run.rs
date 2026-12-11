@@ -52,7 +52,7 @@ impl CatalogRunBinding<'_> {
             limits,
             self.generation,
             move || authorize(self),
-            |token| {
+            |token, _| {
                 self.table.observe_with_errors(
                     self.namespace,
                     self.table_name,

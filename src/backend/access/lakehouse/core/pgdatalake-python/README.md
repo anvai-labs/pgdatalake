@@ -47,4 +47,4 @@ dpkg-deb -x "$work/$pkg" "$work/root"
 python src/test/lakehouse/fixtures/glue-emulator-read-check.py "$work/root/opt/aws-emulator/bin/aws-emulator"
 ```
 
-The worker uses the emulator's generated CA for SDK and native S3 calls. The successful receipt includes snapshot `9007199254740993`, field 7 and six rows. The same run exercises a missing table, a regular external table, an out-of-scope metadata pointer and a revoked grant. [Glue smoke and full call example](../../../../../test/lakehouse/fixtures/glue-emulator-read-check.py) · [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/)
+The worker uses the emulator's generated CA for SDK and native S3 calls. The successful receipt includes snapshot `9007199254740993`, field 7 and six rows. The same run exercises a missing table, a regular external table, an out-of-scope metadata pointer and grants revoked before lookup and between Glue and S3. [Glue smoke and full call example](../../../../../test/lakehouse/fixtures/glue-emulator-read-check.py) · [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/)
