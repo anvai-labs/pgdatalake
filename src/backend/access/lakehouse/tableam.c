@@ -1814,6 +1814,23 @@ get_write_entry(Relation rel)
 						 RelationGetRelationName(rel))));
 
 	/*
+	 * a temporary table takes no identity, whichever way it is named:
+	 * attach_table refuses one (extension 1.41), and an identity in WITH
+	 * options would leave the rows staged through this entry in the ledger
+	 * after the session that owns the table has ended, under a relation id
+	 * that names nothing
+	 */
+	if (!bound && have_identity &&
+		RelationGetForm(rel)->relpersistence == RELPERSISTENCE_TEMP)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a temporary table cannot take a lakehouse identity"),
+				 errdetail("An identity is a row keyed by the table's OID and"
+						   " the rows staged for it, and a temporary table ends"
+						   " with its session."),
+				 errhint("Create the table as a regular table.")));
+
+	/*
 	 * The identity strings were pstrdup'd into the caller's context; the
 	 * entry re-copies them into its own transaction context below.
 	 */
