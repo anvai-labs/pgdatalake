@@ -34,6 +34,8 @@ The first two modes run without a catalog listener, sidecar or PostgreSQL server
 
 ## Attachment contract
 
+A direct descriptor identifies where to fetch the enrolled metadata. The [shared run record](01d-run-input-foundation.md#wire-and-replay-rules) identifies which result to replay across workers. A worker reacquires a scoped storage handle using the enrollment. For named attachments, verify all requested members against one independently fetched publisher revision.
+
 Module 01 implements the `PublishedResolver` interface for an independently enrolled static source. The host selects the authority kind (`rest_catalog`, `static_metadata` or `versioned_index`). Catalog or index content cannot select the host's credentials, change the storage endpoint, or activate a local filesystem backend. A serialized attachment identifies the request. A live host grant supplies authority and determines when it must be refreshed.
 
 | Input | Rule on open |

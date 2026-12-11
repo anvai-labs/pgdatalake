@@ -2,6 +2,8 @@
 
 For Python, PostgreSQL and native hosts, the proposed [catalog admission boundary](01a-catalog-contract.md#repository-and-package-boundaries) supplies the same scoped input to this reader. Each host owns authentication, residual evaluation and batch lifetime at its boundary.
 
+For a retried job, recover the selected snapshot and field IDs before acquiring a fresh capability for the worker. The host owns the run record and the storage used to recover it. [Selection and reopen contract](01d-run-input-foundation.md#wire-and-replay-rules)
+
 The public Rust interface opens one authorized, serial scan of a published
 Iceberg snapshot. The work packages below identify the supported Rust profile
 and the pending host integrations. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).

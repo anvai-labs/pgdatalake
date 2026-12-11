@@ -4,6 +4,8 @@ For cross-catalog integration, start with the [table definition and read-admissi
 
 For embedded jobs that already own an Iceberg metadata file, see [serverless attachment on disk and object stores](modules/01b-serverless-catalog-attach.md) and its local Python smoke test.
 
+The [run-input foundation](modules/01d-run-input-foundation.md) specifies the shared wire record, independent grant checks, cross-resolver smoke and staged delivery gates for catalog and embedded hosts.
+
 For work on reusable Iceberg execution start at the [embedded reader contract and dependency order](modules/02d-embedded-published-reader.md). The released PostgreSQL reader provides the recovery baseline. Python and native Rust adapters are proposed consumers.
 
 The [foundation audit and delivery schedule](20-foundation-audit.md) records the current implementation, release evidence and dependencies.

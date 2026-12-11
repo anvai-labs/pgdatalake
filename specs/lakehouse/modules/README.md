@@ -19,6 +19,7 @@ Cross-cutting module specs (owned by their work package, indexed here for
 discoverability): [catalog definition and admission](01a-catalog-contract.md) (01/06),
 [serverless filesystem and object-store attachment](01b-serverless-catalog-attach.md) (01/02/08),
 [embedded workload experiments and choice of resolver](01c-embedded-workload-experiments.md) (01/02/06/08),
+[run input, conformance smokes and implementation order](01d-run-input-foundation.md) (00/01/02/06/08/10),
 [catalog sources and adapter qualification](09b-catalog-integration-profiles.md) (01/08/09),
 [BI reuse](02a-bi-reuse.md) (02),
 [physical file readers and planner dependencies](02f-file-reader-dispatch.md) (01/02/03/06/08),

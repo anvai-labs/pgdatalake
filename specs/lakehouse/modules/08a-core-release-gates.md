@@ -1,5 +1,7 @@
 # Core release contracts and milestone receipts
 
+For a new catalog or embedded source use the [grounding rules and executable smoke matrix](01d-run-input-foundation.md#redgreen-smoke-contracts). Record the exact operation, host, provenance of expected values, request trace and observed runtime before promoting the profile.
+
 **Owner** Qualification (08). Core #61 exercises an ordinary scoped read on two tenant connections. #63–65 exercise bound SQL capture, durable send and recovery in a controlled worker fixture. #69 can validate governed observations from an external runner. The table lists the original failing case and the complete exit required for each customer journey. [Current dependency tracker](../PROGRESS.md#current-dependency-order)
 
 | Gate, owner and dependencies | Reproduce failure first | Required smoke after integration |

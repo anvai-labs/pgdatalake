@@ -31,6 +31,8 @@ The concrete starting point is `PublishedTable::new` plus `open` or `prepare`. T
 
 ## Small interfaces and their owners
 
+Use the [v1 request, selected input and conformance cases](01d-run-input-foundation.md) when implementing either side of these interfaces. A catalog can supply an exact pin as well as a current head. Each worker reopens the selected publication under its own grant.
+
 An enrollment can also select an immutable metadata file on local disk or in an object store. The [serverless attachment design](01b-serverless-catalog-attach.md) supplies the same admitted snapshot with zero REST catalog requests and defines an optional persistent name index.
 
 The host records which input the caller requested and when it may change. An exact publication survives a retry subject to retention and authorization. A named release binds a publisher revision. A current-source request consults the authoritative catalog. The [workload experiments](01c-embedded-workload-experiments.md) specify retry, multi-input and offline behavior for these selections.

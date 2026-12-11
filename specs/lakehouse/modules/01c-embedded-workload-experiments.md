@@ -33,6 +33,8 @@ uv run --no-project --with 'pyiceberg[sql-sqlite,pyarrow]==0.10.0' python specs/
 
 ## Selection, access and execution
 
+The [run-input foundation](01d-run-input-foundation.md) turns these workload decisions into a wire contract, an executable create-once/recover model and a REST/static parity smoke.
+
 ```text
  caller asks for input           who resolves the data identity
  ---------------------          ------------------------------
