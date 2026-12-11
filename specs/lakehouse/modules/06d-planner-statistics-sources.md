@@ -79,6 +79,8 @@ Two pins live in the fixtures that own those tables. `fdw-count-check.py`'s mixe
 
 ## Next
 
+The projected-range qualification runs with `lakehouse.stats_source=recorded` and records the memo capacity. When costing a whole statement under `dynamic`, add planning requests according to the pointer check and memo outcome, then account for the physical scan. [Projected-range qualification](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)
+
 The default stays `recorded`. Making it `dynamic` is its own slice: every fixture that plans an unanalyzed table at the core's default estimates, or asserts that planning makes no request, is re-pinned there, so that behavior change is reviewed on its own.
 
 [Provider](../../../src/backend/access/lakehouse/fdw_stats.c) · [Core export](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs) · [Fixture](../../../src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py)

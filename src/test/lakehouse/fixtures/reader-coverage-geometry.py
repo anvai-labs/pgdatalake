@@ -135,11 +135,9 @@ def trace(requests, files, manifest_list, manifest_ids):
                 p: scale.io_totals(rs) for p, rs in by_file.items()}
 
 
-def freeze(driver, f, arm, paths, selected, files, baseline, manifests, eligible, band, threshold):
+def bound_scope(f, arm, full_geometry):
     reader = [f.receipt["local_client_install_module_sha256"], arm, f.receipt["reader_settings"],
               f.receipt["effective_scan_settings"], "signed-loopback-s3"]
-    geometry = [paths, f.md["schemas"], f.md["partition-specs"], scale.COLUMNS]
-    full_geometry = [geometry, sorted(manifests), "whole-files"]
     if arm == "managed_on":
         full = scale.file_pass_scope(f.db, f.role, f.admin, f.md, f.pin, full_geometry, reader)
     else:
@@ -153,6 +151,12 @@ def freeze(driver, f, arm, paths, selected, files, baseline, manifests, eligible
         admission, = f.admin.fetchall()
         full = {"visibility": digest([f.db, admission]), "table_uuid": f.md["table-uuid"], "snapshot_id": str(f.pin),
                 "geometry": digest(full_geometry), "reader_profile": digest(reader)}
+    return full
+
+
+def freeze(driver, f, arm, paths, selected, files, baseline, manifests, eligible, band, threshold):
+    geometry = [paths, f.md["schemas"], f.md["partition-specs"], scale.COLUMNS]
+    full = bound_scope(f, arm, [geometry, sorted(manifests), "whole-files"])
     # Hold the pin, authorization, read policy and file ordinals fixed. Only
     # the metadata traversal or the within-file coverage differs across targets.
     targets = {name: {"selected": selected, "demand": "complete_files_once", "scope": {**full, "geometry": geom}}

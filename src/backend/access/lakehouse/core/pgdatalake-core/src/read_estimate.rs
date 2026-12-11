@@ -2,6 +2,7 @@
 //! The host binds execution scope. This module never inspects a PostgreSQL plan.
 
 pub mod file_pass;
+pub mod projected_range;
 
 use std::collections::BTreeSet;
 

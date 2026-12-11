@@ -27,7 +27,7 @@ fn decimal_snapshot<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error
 }
 
 impl FilePassScope {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         !self.table_uuid.is_nil()
             && self.snapshot_id > 0
             && [&self.visibility, &self.geometry, &self.reader_profile]
@@ -47,7 +47,9 @@ pub struct FileReadIo {
 }
 
 impl FileReadIo {
-    fn plus(self, other: Self) -> Option<Self> {
+    /// Combine disjoint accounting components, declining unrepresentable totals.
+    #[must_use]
+    pub fn checked_add(self, other: Self) -> Option<Self> {
         Some(Self {
             gets: self.gets.checked_add(other.gets)?,
             heads: self.heads.checked_add(other.heads)?,
@@ -88,7 +90,11 @@ impl FilePassSummary {
             || files.is_empty()
             || files.iter().any(|f| f.gets == 0)
             || (shared.response_bytes > 0 && shared.gets == 0)
-            || files.iter().copied().try_fold(shared, FileReadIo::plus)? != observed
+            || files
+                .iter()
+                .copied()
+                .try_fold(shared, FileReadIo::checked_add)?
+                != observed
         {
             return None;
         }
@@ -118,7 +124,7 @@ impl FilePassSummary {
         }
         selected
             .iter()
-            .try_fold(self.shared, |io, &i| io.plus(*self.files.get(i)?))
+            .try_fold(self.shared, |io, &i| io.checked_add(*self.files.get(i)?))
     }
 }
 
