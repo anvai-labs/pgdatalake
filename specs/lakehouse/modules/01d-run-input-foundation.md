@@ -47,6 +47,12 @@ The [JSON Schema](fixtures/run-input-v1.schema.json) describes a committed recor
 
 The [qualification validator](../../../scripts/qualification/run_input.py) checks the record alone, or compares it with original request bytes using `--request`. For release records `--release` also checks the supervisor's independent manifest. A bare structural pass establishes wire compatibility. The SQLite implementation in the validator models host-owned recovery on a single machine. A host may implement this contract with a different durable store.
 
+### Rust host entry points
+
+The public `pgdatalake_core::catalog::run_input` module implements v1 decoding and offline identity checks. Decode the original bytes with `RunRequest::decode` before dispatching a resolver. Decode a candidate or recovered record with `RunRecord::decode`, then call `verify_assignment(&request, installation, run_id)` with the supervisor's values. For a fresh named release, also call `verify_release(&manifest)` with the authenticated publisher's immutable revision before committing the winner. An unversioned release name may select a revision once. An explicitly requested revision must match. A worker still obtains a fresh grant and reopens the recorded pin through its enrolled source. [Rust API](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/catalog/run_input.rs) · [External crate consumer tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/run_input.rs)
+
+Version 1 uses positive signed 64-bit binding generations to match PostgreSQL `bigint`. Numeric field and schema IDs use canonical JSON integers, with zero written as `0`. Identifiers contain Unicode scalar values. An exact empty selection carries JSON null. Only an unresolved current or release request omits the pin. A serialized Rust record preserves these distinctions and the original request digest. Retain the original request bytes independently for replay.
+
 ## Red/green smoke contracts
 
 | Rule | Tripwire and required observation | Evidence available now |
@@ -69,6 +75,7 @@ python scripts/qualification/test_run_input.py -v
 python scripts/qualification/test_catalog_attach_smoke.py -v
 python specs/lakehouse/modules/fixtures/static_attach_smoke.py
 python specs/lakehouse/modules/fixtures/test_embedded_resolution.py
+(cd src/backend/access/lakehouse/core && cargo test --locked --test run_input)
 ```
 
 ## Implementation order and promotion
@@ -77,7 +84,7 @@ The PostgreSQL baseline includes PR 259's managed Iceberg v3 pruning receipts at
 
 | Slice and dependency | First implementation and red case | Exit to the next consumer |
 |---|---|---|
-| 1. Wire and host selection, 00/01/08 | Adopt these request/record fixtures and independently bound supervisor inputs. Introduce the typed Rust representation behind module 01 and run the same invalid inputs in Rust. Keep persistence an injected host capability. | Cross-language encoding preserves null, signed bounds, projection order, strict versions and typed refusals. Evidence identifies the implementation revision and fixture digest. |
+| 1. Wire and host selection, 00/01/08 | Rust and Python read the same [wire cases](fixtures/run-wire-cases-v1.json). Both verify the original request, host key and named release membership. Rust exposes typed refusals. The host owns persistence and decides when to dispatch. | Run both suites on changes to the wire examples. Record the core revision and SHA-256 of the case file. A wire pass qualifies identity exchange. Gate 2 exercises source observation and authorization. |
 | 2. Reference catalog parity, 01/02/06b | Wrap `ReadBinding::observe_with_interrupt` and reuse its bounded metadata observation through planning. The existing `PublishedTable::open/prepare` callers remain the compatibility control. Advance or replace a real Lakekeeper table on the scoped S3 fixture. | Stock FDW and independent engine agree on parent and child at explicit pins. Compare refusal status, zero forbidden reads and request counts against the existing [scoped SQL smoke](../../../src/test/lakehouse/fixtures/scoped-read-check.py). Grant current-source and exact-read cells independently. |
 | 3. Embedded exact attach, 01/02d | Add the static resolver and trusted local-directory backend, then a distinct S3 attachment profile. Validate actual metadata bytes before planning. Test sibling roots, path replacement, expired credentials, partial streams and cancel before the next file opens. | Run the same published fixture through PostgreSQL and a fresh Python process, compare typed row bags and field IDs, then prove retained Arrow arrays survive close. Raw catalog results grant no protected-read support. [Embedded reader](02d-embedded-published-reader.md) |
 | 4. Named releases and fan-out, host/01/08 | Implement an authenticated publisher index and a durable host run store as needed. Exercise conditional publish, reply loss, two competing writers and a worker retry after output. Assign disjoint, reauthorized splits to ProximaDB. | One release revision across all requested inputs, one winner before dispatch, independent retry/cancellation evidence and a tested sink policy. Object-store CAS and local SQLite earn separate receipts. [Serverless attach](01b-serverless-catalog-attach.md) |

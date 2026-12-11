@@ -52,10 +52,15 @@ def unique_object(pairs):
     return result
 
 
+def wire_integer(token):
+    require(token != "-0", "noncanonical integer")
+    return int(token)
+
+
 def decode_json(raw):
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
-    return json.loads(raw, object_pairs_hook=unique_object)
+    return json.loads(raw, object_pairs_hook=unique_object, parse_int=wire_integer)
 
 
 def decode_record(raw):

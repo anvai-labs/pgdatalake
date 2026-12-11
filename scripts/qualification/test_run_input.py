@@ -27,6 +27,23 @@ def request():
 
 
 class RunInputTests(unittest.TestCase):
+    def test_shared_wire_controls(self):
+        cases = json.loads((FIXTURES / "run-wire-cases-v1.json").read_bytes())
+        for case in cases:
+            for target, filename, decoder in (("request", "run-request-v1.json", decode_request),
+                                              ("record", "run-input-v1.json", decode_record)):
+                if case["target"] not in (target, "both"):
+                    continue
+                with self.subTest(case=case["name"], target=target):
+                    base = (FIXTURES / filename).read_text(encoding="utf-8")
+                    self.assertEqual(base.count(case["before"]), 1)
+                    raw = base.replace(case["before"], case["after"]).encode()
+                    if case["accept"]:
+                        decoder(raw)
+                    else:
+                        with self.assertRaises(ValueError):
+                            decoder(raw)
+
     def test_discovery_definitions_and_execution_records_are_distinct(self):
         for name in ("catalog-table-definition-v1", "run-input-v1"):
             schema = json.loads((FIXTURES / f"{name}.schema.json").read_text())

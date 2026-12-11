@@ -86,7 +86,7 @@
         {"$ref": "#/$defs/current_source"}
       ]
     },
-    "text": {"type": "string", "pattern": "\\S"},
+    "text": {"type": "string", "pattern": "\\S", "not": {"pattern": "[\\uD800-\\uDFFF]"}},
     "digest": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
     "input": {
       "type": "object", "additionalProperties": false,
@@ -95,7 +95,7 @@
       "properties": {
         "resolved_by": {"enum": ["catalog", "static_metadata"]},
         "authority": {"$ref": "#/$defs/text"}, "profile": {"$ref": "#/$defs/text"},
-        "binding_id": {"$ref": "#/$defs/text"}, "generation": {"type": "integer", "minimum": 1},
+        "binding_id": {"$ref": "#/$defs/text"}, "generation": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
         "table_uuid": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f-]{36}$"},
         "ref": {"$ref": "#/$defs/text"},
         "snapshot_id": {"type": ["null", "string"], "pattern": "^(0|-?[1-9][0-9]{0,18})$"},
