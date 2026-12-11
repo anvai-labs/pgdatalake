@@ -39,12 +39,6 @@ deliberate:
      rule of spec 15 §4.3.1): the same load published again is the restored
      database's own snapshot — and the base rows the block carried are
      DUPLICATED beside the published ones.
-  8. The identity records travel by name (extension 1.39): the dump carries
-     `lakehouse.managed_table_attachments`, and a second restore gets its
-     attach rows back with one call, `lakehouse.reattach_dumped_tables()`,
-     which rotates the carried identity itself (a fresh ledger); the renamed
-     table's record follows its new name; `adopt_base` then reads the
-     published rows with no refusal.
   7. `lakehouse.adopt_base` (extension 1.38) is the readable-table step: it
      adopts the remote head as the table's base (managed_tables
      .base_snapshot_id, beside a zero-row published marker) — refused while
@@ -54,6 +48,12 @@ deliberate:
      of its own; a fresh staged table attached to the existing remote table
      reads nothing until the same call. The publish itself records that
      pointer (step 1 pins it).
+  8. The identity records travel by name (extension 1.39): the dump carries
+     `lakehouse.managed_table_attachments`, and a second restore gets its
+     attach rows back with one call, `lakehouse.reattach_dumped_tables()`,
+     which rotates the carried identity itself (a fresh ledger); the renamed
+     table's record follows its new name; `adopt_base` then reads the
+     published rows with no refusal.
   9. A lost flip, made by hand: the ledger calls the segment the last
      publish emitted unpublished again, and the base pointer is one snapshot
      behind, while the table's history holds its carrier. The next publish
@@ -117,7 +117,10 @@ def refused(result, text):
 
 def refusal(db, call):
     """(SQLSTATE, message, hint) of a refused call, read the way the regress
-    helper reads them; ("no error", "", "") when the call goes through."""
+    helper reads them; ("no error", "", "") when the call goes through.
+    The fields are joined with ASCII SOH: a message or a hint may contain
+    any printable character, and the separator must not be whitespace,
+    which q() strips from the ends (an empty hint ends the text)."""
     text = q(db, f"""
 CREATE OR REPLACE FUNCTION pg_temp.refusal() RETURNS text LANGUAGE plpgsql AS $$
 DECLARE s text; m text; h text;
@@ -126,12 +129,12 @@ BEGIN
     RETURN 'no error';
 EXCEPTION WHEN OTHERS THEN
     GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, h = PG_EXCEPTION_HINT;
-    RETURN s || '|' || m || '|' || coalesce(h, '');
+    RETURN s || chr(1) || m || chr(1) || coalesce(h, '');
 END $$;
 SELECT pg_temp.refusal();""")
     if text == "no error":
         return ("no error", "", "")
-    return tuple(text.split("|", 2))
+    return tuple(text.split(chr(1), 2))
 
 
 def main():

@@ -282,6 +282,10 @@ DROP TABLE reattach_heap2;
 -- OID, with nothing written; so is no regclass at all.
 SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('99999999'::regclass, 'ns.gone', 'reattach_srv')$$);
 SELECT pg_temp.refusal($$SELECT lakehouse.attach_table(NULL::regclass, 'ns.null', 'reattach_srv')$$);
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_s3.reattach_v', NULL, 'reattach_srv')$$);
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_s3.reattach_v', 'ns.null', NULL)$$);
+SELECT count(*) AS rows_without_identity FROM lakehouse.managed_tables
+ WHERE identity IS NULL OR serverid IS NULL;
 SELECT count(*) AS rows_for_gone FROM lakehouse.managed_tables
  WHERE identity IN ('ns.gone', 'ns.null');
 

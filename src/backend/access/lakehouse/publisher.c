@@ -1541,7 +1541,9 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 			/*
 			 * a record written before 1.41 refused temporary tables may name
 			 * one: no path gives a temporary table an identity (the writer
-			 * refuses it too)
+			 * refuses it too). A record may name another session's temporary
+			 * table by its pg_temp_N schema as well: the catalog lookup finds
+			 * it by name, and the gate skips it alike
 			 */
 			if (RelationGetForm(rel)->relpersistence == RELPERSISTENCE_TEMP)
 			{
