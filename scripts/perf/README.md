@@ -5,15 +5,18 @@ Suites (`--suite`): `tpcds` (SF=10, q1–q3, scale variants via
 --tpcds-schema/--tpcds-ns), `tpch` (SF=1 q1–q10; fixture via
 `gen_tpch.py` + `write_tpch_iceberg.py`), `write` (staged INSERT /
 publisher drain / direct INSERT / COW UPDATE through pgwire), `scan`.
-TPC-DS generators: `gen_tpcds.py` (duckdb dsdgen) + the iceberg loader
-`write_tpch_iceberg.py` (env TPCH_SRC/TPCH_NS — it loads any parquet
-dir into any namespace).
+TPC-DS generators: `gen_tpcds.py` (duckdb dsdgen, the full set of 24
+tables) + the Iceberg loaders `write_tpcds_iceberg.py` (one commit per
+table; refuses an existing table) and `write_tpch_iceberg.py` (env
+TPCH_SRC/TPCH_NS — it loads any parquet dir into any namespace).
 
 ## What runs where
 
 | Piece | Engine | Role |
 |---|---|---|
 | `lakehouse_perf.py` | psycopg2 (plain pgwire) | exploratory timings or a pinned TPC-DS qualification receipt |
+| `tpcds_sweep.py` | psycopg2 | the re-baseline sweep: per query the plan's and the execution's requests, samples, digests and request cost, in one or two arms ([below](#re-baseline-sweep-with-both-ledgers)) |
+| `duckdb_tpcds.py` | DuckDB (its `httpfs` and `iceberg` extensions) | the same queries on the same snapshots in DuckDB, its requests counted |
 | fixture generation | pyiceberg inside the fixture docker network | bulk data writing; rides the container network because the `smoke` warehouse's storage profile carries the docker-internal `s3:9000` |
 
 **Why pyiceberg still generates the data:** the managed/FDW write path is
@@ -363,3 +366,75 @@ When repeated samples disagree, the worker retains each sample and marks
 the query `RESULT_MISMATCH` without a query timing summary. The exit status
 is nonzero when a query fails. Legacy order-sensitive sweep files retain
 their original meaning and filename.
+
+## Re-baseline sweep with both ledgers
+
+`tpcds_sweep.py` measures what a plan costs and what an execution costs, per
+query, in one or two arms. An arm is one backend with its own settings,
+`NAME|source=dynamic|setting=value`: the `source` is what the arm must be
+seen to do, the settings are `SET` when it opens.
+
+```bash
+python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out receipts/sf10-smoke10 \
+    --arm 'dynamic|source=dynamic' --arm 'recorded|source=recorded|lakehouse.stats_source=recorded' \
+    --source-sha "$SHA" --package-sha256 "$SHA256" --configuration "$CONFIG" --profile-id "$PROFILE"
+```
+
+- Both ledgers are reset before the `EXPLAIN`, and its delta is recorded as
+  `plan`: a first look that reads metadata and the manifests is counted where
+  it is paid. They are reset again before the samples; catalog and object
+  requests are reported separately.
+- Each query proves its arm. Under `dynamic` planning must load the
+  configuration and at least one foreign table (tables whose columns enter no
+  restriction, join, or group-by — such as unrestricted `UNION ALL` legs — do
+  not invoke `get_relation_stats_hook`); under `recorded` it must make no
+  catalog request of any kind. A query that disproves its arm is `ARM_INVALID`,
+  and the exit status is nonzero: a backend that has not loaded the library
+  plans on `recorded` under either setting (module 06d, Limitation).
+- One timed execution, then one unrecorded warm-up and samples to
+  `--samples-max` when the first finished under `--adaptive-under` seconds.
+  The two arms of a pair run interleaved, alternating which goes first, with
+  the same sample count for a query (unless an arm needed `--retry-cap`, in
+  which case it keeps that single retried sample so later samples never run at
+  the extended timeout). `--cap` is the first timeout, `--retry-cap` the
+  second; a timeout is recorded, never skipped.
+- After the samples one `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` gives the
+  planning time, the execution time and each foreign scan's plan rows against
+  its actual rows and loops.
+- Request cost = GET and HEAD attempts at $0.0004 per 1,000, LIST at $0.005
+  per 1,000 (`read_policy_preference.S3Tariff`). Transfer is recorded in
+  bytes and not priced. CSV request columns are per-execution means.
+- The two arms' digests must agree for every query that completed in both.
+
+`--pass plan` explains each query in a fresh backend and in a warm one (cold
+and warm planning). `--pass list` runs once with
+`lakehouse.telemetry_storage_attempts` on and reads the object-store LIST
+attempts from `lakehouse.query_stats`, the leader's only. `--pass diagnostic`
+runs the arms with `enable_nestloop = off`: a diagnostic, never a baseline.
+A pass takes an exclusive lock on `--lock-file` for its whole run.
+
+Outputs: `queries.jsonl` (appended per query), `sweep-receipt-<cohort>-<pass>.json`
+and `sweeps-<cohort>-<pass>.csv`, with one row per query and arm (`CSV_COLUMNS`
+in `tpcds_sweep.py`: arm, status, latency, execution object-store and catalog
+per-execution means, plan ledger, LIST, planning/execution ms, request cost,
+digest, and reason).
+
+`duckdb_tpcds.py` runs the same queries on DuckDB with the Iceberg semantics
+controlled: every table is bound at the snapshot the catalog names when the
+run starts, by `iceberg_scan`, never by a directory glob, and the snapshots
+are read again at the end. Its requests are counted through a logging
+reverse proxy in one extra execution per query, so the proxy is not in the
+timing path. `--pg-sweep-records` compares digests with a sweep's and keeps
+the first 50 differing rows of each engine for a mismatch.
+
+```bash
+S3_ACCESS_KEY_ID=… S3_SECRET_ACCESS_KEY=… python3 scripts/perf/duckdb_tpcds.py \
+    --catalog "$CATALOG_PREFIX" --namespace tpcds --tables tables.json \
+    --cohort sf10 --out receipts/sf10-duckdb --threads 16 1 \
+    --pg-sweep-records receipts/sf10-smoke10/queries.jsonl --pg-dsn "$DSN"
+```
+
+`gen_tpcds.py` exports the full set of 24 tables (`TPCDS_TABLES`, `TPCDS_OUT`,
+`TPCDS_SF`); `write_tpcds_iceberg.py` loads a directory into a REST-catalog
+warehouse in one commit per table, so a table has one snapshot however many
+data files, and refuses an existing table unless `REPLACE=1`.
