@@ -2350,15 +2350,12 @@ static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
 static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
 static void
-lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
-							const char *rte_selector, bool worker)
+lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
-	TupleDesc	tupdesc = RelationGetDescr(rel);
 	StringInfoData proj;
 	bool		first_col = true;
 	int			i;
 
-	scan->file_open.requested = lakehouse_file_open_concurrency;
 	scan->natts = tupdesc->natts;
 	scan->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
 	scan->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
@@ -2402,6 +2399,19 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 				scan->slot_index[i] = proj_col++;
 	}
 	scan->projection_csv = proj.data;
+
+}
+
+static void
+lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
+							const char *rte_selector, bool worker)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+
+	scan->file_open.requested = lakehouse_file_open_concurrency;
+	/* A candidate on a bound scan needs the selected pin before slot setup. */
+	if (!scan->capture_bound || scan->projection_bms == NULL)
+		lakehouse_scan_setup_columns(scan, tupdesc);
 
 	/*
 	 * A parallel worker owns no session here: the leader's exported plan is
@@ -2600,13 +2610,6 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	else
 		scan->rs_base.rs_instrument = NULL;
 
-	/* Column projection pushdown (spec 22 Slice 4): NULL = all columns. */
-	if (projection_attrs != NIL)
-	{
-		foreach(lc, projection_attrs)
-			scan->projection_bms = bms_add_member(scan->projection_bms,
-												  lfirst_int(lc));
-	}
 
 	if (!worker)
 	{
@@ -2681,6 +2684,14 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 							 "'namespace.table_name', 'server_name');",
 							 RelationGetRelationName(rel))));
 		}
+	}
+
+	/* Column projection pushdown (spec 22 Slice 4): NULL = all columns. */
+	if (scan->capture_bound == cut_candidate && projection_attrs != NIL)
+	{
+		foreach(lc, projection_attrs)
+			scan->projection_bms = bms_add_member(scan->projection_bms,
+												  lfirst_int(lc));
 	}
 
 	/* Cached plans must respect the binding and read contract at execution. */
@@ -2903,15 +2914,18 @@ bool
 lakehouse_managed_scan_explain_stats(TableScanDesc scan,
 									 uint64 *tasks_out,
 									 uint64 *files_examined_out,
-									 uint64 *files_pruned_out)
+									 uint64 *files_pruned_out, int *projected_out)
 {
 	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
 
 	*tasks_out = 0;
 	*files_examined_out = 0;
 	*files_pruned_out = 0;
+	*projected_out = 0;
 	if (lscan == NULL)
 		return false;
+	if (lscan->cut_installed && lscan->capture_bound)
+		*projected_out = bms_num_members(lscan->projection_bms);
 	*tasks_out = lscan->task_count;
 	if (lscan->session != NULL)
 	{
@@ -4820,6 +4834,21 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->rows = NULL;
 	scan->current_task = 0;
 	load_managed_v3_tombstone(scan);
+	if (scan->projection_bms != NULL)
+	{
+		/*
+		 * Only a certified, delete-free v3 base can narrow here. Keep the
+		 * complete descriptor for overlay reads and stable v2 footer rules.
+		 */
+		if (!v3_anchor || n_overlay != 0 || scan->v3_has_tombstone ||
+			pg_datalake_scan_has_deletes(scan->session) ||
+			!pg_datalake_scan_matches_row_schema(scan->session, schema_json))
+		{
+			bms_free(scan->projection_bms);
+			scan->projection_bms = NULL;
+		}
+		lakehouse_scan_setup_columns(scan, tupdesc);
+	}
 
 	/*
 	 * A bound COUNT uses the same selected pin and statement ledger as the

@@ -996,3 +996,29 @@ statement its own transaction, the true RC shape):
 - The RR held-transaction counterpart is the drill's held-snapshot trio
   plus the rescan-retained-cut case (same fixture); the two campaigns
   together cover both isolation postures of the release candidate.
+
+## Column projection on a certified filtered cut
+
+For an eligible filtered managed CustomScan, PostgreSQL collects the base
+attributes used by its final target and executor qualifications. This includes
+columns used only for a residual filter or needed by a parent join. The
+executor checks that the current capture binding agrees with the cached
+path before accepting its candidate. Ordinary cut admission, grant checks
+and pin selection still run at execution.
+
+The TableAM delays building the candidate's slot map until the exact pin is
+selected. It narrows a v3 base when the selected inventory has no deletes,
+there is no local tombstone or selected overlay, and the complete visible
+PostgreSQL descriptor agrees with the pin's ordered names and Iceberg types.
+The shared reader resolves the selected names to physical fields under its
+existing footer identity rules. The slot map places the values at the original
+PostgreSQL attribute positions. The same admitted scan keeps that map on
+rewind. V2 cuts, overlays, deletes and an unproved descriptor use the ordinary
+full-width read and its error semantics. Whole-row and system-column references
+continue through the existing planner guards.
+
+EXPLAIN reports the candidate column count at planning. EXPLAIN ANALYZE
+reports the applied count after execution. Zero means no narrowing was
+applied. Turning off row-group pruning after preparing a plan disables the
+predicate hint. Projection of an admitted cut can still be valid on its own.
+[Serving costs and scale qualification](08f-shadow-estimates.md#managed-cut-projection)

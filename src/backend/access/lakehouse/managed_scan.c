@@ -276,7 +276,13 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	}
 
 	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, bound ? rti : 0);
-	projection_attrs = bound ? NIL : lakehouse_projection_attrs(used_attrs);
+	projection_attrs = lakehouse_projection_attrs(used_attrs);
+	/* Qualify narrowing on the existing filtered cut path first. */
+	if (bound && (pred_json == NULL || list_length(projection_attrs) >= n_visible))
+	{
+		list_free(projection_attrs);
+		projection_attrs = NIL;
+	}
 	bms_free(used_attrs);
 	table_close(pgrel, NoLock);
 
@@ -426,7 +432,20 @@ lakehouse_managed_plan_custom_path(PlannerInfo *root,
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = custom_plans;
 	cscan->custom_exprs = NIL;
-	cscan->custom_private = best_path->custom_private;
+	cscan->custom_private = list_copy(best_path->custom_private);
+	if (boolVal(lthird(cscan->custom_private)) && lsecond(cscan->custom_private) != NIL)
+	{
+		Bitmapset  *used = NULL;
+
+		/*
+		 * Include the final target and executor rechecks, including join
+		 * keys.
+		 */
+		pull_varattnos((Node *) tlist, rel->relid, &used);
+		pull_varattnos((Node *) scan_clauses, rel->relid, &used);
+		lsecond(cscan->custom_private) = lakehouse_projection_attrs(used);
+		bms_free(used);
+	}
 	cscan->custom_scan_tlist = NIL;
 	cscan->custom_relids = bms_make_singleton(rel->relid);
 	cscan->methods = &lakehouse_managed_scan_methods;
@@ -587,20 +606,24 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 	uint64		tasks = 0;
 	uint64		files_examined = 0;
 	uint64		files_pruned = 0;
+	int			projected = 0;
 
 	if (state->pred_json != NULL && state->pred_json[0] != '\0')
 		ExplainPropertyText(state->cut_candidate
 							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",
 							state->pred_json, es);
 	if (state->projection_attrs != NIL)
-		ExplainPropertyInteger("Lakehouse Projected Columns", NULL,
+		ExplainPropertyInteger(state->cut_candidate ? "Lakehouse Cut Projection Candidate Columns" :
+							   "Lakehouse Projected Columns", NULL,
 							   list_length(state->projection_attrs), es);
 	if (es->analyze && state->scan != NULL)
 	{
 		bool		applied;
 
 		applied = lakehouse_managed_scan_explain_stats(state->scan, &tasks,
-													   &files_examined, &files_pruned);
+													   &files_examined, &files_pruned, &projected);
+		if (state->cut_candidate && state->projection_attrs != NIL)
+			ExplainPropertyInteger("Lakehouse Cut Projected Columns Applied", NULL, projected, es);
 		if (state->cut_candidate)
 			ExplainPropertyBool("Lakehouse Cut Pruning Applied", applied, es);
 		ExplainPropertyInteger("Lakehouse Scan Tasks", NULL, (int64) tasks, es);

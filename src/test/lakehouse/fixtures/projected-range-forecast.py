@@ -261,16 +261,46 @@ def qualify(scale_name, pin, driver):
         return d
 
 
+def projection_parity(shapes):
+    parity = {}
+    for name, leaves in (("three_columns", [0, 1, 2]), ("two_columns", [0, 1])):
+        shape = shapes[name]
+        managed = shape["calibration"]["managed_on"]
+        fdw = shape["calibration"]["fdw_on"]
+        held_out = {}
+        for case, observation in shape["held_out"].items():
+            arms = observation["arms"]
+            held_out[case] = (
+                arms["managed_on"]["file"] == arms["fdw_on"]["file"]
+                and arms["managed_on"]["ranges_sha256"] == arms["fdw_on"]["ranges_sha256"]
+            )
+        parity[name] = {
+            "expected_leaves": leaves,
+            "calibration_match": managed["compatible_leaves"] == fdw["compatible_leaves"] == leaves
+            and managed["trace"]["observed_file"] == fdw["trace"]["observed_file"]
+            and managed["trace"]["ranges"] == fdw["trace"]["ranges"],
+            "held_out": held_out,
+        }
+    return parity
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale", choices=scale.SOURCES, required=True)
     parser.add_argument("--source-pin", type=int, required=True)
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--require-projection-parity",
+        action="store_true",
+        help="require both readers to fetch identical Parquet ranges for the requested leaves",
+    )
     args = parser.parse_args()
     if not __debug__:
         parser.error("qualification requires Python assertions")
     result = qualify(args.scale, args.source_pin, args.driver.resolve(strict=True))
+    if args.require_projection_parity:
+        result["projection_parity"] = projection_parity(result["shapes"])
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     if not all(
         v["ranges_match"] and v["totals_match"]
@@ -279,3 +309,8 @@ if __name__ == "__main__":
         for v in h["arms"].values()
     ):
         raise SystemExit("held-out cost or range footprint diverged; see receipt")
+    if args.require_projection_parity and not all(
+        shape["calibration_match"] and all(shape["held_out"].values())
+        for shape in result["projection_parity"].values()
+    ):
+        raise SystemExit("managed and FDW Parquet projection footprints diverged; see receipt")

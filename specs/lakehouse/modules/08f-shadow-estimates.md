@@ -291,8 +291,8 @@ totals show why group counts alone miss part of the cost. On the two-column
 SF10 prefix, the bound managed reader transported all three physical leaves,
 including unused `qty`. The FDW transported `grp` and `item`. Both returned
 the same rows. On this layout the difference is one GET per retained group.
-The next serving qualification is to convey a typed required-field set to
-the certified managed cut. Include residual predicates, rechecks and any
+The subsequent [managed-cut projection qualification](#managed-cut-projection)
+conveys a required-field set to eligible certified cuts. Include residual predicates, rechecks and any
 delete or overlay keys, preserve slot mapping across schema evolution, and
 exercise the full-width fallback when the cut cannot certify coverage.
 Compare both paths at identical SQL results and group coverage before using
@@ -315,3 +315,33 @@ configured. For SF10 use `--scale sf10 --source-pin 1016580327535227548`.
 cargo build --locked --release --manifest-path src/backend/access/lakehouse/core/Cargo.toml --example projected_range_forecast
 python3 src/test/lakehouse/fixtures/projected-range-forecast.py --scale sf1 --source-pin 6059338192992041751 --driver src/backend/access/lakehouse/core/target/release/examples/projected_range_forecast --output /tmp/projected-sf1.json
 ```
+
+## Managed-cut projection
+
+The managed serving path now uses the certified column set for eligible
+filtered v3 cuts. These controls compare the same two-column SQL on the
+same pinned source data as the earlier forecast. Each run creates a sorted
+copy, so immutable object identities and shared metadata byte lengths can
+differ between runs. Within each new run, managed and FDW queries share the
+same copy. All 32 held-out ordered result digests agree with the preceding
+qualification. Both readers issued identical data-file requests in every
+new calibration and held-out case, including the three-column control.
+
+| Two-column prefix | Groups retained | Previous managed GETs / bytes | New managed GETs / bytes | New FDW GETs / bytes |
+|---|---:|---:|---:|---:|
+| SF1 | 5 of 9 | 21 / 95,437 | 16 / 58,111 | 16 / 58,111 |
+| SF10 | 46 of 90 | 144 / 505,354 | 98 / 161,862 | 98 / 161,862 |
+
+At SF1, two additional controls used nonadjacent `grp` and `qty` fields.
+For band 26942, `count(*), sum(qty)` returned 72,518 and 3,650,565.
+Adding `qty % 7 = 1` to the filter returned a count of 11,064. Both matched
+the FDW and pinned Trino result, and EXPLAIN ANALYZE reported two applied
+columns even when only the residual filter needed `qty`.
+
+Totals in the table include shared metadata and both footer requests. At SF10 this
+removes one GET per retained group and about 68% of object response bytes.
+One execution per cell qualifies the wire geometry. Latency distributions
+and workload-wide savings require separate runs. Supply
+`--require-projection-parity` to the preceding fixture command to require
+physical projection agreement as well as forecast accuracy.
+[SF1 serving receipt](fixtures/managed-cut-projection-sf1.json) · [SF10 serving receipt](fixtures/managed-cut-projection-sf10.json) · [Admission and fallback rules](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)

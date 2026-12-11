@@ -698,6 +698,12 @@ def check_cut_pruning(db, role, template, requests, pin):
 
     scan = candidate(sql(db, role + explain + query))
     assert scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == len(excluded), scan
+    # A delete-bearing cut admits the predicate and keeps a full-width reader.
+    last_column = "SELECT grp FROM {} WHERE grp BETWEEN 20 AND 30 ORDER BY grp"
+    narrow = candidate(sql(db, role + explain + last_column.format("managed")))
+    assert narrow["Lakehouse Cut Projection Candidate Columns"] == 1, narrow
+    assert narrow["Lakehouse Cut Projected Columns Applied"] == 0, narrow
+    assert sql(db, role + last_column.format("managed")) == sql(db, last_column.format("after_delete"))
     partial = "SELECT id FROM managed WHERE 20::smallint = grp AND id % 2 = 1 ORDER BY id"
     assert sql(db, role + partial).splitlines() == ["3", "5"]
     assert candidate(sql(db, role + explain + partial))["Lakehouse Cut Pruning Applied"]

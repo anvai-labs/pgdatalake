@@ -337,6 +337,36 @@ pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact_filtered(
     return_read_handle(result, status_out, err_buf, err_len)
 }
 
+/// Whether the complete host row descriptor agrees with the selected pin.
+/// The ordinary scoped file reader resolves requested names to Iceberg IDs.
+///
+/// # Safety
+/// A non-null session must be live and the descriptor must be a NUL-terminated
+/// row schema in the same name/type JSON format as the managed overlay.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_matches_row_schema(
+    session: *const ScanSession,
+    descriptor: *const c_char,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(session) = session.as_ref() else {
+            return false;
+        };
+        let Ok(columns) =
+            serde_json::from_str::<Vec<crate::writer::WriteColumn>>(&borrow_string(descriptor))
+        else {
+            return false;
+        };
+        let fields = &session.read.schema().fields;
+        fields.len() == columns.len()
+            && fields
+                .iter()
+                .zip(columns)
+                .all(|(field, column)| field.name == column.name && field.r#type == column.ty)
+    }))
+    .unwrap_or(false)
+}
+
 unsafe fn take_owner(
     owner: *mut *mut ManagedReadObservation,
 ) -> Option<Box<ManagedReadObservation>> {
