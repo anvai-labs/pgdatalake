@@ -112,6 +112,13 @@ RESET = "SELECT lakehouse.request_stats_reset(); SELECT lakehouse.origin_stats_r
 LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
            "FROM lakehouse.origin_stats();")
+# The ledgers here are the reader's. A plan reads the snapshot's manifest
+# metrics by default (module 06d), which would add two catalog requests per
+# table to every statement and, on a backend's first look, one walk: so every
+# backend of this fixture plans on the recorded source, in every arm. The
+# `default` arm's premise is about the three reuse settings, which it still
+# sets nowhere.
+RECORDED_STATS = "SET lakehouse.stats_source = 'recorded';"
 # table: (data files at the first version, manifests)
 TABLE_SHAPE = {"small": (1, 1), "beta_small": (1, 1), "wide": (12, 2)}
 # table: (sum of id at each version)
@@ -501,6 +508,7 @@ class Backend:
             PSQL[:2] + ["-d", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1,
             env=dict(os.environ, PGAPPNAME="reader_reuse_smoke", PGCONNECT_TIMEOUT="5"))
+        self.must(RECORDED_STATS)
 
     def run(self, statement):
         """Send one statement; return its output once it has completed. The

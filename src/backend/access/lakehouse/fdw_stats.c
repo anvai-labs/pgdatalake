@@ -5,10 +5,7 @@
  *
  * lakehouse.stats_source selects where planner statistics come from:
  *
- *   recorded (default)  pg_statistic, as ANALYZE wrote it. Planning makes no
- *                       request to the table's origin.
- *
- *   dynamic             The snapshot's manifest metrics supply the row count,
+ *   dynamic (default)   The snapshot's manifest metrics supply the row count,
  *                       the null fraction, the minimum and maximum, and the
  *                       distinct count where the bounds bound it tightly
  *                       (dense integer and date columns). What they cannot
@@ -17,6 +14,9 @@
  *                       from recorded statistics when they exist, otherwise
  *                       from core's defaults. For what it supplies it is never
  *                       stale: it is the metadata of the snapshot being planned.
+ *
+ *   recorded            pg_statistic, as ANALYZE wrote it. Planning makes no
+ *                       request to the table's origin.
  *
  * The statistics are a PLANNING INPUT ONLY (spec 19 §6.1 doctrine): they
  * change estimates, never rows.
@@ -87,7 +87,7 @@ typedef enum LakehouseStatsSource
 	LAKEHOUSE_STATS_DYNAMIC = 1
 } LakehouseStatsSource;
 
-static int	lakehouse_stats_source = LAKEHOUSE_STATS_RECORDED;
+static int	lakehouse_stats_source = LAKEHOUSE_STATS_DYNAMIC;
 
 /* Keep in step with the core's DEFAULT_CAPACITY. */
 #define STATS_MEMO_DEFAULT_TABLES 64
@@ -1262,9 +1262,9 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomEnumVariable("lakehouse.stats_source",
 							 "Planner statistics of lakehouse foreign tables.",
-							 "\"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning; \"dynamic\" reads the snapshot's manifest metrics while planning and falls back to recorded statistics for what they cannot supply.",
+							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at two catalog requests per table, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
 							 &lakehouse_stats_source,
-							 LAKEHOUSE_STATS_RECORDED,
+							 LAKEHOUSE_STATS_DYNAMIC,
 							 stats_source_options,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);

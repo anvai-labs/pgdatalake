@@ -107,8 +107,10 @@ SET lakehouse.reuse_metadata = 'root';
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;
 
--- planner statistics source (module 06d): recorded by default; the two
+-- planner statistics source (module 06d): dynamic by default; the two
 -- sources are the only spellings
+SHOW lakehouse.stats_source;
+SET lakehouse.stats_source = 'recorded';
 SHOW lakehouse.stats_source;
 SET lakehouse.stats_source = 'dynamic';
 SHOW lakehouse.stats_source;

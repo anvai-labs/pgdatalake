@@ -10,7 +10,10 @@ import os
 import re
 from uuid import uuid4
 
-from publication_fixture import sql
+# The operator's row-estimate modes are pinned on the recorded source, where
+# they are the only way a table is sized before ANALYZE; the default source
+# (module 06d) is pinned beside them, through `sql_default`.
+from publication_fixture import sql as sql_default, sql_recorded as sql
 
 trino = importlib.import_module("bound-publication-restart").trino
 
@@ -67,6 +70,11 @@ def main():
 
             query = "SELECT id FROM events"
 
+            # The default source (module 06d) sizes the table from its metadata
+            # before any ANALYZE, with the operator's mode at its default.
+            plain = sql_default(name, "EXPLAIN " + query)
+            assert [int(x) for x in re.findall(r"rows=(\d+)", plain)] == [5000], plain
+
             assert sql(name, "LOAD 'lakehouse'; SHOW lakehouse.plan_rows_mode") == "default"
             assert plan_rows(name, query, "default") == [1000]
 
@@ -107,6 +115,12 @@ def main():
                              "EXPLAIN " + query)
             r = [int(x) for x in re.findall(r"rows=(\d+)", plan)]
             assert r == [1000], r
+
+            # The clamp reaches the default source's rows too: 5,000 over a
+            # clamp of 2,000 is declined, and core's rows=1000 default is kept.
+            plain = sql_default(name, "SET lakehouse.plan_rows_max = 2000; EXPLAIN " + query)
+            r = [int(x) for x in re.findall(r"rows=(\d+)", plain)]
+            assert r == [1000], ("the clamp under the default source", plain)
 
             print(f'{{"case": "relsize", "metadata_rows": {rows[0]}}}',
                   flush=True)

@@ -22,6 +22,17 @@ def sql(db, statement, error=None, app="ledger_check"):
     return result.stdout.strip()
 
 
+# A plan reads the snapshot's manifest metrics by default (module 06d): it costs
+# two catalog requests per table and, on a backend's first look at a pointer,
+# one walk. A fixture whose subject is not the planner statistics — a request
+# ledger, a plan designed on the default estimates — runs its statements on the
+# recorded source, so that they keep meaning what they pin.
+RECORDED_STATS = "SET lakehouse.stats_source = 'recorded';\n"
+
+
+def sql_recorded(db, statement, error=None, app="ledger_check"):
+    """`sql`, on the recorded source (see RECORDED_STATS)."""
+    return sql(db, RECORDED_STATS + statement, error=error, app=app)
 def claim(op=OP, ids="7,8", relation="events", authority=AUTH, table=TABLE):
     return (f"SELECT encode(lakehouse.claim_publication('{op}', '{authority}', '{table}', "
             f"'{relation}'::regclass, ARRAY[{ids}]::bigint[]), 'hex');")

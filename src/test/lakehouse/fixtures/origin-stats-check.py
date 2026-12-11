@@ -11,7 +11,11 @@ import json
 import os
 from uuid import uuid4
 
-from publication_fixture import sql
+# These counters are the reader's, and every block compares what two statements
+# or two arms made the origin do: by default a plan reads the snapshot's
+# manifest metrics (module 06d) and a backend's first plan makes a walk of its
+# own, so every statement here runs on the recorded source.
+from publication_fixture import sql_recorded as sql
 
 trino = importlib.import_module("bound-publication-restart").trino
 

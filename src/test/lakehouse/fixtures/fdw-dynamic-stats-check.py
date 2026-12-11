@@ -457,6 +457,14 @@ def main():
                     receipt["memo_requests"].update(pinned=[2, 22], pinned_hit=[2, 0])
                     receipt["pinned_rows"] = int(match.group(1))
 
+                    # The setting follows its transaction like any other: a SET
+                    # LOCAL that is rolled back has emptied the memo for a moment
+                    # and leaves the capacity as the session had it.
+                    run("BEGIN; SET LOCAL lakehouse.stats_memo_tables = 0; ROLLBACK")
+                    ledger(one_table, (2, 23), "a rolled-back SET leaves the memo empty")
+                    ledger(one_table, (2, 0), "and its capacity restored")
+                    receipt["memo_requests"].update(rollback=[2, 23], rollback_hit=[2, 0])
+
                 # The metadata moved with that commit; the recording did not.
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
                 within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS + ROWS_PER_FILE, 0.001,

@@ -12,7 +12,11 @@ import json
 import os
 from uuid import uuid4
 
-from publication_fixture import sql
+# The plans pinned here were designed on the recorded source's estimates, so
+# they run on it (`sql` below). Under the default source (module 06d) the
+# planner shapes the rewritten join on the metadata's rows; the rewrite is
+# checked there too, by what it removes, through `sql_default`.
+from publication_fixture import sql as sql_default, sql_recorded as sql
 
 trino = importlib.import_module("bound-publication-restart").trino
 
@@ -313,6 +317,18 @@ def main():
             sql(name, "CREATE SEQUENCE audit_seq")
             check_plan(q35.replace("WHERE s.item_id", "WHERE nextval('audit_seq') <> 0 AND s.item_id"),
                        expect_subplan=True)
+
+            # Under the default source (module 06d) the planner reads the
+            # metadata while planning and shapes the rewritten join on the
+            # true rows: on these few it chose a merge join for q1_multi, so
+            # the alias the rewrite gives its range table entry need not be
+            # printed. What the rewrite removes is still gone, and the rows
+            # are the recorded source's.
+            for label, shape in (("q1", q1_shape), ("q1_multi", q1_multi), ("q6", v2_q6)):
+                default_plan = sql_default(name, "EXPLAIN (COSTS OFF) " + shape)
+                assert "SubPlan" not in default_plan, (label, default_plan)
+            assert sql_default(name, q1_shape).splitlines() == sql(name, q1_shape).splitlines()
+            assert sql_default(name, q1_multi).splitlines() == sql(name, q1_multi).splitlines() == []
 
             print(json.dumps({"case": "agg-pullup",
                               "v2_pullup": True,

@@ -394,7 +394,7 @@ and upper bounds). Contract:
   distinct count at `record_count`.
 
 The planner statistics provider reads this export under
-`lakehouse.stats_source = dynamic`
+`lakehouse.stats_source = dynamic`, the default
 ([module 06d](modules/06d-planner-statistics-sources.md)).
 
 Storage-op telemetry per scan (extends the #66 canary counters, recorded into query_stats): ListObjects count, GetObject count **by kind** (manifest-list, manifest, footer, data-range, DV), bytes per kind, latency p50/p90, **object storage tier** (from storage-class headers), and avoided-bytes/GETs vs the unpruned baseline. A per-deployment pricing table (GUC) turns counters into a cost-per-query currency alongside time — a Glacier range-GET prices retrieval fees and latency differently from Standard, which the L1 model must respect.
@@ -677,8 +677,10 @@ self-join planned as Nested Loop chains over multi-million-row inputs. The
 relsize slice grounds the cost model in Iceberg metadata:
 
 - `lakehouse.plan_rows_mode = default` uses PostgreSQL catalog estimates.
-  Under the default `lakehouse.stats_source = recorded`, ordinary planning
-  and plain FDW EXPLAIN perform no origin I/O. For an
+  Under `lakehouse.stats_source = recorded`, ordinary planning
+  and plain FDW EXPLAIN perform no origin I/O; under `dynamic`, the default
+  ([module 06d](modules/06d-planner-statistics-sources.md)), a plan makes
+  two catalog requests per table. For an
   isolated profile, a superuser can opt into `metadata` for an unbound
   base foreign relation checked as the same role. This resolves the
   requested snapshot and sums checked manifest row counts per plan. A
@@ -738,8 +740,8 @@ relsize slice grounds the cost model in Iceberg metadata:
   samples for approximate statistics — the composed tier is the dynamic
   statistics source (the §4b export, read while planning by
   [module 06d](modules/06d-planner-statistics-sources.md)), selected by
-  `lakehouse.stats_source`, whose default stays `recorded` until the
-  per-backend memo lands. `dynamic` is a `USERSET` source by decision
+  `lakehouse.stats_source`, whose default is `dynamic` since the
+  per-backend memo landed. `dynamic` is a `USERSET` source by decision
   ([module 06d](modules/06d-planner-statistics-sources.md)): it plans with
   the calling user's own server options and user mapping, so no privilege
   is crossed, and the operator-only `plan_rows_mode = metadata` remains
