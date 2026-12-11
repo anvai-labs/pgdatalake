@@ -6,8 +6,11 @@
 -- table's OID and the rows staged for it, and none of that ends with the
 -- session that created a temporary table: after it, the attach row and the
 -- staged rows stayed in the catalog, naming a relation that no longer
--- exists. A temporary table keeps no identity, as it keeps no by-name
--- record.
+-- exists. The test is the relation's own persistence, the codebase's
+-- (relpersistence), not its namespace: another session's temporary table
+-- named by its pg_temp_N schema, and a temporary table's toast relation,
+-- are temporary alike. This function gives a temporary table no identity;
+-- an identity named in WITH options is read by the writer, not here.
 --
 -- The function reads the catalog under a fixed search_path: it named
 -- pg_foreign_server unqualified, under the caller's.
@@ -36,11 +39,17 @@ BEGIN
     -- The names are the catalog's: a regclass renders a table off the search
     -- path schema-qualified, and a name that needs quoting quoted, and the
     -- record must find the table after a restore by its stored name.
-    SELECT n.nspname, c.relname, n.oid = pg_catalog.pg_my_temp_schema()
+    SELECT n.nspname, c.relname, c.relpersistence = 't'
       INTO schema, name, is_temp
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
      WHERE c.oid = target;
+    -- the caller's regclass may name a relation dropped since: refused by
+    -- its OID, with nothing written
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'relation with OID % does not exist', target
+            USING ERRCODE = '42P01';
+    END IF;
     IF is_temp THEN
         RAISE EXCEPTION 'a temporary table cannot take a lakehouse identity'
             USING ERRCODE = '0A000',

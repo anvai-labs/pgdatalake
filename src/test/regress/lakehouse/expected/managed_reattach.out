@@ -422,7 +422,7 @@ SELECT lakehouse.attach_table('reattach_tmp', 'ns.tmp', 'reattach_srv');
 ERROR:  a temporary table cannot take a lakehouse identity
 DETAIL:  An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
 HINT:  Create the table as a regular table.
-CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 24 at RAISE
+CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 30 at RAISE
 SELECT count(*) AS tmp_attached FROM lakehouse.managed_tables
  WHERE relid = 'reattach_tmp'::regclass;
  tmp_attached 
@@ -438,6 +438,37 @@ SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
 (1 row)
 
 DROP TABLE reattach_tmp;
+-- The test is the relation's own persistence, not its namespace: the toast
+-- relation of a temporary table (a heap one: a managed table has none) is
+-- temporary alike, and is refused alike.
+CREATE TEMP TABLE reattach_tmp2 (id int, val text);
+SELECT lakehouse.attach_table(
+    (SELECT reltoastrelid::regclass FROM pg_catalog.pg_class
+      WHERE oid = 'reattach_tmp2'::regclass), 'ns.toast', 'reattach_srv');
+ERROR:  a temporary table cannot take a lakehouse identity
+DETAIL:  An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
+HINT:  Create the table as a regular table.
+CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 30 at RAISE
+SELECT count(*) AS toast_records FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.toast';
+ toast_records 
+---------------
+             0
+(1 row)
+
+DROP TABLE reattach_tmp2;
+-- A regclass naming a relation that is no longer there is refused by its
+-- OID, with nothing written.
+SELECT lakehouse.attach_table('99999999'::regclass, 'ns.gone', 'reattach_srv');
+ERROR:  relation with OID 99999999 does not exist
+CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 26 at RAISE
+SELECT count(*) AS rows_for_gone FROM lakehouse.managed_tables
+ WHERE identity = 'ns.gone';
+ rows_for_gone 
+---------------
+             0
+(1 row)
+
 -- A dropped schema takes the records that name it, with its tables or
 -- without: a record is a table's, and no table of that schema is left. A
 -- same-named record in another schema stays.

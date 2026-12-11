@@ -210,6 +210,23 @@ SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
  WHERE identity = 'ns.tmp';
 DROP TABLE reattach_tmp;
 
+-- The test is the relation's own persistence, not its namespace: the toast
+-- relation of a temporary table (a heap one: a managed table has none) is
+-- temporary alike, and is refused alike.
+CREATE TEMP TABLE reattach_tmp2 (id int, val text);
+SELECT lakehouse.attach_table(
+    (SELECT reltoastrelid::regclass FROM pg_catalog.pg_class
+      WHERE oid = 'reattach_tmp2'::regclass), 'ns.toast', 'reattach_srv');
+SELECT count(*) AS toast_records FROM lakehouse.managed_table_attachments
+ WHERE identity = 'ns.toast';
+DROP TABLE reattach_tmp2;
+
+-- A regclass naming a relation that is no longer there is refused by its
+-- OID, with nothing written.
+SELECT lakehouse.attach_table('99999999'::regclass, 'ns.gone', 'reattach_srv');
+SELECT count(*) AS rows_for_gone FROM lakehouse.managed_tables
+ WHERE identity = 'ns.gone';
+
 -- A dropped schema takes the records that name it, with its tables or
 -- without: a record is a table's, and no table of that schema is left. A
 -- same-named record in another schema stays.

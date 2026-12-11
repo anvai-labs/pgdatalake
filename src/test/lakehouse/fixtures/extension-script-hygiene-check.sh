@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # Extension-script hygiene: every table the extension's scripts create is
 # heap, whatever the session's default access method.
 #
@@ -13,11 +13,12 @@
 # session may not name lakehouse as its default before the extension's access
 # method exists.)
 #
-# Environment: PSQL, PGHOST/PGPORT/PGUSER of a server with the lakehouse
-# library preloaded; the publisher off. Offline; creates one database and
-# drops it by exact name.
-set -euo pipefail
+# Environment: PGHOST/PGPORT/PGUSER of a server with the lakehouse library
+# preloaded; the publisher off; createdb and dropdb on PATH. Offline. POSIX
+# sh: CI runs it with sh. Creates one database and drops it by exact name.
+set -eu
 db=hygiene_$(date +%s)_$$
+PSQL=${PSQL:-psql}
 psql() { command "$PSQL" -XqAt -v ON_ERROR_STOP=1 "$@"; }
 createdb -T template0 "$db"
 trap 'dropdb --if-exists "$db"' EXIT

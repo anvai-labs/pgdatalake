@@ -379,10 +379,16 @@ pins what follows (CI):
   the name a statement produces is replaced) and dies with the table, and
   with a dropped schema, empty or not (the drop collector). The record
   keeps the server's catalog name. `attach_table` refuses a temporary table
-  (extension 1.41): it ends with its session, while an identity — the attach
-  row and the rows staged for it — would stay in the catalog, and before
-  1.41 both outlived the table; a temporary table takes no by-name record
-  either. The function reads the catalog under its own `search_path`. Every
+  (extension 1.41), by the relation's own persistence: a temporary table's
+  toast relation and another session's temporary table, named by its
+  namespace, are refused alike. It ends with its session, while an identity
+  — the attach row and the rows staged for it — would stay in the catalog,
+  and before 1.41 both outlived the table; a temporary table takes no
+  by-name record either. An identity named in `WITH` options is read by the
+  writer, not by `attach_table`, and that path does not refuse a temporary
+  table (a follow-up). The function reads the catalog under its own
+  `search_path`, and refuses by OID a relation the caller's `regclass` no
+  longer names. Every
   table the extension's scripts create is heap, whatever the session's
   default access method. Pinned: the CI
   dump/restore fixture's second restore — the records in the dump under a
