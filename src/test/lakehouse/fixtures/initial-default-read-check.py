@@ -100,10 +100,46 @@ SELECT string_agg(id::text, ',' ORDER BY id) FROM dflt_rows WHERE grade <> 7;
             assert seven == "1,2", seven
             assert nulls == "0", nulls
             assert not_seven == "3", not_seven
+            # 2. the column is dropped and added again under a new ID with its
+            # own default. A file written in between spells the dropped
+            # column under that name, with values of its own: its statistics
+            # are not this column's, so a predicate on the column must prune
+            # nothing -- every row reads the new default, as Trino reads it
+            trino(f"INSERT INTO {table} VALUES (4,'d',9)")
+            md = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]
+            head = md["refs"]["main"]["snapshot-id"]
+            # dropping the column restores the first schema (the catalog keeps
+            # one schema per distinct field list); the column comes back under
+            # a new ID in a new schema
+            readded = {"type": "struct", "schema-id": 2, "fields": defaulted["fields"][:2] + [
+                {"id": 4, "name": "grade", "type": "long", "required": False, "initial-default": 8}]}
+            commit_schema(prefix, ns, head, [{"action": "set-current-schema", "schema-id": 0}])
+            commit_schema(prefix, ns, head, [{"action": "add-schema", "schema": readded}])
+            commit_schema(prefix, ns, head, [{"action": "set-current-schema", "schema-id": 2}])
+            md = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]
+            assert md["current-schema-id"] == 2 and len(md["schemas"]) == 3, (md["current-schema-id"], len(md["schemas"]))
+            actual = trino(f"SELECT id, grade FROM {table} ORDER BY id")
+            assert actual == "1\t8\n2\t8\n3\t8\n4\t8", actual
+            got = subprocess.run(
+                [os.getenv("PSQL", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", db],
+                input=f"""
+SELECT string_agg(id::text || '=' || grade::text, ',' ORDER BY id) FROM dflt_rows;
+SELECT string_agg(id::text, ',' ORDER BY id) FROM dflt_rows WHERE grade = 8;
+SELECT string_agg(id::text, ',' ORDER BY id) FROM dflt_rows WHERE grade < 9;
+SELECT count(*) FROM dflt_rows WHERE grade <> 8;
+""", text=True, capture_output=True, timeout=120)
+            assert got.returncode == 0, got.stderr
+            rows, eight, below, other = got.stdout.strip().split("\n")
+            assert rows == "1=8,2=8,3=8,4=8", rows
+            assert eight == "1,2,3,4", eight
+            assert below == "1,2,3,4", below
+            assert other == "0", other
             print("initial-default-read: a column added with an initial default reads the default "
-                  "from the files written before it, on the unscoped path, as Trino reads it")
+                  "from the files written before it, on the unscoped path, as Trino reads it; "
+                  "a dropped column of that name lends no statistics to a predicate on the column")
             print("initial-default-read acceptance: ALL CHECKS PASSED")
         finally:
+            rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true", "DELETE")
             trino(f"DROP TABLE IF EXISTS {table}")
             trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
     finally:

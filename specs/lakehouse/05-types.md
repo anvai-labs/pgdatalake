@@ -108,10 +108,12 @@ so casts and operator classes behave. This is additive Postgres-level machinery
 
 Allowed and transparent (both table kinds):
 - Add optional column (any position — Iceberg field-IDs make positions moot).
-- Add column with initial default — a format-version-3 feature (the catalog
-  refuses a non-null default on a version-2 table) — read as the default from
-  the files written before the column (2026-12-11, see below), on the
-  unscoped path.
+- Add column with initial default — the Iceberg format defines column
+  defaults for format version 3 (the REST catalog this reader is qualified
+  against refuses a non-null default on a version-2 table; this reader
+  itself does not check the format version) — read as the default from the
+  files written before the column (2026-12-11, see below), on the unscoped
+  path.
 - Widen int→long, float→double, decimal P widening.
 - Reorder columns.
 - Drop column (becomes hidden; data retained in old files).
@@ -167,11 +169,17 @@ schemas, are still refused before any file opens (module 06b).
 **Materializing initial defaults (2026-12-11).** The unscoped path reads a
 column the table's schema added with an `initial-default` as that default,
 never NULL, from a file written before the column — for boolean, int,
-long, float, double and string defaults, in either spelling the writers
-use (a JSON number or a string for the numeric types). An equality delete
+long, float, double and string defaults, spelled as the writers do — a
+JSON number or a numeric string for the numeric types (an integer spelled
+as a float is not carried). An equality delete
 keyed on the column meets the default in every row of such a file, as it
 meets a stored value; a stored NULL in a file that carries the column reads
-NULL. A required column stays the schema-drift error even with a default. A
+NULL. A file that spells a DROPPED column under the column's name (a column
+dropped and added again under a new ID) lends no statistics to a predicate
+on the column: row-group pruning resolves a column only through the field
+the read resolved, so a predicate on the column prunes nothing by values no
+row reads. A required column stays the schema-drift error even with a
+default. A
 default of a type this reader does not carry (date,
 time, timestamp, decimal, binary, uuid), or a value not of the field's
 type — one the column cannot hold, as an int default beyond 32 bits or a
@@ -192,8 +200,10 @@ fixtures
 [`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
 whose step 10 drops the column and re-adds it under a new ID, and
 [`initial-default-read-check.py`](../../src/test/lakehouse/fixtures/initial-default-read-check.py)
-(Trino writes a version-3 table, the REST API adds the defaulted column; the
-unscoped foreign table reads Trino's rows and counts); on the bound path
+(Trino writes a version-3 table, the REST API adds the defaulted column, the
+unscoped foreign table reads Trino's rows and counts; the column is then
+dropped and added again under a new ID, over a file that spells the dropped
+column, and predicates on it return Trino's rows); on the bound path
 `bound_reads_admit_a_table_that_added_optional_fields`,
 `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
 the scoped-read fixture's `historical-schema-add-column` case in

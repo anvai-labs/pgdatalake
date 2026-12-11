@@ -2521,9 +2521,9 @@ impl ParquetRows {
     }
 
     /// `columns` describes the table's current schema (spec 05 §4): a
-    /// column the schema lets a file lack reads as NULL for the file's rows
-    /// when the file's field IDs prove the absence; any other absence is an
-    /// error ([`logical_field_index`]).
+    /// column the schema lets a file lack reads as NULL, or as its initial
+    /// default, for the file's rows when the file's field IDs prove the
+    /// absence; any other absence is an error ([`logical_field_index`]).
     pub(crate) fn open_with_field_ids(
         io: &StorageIo,
         key: &str,
@@ -2623,9 +2623,9 @@ impl ParquetRows {
     }
 
     /// `columns` describes the table's current schema (spec 05 §4): a
-    /// column the schema lets a file lack reads as NULL for the file's rows
-    /// when the file's field IDs prove the absence; any other absence is an
-    /// error ([`logical_field_index`]).
+    /// column the schema lets a file lack reads as NULL, or as its initial
+    /// default, for the file's rows when the file's field IDs prove the
+    /// absence; any other absence is an error ([`logical_field_index`]).
     #[allow(clippy::too_many_arguments)]
     fn open_internal_columns(
         io: &StorageIo,
@@ -2720,8 +2720,9 @@ impl ParquetRows {
         // equality-delete keys, each once. A column no field of the file
         // carries is schema evolution's ordinary case — an optional field
         // added after the file was written — and every row of the file
-        // reads NULL for it when its field IDs prove that; everything else
-        // absent is the schema-drift error it always was (#224).
+        // reads NULL for it, or the schema's initial default, when its
+        // field IDs prove that; everything else absent is the schema-drift
+        // error it always was (#224).
         let parquet_schema = builder.parquet_schema();
         let mut read_names: Vec<String> = Vec::with_capacity(projection.len());
         let mut read_field_indices = Vec::with_capacity(projection.len());
@@ -2892,6 +2893,26 @@ impl ParquetRows {
                 if binding.is_some() {
                     for (index, name) in names.iter_mut().enumerate() {
                         if !read_field_indices.contains(&index) {
+                            *name = "";
+                        }
+                    }
+                } else if let Some(columns) = columns {
+                    // a field that merely spells a column's name is not that
+                    // column: the read resolved the column to another field
+                    // or to its absence (a dropped column of that name is
+                    // spelled here under another field ID), and the field's
+                    // statistics must not stand in for the column's -- a
+                    // predicate on the column would prune by values no row
+                    // reads (spec 05 §4: a column is its field ID)
+                    for (index, name) in names.iter_mut().enumerate() {
+                        if name.is_empty() || !columns.contains_key(*name) {
+                            continue;
+                        }
+                        let resolved = read_names
+                            .iter()
+                            .position(|n| n == *name)
+                            .map(|p| read_field_indices[p]);
+                        if resolved != Some(index) {
                             *name = "";
                         }
                     }
@@ -3236,10 +3257,10 @@ impl ParquetRows {
             .map(
                 |index| match self.absent_as.get(index - batch.num_columns()) {
                     Some(absence) => absence.column(batch.num_rows()),
-                    None => Ok(arrow::array::new_null_array(
-                        schema.field(index).data_type(),
-                        batch.num_rows(),
-                    )),
+                    None => Err(StorageError::Decode(format!(
+                        "parquet read: appended column {} carries neither NULL nor a default",
+                        schema.field(index).name()
+                    ))),
                 },
             )
             .collect();
@@ -4765,6 +4786,50 @@ mod tests {
             }
         }
         assert!(!rows.next().unwrap(), "exhausted");
+
+        // the same file with numeric values under the dropped ID: its
+        // statistics (9..9) are not the column's, so a predicate on the
+        // column prunes nothing -- every row reads 7, and `grade = 7` and
+        // `grade < 8` return them all
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 9)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![9, 9, 9])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("old_grade_int.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        for predicate in [
+            crate::scan::ScanPredicate::Eq {
+                field: "grade".into(),
+                value: serde_json::json!(7),
+            },
+            crate::scan::ScanPredicate::Lt {
+                field: "grade".into(),
+                value: serde_json::json!(8),
+            },
+        ] {
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                "old_grade_int.parquet",
+                &["id", "grade"],
+                RowDeletes::default(),
+                Some(&predicate),
+                None,
+                Some(&defaulted),
+            )
+            .unwrap();
+            for id in [1, 2, 3] {
+                assert!(rows.next().unwrap(), "row {id} under {predicate:?}");
+                assert_eq!(rows.value(0), CellValue::Int64(id));
+                assert_eq!(rows.value(1), CellValue::Int64(7));
+            }
+            assert!(!rows.next().unwrap(), "exhausted under {predicate:?}");
+        }
 
         // an equality delete keyed on the column meets the default
         let remaining = |key: CellValue| {
