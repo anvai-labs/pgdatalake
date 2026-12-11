@@ -13,7 +13,7 @@ removal is deleting.
 | `LD000` / `LD001` | Not registered in `errcodes.txt`. |
 | Absent and version-mismatch read outcomes | Absent from `PgDatalakeReadStatus`. A missing object collapses into `ReadUnavailable`. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
-| What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW scan start (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). |
+| What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW scan start (`fdw.c`) and from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -28,7 +28,10 @@ read — a session-backed managed table with no capture binding, not a staged
 one, which installs at its first fetch — opens its session and plan at scan
 begin and its data objects per task through the last fetch (`tableam.c`),
 is parallel-capable, and has the same exposure; it is a separate slice, and
-the leader-only rule below does not protect it. An FDW read, pinned or
+the leader-only rule below does not protect it. The staged managed read,
+which installs at its first fetch and reads `base_snapshot_id` — a pin that
+can lag `main` — is exposed too (`tableam.c`, `install_staged_read`). An FDW
+read, pinned or
 unpinned, has the same exposure: a pinned one names its snapshot explicitly
 (`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current
 snapshot at executor start. Both are separate slices.
@@ -58,10 +61,14 @@ persists its tuplestore and ends its executor at commit, after which no
 object is read again. The lock is released by the server at transaction end,
 needs no `EndScan` hook, and cannot leak past the transaction that took it. A
 crashed backend releases it with the transaction. A lock acquired inside a
-subtransaction is released when that subtransaction aborts, which is right,
-because its scan aborts with it. A cut established before a savepoint keeps
-its lock: the parent owns it, and `ROLLBACK TO SAVEPOINT` releases only what
-the subtransaction acquired.
+subtransaction is released when that subtransaction aborts, and the scan does
+not abort with it: a `FETCH` inside a savepoint or a PL/pgSQL `EXCEPTION`
+block installs the cut in the subtransaction, and the portal survives the
+rollback. The hold must therefore be owned by the top transaction — acquired
+there, or re-taken on each fetch — and the acceptance below has a red case
+for it. A cut established before a savepoint keeps its lock: the parent owns
+it, and `ROLLBACK TO SAVEPOINT` releases only what the subtransaction
+acquired.
 
 Only the leader takes it. A parallel worker runs in its own backend, and a
 lock it takes is released when that worker exits, while the leader still
@@ -132,6 +139,11 @@ lock is held, which is the failure this contract exists to prevent. The
 acceptance below expires a cut's own pin while its transaction is open and
 requires the removal to leave that snapshot and its objects in place.
 
+A removal also never expires the enrollment anchor or a pin the certified
+chain depends on. The anchor is pinned by the enrollment, and the chain's
+pins stay while any binding can still select them. Expiring either makes
+every later cut fail certification (`AncestryUnavailable`, `55000`).
+
 One window remains. A removal can complete between a reader's catalog
 observation and its lock acquisition, so the reader acquires the key of a
 pin whose objects are already gone. It then observes absence and reports
@@ -154,9 +166,11 @@ member and a version-mismatch member, appended so the existing C
 discriminants stay stable; an object-storage 404 and a refused version
 precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
 Both map to `LD001`. The observe step's metadata-object 404 is the exception:
-it is an observation failure, so it stays `ReadUnavailable` and `0A000` and
-must never become `LD001`, because the metadata object is the observation,
-not a held object. Today a missing required object
+it is an observation failure, not a lost object, and must never become
+`LD001`. The ABI needs a distinct observation-failed outcome for it, because
+today it shares `ReadUnavailable` with a mid-scan unknown and the C mapping
+is by status alone — one status cannot raise `0A000` at observe and `08000`
+mid-scan. Today a missing required object
 collapses into `ReadUnavailable`, and what that raises depends on the path
 (see Status).
 
@@ -178,11 +192,13 @@ attachment raises `08000`, the scan's task open raises `58030`, a row read
 after the task is open raises `22000`, ANALYZE of a foreign table raises
 `22000` while a managed table's raises `58030`, and the managed cut raises
 `0A000` at observe and `55000` at exact-plan, all of which the first slice
-must fix. A version-precondition proof that fails from an outage, a timeout
-or a permission error is one of those two, never `LD001`; only the provider's
-own refusal of the precondition is a retention error. If an implementation
-writes a lease row for observability and cannot, that is `55000`, never a
-retention error. Only a positive
+must fix. A permission failure during the pending-head proof is different:
+the proof catches it and returns unknown, so the cut falls back instead of
+raising `42501`. A version-precondition proof that fails from an outage, a
+timeout or a permission error is `08000` or `42501`, never `LD001`; only the
+provider's own refusal of the precondition is a retention error. If an
+implementation writes a lease row for observability and cannot, that is
+`55000`, never a retention error. Only a positive
 observation of absence, mismatch or refused precondition is a
 `retention_lost` error — `retention_unproved` is the other one — so a
 maintenance job cannot mistake an outage for permission to delete.
@@ -206,8 +222,9 @@ held and proved:
 | `manifest_list` | Planning and pruning |
 | `manifest` | Planning and pruning |
 
-The hold is keyed by the pin, so an object's kind does not change its key.
-What the proof covers is every object the cut opens after selection,
+The `object_kind` names are this contract's vocabulary; the tree has no such
+enum today. The hold is keyed by the pin, so an object's kind does not change
+its key. What the proof covers is every object the cut opens after selection,
 whichever kind it is.
 
 ## Maintenance
@@ -294,13 +311,17 @@ delete.
 
 `publication_key` is therefore held by a path whose snapshot can reference
 an existing object the current ref does not retain: `add_files`, migrate,
-restore, and any writer based on a snapshot other than the current ref, which
-can reference its base's objects. A new object is not such an object, which
-is why an append takes no key. Such a path takes the key before it reads the
-objects it will reference, and re-reads the metadata after it acquires the
+restore, compaction when it exists, and any writer based on a snapshot other
+than the current ref, which can reference its base's objects. A new object
+is not such an object, which is why an append takes no key. Such a path
+takes the key before it reads the objects it will reference, and re-reads the
+metadata after it acquires the
 key, refusing if the object is no longer retained, because a removal may have
-committed while it waited. Its source is the table's `table-uuid`, which the
-path resolves from the table it commits to.
+committed while it waited. It holds the key until the commit outcome is known,
+not merely until the reply returns: a lost reply can still land, and a late
+commit over a deleted object is the failure this key exists to prevent. Its
+source is the table's `table-uuid`, which the path resolves from the table it
+commits to.
 
 A prefix-listing orphan pass is a removal too: it takes `publication_key(T)`
 for the whole pass, so a path about to reference an old unreferenced object
@@ -335,6 +356,11 @@ lock, not a row.
 **Red first.** Install a cut over at least two data files and require exactly
 one lock on `retention_key(table_uuid, pin)` and none on any other retention
 key. A second session reading the same pin must not block.
+
+Declare a cursor, savepoint, fetch once, roll back to the savepoint, then
+fetch again. The cut must still hold `retention_key`: the lock is owned by
+the top transaction or re-taken per fetch. Red today, because no lock is
+taken at all.
 
 Delete one of those files from a job that does **not** take the key, and
 require `retention_lost` before the next row.
@@ -392,6 +418,9 @@ enumeration is needed to run it.
 **Blocked.** Run two key-taking paths in opposite directions across two
 tables. Both must take the keys in table-UUID order and complete without
 deadlock.
+
+**Blocked.** Compaction, when it exists, takes `publication_key` before it
+reads and keeps it until its commit outcome is known.
 
 **Blocked.** A profile that must prove a version raises `LD000` when it opens
 an object without a proof and `LD001` when the provider refuses the
