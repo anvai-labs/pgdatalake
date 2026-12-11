@@ -937,6 +937,31 @@ the second bullet of the list above says of two distinct scans of a bound
 table: the repeated walks stay and the statement loses the HEAD of each
 open. No scan runs again in this plan, so there was nothing else to save.
 
+**Taken on dataserver3, 2026-12-10.** The same pair ran on the other named
+host profile, with PostgreSQL, the catalog and the object store all on
+dataserver3 and the store read over the host's own loopback:
+[SF10 receipt](modules/fixtures/q35-reuse-defaults-dataserver3-sf10.json),
+[SF1 receipt](modules/fixtures/q35-reuse-defaults-dataserver3-sf1.json) and
+the [host record](modules/fixtures/q35-reuse-defaults-dataserver3-host.json).
+Both passed as above: one plan, the reference result in every attempt, the
+HEAD predicate in all six attempts of each arm, and ledgers identical to
+the LAN run's, the arms differing in the HEADs alone.
+
+| Profile | HEADs, off → defaults | Median off, s (min–max) | Median defaults, s (min–max) |
+|---|---:|---:|---:|
+| SF10 | 113 → 0 | 77.29 (76.96–77.58) | 71.11 (70.80–72.03) |
+| SF1 | 15 → 0 | 8.49 (8.37–8.53) | 7.66 (7.59–7.84) |
+
+The medians of five moved by 6.2 s (8.0%) and 0.83 s (9.8%): 54.7 ms and
+55.6 ms per HEAD, where the LAN run paid 17.9 ms and 20.5 ms, above the 14
+to 26 ms per request of item 1. The two runs differ in build and in
+route, so each figure is its own run's and the two are not a comparison of
+hosts; and where the store keeps its data is what the host is, not a shown
+cause. On this host the store's data is on the system volume, a rotational
+logical volume, on the same machine as the server. Local runtime on one
+host (RULES §10): the server's own ledgers per attempt and medians of five
+after a warmup; not a provider claim.
+
 What changes for a session that sets neither:
 
 - Every scan of a table inside one statement observes one snapshot (§4).
