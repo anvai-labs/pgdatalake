@@ -1,0 +1,241 @@
+//! Python host for the public published-run reader.
+#![cfg(target_os = "linux")]
+
+use std::{cell::RefCell, fs::File, path::PathBuf};
+
+use arrow_pyarrow::ToPyArrow;
+use pgdatalake_core::{
+    catalog::run_input::{RunRecord, RunRequest},
+    published_reader::{
+        local_run::{LocalPublishedTable, LocalRunBinding},
+        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunStream},
+        s3_run::S3PublishedTable,
+        ReadCancellation, RetainedBatch, StorageCredentials, VisibleReadError,
+    },
+    storage::StorageError,
+};
+use pyo3::{
+    exceptions::{
+        PyFileNotFoundError, PyPermissionError, PyRuntimeError, PyTypeError, PyValueError,
+    },
+    prelude::*,
+    types::PyBool,
+};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Host {
+    installation: String,
+    authority: String,
+    profile: String,
+    binding_id: String,
+    generation: i64,
+    table_uuid: uuid::Uuid,
+    reference: String,
+    run_id: String,
+    alias: String,
+    published_root: String,
+    max_batches: usize,
+    max_bytes: usize,
+}
+
+impl Host {
+    fn enrollment(&self) -> RunEnrollment<'_> {
+        RunEnrollment {
+            installation: &self.installation,
+            authority: &self.authority,
+            profile: &self.profile,
+            binding_id: &self.binding_id,
+            generation: self.generation,
+            table_uuid: self.table_uuid,
+            reference: &self.reference,
+        }
+    }
+}
+
+fn scan_error(e: &VisibleReadError) -> PyErr {
+    let detail = e.to_string();
+    match e {
+        VisibleReadError::PermissionDenied(_)
+        | VisibleReadError::Storage(StorageError::ReadDenied(_)) => {
+            PyPermissionError::new_err(detail)
+        }
+        VisibleReadError::BindingChanged(_) | VisibleReadError::Unsupported(_) => {
+            PyValueError::new_err(detail)
+        }
+        VisibleReadError::PinUnavailable(_)
+        | VisibleReadError::CatalogNotFound(_)
+        | VisibleReadError::Storage(StorageError::NotFound(_)) => {
+            PyFileNotFoundError::new_err(detail)
+        }
+        _ => PyRuntimeError::new_err(detail),
+    }
+}
+
+// Data buffers hold their native reservation across the Arrow C interface.
+// A count-only batch has no buffers. Keep its reservation until PyArrow drops it.
+#[pyclass]
+struct CountBatchLease {
+    batch: Option<RetainedBatch>,
+}
+
+#[pymethods]
+impl CountBatchLease {
+    fn __call__(&mut self) {
+        self.batch.take();
+    }
+}
+
+#[pyclass(frozen)]
+struct Worker {
+    host: Host,
+    request: RunRequest,
+    record: RunRecord,
+    authorize: Py<PyAny>,
+    on_batch: Py<PyAny>,
+}
+
+impl Worker {
+    fn assignment(&self) -> RecordedRun<'_> {
+        RecordedRun {
+            request: &self.request,
+            record: &self.record,
+            run_id: &self.host.run_id,
+            alias: &self.host.alias,
+        }
+    }
+
+    fn limits(&self) -> RunReadLimits {
+        RunReadLimits {
+            max_outstanding_batches: self.host.max_batches,
+            max_retained_bytes: self.host.max_bytes,
+            cancellation: ReadCancellation::default(),
+        }
+    }
+
+    fn grant(&self, error: &RefCell<Option<PyErr>>) -> Result<RunAccess, VisibleReadError> {
+        match Python::attach(|py| {
+            let result = self.authorize.call0(py)?;
+            if result.bind(py).is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err("expected a grant generation or None"));
+            }
+            result.extract::<Option<i64>>(py)
+        }) {
+            Ok(Some(generation)) => Ok(RunAccess::Direct { generation }),
+            Ok(None) => Err(VisibleReadError::PermissionDenied(
+                "host denied direct access".into(),
+            )),
+            Err(e) => {
+                error.replace(Some(e));
+                Err(VisibleReadError::PermissionDenied(
+                    "host grant check failed".into(),
+                ))
+            }
+        }
+    }
+
+    fn deliver(
+        &self,
+        opened: Result<RunStream<'_>, VisibleReadError>,
+        callback_error: &RefCell<Option<PyErr>>,
+    ) -> PyResult<()> {
+        let map_error = |e| callback_error.take().unwrap_or_else(|| scan_error(&e));
+        let mut stream = opened.map_err(&map_error)?;
+        while let Some(batch) = stream.next_batch().map_err(&map_error)? {
+            Python::attach(|py| {
+                let output = batch.record_batch().to_pyarrow(py)?;
+                if batch.record_batch().num_columns() == 0 {
+                    let lease = Py::new(py, CountBatchLease { batch: Some(batch) })?;
+                    py.import("weakref")?
+                        .call_method1("finalize", (&output, lease))?;
+                }
+                self.on_batch.call1(py, (output,))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl Worker {
+    #[new]
+    fn new(
+        config: &str,
+        request: &[u8],
+        record: &[u8],
+        authorize: Py<PyAny>,
+        on_batch: Py<PyAny>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            host: serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?,
+            request: RunRequest::decode(request)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            record: RunRecord::decode(record).map_err(|e| PyValueError::new_err(e.to_string()))?,
+            authorize,
+            on_batch,
+        })
+    }
+
+    fn scan_local(
+        &self,
+        py: Python<'_>,
+        directory: PathBuf,
+        metadata_uri: &str,
+        metadata_sha256: &str,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let table =
+                LocalPublishedTable::new(File::open(directory)?, self.host.published_root.clone())
+                    .map_err(|e| scan_error(&e))?;
+            let binding = LocalRunBinding {
+                table: &table,
+                enrollment: self.host.enrollment(),
+                metadata_uri,
+                metadata_sha256,
+            };
+            let errors = RefCell::new(None);
+            let opened = binding.open(self.assignment(), self.limits(), |_| self.grant(&errors));
+            self.deliver(opened, &errors)
+        })
+    }
+
+    fn scan_s3(
+        &self,
+        py: Python<'_>,
+        endpoint: &str,
+        region: String,
+        access_key_id: String,
+        secret_access_key: String,
+        resolve: Py<PyAny>,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let table = S3PublishedTable::new(self.host.published_root.clone(), endpoint, region)
+                .map_err(|e| scan_error(&e))?;
+            let errors = RefCell::new(None);
+            let opened = table.open(
+                &self.host.enrollment(),
+                self.assignment(),
+                StorageCredentials {
+                    access_key_id,
+                    secret_access_key,
+                },
+                self.limits(),
+                || self.grant(&errors),
+                || {
+                    Python::attach(|py| resolve.into_bound(py).call0()?.extract::<String>())
+                        .map_err(|e| {
+                            errors.replace(Some(e));
+                            VisibleReadError::Unavailable("catalog lookup failed".into())
+                        })
+                },
+            );
+            self.deliver(opened, &errors)
+        })
+    }
+}
+
+#[pymodule(name = "_native")]
+fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Worker>()
+}

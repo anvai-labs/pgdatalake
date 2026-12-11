@@ -727,6 +727,33 @@ impl BoundReadObservation {
         Ok(plan?)
     }
 
+    pub(crate) fn from_catalog_pointer(
+        mut root: ScopedReadRoot,
+        metadata_location: &str,
+        table_uuid: uuid::Uuid,
+        s3: S3Options,
+        interrupt: Option<ReadInterrupt>,
+        errors: BoundedReadErrors,
+    ) -> Result<Self, ReadError> {
+        root.interrupt = interrupt;
+        let (io, key) = root.open(metadata_location, &s3)?;
+        let bytes = fetch_metadata_bytes_bounded(
+            &io,
+            &key,
+            SCOPED_METADATA_BYTES,
+            SCOPED_METADATA_DEADLINE,
+            errors,
+        )?;
+        let metadata = parse_published_metadata(&bytes)?;
+        if metadata.table_uuid != table_uuid || metadata.location != root.uri {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadChangedBinding,
+                "catalog table UUID or location differs from the enrolled binding".into(),
+            ));
+        }
+        Ok(Self { root, metadata, s3 })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn observe_local(
         mut root: ScopedReadRoot,
@@ -1016,24 +1043,14 @@ impl ReadBinding {
             interrupt.as_ref(),
         )?;
 
-        let mut root = self.root.clone();
-        root.interrupt = interrupt;
-        let (io, key) = root.open(&metadata_location, &s3)?;
-        let bytes = fetch_metadata_bytes_bounded(
-            &io,
-            &key,
-            SCOPED_METADATA_BYTES,
-            SCOPED_METADATA_DEADLINE,
+        BoundReadObservation::from_catalog_pointer(
+            self.root.clone(),
+            &metadata_location,
+            self.table_uuid,
+            s3,
+            interrupt,
             errors,
-        )?;
-        let metadata = parse_published_metadata(&bytes)?;
-        if metadata.table_uuid != self.table_uuid || metadata.location != self.root.uri {
-            return Err(ReadError(
-                PgDatalakeReadStatus::ReadChangedBinding,
-                "catalog table UUID or location differs from the enrolled binding".into(),
-            ));
-        }
-        Ok(BoundReadObservation { root, metadata, s3 })
+        )
     }
 }
 
