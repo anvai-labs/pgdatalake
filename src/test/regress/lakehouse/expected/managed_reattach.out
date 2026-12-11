@@ -414,15 +414,36 @@ SELECT count(*) AS w_records_gone FROM lakehouse.managed_table_attachments
               0
 (1 row)
 
+-- One refusal, four lines at most: SQLSTATE, message, DETAIL, HINT (when
+-- there is one); "no error" when the statement went through.
+CREATE FUNCTION pg_temp.refusal(statement text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    s text; m text; d text; h text;
+BEGIN
+    EXECUTE statement;
+    RETURN NEXT 'no error';
+EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT,
+                            d = PG_EXCEPTION_DETAIL, h = PG_EXCEPTION_HINT;
+    RETURN NEXT 'state ' || s;
+    RETURN NEXT 'message ' || m;
+    IF coalesce(d, '') <> '' THEN RETURN NEXT 'detail ' || d; END IF;
+    IF coalesce(h, '') <> '' THEN RETURN NEXT 'hint ' || h; END IF;
+END $$;
 -- A temporary table takes no identity: it ends with its session, while the
 -- attach row and the rows staged for it would stay in the catalog, naming a
 -- relation that no longer exists.
 CREATE TEMP TABLE reattach_tmp (id int) USING lakehouse WITH (write_mode = 'staged');
-SELECT lakehouse.attach_table('reattach_tmp', 'ns.tmp', 'reattach_srv');
-ERROR:  a temporary table cannot take a lakehouse identity
-DETAIL:  An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
-HINT:  Create the table as a regular table.
-CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 30 at RAISE
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_tmp', 'ns.tmp', 'reattach_srv')$$);
+                                                            refusal                                                            
+-------------------------------------------------------------------------------------------------------------------------------
+ state 0A000
+ message a temporary table cannot take a lakehouse identity
+ detail An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
+ hint Create the table as a regular table.
+(4 rows)
+
 SELECT count(*) AS tmp_attached FROM lakehouse.managed_tables
  WHERE relid = 'reattach_tmp'::regclass;
  tmp_attached 
@@ -437,18 +458,21 @@ SELECT count(*) AS tmp_records FROM lakehouse.managed_table_attachments
            0
 (1 row)
 
-DROP TABLE reattach_tmp;
 -- The test is the relation's own persistence, not its namespace: the toast
 -- relation of a temporary table (a heap one: a managed table has none) is
 -- temporary alike, and is refused alike.
 CREATE TEMP TABLE reattach_tmp2 (id int, val text);
-SELECT lakehouse.attach_table(
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table(
     (SELECT reltoastrelid::regclass FROM pg_catalog.pg_class
-      WHERE oid = 'reattach_tmp2'::regclass), 'ns.toast', 'reattach_srv');
-ERROR:  a temporary table cannot take a lakehouse identity
-DETAIL:  An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
-HINT:  Create the table as a regular table.
-CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 30 at RAISE
+      WHERE oid = 'reattach_tmp2'::regclass), 'ns.toast', 'reattach_srv')$$);
+                                                            refusal                                                            
+-------------------------------------------------------------------------------------------------------------------------------
+ state 0A000
+ message a temporary table cannot take a lakehouse identity
+ detail An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
+ hint Create the table as a regular table.
+(4 rows)
+
 SELECT count(*) AS toast_records FROM lakehouse.managed_table_attachments
  WHERE identity = 'ns.toast';
  toast_records 
@@ -457,13 +481,90 @@ SELECT count(*) AS toast_records FROM lakehouse.managed_table_attachments
 (1 row)
 
 DROP TABLE reattach_tmp2;
+-- The writer refuses it too: an identity named in WITH options is read
+-- there, and the rows staged through it would outlive the table.
+CREATE TEMP TABLE reattach_tmp3 (id int) USING lakehouse WITH (table = 'ns.opt',
+    write_mode = 'staged', endpoint = 'http://127.0.0.1:9', warehouse = 'wh',
+    s3_endpoint = 'http://127.0.0.1:9');
+SELECT pg_temp.refusal($$INSERT INTO reattach_tmp3 VALUES (1)$$);
+                                                            refusal                                                            
+-------------------------------------------------------------------------------------------------------------------------------
+ state 0A000
+ message a temporary table cannot take a lakehouse identity
+ detail An identity is a row keyed by the table's OID and the rows staged for it, and a temporary table ends with its session.
+ hint Create the table as a regular table.
+(4 rows)
+
+SELECT count(*) AS tmp_segments FROM lakehouse.lakehouse_delta_segments
+ WHERE relid = 'reattach_tmp3'::regclass;
+ tmp_segments 
+--------------
+            0
+(1 row)
+
+DROP TABLE reattach_tmp3;
+DROP TABLE reattach_tmp;
+-- A relation that is not a table takes none, permanent or not: a view, and
+-- a permanent table's index and toast relation.
+CREATE VIEW reattach_v AS SELECT 1 AS id;
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_v', 'ns.view', 'reattach_srv')$$);
+                                         refusal                                         
+-----------------------------------------------------------------------------------------
+ state 42809
+ message a relation of kind "v" cannot take a lakehouse identity
+ detail An identity belongs to a table: relation kind "r", or "p" for a partitioned one.
+ hint Name the table the relation belongs to.
+(4 rows)
+
+DROP VIEW reattach_v;
+CREATE TABLE reattach_heap2 (id int, val text);
+CREATE INDEX reattach_heap2_idx ON reattach_heap2 (id);
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_heap2_idx', 'ns.index', 'reattach_srv')$$);
+                                         refusal                                         
+-----------------------------------------------------------------------------------------
+ state 42809
+ message a relation of kind "i" cannot take a lakehouse identity
+ detail An identity belongs to a table: relation kind "r", or "p" for a partitioned one.
+ hint Name the table the relation belongs to.
+(4 rows)
+
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table(
+    (SELECT reltoastrelid::regclass FROM pg_catalog.pg_class
+      WHERE oid = 'reattach_heap2'::regclass), 'ns.toast2', 'reattach_srv')$$);
+                                         refusal                                         
+-----------------------------------------------------------------------------------------
+ state 42809
+ message a relation of kind "t" cannot take a lakehouse identity
+ detail An identity belongs to a table: relation kind "r", or "p" for a partitioned one.
+ hint Name the table the relation belongs to.
+(4 rows)
+
+SELECT count(*) AS non_table_records FROM lakehouse.managed_table_attachments
+ WHERE identity IN ('ns.view', 'ns.index', 'ns.toast2');
+ non_table_records 
+-------------------
+                 0
+(1 row)
+
+DROP TABLE reattach_heap2;
 -- A regclass naming a relation that is no longer there is refused by its
--- OID, with nothing written.
-SELECT lakehouse.attach_table('99999999'::regclass, 'ns.gone', 'reattach_srv');
-ERROR:  relation with OID 99999999 does not exist
-CONTEXT:  PL/pgSQL function lakehouse.attach_table(regclass,text,text) line 26 at RAISE
+-- OID, with nothing written; so is no regclass at all.
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('99999999'::regclass, 'ns.gone', 'reattach_srv')$$);
+                      refusal                      
+---------------------------------------------------
+ state 42P01
+ message relation with OID 99999999 does not exist
+(2 rows)
+
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table(NULL::regclass, 'ns.null', 'reattach_srv')$$);
+            refusal            
+-------------------------------
+ state 22023
+ message a table must be named
+(2 rows)
+
 SELECT count(*) AS rows_for_gone FROM lakehouse.managed_tables
- WHERE identity = 'ns.gone';
+ WHERE identity IN ('ns.gone', 'ns.null');
  rows_for_gone 
 ---------------
              0

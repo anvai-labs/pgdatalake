@@ -384,11 +384,12 @@ pins what follows (CI):
   namespace, are refused alike. It ends with its session, while an identity
   — the attach row and the rows staged for it — would stay in the catalog,
   and before 1.41 both outlived the table; a temporary table takes no
-  by-name record either. An identity named in `WITH` options is read by the
-  writer, not by `attach_table`, and that path does not refuse a temporary
-  table (a follow-up). The function reads the catalog under its own
-  `search_path`, and refuses by OID a relation the caller's `regclass` no
-  longer names. Every
+  by-name record either. The writer refuses one too (extension 1.42): an
+  identity named in `WITH` options on a temporary table is refused at the
+  first write, before a row is staged. The function reads the catalog under
+  its own `search_path`, refuses by OID a relation the caller's `regclass`
+  no longer names, a relation that is not a table (a view, an index, a
+  toast relation: `42809`), and a NULL target (`22023`). Every
   table the extension's scripts create is heap, whatever the session's
   default access method. Pinned: the CI
   dump/restore fixture's second restore — the records in the dump under a
