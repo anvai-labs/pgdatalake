@@ -1,0 +1,4056 @@
+{
+  "scale": "sf10",
+  "source_uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+  "source_pin": "1016580327535227548",
+  "copy_uuid": "01a26381-b7fc-70f2-9755-1a5284fcbda0",
+  "copy_pin": "8114274953169605225",
+  "object_path_sha256": "a729f4e645618b6565dfe86df076e2548a6a96d18a27b7f09cf17d23358e2c8c",
+  "footer_sha256": "f8ed7f44017166c25bb54ec63f1e7b777efca7ac64b9bc7b33dfac851a201f0d",
+  "row_groups": 90,
+  "servers": {
+    "before": {
+      "module_sha256": "e7014556c5a956c6eda2d17a60b9927744a2eff6a06c2461964a6b430b6b3a89",
+      "cluster": "7717908437170505715",
+      "version": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit"
+    },
+    "after": {
+      "module_sha256": "17929bbae32484b6dd9ec3cc9586dca483d7e1f15a8e96c453c7ae67efa8ef41",
+      "cluster": "7717860234777407252",
+      "version": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit"
+    }
+  },
+  "reader_settings": {
+    "default_statistics_target": "100",
+    "enable_hashagg": "on",
+    "lakehouse.cache_enabled": "on",
+    "lakehouse.file_open_concurrency": "1",
+    "lakehouse.file_open_server_limit": "4",
+    "lakehouse.read_coalescing": "on",
+    "lakehouse.read_window_growth": "budgeted",
+    "lakehouse.reuse_max_bytes": "67108864",
+    "lakehouse.reuse_metadata": "off",
+    "lakehouse.skip_file_head": "on",
+    "lakehouse.stats_memo_tables": "64",
+    "lakehouse.stats_source": "recorded",
+    "lakehouse.transport_pool": "off",
+    "work_mem": "4096"
+  },
+  "effective_scan_settings": {
+    "max_parallel_workers_per_gather": 0,
+    "jit": "off",
+    "telemetry": "on",
+    "telemetry_storage_attempts": "on"
+  },
+  "fixture_sha256": "0c346b907c2a67dd7665e2c9df263f221977af87c0bf05d0d524f92d490f23c7",
+  "helper_sha256": {
+    "projected-range-forecast.py": "b86ae20f1797f3cb3b45d304a24ac4e0629e71980ba6a60602bd8b70fc06ba1b",
+    "reader-coverage-geometry.py": "28b55988578f6c55b9d55b7a7558b7301da3b5269bae85f23f8e91b9b3d87d21",
+    "managed-cut-pruning-scale.py": "67f2af8ab46ea6fef586c7b20b74fbb3b9af7908e05c9821ae9d4e3d2d370f28"
+  },
+  "cases": {
+    "prefix_narrow": {
+      "predicate": "grp=26942 AND item<=51499",
+      "groups": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45
+      ],
+      "result_sha256": "589a33f266e950b73946a398193835c2c6bfe2b50bf1c651655dc4855966ec4b",
+      "plans": {
+        "before": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.98,
+          "Plan Rows": 2,
+          "Plan Width": 24,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1657,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 1174,
+          "Temp Written Blocks": 1179,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 16,
+              "Actual Rows": 368646.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "external merge",
+              "Sort Space Used": 9392,
+              "Sort Space Type": "Disk",
+              "Shared Hit Blocks": 1657,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 1174,
+              "Temp Written Blocks": 1179,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 16,
+                  "Actual Rows": 368646.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1654,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 16,
+                      "Actual Rows": 368646.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 51499) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8186,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1654,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "after": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.98,
+          "Plan Rows": 2,
+          "Plan Width": 24,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1664,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 1174,
+          "Temp Written Blocks": 1179,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 16,
+              "Actual Rows": 368646.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "external merge",
+              "Sort Space Used": 9392,
+              "Sort Space Type": "Disk",
+              "Shared Hit Blocks": 1664,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 1174,
+              "Temp Written Blocks": 1179,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 16,
+                  "Actual Rows": 368646.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1661,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 16,
+                      "Actual Rows": 368646.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 51499) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8186,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Projection Candidate Columns": 2,
+                      "Lakehouse Cut Projected Columns Applied": 2,
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1661,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "geometry": {
+        "before": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 29768
+          },
+          "shared_sha256": "9cb1663dddc6ea2a5b935469311eb1dc496db01e2f929b75d2a8cd5b20a6b336",
+          "observed_file": {
+            "gets": 140,
+            "heads": 0,
+            "response_bytes": 475588
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              2568
+            ],
+            [
+              2568,
+              10033
+            ],
+            [
+              10033,
+              10103
+            ],
+            [
+              10103,
+              12317
+            ],
+            [
+              12317,
+              19774
+            ],
+            [
+              19774,
+              19844
+            ],
+            [
+              19844,
+              21962
+            ],
+            [
+              21962,
+              29413
+            ],
+            [
+              29413,
+              29483
+            ],
+            [
+              29483,
+              31580
+            ],
+            [
+              31580,
+              39050
+            ],
+            [
+              39050,
+              39120
+            ],
+            [
+              39120,
+              41325
+            ],
+            [
+              41325,
+              48799
+            ],
+            [
+              48799,
+              48869
+            ],
+            [
+              48869,
+              50969
+            ],
+            [
+              50969,
+              58446
+            ],
+            [
+              58446,
+              58516
+            ],
+            [
+              58516,
+              60686
+            ],
+            [
+              60686,
+              68158
+            ],
+            [
+              68158,
+              68228
+            ],
+            [
+              68228,
+              70411
+            ],
+            [
+              70411,
+              77869
+            ],
+            [
+              77869,
+              77939
+            ],
+            [
+              77939,
+              80033
+            ],
+            [
+              80033,
+              87486
+            ],
+            [
+              87486,
+              87556
+            ],
+            [
+              87556,
+              89712
+            ],
+            [
+              89712,
+              97169
+            ],
+            [
+              97169,
+              97239
+            ],
+            [
+              97239,
+              99394
+            ],
+            [
+              99394,
+              106848
+            ],
+            [
+              106848,
+              106918
+            ],
+            [
+              106918,
+              109071
+            ],
+            [
+              109071,
+              116557
+            ],
+            [
+              116557,
+              116627
+            ],
+            [
+              116627,
+              118771
+            ],
+            [
+              118771,
+              126258
+            ],
+            [
+              126258,
+              126328
+            ],
+            [
+              126328,
+              128598
+            ],
+            [
+              128598,
+              136052
+            ],
+            [
+              136052,
+              136122
+            ],
+            [
+              136122,
+              138309
+            ],
+            [
+              138309,
+              145791
+            ],
+            [
+              145791,
+              145861
+            ],
+            [
+              145861,
+              148043
+            ],
+            [
+              148043,
+              155535
+            ],
+            [
+              155535,
+              155605
+            ],
+            [
+              155605,
+              157768
+            ],
+            [
+              157768,
+              165235
+            ],
+            [
+              165235,
+              165305
+            ],
+            [
+              165305,
+              167469
+            ],
+            [
+              167469,
+              174929
+            ],
+            [
+              174929,
+              174999
+            ],
+            [
+              174999,
+              177093
+            ],
+            [
+              177093,
+              184568
+            ],
+            [
+              184568,
+              184638
+            ],
+            [
+              184638,
+              186821
+            ],
+            [
+              186821,
+              194319
+            ],
+            [
+              194319,
+              194389
+            ],
+            [
+              194389,
+              196653
+            ],
+            [
+              196653,
+              204122
+            ],
+            [
+              204122,
+              204192
+            ],
+            [
+              204192,
+              206328
+            ],
+            [
+              206328,
+              213776
+            ],
+            [
+              213776,
+              213846
+            ],
+            [
+              213846,
+              215910
+            ],
+            [
+              215910,
+              223391
+            ],
+            [
+              223391,
+              223461
+            ],
+            [
+              223461,
+              225574
+            ],
+            [
+              225574,
+              233028
+            ],
+            [
+              233028,
+              233098
+            ],
+            [
+              233098,
+              235233
+            ],
+            [
+              235233,
+              242686
+            ],
+            [
+              242686,
+              242756
+            ],
+            [
+              242756,
+              245075
+            ],
+            [
+              245075,
+              252576
+            ],
+            [
+              252576,
+              252646
+            ],
+            [
+              252646,
+              254696
+            ],
+            [
+              254696,
+              262163
+            ],
+            [
+              262163,
+              262233
+            ],
+            [
+              262233,
+              264420
+            ],
+            [
+              264420,
+              271880
+            ],
+            [
+              271880,
+              271950
+            ],
+            [
+              271950,
+              274178
+            ],
+            [
+              274178,
+              281632
+            ],
+            [
+              281632,
+              281702
+            ],
+            [
+              281702,
+              283884
+            ],
+            [
+              283884,
+              291349
+            ],
+            [
+              291349,
+              291419
+            ],
+            [
+              291419,
+              293570
+            ],
+            [
+              293570,
+              301019
+            ],
+            [
+              301019,
+              301089
+            ],
+            [
+              301089,
+              303344
+            ],
+            [
+              303344,
+              310795
+            ],
+            [
+              310795,
+              310865
+            ],
+            [
+              310865,
+              313107
+            ],
+            [
+              313107,
+              320587
+            ],
+            [
+              320587,
+              320657
+            ],
+            [
+              320657,
+              322734
+            ],
+            [
+              322734,
+              330185
+            ],
+            [
+              330185,
+              330255
+            ],
+            [
+              330255,
+              332456
+            ],
+            [
+              332456,
+              339929
+            ],
+            [
+              339929,
+              339999
+            ],
+            [
+              339999,
+              342163
+            ],
+            [
+              342163,
+              349656
+            ],
+            [
+              349656,
+              349726
+            ],
+            [
+              349726,
+              351946
+            ],
+            [
+              351946,
+              359398
+            ],
+            [
+              359398,
+              359468
+            ],
+            [
+              359468,
+              361659
+            ],
+            [
+              361659,
+              369136
+            ],
+            [
+              369136,
+              369206
+            ],
+            [
+              369206,
+              371356
+            ],
+            [
+              371356,
+              378819
+            ],
+            [
+              378819,
+              378889
+            ],
+            [
+              378889,
+              381109
+            ],
+            [
+              381109,
+              388555
+            ],
+            [
+              388555,
+              388625
+            ],
+            [
+              388625,
+              390776
+            ],
+            [
+              390776,
+              398253
+            ],
+            [
+              398253,
+              398323
+            ],
+            [
+              398323,
+              400452
+            ],
+            [
+              400452,
+              407907
+            ],
+            [
+              407907,
+              407977
+            ],
+            [
+              407977,
+              410118
+            ],
+            [
+              410118,
+              417585
+            ],
+            [
+              417585,
+              417655
+            ],
+            [
+              417655,
+              419861
+            ],
+            [
+              419861,
+              427340
+            ],
+            [
+              427340,
+              427410
+            ],
+            [
+              427410,
+              429575
+            ],
+            [
+              429575,
+              437022
+            ],
+            [
+              437022,
+              437092
+            ],
+            [
+              437092,
+              439306
+            ],
+            [
+              439306,
+              446789
+            ],
+            [
+              865924,
+              894719
+            ],
+            [
+              894719,
+              894727
+            ]
+          ],
+          "methods": {
+            "GET": 144
+          },
+          "bytes": 505356
+        },
+        "after": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 29768
+          },
+          "shared_sha256": "9cb1663dddc6ea2a5b935469311eb1dc496db01e2f929b75d2a8cd5b20a6b336",
+          "observed_file": {
+            "gets": 94,
+            "heads": 0,
+            "response_bytes": 132104
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              2568
+            ],
+            [
+              10033,
+              10103
+            ],
+            [
+              10103,
+              12317
+            ],
+            [
+              19774,
+              19844
+            ],
+            [
+              19844,
+              21962
+            ],
+            [
+              29413,
+              29483
+            ],
+            [
+              29483,
+              31580
+            ],
+            [
+              39050,
+              39120
+            ],
+            [
+              39120,
+              41325
+            ],
+            [
+              48799,
+              48869
+            ],
+            [
+              48869,
+              50969
+            ],
+            [
+              58446,
+              58516
+            ],
+            [
+              58516,
+              60686
+            ],
+            [
+              68158,
+              68228
+            ],
+            [
+              68228,
+              70411
+            ],
+            [
+              77869,
+              77939
+            ],
+            [
+              77939,
+              80033
+            ],
+            [
+              87486,
+              87556
+            ],
+            [
+              87556,
+              89712
+            ],
+            [
+              97169,
+              97239
+            ],
+            [
+              97239,
+              99394
+            ],
+            [
+              106848,
+              106918
+            ],
+            [
+              106918,
+              109071
+            ],
+            [
+              116557,
+              116627
+            ],
+            [
+              116627,
+              118771
+            ],
+            [
+              126258,
+              126328
+            ],
+            [
+              126328,
+              128598
+            ],
+            [
+              136052,
+              136122
+            ],
+            [
+              136122,
+              138309
+            ],
+            [
+              145791,
+              145861
+            ],
+            [
+              145861,
+              148043
+            ],
+            [
+              155535,
+              155605
+            ],
+            [
+              155605,
+              157768
+            ],
+            [
+              165235,
+              165305
+            ],
+            [
+              165305,
+              167469
+            ],
+            [
+              174929,
+              174999
+            ],
+            [
+              174999,
+              177093
+            ],
+            [
+              184568,
+              184638
+            ],
+            [
+              184638,
+              186821
+            ],
+            [
+              194319,
+              194389
+            ],
+            [
+              194389,
+              196653
+            ],
+            [
+              204122,
+              204192
+            ],
+            [
+              204192,
+              206328
+            ],
+            [
+              213776,
+              213846
+            ],
+            [
+              213846,
+              215910
+            ],
+            [
+              223391,
+              223461
+            ],
+            [
+              223461,
+              225574
+            ],
+            [
+              233028,
+              233098
+            ],
+            [
+              233098,
+              235233
+            ],
+            [
+              242686,
+              242756
+            ],
+            [
+              242756,
+              245075
+            ],
+            [
+              252576,
+              252646
+            ],
+            [
+              252646,
+              254696
+            ],
+            [
+              262163,
+              262233
+            ],
+            [
+              262233,
+              264420
+            ],
+            [
+              271880,
+              271950
+            ],
+            [
+              271950,
+              274178
+            ],
+            [
+              281632,
+              281702
+            ],
+            [
+              281702,
+              283884
+            ],
+            [
+              291349,
+              291419
+            ],
+            [
+              291419,
+              293570
+            ],
+            [
+              301019,
+              301089
+            ],
+            [
+              301089,
+              303344
+            ],
+            [
+              310795,
+              310865
+            ],
+            [
+              310865,
+              313107
+            ],
+            [
+              320587,
+              320657
+            ],
+            [
+              320657,
+              322734
+            ],
+            [
+              330185,
+              330255
+            ],
+            [
+              330255,
+              332456
+            ],
+            [
+              339929,
+              339999
+            ],
+            [
+              339999,
+              342163
+            ],
+            [
+              349656,
+              349726
+            ],
+            [
+              349726,
+              351946
+            ],
+            [
+              359398,
+              359468
+            ],
+            [
+              359468,
+              361659
+            ],
+            [
+              369136,
+              369206
+            ],
+            [
+              369206,
+              371356
+            ],
+            [
+              378819,
+              378889
+            ],
+            [
+              378889,
+              381109
+            ],
+            [
+              388555,
+              388625
+            ],
+            [
+              388625,
+              390776
+            ],
+            [
+              398253,
+              398323
+            ],
+            [
+              398323,
+              400452
+            ],
+            [
+              407907,
+              407977
+            ],
+            [
+              407977,
+              410118
+            ],
+            [
+              417585,
+              417655
+            ],
+            [
+              417655,
+              419861
+            ],
+            [
+              427340,
+              427410
+            ],
+            [
+              427410,
+              429575
+            ],
+            [
+              437022,
+              437092
+            ],
+            [
+              437092,
+              439306
+            ],
+            [
+              865924,
+              894719
+            ],
+            [
+              894719,
+              894727
+            ]
+          ],
+          "methods": {
+            "GET": 98
+          },
+          "bytes": 161872
+        }
+      },
+      "pairs": [
+        {
+          "round": 1,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 306.16,
+              "server_ms": 296.78,
+              "executor_active_ms": 295.59819,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 238.106,
+              "server_ms": 233.001,
+              "executor_active_ms": 231.810893,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            }
+          }
+        },
+        {
+          "round": 2,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 252.645,
+              "server_ms": 247.749,
+              "executor_active_ms": 246.577149,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            },
+            "before": {
+              "client_ms": 363.89,
+              "server_ms": 351.014,
+              "executor_active_ms": 349.681525,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 3,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 350.602,
+              "server_ms": 344.347,
+              "executor_active_ms": 343.058893,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 278.491,
+              "server_ms": 272.342,
+              "executor_active_ms": 271.144164,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            }
+          }
+        },
+        {
+          "round": 4,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 270.237,
+              "server_ms": 265.095,
+              "executor_active_ms": 263.880677,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            },
+            "before": {
+              "client_ms": 355.788,
+              "server_ms": 350.124,
+              "executor_active_ms": 348.778953,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 5,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 366.593,
+              "server_ms": 360.554,
+              "executor_active_ms": 359.316843,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 289.145,
+              "server_ms": 283.053,
+              "executor_active_ms": 281.805968,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            }
+          }
+        },
+        {
+          "round": 6,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 273.194,
+              "server_ms": 268.773,
+              "executor_active_ms": 267.40206,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            },
+            "before": {
+              "client_ms": 354.749,
+              "server_ms": 350.05,
+              "executor_active_ms": 348.871514,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 7,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 369.09,
+              "server_ms": 362.467,
+              "executor_active_ms": 361.282885,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 286.404,
+              "server_ms": 279.999,
+              "executor_active_ms": 278.772966,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            }
+          }
+        },
+        {
+          "round": 8,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 246.28,
+              "server_ms": 234.173,
+              "executor_active_ms": 232.982288,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            },
+            "before": {
+              "client_ms": 295.16,
+              "server_ms": 290.51,
+              "executor_active_ms": 289.235674,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 9,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 296.74,
+              "server_ms": 292.648,
+              "executor_active_ms": 291.463594,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 234.24,
+              "server_ms": 230.166,
+              "executor_active_ms": 228.970284,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            }
+          }
+        },
+        {
+          "round": 10,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 237.3,
+              "server_ms": 232.747,
+              "executor_active_ms": 231.504894,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            },
+            "before": {
+              "client_ms": 355.469,
+              "server_ms": 350.605,
+              "executor_active_ms": 349.462824,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 11,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 356.676,
+              "server_ms": 349.782,
+              "executor_active_ms": 348.359099,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 277.513,
+              "server_ms": 271.465,
+              "executor_active_ms": 270.250345,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            }
+          }
+        },
+        {
+          "round": 12,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 282.793,
+              "server_ms": 276.917,
+              "executor_active_ms": 275.700523,
+              "storage_attempts": 98,
+              "bytes": 161872,
+              "wire_sha256": "757d07a9ce8959c04b269179ff3f2d5b4120320849b41479ff426254d954d23c"
+            },
+            "before": {
+              "client_ms": 353.273,
+              "server_ms": 347.337,
+              "executor_active_ms": 346.140301,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        }
+      ]
+    },
+    "point_narrow": {
+      "predicate": "grp=26942 AND item>=51499 AND item<=51499",
+      "groups": [
+        44,
+        45
+      ],
+      "result_sha256": "35c4f4628dd3dca235f7fbcef13652af6b2d8e05687028d53b0045faa3fe47fd",
+      "plans": {
+        "before": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.92,
+          "Total Cost": 9.94,
+          "Plan Rows": 1,
+          "Plan Width": 24,
+          "Actual Rows": 1.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1621,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.92,
+              "Total Cost": 9.93,
+              "Plan Rows": 1,
+              "Plan Width": 16,
+              "Actual Rows": 20.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 25,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1621,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.91,
+                  "Plan Rows": 1,
+                  "Plan Width": 16,
+                  "Actual Rows": 20.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1618,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 1,
+                      "Plan Width": 16,
+                      "Actual Rows": 20.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item >= 51499) AND (item <= 51499) AND (grp = 26942))",
+                      "Rows Removed by Filter": 16364,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"ge\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1618,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "after": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.92,
+          "Total Cost": 9.94,
+          "Plan Rows": 1,
+          "Plan Width": 24,
+          "Actual Rows": 1.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1624,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.92,
+              "Total Cost": 9.93,
+              "Plan Rows": 1,
+              "Plan Width": 16,
+              "Actual Rows": 20.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 25,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1624,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.91,
+                  "Plan Rows": 1,
+                  "Plan Width": 16,
+                  "Actual Rows": 20.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1621,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 1,
+                      "Plan Width": 16,
+                      "Actual Rows": 20.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item >= 51499) AND (item <= 51499) AND (grp = 26942))",
+                      "Rows Removed by Filter": 16364,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"ge\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Projection Candidate Columns": 2,
+                      "Lakehouse Cut Projected Columns Applied": 2,
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1621,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "geometry": {
+        "before": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 29768
+          },
+          "shared_sha256": "9cb1663dddc6ea2a5b935469311eb1dc496db01e2f929b75d2a8cd5b20a6b336",
+          "observed_file": {
+            "gets": 8,
+            "heads": 0,
+            "response_bytes": 48252
+          },
+          "ranges": [
+            [
+              427340,
+              427410
+            ],
+            [
+              427410,
+              429575
+            ],
+            [
+              429575,
+              437022
+            ],
+            [
+              437022,
+              437092
+            ],
+            [
+              437092,
+              439306
+            ],
+            [
+              439306,
+              446789
+            ],
+            [
+              865924,
+              894719
+            ],
+            [
+              894719,
+              894727
+            ]
+          ],
+          "methods": {
+            "GET": 12
+          },
+          "bytes": 78020
+        },
+        "after": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 29768
+          },
+          "shared_sha256": "9cb1663dddc6ea2a5b935469311eb1dc496db01e2f929b75d2a8cd5b20a6b336",
+          "observed_file": {
+            "gets": 6,
+            "heads": 0,
+            "response_bytes": 33322
+          },
+          "ranges": [
+            [
+              427340,
+              427410
+            ],
+            [
+              427410,
+              429575
+            ],
+            [
+              437022,
+              437092
+            ],
+            [
+              437092,
+              439306
+            ],
+            [
+              865924,
+              894719
+            ],
+            [
+              894719,
+              894727
+            ]
+          ],
+          "methods": {
+            "GET": 10
+          },
+          "bytes": 63090
+        }
+      },
+      "pairs": [
+        {
+          "round": 1,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 41.949,
+              "server_ms": 38.779,
+              "executor_active_ms": 37.658958,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            },
+            "before": {
+              "client_ms": 45.85,
+              "server_ms": 43.161,
+              "executor_active_ms": 42.040841,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            }
+          }
+        },
+        {
+          "round": 2,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 44.344,
+              "server_ms": 41.333,
+              "executor_active_ms": 40.107033,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            },
+            "after": {
+              "client_ms": 39.67,
+              "server_ms": 37.248,
+              "executor_active_ms": 36.015098,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            }
+          }
+        },
+        {
+          "round": 3,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 45.873,
+              "server_ms": 42.733,
+              "executor_active_ms": 41.585958,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            },
+            "before": {
+              "client_ms": 48.02,
+              "server_ms": 45.394,
+              "executor_active_ms": 44.154917,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            }
+          }
+        },
+        {
+          "round": 4,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 48.815,
+              "server_ms": 46.096,
+              "executor_active_ms": 44.848772,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            },
+            "after": {
+              "client_ms": 49.971,
+              "server_ms": 46.735,
+              "executor_active_ms": 45.479247,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            }
+          }
+        },
+        {
+          "round": 5,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 48.233,
+              "server_ms": 45.076,
+              "executor_active_ms": 43.75867,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            },
+            "before": {
+              "client_ms": 50.49,
+              "server_ms": 47.809,
+              "executor_active_ms": 46.603566,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            }
+          }
+        },
+        {
+          "round": 6,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 50.545,
+              "server_ms": 47.288,
+              "executor_active_ms": 46.186188,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            },
+            "after": {
+              "client_ms": 46.928,
+              "server_ms": 44.309,
+              "executor_active_ms": 43.103435,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            }
+          }
+        },
+        {
+          "round": 7,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 48.514,
+              "server_ms": 45.848,
+              "executor_active_ms": 44.608011,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            },
+            "before": {
+              "client_ms": 51.294,
+              "server_ms": 46.666,
+              "executor_active_ms": 45.484077,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            }
+          }
+        },
+        {
+          "round": 8,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 46.868,
+              "server_ms": 43.93,
+              "executor_active_ms": 42.821655,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            },
+            "after": {
+              "client_ms": 43.069,
+              "server_ms": 40.506,
+              "executor_active_ms": 39.378151,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            }
+          }
+        },
+        {
+          "round": 9,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 41.484,
+              "server_ms": 38.523,
+              "executor_active_ms": 37.3675,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            },
+            "before": {
+              "client_ms": 43.429,
+              "server_ms": 40.849,
+              "executor_active_ms": 39.664749,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            }
+          }
+        },
+        {
+          "round": 10,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 50.556,
+              "server_ms": 47.412,
+              "executor_active_ms": 46.144423,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            },
+            "after": {
+              "client_ms": 48.147,
+              "server_ms": 45.399,
+              "executor_active_ms": 44.137976,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            }
+          }
+        },
+        {
+          "round": 11,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 46.473,
+              "server_ms": 43.287,
+              "executor_active_ms": 42.015731,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            },
+            "before": {
+              "client_ms": 50.407,
+              "server_ms": 47.634,
+              "executor_active_ms": 46.398155,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            }
+          }
+        },
+        {
+          "round": 12,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 50.768,
+              "server_ms": 47.496,
+              "executor_active_ms": 46.098416,
+              "storage_attempts": 12,
+              "bytes": 78020,
+              "wire_sha256": "154a1ec08fae9319a9826f3135279ec0ed8c92fdd2c5f0b6a0d5f9c4066ff24a"
+            },
+            "after": {
+              "client_ms": 47.537,
+              "server_ms": 44.903,
+              "executor_active_ms": 43.60963,
+              "storage_attempts": 10,
+              "bytes": 63090,
+              "wire_sha256": "6fc6bf9b97512ea543eb1b1bac6be8c2d8bde850ba5f3c05309222d84762d391"
+            }
+          }
+        }
+      ]
+    },
+    "prefix_wide": {
+      "predicate": "grp=26942 AND item<=51499",
+      "groups": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45
+      ],
+      "result_sha256": "66d290691882d23bd55a694ceefd86040d8583bc43e77016b565b0dd21b947d2",
+      "plans": {
+        "before": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.99,
+          "Plan Rows": 2,
+          "Plan Width": 64,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1608,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 1534,
+          "Temp Written Blocks": 1539,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 24,
+              "Actual Rows": 368646.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "external merge",
+              "Sort Space Used": 12272,
+              "Sort Space Type": "Disk",
+              "Shared Hit Blocks": 1608,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 1534,
+              "Temp Written Blocks": 1539,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 24,
+                  "Actual Rows": 368646.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1605,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 24,
+                      "Actual Rows": 368646.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 51499) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8186,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1605,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "after": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.99,
+          "Plan Rows": 2,
+          "Plan Width": 64,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1611,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 1534,
+          "Temp Written Blocks": 1539,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 24,
+              "Actual Rows": 368646.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "external merge",
+              "Sort Space Used": 12272,
+              "Sort Space Type": "Disk",
+              "Shared Hit Blocks": 1611,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 1534,
+              "Temp Written Blocks": 1539,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 24,
+                  "Actual Rows": 368646.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1608,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 24,
+                      "Actual Rows": 368646.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 51499) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8186,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":51499},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1608,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "geometry": {
+        "before": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 29768
+          },
+          "shared_sha256": "9cb1663dddc6ea2a5b935469311eb1dc496db01e2f929b75d2a8cd5b20a6b336",
+          "observed_file": {
+            "gets": 140,
+            "heads": 0,
+            "response_bytes": 475588
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              2568
+            ],
+            [
+              2568,
+              10033
+            ],
+            [
+              10033,
+              10103
+            ],
+            [
+              10103,
+              12317
+            ],
+            [
+              12317,
+              19774
+            ],
+            [
+              19774,
+              19844
+            ],
+            [
+              19844,
+              21962
+            ],
+            [
+              21962,
+              29413
+            ],
+            [
+              29413,
+              29483
+            ],
+            [
+              29483,
+              31580
+            ],
+            [
+              31580,
+              39050
+            ],
+            [
+              39050,
+              39120
+            ],
+            [
+              39120,
+              41325
+            ],
+            [
+              41325,
+              48799
+            ],
+            [
+              48799,
+              48869
+            ],
+            [
+              48869,
+              50969
+            ],
+            [
+              50969,
+              58446
+            ],
+            [
+              58446,
+              58516
+            ],
+            [
+              58516,
+              60686
+            ],
+            [
+              60686,
+              68158
+            ],
+            [
+              68158,
+              68228
+            ],
+            [
+              68228,
+              70411
+            ],
+            [
+              70411,
+              77869
+            ],
+            [
+              77869,
+              77939
+            ],
+            [
+              77939,
+              80033
+            ],
+            [
+              80033,
+              87486
+            ],
+            [
+              87486,
+              87556
+            ],
+            [
+              87556,
+              89712
+            ],
+            [
+              89712,
+              97169
+            ],
+            [
+              97169,
+              97239
+            ],
+            [
+              97239,
+              99394
+            ],
+            [
+              99394,
+              106848
+            ],
+            [
+              106848,
+              106918
+            ],
+            [
+              106918,
+              109071
+            ],
+            [
+              109071,
+              116557
+            ],
+            [
+              116557,
+              116627
+            ],
+            [
+              116627,
+              118771
+            ],
+            [
+              118771,
+              126258
+            ],
+            [
+              126258,
+              126328
+            ],
+            [
+              126328,
+              128598
+            ],
+            [
+              128598,
+              136052
+            ],
+            [
+              136052,
+              136122
+            ],
+            [
+              136122,
+              138309
+            ],
+            [
+              138309,
+              145791
+            ],
+            [
+              145791,
+              145861
+            ],
+            [
+              145861,
+              148043
+            ],
+            [
+              148043,
+              155535
+            ],
+            [
+              155535,
+              155605
+            ],
+            [
+              155605,
+              157768
+            ],
+            [
+              157768,
+              165235
+            ],
+            [
+              165235,
+              165305
+            ],
+            [
+              165305,
+              167469
+            ],
+            [
+              167469,
+              174929
+            ],
+            [
+              174929,
+              174999
+            ],
+            [
+              174999,
+              177093
+            ],
+            [
+              177093,
+              184568
+            ],
+            [
+              184568,
+              184638
+            ],
+            [
+              184638,
+              186821
+            ],
+            [
+              186821,
+              194319
+            ],
+            [
+              194319,
+              194389
+            ],
+            [
+              194389,
+              196653
+            ],
+            [
+              196653,
+              204122
+            ],
+            [
+              204122,
+              204192
+            ],
+            [
+              204192,
+              206328
+            ],
+            [
+              206328,
+              213776
+            ],
+            [
+              213776,
+              213846
+            ],
+            [
+              213846,
+              215910
+            ],
+            [
+              215910,
+              223391
+            ],
+            [
+              223391,
+              223461
+            ],
+            [
+              223461,
+              225574
+            ],
+            [
+              225574,
+              233028
+            ],
+            [
+              233028,
+              233098
+            ],
+            [
+              233098,
+              235233
+            ],
+            [
+              235233,
+              242686
+            ],
+            [
+              242686,
+              242756
+            ],
+            [
+              242756,
+              245075
+            ],
+            [
+              245075,
+              252576
+            ],
+            [
+              252576,
+              252646
+            ],
+            [
+              252646,
+              254696
+            ],
+            [
+              254696,
+              262163
+            ],
+            [
+              262163,
+              262233
+            ],
+            [
+              262233,
+              264420
+            ],
+            [
+              264420,
+              271880
+            ],
+            [
+              271880,
+              271950
+            ],
+            [
+              271950,
+              274178
+            ],
+            [
+              274178,
+              281632
+            ],
+            [
+              281632,
+              281702
+            ],
+            [
+              281702,
+              283884
+            ],
+            [
+              283884,
+              291349
+            ],
+            [
+              291349,
+              291419
+            ],
+            [
+              291419,
+              293570
+            ],
+            [
+              293570,
+              301019
+            ],
+            [
+              301019,
+              301089
+            ],
+            [
+              301089,
+              303344
+            ],
+            [
+              303344,
+              310795
+            ],
+            [
+              310795,
+              310865
+            ],
+            [
+              310865,
+              313107
+            ],
+            [
+              313107,
+              320587
+            ],
+            [
+              320587,
+              320657
+            ],
+            [
+              320657,
+              322734
+            ],
+            [
+              322734,
+              330185
+            ],
+            [
+              330185,
+              330255
+            ],
+            [
+              330255,
+              332456
+            ],
+            [
+              332456,
+              339929
+            ],
+            [
+              339929,
+              339999
+            ],
+            [
+              339999,
+              342163
+            ],
+            [
+              342163,
+              349656
+            ],
+            [
+              349656,
+              349726
+            ],
+            [
+              349726,
+              351946
+            ],
+            [
+              351946,
+              359398
+            ],
+            [
+              359398,
+              359468
+            ],
+            [
+              359468,
+              361659
+            ],
+            [
+              361659,
+              369136
+            ],
+            [
+              369136,
+              369206
+            ],
+            [
+              369206,
+              371356
+            ],
+            [
+              371356,
+              378819
+            ],
+            [
+              378819,
+              378889
+            ],
+            [
+              378889,
+              381109
+            ],
+            [
+              381109,
+              388555
+            ],
+            [
+              388555,
+              388625
+            ],
+            [
+              388625,
+              390776
+            ],
+            [
+              390776,
+              398253
+            ],
+            [
+              398253,
+              398323
+            ],
+            [
+              398323,
+              400452
+            ],
+            [
+              400452,
+              407907
+            ],
+            [
+              407907,
+              407977
+            ],
+            [
+              407977,
+              410118
+            ],
+            [
+              410118,
+              417585
+            ],
+            [
+              417585,
+              417655
+            ],
+            [
+              417655,
+              419861
+            ],
+            [
+              419861,
+              427340
+            ],
+            [
+              427340,
+              427410
+            ],
+            [
+              427410,
+              429575
+            ],
+            [
+              429575,
+              437022
+            ],
+            [
+              437022,
+              437092
+            ],
+            [
+              437092,
+              439306
+            ],
+            [
+              439306,
+              446789
+            ],
+            [
+              865924,
+              894719
+            ],
+            [
+              894719,
+              894727
+            ]
+          ],
+          "methods": {
+            "GET": 144
+          },
+          "bytes": 505356
+        },
+        "after": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 29768
+          },
+          "shared_sha256": "9cb1663dddc6ea2a5b935469311eb1dc496db01e2f929b75d2a8cd5b20a6b336",
+          "observed_file": {
+            "gets": 140,
+            "heads": 0,
+            "response_bytes": 475588
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              2568
+            ],
+            [
+              2568,
+              10033
+            ],
+            [
+              10033,
+              10103
+            ],
+            [
+              10103,
+              12317
+            ],
+            [
+              12317,
+              19774
+            ],
+            [
+              19774,
+              19844
+            ],
+            [
+              19844,
+              21962
+            ],
+            [
+              21962,
+              29413
+            ],
+            [
+              29413,
+              29483
+            ],
+            [
+              29483,
+              31580
+            ],
+            [
+              31580,
+              39050
+            ],
+            [
+              39050,
+              39120
+            ],
+            [
+              39120,
+              41325
+            ],
+            [
+              41325,
+              48799
+            ],
+            [
+              48799,
+              48869
+            ],
+            [
+              48869,
+              50969
+            ],
+            [
+              50969,
+              58446
+            ],
+            [
+              58446,
+              58516
+            ],
+            [
+              58516,
+              60686
+            ],
+            [
+              60686,
+              68158
+            ],
+            [
+              68158,
+              68228
+            ],
+            [
+              68228,
+              70411
+            ],
+            [
+              70411,
+              77869
+            ],
+            [
+              77869,
+              77939
+            ],
+            [
+              77939,
+              80033
+            ],
+            [
+              80033,
+              87486
+            ],
+            [
+              87486,
+              87556
+            ],
+            [
+              87556,
+              89712
+            ],
+            [
+              89712,
+              97169
+            ],
+            [
+              97169,
+              97239
+            ],
+            [
+              97239,
+              99394
+            ],
+            [
+              99394,
+              106848
+            ],
+            [
+              106848,
+              106918
+            ],
+            [
+              106918,
+              109071
+            ],
+            [
+              109071,
+              116557
+            ],
+            [
+              116557,
+              116627
+            ],
+            [
+              116627,
+              118771
+            ],
+            [
+              118771,
+              126258
+            ],
+            [
+              126258,
+              126328
+            ],
+            [
+              126328,
+              128598
+            ],
+            [
+              128598,
+              136052
+            ],
+            [
+              136052,
+              136122
+            ],
+            [
+              136122,
+              138309
+            ],
+            [
+              138309,
+              145791
+            ],
+            [
+              145791,
+              145861
+            ],
+            [
+              145861,
+              148043
+            ],
+            [
+              148043,
+              155535
+            ],
+            [
+              155535,
+              155605
+            ],
+            [
+              155605,
+              157768
+            ],
+            [
+              157768,
+              165235
+            ],
+            [
+              165235,
+              165305
+            ],
+            [
+              165305,
+              167469
+            ],
+            [
+              167469,
+              174929
+            ],
+            [
+              174929,
+              174999
+            ],
+            [
+              174999,
+              177093
+            ],
+            [
+              177093,
+              184568
+            ],
+            [
+              184568,
+              184638
+            ],
+            [
+              184638,
+              186821
+            ],
+            [
+              186821,
+              194319
+            ],
+            [
+              194319,
+              194389
+            ],
+            [
+              194389,
+              196653
+            ],
+            [
+              196653,
+              204122
+            ],
+            [
+              204122,
+              204192
+            ],
+            [
+              204192,
+              206328
+            ],
+            [
+              206328,
+              213776
+            ],
+            [
+              213776,
+              213846
+            ],
+            [
+              213846,
+              215910
+            ],
+            [
+              215910,
+              223391
+            ],
+            [
+              223391,
+              223461
+            ],
+            [
+              223461,
+              225574
+            ],
+            [
+              225574,
+              233028
+            ],
+            [
+              233028,
+              233098
+            ],
+            [
+              233098,
+              235233
+            ],
+            [
+              235233,
+              242686
+            ],
+            [
+              242686,
+              242756
+            ],
+            [
+              242756,
+              245075
+            ],
+            [
+              245075,
+              252576
+            ],
+            [
+              252576,
+              252646
+            ],
+            [
+              252646,
+              254696
+            ],
+            [
+              254696,
+              262163
+            ],
+            [
+              262163,
+              262233
+            ],
+            [
+              262233,
+              264420
+            ],
+            [
+              264420,
+              271880
+            ],
+            [
+              271880,
+              271950
+            ],
+            [
+              271950,
+              274178
+            ],
+            [
+              274178,
+              281632
+            ],
+            [
+              281632,
+              281702
+            ],
+            [
+              281702,
+              283884
+            ],
+            [
+              283884,
+              291349
+            ],
+            [
+              291349,
+              291419
+            ],
+            [
+              291419,
+              293570
+            ],
+            [
+              293570,
+              301019
+            ],
+            [
+              301019,
+              301089
+            ],
+            [
+              301089,
+              303344
+            ],
+            [
+              303344,
+              310795
+            ],
+            [
+              310795,
+              310865
+            ],
+            [
+              310865,
+              313107
+            ],
+            [
+              313107,
+              320587
+            ],
+            [
+              320587,
+              320657
+            ],
+            [
+              320657,
+              322734
+            ],
+            [
+              322734,
+              330185
+            ],
+            [
+              330185,
+              330255
+            ],
+            [
+              330255,
+              332456
+            ],
+            [
+              332456,
+              339929
+            ],
+            [
+              339929,
+              339999
+            ],
+            [
+              339999,
+              342163
+            ],
+            [
+              342163,
+              349656
+            ],
+            [
+              349656,
+              349726
+            ],
+            [
+              349726,
+              351946
+            ],
+            [
+              351946,
+              359398
+            ],
+            [
+              359398,
+              359468
+            ],
+            [
+              359468,
+              361659
+            ],
+            [
+              361659,
+              369136
+            ],
+            [
+              369136,
+              369206
+            ],
+            [
+              369206,
+              371356
+            ],
+            [
+              371356,
+              378819
+            ],
+            [
+              378819,
+              378889
+            ],
+            [
+              378889,
+              381109
+            ],
+            [
+              381109,
+              388555
+            ],
+            [
+              388555,
+              388625
+            ],
+            [
+              388625,
+              390776
+            ],
+            [
+              390776,
+              398253
+            ],
+            [
+              398253,
+              398323
+            ],
+            [
+              398323,
+              400452
+            ],
+            [
+              400452,
+              407907
+            ],
+            [
+              407907,
+              407977
+            ],
+            [
+              407977,
+              410118
+            ],
+            [
+              410118,
+              417585
+            ],
+            [
+              417585,
+              417655
+            ],
+            [
+              417655,
+              419861
+            ],
+            [
+              419861,
+              427340
+            ],
+            [
+              427340,
+              427410
+            ],
+            [
+              427410,
+              429575
+            ],
+            [
+              429575,
+              437022
+            ],
+            [
+              437022,
+              437092
+            ],
+            [
+              437092,
+              439306
+            ],
+            [
+              439306,
+              446789
+            ],
+            [
+              865924,
+              894719
+            ],
+            [
+              894719,
+              894727
+            ]
+          ],
+          "methods": {
+            "GET": 144
+          },
+          "bytes": 505356
+        }
+      },
+      "pairs": [
+        {
+          "round": 1,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 319.417,
+              "server_ms": 313.288,
+              "executor_active_ms": 312.045771,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 310.188,
+              "server_ms": 305.735,
+              "executor_active_ms": 304.569975,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 2,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 307.502,
+              "server_ms": 303.022,
+              "executor_active_ms": 301.916802,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "before": {
+              "client_ms": 308.245,
+              "server_ms": 304.02,
+              "executor_active_ms": 302.838466,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 3,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 374.625,
+              "server_ms": 368.524,
+              "executor_active_ms": 367.223765,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 368.993,
+              "server_ms": 361.9,
+              "executor_active_ms": 360.576333,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 4,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 378.434,
+              "server_ms": 372.269,
+              "executor_active_ms": 371.003466,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "before": {
+              "client_ms": 366.726,
+              "server_ms": 361.155,
+              "executor_active_ms": 359.837385,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 5,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 369.668,
+              "server_ms": 364.757,
+              "executor_active_ms": 363.487841,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 365.46,
+              "server_ms": 355.721,
+              "executor_active_ms": 354.394649,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 6,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 369.132,
+              "server_ms": 363.48,
+              "executor_active_ms": 362.292085,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "before": {
+              "client_ms": 375.085,
+              "server_ms": 368.462,
+              "executor_active_ms": 367.133633,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 7,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 370.34,
+              "server_ms": 364.985,
+              "executor_active_ms": 363.748969,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 355.9,
+              "server_ms": 347.876,
+              "executor_active_ms": 346.595501,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 8,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 363.149,
+              "server_ms": 358.947,
+              "executor_active_ms": 357.684984,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "before": {
+              "client_ms": 324.987,
+              "server_ms": 320.476,
+              "executor_active_ms": 319.070836,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 9,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 304.689,
+              "server_ms": 299.22,
+              "executor_active_ms": 298.037012,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 311.902,
+              "server_ms": 305.172,
+              "executor_active_ms": 303.915802,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 10,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 359.881,
+              "server_ms": 354.033,
+              "executor_active_ms": 352.83301,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "before": {
+              "client_ms": 374.689,
+              "server_ms": 368.472,
+              "executor_active_ms": 367.255407,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 11,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 368.019,
+              "server_ms": 362.079,
+              "executor_active_ms": 360.819811,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "after": {
+              "client_ms": 364.831,
+              "server_ms": 358.68,
+              "executor_active_ms": 357.398286,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        },
+        {
+          "round": 12,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 354.926,
+              "server_ms": 349.973,
+              "executor_active_ms": 348.712961,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            },
+            "before": {
+              "client_ms": 371.527,
+              "server_ms": 364.905,
+              "executor_active_ms": 363.522222,
+              "storage_attempts": 144,
+              "bytes": 505356,
+              "wire_sha256": "3865a33f4cbe74dbdf1d5855ee40767a0e34abeffe3d2d1a0a01425e849a4db1"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

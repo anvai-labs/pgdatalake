@@ -1,0 +1,2170 @@
+{
+  "scale": "sf1",
+  "source_uuid": "01a20b45-567b-72a1-b3c2-40cac1b22dc5",
+  "source_pin": "6059338192992041751",
+  "copy_uuid": "01a26382-9800-71ab-abfa-279e934a4f88",
+  "copy_pin": "1323263086548293963",
+  "object_path_sha256": "7ee0207d224006bd82628a24bc4662bebac3eb08af8d5176357cae29be75824f",
+  "footer_sha256": "80bfd4c9c479315bb9c5af3f57598bd4161fc43460742c5d6e0276aa53c416b5",
+  "row_groups": 9,
+  "servers": {
+    "before": {
+      "module_sha256": "e7014556c5a956c6eda2d17a60b9927744a2eff6a06c2461964a6b430b6b3a89",
+      "cluster": "7717860234777407252",
+      "version": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit"
+    },
+    "after": {
+      "module_sha256": "17929bbae32484b6dd9ec3cc9586dca483d7e1f15a8e96c453c7ae67efa8ef41",
+      "cluster": "7717908437170505715",
+      "version": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit"
+    }
+  },
+  "reader_settings": {
+    "default_statistics_target": "100",
+    "enable_hashagg": "on",
+    "lakehouse.cache_enabled": "on",
+    "lakehouse.file_open_concurrency": "1",
+    "lakehouse.file_open_server_limit": "4",
+    "lakehouse.read_coalescing": "on",
+    "lakehouse.read_window_growth": "budgeted",
+    "lakehouse.reuse_max_bytes": "67108864",
+    "lakehouse.reuse_metadata": "off",
+    "lakehouse.skip_file_head": "on",
+    "lakehouse.stats_memo_tables": "64",
+    "lakehouse.stats_source": "recorded",
+    "lakehouse.transport_pool": "off",
+    "work_mem": "4096"
+  },
+  "effective_scan_settings": {
+    "max_parallel_workers_per_gather": 0,
+    "jit": "off",
+    "telemetry": "on",
+    "telemetry_storage_attempts": "on"
+  },
+  "fixture_sha256": "0c346b907c2a67dd7665e2c9df263f221977af87c0bf05d0d524f92d490f23c7",
+  "helper_sha256": {
+    "projected-range-forecast.py": "b86ae20f1797f3cb3b45d304a24ac4e0629e71980ba6a60602bd8b70fc06ba1b",
+    "reader-coverage-geometry.py": "28b55988578f6c55b9d55b7a7558b7301da3b5269bae85f23f8e91b9b3d87d21",
+    "managed-cut-pruning-scale.py": "67f2af8ab46ea6fef586c7b20b74fbb3b9af7908e05c9821ae9d4e3d2d370f28"
+  },
+  "cases": {
+    "prefix_narrow": {
+      "predicate": "grp=26942 AND item<=8132",
+      "groups": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "result_sha256": "f9bfb4ae1b1b4457e0df2af5be53347b31b1288c830422c1998f11d47bce05cb",
+      "plans": {
+        "before": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.98,
+          "Plan Rows": 2,
+          "Plan Width": 24,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1660,
+          "Shared Read Blocks": 2,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 16,
+              "Actual Rows": 32777.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 2561,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1660,
+              "Shared Read Blocks": 2,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 16,
+                  "Actual Rows": 32777.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1657,
+                  "Shared Read Blocks": 2,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 16,
+                      "Actual Rows": 32777.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 8132) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8183,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1657,
+                      "Shared Read Blocks": 2,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "after": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.98,
+          "Plan Rows": 2,
+          "Plan Width": 24,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1660,
+          "Shared Read Blocks": 2,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 16,
+              "Actual Rows": 32777.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 2561,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1660,
+              "Shared Read Blocks": 2,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 16,
+                  "Actual Rows": 32777.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1657,
+                  "Shared Read Blocks": 2,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 16,
+                      "Actual Rows": 32777.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 8132) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8183,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Projection Candidate Columns": 2,
+                      "Lakehouse Cut Projected Columns Applied": 2,
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1657,
+                      "Shared Read Blocks": 2,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "geometry": {
+        "before": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 24616
+          },
+          "shared_sha256": "6ef9d0f7199590c109137fad416c851ca973e0876a2216a50e49b19c75990d2d",
+          "observed_file": {
+            "gets": 17,
+            "heads": 0,
+            "response_bytes": 70828
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              6169
+            ],
+            [
+              6169,
+              13644
+            ],
+            [
+              13644,
+              13714
+            ],
+            [
+              13714,
+              20240
+            ],
+            [
+              20240,
+              27696
+            ],
+            [
+              27696,
+              27766
+            ],
+            [
+              27766,
+              33265
+            ],
+            [
+              33265,
+              40707
+            ],
+            [
+              40707,
+              40777
+            ],
+            [
+              40777,
+              46246
+            ],
+            [
+              46246,
+              53755
+            ],
+            [
+              53755,
+              53825
+            ],
+            [
+              53825,
+              60406
+            ],
+            [
+              60406,
+              67858
+            ],
+            [
+              118297,
+              121263
+            ],
+            [
+              121263,
+              121271
+            ]
+          ],
+          "methods": {
+            "GET": 21
+          },
+          "bytes": 95444
+        },
+        "after": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 24616
+          },
+          "shared_sha256": "6ef9d0f7199590c109137fad416c851ca973e0876a2216a50e49b19c75990d2d",
+          "observed_file": {
+            "gets": 12,
+            "heads": 0,
+            "response_bytes": 33494
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              6169
+            ],
+            [
+              13644,
+              13714
+            ],
+            [
+              13714,
+              20240
+            ],
+            [
+              27696,
+              27766
+            ],
+            [
+              27766,
+              33265
+            ],
+            [
+              40707,
+              40777
+            ],
+            [
+              40777,
+              46246
+            ],
+            [
+              53755,
+              53825
+            ],
+            [
+              53825,
+              60406
+            ],
+            [
+              118297,
+              121263
+            ],
+            [
+              121263,
+              121271
+            ]
+          ],
+          "methods": {
+            "GET": 16
+          },
+          "bytes": 58110
+        }
+      },
+      "pairs": [
+        {
+          "round": 1,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 74.631,
+              "server_ms": 71.143,
+              "executor_active_ms": 69.956568,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 65.249,
+              "server_ms": 62.053,
+              "executor_active_ms": 60.723462,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            }
+          }
+        },
+        {
+          "round": 2,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 66.152,
+              "server_ms": 62.67,
+              "executor_active_ms": 61.515115,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            },
+            "before": {
+              "client_ms": 79.235,
+              "server_ms": 75.959,
+              "executor_active_ms": 74.599715,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 3,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 70.445,
+              "server_ms": 66.884,
+              "executor_active_ms": 65.614501,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 62.714,
+              "server_ms": 59.534,
+              "executor_active_ms": 58.321169,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            }
+          }
+        },
+        {
+          "round": 4,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 59.217,
+              "server_ms": 55.682,
+              "executor_active_ms": 54.541222,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            },
+            "before": {
+              "client_ms": 70.741,
+              "server_ms": 67.756,
+              "executor_active_ms": 66.526119,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 5,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 78.245,
+              "server_ms": 74.574,
+              "executor_active_ms": 73.275916,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 64.195,
+              "server_ms": 60.924,
+              "executor_active_ms": 59.656459,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            }
+          }
+        },
+        {
+          "round": 6,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 63.172,
+              "server_ms": 59.381,
+              "executor_active_ms": 58.102612,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            },
+            "before": {
+              "client_ms": 68.952,
+              "server_ms": 66.048,
+              "executor_active_ms": 64.74777,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 7,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 76.922,
+              "server_ms": 73.724,
+              "executor_active_ms": 72.444385,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 62.404,
+              "server_ms": 58.767,
+              "executor_active_ms": 57.644903,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            }
+          }
+        },
+        {
+          "round": 8,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 62.528,
+              "server_ms": 58.851,
+              "executor_active_ms": 57.617607,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            },
+            "before": {
+              "client_ms": 72.29,
+              "server_ms": 69.188,
+              "executor_active_ms": 67.882831,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 9,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 70.181,
+              "server_ms": 66.725,
+              "executor_active_ms": 65.411375,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 58.401,
+              "server_ms": 55.419,
+              "executor_active_ms": 54.278145,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            }
+          }
+        },
+        {
+          "round": 10,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 55.7,
+              "server_ms": 52.232,
+              "executor_active_ms": 51.073328,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            },
+            "before": {
+              "client_ms": 62.921,
+              "server_ms": 59.638,
+              "executor_active_ms": 58.497639,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 11,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 61.919,
+              "server_ms": 58.561,
+              "executor_active_ms": 57.38358,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 55.491,
+              "server_ms": 52.538,
+              "executor_active_ms": 51.428549,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            }
+          }
+        },
+        {
+          "round": 12,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 56.611,
+              "server_ms": 53.111,
+              "executor_active_ms": 51.962375,
+              "storage_attempts": 16,
+              "bytes": 58110,
+              "wire_sha256": "255aea8ae1c6edc1bd732aab6ebc01bb2294326d404bc285e6a99a4eb5d2ae1a"
+            },
+            "before": {
+              "client_ms": 62.428,
+              "server_ms": 59.487,
+              "executor_active_ms": 58.216855,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        }
+      ]
+    },
+    "point_narrow": {
+      "predicate": "grp=26942 AND item>=8132 AND item<=8132",
+      "groups": [
+        3,
+        4
+      ],
+      "result_sha256": "17d8893ac8354c2bb0236f28e347b7c5c8ae5520f37b0efc891ce32be5473a68",
+      "plans": {
+        "before": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.92,
+          "Total Cost": 9.94,
+          "Plan Rows": 1,
+          "Plan Width": 24,
+          "Actual Rows": 1.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1648,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.92,
+              "Total Cost": 9.93,
+              "Plan Rows": 1,
+              "Plan Width": 16,
+              "Actual Rows": 14.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 25,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1648,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.91,
+                  "Plan Rows": 1,
+                  "Plan Width": 16,
+                  "Actual Rows": 14.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1645,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 1,
+                      "Plan Width": 16,
+                      "Actual Rows": 14.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item >= 8132) AND (item <= 8132) AND (grp = 26942))",
+                      "Rows Removed by Filter": 16370,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"ge\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1645,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "after": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.92,
+          "Total Cost": 9.94,
+          "Plan Rows": 1,
+          "Plan Width": 24,
+          "Actual Rows": 1.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1645,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.92,
+              "Total Cost": 9.93,
+              "Plan Rows": 1,
+              "Plan Width": 16,
+              "Actual Rows": 14.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 25,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1645,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.91,
+                  "Plan Rows": 1,
+                  "Plan Width": 16,
+                  "Actual Rows": 14.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1642,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 1,
+                      "Plan Width": 16,
+                      "Actual Rows": 14.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item >= 8132) AND (item <= 8132) AND (grp = 26942))",
+                      "Rows Removed by Filter": 16370,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"ge\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Projection Candidate Columns": 2,
+                      "Lakehouse Cut Projected Columns Applied": 2,
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1642,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "geometry": {
+        "before": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 24616
+          },
+          "shared_sha256": "6ef9d0f7199590c109137fad416c851ca973e0876a2216a50e49b19c75990d2d",
+          "observed_file": {
+            "gets": 8,
+            "heads": 0,
+            "response_bytes": 30125
+          },
+          "ranges": [
+            [
+              40707,
+              40777
+            ],
+            [
+              40777,
+              46246
+            ],
+            [
+              46246,
+              53755
+            ],
+            [
+              53755,
+              53825
+            ],
+            [
+              53825,
+              60406
+            ],
+            [
+              60406,
+              67858
+            ],
+            [
+              118297,
+              121263
+            ],
+            [
+              121263,
+              121271
+            ]
+          ],
+          "methods": {
+            "GET": 12
+          },
+          "bytes": 54741
+        },
+        "after": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 24616
+          },
+          "shared_sha256": "6ef9d0f7199590c109137fad416c851ca973e0876a2216a50e49b19c75990d2d",
+          "observed_file": {
+            "gets": 6,
+            "heads": 0,
+            "response_bytes": 15164
+          },
+          "ranges": [
+            [
+              40707,
+              40777
+            ],
+            [
+              40777,
+              46246
+            ],
+            [
+              53755,
+              53825
+            ],
+            [
+              53825,
+              60406
+            ],
+            [
+              118297,
+              121263
+            ],
+            [
+              121263,
+              121271
+            ]
+          ],
+          "methods": {
+            "GET": 10
+          },
+          "bytes": 39780
+        }
+      },
+      "pairs": [
+        {
+          "round": 1,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 46.218,
+              "server_ms": 42.919,
+              "executor_active_ms": 41.618589,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            },
+            "before": {
+              "client_ms": 49.688,
+              "server_ms": 46.737,
+              "executor_active_ms": 45.449245,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            }
+          }
+        },
+        {
+          "round": 2,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 49.456,
+              "server_ms": 46.294,
+              "executor_active_ms": 45.043804,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            },
+            "after": {
+              "client_ms": 45.523,
+              "server_ms": 42.915,
+              "executor_active_ms": 41.699747,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            }
+          }
+        },
+        {
+          "round": 3,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 47.146,
+              "server_ms": 43.995,
+              "executor_active_ms": 42.652391,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            },
+            "before": {
+              "client_ms": 48.882,
+              "server_ms": 46.194,
+              "executor_active_ms": 45.002622,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            }
+          }
+        },
+        {
+          "round": 4,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 47.457,
+              "server_ms": 44.108,
+              "executor_active_ms": 42.963691,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            },
+            "after": {
+              "client_ms": 47.208,
+              "server_ms": 44.385,
+              "executor_active_ms": 43.095924,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            }
+          }
+        },
+        {
+          "round": 5,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 45.669,
+              "server_ms": 42.527,
+              "executor_active_ms": 41.31967,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            },
+            "before": {
+              "client_ms": 51.459,
+              "server_ms": 48.519,
+              "executor_active_ms": 47.23556,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            }
+          }
+        },
+        {
+          "round": 6,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 50.527,
+              "server_ms": 47.735,
+              "executor_active_ms": 46.478417,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            },
+            "after": {
+              "client_ms": 49.742,
+              "server_ms": 46.398,
+              "executor_active_ms": 45.044364,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            }
+          }
+        },
+        {
+          "round": 7,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 49.015,
+              "server_ms": 45.876,
+              "executor_active_ms": 44.703203,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            },
+            "before": {
+              "client_ms": 55.639,
+              "server_ms": 52.893,
+              "executor_active_ms": 51.634704,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            }
+          }
+        },
+        {
+          "round": 8,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 52.179,
+              "server_ms": 48.623,
+              "executor_active_ms": 47.448816,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            },
+            "after": {
+              "client_ms": 45.642,
+              "server_ms": 43.006,
+              "executor_active_ms": 41.802604,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            }
+          }
+        },
+        {
+          "round": 9,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 41.734,
+              "server_ms": 38.045,
+              "executor_active_ms": 36.933705,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            },
+            "before": {
+              "client_ms": 44.673,
+              "server_ms": 41.896,
+              "executor_active_ms": 40.65094,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            }
+          }
+        },
+        {
+          "round": 10,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 47.329,
+              "server_ms": 44.189,
+              "executor_active_ms": 42.945959,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            },
+            "after": {
+              "client_ms": 39.907,
+              "server_ms": 37.545,
+              "executor_active_ms": 36.307817,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            }
+          }
+        },
+        {
+          "round": 11,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 41.108,
+              "server_ms": 38.076,
+              "executor_active_ms": 36.920736,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            },
+            "before": {
+              "client_ms": 43.852,
+              "server_ms": 41.313,
+              "executor_active_ms": 40.133063,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            }
+          }
+        },
+        {
+          "round": 12,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 43.226,
+              "server_ms": 40.275,
+              "executor_active_ms": 39.099582,
+              "storage_attempts": 12,
+              "bytes": 54741,
+              "wire_sha256": "f0b52fbb8e4bd257bcb659bf64d50a5d4182bce7805e9f02323faf4eb6041f15"
+            },
+            "after": {
+              "client_ms": 41.498,
+              "server_ms": 38.773,
+              "executor_active_ms": 37.302017,
+              "storage_attempts": 10,
+              "bytes": 39780,
+              "wire_sha256": "828b5637d85e9e1f28acd9086efaca3cab8cb6678d9a37e951df112ebc4751d7"
+            }
+          }
+        }
+      ]
+    },
+    "prefix_wide": {
+      "predicate": "grp=26942 AND item<=8132",
+      "groups": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "result_sha256": "f41e3ae496efe02d5a805357fc4a7317d3582ef3ea24513329e218ae36c6cad3",
+      "plans": {
+        "before": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.99,
+          "Plan Rows": 2,
+          "Plan Width": 64,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1634,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 24,
+              "Actual Rows": 32777.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 2816,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1634,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 24,
+                  "Actual Rows": 32777.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1631,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 24,
+                      "Actual Rows": 32777.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 8132) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8183,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1631,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "after": {
+          "Node Type": "Aggregate",
+          "Strategy": "Sorted",
+          "Partial Mode": "Simple",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 9.94,
+          "Total Cost": 9.99,
+          "Plan Rows": 2,
+          "Plan Width": 64,
+          "Actual Rows": 17.0,
+          "Actual Loops": 1,
+          "Disabled": false,
+          "Group Key": [
+            "((item % '17'::bigint))"
+          ],
+          "Shared Hit Blocks": 1632,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Sort",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 9.94,
+              "Total Cost": 9.94,
+              "Plan Rows": 2,
+              "Plan Width": 24,
+              "Actual Rows": 32777.0,
+              "Actual Loops": 1,
+              "Disabled": false,
+              "Sort Key": [
+                "((item % '17'::bigint))"
+              ],
+              "Sort Method": "quicksort",
+              "Sort Space Used": 2816,
+              "Sort Space Type": "Memory",
+              "Shared Hit Blocks": 1632,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Plans": [
+                {
+                  "Node Type": "Result",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 9.93,
+                  "Plan Rows": 2,
+                  "Plan Width": 24,
+                  "Actual Rows": 32777.0,
+                  "Actual Loops": 1,
+                  "Disabled": false,
+                  "Shared Hit Blocks": 1629,
+                  "Shared Read Blocks": 0,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0,
+                  "Plans": [
+                    {
+                      "Node Type": "Custom Scan",
+                      "Parent Relationship": "Outer",
+                      "Custom Plan Provider": "LakehouseManagedScan",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Relation Name": "managed",
+                      "Alias": "managed",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 9.9,
+                      "Plan Rows": 2,
+                      "Plan Width": 24,
+                      "Actual Rows": 32777.0,
+                      "Actual Loops": 1,
+                      "Disabled": false,
+                      "Filter": "((item <= 8132) AND (grp = 26942))",
+                      "Rows Removed by Filter": 8183,
+                      "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"le\",\"field\":\"item\",\"type\":\"long\",\"value\":8132},{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}",
+                      "Lakehouse Cut Pruning Applied": true,
+                      "Lakehouse Scan Tasks": 1,
+                      "Lakehouse Files Examined": 22,
+                      "Lakehouse Files Pruned": 21,
+                      "Shared Hit Blocks": 1629,
+                      "Shared Read Blocks": 0,
+                      "Shared Dirtied Blocks": 0,
+                      "Shared Written Blocks": 0,
+                      "Local Hit Blocks": 0,
+                      "Local Read Blocks": 0,
+                      "Local Dirtied Blocks": 0,
+                      "Local Written Blocks": 0,
+                      "Temp Read Blocks": 0,
+                      "Temp Written Blocks": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "geometry": {
+        "before": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 24616
+          },
+          "shared_sha256": "6ef9d0f7199590c109137fad416c851ca973e0876a2216a50e49b19c75990d2d",
+          "observed_file": {
+            "gets": 17,
+            "heads": 0,
+            "response_bytes": 70828
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              6169
+            ],
+            [
+              6169,
+              13644
+            ],
+            [
+              13644,
+              13714
+            ],
+            [
+              13714,
+              20240
+            ],
+            [
+              20240,
+              27696
+            ],
+            [
+              27696,
+              27766
+            ],
+            [
+              27766,
+              33265
+            ],
+            [
+              33265,
+              40707
+            ],
+            [
+              40707,
+              40777
+            ],
+            [
+              40777,
+              46246
+            ],
+            [
+              46246,
+              53755
+            ],
+            [
+              53755,
+              53825
+            ],
+            [
+              53825,
+              60406
+            ],
+            [
+              60406,
+              67858
+            ],
+            [
+              118297,
+              121263
+            ],
+            [
+              121263,
+              121271
+            ]
+          ],
+          "methods": {
+            "GET": 21
+          },
+          "bytes": 95444
+        },
+        "after": {
+          "shared": {
+            "gets": 4,
+            "heads": 0,
+            "response_bytes": 24616
+          },
+          "shared_sha256": "6ef9d0f7199590c109137fad416c851ca973e0876a2216a50e49b19c75990d2d",
+          "observed_file": {
+            "gets": 17,
+            "heads": 0,
+            "response_bytes": 70828
+          },
+          "ranges": [
+            [
+              4,
+              74
+            ],
+            [
+              74,
+              6169
+            ],
+            [
+              6169,
+              13644
+            ],
+            [
+              13644,
+              13714
+            ],
+            [
+              13714,
+              20240
+            ],
+            [
+              20240,
+              27696
+            ],
+            [
+              27696,
+              27766
+            ],
+            [
+              27766,
+              33265
+            ],
+            [
+              33265,
+              40707
+            ],
+            [
+              40707,
+              40777
+            ],
+            [
+              40777,
+              46246
+            ],
+            [
+              46246,
+              53755
+            ],
+            [
+              53755,
+              53825
+            ],
+            [
+              53825,
+              60406
+            ],
+            [
+              60406,
+              67858
+            ],
+            [
+              118297,
+              121263
+            ],
+            [
+              121263,
+              121271
+            ]
+          ],
+          "methods": {
+            "GET": 21
+          },
+          "bytes": 95444
+        }
+      },
+      "pairs": [
+        {
+          "round": 1,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 80.853,
+              "server_ms": 77.331,
+              "executor_active_ms": 75.955886,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 71.521,
+              "server_ms": 68.693,
+              "executor_active_ms": 67.417866,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 2,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 75.443,
+              "server_ms": 72.032,
+              "executor_active_ms": 70.737708,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "before": {
+              "client_ms": 71.838,
+              "server_ms": 68.991,
+              "executor_active_ms": 67.679822,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 3,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 73.809,
+              "server_ms": 70.42,
+              "executor_active_ms": 69.010005,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 72.933,
+              "server_ms": 69.96,
+              "executor_active_ms": 68.604107,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 4,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 73.972,
+              "server_ms": 70.603,
+              "executor_active_ms": 69.241452,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "before": {
+              "client_ms": 72.229,
+              "server_ms": 69.41,
+              "executor_active_ms": 68.054396,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 5,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 77.644,
+              "server_ms": 74.3,
+              "executor_active_ms": 72.986896,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 71.6,
+              "server_ms": 68.693,
+              "executor_active_ms": 67.309088,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 6,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 74.418,
+              "server_ms": 71.009,
+              "executor_active_ms": 69.757968,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "before": {
+              "client_ms": 71.394,
+              "server_ms": 68.451,
+              "executor_active_ms": 67.084176,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 7,
+          "position": 3,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 74.596,
+              "server_ms": 71.186,
+              "executor_active_ms": 69.779062,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 72.035,
+              "server_ms": 69.284,
+              "executor_active_ms": 67.976288,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 8,
+          "position": 2,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 70.27,
+              "server_ms": 66.935,
+              "executor_active_ms": 65.762514,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "before": {
+              "client_ms": 70.483,
+              "server_ms": 67.602,
+              "executor_active_ms": 66.308212,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 9,
+          "position": 1,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 71.231,
+              "server_ms": 67.832,
+              "executor_active_ms": 66.400635,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 70.164,
+              "server_ms": 67.152,
+              "executor_active_ms": 65.798696,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 10,
+          "position": 3,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 63.589,
+              "server_ms": 60.266,
+              "executor_active_ms": 58.999271,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "before": {
+              "client_ms": 63.796,
+              "server_ms": 61.016,
+              "executor_active_ms": 59.761572,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 11,
+          "position": 2,
+          "order": [
+            "before",
+            "after"
+          ],
+          "timings": {
+            "before": {
+              "client_ms": 62.725,
+              "server_ms": 59.599,
+              "executor_active_ms": 58.443973,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "after": {
+              "client_ms": 63.443,
+              "server_ms": 60.63,
+              "executor_active_ms": 59.221084,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        },
+        {
+          "round": 12,
+          "position": 1,
+          "order": [
+            "after",
+            "before"
+          ],
+          "timings": {
+            "after": {
+              "client_ms": 61.364,
+              "server_ms": 58.102,
+              "executor_active_ms": 57.074191,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            },
+            "before": {
+              "client_ms": 62.643,
+              "server_ms": 59.887,
+              "executor_active_ms": 58.499615,
+              "storage_attempts": 21,
+              "bytes": 95444,
+              "wire_sha256": "6a15955081163cecdba5d9217394babf0af5be45a611337da0bea4c6db6f32dd"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
