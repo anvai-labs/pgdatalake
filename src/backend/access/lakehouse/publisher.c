@@ -1541,7 +1541,9 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 			/*
 			 * a record written before 1.41 refused temporary tables may name
 			 * one: no path gives a temporary table an identity (the writer
-			 * refuses it too)
+			 * refuses it too). Only this session's own temporary table is
+			 * reached here: the catalog lookup does not see another
+			 * session's, which the missing-table warning above names
 			 */
 			if (RelationGetForm(rel)->relpersistence == RELPERSISTENCE_TEMP)
 			{

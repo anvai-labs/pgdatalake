@@ -586,6 +586,27 @@ SELECT pg_temp.refusal($$SELECT lakehouse.attach_table(NULL::regclass, 'ns.null'
  message a table must be named
 (2 rows)
 
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_s3.reattach_v', NULL, 'reattach_srv')$$);
+              refusal              
+-----------------------------------
+ state 22023
+ message an identity must be named
+(2 rows)
+
+SELECT pg_temp.refusal($$SELECT lakehouse.attach_table('reattach_s3.reattach_v', 'ns.null', NULL)$$);
+            refusal             
+--------------------------------
+ state 22023
+ message a server must be named
+(2 rows)
+
+SELECT count(*) AS rows_without_identity FROM lakehouse.managed_tables
+ WHERE identity IS NULL OR serverid IS NULL;
+ rows_without_identity 
+-----------------------
+                     0
+(1 row)
+
 SELECT count(*) AS rows_for_gone FROM lakehouse.managed_tables
  WHERE identity IN ('ns.gone', 'ns.null');
  rows_for_gone 
