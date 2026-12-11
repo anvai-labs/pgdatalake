@@ -117,9 +117,10 @@ def refused(result, text):
 
 def refusal(db, call):
     """(SQLSTATE, message, hint) of a refused call, read the way the regress
-    helper reads them; ("no error", "", "") when the call goes through. The
-    fields are joined with the unit separator: a message or a hint may
-    contain any printable character."""
+    helper reads them; ("no error", "", "") when the call goes through.
+    The fields are joined with ASCII SOH: a message or a hint may contain
+    any printable character, and the separator must not be whitespace,
+    which q() strips from the ends (an empty hint ends the text)."""
     text = q(db, f"""
 CREATE OR REPLACE FUNCTION pg_temp.refusal() RETURNS text LANGUAGE plpgsql AS $$
 DECLARE s text; m text; h text;
@@ -128,12 +129,12 @@ BEGIN
     RETURN 'no error';
 EXCEPTION WHEN OTHERS THEN
     GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, h = PG_EXCEPTION_HINT;
-    RETURN s || chr(31) || m || chr(31) || coalesce(h, '');
+    RETURN s || chr(1) || m || chr(1) || coalesce(h, '');
 END $$;
 SELECT pg_temp.refusal();""")
     if text == "no error":
         return ("no error", "", "")
-    return tuple(text.split(chr(31), 2))
+    return tuple(text.split(chr(1), 2))
 
 
 def main():
