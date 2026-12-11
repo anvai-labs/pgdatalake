@@ -102,8 +102,9 @@ list. A proof that returns unknown does not raise: the candidate is skipped
 and the cut falls back to a compatible parent; if no parent is compatible,
 selection raises `55000` before any row. A proof that fails its ancestry
 check raises `55000` for a scope mismatch or an unavailable ancestry, and
-`0A000` for an invalid proof, an exceeded limit or no compatible pin; its
-manifest-read errors are caught and return unknown. If the pending head is
+`0A000` for an invalid proof or an exceeded limit; its manifest-read errors
+are caught and return unknown. No compatible pin is a selection failure,
+which raises `55000`. If the pending head is
 the selected pin, its manifest list was already opened by the proof. The
 exposure is a refused cut, a fallback cut or a proof read outside the hold,
 never a wrong row. Protecting the proof read would mean locking the pending
@@ -304,6 +305,13 @@ for the whole pass, so a path about to reference an old unreferenced object
 serializes with it. The grace period protects new objects; the key protects
 old ones.
 
+An advisory lock reaches only this stack's paths. An external engine that
+commits a snapshot referencing a marked object — to a tag, a branch, or
+without moving `main` — is not excluded by it, and step 5's assertion on
+`main` does not see it. The guarantee is therefore conditional on no such
+writer: a deployment that allows one needs a catalog-side assertion of the
+full snapshot and ref set before step 6, or must accept the gap.
+
 A path that commits from the current ref — the bound publisher, the legacy
 staged publisher, the FDW direct writer, and compaction when it exists —
 references only objects the current ref retains or objects it just wrote, so
@@ -338,9 +346,9 @@ third so the second is not the current ref. The removal clauses need the
 enumeration: expiring the second pin while the first
 cut's transaction is open must succeed and leave the shared file in place,
 because the first pin is still listed; the cut must read on to its last row;
-and after the cut ends, expiring the first pin must delete the shared file,
-because no listed snapshot references it then. The lock clause is the first
-test's.
+and after the cut ends, expiring the first pin must leave the shared file in
+place, because the third pin still references it. The lock clause is the
+first test's.
 
 **Blocked.** Expire a non-current pin the cut holds while its transaction is
 open. A current-ref pin is refused by policy with no hold, so it proves
@@ -388,5 +396,5 @@ precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
 The lock, delete-without-key, outage and denied-read cases are red today;
-the removal, `WITH HOLD`, key-ordering and profile cases are blocked. No lock
-is taken and the two codes are unregistered.
+the removal, `WITH HOLD`, key-ordering, key-taking-path and profile cases
+are blocked. No lock is taken and the two codes are unregistered.
