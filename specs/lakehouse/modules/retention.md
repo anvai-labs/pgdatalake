@@ -67,7 +67,9 @@ block installs the cut in the subtransaction, and the portal survives the
 rollback. The hold must therefore be owned by the top transaction. A cut
 installs at first fetch, which can run inside a subtransaction, so the
 implementation acquires the key with the top transaction's resource owner,
-not the current subtransaction's. Re-taking on each fetch is not enough:
+not the current subtransaction's. `pg_advisory_xact_lock_shared` registers in
+`CurrentResourceOwner`, so the implementation calls `LockAcquire` under
+`TopTransactionResourceOwner` instead. Re-taking on each fetch is not enough:
 after `ROLLBACK TO SAVEPOINT` the scan runs with no lock until its next
 fetch, and a removal can win in that gap. The acceptance below has a red
 case for it. A cut established before a savepoint keeps its lock: the parent
@@ -123,9 +125,11 @@ head's pin before proving it, which is a separate change.
 
 A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
-indistinguishable from a lost object. `lock_timeout` raises the lock manager's
-`55P03`; `statement_timeout` raises `57014`. Both are retryable and neither
-is a retention error.
+indistinguishable from a lost object. The wait is unbounded when both are
+zero, the default, so a removal must not hold `publication_key` across a long
+step 6; a deployment that needs a bound sets `lock_timeout`. `lock_timeout`
+raises the lock manager's `55P03`; `statement_timeout` raises `57014`. Both
+are retryable and neither is a retention error.
 
 ## The selected-pin invariant
 
@@ -201,7 +205,8 @@ after the task is open raises `22000`, ANALYZE of a foreign table raises
 `0A000` at observe and `55000` at exact-plan, all of which the first slice
 must fix. A permission failure during the pending-head proof is different:
 the proof catches it and returns unknown, so the cut falls back instead of
-raising `42501`. A version-precondition proof that fails from an outage, a
+raising `42501`. The first slice leaves that fallback alone; only data reads
+must surface `42501`. A version-precondition proof that fails from an outage, a
 timeout or a permission error is `08000` or `42501`, never `LD001`; only the
 provider's own refusal of the precondition is a retention error. If an
 implementation writes a lease row for observability and cannot, that is
@@ -258,10 +263,10 @@ A removal for table `T` runs as one unit:
    entries carry, and the manifest and manifest-list paths themselves. Every
    path must lie under the table's location; a path outside it refuses the
    whole removal.
-3. Exclude the current ref and every tagged snapshot (`08-maintenance`), the
-   current enrollment anchor from the binding records, and every pin the
-   certified chain names from the metadata in step 2; the job neither locks
-   nor removes them.
+3. Exclude the current ref, every branch head and every tagged snapshot
+   (`08-maintenance`), the current enrollment anchor from the binding
+   records, and every pin the certified chain names from the metadata in
+   step 2; the job neither locks nor removes them.
    Take `retention_key(T, pin)` exclusively with
    `pg_try_advisory_xact_lock` for every remaining snapshot it intends to
    remove. A snapshot whose key it cannot take stays in the retained set; the
@@ -272,8 +277,11 @@ A removal for table `T` runs as one unit:
    only objects that no retained snapshot references.
 5. Commit the metadata removal first, asserting the resolved table UUID and
    the `main` ref's snapshot ID in the commit (`catalog/commit.rs`,
-   `AssertTableUUID` and `AssertRefSnapshotId` on `main`); a forced removal of
-   a tagged snapshot also asserts that tag's ref. A table dropped and
+   `AssertTableUUID` and `AssertRefSnapshotId` on `main`), and that the
+   branch and tag set it read in step 2 is unchanged, and that the anchor it
+   read in step 3 is still current — an enrollment that moved it aborts the
+   removal; a forced removal of a tagged snapshot also asserts that tag's
+   ref. A table dropped and
    recreated under the same name between steps 2 and 5 fails that assertion
    and the job stops. An unknown commit outcome is not success: the job
    re-reads the table metadata to prove the removal committed before step 6,
@@ -385,8 +393,8 @@ its objects in place; it may still remove other snapshots. The removal job is
 needed to run it.
 
 **Blocked.** Add a second pin that shares a data file with the first and is
-outside the certified chain — a branch, or a snapshot from before the
-enrollment — so it is not the current ref and not a chain pin. The removal
+outside the certified chain — a snapshot from before the enrollment — so it
+is not the current ref, not a branch head and not a chain pin. The removal
 clauses need the enumeration: expiring the second pin while the first cut's
 transaction is open must succeed and leave the shared file in place, because
 the first pin is still listed; the cut must read on to its last row; and
@@ -426,10 +434,10 @@ today on the managed path, on the FDW task open, on a row read and on
 ANALYZE; the FDW scan start and FDW statistics planning already map an
 outage to `08000`, though the latter suppresses it.
 
-Require a denied object read to surface `42501`, never a retention error.
-Red today on every path except the scoped FDW scan start; the pending-head
-proof catches a denial and falls back, and FDW statistics planning raises
-`08000` and suppresses it.
+Require a denied data read to surface `42501`, never a retention error. Red
+today on every data-read path except the scoped FDW scan start; the
+pending-head proof's fallback is out of scope, and FDW statistics planning
+raises `08000` and suppresses it.
 
 **Blocked.** Replace the table under the same name between steps 2 and 5.
 The removal must stop at the table-UUID assertion and delete nothing. The
