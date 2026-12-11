@@ -106,8 +106,8 @@ applies its 0.9 factor to PostgreSQL page and tuple costs.
 
 The portable Rust `FilePassSummary` accepts a binding and a completed pass.
 The caller supplies GETs, HEADs and origin response-body bytes for each file
-in a stable ordered inventory, the shared metadata traffic, and the independent
-full-pass totals. Construction reconciles all three counters with checked
+in a stable ordered inventory, the shared metadata traffic, and totals counted
+over the entire trace before attribution to files. Construction reconciles all three counters with checked
 arithmetic. Each file needs an observed GET. A forecast over *k* selected
 files visits O(*k*) entries and uses constant scratch space. The summary retains
 three 64-bit counters per file. The caller budgets its inventory storage.
@@ -123,8 +123,9 @@ selection, partial or unknown demand, and unaccounted traffic require the
 ordinary costing path. A scope match alone cannot establish a grant or
 authorize pruning. Prices and latency weights are downstream inputs.
 
-The scale fixture used two independent appends to repartition the same pinned
-source rows by item-key parity within the existing date bands. At both scales
+The scale fixture split the same pinned source rows into two appends by
+item-key parity. Both appends used the original date-band identity partition
+specification, producing multiple files within a band. At both scales
 the five held-out bands each spanned two files. Before either filtered query
 ran, a standalone host called the Rust API for the one-band and five-band
 groups and for a one-band LIMIT. The full-pass groups had to match both Trino
