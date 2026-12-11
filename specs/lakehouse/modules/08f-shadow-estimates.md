@@ -406,3 +406,7 @@ The fixture checks each running backend's mapped module. To replicate the
 exchanged block, stop both servers before restarting with their installations
 exchanged, set the ports for those builds, and write a separate output.
 [Fixture and arguments](../../../src/test/lakehouse/fixtures/managed-projection-latency.py)
+
+For workload coverage, the ranked-query screen records which managed scan
+nodes the planner selected and which source formats the executor can admit.
+[Ranked workload coverage](08c-tpcds-hotspots.md#ranked-workload-coverage-of-managed-projection)
