@@ -10,7 +10,9 @@ pins what that means today, step by step, so a change to any of it is
 deliberate:
 
   1. `mgr_dump_src`: a staged managed table attached to a remote table
-     publishes rows 1, 2 and stages row 3 unpublished.
+     publishes rows 1, 2 and stages row 3 unpublished; before that first
+     publish `adopt_base` is refused (`0A000`: the remote table has no
+     snapshot to adopt) and records nothing.
   2. `pg_dump mgr_dump_src` holds: the table's definition (its access method
      set around the statement, its reloptions, nothing of its identity), one
      COPY block for it with
@@ -31,7 +33,8 @@ deliberate:
      after re-attaching (the "restore the data in a second pass" route) and
      publish, and rule 1 of spec 15 §4.3.1 finds the segment already
      carried by the source's snapshot — flipped there, nothing emitted: the
-     loaded rows are LOST.
+     loaded rows are LOST. That publish is the publisher's reconcile-only
+     exit, which leaves the base pointer at the carrier's snapshot.
   6. rotate the identity (`lakehouse.ledger_identity_rotate()`, the fork
      rule of spec 15 §4.3.1): the same load published again is the restored
      database's own snapshot — and the base rows the block carried are
@@ -46,10 +49,16 @@ deliberate:
      adopts the remote head as the table's base (managed_tables
      .base_snapshot_id, beside a zero-row published marker) — refused while
      the table's history carries the carried identity (before the
-     rotation), returning the head once rotated, so the table reads its
-     published rows without a publish of its own; a fresh staged table
-     attached to the existing remote table reads nothing until the same
-     call. The publish itself records that pointer (step 1 pins it).
+     rotation: `55000`, its hint naming the rotation), returning the head
+     once rotated, so the table reads its published rows without a publish
+     of its own; a fresh staged table attached to the existing remote table
+     reads nothing until the same call. The publish itself records that
+     pointer (step 1 pins it).
+  9. A lost flip, made by hand: the ledger calls the segment the last
+     publish emitted unpublished again, and the base pointer is one snapshot
+     behind, while the table's history holds its carrier. The next publish
+     reconciles it — `(1,<the carrier>,published)`, no snapshot added — and
+     moves the pointer to the carrier by ancestry.
 
 Module 03 "Logical dump and restore" records the consequences and the
 procedure; the hazards it names are this fixture's assertions.
@@ -106,6 +115,25 @@ def refused(result, text):
     assert text in result.stderr, result.stderr
 
 
+def refusal(db, call):
+    """(SQLSTATE, message, hint) of a refused call, read the way the regress
+    helper reads them; ("no error", "", "") when the call goes through."""
+    text = q(db, f"""
+CREATE OR REPLACE FUNCTION pg_temp.refusal() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE s text; m text; h text;
+BEGIN
+    PERFORM {call};
+    RETURN 'no error';
+EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, h = PG_EXCEPTION_HINT;
+    RETURN s || '|' || m || '|' || coalesce(h, '');
+END $$;
+SELECT pg_temp.refusal();""")
+    if text == "no error":
+        return ("no error", "", "")
+    return tuple(text.split("|", 2))
+
+
 def main():
     prefix = rest("/catalog/v1/config?warehouse=smoke")[1]["defaults"]["prefix"]
     ns = "dump_" + uuid.uuid4().hex[:10]
@@ -151,10 +179,18 @@ CREATE TABLE t_before (id bigint, val text) USING lakehouse WITH (write_mode = '
 SELECT lakehouse.attach_table('t_before'::regclass, '{table}', '{ns}_srv');
 ALTER TABLE t_before RENAME TO t_ren;
 SET lakehouse.write_mode = 'staged';
+""")
+        # the remote table has no snapshot before the first publish, and
+        # adopt_base (extension 1.38) refuses it by SQLSTATE: nothing to adopt,
+        # nothing recorded
+        state, message, hint = refusal(SRC, "lakehouse.adopt_base('t_att'::regclass)")
+        assert state == "0A000" and message == "the remote table has no snapshot to adopt", (state, message)
+        assert hint == "lakehouse.publish_table creates it.", hint
+        assert q(SRC, "SELECT count(*) FROM lakehouse.lakehouse_delta_segments;") == "0"
+        psql(SRC, """
 INSERT INTO t_att VALUES (1, 'one'), (2, 'two');
 SELECT lakehouse.publish_table('t_att'::regclass);
 INSERT INTO t_att VALUES (3, 'three');
-SELECT count(*) FROM t_att;
 """)
         assert q(SRC, "SELECT count(*) FROM t_att;") == "3"
         # the publish recorded the base a staged read pins (extension 1.38):
@@ -208,9 +244,9 @@ SELECT count(*) FROM t_att;
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
         # 7. adopting the base needs the rotation first: the carried identity's
         # carrier sits in the table's history
-        r = psql(DST, "SELECT lakehouse.adopt_base('t_att'::regclass);", check=False)
-        assert r.returncode != 0 and "ahead of its highest segment id" in r.stderr \
-            and "ledger_identity_rotate" in r.stderr, r.stderr
+        state, message, hint = refusal(DST, "lakehouse.adopt_base('t_att'::regclass)")
+        assert state == "55000" and "ahead of its highest segment id" in message, (state, message)
+        assert "ledger_identity_rotate" in hint, hint
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
         # the dump's data, loaded in a second pass: the COPY block as text
         load = ("SET lakehouse.write_mode = 'staged';\nCOPY public.t_att (id, val) FROM stdin;\n"
@@ -221,6 +257,12 @@ SELECT count(*) FROM t_att;
         source_snapshot = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);") == f"(1,{source_snapshot},published)"
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2"
+        # that publish emitted nothing: it reconciled the staged segment against
+        # the source's carrier and left (extension 1.38's reconcile-only exit),
+        # and the exit sets the base pointer to that carrier's snapshot
+        assert q(DST, "SELECT base_snapshot_id FROM lakehouse.managed_tables"
+                      " WHERE relid = 't_att'::regclass;") == str(source_snapshot), \
+            "the reconcile-only exit did not move the base pointer"
         assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 1
         # 6. rotated, the same load is the restored database's own snapshot: duplicated
         psql(DST, "SELECT lakehouse.ledger_identity_rotate();")
@@ -229,6 +271,29 @@ SELECT count(*) FROM t_att;
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,2"
         psql(DST, load)
         assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);").endswith(",published)")
+        assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
+        head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
+        # 8. a lost flip, made by hand: the ledger calls the segment the last
+        # publish emitted unpublished again, and the base pointer is one
+        # snapshot behind, while the table's history holds its carrier. The
+        # next publish reconciles it, emits nothing, and moves the pointer to
+        # the carrier by ancestry: the base is an explicit pointer (extension
+        # 1.38), not whatever the ledger's largest published id happens to be
+        psql(DST, f"""
+UPDATE lakehouse.lakehouse_delta_segments SET published = false
+ WHERE relid = 't_att'::regclass AND published_snapshot_id = {head};
+UPDATE lakehouse.managed_tables SET base_snapshot_id = {source_snapshot}
+ WHERE relid = 't_att'::regclass;
+""")
+        assert q(DST, "SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+                      " WHERE relid = 't_att'::regclass AND NOT published;") == "1"
+        assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);") == f"(1,{head},published)", \
+            "a reconciling publish names the carrier, adds no snapshot, and says published"
+        assert q(DST, "SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+                      " WHERE relid = 't_att'::regclass AND NOT published;") == "0"
+        assert q(DST, "SELECT base_snapshot_id FROM lakehouse.managed_tables"
+                      " WHERE relid = 't_att'::regclass;") == str(head), \
+            "the reconcile-only exit left the base pointer behind its carriers"
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
         assert len(rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["snapshots"]) == 2
         # a fresh staged table attached to the existing remote table: nothing, then
