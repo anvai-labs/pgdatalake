@@ -1537,6 +1537,21 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 				relation_close(rel, AccessShareLock);
 				continue;
 			}
+
+			/*
+			 * a record written before 1.41 refused temporary tables may name
+			 * one: no path gives a temporary table an identity (the writer
+			 * refuses it too)
+			 */
+			if (RelationGetForm(rel)->relpersistence == RELPERSISTENCE_TEMP)
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: %s.%s is a temporary table;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				relation_close(rel, AccessShareLock);
+				continue;
+			}
 			relation_close(rel, AccessShareLock);
 
 			/* already attached: the record has nothing to add, whoever asks */

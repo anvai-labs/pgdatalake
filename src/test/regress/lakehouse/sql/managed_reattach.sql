@@ -247,6 +247,20 @@ SELECT pg_temp.refusal($$INSERT INTO reattach_tmp3 VALUES (1)$$);
 SELECT count(*) AS tmp_segments FROM lakehouse.lakehouse_delta_segments
  WHERE relid = 'reattach_tmp3'::regclass;
 DROP TABLE reattach_tmp3;
+
+-- No path gives a temporary table an identity: a record naming one (a
+-- session's temporary table by its namespace -- a record written before
+-- 1.41 refused them) is skipped by reattach_dumped_tables, which attaches
+-- nothing (the WARNING is kept from the output: the namespace's number
+-- is the session's).
+INSERT INTO lakehouse.managed_table_attachments
+    VALUES ((SELECT pg_my_temp_schema()::regnamespace::text), 'reattach_tmp', 'ns.tmp', 'reattach_srv');
+SET client_min_messages = ERROR;
+SELECT lakehouse.reattach_dumped_tables();
+RESET client_min_messages;
+SELECT count(*) AS tmp_attached_by_record FROM lakehouse.managed_tables
+ WHERE relid = 'reattach_tmp'::regclass;
+DELETE FROM lakehouse.managed_table_attachments WHERE table_name = 'reattach_tmp';
 DROP TABLE reattach_tmp;
 
 -- A relation that is not a table takes none, permanent or not: a view, and

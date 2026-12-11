@@ -389,7 +389,9 @@ pins what follows (CI):
   first write, before a row is staged. The function reads the catalog under
   its own `search_path`, refuses by OID a relation the caller's `regclass`
   no longer names, a relation that is not a table (a view, an index, a
-  toast relation: `42809`), and a NULL target (`22023`). Every
+  toast relation: `42809`), and a NULL target (`22023`); a record naming
+  a temporary table, as one written before 1.41 refused them can, is
+  skipped by `reattach_dumped_tables()`. Every
   table the extension's scripts create is heap, whatever the session's
   default access method. Pinned: the CI
   dump/restore fixture's second restore — the records in the dump under a
