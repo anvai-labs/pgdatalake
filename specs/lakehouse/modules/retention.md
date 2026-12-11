@@ -13,7 +13,7 @@ removal is deleting.
 | `LD000` / `LD001` | Not registered in `errcodes.txt`. |
 | Absent and version-mismatch read outcomes | Absent from `PgDatalakeReadStatus`. A missing object collapses into `ReadUnavailable`. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
-| What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW planning (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`). |
+| What a missing object raises | Path-dependent. `0A000` from the observe step of managed cut install (`managed_read_status_error`), `55000` from its selection and exact-plan steps (`tableam.c`), `08000` from FDW scan start (`fdw.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock, and compaction is not implemented. |
@@ -31,7 +31,7 @@ is parallel-capable, and has the same exposure; it is a separate slice, and
 the leader-only rule below does not protect it. An FDW read, pinned or
 unpinned, has the same exposure: a pinned one names its snapshot explicitly
 (`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current
-snapshot at plan time. Both are separate slices.
+snapshot at executor start. Both are separate slices.
 
 ## Why a lease row cannot be the hold
 
@@ -172,15 +172,16 @@ new hold, and it may succeed.
 | `retention_lost` | `LD001` | A required object is absent, its version differs, or the provider definitively refused the version precondition |
 
 An unknown object state must surface `08000`. A permission failure must
-surface `42501`: today the scoped FDW planning path does, the unscoped FDW
-attachment raises `08000`, the scan's task open raises `58030`, ANALYZE of a
-foreign table raises `22000` while a managed table's raises `58030`, and the
-managed cut raises `0A000` at observe and `55000` at exact-plan, all of which
-the first slice must fix. A version-precondition
-proof that fails from an outage, a timeout or a permission error is one of
-those two, never `LD001`; only the provider's own refusal of the precondition
-is a retention error. If an implementation writes a lease row for observability
-and cannot, that is `55000`, never a retention error. Only a positive
+surface `42501`: today the scoped FDW scan start does, the unscoped FDW
+attachment raises `08000`, the scan's task open raises `58030`, a row read
+after the task is open raises `22000`, ANALYZE of a foreign table raises
+`22000` while a managed table's raises `58030`, and the managed cut raises
+`0A000` at observe and `55000` at exact-plan, all of which the first slice
+must fix. A version-precondition proof that fails from an outage, a timeout
+or a permission error is one of those two, never `LD001`; only the provider's
+own refusal of the precondition is a retention error. If an implementation
+writes a lease row for observability and cannot, that is `55000`, never a
+retention error. Only a positive
 observation of absence, mismatch or refused precondition is a
 `retention_lost` error — `retention_unproved` is the other one — so a
 maintenance job cannot mistake an outage for permission to delete.
@@ -376,8 +377,8 @@ one manifest unreadable. The removal must refuse and delete nothing. No
 enumeration exists today, so this case cannot run until it lands.
 
 Require a provider outage on the managed cut to surface `08000`, never a
-retention error. The FDW planning path already maps an outage to `08000`;
-the managed path is the red one.
+retention error. The FDW scan start already maps an outage to `08000`; the
+managed path is the red one.
 
 Require a denied object read to surface `42501`, never a retention error.
 Red today on every path except the scoped FDW planning path.
