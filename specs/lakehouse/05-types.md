@@ -170,7 +170,9 @@ never NULL, from a file written before the column — for boolean, int,
 long, float, double and string defaults, in either spelling the writers
 use (a JSON number or a string for the numeric types). An equality delete
 keyed on the column meets the default in every row of such a file, as it
-meets a stored value. A default of a type this reader does not carry (date,
+meets a stored value; a stored NULL in a file that carries the column reads
+NULL. A required column stays the schema-drift error even with a default. A
+default of a type this reader does not carry (date,
 time, timestamp, decimal, binary, uuid), or a value not of the field's
 type — one the column cannot hold, as an int default beyond 32 bits or a
 float default beyond single precision — is no default: the column a file
@@ -183,19 +185,19 @@ row 8). Pins:
 `equality_delete_on_an_absent_optional_column_reads_null`,
 `predicate_on_an_absent_optional_column_keeps_rows`,
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
-`a_name_the_schema_does_not_carry_is_served_by_name`; on the bound path
+`a_name_the_schema_does_not_carry_is_served_by_name`,
 `a_defaulted_column_added_after_a_file_reads_the_default`,
-`an_initial_default_becomes_the_value_of_the_rows_that_predate_it`, the CI
-fixture [`initial-default-read-check.py`](../../src/test/lakehouse/fixtures/initial-default-read-check.py)
+`an_initial_default_becomes_the_value_of_the_rows_that_predate_it`), the CI
+fixtures
+[`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
+whose step 10 drops the column and re-adds it under a new ID, and
+[`initial-default-read-check.py`](../../src/test/lakehouse/fixtures/initial-default-read-check.py)
 (Trino writes a version-3 table, the REST API adds the defaulted column; the
 unscoped foreign table reads Trino's rows and counts); on the bound path
 `bound_reads_admit_a_table_that_added_optional_fields`,
 `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
 the scoped-read fixture's `historical-schema-add-column` case in
-[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py))
-and the CI fixture
-[`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
-whose step 10 drops the column and re-adds it under a new ID.
+[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py).
 
 ## 5. Defaults, nullability, constraints
 

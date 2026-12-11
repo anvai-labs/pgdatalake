@@ -2136,7 +2136,9 @@ impl Absence {
             Absence::Default(DataType::Int64, CellValue::Int64(v)) => {
                 Arc::new(Int64Array::from(vec![Some(*v); rows]))
             }
-            Absence::Default(DataType::Float32, CellValue::Float64(f)) => {
+            Absence::Default(DataType::Float32, CellValue::Float64(f))
+                if (*f as f32).is_finite() =>
+            {
                 Arc::new(arrow::array::Float32Array::from(vec![
                     Some(*f as f32);
                     rows
@@ -3040,10 +3042,10 @@ impl ParquetRows {
             .filter(|f| !f.is_empty());
 
         // eq columns resolve within the masked batch too (they may be
-        // projected or internal-only); one the file lacks meets NULL in
-        // every row, exactly as that row's value reads, so the delete
-        // matches what it would match in SQL (`col IS NULL` keys match,
-        // any other value does not)
+        // projected or internal-only); one the file lacks meets NULL -- or
+        // its initial default -- in every row, exactly as that row's value
+        // reads, so the delete matches what it would match in SQL
+        // (`col IS NULL` keys match a NULL, any other value none)
         let eq_col_indices = deletes
             .equality
             .iter()
@@ -3212,8 +3214,7 @@ impl ParquetRows {
     /// Join the columns this file lacks to a decoded batch (schema
     /// evolution, spec 05 §4): the file's own columns first, then one
     /// column per absent name, in `missing` order -- NULL of the column's
-    /// type, or the schema's initial default
-    /// order.
+    /// type, or the schema's initial default.
     fn augment_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StorageError> {
         let schema = self
             .null_schema
@@ -4700,6 +4701,71 @@ mod tests {
         )
         .unwrap();
 
+        // the column's name spelled in a file under ANOTHER ID belongs to a
+        // dropped column: the defaulted column is absent there and reads
+        // its default, never the dropped values
+        write_evolution_file(
+            dir.path(),
+            "old_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(9))),
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "old_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(7));
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // a stored value wins over the default, a stored NULL included
+        let field = |name: &str, id: i64| {
+            Field::new(name, DataType::Int64, true).with_metadata(std::collections::HashMap::from(
+                [("PARQUET:field_id".to_string(), id.to_string())],
+            ))
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![Some(5), None, Some(6)])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("stored_grade.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "stored_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for (id, grade) in [(1, 5), (2, 0), (3, 6)] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            if id == 2 {
+                assert_eq!(rows.value(1), CellValue::Null);
+            } else {
+                assert_eq!(rows.value(1), CellValue::Int64(grade));
+            }
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
         // an equality delete keyed on the column meets the default
         let remaining = |key: CellValue| {
             let mut deletes = RowDeletes::default();
@@ -4907,7 +4973,7 @@ mod tests {
             (
                 "old.parquet",
                 Some(&required),
-                "a required or defaulted column",
+                "a required column, or one whose default this reader does not carry",
             ),
             (
                 "idless.parquet",

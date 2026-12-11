@@ -432,8 +432,10 @@ impl PreparedReadPlan {
         // NULL for it. A scoped read carries the same schema when its
         // admission found the table evolved by adding fields (module 06b):
         // then `absent` names the IDs a file may lack, and only those read
-        // NULL. A required column, or one with an initial default, is not
-        // NULL where a file lacks it.
+        // NULL, or its initial default when the schema names one this
+        // reader carries. A required column reads nothing where a file
+        // lacks it, and a defaulted column reads its default only when the
+        // reader carries that value; either is the schema-drift error.
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if self.reads_column_schema() {
             schema_columns = self
