@@ -49,9 +49,12 @@ def reference(table, predicate):
             for line in trino(grouped(table, predicate)).splitlines()]
 
 
-def capture(requests):
+def capture(requests, *, allowed_files=None):
     assert requests and all(r[1] in ("GET", "HEAD") and r[4] in (200, 206) and r[5]
                             for r in requests), "missing, unsigned, or failed object operation"
+    if allowed_files is not None:
+        targets = {unquote(urlsplit(r[2]).path) for r in requests}
+        assert all(p in allowed_files for p in targets if p.endswith(".parquet")), "unexpected Parquet target"
     objects = {unquote(urlsplit(r[2]).path) for r in requests if r[1] == "GET"}
     files = {path for path in objects if path.endswith(".parquet")}
     return files, {"methods": dict(Counter(r[1] for r in requests)),
@@ -65,6 +68,17 @@ def scan_node(node, relation):
         yield from scan_node(child, relation)
 
 
+def configure_reader(cur, role, arm, profile=None):
+    cur.execute("SET max_parallel_workers_per_gather=0")
+    cur.execute("SET jit=off")
+    cur.execute("SET lakehouse.telemetry=on")
+    cur.execute("SET lakehouse.telemetry_storage_attempts=on")
+    cur.execute("SET lakehouse.rowgroup_pruning=" + ("off" if arm == "managed_off" else "on"))
+    if profile is not None:
+        cur.execute("SET lakehouse.read_profile=" + ("on" if profile else "off"))
+    cur.execute("SET ROLE " + role)
+
+
 def sample(db, role, arm, predicate, expected, requests, expected_files, admin, explain=False, profile=None):
     relation = "published" if arm == "fdw_on" else "managed"
     statement = grouped(relation, predicate)
@@ -72,14 +86,7 @@ def sample(db, role, arm, predicate, expected, requests, expected_files, admin, 
     before, = admin.fetchone()
     with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur:
         conn.autocommit = True
-        cur.execute("SET max_parallel_workers_per_gather=0")
-        cur.execute("SET jit=off")
-        cur.execute("SET lakehouse.telemetry=on")
-        cur.execute("SET lakehouse.telemetry_storage_attempts=on")
-        cur.execute("SET lakehouse.rowgroup_pruning=" + ("off" if arm == "managed_off" else "on"))
-        if profile is not None:
-            cur.execute("SET lakehouse.read_profile=" + ("on" if profile else "off"))
-        cur.execute("SET ROLE " + role)
+        configure_reader(cur, role, arm, profile)
         requests.clear()
         if explain:
             options = "BUFFERS, COSTS ON" if profile is not None else "COSTS OFF"
@@ -110,9 +117,14 @@ def sample(db, role, arm, predicate, expected, requests, expected_files, admin, 
             diagnostics = {"profiling": profile, "read_profile": phases,
                            "request_sha256": sha256(json.dumps(ranges, separators=(",", ":")).encode()).hexdigest()}
     assert rows == expected, (arm, predicate, "result differs from pinned source")
-    files, io = capture(requests)
+    files, io = capture(requests, allowed_files=expected_files)
     assert files == expected_files, (arm, predicate, len(files), len(expected_files))
 
+    return {**io, **diagnostics, "client_ms": round(elapsed_ms, 3),
+            **scan_event(admin, before, role, arm, requests, io)}
+
+
+def scan_event(admin, before, role, arm, requests, io):
     admin.execute("SELECT count(*) FROM lakehouse.query_stats")
     assert admin.fetchone()[0] == before + 1, "expected one telemetry event per measured statement"
     admin.execute("SELECT total_ms, reader_event, userid = %s::regrole::oid FROM lakehouse.query_stats "
@@ -131,7 +143,7 @@ def sample(db, role, arm, predicate, expected, requests, expected_files, admin, 
     # Row-group coverage is instrumented for FDW scans only.
     groups = ({"row_groups_examined": coverage["row_groups_examined"],
                "row_groups_pruned": coverage["row_groups_pruned"]} if arm == "fdw_on" else {})
-    return {**io, **groups, **diagnostics, "client_ms": round(elapsed_ms, 3), "server_ms": server_ms,
+    return {**groups, "server_ms": server_ms,
             "executor_active_ms": event["executor"]["active_ns"] / 1e6,
             "storage_attempts": storage["attempts"], "whole_gets": ops["whole_get"]["http_2xx"],
             "range_gets": ops["range_get"]["http_2xx"]}
@@ -164,7 +176,37 @@ def io_totals(requests):
             "response_bytes": sum(r[6] for r in requests)}
 
 
-def coverage_cost_control(db, role, admin, requests, md, pin, pinned, src, low, high, storage):
+def kernel_forecasts(driver, db, role, admin, md, pin, schema, spec, reader_profile,
+                     ordered, per_file, fixed, observed, targets):
+    def digest(value):
+        return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    # The fixture never mutates the managed relation after enrollment.
+    admin.execute("""SELECT b.binding_id::text, b.incarnation_id::text, b.generation, b.authority_id::text,
+                            a.snapshot_id, g.reader_role, g.mapping_id
+                     FROM lakehouse.managed_capture_bindings b
+                     JOIN lakehouse.managed_read_anchors a USING (binding_id)
+                     JOIN lakehouse.managed_read_grants g USING (binding_id)
+                     WHERE b.relid='managed'::regclass AND b.table_uuid=%s::uuid AND a.snapshot_id=%s
+                       AND g.reader_role=%s::regrole AND NOT g.revoked AND g.expires_at>now()""",
+                  (md["table-uuid"], pin, role))
+    admission, = admin.fetchall()
+    scope = {"table_uuid": md["table-uuid"], "snapshot_id": str(pin), "visibility": digest([db, admission]),
+             "geometry": digest([ordered, schema, spec, COLUMNS, "identity-band-only"]),
+             "reader_profile": digest(reader_profile)}
+    targets["limit_one"] = {"selected": targets["one_band"]["selected"], "demand": "partial_or_unknown"}
+    request = {"scope": scope, "shared": fixed, "files": [{k: per_file[p][k] for k in fixed} for p in ordered],
+               "observed": observed, "targets": targets}
+    predictions = json.loads(subprocess.check_output([driver], input=json.dumps(request), text=True, timeout=30))
+    assert predictions["limit_one"] is None
+    assert all(predictions[name] is not None for name in targets if name != "limit_one")
+    with Path(driver).open("rb") as binary:
+        driver_sha = file_digest(binary, "sha256").hexdigest()
+    return {"scope": scope, "targets": targets, "driver_sha256": driver_sha,
+            "limit_forecast": predictions["limit_one"]}, predictions
+
+
+def coverage_cost_control(db, role, admin, requests, md, pin, pinned, src, low, high, storage, *, driver=None, reader_profile=None):
     """Forecast unseen filters using one full pass, then check them independently."""
     # The fixture owns this stable, single-spec copy. Check its restricted
     # contract before treating a surviving file as a complete physical pass.
@@ -198,13 +240,25 @@ def coverage_cost_control(db, role, admin, requests, md, pin, pinned, src, low, 
 
     middle = (low + high) // 2
     forecasts = {}
+    ordered = sorted(per_file, key=lambda path: (per_file[path]["band"], path))
+    targets = {}
     for name, lo, hi in (("one_band", middle, middle), ("five_bands", middle-2, middle+2)):
-        chosen = {p for p, item in per_file.items() if lo <= item["band"] <= hi}
+        indices = [i for i, p in enumerate(ordered) if lo <= per_file[p]["band"] <= hi]
+        chosen = {ordered[i] for i in indices}
         assert 0 < len(chosen) < len(per_file)
-        predicted = {k: fixed[k] + sum(per_file[p][k] for p in chosen) for k in fixed}
+        targets[name] = {"selected": indices, "demand": "complete_files_once"}
         forecasts[name] = (chosen, {"predicate": f"grp BETWEEN {lo} AND {hi}", "files": len(chosen),
-                                    "selected_file_bytes": sum(per_file[p]["file_bytes"] for p in chosen),
-                                    "predicted": predicted})
+                                    "selected_file_bytes": sum(per_file[p]["file_bytes"] for p in chosen)})
+    binding = {}
+    if driver:
+        binding, predictions = kernel_forecasts(driver, db, role, admin, md, pin, schema, spec, reader_profile,
+                                               ordered, per_file, fixed, io_totals(calibration), targets)
+        for name, (_, case) in forecasts.items():
+            case["predicted"] = predictions[name]
+    else:
+        # The original --profile-slots control is standalone and replays #262.
+        for chosen, case in forecasts.values():
+            case["predicted"] = {k: fixed[k] + sum(per_file[p][k] for p in chosen) for k in fixed}
     # Every prediction is frozen before executing either held-out predicate.
     checks = {}
     for name, (chosen, case) in forecasts.items():
@@ -214,9 +268,43 @@ def coverage_cost_control(db, role, admin, requests, md, pin, pinned, src, low, 
         sample(db, role, "managed_on", pred, expected, requests, chosen, admin)
         checks[name] = {**case, "actual": io_totals(requests), "result_groups": len(expected),
                         "result_sha256": sha256(json.dumps(expected, separators=(",", ":")).encode()).hexdigest()}
-    return {"manifest_acquisition": acquisition, "fixed_metadata": fixed,
-            "full_pass_io": io_totals(calibration), "file_calibration": sorted(per_file.values(), key=lambda x: x["band"]),
-            "held_out": checks}
+    control = {"manifest_acquisition": acquisition, "fixed_metadata": fixed,
+               "full_pass_io": io_totals(calibration), "file_calibration": [per_file[p] for p in ordered],
+               "held_out": checks}
+    if driver:
+        control["forecast_binding"] = binding
+        control["matched"] = all(case["predicted"] == case["actual"] for case in checks.values())
+        control["limit_one"] = partial_read(db, role, admin, requests, forecasts["one_band"][0], middle, src, pinned)
+    return control
+
+
+def partial_read(db, role, admin, requests, selected, band, src, pinned):
+    statement = "SELECT grp, item, qty FROM managed WHERE grp=%s LIMIT 1"
+    admin.execute("SELECT count(*) FROM lakehouse.query_stats")
+    before, = admin.fetchone()
+    with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur:
+        conn.autocommit = True
+        configure_reader(cur, role, "managed_on")
+        cur.execute("EXPLAIN (COSTS OFF, FORMAT JSON) " + statement, (band,))
+        plan = cur.fetchone()[0][0]["Plan"]
+        scan, = scan_node(plan, "managed")
+        assert plan["Node Type"] == "Limit" and scan["Custom Plan Provider"] == "LakehouseManagedScan"
+        requests.clear()
+        cur.execute(statement, (band,))
+        row, = cur.fetchall()
+    assert row[0] == band
+    files, io = capture(requests, allowed_files=selected)
+    assert files and files <= selected
+    event = scan_event(admin, before, role, "managed_on", requests, io)
+    # LIMIT can legitimately return any matching row. Validate the actual row
+    # against both pinned relations, including NULLs, without imposing a sort.
+    match = " AND ".join(f"{col} IS NOT DISTINCT FROM {v if v is not None else 'NULL'}"
+                         for col, v in zip(("grp", "item", "qty"), row))
+    for relation in (pinned, f"(SELECT {PROJECTION} FROM {src}) AS projected"):
+        assert trino(f"SELECT 1 FROM {relation} WHERE {match} LIMIT 1") == "1"
+    return {"predicate_band": band, "row": row, "eligible_files": len(selected), "plan": plan,
+            "actual": io_totals(requests), "files_read": len(files), "event": event}
+
 
 
 def analyze_control(db, role, maintenance, admin, requests, predicate, expected, files, request_digest, rounds):
@@ -247,7 +335,7 @@ def analyze_control(db, role, maintenance, admin, requests, predicate, expected,
             "median_client_ms": {arm: median(r["client_ms"] for r in runs if r["arm"] == arm) for arm in arms}}
 
 
-def qualify(scale, rounds, source_pin, profile_slots=False):
+def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
     namespace = SOURCES[scale]
     source = scoped.catalog_identity(namespace, "catalog_sales")[2]["metadata"]
     if source_pin is None:
@@ -274,7 +362,13 @@ def qualify(scale, rounds, source_pin, profile_slots=False):
         trino(f"CREATE TABLE {table} ({COLUMNS}) WITH "
               "(format='PARQUET', format_version=3, partitioning=ARRAY['grp'])")
         stack.callback(trino, "DROP TABLE " + table)
-        trino(f"INSERT INTO {table} SELECT {PROJECTION} FROM {src}")
+        if split_files:
+            # Two independent appends spread each identity band across files.
+            for parity in (0, 1):
+                trino(f"INSERT INTO {table} SELECT {PROJECTION} FROM {src} "
+                      f"WHERE mod(coalesce(cs_item_sk, 0), 2) = {parity}")
+        else:
+            trino(f"INSERT INTO {table} SELECT {PROJECTION} FROM {src}")
         prefix, _, enrollment = scoped.catalog_identity(db)
         md = enrollment["metadata"]
         pin = md["current-snapshot-id"]
@@ -342,7 +436,7 @@ def qualify(scale, rounds, source_pin, profile_slots=False):
                    "trino": trino("SELECT version()"), "shapes": {}}
         for name, lo, hi in (("one_band", middle, middle), ("five_bands", middle-2, middle+2),
                              ("all_bands", min(layout), max(layout))):
-            if profile_slots and name != "all_bands":
+            if (profile_slots or split_files) and name != "all_bands":
                 continue
             predicate = f"grp = {lo}" if lo == hi else f"grp BETWEEN {lo} AND {hi}"
             expected = reference(f"(SELECT {PROJECTION} FROM {src}) AS projected", predicate)
@@ -357,6 +451,14 @@ def qualify(scale, rounds, source_pin, profile_slots=False):
                     "result_sha256": sha256(json.dumps(expected, separators=(",", ":")).encode()).hexdigest(),
                     "plans": {}, "samples": []}
             receipt["shapes"][name] = info
+            if split_files:
+                assert all(len(layout[k]) >= 2 for k in range(middle-2, middle+3))
+                info["samples"].append(sample(db, role, "managed_on", predicate, expected, requests,
+                                              all_files, admin))
+                receipt["coverage_cost_control"] = coverage_cost_control(
+                    db, role, admin, requests, md, pin, pinned, src, low, high, storage, driver=split_files,
+                    reader_profile=[module_sha, policy, receipt["effective_scan_settings"], "signed-loopback-s3"])
+                continue
             for arm in (("managed_on", "fdw_on") if profile_slots else ARMS):
                 info["plans"][arm] = sample(db, role, arm, predicate, expected, requests,
                                              all_files if arm == "managed_off" else selected, admin, explain=True,
@@ -388,16 +490,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale", choices=SOURCES, required=True)
     parser.add_argument("--source-pin", type=int, help="use this retained catalog_sales snapshot (default: current)")
-    parser.add_argument("--profile-slots", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--split-files", type=Path, metavar="FORECAST_DRIVER",
+                      help="qualify whole-file forecasts and LIMIT after two independent appends")
+    mode.add_argument("--profile-slots", action="store_true",
                         help="compare the two all-band readers with read_profile on/off")
     parser.add_argument("--rounds", type=int, help="1–6 for pruning (default 6), 4 or 8 for profiling (default 8)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.split_files and args.rounds is not None:
+        parser.error("--split-files makes one complete calibration pass per source pin")
+    if args.split_files:
+        args.split_files = args.split_files.resolve()
+        if not args.split_files.is_file() or not os.access(args.split_files, os.X_OK):
+            parser.error("--split-files requires the built forecast driver executable")
+        args.rounds = 1
     if args.rounds is None:
         args.rounds = 8 if args.profile_slots else 6
     if args.rounds not in ((4, 8) if args.profile_slots else range(1, 7)):
         parser.error("choose a supported number of rounds for the selected comparison")
     if not __debug__:
         parser.error("qualification requires Python assertions")
-    result = qualify(args.scale, args.rounds, args.source_pin, args.profile_slots)
+    result = qualify(args.scale, args.rounds, args.source_pin, args.profile_slots, args.split_files)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
+    if args.split_files and not result["coverage_cost_control"]["matched"]:
+        raise SystemExit("held-out forecast differs from observed requests or bytes; see receipt")

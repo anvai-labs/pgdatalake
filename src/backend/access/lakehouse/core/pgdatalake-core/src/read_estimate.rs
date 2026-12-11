@@ -1,6 +1,8 @@
 //! Statement-level shadow estimates for a caller-certified full read.
 //! The host binds execution scope. This module never inspects a PostgreSQL plan.
 
+pub mod file_pass;
+
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
@@ -16,11 +18,15 @@ pub struct FullPassScope {
     pub reader_profile: String,
 }
 
+fn valid_scope_key(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256
+}
+
 impl FullPassScope {
     fn valid(&self) -> bool {
         [&self.visibility, &self.coverage, &self.reader_profile]
             .iter()
-            .all(|value| !value.trim().is_empty() && value.len() <= 256)
+            .all(|value| valid_scope_key(value))
     }
 }
 

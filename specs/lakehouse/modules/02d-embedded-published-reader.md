@@ -456,6 +456,14 @@ model may rank the same eligible variants from historical and currently
 available features. The reader and host still enforce proof and admission
 on every execution. [Preference and limits](02e-read-window-policy.md#objective-and-thought-experiments)
 
+An embedded host can call the kernel's `FilePassSummary` when a scan will
+consume a known subset of whole files once. It supplies the current authorized
+scope, ordered file inventory and a compatible completed observation. The
+same summary can score several candidate file sets without opening the table
+again. The host owns the mapping from a candidate plan to its file ordinals
+and demand. An early-stop candidate receives no full-pass estimate.
+[Contract and SF1/SF10 qualification](08f-shadow-estimates.md#whole-file-forecast-and-partial-demand)
+
 The selector requests work from the host's admission service. A session or
 query preference can consume spare capacity within the effective deployment
 grant. Account for active opens, in-flight body bytes, decoder work and

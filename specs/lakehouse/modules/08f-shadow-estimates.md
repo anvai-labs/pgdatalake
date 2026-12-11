@@ -101,3 +101,67 @@ which can then price them for its deployment. This qualification exercises
 the forecast outside the serving planner. The current managed CustomPath still
 applies its 0.9 factor to PostgreSQL page and tuple costs.
 [Managed path costing](../../../src/backend/access/lakehouse/managed_scan.c) · [Statistics sources](06d-planner-statistics-sources.md) · [Reader and host dependencies](02f-file-reader-dispatch.md#delivery-dependencies)
+
+## Whole-file forecast and partial demand
+
+The portable Rust `FilePassSummary` accepts a binding and a completed pass.
+The caller supplies GETs, HEADs and origin response-body bytes for each file
+in a stable ordered inventory, the shared metadata traffic, and totals counted
+over the entire trace before attribution to files. Construction reconciles all three counters with checked
+arithmetic. Each file needs an observed GET. A forecast over *k* selected
+files visits O(*k*) entries and uses constant scratch space. The summary retains
+three 64-bit counters per file. The caller budgets its inventory storage.
+[Kernel API](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_estimate/file_pass.rs)
+
+The host must establish current authorization and bind table UUID, snapshot,
+visibility cut, projected fields, file order and schema/spec, within-file
+coverage, cache state and read policy. It also certifies that selected files
+use the same shared metadata traversal and that the observation contains the
+complete successful GET/HEAD traffic. Select distinct ordinals in ascending
+order. Missing or mismatched scope, repeated or unknown ordinals, empty
+selection, partial or unknown demand, and unaccounted traffic require the
+ordinary costing path. A scope match alone cannot establish a grant or
+authorize pruning. Prices and latency weights are downstream inputs.
+
+The scale fixture split the same pinned source rows into two appends by
+item-key parity. Both appends used the original date-band identity partition
+specification, producing multiple files within a band. At both scales
+the five held-out bands each spanned two files. Before either filtered query
+ran, a standalone host called the Rust API for the one-band and five-band
+groups and for a one-band LIMIT. The full-pass groups had to match both Trino
+pins. For the unordered LIMIT, the fixture checked membership of the actual
+returned row in both pins and reconciled the backend's telemetry with signed
+traffic. This is a physical-cost qualification on a fixed reader binary. The
+serving PostgreSQL planner continues to use its existing path costs.
+
+The split layout contained 41 files over 22 identity values at each scale.
+Each row in the table is one held-out execution. For both LIMIT runs the
+reader opened one of the two eligible Parquet files. All six queries issued
+zero HEADs. Bytes count object response bodies at the signed proxy.
+
+| Scale | Filter / demand | Eligible files | Forecast GETs | Observed GETs | Forecast bytes | Observed bytes |
+|---|---|---:|---:|---:|---:|---:|
+| SF1 | one band | 2 | 20 | 20 | 213,412 | 213,412 |
+| SF1 | five bands | 10 | 90 | 90 | 909,536 | 909,536 |
+| SF1 | one band, LIMIT 1 | 2 | declined | 13 | declined | 153,171 |
+| SF10 | one band | 2 | 34 | 34 | 1,990,625 | 1,990,625 |
+| SF10 | five bands | 10 | 146 | 146 | 9,081,466 | 9,081,466 |
+| SF10 | one band, LIMIT 1 | 2 | declined | 13 | declined | 291,230 |
+
+The independent manifest acquisition cost 136 GETs and 3 HEADs per scale,
+with 23,936 bytes at SF1 and 24,077 bytes at SF10.
+These requests would matter if a host opened manifests solely to forecast.
+Keep a scoped local summary or reuse already-required manifest work before
+considering a serving path. Next, test a layout where partition selection
+changes the set of manifests read, and vary row-group coverage inside surviving
+files. Both can break the shared-cost assumption exercised here.
+[SF1 receipt](fixtures/managed-file-forecast-sf1.json) · [SF10 receipt](fixtures/managed-file-forecast-sf10.json)
+
+Build the fixture host in the Rust workspace, then run from the repository
+root with the fixture fork and object store configured. Substitute `sf10` and
+source pin `1016580327535227548` for the larger input.
+
+```sh
+cargo build --locked --release --manifest-path src/backend/access/lakehouse/core/Cargo.toml --example file_pass_forecast
+python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf1 --source-pin 6059338192992041751 --split-files src/backend/access/lakehouse/core/target/release/examples/file_pass_forecast --output /tmp/split-sf1.json
+```

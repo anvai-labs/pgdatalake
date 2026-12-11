@@ -1,0 +1,495 @@
+{
+  "scale": "sf10",
+  "rounds": 1,
+  "proxy_tcp_nodelay": true,
+  "effective_scan_settings": {
+    "max_parallel_workers_per_gather": 0,
+    "jit": "off",
+    "telemetry": "on",
+    "telemetry_storage_attempts": "on"
+  },
+  "script_sha256": "4878955c97311d9c943a0c7b79368cc541149444c0ffe806f005259c6fb1d571",
+  "local_client_install_module_sha256": "4d733d21566cc83f683ca637b2616513e7aee1a31d565c3c37c8dd89a60fa7a2",
+  "reader_settings": {
+    "default_statistics_target": "100",
+    "enable_hashagg": "on",
+    "lakehouse.cache_enabled": "on",
+    "lakehouse.file_open_concurrency": "1",
+    "lakehouse.file_open_server_limit": "4",
+    "lakehouse.read_coalescing": "on",
+    "lakehouse.read_window_growth": "budgeted",
+    "lakehouse.reuse_max_bytes": "67108864",
+    "lakehouse.reuse_metadata": "off",
+    "lakehouse.skip_file_head": "on",
+    "lakehouse.transport_pool": "off",
+    "work_mem": "4096"
+  },
+  "v3_schema_id": 0,
+  "v3_spec_id": 0,
+  "source": "tpcds.catalog_sales",
+  "source_uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+  "source_pin": "1016580327535227548",
+  "v3_uuid": "01a262aa-ba0b-7197-a72e-7b946ef8b273",
+  "v3_pin": "4064321340771341347",
+  "source_rows": 14401261,
+  "v3_files": 41,
+  "identity_values": 22,
+  "postgres": "20devel",
+  "extension": "1.40",
+  "trino": "484",
+  "shapes": {
+    "all_bands": {
+      "predicate": "grp BETWEEN -1 AND 26952",
+      "selected_rows": 14401261,
+      "result_groups": 374,
+      "selected_files": 41,
+      "result_sha256": "e48fa7ed8d428d87debe32a8d6668c944c5d516f3d229a8600a583f77931451d",
+      "plans": {},
+      "samples": [
+        {
+          "methods": {
+            "GET": 590
+          },
+          "bytes": 38794547,
+          "parquet_files": 41,
+          "client_ms": 8024.477,
+          "server_ms": 7974.426,
+          "executor_active_ms": 7972.603046,
+          "storage_attempts": 590,
+          "whole_gets": 3,
+          "range_gets": 587
+        }
+      ]
+    }
+  },
+  "coverage_cost_control": {
+    "manifest_acquisition": {
+      "methods": {
+        "HEAD": 3,
+        "GET": 136
+      },
+      "bytes": 24077,
+      "parquet_files": 0
+    },
+    "fixed_metadata": {
+      "gets": 4,
+      "heads": 0,
+      "response_bytes": 25422
+    },
+    "full_pass_io": {
+      "gets": 590,
+      "heads": 0,
+      "response_bytes": 38794547
+    },
+    "file_calibration": [
+      {
+        "band": -1,
+        "file_bytes": 128658,
+        "gets": 9,
+        "heads": 0,
+        "response_bytes": 128654
+      },
+      {
+        "band": -1,
+        "file_bytes": 180499,
+        "gets": 9,
+        "heads": 0,
+        "response_bytes": 180495
+      },
+      {
+        "band": 26932,
+        "file_bytes": 722117,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 722270
+      },
+      {
+        "band": 26932,
+        "file_bytes": 409351,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 409424
+      },
+      {
+        "band": 26933,
+        "file_bytes": 762504,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 762660
+      },
+      {
+        "band": 26933,
+        "file_bytes": 428140,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 428216
+      },
+      {
+        "band": 26934,
+        "file_bytes": 1263201,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1263477
+      },
+      {
+        "band": 26934,
+        "file_bytes": 730360,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 730476
+      },
+      {
+        "band": 26935,
+        "file_bytes": 2013968,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 2014444
+      },
+      {
+        "band": 26935,
+        "file_bytes": 1188583,
+        "gets": 15,
+        "heads": 0,
+        "response_bytes": 1188819
+      },
+      {
+        "band": 26936,
+        "file_bytes": 817894,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 818050
+      },
+      {
+        "band": 26936,
+        "file_bytes": 464228,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 464304
+      },
+      {
+        "band": 26937,
+        "file_bytes": 759465,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 759621
+      },
+      {
+        "band": 26937,
+        "file_bytes": 428352,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 428428
+      },
+      {
+        "band": 26938,
+        "file_bytes": 1259937,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1260213
+      },
+      {
+        "band": 26938,
+        "file_bytes": 725770,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 725886
+      },
+      {
+        "band": 26939,
+        "file_bytes": 2006123,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 2006599
+      },
+      {
+        "band": 26939,
+        "file_bytes": 1175283,
+        "gets": 15,
+        "heads": 0,
+        "response_bytes": 1175519
+      },
+      {
+        "band": 26940,
+        "file_bytes": 589844,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 589920
+      },
+      {
+        "band": 26940,
+        "file_bytes": 793744,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 793900
+      },
+      {
+        "band": 26941,
+        "file_bytes": 423271,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 423347
+      },
+      {
+        "band": 26941,
+        "file_bytes": 763913,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 764069
+      },
+      {
+        "band": 26942,
+        "file_bytes": 718789,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 718905
+      },
+      {
+        "band": 26942,
+        "file_bytes": 1246022,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1246298
+      },
+      {
+        "band": 26943,
+        "file_bytes": 1177395,
+        "gets": 15,
+        "heads": 0,
+        "response_bytes": 1177631
+      },
+      {
+        "band": 26943,
+        "file_bytes": 1988210,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1988686
+      },
+      {
+        "band": 26944,
+        "file_bytes": 137612,
+        "gets": 9,
+        "heads": 0,
+        "response_bytes": 137608
+      },
+      {
+        "band": 26944,
+        "file_bytes": 1215407,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1215680
+      },
+      {
+        "band": 26945,
+        "file_bytes": 1110773,
+        "gets": 15,
+        "heads": 0,
+        "response_bytes": 1111009
+      },
+      {
+        "band": 26946,
+        "file_bytes": 1817330,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1817726
+      },
+      {
+        "band": 26947,
+        "file_bytes": 2992618,
+        "gets": 17,
+        "heads": 0,
+        "response_bytes": 2993334
+      },
+      {
+        "band": 26948,
+        "file_bytes": 389774,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 389810
+      },
+      {
+        "band": 26948,
+        "file_bytes": 1047870,
+        "gets": 15,
+        "heads": 0,
+        "response_bytes": 1048066
+      },
+      {
+        "band": 26949,
+        "file_bytes": 427603,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 427679
+      },
+      {
+        "band": 26949,
+        "file_bytes": 741860,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 742016
+      },
+      {
+        "band": 26950,
+        "file_bytes": 701860,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 701976
+      },
+      {
+        "band": 26950,
+        "file_bytes": 1219167,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1219443
+      },
+      {
+        "band": 26951,
+        "file_bytes": 1159663,
+        "gets": 15,
+        "heads": 0,
+        "response_bytes": 1159896
+      },
+      {
+        "band": 26951,
+        "file_bytes": 1982117,
+        "gets": 16,
+        "heads": 0,
+        "response_bytes": 1982593
+      },
+      {
+        "band": 26952,
+        "file_bytes": 229216,
+        "gets": 12,
+        "heads": 0,
+        "response_bytes": 229249
+      },
+      {
+        "band": 26952,
+        "file_bytes": 422656,
+        "gets": 14,
+        "heads": 0,
+        "response_bytes": 422729
+      }
+    ],
+    "held_out": {
+      "one_band": {
+        "predicate": "grp BETWEEN 26942 AND 26942",
+        "files": 2,
+        "selected_file_bytes": 1964811,
+        "predicted": {
+          "gets": 34,
+          "heads": 0,
+          "response_bytes": 1990625
+        },
+        "actual": {
+          "gets": 34,
+          "heads": 0,
+          "response_bytes": 1990625
+        },
+        "result_groups": 17,
+        "result_sha256": "1f2cd8b5b1043aeca7d546629d4a3c8d66ef2c4c81530c46de905e7285196d6e"
+      },
+      "five_bands": {
+        "predicate": "grp BETWEEN 26940 AND 26944",
+        "files": 10,
+        "selected_file_bytes": 9054207,
+        "predicted": {
+          "gets": 146,
+          "heads": 0,
+          "response_bytes": 9081466
+        },
+        "actual": {
+          "gets": 146,
+          "heads": 0,
+          "response_bytes": 9081466
+        },
+        "result_groups": 85,
+        "result_sha256": "e20952d3ca960270c00166aace969622a8fcd074bebd121b3e7ca476831ca8f1"
+      }
+    },
+    "forecast_binding": {
+      "scope": {
+        "table_uuid": "01a262aa-ba0b-7197-a72e-7b946ef8b273",
+        "snapshot_id": "4064321340771341347",
+        "visibility": "c13c57a1e79cb61fb626fc4a3ed795a4935ea8b7107b9853ce605b3ec664075c",
+        "geometry": "63aa06afd3bd52ec1ddee809252111dc93c7da1bf929f1ba81931b04536edbd6",
+        "reader_profile": "320fcb330e683bb9dc93eea7504dfe9961019d5d0fce4f259f7742df1a9a1e0f"
+      },
+      "targets": {
+        "one_band": {
+          "selected": [
+            22,
+            23
+          ],
+          "demand": "complete_files_once"
+        },
+        "five_bands": {
+          "selected": [
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27
+          ],
+          "demand": "complete_files_once"
+        },
+        "limit_one": {
+          "selected": [
+            22,
+            23
+          ],
+          "demand": "partial_or_unknown"
+        }
+      },
+      "driver_sha256": "db297569ebdc9e0c2d6d136800eb2d56d2a2627d86305c954e5c9a45b1ba03ee",
+      "limit_forecast": null
+    },
+    "matched": true,
+    "limit_one": {
+      "predicate_band": 26942,
+      "row": [
+        26942,
+        43381,
+        58
+      ],
+      "eligible_files": 2,
+      "plan": {
+        "Node Type": "Limit",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Disabled": false,
+        "Plans": [
+          {
+            "Node Type": "Custom Scan",
+            "Parent Relationship": "Outer",
+            "Custom Plan Provider": "LakehouseManagedScan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Relation Name": "managed",
+            "Alias": "managed",
+            "Disabled": false,
+            "Filter": "(grp = 26942)",
+            "Lakehouse Cut Pruning Candidate": "{\"and\":[{\"op\":\"eq\",\"field\":\"grp\",\"type\":\"long\",\"value\":26942}]}"
+          }
+        ]
+      },
+      "actual": {
+        "gets": 13,
+        "heads": 0,
+        "response_bytes": 291230
+      },
+      "files_read": 1,
+      "event": {
+        "server_ms": 52.557,
+        "executor_active_ms": 52.390353,
+        "storage_attempts": 13,
+        "whole_gets": 3,
+        "range_gets": 10
+      }
+    }
+  }
+}
