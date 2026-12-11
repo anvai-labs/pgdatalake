@@ -210,7 +210,8 @@ selection is a flagged M5 extension on the writer, not part of optimize.
   deleted. **This is the one operation that can destroy data if wrong**; dry-run
   report lists paths + last-modified + estimated recoverability.
 - Snapshot expiry never expires the current ref snapshot, tagged snapshots
-  (unless `force`), or a snapshot whose `(table_uuid, pin)` retention key it
+  (unless `force`), the enrollment anchor or a certified-chain pin, or a
+  snapshot whose `(table_uuid, pin)` retention key it
   cannot take exclusively; a reading cut in the same database holds that key
   shared from acquisition to the end of its transaction
   ([retention](modules/retention.md)). No registry is consulted:

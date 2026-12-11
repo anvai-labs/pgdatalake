@@ -167,10 +167,10 @@ discriminants stay stable; an object-storage 404 and a refused version
 precondition map to them, while a catalog 404 stays `ReadCatalogNotFound`.
 Both map to `LD001`. The observe step's metadata-object 404 is the exception:
 it is an observation failure, not a lost object, and must never become
-`LD001`. The ABI needs a distinct observation-failed outcome for it, because
-today it shares `ReadUnavailable` with a mid-scan unknown and the C mapping
-is by status alone — one status cannot raise `0A000` at observe and `08000`
-mid-scan. Today a missing required object
+`LD001`. The ABI needs a distinct observation-failed outcome for it: today it
+shares `ReadUnavailable` with an absent held object, and the C mapping is by
+status alone, so one status cannot keep the observe 404 out of `LD001` while
+an absent data object is in it. Today a missing required object
 collapses into `ReadUnavailable`, and what that raises depends on the path
 (see Status).
 
@@ -251,10 +251,12 @@ A removal for table `T` runs as one unit:
    entries carry, and the manifest and manifest-list paths themselves. Every
    path must lie under the table's location; a path outside it refuses the
    whole removal.
-3. Take `retention_key(T, pin)` exclusively with `pg_try_advisory_xact_lock`
-   for every snapshot the job intends to remove. A snapshot whose key it
-   cannot take stays in the retained set; the job neither removes it nor any
-   object it references.
+3. Exclude the enrollment anchor and every pin the certified chain names,
+   read from the binding records; the job neither locks nor removes them.
+   Take `retention_key(T, pin)` exclusively with
+   `pg_try_advisory_xact_lock` for every remaining snapshot it intends to
+   remove. A snapshot whose key it cannot take stays in the retained set; the
+   job neither removes it nor any object it references.
 4. Recompute the retained set as every listed snapshot minus the ones whose
    keys the job took, and mark for deletion only objects that no retained
    snapshot references.
@@ -311,8 +313,8 @@ delete.
 
 `publication_key` is therefore held by a path whose snapshot can reference
 an existing object the current ref does not retain: `add_files`, migrate,
-restore, compaction when it exists, and any writer based on a snapshot other
-than the current ref, which can reference its base's objects. A new object
+restore, and any writer based on a snapshot other than the current ref,
+which can reference its base's objects. A new object
 is not such an object, which is why an append takes no key. Such a path
 takes the key before it reads the objects it will reference, and re-reads the
 metadata after it acquires the
@@ -336,10 +338,13 @@ writer: a deployment that allows one needs a catalog-side assertion of the
 full snapshot and ref set before step 6, or must accept the gap.
 
 A path that commits from the current ref — the bound publisher, the legacy
-staged publisher, the FDW direct writer, and compaction when it exists —
-references only objects the current ref retains or objects it just wrote, so
-it takes no
-`publication_key` and is safe by that argument. The current-ref assertion is
+staged publisher, the FDW direct writer and compaction — references only
+objects the current ref retains or objects it just wrote, so it takes no
+`publication_key` and is safe by that argument. Compaction's own per-table
+lock (`08-maintenance`) is keyed by `relid` and is not `publication_key`; a
+removal does not exclude compaction, so compaction re-reads the metadata
+after its own lock and retries if a removal deleted an object it read. The
+current-ref assertion is
 what makes it true: every current-ref path asserts `AssertRefSnapshotId` at
 commit — the bound publisher builds it in `catalog/commit.rs`, and the write
 sessions assert the parent in `session.rs` — and the bound publisher's
@@ -409,7 +414,9 @@ retention error. The FDW scan start already maps an outage to `08000`; the
 managed path is the red one.
 
 Require a denied object read to surface `42501`, never a retention error.
-Red today on every path except the scoped FDW scan start.
+Red today on every path except the scoped FDW scan start; the pending-head
+proof catches a denial and falls back, and FDW statistics planning raises
+`08000` and suppresses it.
 
 **Blocked.** Replace the table under the same name between steps 2 and 5.
 The removal must stop at the table-UUID assertion and delete nothing. The
@@ -419,8 +426,12 @@ enumeration is needed to run it.
 tables. Both must take the keys in table-UUID order and complete without
 deadlock.
 
-**Blocked.** Compaction, when it exists, takes `publication_key` before it
-reads and keeps it until its commit outcome is known.
+**Blocked.** Compaction, when it exists, keeps its own per-table lock and
+takes no `publication_key`; it must re-read the metadata after that lock and
+retry if a removal deleted an object it read.
+
+**Blocked.** Expire a pin the certified chain names, or the enrollment
+anchor. The removal must refuse it and leave its objects in place.
 
 **Blocked.** A profile that must prove a version raises `LD000` when it opens
 an object without a proof and `LD001` when the provider refuses the
