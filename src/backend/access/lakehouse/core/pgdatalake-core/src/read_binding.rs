@@ -14,12 +14,12 @@ use crate::catalog::rest::{RestError, ScopedCatalogReader};
 use crate::parquet::{AbsentFields, ScopedFieldMode};
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::{
-    fetch_metadata_bytes_bounded, Location, ReadCancellation, ReadInterrupt, ReadInterruptProbe,
-    S3Options, S3RequestMeter, StorageError, StorageIo,
+    fetch_metadata_bytes_bounded, BoundedReadErrors, Location, ReadCancellation, ReadInterrupt,
+    ReadInterruptProbe, S3Options, S3RequestMeter, StorageError, StorageIo,
 };
 
-const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
-const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
+pub(crate) const SCOPED_METADATA_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const SCOPED_METADATA_DEADLINE: Duration = Duration::from_secs(4);
 
 mod read_task;
 pub(crate) use read_task::{PlanExport, PreparedReadPlan, ReadTaskOptions};
@@ -556,6 +556,54 @@ fn absent_fields(md: &TableMetadata, selected: &Schema) -> Result<AbsentFields, 
     Ok(absent)
 }
 
+/// The exact pin must be reachable from the current main branch. An expired
+/// ancestor can terminate a retained chain before the requested pin.
+fn check_main_lineage(md: &TableMetadata, pin: i64) -> Result<(), ReadError> {
+    use PgDatalakeReadStatus::{ReadPinUnavailable, ReadUnavailable};
+    if md.refs.get("main").is_some_and(|main| {
+        main.kind != "branch" || Some(main.snapshot_id) != md.current_snapshot_id
+    }) {
+        return Err(ReadError(ReadUnavailable, "inconsistent main ref".into()));
+    }
+    let mut parents = BTreeMap::new();
+    for s in &md.snapshots {
+        if parents
+            .insert(s.snapshot_id, s.parent_snapshot_id)
+            .is_some()
+        {
+            return Err(ReadError(ReadUnavailable, "duplicate snapshot ID".into()));
+        }
+    }
+    let mut next = md.current_snapshot_id;
+    if next.is_some_and(|id| !parents.contains_key(&id)) {
+        return Err(ReadError(
+            ReadUnavailable,
+            "main head is absent from metadata".into(),
+        ));
+    }
+    let mut retained = false;
+    let mut remaining = parents.len();
+    while let Some(id) = next {
+        let Some(parent) = parents.get(&id) else {
+            break;
+        };
+        if remaining == 0 {
+            return Err(ReadError(ReadUnavailable, "cyclic snapshot lineage".into()));
+        }
+        retained |= id == pin;
+        remaining -= 1;
+        next = *parent;
+    }
+    if retained {
+        Ok(())
+    } else {
+        Err(ReadError(
+            ReadPinUnavailable,
+            "snapshot is outside retained main ancestry".into(),
+        ))
+    }
+}
+
 impl BoundReadObservation {
     /// Preserve native cancellation when scoped storage errors cross the PostgreSQL status boundary.
     pub(crate) fn plan_for_host(
@@ -577,6 +625,25 @@ impl BoundReadObservation {
         snapshot_id: i64,
         predicate: Option<&ScanPredicate>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
+        self.plan_checked(snapshot_id, predicate, None)
+    }
+
+    pub(crate) fn plan_recorded(
+        self,
+        snapshot_id: i64,
+        schema_id: i32,
+        manifest_sha256: &str,
+    ) -> Result<BoundSnapshotPlan, ReadError> {
+        check_main_lineage(self.metadata(), snapshot_id)?;
+        self.plan_checked(snapshot_id, None, Some((schema_id, manifest_sha256)))
+    }
+
+    fn plan_checked(
+        self,
+        snapshot_id: i64,
+        predicate: Option<&ScanPredicate>,
+        recorded: Option<(i32, &str)>,
+    ) -> Result<BoundSnapshotPlan, ReadError> {
         let md = self.metadata();
         let mut matches = md
             .snapshots
@@ -596,6 +663,12 @@ impl BoundReadObservation {
         }
         let schema = snapshot_schema(md, snapshot)?;
         let absent = absent_fields(md, schema)?;
+        if recorded.is_some_and(|(id, _)| i64::from(id) != schema.schema_id) {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadChangedBinding,
+                "recorded schema differs from selected snapshot".into(),
+            ));
+        }
         // v3 always binds by physical ID, including files retained by an upgrade.
         let field_mode = if md.format_version == FormatVersion::V3 || md.schemas.len() > 1 {
             ScopedFieldMode::Evolved
@@ -627,10 +700,19 @@ impl BoundReadObservation {
                 Some(schema),
                 Some(&self.s3),
                 predicate,
-                Some(&self.root),
+                Some(crate::scan::SnapshotScope {
+                    root: &self.root,
+                    manifest_sha256: recorded.map(|(_, hash)| hash),
+                }),
                 &authority,
             ),
-        }?;
+        }
+        .map_err(|error| match error {
+            StorageError::Precondition(message) if recorded.is_some() => {
+                ReadError(PgDatalakeReadStatus::ReadChangedBinding, message)
+            }
+            other => ReadError::from(other),
+        })?;
         plan.validate_scoped_content(md.format_version, &self.root)?;
         let schema = schema.clone();
         let format_version = md.format_version;
@@ -649,6 +731,10 @@ impl BoundReadObservation {
 }
 
 impl ReadBinding {
+    pub(crate) fn table_uuid(&self) -> uuid::Uuid {
+        self.table_uuid
+    }
+
     pub(crate) fn with_request_meter(mut self, meter: S3RequestMeter) -> Self {
         self.root.request_meter = Some(meter);
         self
@@ -717,6 +803,7 @@ impl ReadBinding {
             table,
             client,
             interrupt.map(ReadInterrupt::Probe),
+            BoundedReadErrors::Transport,
         )
     }
 
@@ -726,6 +813,7 @@ impl ReadBinding {
         table: &str,
         client: crate::session::S3ClientOptions,
         interrupt: Option<ReadInterrupt>,
+        errors: BoundedReadErrors,
     ) -> Result<BoundReadObservation, ReadError> {
         // Names form URL path segments. Refuse dot segments before URL handling.
         if namespace.is_empty()
@@ -775,6 +863,7 @@ impl ReadBinding {
             &key,
             SCOPED_METADATA_BYTES,
             SCOPED_METADATA_DEADLINE,
+            errors,
         )?;
         let metadata = parse_published_metadata(&bytes)?;
         if metadata.table_uuid != self.table_uuid || metadata.location != self.root.uri {
@@ -894,6 +983,47 @@ mod tests {
             worker.join().unwrap();
             assert_eq!(error.0, expected, "catalog HTTP {code}");
         }
+    }
+
+    #[test]
+    fn catalog_run_pin_requires_retained_main_ancestry() {
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2, "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+            "location": "s3://warehouse/ns/events", "schemas": [], "current-schema-id": 0,
+            "current-snapshot-id": 12, "refs": {"main": {"type":"branch","snapshot-id":12}},
+            "snapshots": [
+                {"snapshot-id":10,"timestamp-ms":1,"manifest-list":"parent"},
+                {"snapshot-id":12,"parent-snapshot-id":10,"timestamp-ms":2,"manifest-list":"main"},
+                {"snapshot-id":13,"parent-snapshot-id":10,"timestamp-ms":2,"manifest-list":"audit"}
+            ]
+        }))
+        .unwrap();
+        assert!(check_main_lineage(&metadata, 10).is_ok());
+        for pin in [13, 99] {
+            assert!(matches!(
+                check_main_lineage(&metadata, pin),
+                Err(ReadError(PgDatalakeReadStatus::ReadPinUnavailable, _))
+            ));
+        }
+        metadata.refs.get_mut("main").unwrap().snapshot_id = 13;
+        assert!(matches!(
+            check_main_lineage(&metadata, 13),
+            Err(ReadError(PgDatalakeReadStatus::ReadUnavailable, _))
+        ));
+        metadata.refs.clear();
+        metadata.snapshots[1].parent_snapshot_id = Some(12);
+        for pin in [12, 10] {
+            assert!(matches!(
+                check_main_lineage(&metadata, pin),
+                Err(ReadError(PgDatalakeReadStatus::ReadUnavailable, _))
+            ));
+        }
+        metadata.snapshots[1].parent_snapshot_id = Some(9);
+        assert!(check_main_lineage(&metadata, 12).is_ok());
+        assert!(matches!(
+            check_main_lineage(&metadata, 10),
+            Err(ReadError(PgDatalakeReadStatus::ReadPinUnavailable, _))
+        ));
     }
 
     #[test]

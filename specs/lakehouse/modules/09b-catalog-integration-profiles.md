@@ -4,6 +4,8 @@
 
 ## Protocol and table authorities
 
+The local Lakekeeper v2 reference now has a direct replay result for Rust, stock PostgreSQL 19 and Trino at two published pins. Its receipt identifies the tested storage, witness, grant callbacks and refusal traces. [Reference catalog replay](01d-run-input-foundation.md#direct-catalog-replay-on-the-reference-installation)
+
 Iceberg REST supplies configuration, namespace/table listing and table loading. Iceberg table metadata binds schema IDs, snapshots, refs and partition specs. Use a common transport for compatible endpoints, with per-profile routing, signing, credential delegation and allowed operations. Consult the native metadata service as well when the inventory includes views or non-Iceberg tables. Carry the observing API and time through to the user. [Iceberg REST specification](https://iceberg.apache.org/rest-catalog-spec/) · [Iceberg table metadata](https://iceberg.apache.org/spec/#table-metadata)
 
 | Profile and source of definitions | First operation to qualify | Decisive provider-specific control |

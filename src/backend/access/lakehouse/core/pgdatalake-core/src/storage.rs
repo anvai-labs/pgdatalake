@@ -78,6 +78,14 @@ impl From<object_store::Error> for StorageError {
     }
 }
 
+/// Existing bounded reads report an object fetch failure as transport failure.
+/// Options for reporting metadata fetch errors are chosen by the host protocol.
+#[derive(Clone, Copy)]
+pub(crate) enum BoundedReadErrors {
+    Transport,
+    Provider,
+}
+
 impl StorageError {
     fn from_provider_read(error: object_store::Error) -> Self {
         // Provider error bodies and request URLs can contain credentials.
@@ -883,7 +891,13 @@ impl StorageIo {
         deadline: std::time::Duration,
     ) -> Result<[u8; 32], StorageError> {
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-        self.stream_bounded(key, max_bytes, deadline, |chunk| hasher.update(chunk))?;
+        self.stream_bounded(
+            key,
+            max_bytes,
+            deadline,
+            BoundedReadErrors::Transport,
+            |chunk| hasher.update(chunk),
+        )?;
         let mut digest = [0; 32];
         digest.copy_from_slice(hasher.finish().as_ref());
         Ok(digest)
@@ -897,8 +911,18 @@ impl StorageIo {
         max_bytes: u64,
         deadline: std::time::Duration,
     ) -> Result<Vec<u8>, StorageError> {
+        self.get_bytes_bounded_with_errors(key, max_bytes, deadline, BoundedReadErrors::Transport)
+    }
+
+    pub(crate) fn get_bytes_bounded_with_errors(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        deadline: std::time::Duration,
+        errors: BoundedReadErrors,
+    ) -> Result<Vec<u8>, StorageError> {
         let mut bytes = Vec::new();
-        self.stream_bounded(key, max_bytes, deadline, |chunk| {
+        self.stream_bounded(key, max_bytes, deadline, errors, |chunk| {
             bytes.extend_from_slice(chunk);
         })?;
         Ok(bytes)
@@ -909,6 +933,7 @@ impl StorageIo {
         key: &str,
         max_bytes: u64,
         deadline: std::time::Duration,
+        errors: BoundedReadErrors,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), StorageError> {
         use object_store::{GetOptions, GetRange};
@@ -936,6 +961,12 @@ impl StorageIo {
                         .map_err(|error| match error {
                             object_store::Error::NotFound { .. } => {
                                 StorageError::NotFound("scoped object is unavailable".into())
+                            }
+                            e @ (object_store::Error::PermissionDenied { .. }
+                            | object_store::Error::Unauthenticated { .. })
+                                if matches!(errors, BoundedReadErrors::Provider) =>
+                            {
+                                StorageError::from_provider_read(e)
                             }
                             _ => StorageError::Http("could not read scoped object".into()),
                         })?
@@ -1080,6 +1111,7 @@ pub(crate) fn fetch_metadata_bytes_bounded(
     key: &str,
     max_bytes: usize,
     deadline: std::time::Duration,
+    errors: BoundedReadErrors,
 ) -> Result<Vec<u8>, StorageError> {
     use std::io::Read;
 
@@ -1087,7 +1119,7 @@ pub(crate) fn fetch_metadata_bytes_bounded(
         .ok()
         .and_then(|limit| limit.checked_add(1))
         .ok_or_else(|| StorageError::Config("invalid scoped metadata byte limit".into()))?;
-    let bytes = io.get_bytes_bounded(key, probe_limit - 1, deadline)?;
+    let bytes = io.get_bytes_bounded_with_errors(key, probe_limit - 1, deadline, errors)?;
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut expanded = Vec::new();
         flate2::read::MultiGzDecoder::new(&bytes[..])
@@ -1514,7 +1546,9 @@ mod tests {
             ("expanded.json", "expansion exceeds"),
             ("oversized.json", "byte limit"),
         ] {
-            let error = fetch_metadata_bytes_bounded(&io, key, 256, deadline).unwrap_err();
+            let error =
+                fetch_metadata_bytes_bounded(&io, key, 256, deadline, BoundedReadErrors::Transport)
+                    .unwrap_err();
             assert!(matches!(error, StorageError::Config(reason) if reason.contains(diagnostic)));
         }
     }
