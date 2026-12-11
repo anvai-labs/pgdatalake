@@ -12,7 +12,7 @@ import os
 import re
 from uuid import uuid4
 
-from publication_fixture import sql
+from publication_fixture import sql, sql_recorded
 
 trino = importlib.import_module("bound-publication-restart").trino
 
@@ -77,9 +77,14 @@ def main():
                     OPTIONS (table '{ns}.events');
             """)
 
-            # The core fallback before ANALYZE uses its local 1,000-row estimate.
+            # The recorded source's fallback before ANALYZE is core's local
+            # 1,000-row estimate. The default source (module 06d) has the
+            # metadata's rows already, and for a column no statistics describe
+            # core's default selectivity: 5,000 rows, one in two hundred.
+            recorded = sql_recorded(name, "EXPLAIN SELECT id FROM events WHERE grp = '1'")
+            assert [int(x) for x in re.findall(r"rows=(\d+)", recorded)] == [1000], recorded
             r = plan_rows(name, "SELECT id FROM events WHERE grp = '1'")
-            assert r == [1000], r
+            assert r == [25], r
 
             # explicit ANALYZE: sample -> real NDV (7 distinct over 5000)
             sql(name, "ANALYZE events")

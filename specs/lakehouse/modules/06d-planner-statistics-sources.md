@@ -1,11 +1,11 @@
 # Planner statistics sources
 
-Where the planner's statistics for a lakehouse foreign table come from, and what each source can be trusted for. `lakehouse.stats_source` (`USERSET`) selects the source per session. The default is `recorded`; making it `dynamic` is its own slice (Next).
+Where the planner's statistics for a lakehouse foreign table come from, and what each source can be trusted for. `lakehouse.stats_source` (`USERSET`) selects the source per session. The default is `dynamic`: a plan reads the snapshot's manifest metrics. `recorded` is for planning that must make no request to the table's origin; it is set per session, role or database.
 
 | Source | Supplies | Plan-time cost | Drifts |
 |---|---|---|---|
+| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | two catalog requests per table per plan (configuration, load-table); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
 | `recorded` | `pg_statistic` as `ANALYZE` wrote it (spec 19 §6.5) | no request to the table's origin | with the table, until the next `ANALYZE` |
-| `dynamic` | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | two catalog requests per table per plan (configuration, load-table); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
 
 The statistics are a planning input only (spec 19 §6.1): they change estimates, never rows.
 
@@ -35,6 +35,19 @@ The table's row count under `dynamic` is the metadata record count, whether or n
 
 A format layer that cannot supply column metrics reports no file with metrics, and the same fallback chain applies.
 
+## What the default changes
+
+With `dynamic` as the default, for a foreign table an unbound server serves:
+
+- every plan makes two catalog requests per table, and a backend's first look at a catalog pointer reads metadata and the manifests once;
+- a table `ANALYZE` never touched is estimated from its metadata — row count, null fraction, bounds — and is sized for a parallel scan, so plans for such tables differ from what the 1,000-row default produced;
+- an origin that cannot be reached while planning costs the failed attempts and nothing more: the statement plans as `recorded` would plan it (Conduct, fail open);
+- a backend that has not loaded the library plans its first statement without the hooks, on `recorded` statistics (Limitation).
+
+`recorded` restores the earlier conduct wherever it is set: a session (`SET`), a role (`ALTER ROLE … SET`), a database (`ALTER DATABASE … SET`) or the cluster (`postgresql.conf`).
+
+The fixtures follow one rule. A fixture whose subject is the planner statistics pins both sources, each by name. A fixture whose subject is something else — a request ledger, a plan designed on the default estimates, a scan's captured pin — runs on `recorded` (`sql_recorded` in `publication_fixture.py`), so that what it pins keeps its meaning; the `gucs` test pins the default itself.
+
 ## Conduct
 
 - **Fetch once per table per plan.** Statistics are held for one planning cycle in a memory context of their own, keyed by relation and snapshot selector, so a table referenced six times costs one fetch. The fetch goes through the core's statistics head and its answer is copied and released at once.
@@ -47,7 +60,7 @@ A format layer that cannot supply column metrics reports no file with metrics, a
 
 ## Limitation
 
-The hooks exist in a backend only once the library is loaded. With `shared_preload_libraries = 'lakehouse'` every backend has them from its first statement. Without it, `SET lakehouse.stats_source` succeeds as a placeholder and the first statement of a backend plans without either hook.
+The hooks exist in a backend only once the library is loaded. With `shared_preload_libraries = 'lakehouse'` every backend has them from its first statement. Without it, `SET lakehouse.stats_source` succeeds as a placeholder and the first statement of a backend plans without either hook, on `recorded` statistics under either source.
 
 The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-format inventory. The fixture loads the planner hooks before EXPLAIN. It checks recorded and dynamic statistics with both row-estimate modes, compares exact results to Trino, and counts object-store requests. With both optional providers enabled, a declined dynamic estimate triggers a single inventory fetch per planning cycle. [Mixed-format qualification](02f-file-reader-dispatch.md#mixed-format-inventory-and-planner-statistics)
 
@@ -77,10 +90,18 @@ The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-fo
 
 Two pins live in the fixtures that own those tables. `fdw-count-check.py`'s mixed-format inventory estimates the same rows under `recorded` and `dynamic` with either row-estimate mode: an inventory the reader cannot admit gives no dynamic estimate (module 02f). `scoped-read-check.py` plans a scoped attachment under `dynamic` with no catalog and no object request.
 
+The default itself is pinned beside the fixtures that noticed it change:
+
+- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`;
+- `analyze-check.py`: before `ANALYZE`, an equality on a 5,000-row table estimates 25 rows under the default and 1,000 under `recorded`;
+- `relsize-check.py`: before `ANALYZE`, 5,000 rows under the default with the operator's mode at its default, and 1,000 under `recorded`; the operator's row clamp declines the default's rows as it declines the metadata mode's;
+- `fdw-parallel-check.py`: a table `ANALYZE` never touched plans a `Gather` under the default, and planning costs exactly the configuration and the load-table (the statement loads the library first: on the stock package a backend has not loaded it before its first statement, Limitation);
+- `agg-pullup-check.py`: the rewrite applies under the default — no `SubPlan` — and its rows are the `recorded` source's.
+
 ## Next
 
 The projected-range qualification runs with `lakehouse.stats_source=recorded` and records the memo capacity. When costing a whole statement under `dynamic`, add planning requests according to the pointer check and memo outcome, then account for the physical scan. [Projected-range qualification](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)
 
-The default stays `recorded`. Making it `dynamic` is its own slice: every fixture that plans an unanalyzed table at the core's default estimates, or asserts that planning makes no request, is re-pinned there, so that behavior change is reviewed on its own.
+The qualification rig is re-baselined under the new default and against `recorded`. A guard against nested loops over rescanned foreign scans is proposed separately, default off.
 
 [Provider](../../../src/backend/access/lakehouse/fdw_stats.c) · [Core export](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs) · [Fixture](../../../src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py)

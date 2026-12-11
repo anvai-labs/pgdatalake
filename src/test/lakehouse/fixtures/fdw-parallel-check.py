@@ -30,7 +30,12 @@ from threading import Thread
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
-from publication_fixture import PSQL, sql  # noqa: E402
+# The pins below are about the scan's own requests — what the leader plans,
+# what the workers read — so they run on the recorded source: by default a
+# plan reads the snapshot's manifest metrics (module 06d) and would add two
+# catalog requests and, on a backend's first look, a walk to a statement.
+# The default source itself is pinned once, through `sql_default`.
+from publication_fixture import PSQL, sql as sql_default, sql_recorded as sql  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 
@@ -159,6 +164,24 @@ def exercise(db, directory):
                 OPTIONS (table '{db}.events');
             ANALYZE events;
         """)
+        # The default source (module 06d) sizes a table ANALYZE never touched
+        # from its metadata: the plan has a Gather, and planning cost two
+        # catalog requests — the configuration and the load-table — and no scan.
+        # The planner hooks exist in a backend only once the library is loaded
+        # (module 06d, Limitation), and a stock backend has not loaded it
+        # before its first statement: the statement loads it first.
+        stock = sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'").endswith("-fdw")
+        library = "anvai_lake_fdw" if stock else "lakehouse"
+        sql(db, f"CREATE FOREIGN TABLE events_raw (score bigint, label text) SERVER catalog "
+                f"OPTIONS (table '{db}.events')")
+        n_before = len(calls)
+        raw_plan = sql_default(db, f"LOAD '{library}'; " + PARALLEL
+                               + "EXPLAIN (COSTS OFF) SELECT sum(score) FROM events_raw")
+        assert "Gather" in raw_plan and "Foreign Scan on events_raw" in raw_plan, raw_plan
+        assert [p for (m, p) in calls[n_before:] if m == "GET" and p in catalog_gets] == catalog_gets, (
+            "planning's catalog requests under the default source", calls[n_before:])
+        sql(db, "DROP FOREIGN TABLE events_raw")
+
         # Serial reference.
         serial = sql(db, "SET max_parallel_workers_per_gather = 0; "
                          "SELECT count(*), sum(score), count(DISTINCT label) FROM events")

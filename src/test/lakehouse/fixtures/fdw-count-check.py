@@ -18,7 +18,12 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
-from publication_fixture import sql
+# COUNT, the cuts and a scan's captured pin are this fixture's subject, and
+# its ledgers are the scan's: by default a plan reads the snapshot's manifest
+# metrics (module 06d) and would add requests of its own, so every statement
+# here runs on the recorded source — except the mixed-format check, which
+# sets both sources itself.
+from publication_fixture import sql_recorded as sql
 
 
 def trino_command(statement, *options):

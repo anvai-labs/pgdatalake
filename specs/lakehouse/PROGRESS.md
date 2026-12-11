@@ -5,8 +5,9 @@
 The dynamic planner statistics provider landed (module 06d). Under
 `lakehouse.stats_source = dynamic` a lakehouse foreign table's statistics
 are read from the snapshot's manifest metrics while planning and fall back
-to recorded statistics for what they cannot supply; the default stays
-`recorded`. In its fixture a twenty-file table never analyzed estimates one
+to recorded statistics for what they cannot supply; `dynamic` is the
+default since the per-backend memo landed, and `recorded` remains the
+source for planning that must make no request. In its fixture a twenty-file table never analyzed estimates one
 day of twenty at 5,000 rows against the 1,000-row default, its nulls at a
 tenth, a dense integer value at a hundredth, and its semi, anti and inner
 joins estimated at 100,000, 1 and 100,000 rows against 500 on the default

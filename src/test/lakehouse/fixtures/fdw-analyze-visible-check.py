@@ -15,7 +15,7 @@ from threading import Event
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from publication_fixture import sql
+from publication_fixture import sql, sql_recorded
 
 trino = importlib.import_module("bound-publication-restart").trino
 provider = importlib.import_module("scoped-read-check")
@@ -97,6 +97,12 @@ def check_whole(db):
 
 
 def plan_offline(db, tables, offline, catalog_requests, object_requests):
+    # This function's ledgers are the reader's, and a plan with the origin
+    # offline must make no request: the planner runs on the recorded source
+    # here. By default (module 06d) it would read the snapshot's manifest
+    # metrics, attempting the offline origin and planning on the recorded
+    # estimates anyway; the dynamic fixture pins that conduct.
+    sql = sql_recorded
     # Price equal cardinalities separately from the work a real scan does.
     for name in ("complete", "fragmented"):
         prior_catalog, prior_object = len(catalog_requests), len(object_requests)
