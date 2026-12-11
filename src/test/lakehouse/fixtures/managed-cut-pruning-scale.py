@@ -7,7 +7,8 @@ Pass --source-pin to replay the original input while that snapshot is retained.
 """
 import argparse
 from collections import Counter
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from importlib import import_module
 from itertools import permutations
@@ -140,9 +141,11 @@ def scan_event(admin, before, role, arm, requests, io):
     assert not any(ops["list"].values()) and not any(ops["other"].values())
     coverage = event["coverage"]
     assert coverage["fdw_scans"] == int(arm == "fdw_on")
-    # Row-group coverage is instrumented for FDW scans only.
+    # Top-level row-group fields are the historical FDW plan-node totals.
     groups = ({"row_groups_examined": coverage["row_groups_examined"],
                "row_groups_pruned": coverage["row_groups_pruned"]} if arm == "fdw_on" else {})
+    if "managed_published" in coverage:
+        groups["managed_published"] = coverage["managed_published"]
     return {**groups, "server_ms": server_ms,
             "executor_active_ms": event["executor"]["active_ns"] / 1e6,
             "storage_attempts": storage["attempts"], "whole_gets": ops["whole_get"]["http_2xx"],
@@ -176,8 +179,7 @@ def io_totals(requests):
             "response_bytes": sum(r[6] for r in requests)}
 
 
-def kernel_forecasts(driver, db, role, admin, md, pin, schema, spec, reader_profile,
-                     ordered, per_file, fixed, observed, targets):
+def file_pass_scope(db, role, admin, md, pin, geometry, reader_profile):
     def digest(value):
         return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -191,9 +193,14 @@ def kernel_forecasts(driver, db, role, admin, md, pin, schema, spec, reader_prof
                        AND g.reader_role=%s::regrole AND NOT g.revoked AND g.expires_at>now()""",
                   (md["table-uuid"], pin, role))
     admission, = admin.fetchall()
-    scope = {"table_uuid": md["table-uuid"], "snapshot_id": str(pin), "visibility": digest([db, admission]),
-             "geometry": digest([ordered, schema, spec, COLUMNS, "identity-band-only"]),
-             "reader_profile": digest(reader_profile)}
+    return {"table_uuid": md["table-uuid"], "snapshot_id": str(pin), "visibility": digest([db, admission]),
+             "geometry": digest(geometry), "reader_profile": digest(reader_profile)}
+
+
+def kernel_forecasts(driver, db, role, admin, md, pin, schema, spec, reader_profile,
+                     ordered, per_file, fixed, observed, targets):
+    scope = file_pass_scope(db, role, admin, md, pin, [ordered, schema, spec, COLUMNS, "identity-band-only"],
+                            reader_profile)
     targets["limit_one"] = {"selected": targets["one_band"]["selected"], "demand": "partial_or_unknown"}
     request = {"scope": scope, "shared": fixed, "files": [{k: per_file[p][k] for k in fixed} for p in ordered],
                "observed": observed, "targets": targets}
@@ -335,7 +342,26 @@ def analyze_control(db, role, maintenance, admin, requests, predicate, expected,
             "median_client_ms": {arm: median(r["client_ms"] for r in runs if r["arm"] == arm) for arm in arms}}
 
 
-def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
+@dataclass
+class ScaleFixture:
+    db: str
+    role: str
+    maintenance: str
+    admin: psycopg2.extensions.cursor
+    requests: list
+    storage: str
+    md: dict
+    pin: int
+    pinned: str
+    src: str
+    low: int
+    high: int
+    layout: dict
+    receipt: dict
+
+
+@contextmanager
+def prepared_scale(scale, rounds, source_pin, profile_slots=False, split_files=None, *, sorted_writer=None):
     namespace = SOURCES[scale]
     source = scoped.catalog_identity(namespace, "catalog_sales")[2]["metadata"]
     if source_pin is None:
@@ -359,10 +385,13 @@ def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
         stack.callback(sql, "postgres", "DROP DATABASE " + db)
         trino("CREATE SCHEMA iceberg." + db)
         stack.callback(trino, "DROP SCHEMA iceberg." + db)
+        sort = ", sorted_by=ARRAY['item']" if sorted_writer else ""
         trino(f"CREATE TABLE {table} ({COLUMNS}) WITH "
-              "(format='PARQUET', format_version=3, partitioning=ARRAY['grp'])")
+              f"(format='PARQUET', format_version=3, partitioning=ARRAY['grp']{sort})")
         stack.callback(trino, "DROP TABLE " + table)
-        if split_files:
+        if sorted_writer:
+            sorted_writer(table, src)
+        elif split_files:
             # Two independent appends spread each identity band across files.
             for parity in (0, 1):
                 trino(f"INSERT INTO {table} SELECT {PROJECTION} FROM {src} "
@@ -375,7 +404,6 @@ def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
         pinned = f"{table} FOR VERSION AS OF {pin}"
         n, low, high = map(int, trino(f"SELECT count(*), min(grp) FILTER (WHERE grp>=0), max(grp) FROM {pinned}").split())
         assert n == source_rows and low < high and md["format-version"] == 3
-        middle = (low + high) // 2
         catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
         port, requests = stack.enter_context(fdw.observe_object_store(tcp_nodelay=True))
         storage = f"http://127.0.0.1:{port}"
@@ -434,16 +462,25 @@ def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
                    "postgres": sql(db, "SHOW server_version"),
                    "extension": sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'"),
                    "trino": trino("SELECT version()"), "shapes": {}}
+        yield ScaleFixture(db, role, maintenance, admin, requests, storage, md, pin, pinned, src,
+                           low, high, layout, receipt)
+
+
+def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
+    with prepared_scale(scale, rounds, source_pin, profile_slots, split_files) as f:
+        receipt = f.receipt
+        middle = (f.low + f.high) // 2
+        all_files = set.union(*f.layout.values())
         for name, lo, hi in (("one_band", middle, middle), ("five_bands", middle-2, middle+2),
-                             ("all_bands", min(layout), max(layout))):
+                             ("all_bands", min(f.layout), max(f.layout))):
             if (profile_slots or split_files) and name != "all_bands":
                 continue
             predicate = f"grp = {lo}" if lo == hi else f"grp BETWEEN {lo} AND {hi}"
-            expected = reference(f"(SELECT {PROJECTION} FROM {src}) AS projected", predicate)
-            assert expected == reference(pinned, predicate)
-            selected = set.union(*(files for key, files in layout.items() if lo <= key <= hi))
+            expected = reference(f"(SELECT {PROJECTION} FROM {f.src}) AS projected", predicate)
+            assert expected == reference(f.pinned, predicate)
+            selected = set.union(*(files for key, files in f.layout.items() if lo <= key <= hi))
             if name == "all_bands":
-                assert selected == all_files and sum(row[2] for row in expected) == n
+                assert selected == all_files and sum(row[2] for row in expected) == receipt["source_rows"]
             else:
                 assert 0 < len(selected) < len(all_files)
             info = {"predicate": predicate, "selected_rows": sum(row[2] for row in expected),
@@ -452,32 +489,33 @@ def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
                     "plans": {}, "samples": []}
             receipt["shapes"][name] = info
             if split_files:
-                assert all(len(layout[k]) >= 2 for k in range(middle-2, middle+3))
-                info["samples"].append(sample(db, role, "managed_on", predicate, expected, requests,
-                                              all_files, admin))
+                assert all(len(f.layout[k]) >= 2 for k in range(middle-2, middle+3))
+                info["samples"].append(sample(f.db, f.role, "managed_on", predicate, expected, f.requests,
+                                              all_files, f.admin))
                 receipt["coverage_cost_control"] = coverage_cost_control(
-                    db, role, admin, requests, md, pin, pinned, src, low, high, storage, driver=split_files,
-                    reader_profile=[module_sha, policy, receipt["effective_scan_settings"], "signed-loopback-s3"])
+                    f.db, f.role, f.admin, f.requests, f.md, f.pin, f.pinned, f.src, f.low, f.high, f.storage, driver=split_files,
+                    reader_profile=[receipt["local_client_install_module_sha256"], receipt["reader_settings"],
+                                    receipt["effective_scan_settings"], "signed-loopback-s3"])
                 continue
             for arm in (("managed_on", "fdw_on") if profile_slots else ARMS):
-                info["plans"][arm] = sample(db, role, arm, predicate, expected, requests,
-                                             all_files if arm == "managed_off" else selected, admin, explain=True,
+                info["plans"][arm] = sample(f.db, f.role, arm, predicate, expected, f.requests,
+                                             all_files if arm == "managed_off" else selected, f.admin, explain=True,
                                              profile=False if profile_slots else None)
             if profile_slots:
-                info["samples"], info["medians"] = slot_control(db, role, predicate, expected, requests,
-                                                               all_files, admin, rounds)
+                info["samples"], info["medians"] = slot_control(f.db, f.role, predicate, expected, f.requests,
+                                                               all_files, f.admin, rounds)
                 receipt["coverage_cost_control"] = coverage_cost_control(
-                    db, role, admin, requests, md, pin, pinned, src, low, high, storage)
+                    f.db, f.role, f.admin, f.requests, f.md, f.pin, f.pinned, f.src, f.low, f.high, f.storage)
                 receipt["analyze_control"] = analyze_control(
-                    db, role, maintenance, admin, requests, predicate, expected, all_files,
+                    f.db, f.role, f.maintenance, f.admin, f.requests, predicate, expected, all_files,
                     info["samples"][0]["request_sha256"], rounds)
                 continue
             for i, order in enumerate(permutations(ARMS)):
                 if i >= rounds:
                     break
                 for arm in order:
-                    run = sample(db, role, arm, predicate, expected, requests,
-                                 all_files if arm == "managed_off" else selected, admin)
+                    run = sample(f.db, f.role, arm, predicate, expected, f.requests,
+                                 all_files if arm == "managed_off" else selected, f.admin)
                     info["samples"].append({"round": i + 1, "arm": arm, **run})
                 print(f"{scale} {name} completed round {i + 1}", flush=True)
             info["medians"] = {arm: {key: median(s[key] for s in info["samples"] if s["arm"] == arm)

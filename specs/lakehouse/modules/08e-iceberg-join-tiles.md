@@ -126,7 +126,7 @@ file ordinals after pruning. Account for one shared metadata traversal per
 physical scan. LIMIT, repeated demand, a different metadata traversal, or a
 changed within-file predicate needs its own evidence. The next planner gate
 is to bind these facts locally before comparing native paths.
-[Kernel forecast and measured refusal](08f-shadow-estimates.md#whole-file-forecast-and-partial-demand)
+[Whole-file forecast](08f-shadow-estimates.md#whole-file-forecast-and-partial-demand) · [Manifest and row-group qualification](08f-shadow-estimates.md#manifest-traversal-and-within-file-coverage)
 
 ## Pricing and EXPLAIN
 

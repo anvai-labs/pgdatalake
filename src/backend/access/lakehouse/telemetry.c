@@ -189,6 +189,27 @@ has_reader_relation(PlannedStmt *pstmt, int *managed_relations)
 	return reader || *managed_relations > 0;
 }
 
+/* Backend-local decisions at successful managed published-file opens. */
+typedef struct ManagedGroupCoverage
+{
+	uint64		file_opens;
+	uint64		groups;
+	uint64		pruned;
+} ManagedGroupCoverage;
+
+static ManagedGroupCoverage managed_lifetime;
+static unsigned int managed_capture_depth;
+
+void
+lakehouse_telemetry_managed_file_open(RowsHandle *rows)
+{
+	if (managed_capture_depth == 0)
+		return;
+	managed_lifetime.file_opens++;
+	managed_lifetime.groups += pg_datalake_rows_row_groups_total(rows);
+	managed_lifetime.pruned += pg_datalake_rows_row_groups_pruned(rows);
+}
+
 /*
  * Counters cover active executor calls in this backend, including nested work.
  * A suspended portal cannot charge an intervening statement to this record.
@@ -205,6 +226,7 @@ typedef struct ReaderExecution
 	bool		storage_intervals_complete;
 	S3RequestMetrics *storage;
 	int64		active_ns;
+	ManagedGroupCoverage managed;
 } ReaderExecution;
 
 /*
@@ -245,6 +267,8 @@ typedef struct ReaderInterval
 	PgDatalakeOriginStats io;
 	instr_time	start;
 	bool		storage_active;
+	bool		managed_active;
+	ManagedGroupCoverage managed;
 } ReaderInterval;
 
 static void
@@ -253,11 +277,27 @@ begin_interval(ReaderInterval *sample, bool capture_storage)
 	sample->storage_active = capture_storage && pg_datalake_core_s3_capture_begin();
 	pg_datalake_core_origin_lifetime(&sample->io);
 	INSTR_TIME_SET_CURRENT(sample->start);
+	sample->managed = managed_lifetime;
+	sample->managed_active = true;
+	managed_capture_depth++;
+}
+
+/* An uncaptured nested executor can also run the error cleanup. */
+static void
+end_managed_capture(ReaderInterval *sample)
+{
+	if (sample->managed_active)
+	{
+		Assert(managed_capture_depth > 0);
+		managed_capture_depth--;
+		sample->managed_active = false;
+	}
 }
 
 static void
-discard_interval(const ReaderInterval *sample)
+discard_interval(ReaderInterval *sample)
 {
+	end_managed_capture(sample);
 	if (sample->storage_active)
 		pg_datalake_core_s3_capture_end(NULL);
 }
@@ -279,6 +319,10 @@ end_interval(ReaderExecution *execution, ReaderInterval *sample)
 	PgDatalakeOriginStats now;
 	instr_time	elapsed;
 
+	end_managed_capture(sample);
+	execution->managed.file_opens += managed_lifetime.file_opens - sample->managed.file_opens;
+	execution->managed.groups += managed_lifetime.groups - sample->managed.groups;
+	execution->managed.pruned += managed_lifetime.pruned - sample->managed.pruned;
 	INSTR_TIME_SET_CURRENT(elapsed);
 	INSTR_TIME_SUBTRACT(elapsed, sample->start);
 	execution->active_ns += INSTR_TIME_GET_NANOSEC(elapsed);
@@ -609,17 +653,23 @@ reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool par
 		psprintf(",\"plan_rows\":[%s],\"plan_rows_truncated\":%s", g->plan_rows.data,
 				 g->plan_rows_truncated ? "true" : "false") : "";
 
+	char	   *managed = execution->managed_relations || execution->managed.file_opens ?
+		psprintf(",\"managed_published\":{\"scope\":\"backend_executor_calls\",\"source\":\"tableam_getnextslot\",\"parallel_workers_included\":false,"
+				 "\"file_opens\":" UINT64_FORMAT ",\"row_groups_examined\":" UINT64_FORMAT
+				 ",\"row_groups_pruned\":" UINT64_FORMAT "}",
+				 execution->managed.file_opens, execution->managed.groups, execution->managed.pruned) : "";
+
 	return psprintf("{\"v\":1,\"executor\":{\"active_ns\":" INT64_FORMAT "},"
 					"\"origin\":{\"scope\":\"backend_executor_calls\",\"head\":" UINT64_FORMAT
 					",\"whole_get\":" UINT64_FORMAT ",\"range_get\":" UINT64_FORMAT ",\"stream_get\":" UINT64_FORMAT
 					",\"whole_bytes\":" UINT64_FORMAT ",\"range_bytes\":" UINT64_FORMAT ",\"stream_bytes\":" UINT64_FORMAT "},"
 					"\"shape\":{\"hash_joins\":%d,\"merge_joins\":%d,\"nested_loops\":%d,\"semi_joins\":%d,\"anti_joins\":%d,\"subplans\":%d,\"aggregates\":%d,\"limits\":%d},"
-					"\"coverage\":{\"parallel_plan\":%s,\"managed_relations\":%d,\"fdw_scans\":%d,\"row_groups_examined\":" UINT64_FORMAT ",\"row_groups_pruned\":" UINT64_FORMAT "},"
+					"\"coverage\":{\"parallel_plan\":%s,\"managed_relations\":%d,\"fdw_scans\":%d,\"row_groups_examined\":" UINT64_FORMAT ",\"row_groups_pruned\":" UINT64_FORMAT "%s},"
 					"\"scans_truncated\":%s,\"scans\":[%s]%s%s}",
 					execution->active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
 					io->whole_bytes, io->range_bytes, io->stream_bytes,
 					g->hash_joins, g->merge_joins, g->nested_loops, g->semi_joins, g->anti_joins, g->subplans, g->aggregates, g->limits,
-					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, g->our_scans > 32 ? "true" : "false",
+					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, managed, g->our_scans > 32 ? "true" : "false",
 					g->scans.data, plan_rows, storage_event(execution));
 }
 
