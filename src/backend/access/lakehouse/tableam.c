@@ -2148,6 +2148,7 @@ typedef struct LakehouseTableScanDescData
 	bool		batch_valid;
 	uint64		batch_cursor;
 	LakehouseBatchMap *maps;	/* per visible attribute */
+	LakehouseSlotProfile slot_profile;
 
 	/*
 	 * staged-delta read side (P3 core, D1-rev): committed unpublished
@@ -2911,6 +2912,7 @@ lakehouse_scan_end(TableScanDesc bscan)
 {
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
 
+	lakehouse_slot_profile_flush(&scan->slot_profile);
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(scan), &scan->cleanup);
 	lakehouse_scan_release(scan);
 	if (scan->rs_base.rs_flags & SO_TEMP_SNAPSHOT)
@@ -2985,6 +2987,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	Relation	rel = scan->rs_base.rs_rd;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	int			i;
+	instr_time	slot_start;
 
 	/* ScanDirection ignored: files iterate in stored order only */
 
@@ -3058,6 +3061,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					scan->staged_pos++;
 					ExecClearTuple(slot);
 					lakehouse_overlay_tid(scan, slot);
+					slot_start = lakehouse_slot_profile_start();
 					for (k = 0; k < tupdesc->natts; k++)
 					{
 						/*
@@ -3075,6 +3079,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 						slot->tts_isnull[k] = nulls[k];
 					}
 					lakehouse_store_slot(slot, rel);
+					lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 					return true;
 				}
 
@@ -3101,6 +3106,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 
 							ExecClearTuple(slot);
 							lakehouse_overlay_tid(scan, slot);
+							slot_start = lakehouse_slot_profile_start();
 							for (k2 = 0; k2 < tupdesc->natts; k2++)
 							{
 								int			pcol = scan->slot_index[k2];
@@ -3129,6 +3135,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 								slot->tts_isnull[k2] = false;
 							}
 							lakehouse_store_slot(slot, rel);
+							lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 							return true;
 						}
 						scan->delta_pos++;
@@ -3249,6 +3256,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				 * snapshot's file + row position
 				 */
 				lakehouse_encode_tid(&slot->tts_tid, scan->current_task, r);
+				slot_start = lakehouse_slot_profile_start();
 				for (i = 0; i < tupdesc->natts; i++)
 				{
 					int			pcol = scan->slot_index[i];
@@ -3291,6 +3299,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					slot->tts_isnull[i] = false;
 				}
 				lakehouse_store_slot(slot, rel);
+				lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 				scan->batch_cursor++;
 				scan->row_in_task = r;
 				return true;

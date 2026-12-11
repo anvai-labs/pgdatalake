@@ -181,13 +181,8 @@ latencies. Cost a candidate using its expected surviving files and bytes.
 A fixed percentage discount for every integer predicate would credit the
 all-band plan with savings the object store never delivered.
 
-**Next measurement.** On the SF10 all-band control, the pruned managed path
-took 7.452 s and the FDW took 4.143 s at identical object coverage. Compare
-admission, range delivery, decoding and PostgreSQL slot production on that
-geometry before changing batch sizes or planner CPU costs. These timings
-include waits. The current samples do not apportion that difference among
-those operations. Visible local segments require the separate membership
-and rescan controls in the [managed visibility contract](03-managed-visibility.md#v3-evolved-partition-cut).
+The SF10 all-band gap led to a fixed-coverage profile with full PostgreSQL
+plans and an ANALYZE control. [Results and reproduction](#managed-slot-profile-at-fixed-object-coverage)
 
 On the disposable smoke rig, with the fork's binaries on `PATH` and `PGHOST`,
 `PGPORT` and `PGUSER` set, these commands replay the recorded source pins.
@@ -196,6 +191,64 @@ On the disposable smoke rig, with the fork's binaries on `PATH` and `PGHOST`,
 python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf1 --source-pin 6059338192992041751 --output /tmp/cut-sf1.json
 python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf10 --source-pin 1016580327535227548 --output /tmp/cut-sf10.json
 ```
+
+## Managed slot profile at fixed object coverage
+
+The fixed-coverage control compares the managed Custom Scan and FDW on the
+same authorized v3 pin. Each reads every projected row, applies the same SQL
+filter and produces the same ordered groups as the pinned Trino source.
+Eight balanced rounds per scale exercise both readers, each with
+`lakehouse.read_profile` on and off. All four conditions must have identical
+multisets of successful signed request methods, object paths, ranges, HTTP
+statuses and body lengths. The time columns use medians from fresh, serial
+backends with JIT off. The profiling switch also enables native phases, so
+its total overhead includes more than the slot timer.
+
+The managed Custom Scan in these plans stores virtual slots. The FDW forms
+heap tuples. The measured interval covers PostgreSQL Datum conversion and
+slot storage. Native batch timing includes waits. The managed exact-cut
+path has no outer `scan_open_ns` timer, although its catalog and manifest
+phases can report work. [Timing contract](../21-cache-performance-plan.md)
+
+The unprofiled client medians below use eight executions per cell. The
+slot column is the median measured with profiling enabled before ANALYZE.
+Only the managed relation received new statistics. The unchanged FDW ran
+alongside it in alternating order after maintenance.
+
+| Scale | Reader | Client s before ANALYZE | Client s after ANALYZE | Slot fill ms before ANALYZE |
+|---|---|---:|---:|---:|
+| SF1 | Managed | 0.951 | 0.587 | 26.6 |
+| SF1 | FDW | 0.697 | 0.701 | 99.8 |
+| SF10 | Managed | 7.235 | 3.172 | 263.1 |
+| SF10 | FDW | 4.106 | 4.293 | 980.8 |
+
+With 4 MiB of work memory, the initial managed plan sorted its entire input
+on disk before grouping. After ANALYZE, PostgreSQL chose a hash aggregate and
+sorted the 374 result groups in memory. The FDW used that strategy in both
+phases. Every all-band SELECT in the timing matrix at a given scale had the same signed object-request
+fingerprint and ordered result. The before/after comparison includes any cache
+or host drift during maintenance.
+
+| Scale | Managed scan estimate before → after | Actual rows | External sort before (KiB) | Reduction in managed client time |
+|---|---:|---:|---:|---:|
+| SF1 | 5 → 1,441,548 | 1,441,548 | 47,976 | 38.3% |
+| SF10 | 5 → 14,401,261 | 14,401,261 | 478,624 | 56.2% |
+
+ANALYZE corrected the input row estimate. The resulting plans still estimated
+144,155 groups at SF1 and 1,440,126 at SF10 for the grouping expression.
+Both executions produced 374 groups.
+
+The statistics refresh itself read all 22 Parquet files at each scale. SF1 took 0.555 s, 247 GETs and 3,686,908 response bytes. SF10 took 2.316 s, 349 GETs and 37,443,597 response bytes.
+Account for that work when deciding how often to refresh a changing cut.
+The scan timer and full plans support improving the planner's available row
+and group statistics before changing slot conversion for this geometry.
+[SF1 plans, counters and samples](fixtures/managed-slot-profile-sf1.json) · [SF10 plans, counters and samples](fixtures/managed-slot-profile-sf10.json)
+
+To repeat the full plans, request controls and statistics intervention, pass
+`--profile-slots` with either retained source pin shown above. The fixture
+grants a separate, non-login maintenance owner read access to its disposable
+managed table. The credential server remains operator-owned. The original
+query reader runs all timed SELECTs. [Fixture](../../../src/test/lakehouse/fixtures/managed-cut-pruning-scale.py)
 
 ## Iceberg row-file interoperability
 

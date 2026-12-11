@@ -29,7 +29,6 @@
 #include "optimizer/restrictinfo.h"
 #include "optimizer/tlist.h"
 #include "parser/parse_collate.h"
-#include "portability/instr_time.h"
 #include "storage/proc.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
@@ -630,11 +629,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 			{
 				uint32		r = state->batch.live_idx[state->batch_cursor];
 				HeapTuple	tuple;
-				bool		profile_slots = lakehouse_read_profile_enabled;
-				instr_time	slot_start;
-
-				if (profile_slots)
-					INSTR_TIME_SET_CURRENT(slot_start);
+				instr_time	slot_start = lakehouse_slot_profile_start();
 
 				for (int i = 0; i < tupdesc->natts; i++)
 				{
@@ -697,15 +692,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 				state->batch_cursor++;
 				tuple = heap_form_tuple(tupdesc, state->row_values, state->row_nulls);
 				ExecStoreHeapTuple(tuple, slot, false);
-				if (profile_slots)
-				{
-					instr_time	slot_elapsed;
-
-					INSTR_TIME_SET_CURRENT(slot_elapsed);
-					INSTR_TIME_SUBTRACT(slot_elapsed, slot_start);
-					state->profile_slot_ns += (uint64) INSTR_TIME_GET_NANOSEC(slot_elapsed);
-					state->profile_slot_rows++;
-				}
+				lakehouse_slot_profile_record(&state->slot_profile, slot_start);
 				return slot;
 			}
 		}
@@ -1032,8 +1019,7 @@ lakehouse_EndForeignScan(ForeignScanState *node)
 		return;
 
 #ifndef LAKEHOUSE_STOCK_FDW
-	if (state->profile_slot_rows != 0)
-		pg_datalake_core_read_profile_slots(state->profile_slot_ns, state->profile_slot_rows);
+	lakehouse_slot_profile_flush(&state->slot_profile);
 
 	/*
 	 * spec 19 §4b (L0 physical stats): record the completed scan BEFORE the
