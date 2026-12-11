@@ -409,4 +409,6 @@ exchanged, set the ports for those builds, and write a separate output.
 
 For workload coverage, the ranked-query screen records which managed scan
 nodes the planner selected and which source formats the executor can admit.
-[Ranked workload coverage](08c-tpcds-hotspots.md#ranked-workload-coverage-of-managed-projection)
+The stable v2 follow-up compares actual bytes and requests with the same
+file and row-group coverage on an original repeated fact scan.
+[Ranked workload coverage](08c-tpcds-hotspots.md#ranked-workload-coverage-of-managed-projection) · [q31 runtime qualification](08c-tpcds-hotspots.md#original-q31-on-stable-v2-managed-cuts)
