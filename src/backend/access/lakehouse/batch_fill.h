@@ -15,11 +15,54 @@
 #define LAKEHOUSE_BATCH_FILL_H
 
 #include "postgres.h"
+#include "portability/instr_time.h"
 
 #include "utils/rel.h"			/* Form_pg_attribute */
 #include "fmgr.h"				/* FmgrInfo */
 
 #include "pg_datalake_core.h"
+
+/* Backend-local time spent filling successful scan slots, flushed at scan end. */
+extern bool lakehouse_read_profile_enabled;
+
+typedef struct LakehouseSlotProfile
+{
+	uint64		ns;
+	uint64		rows;
+} LakehouseSlotProfile;
+
+static inline instr_time
+lakehouse_slot_profile_start(void)
+{
+	instr_time	start;
+
+	if (lakehouse_read_profile_enabled)
+		INSTR_TIME_SET_CURRENT(start);
+	else
+		INSTR_TIME_SET_ZERO(start);
+	return start;
+}
+
+static inline void
+lakehouse_slot_profile_record(LakehouseSlotProfile *profile, instr_time start)
+{
+	if (!INSTR_TIME_IS_ZERO(start))
+	{
+		instr_time	elapsed;
+
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, start);
+		profile->ns += (uint64) INSTR_TIME_GET_NANOSEC(elapsed);
+		profile->rows++;
+	}
+}
+
+static inline void
+lakehouse_slot_profile_flush(const LakehouseSlotProfile *profile)
+{
+	if (profile->rows != 0)
+		pg_datalake_core_read_profile_slots(profile->ns, profile->rows);
+}
 
 /* fast-path targets chosen per (kind, atttypid, typmod) */
 typedef enum LakehouseFastTarget

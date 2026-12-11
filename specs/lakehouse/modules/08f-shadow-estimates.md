@@ -58,3 +58,46 @@ Estimating using supplied keys and plain EXPLAIN recorded zero backend origin op
 The chronological I/O replay used the earlier SF1 completions to estimate the later matched q18 and q28 hash controls. Estimates equaled 1,619 and 1,663 logical reads, respectively, and matched body bytes. For SF10 q28, the earlier hash control predicted 15,602 reads and 405,975,384 bytes for the later mixed plan **conditional on the same full-pass coverage**. All three comparisons had one contributing sample. They test repeatability under the supplied scope. The SQL function made no prediction of join order, runtime, or whether a future plan would in fact consume that scope. [All estimates, declines, pins and acquisition costs](fixtures/shadow-integer-join.json) · [Original plan and execution receipt](https://github.com/anvai-labs/pgdatalake/blob/10ffdb9f7ef348fe954d7f05293ec12e1da4a8d5/specs/lakehouse/modules/fixtures/tpcds-join-cardinality/scale-plan-replay.zip)
 
 Before automatic plan selection, test file-stratified samples on the four declining edges, qualify sparse and duplicate-heavy domains on unseen layouts, and carry a locally verified field-ID/pin/visibility binding into planning. For I/O, predict actual demand and coverage before execution and validate against per-scan outcomes, including early stop and changed parameters. Then compare native cardinality-only, scan-cost-only and combined paths on the frozen cohorts. [Tiled join design and promotion gates](https://github.com/anvai-labs/pgdatalake/blob/10ffdb9f7ef348fe954d7f05293ec12e1da4a8d5/specs/lakehouse/modules/08e-iceberg-join-tiles.md)
+
+## Forecasting a subset of files from one complete pass
+
+The managed-cut qualification tests a narrower question. Given a complete pass
+at a pinned snapshot, can we predict the physical cost of two unseen filters?
+In this fixture each file has one integer identity partition value, all reads use
+the same projection, and the query consumes every surviving row. The fixture
+records GETs, HEADs and response bytes by file and separates shared metadata
+requests. Before either filtered run, it selects the surviving files from the
+Avro manifests and adds their recorded operations and bytes to the shared cost.
+Compressed file size is recorded independently of bytes actually transferred.
+The ordered results must match both the original pinned input and the v3 copy.
+[Fixture and measurement method](02f-file-reader-dispatch.md#managed-slot-profile-at-fixed-object-coverage)
+
+Both held-out filters matched in requests and bytes. All held-out runs issued
+zero HEADs. These are signed object-store observations for the fixed read
+policy, including shared metadata, with catalog REST traffic outside the meter.
+
+| Scale | Files selected out of 22 | Selected file bytes | GETs forecast / observed | Response bytes forecast / observed |
+|---|---:|---:|---:|---:|
+| SF1 | 1 | 181,398 | 17 / 17 | 196,965 / 196,965 |
+| SF1 | 5 | 857,252 | 58 / 58 | 872,843 / 872,843 |
+| SF10 | 1 | 1,853,919 | 19 / 19 | 1,869,979 / 1,869,979 |
+| SF10 | 5 | 8,761,525 | 83 / 83 | 8,779,089 / 8,779,089 |
+
+Acquiring the manifests separately with the fixture helper cost 90 GETs and
+2 HEADs per scale. Response bytes were 14,426 at SF1 and 14,520 at SF10.
+The acquisition traffic is recorded separately from the filtered queries.
+[SF1 plans, counters and samples](fixtures/managed-slot-profile-sf1.json) · [SF10 plans, counters and samples](fixtures/managed-slot-profile-sf10.json)
+
+This experiment uses a disposable, single-spec, delete-free table. A serving
+implementation needs an authorized local summary bound to the table UUID,
+snapshot and visibility cut, schema and partition field IDs, projection and
+reader policy. It must distinguish full consumption from LIMIT, early stop
+and repeated scans. Reuse manifest work already required by a scan or refresh
+the summary separately and account for its cost. With missing or stale
+evidence, keep the ordinary native path. PostgreSQL can estimate relational
+rows and groups from ANALYZE independently of this physical I/O estimate.
+The portable reader can present expected operations and bytes to any host,
+which can then price them for its deployment. This qualification exercises
+the forecast outside the serving planner. The current managed CustomPath still
+applies its 0.9 factor to PostgreSQL page and tuple costs.
+[Managed path costing](../../../src/backend/access/lakehouse/managed_scan.c) · [Statistics sources](06d-planner-statistics-sources.md) · [Reader and host dependencies](02f-file-reader-dispatch.md#delivery-dependencies)

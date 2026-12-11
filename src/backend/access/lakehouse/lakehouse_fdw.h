@@ -62,8 +62,7 @@ typedef struct LakehouseExecState
 	ScanSession *session;
 	RowsHandle *rows;
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
-	uint64		profile_slot_ns;
-	uint64		profile_slot_rows;
+	LakehouseSlotProfile slot_profile;
 	uint64		observed_build_keys;
 	bool		build_completed;
 	bool		bound_before_probe;
@@ -149,7 +148,6 @@ extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions
 extern bool lakehouse_cache_enabled;
 extern bool lakehouse_join_key_pruning;
 extern bool lakehouse_read_coalescing;
-extern bool lakehouse_read_profile_enabled;
 extern int	lakehouse_read_window_growth;
 extern bool lakehouse_parallel_small_ranges;
 extern int	lakehouse_range_prefetch_concurrency;

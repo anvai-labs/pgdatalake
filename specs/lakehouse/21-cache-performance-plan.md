@@ -295,8 +295,21 @@ each other and avoid summing them as elapsed time. Whole, range and bounded
 reads separate the SDK wait through response headers from consuming the
 body. SDK signing, connection setup, retries and scheduler time still contribute
 to the header phase. Report exact HTTP attempts and retry timing through an
-independent recorder. FDW slot timing covers successful row materialization
-and transfers its accumulated count and duration at normal scan end.
+independent recorder.
+
+The FDW and managed TableAM share the slot timer. It starts immediately before
+filling PostgreSQL Datums and stops after the completed slot is stored. Managed
+sequential and custom scans include published rows, committed deltas and the
+transaction's own staged rows. File opening, native batch decoding, visibility
+checks, managed tuple-ID setup and subsequent SQL filtering have separate
+boundaries. A completed slot can therefore count even if a SQL filter later
+discards it. A rescan counts work performed on each pass.
+
+Scan descriptors accumulate enabled rows and nanoseconds until normal scan end.
+Closing a partially fetched cursor publishes the slots it materialized. An open
+scan has pending counters, and an aborted scan can discard them. Workers keep
+their own totals. With profiling off, the slot path makes no clock calls.
+[Paired SF1 and SF10 control](modules/02f-file-reader-dispatch.md#managed-slot-profile-at-fixed-object-coverage)
 
 The native fixture compares exact rows and the full storage-operation vector
 with profiling off and on. It also checks that completed scan timing appears

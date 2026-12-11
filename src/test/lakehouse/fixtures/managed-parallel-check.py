@@ -336,6 +336,28 @@ def exercise(db, directory):
             SELECT lakehouse.attach_table('evst', '{db}.evst', 'catalog');
             INSERT INTO evst VALUES (1, 'a'), (2, 'b'), (3, 'c');
         """)
+        # A single backend owns these counters. Closing a partial base scan
+        # flushes just its emitted rows even if profiling was switched off.
+        counts = sql(db, SERIAL + """
+            BEGIN;
+            SET lakehouse.read_profile = on;
+            DECLARE partial NO SCROLL CURSOR FOR SELECT 1 FROM events;
+            FETCH 1 FROM partial;
+            SELECT slot_rows FROM lakehouse.read_profile(true);
+            SET lakehouse.read_profile = off;
+            CLOSE partial;
+            SELECT slot_rows, slot_fill_ns > 0 FROM lakehouse.read_profile(true);
+            SELECT sum(score) FROM evst;
+            SELECT slot_rows, slot_fill_ns FROM lakehouse.read_profile(true);
+            INSERT INTO evst VALUES (4, 'own');
+            SET lakehouse.read_profile = on;
+            SELECT sum(score) FROM evst;
+            SELECT slot_rows, slot_fill_ns > 0 FROM lakehouse.read_profile(true);
+            SELECT slot_rows FROM lakehouse.read_profile(false);
+            ROLLBACK;
+        """).splitlines()
+        assert counts == ["1", "0", "1|t", "6", "0|0", "10", "4|t", "0"], counts
+
         staged_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM evst")
         assert "Gather" not in staged_plan, staged_plan
         assert sql(db, PARALLEL + "SELECT count(*), sum(score) FROM evst") == "3|6"

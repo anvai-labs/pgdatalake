@@ -65,7 +65,7 @@ def scan_node(node, relation):
         yield from scan_node(child, relation)
 
 
-def sample(db, role, arm, predicate, expected, requests, expected_files, admin, explain=False):
+def sample(db, role, arm, predicate, expected, requests, expected_files, admin, explain=False, profile=None):
     relation = "published" if arm == "fdw_on" else "managed"
     statement = grouped(relation, predicate)
     admin.execute("SELECT count(*) FROM lakehouse.query_stats")
@@ -77,20 +77,38 @@ def sample(db, role, arm, predicate, expected, requests, expected_files, admin, 
         cur.execute("SET lakehouse.telemetry=on")
         cur.execute("SET lakehouse.telemetry_storage_attempts=on")
         cur.execute("SET lakehouse.rowgroup_pruning=" + ("off" if arm == "managed_off" else "on"))
+        if profile is not None:
+            cur.execute("SET lakehouse.read_profile=" + ("on" if profile else "off"))
         cur.execute("SET ROLE " + role)
         requests.clear()
         if explain:
-            cur.execute("EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, FORMAT JSON) " + statement)
-            node, = scan_node(cur.fetchone()[0][0]["Plan"], relation)
+            options = "BUFFERS, COSTS ON" if profile is not None else "COSTS OFF"
+            cur.execute(f"EXPLAIN (ANALYZE, TIMING OFF, {options}, FORMAT JSON) " + statement)
+            tree = cur.fetchone()[0][0]["Plan"]
+            node, = scan_node(tree, relation)
             plan = {k: v for k, v in node.items() if k in ("Node Type", "Custom Plan Provider", "Filter")
                     or k.startswith(("Lakehouse ", "Iceberg "))}
             if arm == "managed_on":
                 assert node["Lakehouse Cut Pruning Applied"] and "Filter" in node, node
-            return plan
+            return tree if profile is not None else plan
         start = perf_counter_ns()
         cur.execute(statement)
         rows = cur.fetchall()
         elapsed_ms = (perf_counter_ns() - start) / 1e6
+        diagnostics = {}
+        if profile is not None:
+            # Both the GUC and the backend-local diagnostic use the admin;
+            # the measured statement ran as the enrolled reader on this fresh connection.
+            cur.execute("RESET ROLE")
+            cur.execute("SELECT row_to_json(p) FROM lakehouse.read_profile(true) p")
+            phases, = cur.fetchone()
+            if profile:
+                assert phases["slot_rows"] == sum(row[2] for row in expected) and phases["slot_fill_ns"] > 0, phases
+            else:
+                assert not any(phases.values()), phases
+            ranges = sorted((r[1], r[2], r[3] or "", r[4], r[6]) for r in requests)
+            diagnostics = {"profiling": profile, "read_profile": phases,
+                           "request_sha256": sha256(json.dumps(ranges, separators=(",", ":")).encode()).hexdigest()}
     assert rows == expected, (arm, predicate, "result differs from pinned source")
     files, io = capture(requests)
     assert files == expected_files, (arm, predicate, len(files), len(expected_files))
@@ -113,13 +131,123 @@ def sample(db, role, arm, predicate, expected, requests, expected_files, admin, 
     # Row-group coverage is instrumented for FDW scans only.
     groups = ({"row_groups_examined": coverage["row_groups_examined"],
                "row_groups_pruned": coverage["row_groups_pruned"]} if arm == "fdw_on" else {})
-    return {**io, **groups, "client_ms": round(elapsed_ms, 3), "server_ms": server_ms,
+    return {**io, **groups, **diagnostics, "client_ms": round(elapsed_ms, 3), "server_ms": server_ms,
             "executor_active_ms": event["executor"]["active_ns"] / 1e6,
             "storage_attempts": storage["attempts"], "whole_gets": ops["whole_get"]["http_2xx"],
             "range_gets": ops["range_get"]["http_2xx"]}
 
 
-def qualify(scale, rounds, source_pin):
+def slot_control(db, role, predicate, expected, requests, files, admin, rounds):
+    # Each four-round block balances both arm position and immediate predecessor.
+    conditions = (("managed_on", False), ("managed_on", True), ("fdw_on", False), ("fdw_on", True))
+    samples = []
+    for i in range(rounds):
+        for offset in (0, 1, 3, 2):
+            arm, profile = conditions[(i + offset) % 4]
+            run = sample(db, role, arm, predicate, expected, requests, files, admin, profile=profile)
+            samples.append({"round": i + 1, "arm": arm, **run})
+        print(f"all-band slot control completed round {i + 1}", flush=True)
+    assert len({s["request_sha256"] for s in samples}) == 1, "object ranges differed across arms"
+    medians = {}
+    for arm, profile in conditions:
+        runs = [s for s in samples if (s["arm"], s["profiling"]) == (arm, profile)]
+        medians[f"{arm}_profile_{'on' if profile else 'off'}"] = {
+            "client_ms": median(s["client_ms"] for s in runs),
+            "server_ms": median(s["server_ms"] for s in runs),
+            "executor_active_ms": median(s["executor_active_ms"] for s in runs),
+            "slot_fill_ms": median(s["read_profile"]["slot_fill_ns"] / 1e6 for s in runs)}
+    return samples, medians
+
+
+def io_totals(requests):
+    return {"gets": sum(r[1] == "GET" for r in requests), "heads": sum(r[1] == "HEAD" for r in requests),
+            "response_bytes": sum(r[6] for r in requests)}
+
+
+def coverage_cost_control(db, role, admin, requests, md, pin, pinned, src, low, high, storage):
+    """Forecast unseen filters using one full pass, then check them independently."""
+    # The fixture owns this stable, single-spec copy. Check its restricted
+    # contract before treating a surviving file as a complete physical pass.
+    spec, = md["partition-specs"]
+    field, = spec["fields"]
+    schema, = md["schemas"]
+    group, = [f for f in schema["fields"] if f["name"] == "grp"]
+    assert (field["source-id"], field["transform"]) == (group["id"], "identity")
+    calibration = list(requests)  # the last audited all-band sample at this pin
+    requests.clear()
+    entries = reader.live_file_entries(md, pin, reader.fixture_s3(storage))
+    _, acquisition = capture(requests)
+    per_file = {}
+    for spec_id, data in entries:
+        assert spec_id == spec["spec-id"] and data["content"] == 0 and data["file_format"].lower() == "parquet"
+        path = "/" + data["file_path"].removeprefix("s3://")
+        assert path not in per_file
+        per_file[path] = {"band": data["partition"][field["name"]], "file_bytes": data["file_size_in_bytes"],
+                          "gets": 0, "heads": 0, "response_bytes": 0}
+    metadata = []
+    for request in calibration:
+        path = unquote(urlsplit(request[2]).path)
+        if path.endswith(".parquet"):
+            item = per_file[path]
+            item["gets" if request[1] == "GET" else "heads"] += 1
+            item["response_bytes"] += request[6]
+        else:
+            metadata.append(request)
+    assert per_file and all(item["gets"] > 0 for item in per_file.values())
+    fixed = io_totals(metadata)
+
+    middle = (low + high) // 2
+    forecasts = {}
+    for name, lo, hi in (("one_band", middle, middle), ("five_bands", middle-2, middle+2)):
+        chosen = {p for p, item in per_file.items() if lo <= item["band"] <= hi}
+        assert 0 < len(chosen) < len(per_file)
+        predicted = {k: fixed[k] + sum(per_file[p][k] for p in chosen) for k in fixed}
+        forecasts[name] = (chosen, {"predicate": f"grp BETWEEN {lo} AND {hi}", "files": len(chosen),
+                                    "selected_file_bytes": sum(per_file[p]["file_bytes"] for p in chosen),
+                                    "predicted": predicted})
+    # Every prediction is frozen before executing either held-out predicate.
+    checks = {}
+    for name, (chosen, case) in forecasts.items():
+        pred = case["predicate"]
+        expected = reference(f"(SELECT {PROJECTION} FROM {src}) AS projected", pred)
+        assert expected == reference(pinned, pred)
+        sample(db, role, "managed_on", pred, expected, requests, chosen, admin)
+        checks[name] = {**case, "actual": io_totals(requests), "result_groups": len(expected),
+                        "result_sha256": sha256(json.dumps(expected, separators=(",", ":")).encode()).hexdigest()}
+    return {"manifest_acquisition": acquisition, "fixed_metadata": fixed,
+            "full_pass_io": io_totals(calibration), "file_calibration": sorted(per_file.values(), key=lambda x: x["band"]),
+            "held_out": checks}
+
+
+def analyze_control(db, role, maintenance, admin, requests, predicate, expected, files, request_digest, rounds):
+    admin.execute("SET ROLE " + maintenance)
+    requests.clear()
+    start = perf_counter_ns()
+    admin.execute("ANALYZE managed")
+    analyze_ms = (perf_counter_ns() - start) / 1e6
+    admin.execute("RESET ROLE")
+    _, analyze_io = capture(requests)
+    admin.execute("SELECT relpages, reltuples FROM pg_class WHERE oid='managed'::regclass")
+    pages, tuples = admin.fetchone()
+    admin.execute("""SELECT attname, n_distinct FROM pg_stats
+                     WHERE schemaname='public' AND tablename='managed' ORDER BY attname""")
+    distinct = dict(admin.fetchall())
+    assert tuples > 0 and set(distinct) == {"grp", "item", "qty"}
+    arms = ("managed_on", "fdw_on")
+    plans = {arm: sample(db, role, arm, predicate, expected, requests, files, admin, explain=True, profile=False)
+             for arm in arms}
+    runs = []
+    for i in range(rounds):
+        for arm in (arms if i % 2 == 0 else reversed(arms)):
+            run = sample(db, role, arm, predicate, expected, requests, files, admin, profile=False)
+            assert run["request_sha256"] == request_digest, "ANALYZE changed measured object ranges"
+            runs.append({"round": i + 1, "arm": arm, **run})
+    return {"analyze_ms": analyze_ms, "analyze_io": analyze_io, "relpages": pages,
+            "reltuples": tuples, "n_distinct": distinct, "plans": plans, "samples": runs,
+            "median_client_ms": {arm: median(r["client_ms"] for r in runs if r["arm"] == arm) for arm in arms}}
+
+
+def qualify(scale, rounds, source_pin, profile_slots=False):
     namespace = SOURCES[scale]
     source = scoped.catalog_identity(namespace, "catalog_sales")[2]["metadata"]
     if source_pin is None:
@@ -135,6 +263,10 @@ def qualify(scale, rounds, source_pin):
     with ExitStack() as stack:
         sql("postgres", "CREATE ROLE " + role)
         stack.callback(sql, "postgres", "DROP ROLE " + role)
+        maintenance = db + "_maint"
+        if profile_slots:
+            sql("postgres", "CREATE ROLE " + maintenance)
+            stack.callback(sql, "postgres", "DROP ROLE " + maintenance)
         sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
         stack.callback(sql, "postgres", "DROP DATABASE " + db)
         trino("CREATE SCHEMA iceberg." + db)
@@ -167,6 +299,18 @@ def qualify(scale, rounds, source_pin):
         admin_conn = stack.enter_context(closing(psycopg2.connect(dbname=db)))
         admin_conn.autocommit = True
         admin = stack.enter_context(admin_conn.cursor())
+        if profile_slots:
+            # ANALYZE adopts the table owner's identity. Give the non-login
+            # maintenance owner its own approved read mapping on the operator's
+            # credential server. Timed SELECTs still run as the original reader.
+            admin.execute(f"ALTER TABLE managed OWNER TO {maintenance}")
+            admin.execute(f"GRANT USAGE ON SCHEMA lakehouse TO {maintenance}")
+            admin.execute(f"""CREATE USER MAPPING FOR {maintenance} SERVER reader OPTIONS
+                (purpose 'read', token 'fixture', s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password')""")
+            admin.execute("""SELECT lakehouse.grant_managed_read(b.binding_id, %s::regrole, m.umid, %s)
+                FROM lakehouse.managed_capture_bindings b, pg_user_mappings m
+                WHERE b.relid='managed'::regclass AND m.srvname='reader' AND m.usename=%s""",
+                          (maintenance, prefix, maintenance))
 
         # Derive exact coverage from pinned Trino rows and their physical file paths.
         layout = {}
@@ -179,7 +323,7 @@ def qualify(scale, rounds, source_pin):
             'lakehouse.read_window_growth',
             'lakehouse.file_open_concurrency', 'lakehouse.file_open_server_limit',
             'lakehouse.read_coalescing', 'lakehouse.skip_file_head',
-            'lakehouse.transport_pool') ORDER BY name""")
+            'lakehouse.transport_pool', 'work_mem', 'default_statistics_target', 'enable_hashagg') ORDER BY name""")
         policy = dict(admin.fetchall())
         module = Path(subprocess.check_output(["pg_config", "--pkglibdir"], text=True).strip()) / "lakehouse.so"
         with module.open("rb") as binary:
@@ -198,6 +342,8 @@ def qualify(scale, rounds, source_pin):
                    "trino": trino("SELECT version()"), "shapes": {}}
         for name, lo, hi in (("one_band", middle, middle), ("five_bands", middle-2, middle+2),
                              ("all_bands", min(layout), max(layout))):
+            if profile_slots and name != "all_bands":
+                continue
             predicate = f"grp = {lo}" if lo == hi else f"grp BETWEEN {lo} AND {hi}"
             expected = reference(f"(SELECT {PROJECTION} FROM {src}) AS projected", predicate)
             assert expected == reference(pinned, predicate)
@@ -211,9 +357,19 @@ def qualify(scale, rounds, source_pin):
                     "result_sha256": sha256(json.dumps(expected, separators=(",", ":")).encode()).hexdigest(),
                     "plans": {}, "samples": []}
             receipt["shapes"][name] = info
-            for arm in ARMS:
+            for arm in (("managed_on", "fdw_on") if profile_slots else ARMS):
                 info["plans"][arm] = sample(db, role, arm, predicate, expected, requests,
-                                             all_files if arm == "managed_off" else selected, admin, explain=True)
+                                             all_files if arm == "managed_off" else selected, admin, explain=True,
+                                             profile=False if profile_slots else None)
+            if profile_slots:
+                info["samples"], info["medians"] = slot_control(db, role, predicate, expected, requests,
+                                                               all_files, admin, rounds)
+                receipt["coverage_cost_control"] = coverage_cost_control(
+                    db, role, admin, requests, md, pin, pinned, src, low, high, storage)
+                receipt["analyze_control"] = analyze_control(
+                    db, role, maintenance, admin, requests, predicate, expected, all_files,
+                    info["samples"][0]["request_sha256"], rounds)
+                continue
             for i, order in enumerate(permutations(ARMS)):
                 if i >= rounds:
                     break
@@ -232,8 +388,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale", choices=SOURCES, required=True)
     parser.add_argument("--source-pin", type=int, help="use this retained catalog_sales snapshot (default: current)")
-    parser.add_argument("--rounds", type=int, choices=range(1, 7), default=6)
+    parser.add_argument("--profile-slots", action="store_true",
+                        help="compare the two all-band readers with read_profile on/off")
+    parser.add_argument("--rounds", type=int, help="1–6 for pruning (default 6), 4 or 8 for profiling (default 8)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    result = qualify(args.scale, args.rounds, args.source_pin)
+    if args.rounds is None:
+        args.rounds = 8 if args.profile_slots else 6
+    if args.rounds not in ((4, 8) if args.profile_slots else range(1, 7)):
+        parser.error("choose a supported number of rounds for the selected comparison")
+    if not __debug__:
+        parser.error("qualification requires Python assertions")
+    result = qualify(args.scale, args.rounds, args.source_pin, args.profile_slots)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
