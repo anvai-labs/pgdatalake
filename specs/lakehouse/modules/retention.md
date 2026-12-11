@@ -64,10 +64,14 @@ crashed backend releases it with the transaction. A lock acquired inside a
 subtransaction is released when that subtransaction aborts, and the scan does
 not abort with it: a `FETCH` inside a savepoint or a PL/pgSQL `EXCEPTION`
 block installs the cut in the subtransaction, and the portal survives the
-rollback. The hold must therefore be owned by the top transaction — acquired
-there, or re-taken on each fetch — and the acceptance below has a red case
-for it. A cut established before a savepoint keeps its lock: the parent owns
-it, and `ROLLBACK TO SAVEPOINT` releases only what the subtransaction
+rollback. The hold must therefore be owned by the top transaction. A cut
+installs at first fetch, which can run inside a subtransaction, so the
+implementation acquires the key with the top transaction's resource owner,
+not the current subtransaction's. Re-taking on each fetch is not enough:
+after `ROLLBACK TO SAVEPOINT` the scan runs with no lock until its next
+fetch, and a removal can win in that gap. The acceptance below has a red
+case for it. A cut established before a savepoint keeps its lock: the parent
+owns it, and `ROLLBACK TO SAVEPOINT` releases only what the subtransaction
 acquired.
 
 Only the leader takes it. A parallel worker runs in its own backend, and a
@@ -133,16 +137,19 @@ Two rules, one for each side:
   commits the removal, and deletes only objects that no remaining snapshot
   references.
 
-The second rule is what protects the cut's own pin. A removal that skipped
-the pin a reader holds could delete the reader's objects while the shared
-lock is held, which is the failure this contract exists to prevent. The
-acceptance below expires a cut's own pin while its transaction is open and
-requires the removal to leave that snapshot and its objects in place.
+A third rule sits beside them: a removal never expires the current
+enrollment anchor or a pin the certified chain names. The anchor is pinned by
+the enrollment, and the chain's pins stay while any binding can still select
+them; expiring either makes every later cut fail certification
+(`AncestryUnavailable`, `55000`).
 
-A removal also never expires the enrollment anchor or a pin the certified
-chain depends on. The anchor is pinned by the enrollment, and the chain's
-pins stay while any binding can still select them. Expiring either makes
-every later cut fail certification (`AncestryUnavailable`, `55000`).
+A cut selects only from the certified chain, so the third rule alone keeps a
+removal off every pin a cut can hold while the chain is intact. The lock is
+the backstop for a pin that leaves the chain: a re-enrollment moves the
+anchor, and the old anchor becomes expirable while a cut still holds it.
+There the second rule is what refuses the removal, and the acceptance below
+uses that case, because expiring a chain pin is refused by the third rule
+with no hold and proves nothing.
 
 One window remains. A removal can complete between a reader's catalog
 observation and its lock acquisition, so the reader acquires the key of a
@@ -251,8 +258,9 @@ A removal for table `T` runs as one unit:
    entries carry, and the manifest and manifest-list paths themselves. Every
    path must lie under the table's location; a path outside it refuses the
    whole removal.
-3. Exclude the enrollment anchor and every pin the certified chain names,
-   read from the binding records; the job neither locks nor removes them.
+3. Exclude the current enrollment anchor, read from the binding records, and
+   every pin the certified chain names, read from the metadata in step 2; the
+   job neither locks nor removes them.
    Take `retention_key(T, pin)` exclusively with
    `pg_try_advisory_xact_lock` for every remaining snapshot it intends to
    remove. A snapshot whose key it cannot take stays in the retained set; the
@@ -374,20 +382,22 @@ require `retention_lost` before the next row.
 its objects in place; it may still remove other snapshots. The removal job is
 needed to run it.
 
-**Blocked.** Add a second pin that shares a data file with the first, then an
-append as a third so the second is not the current ref; the append carries
-the shared file's manifest into its own. The removal clauses need the
-enumeration: expiring the second pin while the first
-cut's transaction is open must succeed and leave the shared file in place,
-because the first pin is still listed; the cut must read on to its last row;
-and after the cut ends, expiring the first pin must leave the shared file in
-place, because the third pin still references it. The lock clause is the
-first test's.
+**Blocked.** Add a second pin that shares a data file with the first and is
+outside the certified chain — a branch, or a snapshot from before the
+enrollment — so it is not the current ref and not a chain pin. The removal
+clauses need the enumeration: expiring the second pin while the first cut's
+transaction is open must succeed and leave the shared file in place, because
+the first pin is still listed; the cut must read on to its last row; and
+after the cut ends, expiring the first pin must delete the shared file,
+because no listed snapshot references it then. The lock clause is the first
+test's.
 
-**Blocked.** Expire a non-current pin the cut holds while its transaction is
-open. A current-ref pin is refused by policy with no hold, so it proves
-nothing. The removal must refuse that snapshot and leave its objects in
-place. The removal job is needed to run it.
+**Blocked.** Re-enroll so the cut's pin leaves the chain, then expire that
+pin while the cut's transaction is open. The removal must refuse that
+snapshot, because the cut holds its key, and leave its objects in place. A
+pin still in the chain is refused by the chain rule with no hold, and a
+current-ref pin by policy, so neither proves anything. The removal job is
+needed to run it.
 
 **Unqualified.** Fill a `WITH HOLD` cursor over a pin that is not the
 current ref, let its transaction commit, then expire that pin and fetch to
@@ -409,9 +419,10 @@ not in the removal's set and proves nothing.
 one manifest unreadable. The removal must refuse and delete nothing. No
 enumeration exists today, so this case cannot run until it lands.
 
-Require a provider outage on the managed cut to surface `08000`, never a
-retention error. The FDW scan start already maps an outage to `08000`; the
-managed path is the red one.
+Require a provider outage to surface `08000`, never a retention error. Red
+today on the managed path, on the FDW task open, on a row read and on
+ANALYZE; the FDW scan start is the only path that already maps an outage to
+`08000`.
 
 Require a denied object read to surface `42501`, never a retention error.
 Red today on every path except the scoped FDW scan start; the pending-head
@@ -440,5 +451,5 @@ slice that defines one lands.
 
 The lock, delete-without-key, outage and denied-read cases are red today;
 the removal, key-ordering, key-taking-path and profile cases are blocked,
-and `WITH HOLD` is unqualified but already green. No lock is taken and the
-two codes are unregistered.
+and `WITH HOLD` is unqualified: no test in the tree covers it. No lock is
+taken and the two codes are unregistered.
