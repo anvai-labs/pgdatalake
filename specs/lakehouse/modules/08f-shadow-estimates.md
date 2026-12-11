@@ -345,3 +345,64 @@ and workload-wide savings require separate runs. Supply
 `--require-projection-parity` to the preceding fixture command to require
 physical projection agreement as well as forecast accuracy.
 [SF1 serving receipt](fixtures/managed-cut-projection-sf1.json) · [SF10 serving receipt](fixtures/managed-cut-projection-sf10.json) · [Admission and fallback rules](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)
+
+## Paired managed projection latency
+
+The latency fixture compares the installed reader immediately before #270
+with the reader that includes #270. At each scale it materializes one sorted
+v3 copy, then independently enrolls both PostgreSQL clusters on the same
+UUID, pin and signed storage proxy. Each query's ordered result must equal
+both the pinned source and the copy in Trino. An untimed EXPLAIN ANALYZE
+checks the plan tree, grouping, sorting, filter and projection decision.
+The two-column prefix and point queries exercise different row-group counts.
+The three-column prefix uses every physical leaf and serves as a control for
+timing differences at identical request geometry.
+
+Each block runs 12 pairs per case after warmup. Six run the previous build
+first and six run the new build first. Each case occupies each position in
+the three-query rotation four times. Each sample opens a fresh reader
+connection, sets the role and uses recorded statistics, serial scans and
+storage-attempt telemetry. Client elapsed time starts immediately before
+statement execution and ends after fetching the ordered result. Connection
+setup, EXPLAIN, validation and receipt collection are outside that interval.
+Server statement elapsed time and executor interval elapsed time are separate
+receipt fields. A backend telemetry event must reconcile to the signed proxy
+for every measured statement. The geometry hash covers file ranges, shared
+object requests and response bytes.
+
+In the second block the two stopped clusters exchanged reader installations.
+Each block used a fresh Iceberg copy of the same pinned source. Read the
+blocks separately because both the copy and measurement period changed.
+The table shows median client milliseconds for each build. Paired saving is
+the median of the 12 within-pair differences (previous minus current).
+Brackets give the sample's 25th and 75th percentiles by inclusive linear
+interpolation.
+
+| Scale and case | First block before → after (ms) | Paired saving, median [IQR] (ms) | Exchanged before → after (ms) | Paired saving, median [IQR] (ms) |
+|---|---:|---:|---:|---:|
+| SF1 prefix narrow | 70.3 → 62.3 | 6.6 [4.7, 9.7] | 70.6 → 62.5 | 9.6 [7.0, 12.1] |
+| SF1 point narrow | 48.7 → 44.9 | 3.2 [2.5, 4.3] | 49.2 → 45.7 | 3.2 [1.7, 6.0] |
+| SF1 prefix wide | 71.4 → 68.5 | 0.9 [-0.2, 1.8] | 71.6 → 71.6 | 0.5 [-1.0, 1.6] |
+| SF10 prefix narrow | 355.1 → 271.7 | 78.3 [69.9, 83.4] | 340.7 → 275.8 | 66.0 [60.8, 88.6] |
+| SF10 point narrow | 49.6 → 46.7 | 3.0 [2.2, 3.8] | 49.3 → 47.2 | 2.2 [1.5, 4.3] |
+| SF10 prefix wide | 368.8 → 361.5 | 4.9 [-1.2, 10.5] | 351.5 → 360.8 | -1.6 [-14.0, 7.0] |
+
+The SF10 two-column prefix retained 46 groups. Requests fell from 144 to
+98, and every pair in both blocks completed faster with the narrower reader.
+The point query retained two groups and saved two requests. Its 2–3 ms
+SF10 median saving is small alongside the wide control's variation. Across
+the full-width comparisons the measured request multisets and response
+bytes were identical within each block. Across all 288 timed executions
+the result hashes matched the prior serving qualification. These controls
+measure local serial execution with telemetry enabled. Estimating a saving
+for a production query also requires its projection, group coverage,
+concurrency and storage latency. [First SF1](fixtures/managed-projection-latency-sf1.json) · [Exchanged SF1](fixtures/managed-projection-latency-cross-sf1.json) · [First SF10](fixtures/managed-projection-latency-sf10.json) · [Exchanged SF10](fixtures/managed-projection-latency-cross-sf10.json)
+
+Run the fixture on Linux with two disposable local clusters using separate
+ports, the same socket directory, preloaded reader builds and the existing
+Trino and signed-storage fixtures. Set `PGPORT` to the current reader and
+pass the previous reader's port and both expected installed module digests.
+The fixture checks each running backend's mapped module. To replicate the
+exchanged block, stop both servers before restarting with their installations
+exchanged, set the ports for those builds, and write a separate output.
+[Fixture and arguments](../../../src/test/lakehouse/fixtures/managed-projection-latency.py)
