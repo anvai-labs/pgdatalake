@@ -397,6 +397,35 @@ def main():
         assert out_on.strip() == ORACLE, f"folded result mismatch: {out_on!r}"
         assert "q4-pivot: folded 2 references into 2 keys" in err_on, err_on
 
+        # The merge adds an aggregate absent from the SQL. A prepared
+        # statement must also work across role and function grant changes.
+        role = "pivot_reader_" + os.urandom(5).hex()
+        grant_rows, grant_trace = psql_both(name, f"""
+            BEGIN;
+            CREATE ROLE {role};
+            GRANT SELECT ON sales_a, sales_b TO {role};
+            REVOKE EXECUTE ON FUNCTION pg_catalog.any_value(anyelement) FROM PUBLIC;
+            SET LOCAL client_min_messages = debug1;
+            SET LOCAL lakehouse.q4_pivot = on;
+            SET LOCAL plan_cache_mode = force_generic_plan;
+            PREPARE tagged AS {QUERY}
+            EXECUTE tagged;
+            SET LOCAL ROLE {role};
+            EXECUTE tagged;
+            RESET ROLE;
+            GRANT EXECUTE ON FUNCTION pg_catalog.any_value(anyelement) TO {role};
+            SET LOCAL ROLE {role};
+            EXECUTE tagged;
+            RESET ROLE;
+            REVOKE EXECUTE ON FUNCTION pg_catalog.any_value(anyelement) FROM {role};
+            SET LOCAL ROLE {role};
+            EXECUTE tagged;
+            ROLLBACK;
+        """)
+        assert grant_rows.strip().splitlines() == [ORACLE] * 4, grant_rows
+        folds = [line for line in grant_trace.splitlines() if "q4-pivot: folded" in line]
+        assert ["(merged)" in line for line in folds] == [True, False, True, False], folds
+
         # every reference shape that must decline leaves results intact
         declines = {
             "unconditioned reference": """

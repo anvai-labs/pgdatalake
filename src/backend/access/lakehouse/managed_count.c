@@ -2089,7 +2089,7 @@ q4_wrap_merged_cte(Query *cq, CommonTableExpr *cte, List *group_resnos,
 }
 
 static bool
-q4_pivot_apply(Query *parse)
+q4_pivot_apply(Query *parse, bool *checked_any_value)
 {
 	Q4PivotCtx	ctx;
 	CommonTableExpr *cte;
@@ -3097,11 +3097,14 @@ q4_pivot_apply(Query *parse)
 				branches_mutually_exclusive && same_group_resnos &&
 				group_resnos != NIL)
 			{
-				Query	   *wrapped = q4_wrap_merged_cte(cq, ctx.cte,
-														 group_resnos,
-														 ctx.base_natts,
-														 ctx.new_names);
+				Query	   *wrapped = NULL;
 
+				/* The original SQL need not use or have access to any_value. */
+				*checked_any_value = true;
+				if (object_aclcheck(ProcedureRelationId, F_ANY_VALUE,
+									GetUserId(), ACL_EXECUTE) == ACLCHECK_OK)
+					wrapped = q4_wrap_merged_cte(cq, ctx.cte, group_resnos,
+												 ctx.base_natts, ctx.new_names);
 				if (wrapped != NULL)
 				{
 					ctx.cte->ctequery = (Node *) wrapped;
@@ -3222,7 +3225,9 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 
 		PG_TRY();
 		{
-			if (lakehouse_q4_pivot_enabled && q4_pivot_apply(parse))
+			bool		checked_any_value = false;
+
+			if (lakehouse_q4_pivot_enabled && q4_pivot_apply(parse, &checked_any_value))
 				ereport(DEBUG1,
 						(errmsg("lakehouse count_exec: q4-pivot fold applied")));
 
@@ -3232,6 +3237,22 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 			else
 				result = standard_planner(parse, query_string,
 										  cursorOptions, boundParams, es);
+
+			/*
+			 * Core normally skips pinned built-ins in plan dependencies.
+			 * Invalidate both choices after a grant change, and replan when a
+			 * prepared query is reused under another role.
+			 */
+			if (checked_any_value)
+			{
+				PlanInvalItem *item = makeNode(PlanInvalItem);
+
+				item->cacheId = PROCOID;
+				item->hashValue = GetSysCacheHashValue1(PROCOID,
+														ObjectIdGetDatum(F_ANY_VALUE));
+				result->invalItems = lappend(result->invalItems, item);
+				result->dependsOnRole = true;
+			}
 		}
 		PG_FINALLY();
 		{
