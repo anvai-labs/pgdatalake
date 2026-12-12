@@ -7058,6 +7058,9 @@ _PG_init(void)
 	/* spec 19 §5 entry 3: q4-pivot gate */
 	lakehouse_q4_pivot_guc_init();
 
+	/* spec 19 §6.5 (B6): guard against unmaterialized remote NestLoop inner */
+	lakehouse_join_guard_init();
+
 
 	MarkGUCPrefixReserved("lakehouse");
 

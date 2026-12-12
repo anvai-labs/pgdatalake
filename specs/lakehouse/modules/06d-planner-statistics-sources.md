@@ -102,6 +102,6 @@ The default itself is pinned beside the fixtures that noticed it change:
 
 The projected-range qualification runs with `lakehouse.stats_source=recorded` and records the memo capacity. When costing a whole statement under `dynamic`, add planning requests according to the pointer check and memo outcome, then account for the physical scan. [Projected-range qualification](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)
 
-The qualification rig is re-baselined under the new default and against `recorded`. A guard against nested loops over rescanned foreign scans is proposed separately, default off.
+The qualification rig is re-baselined under the new default and against `recorded`. The B6 planner guard (`lakehouse.nestloop_guard`, `PGC_USERSET`, default `on`, `fdw_join_guard.c`) suppresses unmaterialized plain `Nested Loop` rescans over remote lakehouse inner inputs (and all `Nested Loop` variants on both orientations of hashable equijoins involving a lakehouse relation when `Hash Join` is available and either side exceeds `100` estimated rows), addressing the SF10 correlated multi-key `rows=1` timeouts (`q14a`, `q14b`, `q50`) across both `dynamic` and `recorded` sources; pinned in `fdw-nestloop-guard-check.py` and `gucs.sql`.
 
 [Provider](../../../src/backend/access/lakehouse/fdw_stats.c) · [Core export](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs) · [Fixture](../../../src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py)

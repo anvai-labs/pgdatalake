@@ -137,6 +137,7 @@ typedef struct LakehouseExecState
 
 extern void lakehouse_join_bound_init(void);
 extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
+extern void lakehouse_join_guard_init(void);
 
 extern bool lakehouse_trivial_count_shape(Query *parse);
 extern double lakehouse_parallel_divisor(Path *path);

@@ -202,6 +202,13 @@ scans. [Row and loop diagnostics](19-query-shape-taxonomy-and-cost-model.md#join
 A tenant Iceberg archive can persist the same typed features and a UTF-8
 JSON event. The server administrator can separately enable
 `lakehouse.join_key_pruning` on eligible published scans (default off).
+`lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
+`join_path_setup_hook` to clear `PGS_NESTLOOP_PLAIN` on unmaterialized
+lakehouse inner inputs whenever `Hash Join` or `Materialize` is available, and
+clears `PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving
+a lakehouse relation when `Hash Join` is available and either side has
+`rows > 100`, preventing remote Parquet rescan storms and quadratic
+`Materialize` loops when correlated multi-key joins underestimate one side.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs
