@@ -107,8 +107,16 @@ def check_grouping_boundaries(db):
         CREATE TABLE pivot_enum (k pivot_key, d int, v int);
         INSERT INTO pivot_enum VALUES ('one',1,10),('one',2,20);
         CREATE FUNCTION pivot_json(pivot_key) RETURNS json VOLATILE LANGUAGE plpgsql AS
-        $$ BEGIN PERFORM nextval('pivot_ctr'); RETURN '1'::json; END $$;
+        $$ BEGIN RETURN (nextval('pivot_ctr') < 3)::int::text::json; END $$;
         CREATE CAST (pivot_key AS json) WITH FUNCTION pivot_json(pivot_key);
+        CREATE FUNCTION pivot_string(pivot_key) RETURNS text VOLATILE LANGUAGE plpgsql AS
+        $$ BEGIN RETURN (nextval('pivot_ctr') < 3)::int::text; END $$;
+        CREATE CAST (pivot_key AS text) WITH FUNCTION pivot_string(pivot_key);
+        CREATE TABLE pivot_hidden AS SELECT *, 'one'::pivot_key AS tag FROM pivot_input;
+        CREATE TABLE pivot_parent (k int PRIMARY KEY,d int,v int);
+        CREATE TABLE pivot_child () INHERITS (pivot_parent);
+        INSERT INTO pivot_parent VALUES (1,1,10);
+        INSERT INTO pivot_child VALUES (1,2,20);
         CREATE TABLE pivot_text (k int,d text,v int);
         INSERT INTO pivot_text VALUES (1,'1',10),(1,'2',20),(2,'1',3),(2,'2',2),(2,'3',1);
         CREATE DOMAIN pivot_domain AS integer CHECK (nextval('pivot_ctr')>0);
@@ -124,6 +132,12 @@ def check_grouping_boundaries(db):
         CREATE TABLE pivot_float (k int,d int,v float8);
         INSERT INTO pivot_cash VALUES (1,1,1),(2,2,2);
         INSERT INTO pivot_float VALUES (1,2,3),(2,2,4);
+        CREATE TABLE pivot_amounts (k int,d int,v money,w interval);
+        INSERT INTO pivot_amounts SELECT k,d,
+          (CASE WHEN d=2 THEN 1 ELSE sign*80000000000000000 END)::money,
+          make_interval(days => CASE WHEN d=2 THEN 1 ELSE sign*2000000000 END)
+        FROM (VALUES (1,2,1),(1,1,1),(2,2,1),(2,2,1),(1,2,1),(1,2,1),
+                     (1,2,1),(1,1,1),(2,2,1),(2,2,1),(1,1,-1),(2,2,1)) r(k,d,sign);
         CREATE TABLE pivot_ratio (k int,d int,v float8,w float8);
         INSERT INTO pivot_ratio VALUES (1,1,8,16),(1,2,1,1),(2,1,1e-100,1e308);
         CREATE FUNCTION pivot_default(x int DEFAULT nextval('pivot_ctr')::int)
@@ -220,6 +234,11 @@ def check_grouping_boundaries(db):
               AND CASE WHEN a.s>0 THEN b.s/a.s ELSE NULL END > 0.33333333333333333333
             ORDER BY a.k;
         """,
+        "SQL JSON dispatch": single("pivot_hidden WHERE (json_array(tag)->>0)||''='1'"),
+        "polymorphic concatenation": single("pivot_hidden WHERE (''::text || tag)||''='1'"),
+        "hidden cast in ON": single(
+            "pivot_hidden JOIN pivot_join ON k=x AND (''::text || tag)||''='1'"),
+        "inherited key dependency": single("pivot_parent").replace("GROUP BY k,d", "GROUP BY k"),
         "enum group": single("pivot_enum"),
         "indirect cast": single(
             "pivot_text", predicate="a.d=to_json('one'::pivot_key)#>>'{}' AND b.d='2'"),
@@ -233,6 +252,13 @@ def check_grouping_boundaries(db):
               AND a.s>0 AND CASE WHEN a.s>0 THEN a.t/a.s ELSE NULL END > b.s;
         """,
     })
+    # Reordering a requested group can overflow an intermediate sum even
+    # when its final value fits. Keep the ordinary sorted aggregate.
+    for agg, col, typ in (("sum", "v", "money"), ("sum", "w", "interval"),
+                          ("avg", "w", "interval")):
+        stmt = single("pivot_amounts", agg).replace("(v)", f"({col})")
+        cases[f"{agg} {typ} overflow"] = "SET enable_hashagg=off;" + stmt.replace(
+            "s>0", f"s>'0'::{typ}")
     failures = []
     for label, query in cases.items():
         def run(mode):

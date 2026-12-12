@@ -1138,6 +1138,8 @@ q4_reads_agg_walker(Node *node, void *context)
 /*
  * Only audited built-ins with a NULL result on empty input. Volatility
  * of an aggregate's transition function is invisible on the Aggref.
+ * Keep money and interval accumulators out: changing the input order
+ * can overflow an intermediate sum even if the final result fits.
  */
 static bool
 q4_agg_null_on_empty(Aggref *agg)
@@ -1166,15 +1168,12 @@ q4_agg_null_on_empty(Aggref *agg)
 		case F_SUM_FLOAT4:
 		case F_SUM_FLOAT8:
 		case F_SUM_NUMERIC:
-		case F_SUM_MONEY:
-		case F_SUM_INTERVAL:
 		case F_AVG_INT2:
 		case F_AVG_INT4:
 		case F_AVG_INT8:
 		case F_AVG_FLOAT4:
 		case F_AVG_FLOAT8:
 		case F_AVG_NUMERIC:
-		case F_AVG_INTERVAL:
 		case F_MIN_INT2:
 		case F_MIN_INT4:
 		case F_MIN_INT8:
@@ -1265,6 +1264,83 @@ q4_measure(Node *expr)
 }
 
 /*
+ * Restrict leaf WHERE and JOIN ON to the integer keys used by the sales
+ * queries. Volatility checks cannot see user casts invoked internally by
+ * SQL/JSON constructors or polymorphic operators such as textanycat.
+ */
+static bool
+q4_leaf_predicate(Node *node)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return true;
+	if (is_andclause(node))
+	{
+		foreach(lc, ((BoolExpr *) node)->args)
+		{
+			if (!q4_leaf_predicate(lfirst(lc)))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+
+		switch (get_opcode(op->opno))
+		{
+			case F_INT4EQ:
+			case F_INT8EQ:
+			case F_INT48EQ:
+			case F_INT84EQ:
+				foreach(lc, op->args)
+				{
+					if (!IsA(lfirst(lc), Var) && !IsA(lfirst(lc), Const))
+						return false;
+				}
+				return true;
+			default:
+				return false;
+		}
+	}
+	if (IsA(node, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) node;
+		ArrayExpr  *array;
+
+		/* q74's year IN (2001, 2002), before constant folding. */
+		if (!op->useOr || get_opcode(op->opno) != F_INT4EQ ||
+			!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), ArrayExpr))
+			return false;
+		array = lsecond_node(ArrayExpr, op->args);
+		foreach(lc, array->elements)
+		{
+			if (!IsA(lfirst(lc), Const))
+				return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+static bool
+q4_leaf_from(Node *node)
+{
+	if (IsA(node, RangeTblRef))
+		return true;
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *join = (JoinExpr *) node;
+
+		return join->jointype == JOIN_INNER &&
+			q4_leaf_predicate(join->quals) &&
+			q4_leaf_from(join->larg) && q4_leaf_from(join->rarg);
+	}
+	return false;
+}
+
+/*
  * Validate one UNION-ALL leaf without mutating it.
  *   - Plain grouped SELECT with no grouping sets, window functions, SRFs,
  *     DISTINCT, SubLinks, HAVING, LIMIT/OFFSET, ORDER BY, nested set-ops
@@ -1298,8 +1374,14 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		leaf->havingQual != NULL ||
 		leaf->limitOffset != NULL || leaf->limitCount != NULL ||
 		leaf->sortClause != NIL || leaf->setOperations != NULL ||
-		leaf->cteList != NIL)
+		leaf->cteList != NIL || leaf->jointree == NULL ||
+		!q4_leaf_predicate(leaf->jointree->quals))
 		return false;
+	foreach(lc, leaf->jointree->fromlist)
+	{
+		if (!q4_leaf_from(lfirst(lc)))
+			return false;
+	}
 
 	foreach(lc, leaf->groupClause)
 	{
@@ -1381,7 +1463,9 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		}
 		if (list_member_int(disc_attnos, te->resno))
 		{
-			if (!IsA(te->expr, Var) && !IsA(te->expr, Const))
+			/* A parent's primary key need not be unique across children. */
+			if (!IsA(te->expr, Const) &&
+				!(IsA(te->expr, Var) && list_member_int(group_resnos, te->resno)))
 				return false;
 			continue;
 		}
