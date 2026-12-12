@@ -1,0 +1,885 @@
+{
+  "record": "Server hardware and deployment record of the q35 planner-pair receipts (lakehouse.agg_pullup off against on) on the two named host profiles (spec 19 section 6.4)",
+  "date_utc": "2026-12-11",
+  "workload": "shipped_tpcds_q35_pullup",
+  "runs": {
+    "lan": {
+      "profile_id": "wsl2-dev",
+      "pair_receipts": {
+        "sf10": {
+          "file": "q35-pullup-sf10.json",
+          "sha256": "c70b05c9c398d30e3a4495b2caa50a06da504bb7fad3a3f2b840810bd85232cc",
+          "status": "PASS",
+          "started_utc": "2026-12-11T06:34:53Z",
+          "finished_utc": "2026-12-11T07:43:37Z",
+          "load_average_1min_before_after": [
+            "6.31",
+            "1.14"
+          ],
+          "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+          "package_sha256": "d3c23f1527ed00f707bebaff6301859a54ef0d1a452241532d592ddb65134c14",
+          "query_status": "PASS",
+          "timing_closure": {
+            "window_seconds": 4124,
+            "warmups_and_samples_seconds": 3568.3,
+            "left_for_the_two_plain_plans_and_two_analyzed_plans_seconds": 555.7,
+            "fastest_sample_of_each_arm_seconds": 561.5,
+            "analyzed_plan_execution_times_seconds": {
+              "off": 522.237,
+              "on": 34.11
+            },
+            "analyzed_minus_fastest_sample_seconds": {
+              "off": -6.073,
+              "on": 0.904
+            },
+            "note": "the two analyzed plans are full executions; each duration is the Execution Time of the arm's analyzed plan in the receipt (EXPLAIN ANALYZE reports it with TIMING OFF). The window is stamped to the second, so the time left is approximate to about a second: where the two analyzed plans take a little more than the time left, the stamps undercount by up to a second at each end"
+          }
+        },
+        "sf1": {
+          "file": "q35-pullup-sf1.json",
+          "sha256": "659889521b9c42ff57116542a4358fc9748a5e2ac38820b6f9eb74cd41abe38c",
+          "status": "PASS",
+          "started_utc": "2026-12-11T05:37:34Z",
+          "finished_utc": "2026-12-11T05:39:21Z",
+          "load_average_1min_before_after": [
+            "1.29",
+            "6.06"
+          ],
+          "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+          "package_sha256": "d3c23f1527ed00f707bebaff6301859a54ef0d1a452241532d592ddb65134c14",
+          "query_status": "PASS",
+          "timing_closure": {
+            "window_seconds": 107,
+            "warmups_and_samples_seconds": 89.3,
+            "left_for_the_two_plain_plans_and_two_analyzed_plans_seconds": 17.7,
+            "fastest_sample_of_each_arm_seconds": 14.3,
+            "analyzed_plan_execution_times_seconds": {
+              "off": 13.011,
+              "on": 4.056
+            },
+            "analyzed_minus_fastest_sample_seconds": {
+              "off": 2.676,
+              "on": 0.064
+            },
+            "note": "the two analyzed plans are full executions; each duration is the Execution Time of the arm's analyzed plan in the receipt (EXPLAIN ANALYZE reports it with TIMING OFF). The window is stamped to the second, so the time left is approximate to about a second: where the two analyzed plans take a little more than the time left, the stamps undercount by up to a second at each end"
+          }
+        },
+        "sf10-attempt1": {
+          "file": "q35-pullup-sf10-first-attempt.json",
+          "sha256": "de4310602d6246fdd8aab6cb62776e8147dfdfba4c285217b811da4adbba490d",
+          "status": "FAIL",
+          "started_utc": "2026-12-11T05:39:21Z",
+          "finished_utc": "2026-12-11T06:30:17Z",
+          "load_average_1min_before_after": [
+            "6.06",
+            "5.65"
+          ],
+          "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+          "package_sha256": "d3c23f1527ed00f707bebaff6301859a54ef0d1a452241532d592ddb65134c14",
+          "query_status": "FAIL",
+          "non_passing_attempts": [
+            {
+              "arm": "off",
+              "sample": 5,
+              "status": "ERROR",
+              "sqlstate": "22000",
+              "elapsed_seconds": 167.4867676339927
+            }
+          ]
+        }
+      },
+      "arms": {
+        "sf10-off": {
+          "samples": 5,
+          "median_seconds": 570.7541696770058,
+          "min_seconds": 528.3098867730005,
+          "max_seconds": 580.2617386580096,
+          "head_gets": 0,
+          "range_gets": 2016,
+          "whole_gets": 22,
+          "range_bytes": 189276616,
+          "stream_gets": 5,
+          "whole_bytes": 200775,
+          "stream_bytes": 5924,
+          "analyzed_plan_scans": [
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 14401261.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 28.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 123,
+              "actual_rows": 165.9
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            }
+          ],
+          "subplan_loops": [
+            123
+          ]
+        },
+        "sf10-on": {
+          "samples": 5,
+          "median_seconds": 35.72800564600038,
+          "min_seconds": 33.205509009974776,
+          "max_seconds": 38.34073361297487,
+          "head_gets": 0,
+          "range_gets": 2016,
+          "whole_gets": 22,
+          "range_bytes": 189276616,
+          "stream_gets": 5,
+          "whole_bytes": 200775,
+          "stream_bytes": 5924,
+          "analyzed_plan_scans": [
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 14401261.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 14401261.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 28.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            }
+          ],
+          "subplan_loops": []
+        },
+        "sf1-off": {
+          "samples": 5,
+          "median_seconds": 10.598250709997956,
+          "min_seconds": 10.334615247993497,
+          "max_seconds": 11.132948737009428,
+          "head_gets": 0,
+          "range_gets": 248,
+          "whole_gets": 10,
+          "range_bytes": 17770273,
+          "stream_gets": 5,
+          "whole_bytes": 49388,
+          "stream_bytes": 4246,
+          "analyzed_plan_scans": [
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 1441548.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 9.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 17,
+              "actual_rows": 93.47
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            }
+          ],
+          "subplan_loops": [
+            17
+          ]
+        },
+        "sf1-on": {
+          "samples": 5,
+          "median_seconds": 4.208516288985265,
+          "min_seconds": 3.9923378139792476,
+          "max_seconds": 5.073056336987065,
+          "head_gets": 0,
+          "range_gets": 248,
+          "whole_gets": 10,
+          "range_bytes": 17770273,
+          "stream_gets": 5,
+          "whole_bytes": 49388,
+          "stream_bytes": 4246,
+          "analyzed_plan_scans": [
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 1441548.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 1441548.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 9.0
+            }
+          ],
+          "subplan_loops": []
+        }
+      },
+      "artifact_under_test": {
+        "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+        "package_sha256": "d3c23f1527ed00f707bebaff6301859a54ef0d1a452241532d592ddb65134c14",
+        "postgres": "PostgreSQL 20devel",
+        "lakehouse": "pgdatalake-core 0.1.0 (M0)",
+        "extension_version": "1.41",
+        "buildtype": "release",
+        "llvm_jit": "disabled",
+        "package": "lakehouse.so of the build's install tree on the WSL2 host",
+        "cc": "gcc 14.2.0"
+      },
+      "server_host": {
+        "kernel": "6.18.33.2-microsoft-standard-WSL2",
+        "os": "Ubuntu 24.04.4 LTS",
+        "wsl": "WSL2",
+        "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor",
+        "cpus_allowed": 16,
+        "mem_total_kib": 131905072,
+        "storage_class": "sda..sde Virtual Disk, ROTA 1 (as WSL2 reports its virtual disks; the physical device class is not visible from inside WSL2)"
+      },
+      "topology": {
+        "postgresql": "this WSL2 host, unix socket",
+        "catalog": "Lakekeeper on ds3 over the LAN, warehouse 'smoke'",
+        "object_store": "Garage on ds3 over the LAN, bucket 'warehouse'",
+        "route": "loopback TCP forwarders on the server host, 127.0.0.1:18181 to ds3:8181 for the catalog and 127.0.0.1:19000 to ds3:19000 for S3, as the bound read profile requires cleartext only on https or a numeric loopback host. The object-store credentials are the rig's own; they are in no record."
+      },
+      "host_events": {
+        "quiet_box": "another session on this host held its builds and tests from before the SF1 run until the last SF10 run had ended",
+        "first_sf10_attempt": "failed: with the off arm on its fifth sample, a data-file GET to the object store failed after 10 retries (SQLSTATE 22000, 'storage IO error: Generic S3 error: Error performing GET ... in 60.2 s, after 10 retries'). The cause was on this host: a docker network created by another workload carried the subnet 192.168.0.0/20, which covers the storage host's address, so the host's route to the LAN went into that bridge and the journal shows 'No route to host' for LAN addresses at that minute. Its receipt is kept beside the passing one.",
+        "second_sf10_attempt": "the forwarders were bound to the host's real interface for the re-run, so their bytes left by the usual path. At 06:46:57 UTC, in the re-run's first minutes, the host no longer carried the conflicting route (observed with ip route and a plain connect to the storage host); from then on the binding changed nothing, and no storage error was logged for the rest of the run"
+      },
+      "server_settings": {
+        "shared_preload_libraries": "lakehouse (read on the host, not a setting the runner records)",
+        "shared_buffers": "128MB (read on the host, not a setting the runner records)",
+        "work_mem": "4MB",
+        "jit": "off",
+        "max_parallel_workers_per_gather": "2 (the server's default; this set pins nothing)",
+        "lakehouse.stats_source": "recorded (the build's default at the time; not a setting the runner records)",
+        "analyze": "the three attachments of each profile were ANALYZEd by the benchmark role before the run",
+        "other_settings": "the server's defaults; the subset the runner observes is recorded in each receipt under observed_settings"
+      }
+    },
+    "dataserver3": {
+      "profile_id": "dataserver3",
+      "pair_receipts": {
+        "sf10": {
+          "file": "q35-pullup-dataserver3-sf10.json",
+          "sha256": "ce29946bb656150cff779a64e00dc30f991df14fd4efd5e8ccb6965f8b281f67",
+          "status": "PASS",
+          "started_utc": "2026-12-11T02:25:15Z",
+          "finished_utc": "2026-12-11T05:19:45Z",
+          "load_average_1min_before_after": [
+            "1.56",
+            "1.47"
+          ],
+          "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+          "package_sha256": "9940e420bc3cf8a015384eed47f7c820887fb2bee61bdbae3b5cf1b6faae843b",
+          "query_status": "PASS",
+          "timing_closure": {
+            "window_seconds": 10470,
+            "warmups_and_samples_seconds": 8961.2,
+            "left_for_the_two_plain_plans_and_two_analyzed_plans_seconds": 1508.8,
+            "fastest_sample_of_each_arm_seconds": 1476.0,
+            "analyzed_plan_execution_times_seconds": {
+              "off": 1436.426,
+              "on": 72.568
+            },
+            "analyzed_minus_fastest_sample_seconds": {
+              "off": 31.144,
+              "on": 1.84
+            },
+            "note": "the two analyzed plans are full executions; each duration is the Execution Time of the arm's analyzed plan in the receipt (EXPLAIN ANALYZE reports it with TIMING OFF). The window is stamped to the second, so the time left is approximate to about a second: where the two analyzed plans take a little more than the time left, the stamps undercount by up to a second at each end"
+          }
+        },
+        "sf1": {
+          "file": "q35-pullup-dataserver3-sf1.json",
+          "sha256": "215023c91878e536e60a1d8863d7bb095135b98f745f0cfb1c35d06118422356",
+          "status": "PASS",
+          "started_utc": "2026-12-11T02:21:21Z",
+          "finished_utc": "2026-12-11T02:25:15Z",
+          "load_average_1min_before_after": [
+            "0.97",
+            "1.56"
+          ],
+          "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+          "package_sha256": "9940e420bc3cf8a015384eed47f7c820887fb2bee61bdbae3b5cf1b6faae843b",
+          "query_status": "PASS",
+          "timing_closure": {
+            "window_seconds": 234,
+            "warmups_and_samples_seconds": 198.9,
+            "left_for_the_two_plain_plans_and_two_analyzed_plans_seconds": 35.1,
+            "fastest_sample_of_each_arm_seconds": 32.4,
+            "analyzed_plan_execution_times_seconds": {
+              "off": 26.834,
+              "on": 7.858
+            },
+            "analyzed_minus_fastest_sample_seconds": {
+              "off": 2.088,
+              "on": 0.184
+            },
+            "note": "the two analyzed plans are full executions; each duration is the Execution Time of the arm's analyzed plan in the receipt (EXPLAIN ANALYZE reports it with TIMING OFF). The window is stamped to the second, so the time left is approximate to about a second: where the two analyzed plans take a little more than the time left, the stamps undercount by up to a second at each end"
+          }
+        }
+      },
+      "arms": {
+        "sf10-off": {
+          "samples": 5,
+          "median_seconds": 1418.7130533214658,
+          "min_seconds": 1405.2825533989817,
+          "max_seconds": 1441.127747219056,
+          "head_gets": 0,
+          "range_gets": 2016,
+          "whole_gets": 22,
+          "range_bytes": 189276616,
+          "stream_gets": 5,
+          "whole_bytes": 200775,
+          "stream_bytes": 5924,
+          "analyzed_plan_scans": [
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 14401261.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 28.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 123,
+              "actual_rows": 165.9
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            }
+          ],
+          "subplan_loops": [
+            123
+          ]
+        },
+        "sf10-on": {
+          "samples": 5,
+          "median_seconds": 72.12404542416334,
+          "min_seconds": 70.7284355442971,
+          "max_seconds": 72.5118986852467,
+          "head_gets": 0,
+          "range_gets": 2016,
+          "whole_gets": 22,
+          "range_bytes": 189276616,
+          "stream_gets": 5,
+          "whole_bytes": 200775,
+          "stream_bytes": 5924,
+          "analyzed_plan_scans": [
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 14401261.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 14401261.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 28.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            }
+          ],
+          "subplan_loops": []
+        },
+        "sf1-off": {
+          "samples": 5,
+          "median_seconds": 25.29760673455894,
+          "min_seconds": 24.745984967797995,
+          "max_seconds": 26.651094991713762,
+          "head_gets": 0,
+          "range_gets": 248,
+          "whole_gets": 10,
+          "range_bytes": 17770273,
+          "stream_gets": 5,
+          "whole_bytes": 49388,
+          "stream_bytes": 4246,
+          "analyzed_plan_scans": [
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 1441548.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 9.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 17,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 17,
+              "actual_rows": 93.47
+            }
+          ],
+          "subplan_loops": [
+            17
+          ]
+        },
+        "sf1-on": {
+          "samples": 5,
+          "median_seconds": 7.85423082113266,
+          "min_seconds": 7.673530416563153,
+          "max_seconds": 7.967287855222821,
+          "head_gets": 0,
+          "range_gets": 248,
+          "whole_gets": 10,
+          "range_bytes": 17770273,
+          "stream_gets": 5,
+          "whole_bytes": 49388,
+          "stream_bytes": 4246,
+          "analyzed_plan_scans": [
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 1441548.0
+            },
+            {
+              "relation": "catalog_sales",
+              "actual_loops": 1,
+              "actual_rows": 1441548.0
+            },
+            {
+              "relation": "date_dim",
+              "actual_loops": 1,
+              "actual_rows": 91.0
+            },
+            {
+              "relation": "item",
+              "actual_loops": 1,
+              "actual_rows": 9.0
+            }
+          ],
+          "subplan_loops": []
+        }
+      },
+      "artifact_under_test": {
+        "source_sha": "bb950b636722297e0b52981cbe8cb94cf1519f0c",
+        "package_sha256": "9940e420bc3cf8a015384eed47f7c820887fb2bee61bdbae3b5cf1b6faae843b",
+        "postgres": "PostgreSQL 20devel",
+        "lakehouse": "pgdatalake-core 0.1.0 (M0)",
+        "extension_version": "1.41",
+        "buildtype": "release",
+        "llvm_jit": "disabled",
+        "package": "lakehouse.so of the install tree on dataserver3, as meson install wrote it (stripped)",
+        "cc": "gcc 15.2.0",
+        "deployment": "the source of the commit exported as an archive, a release build on dataserver3, installed over the session's own tree with an absolute destdir onto the cluster of the 2026-12-10 redeploy; the catalog version is unchanged, so the cluster was kept, the extension updated to 1.41 and the attachments ANALYZEd again"
+      },
+      "server_host": {
+        "kernel": "7.0.0-30-generic",
+        "os": "Ubuntu 26.04 LTS",
+        "cpu_model": "Intel(R) Xeon(R) CPU E5-2630L v3 @ 1.80GHz",
+        "cpus_visible": 32,
+        "mem_total_kib": 32194488,
+        "block_devices": [
+          {
+            "name": "sda",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdb",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdc",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdd",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sde",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdf",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdg",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdh",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdi",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdj",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          },
+          {
+            "name": "sdk",
+            "rota": 1,
+            "size": "419.2G",
+            "type": "disk",
+            "model": "LOGICAL VOLUME"
+          }
+        ],
+        "storage_layout_observed": {
+          "object_store_data": "Garage's data directory is a bind mount from the operator's home on the root filesystem: an LVM logical volume of 100G on the system disk, ROTA 1",
+          "raid": "md0, RAID10 over ten 419.2G devices (sdb to sdk), 2T, ROTA 1; the system disk sda holds the root filesystem, so the store's data is on the system volume and not on the RAID",
+          "block_devices": "eleven 419.2G rotational devices, sda to sdk, all ROTA 1"
+        }
+      },
+      "topology": {
+        "postgresql": "dataserver3, loopback",
+        "catalog": "Lakekeeper on the same host (container image quay.io/lakekeeper/catalog:latest-main), warehouse 'smoke'",
+        "object_store": "Garage on the same host (container image dxflrs/garage:v1.1.0), bucket 'warehouse'",
+        "route": "both reached on the host's own loopback, 127.0.0.1:8181 for the catalog and 127.0.0.1:19000 for S3; no forwarders. The object-store credentials are the rig's own; they are in no record."
+      },
+      "server_settings": {
+        "shared_preload_libraries": "lakehouse (read on the host, not a setting the runner records)",
+        "shared_buffers": "128MB (read on the host, not a setting the runner records)",
+        "work_mem": "4MB",
+        "jit": "off",
+        "max_parallel_workers_per_gather": "2 (the server's default; this set pins nothing)",
+        "lakehouse.stats_source": "recorded (the build's default at the time; not a setting the runner records)",
+        "analyze": "the three attachments of each profile were ANALYZEd by the benchmark role before the run",
+        "other_settings": "the server's defaults; the subset the runner observes is recorded in each receipt under observed_settings"
+      }
+    }
+  },
+  "dataset": {
+    "sf10": {
+      "namespace": "tpcds",
+      "tables": {
+        "catalog_sales": {
+          "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+          "snapshot_id": "1016580327535227548",
+          "data_files": 55,
+          "records": 14401261,
+          "reference_extract": {
+            "rows": 14401261,
+            "parquet_sha256": "0d5f46ad024d45d8d6f3ab6a8e4259502c78124125c292221252dfb98db4d2e2",
+            "parquet_bytes": 94708056,
+            "fields": [
+              [
+                "cs_sold_date_sk",
+                "int64"
+              ],
+              [
+                "cs_item_sk",
+                "int64"
+              ],
+              [
+                "cs_ext_discount_amt",
+                "decimal128(7, 2)"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "date_dim": {
+          "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+          "snapshot_id": "4331476042592330844",
+          "data_files": 1,
+          "records": 73049,
+          "reference_extract": {
+            "rows": 73049,
+            "parquet_sha256": "07a501f5af62e5716498faa9fb8578d152fb8793798ee93f7226bab33162af90",
+            "parquet_bytes": 1168507,
+            "fields": [
+              [
+                "d_date_sk",
+                "int64"
+              ],
+              [
+                "d_date",
+                "date32[day]"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "item": {
+          "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+          "snapshot_id": "3689458578731196815",
+          "data_files": 1,
+          "records": 102000,
+          "reference_extract": {
+            "rows": 102000,
+            "parquet_sha256": "59df857eb2f98aaaf9751d58f6dd6b1434b25def29ec4f1b30ddae58d3834b9e",
+            "parquet_bytes": 2375963,
+            "fields": [
+              [
+                "i_item_sk",
+                "int64"
+              ],
+              [
+                "i_item_id",
+                "string"
+              ],
+              [
+                "i_manufact_id",
+                "int64"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        }
+      }
+    },
+    "sf1": {
+      "namespace": "tpcds_sf1",
+      "tables": {
+        "catalog_sales": {
+          "uuid": "01a20b45-567b-72a1-b3c2-40cac1b22dc5",
+          "snapshot_id": "6059338192992041751",
+          "data_files": 6,
+          "records": 1441548,
+          "reference_extract": {
+            "rows": 1441548,
+            "parquet_sha256": "d6bfe2861e4a12bcf4cba420a28240b05902fa9a88ccb62f5e789742c7e4afc5",
+            "parquet_bytes": 8744993,
+            "fields": [
+              [
+                "cs_sold_date_sk",
+                "int64"
+              ],
+              [
+                "cs_item_sk",
+                "int64"
+              ],
+              [
+                "cs_ext_discount_amt",
+                "decimal128(7, 2)"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "date_dim": {
+          "uuid": "01a20b45-60c0-7247-9613-d66f4cfc22fd",
+          "snapshot_id": "242371473853207646",
+          "data_files": 1,
+          "records": 73049,
+          "reference_extract": {
+            "rows": 73049,
+            "parquet_sha256": "4ebbf8492946c073cdea3ace75d69f98b76f3e6c68c01ea35e5fbe2f0a69dc26",
+            "parquet_bytes": 1168591,
+            "fields": [
+              [
+                "d_date_sk",
+                "int64"
+              ],
+              [
+                "d_date",
+                "date32[day]"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        },
+        "item": {
+          "uuid": "01a20b45-61a5-74df-a8cd-b28c9e9841e2",
+          "snapshot_id": "3190359019823815426",
+          "data_files": 1,
+          "records": 18000,
+          "reference_extract": {
+            "rows": 18000,
+            "parquet_sha256": "c0e157709ccd5f607ac282b30187e702ed088d788c032051782c463f3d29d4fb",
+            "parquet_bytes": 421105,
+            "fields": [
+              [
+                "i_item_sk",
+                "int64"
+              ],
+              [
+                "i_item_id",
+                "string"
+              ],
+              [
+                "i_manufact_id",
+                "int64"
+              ]
+            ],
+            "tool": "pyiceberg 0.12.0 scan of the pinned snapshot, q35's columns only"
+          }
+        }
+      }
+    }
+  },
+  "reference_result": {
+    "sf10": {
+      "engine": "DuckDB 1.4.4: the shipped query text run verbatim over the pinned extracts",
+      "value": "241680.96",
+      "row_count": 1,
+      "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+      "cross_check": {
+        "postgresql_heap_decorrelated": {
+          "value": "241680.96",
+          "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+          "agree": true,
+          "sql": "with threshold as (\n    select cs_item_sk, 1.3 * avg(cs_ext_discount_amt) as threshold\n    from catalog_sales join date_dim on d_date_sk = cs_sold_date_sk\n    where d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n    group by cs_item_sk)\nselect sum(cs_ext_discount_amt) as \"excess discount amount\"\nfrom catalog_sales\njoin item on i_item_sk = cs_item_sk\njoin date_dim on d_date_sk = cs_sold_date_sk\njoin threshold on threshold.cs_item_sk = item.i_item_sk\nwhere i_manufact_id = 722\n  and d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n  and cs_ext_discount_amt > threshold.threshold\nlimit 100",
+          "note": "a cross-check of the value, not the reference: heap tables of this build without indexes, loaded from the same extracts. On them the shipped text plans as a correlated SubPlan per outer row and had not finished after ten minutes at SF10, so the equivalent form above states the threshold per item as a grouped aggregate joined once"
+        },
+        "tracked_audit": {
+          "file": "specs/lakehouse/modules/fixtures/tpcds-hotspots/result-audit/sf10-lakekeeper-q35.json",
+          "pins_equal": true,
+          "value_equal": true,
+          "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781"
+        }
+      },
+      "note": "taken from the reuse-defaults receipts of 2026-12-10, which read these same pins; every attempt of every passing arm here returned its digest"
+    },
+    "sf1": {
+      "engine": "DuckDB 1.4.4: the shipped query text run verbatim over the pinned extracts",
+      "value": "16752.74",
+      "row_count": 1,
+      "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+      "cross_check": {
+        "postgresql_heap_decorrelated": {
+          "value": "16752.74",
+          "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+          "agree": true,
+          "sql": "with threshold as (\n    select cs_item_sk, 1.3 * avg(cs_ext_discount_amt) as threshold\n    from catalog_sales join date_dim on d_date_sk = cs_sold_date_sk\n    where d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n    group by cs_item_sk)\nselect sum(cs_ext_discount_amt) as \"excess discount amount\"\nfrom catalog_sales\njoin item on i_item_sk = cs_item_sk\njoin date_dim on d_date_sk = cs_sold_date_sk\njoin threshold on threshold.cs_item_sk = item.i_item_sk\nwhere i_manufact_id = 722\n  and d_date between '2001-03-09' and (cast('2001-03-09' as date) + interval '90 days')\n  and cs_ext_discount_amt > threshold.threshold\nlimit 100",
+          "note": "a cross-check of the value, not the reference: heap tables of this build without indexes, loaded from the same extracts. On them the shipped text plans as a correlated SubPlan per outer row and had not finished after ten minutes at SF10, so the equivalent form above states the threshold per item as a grouped aggregate joined once"
+        },
+        "tracked_fixture": {
+          "file": "specs/lakehouse/modules/fixtures/q35-duckdb-comparison.json",
+          "pins": {
+            "catalog_sales": "9007199254741221",
+            "date_dim": "9007199254741222",
+            "item": "9007199254741223"
+          },
+          "pins_equal": false,
+          "value_equal": true,
+          "sha256": "2de8c7c8f1e046e22cc4dd295fb46c25804e78f50969eb49d05023cac90811de",
+          "digest_equal": true,
+          "note": "a different copy of the SF1 data at other pins: it corroborates the value across datasets and is not same-pin evidence"
+        }
+      },
+      "note": "taken from the reuse-defaults receipts of 2026-12-10, which read these same pins; every attempt of every passing arm here returned its digest"
+    }
+  },
+  "protocol": {
+    "runner": "scripts/perf/lakehouse_perf.py --suite tpcds --qualification-set q35-pullup --samples 5 --timeout 3600, one invocation per profile, host and attempt: five in all, one receipt each, the runner on the server's own host",
+    "warmup": "one unrecorded attempt per arm",
+    "order": "alternates between pairs, in one backend",
+    "cache_state": "after_warmup",
+    "timeout_seconds": 3600,
+    "what_the_arm_sets": "only lakehouse.agg_pullup; every other setting is the server's, and the subset the runner observes is recorded in each receipt",
+    "timestamps_and_load": "started and finished are read by the wrapper script from the clock immediately before and after each runner process, to the second; the load averages are read from /proc/loadavg at the same moments and are coarse on WSL2",
+    "ledgers": "the planner pair records the origin ledger (lakehouse.origin_stats()) only; the catalog request ledger is not read by this set",
+    "parallelism": "the server's max_parallel_workers_per_gather (2) is in force in this set and the runner pins nothing, but the plan of every arm in every receipt is serial (no Gather node), so each origin ledger counts its whole statement"
+  },
+  "evidence": {
+    "class": "Local runtime (RULES section 10): PostgreSQL and the extension on each named host profile",
+    "request_counts": "the server's own origin ledger per attempt since its reset: logical operations, not a wire capture",
+    "latency": "local runtime, medians of five attempts after a warmup; not a provider claim. The two hosts were run on the same day, at the same commit and the same pins, but differ in more than hardware: on wsl2-dev the store is reached over the LAN, on dataserver3 over loopback"
+  }
+}
