@@ -8,6 +8,8 @@ batch_fill.c
 lakehouse_sql.c
 fdw_analyze.c
 agg_pullup.c
+q4_pivot.c
+planner_rewrites.c
 count_exists.c
 reader_quals.c
 reader_scope.c

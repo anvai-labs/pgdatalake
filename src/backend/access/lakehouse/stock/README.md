@@ -30,3 +30,35 @@ Omit `snapshot_id` to resolve the current table state at execution. A stock read
 For an ordinary serial scan PostgreSQL supplies the role whose privileges apply to the foreign table. An owner-rights view uses the owner mapping, while a security-invoker view uses the caller mapping. The FDW resolves the mapping at execution, including when a generic prepared plan is reused. Plan sizing uses local statistics if available and PostgreSQL’s foreign-table estimate otherwise. This trades remote cardinality estimates for local planning. EXPLAIN can still start a scan to produce its execution diagnostics.
 
 The additive v1 smoke check `view_mapping_roles` exercises both view modes and dropping the owner mapping between executions at one explicit pin. The positive result covers SQL mapping selection. Storage-root isolation, shared cache authorization, and hosted routing require their own evidence.
+
+## Opt-in CTE pivot
+
+Stock PG19 leaves `lakehouse.q4_pivot` off by default. To try the shared
+rewrite on eligible grouped CTE self-joins, load the module in the backend
+**before planning**. An administrator can use a session preload or run
+
+```sql
+LOAD 'anvai_lake_fdw';
+SET lakehouse.q4_pivot = on;
+```
+
+The first statement that causes PostgreSQL to load the FDW can already be
+in planning. A custom setting alone cannot install the hook. Check
+`EXPLAIN (VERBOSE, COSTS OFF)` for filtered aggregates and, when the
+branches merge, `any_value`. Local dimensions can join a lakehouse fact
+table. Heap-only CTEs and CTEs that name another FDW handler keep their
+ordinary plans. Parent scans that may expand to partitions or inheritance
+children also keep the ordinary plan, even when every child is local.
+An explicit `ONLY` scan avoids that expansion.
+
+The planner checks the switch and handler identity when it builds a plan.
+After switching settings, renaming the handler or changing its extension
+membership, run `DISCARD PLANS` in each affected session or reconnect.
+Otherwise an existing generic plan can retain the old choice.
+
+Review [entry 3](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#5-remedy-registry-l1)
+before enabling the rewrite. Grouping can change floating-point addition
+order and a default CTE can skip unrequested years. Use exact decimal
+inputs for reproducible totals and `AS MATERIALIZED` to retain an explicit
+evaluation fence. The [stock fixture](../../../../test/lakehouse/fixtures/stock-pivot-check.py)
+checks the shipped q4 and q11 SQL against DuckDB on a disposable database.

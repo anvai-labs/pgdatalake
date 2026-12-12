@@ -10,6 +10,18 @@ The [PGXS package](../../../src/backend/access/lakehouse/stock/README.md) builds
 
 The [stock smoke](../../../src/test/lakehouse/fixtures/stock-fdw-check.py) uses an unmodified 19.0 server, an external Trino write and a real v2 position delete. It checks the original and restored databases against Trino at both exact snapshot IDs, a generic prepared current-state query across the external commit, and rejection of foreign INSERT, UPDATE and DELETE. This is source-build and correctness evidence for the local REST/S3-compatible profile. Signed binary distribution, an upgrade from a released stock predecessor, permission/tenant scope and additional real cloud profiles require separate receipts.
 
+The optional [grouped CTE pivot](../19-query-shape-taxonomy-and-cost-model.md#5-remedy-registry-l1)
+uses the shared PostgreSQL planner implementation. Stock PG19 requires
+`lakehouse.q4_pivot=on` and a loaded FDW library before planning. The CTE
+must directly reference a foreign table served by the extension's handler.
+The stock adapter declines CTEs that also name a different foreign handler
+or scan parents that could expand into partitions or inheritance children.
+This policy applies at planning time. Discard cached plans in each affected
+session after renaming the handler or changing its extension membership.
+The [stock pivot check](../../../src/test/lakehouse/fixtures/stock-pivot-check.py)
+uses loopback REST and object fixtures with pinned Iceberg v2 tables and
+position deletes. The existing SQL installation and upgrade graph apply.
+
 ## Implementation
 
 1. Prototype a read-only FDW package on a declared unpatched PostgreSQL version. Split build dependencies from the custom TableAM and parser. Use table options for exact snapshot pinning and documented attach/import UX using the existing validator and mappings where applicable. *(Amended 2026-12-08: the package also carries the opt-in direct-append band — module 05b — qualified on it by `fdw-direct-write-check.py --stock`.)*

@@ -19,7 +19,7 @@ VECTOR_PATH = (
     Path(__file__).resolve().parents[4]
     / "specs/lakehouse/modules/fixtures/embedded-reader-v1.json"
 )
-ARROW_TYPES = {"long": pa.int64(), "string": pa.string()}
+ARROW_TYPES = {"int": pa.int32(), "long": pa.int64(), "double": pa.float64(), "string": pa.string()}
 POSITION_FIELDS = [
     {"id": 2147483546, "name": "file_path", "type": "string", "required": True},
     {"id": 2147483545, "name": "pos", "type": "long", "required": True},
@@ -324,7 +324,8 @@ def materialize(vector, root, location=None):
         )
         + "\n"
     )
-    write_stream(root, vector["stream_fixture"])
+    if "stream_fixture" in vector:
+        write_stream(root, vector["stream_fixture"])
     return metadata_path
 
 

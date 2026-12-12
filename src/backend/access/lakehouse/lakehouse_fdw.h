@@ -11,6 +11,7 @@
 #include "port/atomics.h"
 #include "foreign/fdwapi.h"
 #include "nodes/pathnodes.h"
+#include "optimizer/planner.h"
 #include "utils/palloc.h"
 #include "pg_datalake_core.h"
 #include "lakehouse.h"
@@ -143,6 +144,7 @@ extern bool lakehouse_trivial_count_shape(Query *parse);
 extern double lakehouse_parallel_divisor(Path *path);
 
 /* fdw.c */
+extern bool lakehouse_is_fdw_relation(Oid relid, Oid extid);
 extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts);
 
 /* fdw_plan.c */
@@ -178,7 +180,11 @@ extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
 										double *totalrows,
 										double *totaldeadrows);
 
-/* fdw_exec.c */
+/* Planner rewrites and package hooks */
+extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous,
+											  Query *parse, const char *query_string,
+											  int cursor_options, ParamListInfo params,
+											  ExplainState *es);
 extern void lakehouse_agg_pullup_guc_init(void);
 extern void lakehouse_agg_pullup(Query *parse);
 extern bool lakehouse_safe_reader_predicate(Node *node);
@@ -187,6 +193,7 @@ extern void lakehouse_rewrite_count_exists(Query *parse);
 extern void lakehouse_fdw_install_planner_hook(void);
 #endif
 
+/* fdw_exec.c */
 extern void lakehouse_BeginForeignScan(ForeignScanState *node, int eflags);
 extern TupleTableSlot *lakehouse_IterateForeignScan(ForeignScanState *node);
 extern void lakehouse_ReScanForeignScan(ForeignScanState *node);

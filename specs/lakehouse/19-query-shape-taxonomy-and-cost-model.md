@@ -429,16 +429,57 @@ Each entry: matcher (deterministic, fail-safe declines), rewrite (equivalence pr
 - **Before any fold**, even for one leaf, apply the representation and comparison checks below to every grouping column. Require built-in B-tree and any applicable hash families and comparison functions. A user-defined default varchar operator class can combine case-distinct strings even under C collation. Use the same scalar type list for literal discriminators. Both operands of remaining comparisons must be those scalars or numeric, real or double precision. Even a built-in array comparison can invoke user-defined element equality and change its call count. Require identical leaf and resolved types, typmods and collations, a valid deterministic collation for collatable types and the same grouping equality. A timestamp promoted across a daylight-saving gap can otherwise combine distinct groups. Preserve branch-local aggregate type coercions separately.
 - Check volatility over the full query including join conditions. Reject outer explicit joins whose alias Vars may hide redirected reads. Only relations, inner joins and grouping entries are eligible in the leaf range table. Decline relations with virtual generated columns because core expands their expressions later. A pushed year filter could otherwise evaluate a division on a row rejected by a join. Require the default ascending or descending scalar ordering on outer keys because custom sort operators can invoke an unseen comparator. Leaf WHERE and ON admit conjunctions of direct int4 or int8 equalities between columns or literals and int4 column membership in a literal int4 list. SQL/JSON constructors and polymorphic concatenation can dispatch to a volatile cast invisible to the expression walker. Require each discriminator to be a literal or an actual grouping column. A primary key on a parent does not establish that its inherited rows agree on the discriminator. Lateral sources and references to earlier CTEs decline before adding a query level.
 - **Branch merge law (B5-A1)**: Check the current role's EXECUTE privilege for the added `any_value` aggregate. Preserve the unmerged fold when permission is absent. Track role and function dependencies on either decision so a prepared query replans after a role or grant change. For eligible queries, mutually-exclusive `UNION ALL` branches with identical remaining `GROUP BY G` positions are wrapped in one `GROUP BY G` query merging appended clone columns with `any_value()` only when every column in `G` has a deterministic, representation-unique type (`int2`/`int4`/`int8`, `bool`, `date`, `time`, `timestamp`, `timestamptz`, `text`/`varchar` with deterministic collation, `name`, `uuid`, `bytea`) with valid default `<`/`=` operators — never collapsing equal-but-distinguishable values (`numeric` scale, `float8` `-0`/`+0`, `timetz`, `bpchar`, non-deterministic collations or custom enum equivalence) or failing on non-sortable types (`xid`).
-- **GROUP BY coarsening law (fork-specific)**: this fork's parser rewrites grouped outputs to GROUP Vars over an `RTE_GROUP` whose `groupexprs` mirror the GROUP BY traversal; `flatten_group_exprs` explicitly does NOT descend into Aggref args or aggfilter. Therefore: (a) discriminator group expressions may only be removed when they form a **trailing suffix** of groupexprs leaving at least one `GROUP BY` column (q4: d_year is last); groupClause and groupexprs are truncated in lockstep; (b) FILTER conditions use a fresh copy of the underlying base `Var` from groupexprs, never the GROUP Var and never shared across clones; (c) conditions are built **per leaf** from that branch's own expressions — a const discriminator (q4's sale_type) differs per branch and sharing the first leaf's condition contaminates the others.
+- **GROUP BY coarsening law.** Both stock PostgreSQL 19 and the fork represent grouped outputs as GROUP Vars over an `RTE_GROUP` whose `groupexprs` mirror the GROUP BY traversal. `flatten_group_exprs` skips the arguments and filters of an Aggref. Remove discriminator expressions only as a **trailing suffix** of `groupexprs` that leaves at least one grouping column. In q4, `d_year` is last. Truncate `groupClause` and `groupexprs` together. Build each FILTER from a fresh copy of the underlying base `Var` and use the constant values of its own branch. For example, `sale_type` differs by channel in q4.
 - **Tied extrema.** A tied MIN or MAX must have one representation. Admit integer and supported date/time overloads, plus fixed-scale numeric columns. Unconstrained numeric scale affects the precision of later division. Floating signed zero and text collation ties also keep the ordinary plan.
 - **Numeric reproducibility.** Keep the ordinary plan for SUM(money), SUM(interval) and AVG(interval). A different order can overflow an intermediate value even for a requested group whose final result fits. Unordered floating-point SUM and AVG can round differently when grouping changes the order of addition. Cancellation and intermediate overflow can even change a threshold decision or raise an error. Use exact decimal measures for reproducible comparisons. The DuckDB fixture uses binary-exact amounts for qualifying rows and tests an extreme ratio on an absent join pair. No general cross-engine floating-point equality is claimed.
 - **Evaluation scope.** Measures are direct inputs or the additive numeric or double precision expressions used in the shipped price queries, with division limited to a literal two. A default CTE can skip unrequested groups. For example, an overflowing sum confined to a discarded third year can disappear. Use explicit `AS MATERIALIZED` to keep that evaluation fence. Compare rows for defined results and verify errors at explicit fences separately.
 - **Missing groups.** A join filter can run after a scan predicate. Proving final NULL rejection alone cannot prevent an exception from a synthetic row. Limit each remaining conjunct to a strict B-tree comparison over simple values or the single-WHEN aggregate ratio with a constant fallback. Require the numerator and denominator to be aggregate columns from different aliases. Once the truth proof succeeds, add a scan filter per alias requiring at least one non-NULL clone. This excludes a missing year before it can form a join pair that evaluates an unrelated overflowing ratio. Keep the original plan for other expressions. This rule covers synthetic rows only. With three or more aliases a different join order can evaluate a ratio between two real groups before a third alias eliminates the pair. Ensure the CASE guards the actual divisor and that division is defined for every candidate pair, including pairs absent from the final answer. A change of join order can expose a division by zero or overflow there. The matcher supports the six-reference q4 and four-reference q11 shapes without requiring a separate presence column or a new subquery for every alias.
-- **Output-width law (fork-specific)**: Before widening, require `base columns + distinct keys × aggregate columns <= MaxTupleAttributeNumber`. Each intermediate UNION must agree with the final output types, typmods and collations. Otherwise an earlier rounding step could disappear. Appended clone columns must be added to every width descriptor: branch leaf targetLists, every SetOperationStmt's colTypes/colTypmods/colCollations (visiting both sides without short-circuiting), the CTE query's own targetList (as Vars over the leftmost leaf — `flatten_simple_union_all` makes it the CTE's physical output), `ctecoltypes/coltypmods/colcollations`, and each reference/branch RTE's `coltypes` + `eref->colnames`.
+- **Output-width law.** Before widening, require `base columns + distinct keys × aggregate columns <= MaxTupleAttributeNumber`. Each intermediate UNION must agree with the final output types, typmods and collations. Otherwise an earlier rounding step could disappear. Append clone columns to every width descriptor, including branch leaf targetLists, every SetOperationStmt's colTypes/colTypmods/colCollations (visiting both sides without short-circuiting), the CTE query's own targetList (as Vars over the leftmost leaf — `flatten_simple_union_all` makes it the CTE's physical output), `ctecoltypes/coltypmods/colcollations`, and each reference/branch RTE's `coltypes` + `eref->colnames`.
 - **Branch types may differ** (real schemas mix double precision and numeric money columns): each branch contributes its own native Aggref clone; column metadata comes from the UNION's resolved type in `ctecoltypes`, and each conversion must be identity, a binary relabel or a strict immutable built-in implicit cast. A custom implicit cast could turn NULL into a fabricated value after validation. Different aggregate positions decline. Clones are never shared across branches — a foreign branch's Aggref carries Vars over the wrong base relation.
 - **Pre-mutation contract (binding)**: every decline is decided in a validation pass BEFORE the first mutation; mid-mutation declines are internal errors, never reachable. The sweep covers fromlist `JoinExpr` ON quals, remaining quals, `targetList`, and nested `SubLink` `Query` subtrees (via `query_tree_walker`, checking root nodes as well as children) — any whole-row reference, any discriminator read in remapped locations, any `agg`/`disc` read in join ON, or any column read at depth > 0 declines the whole rewrite.
 - Declines keep the ordinary plan (fail-safe); DEBUG1 receipts name every decline reason so a silent decline cannot pass review or the fixture. Fixture: `src/test/lakehouse/fixtures/q4-pivot-check.py` (oracle A/B with the gate, DEBUG receipt assert, B5-A1/C pins, decline-preservation cases, mixed branch types, and soundness regression cases).
 - The independent [DuckDB parity check](../../src/test/lakehouse/fixtures/q4-pivot-parity.py) runs the shipped q4 and q11 text over three small deterministic datasets. Require identical ordered rows with duplicates for the ordinary and folded PostgreSQL plans with hash aggregation enabled and disabled. Require the merge receipt on both enabled runs. Use PostgreSQL alone for SQLSTATE, precision, collation and volatility checks.
+
+### PostgreSQL hosts for entry 3
+
+Both builds compile [the same matcher and transformation](../../src/backend/access/lakehouse/q4_pivot.c).
+The [planner adapter](../../src/backend/access/lakehouse/planner_rewrites.c)
+sets the package default, checks host scope over the collected CTE leaves,
+calls the next planner once and records the role and aggregate dependencies
+on the resulting plan. The fork keeps its default on, including eligible
+heap queries. Its managed COUNT rewrite and CTE statistics collection stay
+on the fork. Collect statistics before the pivot removes discriminator
+predicates and end the statistics scope on success or error.
+
+The stock PG19 preview defaults to off. Load `anvai_lake_fdw` before
+planning and enable `lakehouse.q4_pivot` independently of
+`lakehouse.agg_pullup`. Require a direct foreign input with the extension's
+handler in the candidate CTE. Local tables can supply dimension rows.
+Decline any direct foreign input with another handler. Core expands
+partitions and inheritance children after this hook, so the stock adapter
+also declines parent scans that may include descendants. Check the
+partitioned relation kind or PostgreSQL's `has_subclass` flag when
+inheritance is enabled. The flag can remain set after a child is dropped.
+This conservative check avoids opening descendants. An explicit `ONLY`
+scan still qualifies for the usual checks.
+
+The scope check reads PostgreSQL catalogs at plan time. The FDW retains
+its existing planning, mapping and execution rules. A generic plan can
+survive a setting change or a metadata-only change such as renaming the
+handler or detaching it from the extension. Run `DISCARD PLANS` in each
+affected session or reconnect to apply the new policy to cached queries.
+The role and `any_value` grant dependencies above replan automatically.
+
+The [stock fixture](../../src/test/lakehouse/fixtures/stock-pivot-check.py)
+uses five Iceberg v2 tables at pin 501 with position deletes. Compare q4
+and q11 ordered rows and multiplicities with DuckDB, the disabled plan and
+an explicit materialization fence. Require foreign scans, filtered
+aggregates and the branch merge on the enabled queries. Check separate
+heap, unrelated-handler and mixed-handler plans, including a foreign
+partition and an inherited foreign child. Check that a discarded generic
+plan no longer folds after the handler is renamed or detached. Repeat the
+generic plan role and grant sequence used by the fork. This local
+correctness check does not qualify a stock performance default.
 
 ### Joined-input extension to entry 1
 
@@ -804,7 +845,7 @@ relsize slice grounds the cost model in Iceberg metadata:
   estimated `4.22e15` rows). `lakehouse.cte_stats_hook` (planning input only,
   §6.1 doctrine) collects both discriminator equality literals (`>= 2`
   distinct literals) and CTE self-join keys (`Var(ref1, a) = Var(ref2, a)`)
-  before `q4_pivot_apply` runs, chains to `prev_stats_hook` on decline, and
+  before `lakehouse_q4_pivot_apply` runs, chains to `prev_stats_hook` on decline, and
   unwinds its stack frame in `PG_FINALLY` on planning errors. When no
   literal entry matches a CTE column, it inspects the CTE's `subroot` (and
   all appendrel children of a flattened `UNION ALL` of grouped subqueries):
@@ -862,3 +903,8 @@ registry entry 2 for L1. Entry 1 already has two comparable variants (the
 ordinary correlated plan and the grouped rewrite), so entry 2 is required
 only to rank family-B alternatives. The labeled-sweep and cross-profile
 gates still apply to a fitted selector.
+
+On 2026-12-12 the PG19 package test superseded the fork-only description
+of the GROUP BY and output-width rules. Unmodified PG19 exposes the same
+group RTE and width descriptors needed by entry 3. Stock admission remains
+opt-in and restricted to queries using the FDW.
