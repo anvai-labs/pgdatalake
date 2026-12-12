@@ -133,9 +133,9 @@ def scan(files):
 
 WEIGHTS = "SELECT k,count(*) AS w FROM unnest(?::BIGINT[]) d(k) GROUP BY k"
 DIRECT = "SELECT count(*),count(v),sum(v) FROM ({}) f JOIN unnest(?::BIGINT[]) d(k) USING(k)"
-FOLD = ("SELECT coalesce(sum(w),0),coalesce(sum(w) FILTER (WHERE v IS NOT NULL),0),"
+FOLD = ("SELECT coalesce(sum(w),0)::BIGINT,coalesce(sum(w) FILTER (WHERE v IS NOT NULL),0)::BIGINT,"
         "sum(v::HUGEINT*w) FROM ({}) f JOIN (" + WEIGHTS + ") USING(k)")
-REDUCE = ("SELECT coalesce(sum(n::HUGEINT*w),0),coalesce(sum(valid::HUGEINT*w),0),"
+REDUCE = ("SELECT coalesce(sum(n::HUGEINT*w),0)::BIGINT,coalesce(sum(valid::HUGEINT*w),0)::BIGINT,"
           "sum(total*w) FROM ({}) f JOIN (" + WEIGHTS + ") USING(k)")
 
 

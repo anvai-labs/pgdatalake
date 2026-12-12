@@ -38,6 +38,17 @@ class PublishedJoin(unittest.TestCase):
                 result, = probe.replay([case], strategy, "weighted")
                 self.assertEqual(result["answer"], expected)
 
+    def test_partial_sql_types(self):
+        f = probe.write(self.root, "types", [(7, 5), (8, None)])
+        for strategy in probe.STRATEGIES:
+            with probe.duckdb.connect(config={"threads": 1}) as db:
+                lane = probe.Lane(db, strategy)
+                for keys in [(7, 7), (8,), ()]:
+                    with self.subTest(strategy=strategy, keys=keys):
+                        lane.run([f], keys, 1)
+                        self.assertEqual([str(field[1]) for field in db.description],
+                                         ["BIGINT", "BIGINT", "HUGEINT"])
+
     def test_full_matrix_and_invalidation(self):
         cases = probe.fixture(self.root, "unique", 3)
         for mode in probe.MODES:

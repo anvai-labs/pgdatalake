@@ -17,7 +17,7 @@ The [harness](../../../scripts/qualification/published_join.py) records
 versions, file identities, delete positions, dimensions, expected results,
 timings and materialization counts. The [tests](../../../scripts/qualification/test_published_join.py)
 cover both SQL null cases, duplicate matches, deletes, drift, file assignment,
-invalidation and deliberate disagreement with the oracle.
+invalidation, SQL result types and deliberate disagreement with the oracle.
 
 ```sh
 python -m pip install duckdb==1.4.4 pyarrow==20.0.0
@@ -82,21 +82,21 @@ After compaction only one host lane has work.
 
 | Population | Strategy | Serial | Engine | Alternate | Weighted |
 |---|---|---:|---:|---:|---:|
-| repeated | ordinary | 37.34 | 24.16 | 36.25 | 27.44 |
-| repeated | fold | 50.82 | 32.91 | 50.01 | 37.87 |
-| repeated | maintained | 31.51 | 25.83 | 34.15 | 29.55 |
-| repeated | files | 32.43 | 29.22 | 31.25 | 32.06 |
-| hot | ordinary | 89.92 | 50.57 | 90.82 | 65.68 |
-| hot | fold | 59.72 | 37.03 | 59.81 | 43.26 |
-| hot | maintained | 44.27 | 37.01 | 47.29 | 38.23 |
-| hot | files | 41.24 | 40.03 | 41.95 | 38.26 |
-| unique | ordinary | 9.77 | 11.05 | 11.14 | 10.94 |
-| unique | fold | 12.51 | 14.63 | 14.45 | 14.17 |
-| unique | maintained | 141.66 | 116.93 | 151.53 | 102.53 |
-| unique | files | 101.39 | 100.20 | 106.84 | 94.93 |
+| repeated | ordinary | 35.94 | 23.68 | 35.61 | 27.22 |
+| repeated | fold | 51.01 | 32.64 | 50.13 | 37.90 |
+| repeated | maintained | 31.19 | 24.90 | 33.41 | 29.00 |
+| repeated | files | 32.21 | 29.37 | 31.43 | 31.72 |
+| hot | ordinary | 88.10 | 50.48 | 89.39 | 64.15 |
+| hot | fold | 59.41 | 36.67 | 58.40 | 43.47 |
+| hot | maintained | 43.39 | 36.26 | 46.59 | 37.47 |
+| hot | files | 41.08 | 38.91 | 41.05 | 38.39 |
+| unique | ordinary | 9.58 | 11.20 | 11.13 | 11.03 |
+| unique | fold | 12.53 | 14.37 | 14.54 | 14.50 |
+| unique | maintained | 142.14 | 116.36 | 150.12 | 100.69 |
+| unique | files | 100.76 | 100.03 | 108.49 | 94.61 |
 
-For cycling keys the two-thread maintained control took 1.13 ms on the
-warm repeat versus 3.65 ms for the ordinary join. Across all seven
+For cycling keys the two-thread maintained control took 1.15 ms on the
+warm repeat versus 3.58 ms for the ordinary join. Across all seven
 operations ordinary won back the difference. With the hot key, folding
 and maintaining were effectively tied. With unique keys the initial
 per-file tables held 210,796 groups versus 2,048 for cycling keys.
@@ -111,8 +111,15 @@ derived tables. OS caches may be warm. CPU covers the process. File counts
 are logical inputs to SQL scans, not physical reads. Reported p95 and p99
 are both maxima at this sample size.
 
+A separate one-round pressure check at `--scale 8192 --rounds 1` finished
+44 of 48 cycles. Both host assignments ran out of memory on both retained
+strategies for initially unique keys. The corresponding single-instance
+strategies completed. The fixed split into two 64 MiB budgets can prevent
+one lane from using otherwise idle memory. The receipt does not identify
+the failing phase or prove the cause. Repeat before choosing a policy.
+
 Unmeasured here are peak RSS, actual storage requests and bytes, spill
 traffic, queue delay, network bytes, recovery and fully allocated cost.
 Zero scratch allowance tests only the in-memory path. Concurrent jobs,
-grant enforcement, pressure, partial failure and multi-machine trials
+grant enforcement, sustained pressure, partial failure and multi-machine trials
 remain open under 01k.
