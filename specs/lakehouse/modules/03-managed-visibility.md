@@ -689,7 +689,10 @@ SHA-256 of each copied payload against the sealed expected digest before
 emitting any row. Rescans use the retained copy. The C executor also needs
 to consume the shared [bounded observation](01-catalog-storage.md) and secure
 the transaction-scoped hold of [retention](retention.md). Reanchoring beyond retained history needs a
-durable membership checkpoint.
+durable membership checkpoint. Before enabling expiry, serialize every
+binding and anchor mutation including initial enrollment under the UUID
+publication key and revalidate after acquisition. Online re-anchoring
+remains a separate prerequisite for retiring an anchor during a cut.
 
 TableAM must additionally integrate own-command visibility and prove the whole
 statement pin vector before first output. The baseline `0A000` from the bound

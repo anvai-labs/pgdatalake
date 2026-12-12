@@ -60,21 +60,14 @@ its executor and its snapshot across fetches, and a cursor `WITH HOLD`
 persists its tuplestore and ends its executor at commit, after which no
 object is read again. The lock is released by the server at transaction end,
 needs no `EndScan` hook, and cannot leak past the transaction that took it. A
-crashed backend releases it with the transaction. A lock acquired inside a
-subtransaction is released when that subtransaction aborts, and the scan does
-not abort with it: a `FETCH` inside a savepoint or a PL/pgSQL `EXCEPTION`
-block installs the cut in the subtransaction, and the portal survives the
-rollback. The hold must therefore be owned by the top transaction. A cut
-installs at first fetch, which can run inside a subtransaction, so the
-implementation acquires the key with the top transaction's resource owner,
-not the current subtransaction's. `pg_advisory_xact_lock_shared` registers in
-`CurrentResourceOwner`, so the implementation calls `LockAcquire` under
-`TopTransactionResourceOwner` instead. Re-taking on each fetch is not enough:
-after `ROLLBACK TO SAVEPOINT` the scan runs with no lock until its next
-fetch, and a removal can win in that gap. The acceptance below has a red
-case for it. A cut established before a savepoint keeps its lock: the parent
-owns it, and `ROLLBACK TO SAVEPOINT` releases only what the subtransaction
-acquired.
+crashed backend releases it with the transaction. Acquire via `LockAcquire`
+under `TopTransactionResourceOwner` and restore the previous owner even on
+error. An acquisition under the current owner can instead follow a
+subtransaction or portal. A direct call inside a savepoint can lose its
+lock on rollback. For a pre-existing cursor, `PortalRunFetch` switches to
+the portal owner, so a fetch can survive that rollback even without the
+top-owner policy. Closing a portal must never shorten the hold. Reacquiring
+at the next fetch would leave a gap.
 
 Only the leader takes it. A parallel worker runs in its own backend, and a
 lock it takes is released when that worker exits, while the leader still
@@ -126,8 +119,8 @@ head's pin before proving it, which is a separate change.
 A cut that collides with a removal waits for it, bounded by `lock_timeout`
 and `statement_timeout`; it does not fail fast, because a refusal would be
 indistinguishable from a lost object. The wait is unbounded when both are
-zero, the default, so a removal must not hold `publication_key` across a long
-step 6; a deployment that needs a bound sets `lock_timeout`. `lock_timeout`
+zero, the default. Size the removal batch to bound step 6 and retain the
+keys throughout it. A deployment that needs a bound sets `lock_timeout`. `lock_timeout`
 raises the lock manager's `55P03`; `statement_timeout` raises `57014`. Both
 are retryable and neither is a retention error.
 
@@ -147,13 +140,13 @@ the enrollment, and the chain's pins stay while any binding can still select
 them; expiring either makes every later cut fail certification
 (`AncestryUnavailable`, `55000`).
 
-A cut selects only from the certified chain, so the third rule alone keeps a
-removal off every pin a cut can hold while the chain is intact. The lock is
-the backstop for a pin that leaves the chain: a re-enrollment moves the
-anchor, and the old anchor becomes expirable while a cut still holds it.
-There the second rule is what refuses the removal, and the acceptance below
-uses that case, because expiring a chain pin is refused by the third rule
-with no hold and proves nothing.
+The chain alone excludes every selectable pin while the chain is intact.
+A hold independently protects a pin if future online re-anchoring lets it
+leave the chain during a cut. Same-scope rotation keeps the immutable
+generation-one anchor. Enrollment and revocation currently require
+`ACCESS EXCLUSIVE` and cannot race an open reader on that relation.
+Online re-anchoring needs a durable membership checkpoint and a compatible
+locking protocol before that integrated race can be tested.
 
 One window remains. A removal can complete between a reader's catalog
 observation and its lock acquisition, so the reader acquires the key of a
@@ -183,14 +176,17 @@ shares `ReadUnavailable` with an absent held object, and the C mapping is by
 status alone, so one status cannot keep the observe 404 out of `LD001` while
 an absent data object is in it. Today a missing required object
 collapses into `ReadUnavailable`, and what that raises depends on the path
-(see Status).
+(see Status). Carry the typed result through task open and batch reads
+as well as scan start. The current null handle and integer plus error text
+in `ffi.rs` cannot carry the distinction reliably. Version those entry
+points and update every C consumer before enabling the mapping.
 
 ## Refusals
 
-Both raise before the next row: a non-cursor `SELECT` may already have
-streamed earlier rows, and the refusal stops the scan there. Neither is
-retryable as the same cut: a new statement selects a pin again and takes a
-new hold, and it may succeed.
+Stop before emitting any further row once the failure is observed. A file
+may already be buffered or prefetched when a provider deletes it. There is
+no per-row probe and previously emitted rows cannot be recalled. Retry
+requires a new statement, pin selection and hold.
 
 | Condition | SQLSTATE | When |
 |---|---|---|
@@ -246,7 +242,12 @@ a hold, and a cut can acquire between the read and the delete. It takes keys
 instead, always in the same order: the publication key first, then the
 per-pin keys.
 
-A removal for table `T` runs as one unit:
+Only a dedicated maintenance backend that never installs reader cuts may
+run deletion. A SQL entry point queues work for that backend. Reject inline
+execution, even for a privileged caller. A backend can acquire an exclusive
+advisory lock over its own shared lock, so try-lock alone cannot enforce this.
+
+A removal for table `T` runs as one unit.
 
 1. Resolve the table UUID from the catalog and take `publication_key(T)`
    exclusively, so no path that can resurrect an enumerated object commits
@@ -263,43 +264,44 @@ A removal for table `T` runs as one unit:
    entries carry, and the manifest and manifest-list paths themselves. Every
    path must lie under the table's location; a path outside it refuses the
    whole removal.
-3. Exclude the current ref, every branch head and every tagged snapshot
-   (`08-maintenance`), the current enrollment anchor from the binding
-   records, and every pin the certified chain names from the metadata in
-   step 2; the job neither locks nor removes them.
-   Take `retention_key(T, pin)` exclusively with
-   `pg_try_advisory_xact_lock` for every remaining snapshot it intends to
-   remove. A snapshot whose key it cannot take stays in the retained set; the
-   job neither removes it nor any object it references.
+3. Under the key, take a fresh PostgreSQL snapshot and read **all** live
+   bindings, local anchors and durable reservations for the UUID. Refuse
+   stale isolation snapshots or incomplete coverage. Exclude every anchor,
+   every pin in any certified chain, the current ref and every branch head.
+   Exclude tags unless an explicit force request names the tag and expected
+   snapshot for atomic removal in step 5. Another tag or any other exclusion
+   still protects the snapshot. Refuse if reservations cannot be fenced as
+   described below. For each remaining candidate, try the exclusive
+   `retention_key(T, pin)` with `pg_try_advisory_xact_lock`. Retain every
+   snapshot whose lock is unavailable and all objects it references.
 4. Recompute the retained set as every listed snapshot minus the ones whose
    keys the job took, tracked by snapshot identity rather than key value so a
    hash collision with an excluded pin cannot drop it, and mark for deletion
    only objects that no retained snapshot references.
-5. Commit the metadata removal first, asserting the resolved table UUID and
-   the `main` ref's snapshot ID in the commit (`catalog/commit.rs`,
-   `AssertTableUUID` and `AssertRefSnapshotId` on `main`), and that the
-   branch and tag set it read in step 2 is unchanged, and that the anchor it
-   read in step 3 is still current — an enrollment that moved it aborts the
-   removal; a forced removal of a tagged snapshot also asserts that tag's
-   ref. A table dropped and
-   recreated under the same name between steps 2 and 5 fails that assertion
-   and the job stops. An unknown commit outcome is not success: the job
-   re-reads the table metadata to prove the removal committed before step 6,
-   and an outcome it cannot prove aborts the removal with the objects
-   untouched. A crash after the commit leaves
-   unreferenced objects, which a later orphan pass reclaims; nothing is lost.
+5. Commit the metadata removal first. Require the same UUID, metadata
+   version, complete snapshot and ref set including absent or new refs.
+   Remove any designated tag atomically with its eligible snapshot, asserting
+   the expected tag target. The current `AssertTableUUID` and
+   `AssertRefSnapshotId` on main alone cannot enforce this. Require
+   conditional replacement of the exact metadata version or equivalent
+   writer exclusion through deletion. Local anchors are protected by the
+   PostgreSQL key, outside the catalog assertions. Record an independently
+   durable pending maintenance operation under the fence before submission.
+   On conflict stop. On an unknown outcome delete nothing and keep that
+   fence until reconciliation proves a terminal outcome. A crash after a
+   successful commit can leave unreferenced objects for a later orphan pass.
 6. Delete the marked objects second, holding every key until the deletions
    are done. A crash between 5 and 6 leaves orphans, never a listed snapshot
    over missing files.
 
-The maintenance transaction that owns the keys spans steps 1–6. Step 5 is
-the catalog commit; it does not end the lock-owning transaction, and the keys
-release only after step 6.
-
-An append that moves `main` between steps 2 and 5 fails the ref assertion and
-aborts the removal. That is safe — the marked objects are untouched — and the
-job retries from step 2. A removal that cannot make progress retries with
-backoff and surfaces the conflict.
+Hold the publication and pin keys through deletion. A catalog commit
+does not end the maintenance transaction. A durable maintenance intent
+must be visible independently of this transaction, including after backend
+failure. Use a separate durable coordinator or catalog fence. Never wait
+for another transaction that needs the same advisory key to persist the
+intent. While pending, fence conflicting publication, enrollment and
+maintenance across restart. Reconcile in-flight deletes before releasing
+the fence. Retry conflicts from step 1 with backoff.
 
 An unreadable snapshot, manifest list or manifest refuses the whole removal.
 Absence is never inferred from a failed read: a 404, a timeout and a parse
@@ -317,62 +319,49 @@ enumerates its own snapshots and could delete the object, so the key is not a
 sufficient answer. A path that takes more than one publication key takes them
 in table-UUID order, so two opposite-direction paths cannot deadlock.
 
-The enumeration races publication in one direction only. A removal deletes an
-object that was referenced by a snapshot it removed and is referenced by no
-retained snapshot; a prefix-listing orphan pass also deletes objects that no
-snapshot references. An object created after the enumeration is not in the
-removal's snapshot walk, so the removal never marks it, whatever later
-references it; an append that commits before step 2 is enumerated and
-retained, because its snapshot is not removed. What
-can race is
-a commit that references an object in the removal's set: an enumerated object
-referenced again, or an unreferenced object an orphan pass is about to
-delete.
+### Publication and orphan removal
 
-`publication_key` is therefore held by a path whose snapshot can reference
-an existing object the current ref does not retain: `add_files`, migrate,
-restore, and any writer based on a snapshot other than the current ref,
-which can reference its base's objects. A new object
-is not such an object, which is why an append takes no key. Such a path
-takes the key before it reads the objects it will reference, and re-reads the
-metadata after it acquires the
-key, refusing if the object is no longer retained, because a removal may have
-committed while it waited. It holds the key until the commit outcome is known,
-not merely until the reply returns: a lost reply can still land, and a late
-commit over a deleted object is the failure this key exists to prevent. Its
-source is the table's `table-uuid`, which the path resolves from the table it
-commits to.
+All paths use the same UUID and coordination domain. Serialize every binding
+and anchor mutation, including initial enrollment, revocation and replacement,
+under `publication_key(T)`. After taking it, refresh metadata and local state
+and revalidate the target and its complete ancestry. Refuse stale enrollment.
+The catalog cannot assert PostgreSQL rows in `managed_read_anchors`.
 
-A prefix-listing orphan pass is a removal too: it takes `publication_key(T)`
-for the whole pass, so a path about to reference an old unreferenced object
-serializes with it. The grace period protects new objects; the key protects
-old ones.
+Before the first upload, register a durable reservation for an immutable,
+unique object namespace or exact object set under the publication key.
+Commit it independently of the writer transaction. This applies to the
+bound and legacy staged publishers, streamed FDW writes during INSERT,
+and compaction, even on the current ref. A write waiting for PRE_COMMIT
+can outlive any orphan grace period. For existing objects (`add_files`,
+migrate, restore or a noncurrent base), register before reading, revalidate
+retention under the key and reserve every dependency. Refuse a missing
+dependency. Keep the current-ref parent assertion at commit.
 
-An advisory lock reaches only this stack's paths. An external engine that
-commits a snapshot referencing a marked object — to a tag, a branch, or
-without moving `main` — is not excluded by it, and step 5's assertion on
-`main` does not see it. The guarantee is therefore conditional on no such
-writer: a deployment that allows one needs a catalog-side assertion of the
-full snapshot and ref set before step 6, or must accept the gap.
+Before submitting a catalog change, durably mark its operation, expected
+base and dependencies unresolved in the same independent coordinator.
+Serialize registration, transitions and release under the publication key
+in short transactions. The writer must have confirmation of durability
+before it issues the corresponding I/O. This permits network work outside
+a writer's lock transaction. A crash releases advisory locks while a
+delayed request can still commit. Clear only on proven terminal outcome
+with all uploads settled and stale senders fenced. A timeout, lease expiry,
+single negative metadata read or process exit proves no such outcome.
+If exact reconciliation or durable isolation is unavailable, disable
+destructive maintenance.
 
-A path that commits from the current ref — the bound publisher, the legacy
-staged publisher, the FDW direct writer and compaction — references only
-objects the current ref retains or objects it just wrote, so it takes no
-`publication_key` and is safe by that argument. Compaction's own per-table
-lock (`08-maintenance`) is keyed by `relid` and is not `publication_key`; a
-removal does not exclude compaction, so compaction re-reads the metadata
-after its own lock and retries if a removal deleted an object it read. The
-current-ref assertion is
-what makes it true: every current-ref path asserts `AssertRefSnapshotId` at
-commit — the bound publisher builds it in `catalog/commit.rs`, and the write
-sessions assert the parent in `session.rs` — and the bound publisher's
-prepare step also checks the writer pin against the loaded base
-(`catalog/commit.rs`, `prepare_staged_append`). The criterion, not the path
-name, is what a new path must be checked against. None of the key-taking
-paths exists in the tree today; the obligation binds them when they land.
+For both expiry and orphan sweeps, conservatively defer the table while
+any active or unresolved reservation remains. Registration cannot pass a
+removal holding the key. An orphan sweep also requires the same backend,
+complete enumeration, durable maintenance fence and writer exclusion
+through the last delete. Exclude every reachable object including current
+and retained metadata, manifests and sidecars. Limit candidates to proven
+table-owned paths outside the grace window. Refuse ambiguous ownership.
+If another database or external catalog writer can bypass the protocol,
+require equivalent catalog-side exclusion covering every ref and path
+through deletion or refuse. A one-time main-ref check is insufficient.
 
-A maintenance role needs no grant on any lakehouse object: the hold is a
-lock, not a row.
+These fences and reservations are prerequisites. The current publisher
+lock by relid and a future compaction lock by relid cannot supply them.
 
 ## Acceptance
 
@@ -380,13 +369,18 @@ lock, not a row.
 one lock on `retention_key(table_uuid, pin)` and none on any other retention
 key. A second session reading the same pin must not block.
 
-Declare a cursor, savepoint, fetch once, roll back to the savepoint, then
-fetch again. The cut must still hold `retention_key`: the lock is owned by
-the top transaction, not re-taken per fetch. Red today, because no lock is
-taken at all.
+Compare a direct subtransaction acquisition with first FETCH of an older
+portal inside a savepoint. Roll back to the savepoint and probe from a
+second backend before another FETCH and after CLOSE. Require the cut's
+hold through transaction end, then require release. Inspect the acquisition
+owner directly to distinguish portal, subtransaction and top ownership.
+Also attempt expiry inline in the reader backend. It must refuse or queue
+even when a raw exclusive try-lock would succeed.
 
-Delete one of those files from a job that does **not** take the key, and
-require `retention_lost` before the next row.
+Disable prefetch and delete the next unopened required file without taking
+the key. Require `LD001` at the first observed absence before any subsequent
+row. Exercise task open and batch failure separately. A buffered read alone
+does not prove loss detection.
 
 **Blocked.** A deleter that takes the key must refuse that snapshot and leave
 its objects in place; it may still remove other snapshots. The removal job is
@@ -398,32 +392,30 @@ is not the current ref, not a branch head and not a chain pin. The removal
 clauses need the enumeration: expiring the second pin while the first cut's
 transaction is open must succeed and leave the shared file in place, because
 the first pin is still listed; the cut must read on to its last row; and
-after the cut ends and a re-enrollment moves the chain past it, expiring the
-first pin must delete the shared file, because no listed snapshot references
-it then. The lock clause is the first test's.
+after commit and a qualified checkpoint that retires all protecting
+chains, expiring the first pin must reclaim the file if no reference remains.
 
-**Blocked.** Re-enroll so the cut's pin leaves the chain, then expire that
-pin while the cut's transaction is open. The removal must refuse that
-snapshot, because the cut holds its key, and leave its objects in place. A
-pin still in the chain is refused by the chain rule with no hold, and a
-current-ref pin by policy, so neither proves anything. The removal job is
-needed to run it.
+**Blocked.** First isolate the lock rule with a synthetic shared hold over
+an otherwise eligible pin. Expiry must skip it until release. Repeat with a
+real overlapping cut only when online re-anchoring is available. Separately
+exercise a `WITH HOLD` cursor, commit to materialize it, then perform an
+eligible anchor change and expiry and fetch to completion without further
+object opens. Same-scope rotation cannot create this case.
 
-**Unqualified.** Re-enroll so the cursor's pin leaves the chain, fill a
-`WITH HOLD` cursor over it, let its transaction commit, then expire that pin
-and fetch to the end. Rows come from
-the tuplestore, no object is opened, and no error is raised. The mechanism
-is sound — `PersistHoldablePortal` fills the tuplestore before the
-transaction releases its locks — but no test in the tree covers a `WITH
-HOLD` cursor over a managed cut. This case is the test to add when the hold
-lands; it is not evidence today.
+**Blocked.** Pause streamed INSERT after upload beyond the grace period.
+Run a prefix sweep, resume PRE_COMMIT and verify every published file.
+Repeat with a reserved old object, and with a crash after sending a commit
+whose catalog application is delayed until after restart. Both expiry and
+orphan cleanup must defer even after a negative read, until reconciliation
+proves completion. Simulate a maintenance crash with a delete in flight and
+verify conflicting operations remain fenced.
 
-**Blocked.** Start a key-taking path — `add_files`, migrate or restore —
-that holds `publication_key` and is about to reference an object a removal
-would delete, then start the removal. The removal must wait or refuse, and
-the committed snapshot must be readable after both finish. No key-taking path
-exists today, so this case cannot run until one lands. A brand-new object is
-not in the removal's set and proves nothing.
+**Blocked.** Race initial enrollment and anchor mutation against removal
+in both lock orders. Require fresh validation and protection for every live
+binding. Add an external branch without moving main and require exclusion
+or refusal. Force removal of one tag with a second protecting tag, then
+repeat with only the named tag. Require atomic removal only in the latter
+case and only if the expected target still matches.
 
 **Blocked.** Break the enumeration: delete a manifest-list object, or make
 one manifest unreadable. The removal must refuse and delete nothing. No
@@ -447,9 +439,8 @@ enumeration is needed to run it.
 tables. Both must take the keys in table-UUID order and complete without
 deadlock.
 
-**Blocked.** Compaction, when it exists, keeps its own per-table lock and
-takes no `publication_key`; it must re-read the metadata after that lock and
-retry if a removal deleted an object it read.
+**Blocked.** Compaction must reserve its objects and revalidate its
+base after acquiring its own per-table lock. Retry on a changed base.
 
 **Blocked.** Expire a pin the certified chain names, or the enrollment
 anchor. The removal must refuse it and leave its objects in place.
