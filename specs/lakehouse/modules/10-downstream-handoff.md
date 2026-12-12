@@ -44,6 +44,8 @@ The consumer request contains `core_sha`, `module_sha256`, `platform`, `profile`
 
 ## Change and merge order
 
+For restartable read offers, use the proposed [operation gates](01e-catalog-run-design.md#dependency-order-and-acceptance-tests) to separate release identity from deployment and tenant authorization.
+
 1. Identify the producer, consumer, retained state, expected failure and observable example for a single seam. Add the failing example to core. The consumer can use the proposed fixture bytes by digest in a local checkout immediately.
 2. Core lands a backward-compatible contract and producer smoke on its own public CI. Publish the exact SHA, digest of each changed input, fixture case IDs and supported/unsupported behavior. Add private policy and privileges only downstream.
 3. The operator updates its lock in one reviewed change, replays those same cases through its own code, then tests an actual producer receipt and records both SHAs. On incompatibility keep the previous lock and candidate. For a new major, support both while migrating or refuse the incompatible combination before routing.
