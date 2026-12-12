@@ -18,6 +18,8 @@ The [physical file reader contract](02f-file-reader-dispatch.md) identifies the 
 
 ## Ownership and execution
 
+The proposed [host assignment contract](01e-catalog-run-design.md#what-the-host-freezes) keeps publisher lookup and retry state outside the batch reader.
+
 | Boundary | Producer → consumer | Contract |
 |---|---|---|
 | Admission | Host + catalog/storage → reader | Open only through a scoped, authorized capability. Bind table UUID, ref, exact signed 64-bit snapshot (or a proved empty table), schema, permitted roots and features. Keep a live capability in the process. A serializable descriptor carries identities, never authority. Reauthorize each new open. |
