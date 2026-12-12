@@ -797,9 +797,32 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 
 	{
 		int			parallel_workers;
+		bool		small_partial = false;
 
 		parallel_workers = compute_parallel_worker(baserel, baserel->pages, -1,
 												   max_parallel_workers_per_gather);
+		if (parallel_workers == 0 &&
+			max_parallel_workers_per_gather > 0 &&
+			baserel->rel_parallel_workers != 0)
+		{
+			/*
+			 * Small foreign tables (below min_parallel_table_scan_size) still
+			 * need a parallel-aware partial path so a larger parallel fact
+			 * scan can join them via Parallel Hash Join (joinpath.c requires
+			 * innerrel->partial_pathlist != NIL for Parallel Hash, while the
+			 * serial path above must stay parallel_safe = false so workers
+			 * never run without the leader's DSM plan export).
+			 *
+			 * Keep total_cost undivided by parallel_divisor: a standalone
+			 * scan or aggregate on this small table then strictly prefers the
+			 * serial path (Gather adds parallel_setup_cost on top of the full
+			 * scan cost), while dividing rows by divisor lets
+			 * final_cost_hashjoin recover the exact full inner row count for
+			 * ExecChooseHashTableSize().
+			 */
+			parallel_workers = 1;
+			small_partial = true;
+		}
 		if (parallel_workers > 0)
 		{
 			ForeignPath *partial;
@@ -818,7 +841,8 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 			partial->path.parallel_aware = true;
 			divisor = lakehouse_parallel_divisor(&partial->path);
 			partial->path.rows = clamp_row_est(baserel->rows / divisor);
-			partial->path.total_cost = total_cost / divisor;
+			partial->path.total_cost = small_partial ? total_cost :
+				total_cost / divisor;
 			add_partial_path(baserel, &partial->path);
 		}
 	}
