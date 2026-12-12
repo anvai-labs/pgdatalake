@@ -1,0 +1,173 @@
+# 01k · When to move work across published readers
+
+**Design decision for review.** Keep ordinary execution as the control. First test
+whether independent queries can share verified work when their answers differ.
+Defer a new scheduler, shuffle transport, spill format and shared package until
+a measured gap survives the comparisons below. This proposal changes no v1
+interface, provider permission or release status.
+
+## Who owns each decision?
+
+```text
+ Python job      PostgreSQL statement      ProximaDB      hosted job
+      +------------------+---------------------+---------------+
+                         |
+              selected group + live authority
+                         |
+          host checks operation, placement and budget
+             /                  |                  \
+       ordinary plan      small dimension      reusable facts
+         same pins         scan and fold       build or reuse
+             \                  |                  /
+                 complete, checked private result
+                         |
+              local return or fenced output
+```
+
+The diagram covers one aggregate. Existing streaming scans keep their own
+[delivery and cancellation rules](02d-embedded-published-reader.md).
+A Python job can run entirely in process on an enrolled export. A local
+return needs no ledger unless the host promises restartable publication.
+PostgreSQL retains MVCC, overlays, permissions and residuals. Neither a
+managed scan nor a [governed read](06c-governed-published-read.md) may be
+converted into a direct export by this optimization.
+
+| Owner | Decision and dependency |
+|---|---|
+| Public reader and contracts | [00](00-integration-contracts.md) defines pins and tasks. [01e](01e-catalog-run-design.md) selects the group. [02d](02d-embedded-published-reader.md) owns fallible visible batches, physical positions and split ownership. No dependency on a scheduler or commercial service. |
+| Execution adapter | Prove operator eligibility, use the native reader or existing engine, account for its allocations and return checked state. Catalog implementations do not pick the join. |
+| Host | Supply trust, live scope, resource limits, routing, cancellation and any durable output authority. Hosted placement and tenant policy stay outside the reader. |
+| Qualification | [08](08-qualification.md) owns independent oracles and measurements. Update shared vectors and provider and consumer tests under the [change protocol](00-integration-contracts.md#change-protocol) before an interface change. |
+
+The proposed 01f–01j work packages have distinct responsibilities. The
+following is a dependency map for planning, independent of which prototypes
+a particular build includes.
+
+| Package | Consumes | Produces | Cannot establish |
+|---|---|---|---|
+| 01f execution research | 01e and 02d | Alternatives and investment gates | Automatic routing |
+| 01g worker handoff | Verified selection and complete ordered plan | Run-bound ticket for one split | Permission on a later request |
+| 01h integer aggregate | 01g, immutable file and delete evidence | Optional per-file typed state | A current result or grant |
+| 01i sharing | 01h and independently verified scope per caller | One concurrent build per eligible key, bounded waiters and retention | Admission of arbitrary jobs |
+| 01j job admission and templates | Host lane identity and 01i limits | Bounded starts and optional projection reuse | Reuse of data or authorization from a template hit |
+
+01k governs the comparison across these packages. Use 01f step C for shared
+execution evidence and step D for investment. The proposed 08g experiments
+supply observations. No host must implement all five packages to read a file.
+
+## Choose the least work that preserves the answer
+
+Start with one direct published inner equijoin on nullable signed 64-bit keys
+returning `COUNT(*)`, `COUNT(f.v)` and `SUM(f.v)` for a nullable signed
+64-bit measure. Require matching SQL types and arithmetic. Filter the
+authorized dimension first. Skip null keys and count duplicate dimension keys.
+A fact with multiplicity m adds m rows and, for a non-null measure, m valid
+values and m times the measure. Return a null sum exactly when the final valid
+count is zero. Require checked signed 64-bit counts and signed 128-bit sums.
+Prove intermediate bounds for every allowed order, including multiplication,
+or decline before dispatch. An observed overflow fails the attempt.
+
+1. **Ordinary plan.** Preserve the same pinned inputs and policy. Use this
+   route for unsupported operators, cross-side residuals, DISTINCT, floating
+   point reassociation, full pair output or missing optimization evidence.
+   Missing read authority, uncertain selection or unverifiable data stops
+   the read. Never use fallback to bypass those checks.
+2. **Small dimension.** When authorized at each worker and admitted at
+   decoded size, share or replicate the multiplicities. Fold during the scan
+   and merge three counters per disjoint unit. Test an existing engine first.
+   This can eliminate fact redistribution even when fact keys are unique.
+3. **Repeated work.** Compare a conventional maintained aggregate with
+   retaining complete per-file states. Recheck current membership, grant,
+   scope and immutable proof at lookup and delivery. Bind scope to tenant,
+   viewer, policy, authority and binding generations. Bind proof to table,
+   content, applicable deletes and sequence rules, schema, field IDs, types,
+   defaults, partition interpretation, semantics and producer version.
+   A changed dimension requires fresh weights and a new result identity.
+   Failed builds never populate the cache. Recompute a miss only from
+   authorized, verified input.
+
+The [join-aggregate literature](https://arxiv.org/abs/2406.05536) motivates
+avoiding pair expansion. [Multi-query optimization](https://arxiv.org/abs/1805.08650)
+motivates charging retention. Neither proves SQL equivalence for a host.
+
+**Counterexample.** For F files and G distinct non-null keys summed per file,
+a proposed four-byte header and 40 bytes per group cost 4F + 40G bytes.
+At one million rows in 100 files, 1,000 groups per file cost 4,000,400 bytes.
+Unique keys cost 40,000,400 bytes against 16,000,000 for two packed i64
+columns. Sending 1,000 key/count pairs of 16 bytes to ten workers and
+returning one 32-byte aggregate per worker costs 160,320 bytes. These are
+payload estimates excluding validity, framing, compression, scans and control
+traffic. Measure the real crossover. A million matching facts and a thousand
+matching dimension rows on one key can still require a billion output pairs.
+
+## One attempt and one resource budget
+
+* Freeze the logical output identity over the installation, run, selected
+  group, scope, operation, dimension, projection and exact ordered inventory.
+  Bind each dispatch to that identity, epoch, attempt, ordinal, ticket and
+  proof. Authenticate the producer and integrity of the complete reply
+  including that binding. Check expected length limits before allocation,
+  version, record validity and successful EOF. Accept each expected ordinal
+  once. Detect missing, foreign and overlapping units even when counts match.
+  Reject incomplete or inconsistent attempts before exposure.
+* Bound queued jobs, concurrent builders, waiters, destinations and files.
+  Under one host limit, grant child reservations before allocating decoded
+  data, group maps, dimension copies, retained state, frames and retry
+  overlap. Count shared backing capacity once until the last reference drops.
+  Keep a separate drain reserve inside the limit. Account for runtime
+  reservations once and measure untracked RSS separately. Admission by
+  payload size alone is insufficient.
+* Apply backpressure, spill sealed work under an independently reserved
+  scratch quota or fail explicitly. A host may advertise zero spill.
+  Release credits on actual release, including cancellation and cleanup.
+  Track orphaned bytes until reclaimed. Temporary scratch, durable stage
+  outputs and storage WAL have separate lifetimes.
+* On failure stop intake, cancel and drain producers, discard private
+  reductions and check the durable winner if applicable. On lost acknowledgement
+  return a verified winner only under current authority. For unfinished work
+  atomically fence prior attempts before restarting the entire aggregate from
+  the same assignment. Commit only with a current epoch and absent winner
+  in one conditional operation. Unknown authority stops recovery. Selective
+  replay needs durable per-unit winners or [recoverable lineage](https://arxiv.org/abs/2403.08062).
+  Never retry transparently after visible partial delivery.
+
+## Conformance cases before implementation
+
+Run these cases in the public reference and each claiming adapter. Use an
+independent full SQL join on the same visible rows, including position deletes.
+Illustrative pairs are (key, measure). NULL denotes SQL null.
+
+| Case | Input or event | Required observation |
+|---|---|---|
+| Bag | A = (7,5), (7,NULL), (NULL,9). B = (7,-2), (8,NULL), (7,99 deleted). Dimension = 7,7,8,NULL | (7,4,6) regardless of completion order. Dimension = 8 yields (1,0,NULL). Empty dimension yields (0,0,NULL). |
+| Identity | Change the grant, a delete, file content under the same name or projected type | Revocation stops delivery. No stale hit after mutation. A verified new run may reuse only unaffected eligible files. |
+| Coverage | Expected A,B. Deliver B,A then replay A. Separately try A,A, an old epoch, truncation and a forged length | At most one accepted contribution per ordinal. No incomplete winner. Reject stale or malformed replies before merge. |
+| Pressure | 100 byte limit including 20 for drain. Hold 60 shared and 20 private. Request one more producer byte with no scratch | Refuse or pause the producer. Drain can still run. Two borrowers of the shared allocation cost 60 total until both release. |
+| Recovery | Kill after A, restart, resume the old producer, then lose the winning acknowledgement | One complete winner, no extra A, no second publication. Refuse takeover during authority loss. |
+| Skew | Two workers, ordered costs 40,1,35,1,20,1,5,1 | Alternation gives 100/4. Largest-first to least loaded gives 49/55. Weights affect scheduling only. An indivisible cost-90 file still takes at least 90. |
+
+[Skewed join dispatch](https://arxiv.org/abs/2303.07787) motivates testing hot
+keys separately from file imbalance. Never subdivide a file without renewed
+proof of split ownership and physical delete positions.
+
+## Decision gates
+
+1. Compare serial, alternating and weighted execution on the same pinned
+   skewed Parquet. Fix total budgets and parallel worker count across the
+   parallel arms. Cross eligible routes with cold and warm state, dimension
+   changes, rewrite, compaction, policy change, unique keys and a hot key.
+   Include failed and refused runs. Check every answer against independent SQL.
+2. Measure request and response bytes separately, including enrollment,
+   repeated proofs and retries. Report storage requests and bytes, retained
+   and peak memory, scratch peak and bytes read/written, CPU, queue and
+   service time, end-to-end p50/p95/p99 with sample counts, recovery time,
+   duplicate work and full cost. Report unmeasured counters explicitly.
+3. If redistribution is still material, evaluate an existing streaming
+   runtime and a staged exchange before custom transport. [Exoshuffle](https://arxiv.org/abs/2203.05072)
+   illustrates the separation of scheduling from movement. Require real
+   multi-machine bytes, leader loss, partition, slow consumer and stale
+   reply tests before distributed claims.
+4. Retain the adapter unless a new engine demonstrates p95 at most half
+   or fully allocated cost at least 30% lower than the best tuned alternative
+   at matched correctness, freshness and p99 objective. Include refresh,
+   idle capacity, retention, egress and engineering overhead.
