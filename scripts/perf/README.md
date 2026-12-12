@@ -288,7 +288,8 @@ ledger recorded as unavailable (`not granted`) and the pair may pass.
 
 One setting varied per cell and everything else the server's, on the shipped
 q35: three bound tables at exact pins (the attachments of the reuse pair) and
-the same remote tables unbound with three columns each, at SF1 and SF10, each
+the same remote tables unbound (catalog_sales 3 columns, date_dim 2,
+item 3), at SF1 and SF10, each
 cell in one backend, with a warmup and five samples per cell (one sample in
 the two SF10 growth-off cells) and the result digest checked on every attempt.
 Three settings are pinned in every cell: `lakehouse.agg_pullup = on`,
@@ -299,9 +300,11 @@ cell, what preceded each pass's cells, and a reading of every cell against its
 baseline: [matrix record](../../specs/lakehouse/modules/fixtures/q35-request-geometry-matrix.json).
 
 Three passes: A on the LAN workstation at `19e99e08f5d`, where
-`lakehouse.range_prefetch_concurrency` defaulted to 1, with no load gate (36
-of its 42 cells began with the one-minute load average above 3: its counts and
-bytes are exact, its timings provisional), in five runner invocations (its SF1
+`lakehouse.range_prefetch_concurrency` defaulted to 1. Nine gaps within backends
+lasted 20–520 seconds in multiples of 20 seconds. The precise gate is unknown.
+36
+of its 42 cells began with the one-minute load average above 3. Treat the timings as
+provisional. Pass A used five runner invocations (its SF1
 bound cells for two or four parallel workers and the dynamic statistics
 source, and its two SF10 growth-off cells, were read against a baseline from
 an earlier backend); B, two cells on that host at `314a2ae3385` behind a load
@@ -338,10 +341,12 @@ ended, a running scan being itself a load).
   as long (one sample per cell); `auto` issues the same requests as `budgeted`
   and moved no cell without overlap (-3.4% to +7.5%).
 - **Coalescing off, `parallel_small_ranges`, the transport pool, two or four
-  parallel workers and the dynamic statistics source** change no request count
-  on this statement; the plans stay serial, and no cell moved without overlap
-  (-10.8% to +14.1% on the loaded host; these cells ran at SF1, coalescing off
-  at SF10 too).
+  parallel workers and the dynamic statistics source** had the same measured
+  storage-origin counts after warmup. Pass A's unbound SF1 dynamic-statistics
+  warmup made 18 whole GETs versus 9 at baseline and in later samples.
+  These counts exclude catalog calls. Plans stayed serial and sample ranges
+  overlapped (-10.8% to +14.1% on the loaded host at SF1, with coalescing
+  off also tested at SF10).
 - **Between the two commits the statement's requests fell by three quarters,
   #282's default among them.** The bound SF10 statement issued 2,016 range
   GETs for 189 MB at the earlier commit and 496 at the tip; the unbound

@@ -11,7 +11,7 @@
   },
   "paths": {
     "bound": "three foreign tables on bound servers (the q35_sf1 and q35_sf10 attachments of the reuse-defaults receipts), read at the same pins",
-    "unb": "three foreign tables with three columns each on one ordinary server (endpoint, s3_endpoint, warehouse), the same remote tables and no snapshot option"
+    "unb": "three foreign tables (catalog_sales 3 columns, date_dim 2, item 3) on one ordinary server (endpoint, s3_endpoint, warehouse), the same remote tables and no snapshot option"
   },
   "evidence": {
     "class": "Local runtime (RULES section 10): PostgreSQL and the extension on the host each pass names under `where`, with the catalog and object store its topology names",
@@ -37,7 +37,7 @@
           "object_store": "Garage on ds3 over the LAN, bucket 'warehouse'",
           "route": "loopback TCP forwarders on the server host, 127.0.0.1:18181 to ds3:8181 for the catalog and 127.0.0.1:19000 to ds3:19000 for S3, as the bound read profile requires cleartext only on https or a numeric loopback host. The object-store credentials are the rig's own; they are in no record."
         },
-        "gate": "none: a cell started as the one before it ended, whatever the load; 36 of 42 cells began with the one-minute load average above 3"
+        "gate": "Unknown configuration. Nine same-backend gaps lasted 20–520 seconds in multiples of 20 seconds. 36 of 42 cells began with the one-minute load average above 3"
       },
       "build": {
         "source_sha": "19e99e08f5dfde9da4392b6c06db6e991a65013c",
