@@ -1,0 +1,132 @@
+/*-------------------------------------------------------------------------
+ * planner_rewrites.c
+ *    Planner hook policy and plan dependencies for the shared CTE pivot.
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "catalog/pg_class.h"
+#include "commands/extension.h"
+#include "optimizer/planner.h"
+#include "utils/fmgroids.h"
+#include "utils/guc.h"
+#include "utils/syscache.h"
+
+#include "lakehouse_fdw.h"
+#include "q4_pivot.h"
+
+#ifdef LAKEHOUSE_STOCK_FDW
+static bool lakehouse_q4_pivot_enabled = false;
+#else
+static bool lakehouse_q4_pivot_enabled = true;
+#endif
+
+void
+lakehouse_q4_pivot_guc_init(void)
+{
+	DefineCustomBoolVariable("lakehouse.q4_pivot",
+							 "Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3).",
+							 NULL,
+							 &lakehouse_q4_pivot_enabled,
+							 lakehouse_q4_pivot_enabled,
+							 PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+}
+
+#ifdef LAKEHOUSE_STOCK_FDW
+/*
+ * A loaded stock backend plans unrelated statements too. Require a direct
+ * scan through our handler in the candidate CTE and decline other wrappers.
+ * Local dimensions may join an Iceberg fact table. Use only the SELECT
+ * leaves collected by the matcher and never open a reader or user mapping.
+ */
+static bool
+stock_pivot_scope(List *leaves)
+{
+	Oid			extid = get_extension_oid("lakehouse", true);
+	bool		found = false;
+	ListCell   *lc;
+
+	if (!OidIsValid(extid))
+		return false;
+	foreach(lc, leaves)
+	{
+		Query	   *leaf = lfirst_node(Query, lc);
+		ListCell   *item;
+
+		foreach(item, leaf->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, item);
+
+			if (rte->rtekind != RTE_RELATION ||
+				rte->relkind != RELKIND_FOREIGN_TABLE)
+				continue;
+			if (!lakehouse_is_fdw_relation(rte->relid, extid))
+				return false;
+			found = true;
+		}
+	}
+	return found;
+}
+
+static planner_hook_type previous_planner_hook;
+
+static PlannedStmt *
+lakehouse_fdw_planner(Query *parse, const char *query_string,
+					  int cursor_options, ParamListInfo params, ExplainState *es)
+{
+	lakehouse_agg_pullup(parse);
+	return lakehouse_plan_with_pivot(previous_planner_hook, parse,
+									 query_string, cursor_options, params, es);
+}
+
+void
+lakehouse_fdw_install_planner_hook(void)
+{
+	previous_planner_hook = planner_hook;
+	planner_hook = lakehouse_fdw_planner;
+}
+#endif
+
+/*
+ * The fork calls here after collecting CTE statistics on the original
+ * discriminator clauses. Each host enters its previous planner exactly once.
+ */
+PlannedStmt *
+lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
+						  const char *query_string, int cursor_options,
+						  ParamListInfo params, ExplainState *es)
+{
+#ifdef LAKEHOUSE_STOCK_FDW
+	LakehousePivotScope in_scope = stock_pivot_scope;
+#else
+	LakehousePivotScope in_scope = NULL;
+#endif
+	bool		checked_any_value = false;
+	PlannedStmt *result;
+
+	if (lakehouse_q4_pivot_enabled &&
+		lakehouse_q4_pivot_apply(parse, in_scope, &checked_any_value))
+		elog(DEBUG1, "lakehouse count_exec: q4-pivot fold applied");
+
+	if (!previous)
+		previous = standard_planner;
+	result = previous(parse, query_string, cursor_options, params, es);
+
+	/*
+	 * Core normally skips pinned built-ins in plan dependencies. Invalidate
+	 * both choices after a grant change, and replan when a prepared query is
+	 * reused under another role.
+	 */
+	if (checked_any_value)
+	{
+		PlanInvalItem *item = makeNode(PlanInvalItem);
+
+		item->cacheId = PROCOID;
+		item->hashValue = GetSysCacheHashValue1(PROCOID,
+												ObjectIdGetDatum(F_ANY_VALUE));
+		result->invalItems = lappend(result->invalItems, item);
+		result->dependsOnRole = true;
+	}
+	return result;
+}

@@ -13,7 +13,6 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
-#include "optimizer/planner.h"
 #include "parser/parse_oper.h"
 #include "parser/parsetree.h"
 #include "utils/date.h"
@@ -1135,24 +1134,3 @@ lakehouse_agg_pullup(Query *parse)
 	else
 		lakehouse_rewrite_count_exists(parse);
 }
-
-#ifdef LAKEHOUSE_STOCK_FDW
-static planner_hook_type previous_planner_hook;
-
-static PlannedStmt *
-lakehouse_fdw_planner(Query *parse, const char *query_string,
-					  int cursor_options, ParamListInfo params, ExplainState *es)
-{
-	lakehouse_agg_pullup(parse);
-	if (previous_planner_hook)
-		return previous_planner_hook(parse, query_string, cursor_options, params, es);
-	return standard_planner(parse, query_string, cursor_options, params, es);
-}
-
-void
-lakehouse_fdw_install_planner_hook(void)
-{
-	previous_planner_hook = planner_hook;
-	planner_hook = lakehouse_fdw_planner;
-}
-#endif

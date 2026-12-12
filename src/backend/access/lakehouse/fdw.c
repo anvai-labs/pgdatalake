@@ -43,6 +43,8 @@
 #include "port/atomics.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
+#include "catalog/dependency.h"
+#include "catalog/pg_proc_d.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "utils/syscache.h"
@@ -174,12 +176,27 @@ void
 _PG_init(void)
 {
 	lakehouse_fdw_plan_guc_init();
+	lakehouse_q4_pivot_guc_init();
 	lakehouse_analyze_guc_init();
 	lakehouse_fdw_install_planner_hook();
 	lakehouse_stats_provider_init();
 	lakehouse_join_guard_init();
 }
 #endif
+
+/* Check the handler's extension identity without invoking foreign code. */
+bool
+lakehouse_is_fdw_relation(Oid relid, Oid extid)
+{
+	ForeignTable *table = GetForeignTable(relid);
+	ForeignServer *server = GetForeignServer(table->serverid);
+	Oid			handler = GetForeignDataWrapper(server->fdwid)->fdwhandler;
+
+	return OidIsValid(extid) && OidIsValid(handler) &&
+		get_func_namespace(handler) == get_namespace_oid("lakehouse", true) &&
+		getExtensionOfObject(ProcedureRelationId, handler) == extid &&
+		strcmp(get_func_name(handler), "lakehouse_fdw_handler") == 0;
+}
 
 PG_FUNCTION_INFO_V1(lakehouse_fdw_handler);
 
