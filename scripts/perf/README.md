@@ -108,10 +108,23 @@ Choose a fresh receipt output path for each invocation. Each timed attempt inclu
 row materialization. Digest calculation is outside the timer. A mismatch,
 timeout or other failed attempt stays in the receipt and prevents a passing
 timing summary for that canary. The runner reports median after five matched
-samples and nearest-rank p95/p99 after 100 matched samples. With `--no-warmup`,
-the cache state is uncontrolled. Measure a genuine cold run with a separate
-reset of the relevant caches. Provider request counts, CPU/RSS and proof of
-the cited artifact identity come from the surrounding test deployment.
+samples and nearest-rank p95/p99 after 100 matched samples. With `--no-warmup`
+no unrecorded attempt runs; the receipt's `warmup` field says which.
+
+A warmup does not fill a cache that a later statement can read from a remote
+store. The block cache's network keys include the open storage handle (spec 15
+§6.2, decision D3), and every statement opens new handles to a remote store,
+so a second statement fetches what the first fetched. The local test profile
+keys its entries by the configured root instead, and there a later statement
+can be served by an earlier one's entries. What a warm attempt can show is
+the origin's own warmth and the plan caches. Where the server exposes
+`lakehouse.cache_stats()` to the benchmark role, each attempt's record carries
+the block cache's `hits`, `misses` and `fetched_bytes` from just before it to
+just after its other ledgers, and the receipt names under `block_cache` what
+the server exposed (`exposed`, `not granted` or `absent`); no attempt carries
+a `cache` object unless that state is `exposed`. Provider request counts,
+CPU/RSS and proof of the cited artifact identity come from the surrounding
+test deployment.
 
 ### Compare the two q35 plans
 

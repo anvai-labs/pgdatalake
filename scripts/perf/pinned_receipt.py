@@ -97,8 +97,36 @@ LEDGER_STATES = """
                   THEN 'exposed'
              ELSE 'not granted' END
 """
+# The block cache's own counters (spec 15 §6.2): hits, misses and the bytes
+# fetched on misses. Its entries belong to one storage handle, and every
+# statement opens new handles, so a later statement is never served by an
+# earlier one's entries. Each attempt's record carries the counters' change
+# from just before it to just after its other ledgers, which shows whether
+# the attempt was served.
+CACHE_STATE = """
+    SELECT CASE
+             WHEN to_regprocedure('lakehouse.cache_stats()') IS NULL THEN 'absent'
+             WHEN has_function_privilege(to_regprocedure('lakehouse.cache_stats()')::oid, 'EXECUTE')
+             THEN 'exposed'
+             ELSE 'not granted' END
+"""
+CACHE_STATS = "SELECT hits, misses, fetched_bytes FROM lakehouse.cache_stats()"
+WARMUP_TAKEN = "one unrecorded attempt before each arm's or query's samples"
 SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uuid",
                   "storage_root", "s3_endpoint", "s3_region"}
+
+
+def cache_snapshot(cur):
+    """The block cache's counters as they stand."""
+    cur.execute(CACHE_STATS)
+    return cur.fetchone()
+
+
+def cache_delta(cur, before):
+    """What the block cache counted between `before` and now."""
+    after = cache_snapshot(cur)
+    return {"hits": after[0] - before[0], "misses": after[1] - before[1],
+            "fetched_bytes": after[2] - before[2]}
 
 
 def result_digest(rows):
@@ -389,6 +417,7 @@ class PairedSet:
 
     arms = ()
     capture_origin = False
+    capture_cache = False
 
     def order(self, index):
         """The arms of pair `index`: which goes first alternates."""
@@ -409,9 +438,13 @@ class PairedSet:
 
     def begin(self, cur):
         """The ledgers an attempt is measured against."""
+        if self.capture_cache:
+            self.cache_before = cache_snapshot(cur)
 
     def end(self, cur, mode, sample):
         """What the attempt's ledgers show."""
+        if self.capture_cache:
+            sample["cache"] = cache_delta(cur, self.cache_before)
 
     def check(self, record, mode, index, sample):
         """Why the attempt stops the pair, or None."""
@@ -479,8 +512,9 @@ class PullupPair(PairedSet):
 
     arms = ("off", "on")
 
-    def __init__(self, capture_origin):
+    def __init__(self, capture_origin, capture_cache=False):
         self.capture_origin = capture_origin
+        self.capture_cache = capture_cache
 
     def set_arm(self, cur, mode, record):
         cur.execute("SET LOCAL lakehouse.agg_pullup = %s", (mode,))
@@ -501,6 +535,7 @@ class PullupPair(PairedSet):
             raise ValueError("q35 pullup off: expected the correlated SubPlan over both inputs")
 
     def begin(self, cur):
+        super().begin(cur)
         if self.capture_origin:
             cur.execute("SELECT lakehouse.origin_stats_reset()")
 
@@ -508,6 +543,7 @@ class PullupPair(PairedSet):
         if self.capture_origin:
             cur.execute("SELECT to_jsonb(s) FROM lakehouse.origin_stats() AS s")
             (sample["origin"],) = cur.fetchone()
+        super().end(cur, mode, sample)
 
 
 class ReusePair(PairedSet):
@@ -518,9 +554,10 @@ class ReusePair(PairedSet):
 
     arms = tuple(REUSE_ARMS)
 
-    def __init__(self, capture_origin, capture_requests):
+    def __init__(self, capture_origin, capture_requests, capture_cache=False):
         self.capture_origin = capture_origin
         self.capture_requests = capture_requests
+        self.capture_cache = capture_cache
 
     def describe(self, record):
         record.update(
@@ -565,6 +602,7 @@ class ReusePair(PairedSet):
         return None
 
     def begin(self, cur):
+        super().begin(cur)
         cur.execute("SELECT lakehouse.origin_stats_reset()")
         if self.capture_requests:
             cur.execute("SELECT lakehouse.request_stats_reset()")
@@ -577,6 +615,7 @@ class ReusePair(PairedSet):
             (sample["requests"],) = cur.fetchone()
         sample["backend_pid"] = self.observed["backend_pid"]
         sample["settings"] = dict(self.observed["settings"])
+        super().end(cur, mode, sample)
 
     def check(self, record, mode, index, sample):
         where = f"{mode} arm, {attempt_label(index)}"
@@ -606,18 +645,20 @@ class ReusePair(PairedSet):
         record["head_predicate"]["status"] = "PASS"
 
 
-def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin):
+def collect_pullup_samples(cur, query, expected, samples, warmup, record, *, capture_origin,
+                           capture_cache=False):
     """Collect paired q35 observations. The caller holds the preflight transaction."""
-    collect_paired_samples(cur, query, expected, samples, warmup, record, PullupPair(capture_origin))
+    collect_paired_samples(cur, query, expected, samples, warmup, record,
+                           PullupPair(capture_origin, capture_cache))
 
 
 def collect_reuse_samples(cur, query, expected, samples, warmup, record, *, capture_origin,
-                          capture_requests):
+                          capture_requests, capture_cache=False):
     """Collect the paired observations of the reuse defaults: both reuse
     settings set off against them, alternately in one backend. The caller
     holds the preflight transaction."""
     collect_paired_samples(cur, query, expected, samples, warmup, record,
-                           ReusePair(capture_origin, capture_requests))
+                           ReusePair(capture_origin, capture_requests, capture_cache))
 
 
 def reuse_pair_record():
@@ -641,7 +682,7 @@ def write_receipt(connect, args, query_names, database_error, output):
     receipt = {
         "version": 1, "status": "FAIL", "source_sha": args.source_sha,
         "package_sha256": args.package_sha256, "configuration": args.configuration,
-        "cache_state": "after_warmup" if args.warmup else "uncontrolled_no_warmup",
+        "warmup": WARMUP_TAKEN if args.warmup else "none",
         "workload": args.workload,
         **(reuse_pair_record() if paired_reuse else {}),
         "fixture_schema": args.fixture_schema, "timeout_seconds": args.timeout,
@@ -659,6 +700,10 @@ def write_receipt(connect, args, query_names, database_error, output):
                         "current_setting('max_parallel_workers_per_gather'), current_setting('jit')")
             keys = ["postgres", "lakehouse", "work_mem", "max_parallel_workers_per_gather", "jit"]
             receipt["observed_settings"] = dict(zip(keys, cur.fetchone()))
+            cur.execute(CACHE_STATE)
+            (cache_state,) = cur.fetchone()
+            receipt["block_cache"] = cache_state
+            capture_cache = cache_state == "exposed"
             if paired_pullup or paired_reuse:
                 receipt["foreign_table_statistics"] = collect_pullup_statistics(cur, args.fixture_schema)
                 settings = list(Q35_SETTINGS) + (["lakehouse.agg_pullup"] if paired_reuse else [])
@@ -691,22 +736,29 @@ def write_receipt(connect, args, query_names, database_error, output):
                 if paired_pullup:
                     collect_pullup_samples(cur, queries[name], oracle["queries"][name],
                                            args.samples, args.warmup, record,
-                                           capture_origin=capture_origin)
+                                           capture_origin=capture_origin, capture_cache=capture_cache)
                     continue
                 if paired_reuse:
                     collect_reuse_samples(cur, queries[name], oracle["queries"][name],
                                           args.samples, args.warmup, record,
-                                          capture_origin=capture_origin, capture_requests=capture_requests)
+                                          capture_origin=capture_origin, capture_requests=capture_requests,
+                                          capture_cache=capture_cache)
                     continue
                 record["status"] = "FAIL"
                 if args.warmup:
+                    before = cache_snapshot(cur) if capture_cache else None
                     record["warmup"] = attempt(cur, queries[name], oracle["queries"][name])
+                    if capture_cache and not conn.closed:
+                        record["warmup"]["cache"] = cache_delta(cur, before)
                     if conn.closed:
                         break
                     if record["warmup"]["status"] != "PASS":
                         continue
                 for _ in range(args.samples):
+                    before = cache_snapshot(cur) if capture_cache else None
                     sample = attempt(cur, queries[name], oracle["queries"][name])
+                    if capture_cache and not conn.closed:
+                        sample["cache"] = cache_delta(cur, before)
                     record["samples"].append(sample)
                     if sample["status"] != "PASS":
                         break
