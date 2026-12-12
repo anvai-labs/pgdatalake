@@ -108,6 +108,7 @@ typedef struct LakehouseExecState
 	FmgrInfo   *in_funcs;		/* per visible attribute */
 	Oid		   *typioparams;
 	int		   *slot_index;		/* attribute slot per projection column */
+	int		   *proj_attnos;	/* compact list of projected attribute indices */
 
 	/*
 	 * M3-R1 typed batch cursor: one arrow batch at a time, Datums built
@@ -118,8 +119,7 @@ typedef struct LakehouseExecState
 	bool		batch_valid;
 	uint64		batch_cursor;
 	LakehouseBatchMap *maps;	/* per visible attribute */
-	Datum	   *row_values;		/* reused per row */
-	bool	   *row_nulls;
+	MemoryContext row_cxt;		/* per-row varlena arena for virtual slots */
 
 	/*
 	 * Execution-time COUNT (spec 16 successor): one-row upper scan whose

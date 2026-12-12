@@ -1494,7 +1494,8 @@ impl RowsHandle {
                         ),
                         crate::parquet::BatchKind::Int64
                         | crate::parquet::BatchKind::TimestampUs
-                        | crate::parquet::BatchKind::Date32 => {
+                        | crate::parquet::BatchKind::Date32
+                        | crate::parquet::BatchKind::Decimal64 => {
                             (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
                         }
                         crate::parquet::BatchKind::Float64 => {
@@ -1504,6 +1505,7 @@ impl RowsHandle {
                     };
                     h.batch_cols.push(PgDatalakeBatchColumn {
                         kind: c.kind as i32,
+                        decimal_scale: c.decimal_scale,
                         values,
                         nulls: c.nulls.as_ptr(),
                         spans,
@@ -1529,11 +1531,14 @@ impl RowsHandle {
 /// C view of one materialized batch column (M3-R1). `kind` selects the
 /// buffer: Bool → `values` as *const u8 (0/1 per row); Int64/TimestampUs/
 /// Date32 → `values` as *const i64; Float64 → `values` as *const f64;
-/// Text/Bytes/Rendered → `spans`. `nulls` is a byte per batch row (1 =
-/// NULL). All pointers are valid until the next advance or close.
+/// Decimal64 → `values` as *const i64 unscaled, with `decimal_scale` the
+/// power of ten to divide by (0 or more); Text/Bytes/Rendered → `spans`.
+/// `nulls` is a byte per batch row (1 = NULL). All pointers are valid until
+/// the next advance or close.
 #[repr(C)]
 pub struct PgDatalakeBatchColumn {
     pub kind: i32,
+    pub decimal_scale: i32,
     pub values: *const std::ffi::c_void,
     pub nulls: *const u8,
     pub spans: *const crate::parquet::BatchSpan,
@@ -1901,6 +1906,10 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
             BatchKind::Int64 => cview.i64s[r].to_string(),
             BatchKind::TimestampUs => crate::parquet::format_timestamp_micros(cview.i64s[r]),
             BatchKind::Date32 => crate::parquet::format_date32(cview.i64s[r] as i32),
+            BatchKind::Decimal64 => crate::parquet::format_decimal128(
+                i128::from(cview.i64s[r]),
+                cview.decimal_scale as i8,
+            ),
             BatchKind::Float64 => crate::parquet::format_f64(cview.f64s[r]),
             BatchKind::Text | BatchKind::Rendered => {
                 let sp = &cview.spans[r];

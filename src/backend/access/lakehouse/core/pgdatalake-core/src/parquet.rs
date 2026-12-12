@@ -1678,6 +1678,10 @@ pub enum BatchKind {
     /// input-function-compatible text spans, rendered once per batch
     /// (date/time/decimal/uuid) — identical bytes to the per-row path
     Rendered = 8,
+    /// i64 unscaled decimal value per row (`i64s`) with `decimal_scale >= 0`
+    /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
+    /// fit in `i64`
+    Decimal64 = 9,
 }
 
 /// A length-delimited byte range pointing INTO the current arrow batch.
@@ -1695,6 +1699,7 @@ pub struct BatchSpan {
 #[derive(Debug)]
 pub struct BatchColumnView {
     pub kind: BatchKind,
+    pub decimal_scale: i32,
     pub bools: Vec<u8>,
     pub i64s: Vec<i64>,
     pub f64s: Vec<f64>,
@@ -3438,15 +3443,18 @@ impl ParquetRows {
             }
             let batch = self.current.as_ref().expect("just set");
             let mut cols = Vec::with_capacity(self.projection_len);
+            let nrows = self.num_rows_in_current;
             for c in 0..self.projection_len {
                 let arr_idx = self.column_indices[c];
                 let col = batch.column(arr_idx);
-                let mut nulls = Vec::with_capacity(self.num_rows_in_current);
-                for r in 0..self.num_rows_in_current {
-                    nulls.push(u8::from(col.is_null(r)));
-                }
+                let nulls = if col.null_count() == 0 {
+                    vec![0u8; nrows]
+                } else {
+                    (0..nrows).map(|r| u8::from(col.is_null(r))).collect()
+                };
                 let mut view = BatchColumnView {
                     kind: BatchKind::Rendered,
+                    decimal_scale: 0,
                     bools: Vec::new(),
                     i64s: Vec::new(),
                     f64s: Vec::new(),
@@ -3461,46 +3469,89 @@ impl ParquetRows {
                             .as_any()
                             .downcast_ref::<arrow::array::BooleanArray>()
                             .expect("boolean array");
-                        for r in 0..self.num_rows_in_current {
-                            view.bools.push(u8::from(a.value(r)));
-                        }
+                        view.bools = (0..nrows).map(|r| u8::from(a.value(r))).collect();
                     }
-                    DT::Int32 | DT::Int64 | DT::Date64 => {
+                    DT::Int32 => {
                         view.kind = BatchKind::Int64;
-                        for r in 0..self.num_rows_in_current {
-                            let v = match col.data_type() {
-                                DT::Int32 => i64::from(
-                                    col.as_any()
-                                        .downcast_ref::<arrow::array::Int32Array>()
-                                        .expect("int32 array")
-                                        .value(r),
-                                ),
-                                _ => col
-                                    .as_any()
-                                    .downcast_ref::<arrow::array::Int64Array>()
-                                    .expect("int64 array")
-                                    .value(r),
-                            };
-                            view.i64s.push(v);
-                        }
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int32Array>()
+                            .expect("int32 array");
+                        view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
                     }
-                    DT::Float32 | DT::Float64 => {
+                    DT::Int64 => {
+                        view.kind = BatchKind::Int64;
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int64Array>()
+                            .expect("int64 array");
+                        view.i64s = a.values().to_vec();
+                    }
+                    DT::Date64 => {
+                        view.kind = BatchKind::Int64;
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Date64Array>()
+                            .expect("date64 array");
+                        view.i64s = a.values().to_vec();
+                    }
+                    DT::Float32 => {
                         view.kind = BatchKind::Float64;
-                        for r in 0..self.num_rows_in_current {
-                            let v = match col.data_type() {
-                                DT::Float32 => f64::from(
-                                    col.as_any()
-                                        .downcast_ref::<arrow::array::Float32Array>()
-                                        .expect("float32 array")
-                                        .value(r),
-                                ),
-                                _ => col
-                                    .as_any()
-                                    .downcast_ref::<arrow::array::Float64Array>()
-                                    .expect("float64 array")
-                                    .value(r),
-                            };
-                            view.f64s.push(v);
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Float32Array>()
+                            .expect("float32 array");
+                        view.f64s = a.values().iter().map(|&v| f64::from(v)).collect();
+                    }
+                    DT::Float64 => {
+                        view.kind = BatchKind::Float64;
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Float64Array>()
+                            .expect("float64 array");
+                        view.f64s = a.values().to_vec();
+                    }
+                    DT::Decimal128(_, scale) if *scale >= 0 => {
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Decimal128Array>()
+                            .expect("decimal128 array");
+                        let vals = a.values();
+                        let mut i64s = Vec::with_capacity(nrows);
+                        let mut all_fit = true;
+                        for (r, &v) in vals.iter().enumerate() {
+                            if view.nulls[r] != 0 {
+                                i64s.push(0);
+                            } else if let Ok(v64) = i64::try_from(v) {
+                                i64s.push(v64);
+                            } else {
+                                all_fit = false;
+                                break;
+                            }
+                        }
+                        if all_fit {
+                            view.kind = BatchKind::Decimal64;
+                            view.decimal_scale = i32::from(*scale);
+                            view.i64s = i64s;
+                        } else {
+                            view.kind = BatchKind::Rendered;
+                            view.rendered = (0..nrows)
+                                .map(|r| {
+                                    if view.nulls[r] != 0 {
+                                        String::new()
+                                    } else {
+                                        format_decimal128(vals[r], *scale)
+                                    }
+                                })
+                                .collect();
+                            view.spans = view
+                                .rendered
+                                .iter()
+                                .map(|s| BatchSpan {
+                                    ptr: s.as_ptr(),
+                                    len: s.len() as u64,
+                                })
+                                .collect();
                         }
                     }
                     DT::Timestamp(unit, _) => {
@@ -3514,28 +3565,28 @@ impl ParquetRows {
                                         .as_any()
                                         .downcast_ref::<TimestampSecondArray>()
                                         .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r) * 1_000_000).collect()
+                                    a.values().iter().map(|&v| v * 1_000_000).collect()
                                 }
                                 arrow::datatypes::TimeUnit::Millisecond => {
                                     let a = col
                                         .as_any()
                                         .downcast_ref::<TimestampMillisecondArray>()
                                         .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r) * 1_000).collect()
+                                    a.values().iter().map(|&v| v * 1_000).collect()
                                 }
                                 arrow::datatypes::TimeUnit::Microsecond => {
                                     let a = col
                                         .as_any()
                                         .downcast_ref::<TimestampMicrosecondArray>()
                                         .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r)).collect()
+                                    a.values().to_vec()
                                 }
                                 arrow::datatypes::TimeUnit::Nanosecond => {
                                     let a = col
                                         .as_any()
                                         .downcast_ref::<TimestampNanosecondArray>()
                                         .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r) / 1_000).collect()
+                                    a.values().iter().map(|&v| v / 1_000).collect()
                                 }
                             };
                             view.i64s = scaled;
@@ -3547,29 +3598,17 @@ impl ParquetRows {
                             .as_any()
                             .downcast_ref::<arrow::array::Date32Array>()
                             .expect("date32 array");
-                        for r in 0..self.num_rows_in_current {
-                            view.i64s.push(i64::from(a.value(r)));
-                        }
+                        view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
                     }
-                    DT::Utf8 | DT::LargeUtf8 => {
+                    DT::Utf8 => {
                         view.kind = BatchKind::Text;
-                        for r in 0..self.num_rows_in_current {
-                            let s = if col.is_null(r) {
-                                ""
-                            } else {
-                                match col.data_type() {
-                                    DT::LargeUtf8 => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::LargeStringArray>()
-                                        .expect("large utf8")
-                                        .value(r),
-                                    _ => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::StringArray>()
-                                        .expect("utf8")
-                                        .value(r),
-                                }
-                            };
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::StringArray>()
+                            .expect("utf8");
+                        view.rendered.reserve(nrows);
+                        for r in 0..nrows {
+                            let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
                             if s.contains('\0') {
                                 let error = StorageError::Decode(format!(
                                     "column {:?} value contains an interior NUL byte and \
@@ -3589,30 +3628,65 @@ impl ParquetRows {
                             })
                             .collect();
                     }
-                    DT::Binary | DT::LargeBinary => {
-                        view.kind = BatchKind::Bytes;
-                        for r in 0..self.num_rows_in_current {
-                            let b: &[u8] = if col.is_null(r) {
-                                &[]
-                            } else {
-                                match col.data_type() {
-                                    DT::LargeBinary => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::LargeBinaryArray>()
-                                        .expect("large binary")
-                                        .value(r),
-                                    _ => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::BinaryArray>()
-                                        .expect("binary")
-                                        .value(r),
-                                }
-                            };
-                            view.spans.push(BatchSpan {
-                                ptr: b.as_ptr(),
-                                len: b.len() as u64,
-                            });
+                    DT::LargeUtf8 => {
+                        view.kind = BatchKind::Text;
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::LargeStringArray>()
+                            .expect("large utf8");
+                        view.rendered.reserve(nrows);
+                        for r in 0..nrows {
+                            let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
+                            if s.contains('\0') {
+                                let error = StorageError::Decode(format!(
+                                    "column {:?} value contains an interior NUL byte and \
+                                     cannot be returned as text",
+                                    self.column_names.get(c).cloned().unwrap_or_default()
+                                ));
+                                return Err(self.stop_after_error(error));
+                            }
+                            view.rendered.push(s.to_string());
                         }
+                        view.spans = view
+                            .rendered
+                            .iter()
+                            .map(|s| BatchSpan {
+                                ptr: s.as_ptr(),
+                                len: s.len() as u64,
+                            })
+                            .collect();
+                    }
+                    DT::Binary => {
+                        view.kind = BatchKind::Bytes;
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::BinaryArray>()
+                            .expect("binary");
+                        view.spans = (0..nrows)
+                            .map(|r| {
+                                let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
+                                BatchSpan {
+                                    ptr: b.as_ptr(),
+                                    len: b.len() as u64,
+                                }
+                            })
+                            .collect();
+                    }
+                    DT::LargeBinary => {
+                        view.kind = BatchKind::Bytes;
+                        let a = col
+                            .as_any()
+                            .downcast_ref::<arrow::array::LargeBinaryArray>()
+                            .expect("large binary");
+                        view.spans = (0..nrows)
+                            .map(|r| {
+                                let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
+                                BatchSpan {
+                                    ptr: b.as_ptr(),
+                                    len: b.len() as u64,
+                                }
+                            })
+                            .collect();
                     }
                     // date/time/decimal/uuid/fixed-binary: the same
                     // cell_from_arrow rendering as the per-row path, once
@@ -3947,7 +4021,7 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
 
 /// Canonical decimal TEXT from an unscaled i128 and scale (trailing scale
 /// digits always shown: 12345/2 -> "123.45", -500/2 -> "-5.00").
-fn format_decimal128(v: i128, scale: i8) -> String {
+pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
     let neg = v < 0;
     let mut digits = v.unsigned_abs().to_string();
     let scale = scale.max(0) as usize;
@@ -10182,6 +10256,68 @@ mod pos_delete_applicability_tests {
             "expected 4 total GETs (1 footer + 3 overlapped chunks), got {:?}",
             fixture.ranges()
         );
+    }
+
+    /// Gap 2c: `Decimal128` columns whose values fit in `i64` with `scale >= 0`
+    /// emit `BatchKind::Decimal64` directly (zero `format_decimal128` `String`
+    /// allocations), while wide >18-digit values exceeding `i64` fall back to
+    /// `BatchKind::Rendered` cleanly.
+    #[test]
+    fn decimal128_batch_emits_decimal64_fast_path_and_falls_back_on_wide_values() {
+        use arrow::array::{ArrayRef, Decimal128Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+
+        let narrow: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                Some(0),
+                Some(-1),
+                Some(12_345),
+                None,
+                Some(-9_999_999),
+            ])
+            .with_precision_and_scale(7, 2)
+            .unwrap(),
+        );
+        let wide: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                Some(123_456_789_012_345_678_901_234_567_890_i128),
+                Some(-1),
+                Some(0),
+                None,
+                Some(42),
+            ])
+            .with_precision_and_scale(38, 4)
+            .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("price", narrow), ("big", wide)]).unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut rows = ParquetRows::open_internal(
+            &fixture.io,
+            "data",
+            &["price", "big"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        let view = rows.next_batch().unwrap().unwrap();
+        assert_eq!(view.cols[0].kind, BatchKind::Decimal64);
+        assert_eq!(view.cols[0].decimal_scale, 2);
+        assert_eq!(view.cols[0].rendered.len(), 0);
+        assert_eq!(view.cols[0].i64s, vec![0, -1, 12_345, 0, -9_999_999]);
+        assert_eq!(view.cols[0].nulls, vec![0, 0, 0, 1, 0]);
+
+        assert_eq!(view.cols[1].kind, BatchKind::Rendered);
+        assert_eq!(view.cols[1].rendered[0], "12345678901234567890123456.7890");
+        assert_eq!(view.cols[1].rendered[1], "-0.0001");
+        assert_eq!(view.cols[1].nulls[3], 1);
     }
 }
 

@@ -81,6 +81,7 @@ typedef enum LakehouseFastTarget
 	LAKE_FAST_BYTEA,
 	LAKE_FAST_BPCHAR,
 	LAKE_FAST_NAME,
+	LAKE_FAST_DECIMAL64,
 } LakehouseFastTarget;
 
 typedef struct LakehouseBatchMap
@@ -89,6 +90,7 @@ typedef struct LakehouseBatchMap
 	FmgrInfo   *in_func;		/* fallback input function */
 	Oid			typioparam;
 	int32		typmod;
+	int32		decimal_scale;
 } LakehouseBatchMap;
 
 /*
