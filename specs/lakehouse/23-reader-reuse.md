@@ -234,6 +234,15 @@ nothing from the cursor. The managed cut's authorization flow is not
 touched. A parallel worker is a process of its own with scopes of its own;
 nothing crosses from the leader.
 
+**Bound scans of one pinned table (2026-12-12).** The paragraph above gave
+a bound scan one handle of its own. Inside a statement that shares, that
+handle is now the statement's for the table, exact snapshot, root and
+credentials: the first bound scan opens it and a later bound scan of the
+same pinned table reads through a clone. So a statement reads each object
+once on the bound path too, where it read a bound table once per scan
+([06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)).
+[Receipt](modules/fixtures/bound-statement-handle.json).
+
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans
 of one statement could be seen by the later scan and not by the earlier one.

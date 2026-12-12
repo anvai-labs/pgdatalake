@@ -240,6 +240,27 @@ a real endpoint the handshake each new client costs (with
 construction is saved). On a single pass over the files the request counts do
 not change, and neither do rows.
 
+**Amended 2026-12-12: two bound scans of one pinned table share the
+statement's handle.** "Two bound scans never share a handle" above held until
+this date. Inside a statement that shares, a bound scan's handle is now the
+statement's for its table, exact snapshot, approved root and credentials: the
+first such scan opens it, and a later bound scan of the same pinned table
+reads through a clone of it. A statement that scans a bound table twice, as
+the default `agg_pullup` plan of the shipped q35 does (`catalog_sales` and
+`date_dim` each twice), asks the provider about every object once per
+statement per pinned table, where it asked twice. Each scan still makes its
+own admission and reads the metadata object through a handle of its own; the
+per-open checks stay per open; the handle goes with the statement (R2). A
+scan of another snapshot, under other credentials or on another root opens a
+handle of its own, and so does a root that reports its requests to a meter,
+so its counts stay its own. With the setting off nothing changes. R1's
+letter is kept: a key or range not yet read in the handle's context is still
+a miss that reaches the provider. The Rust tests count the remote opens of
+two scans in one statement against two statements; the scoped-read fixture
+holds a self-join's data requests to one scan's and, with the setting off,
+to two.
+[Receipt](fixtures/bound-statement-handle.json).
+
 A file the same scan reads again, after a rescan or a rewind, with file opens
 one at a time, is served from the block cache, as from any handle that read
 it before: with the setting on the later pass sends the length probe only,

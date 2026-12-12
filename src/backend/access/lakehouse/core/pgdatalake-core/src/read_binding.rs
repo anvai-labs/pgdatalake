@@ -215,6 +215,35 @@ impl ScopedReadRoot {
         }
     }
 
+    /// The scan's one handle for `uri` (spec 23 §4; module 06b). A scan that
+    /// shares opens it once and reads every object through a clone. Inside a
+    /// statement that shares, a second bound scan of the same table at the
+    /// same snapshot, root and credentials takes a clone of the first one's
+    /// handle, so the provider is asked about each object once per statement
+    /// per pinned table (2026-12-12). A root that reports its requests to a
+    /// meter keeps a handle of its own, so its counts stay its own.
+    pub(crate) fn scan_handle(
+        &self,
+        uri: &str,
+        table_uuid: uuid::Uuid,
+        snapshot_id: i64,
+        s3: &S3Options,
+    ) -> Result<StorageIo, StorageError> {
+        let open = || self.open_handle(uri, s3);
+        if self.request_meter.is_some() {
+            return open();
+        }
+        // Only an S3 root scans through a shared handle (see `scoped`); a
+        // directory root never reaches this through a plan.
+        let ReadBackend::S3 { bucket, .. } = &self.backend else {
+            return open();
+        };
+        crate::reuse::scope::bound_handle(
+            crate::reuse::scope::bound_handle_key(table_uuid, snapshot_id, &self.uri, bucket, s3),
+            open,
+        )
+    }
+
     /// One handle for reading the objects under this root (spec 23 §4): a
     /// scan that shares opens it once, and every object it opens is then read
     /// through a clone. It carries the root's request meter and no interrupt;
@@ -863,7 +892,12 @@ impl BoundReadObservation {
             && crate::reuse::scope::scan_shares()
         {
             crate::reuse::authority::ReadAuthority::Scan {
-                handle: self.root.open_handle(&snapshot.manifest_list, &self.s3)?,
+                handle: self.root.scan_handle(
+                    &snapshot.manifest_list,
+                    md.table_uuid,
+                    snapshot.snapshot_id,
+                    &self.s3,
+                )?,
             }
         } else {
             crate::reuse::authority::ReadAuthority::PerOpen
@@ -2016,6 +2050,74 @@ mod tests {
                 Err(StorageError::ReadDenied(_))
             ));
         }
+    }
+
+    /// Module 06b (2026-12-12): inside a statement that shares, a root's scan
+    /// handle is the statement's for that table, snapshot, root and
+    /// credentials. Another snapshot, other credentials, another root, a
+    /// statement with the setting off and a root that reports to a request
+    /// meter each open a handle of their own.
+    #[test]
+    fn a_statement_shares_a_bound_handle_only_for_the_same_pinned_table() {
+        use crate::reuse::scope::{self, ReuseScope};
+        const ROOT: &str = "s3://warehouse/ns/events";
+        let options = |secret: &str| S3Options {
+            endpoint: Some("http://127.0.0.1:9".into()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some(secret.into()),
+            path_style: true,
+        };
+        let (s3, other) = (options("test"), options("other"));
+        let list = format!("{ROOT}/metadata/list.avro");
+        let root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
+        let table = uuid::Uuid::parse_str("01a1f6c8-92f2-7275-9b16-36b22be8bb48").unwrap();
+        let scan_handle = |root: &ScopedReadRoot, snapshot: i64, s3: &S3Options| {
+            root.scan_handle(&list, table, snapshot, s3).unwrap()
+        };
+
+        scope::set_mode(ReuseScope::Statement);
+        scope::enter(1);
+        let before = crate::storage::test_remote_opens();
+        let one = scan_handle(&root, 7, &s3);
+        assert_eq!(
+            scan_handle(&root, 7, &s3).scope_id,
+            one.scope_id,
+            "the statement's handle for the table at the snapshot"
+        );
+        assert_eq!(crate::storage::test_remote_opens() - before, 1);
+        assert_ne!(
+            scan_handle(&root, 8, &s3).scope_id,
+            one.scope_id,
+            "another snapshot"
+        );
+        assert_ne!(
+            scan_handle(&root, 7, &other).scope_id,
+            one.scope_id,
+            "other credentials"
+        );
+        let sibling = ScopedReadRoot::parse_s3("s3://warehouse/ns/other".into()).unwrap();
+        assert_ne!(
+            sibling
+                .scan_handle("s3://warehouse/ns/other/metadata/list.avro", table, 7, &s3)
+                .unwrap()
+                .scope_id,
+            one.scope_id,
+            "another root"
+        );
+        let shared = crate::storage::test_remote_opens() - before;
+        scope::leave(1);
+
+        // Nothing survives the statement (R2), and a root with a request
+        // meter keeps a handle of its own so its counts stay its own.
+        assert_ne!(scan_handle(&root, 7, &s3).scope_id, one.scope_id);
+        assert_eq!(crate::storage::test_remote_opens() - before, shared + 1);
+        scope::enter(2);
+        let mut metered = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
+        metered.request_meter = Some(S3RequestMeter::default());
+        let (a, b) = (scan_handle(&metered, 7, &s3), scan_handle(&metered, 7, &s3));
+        assert_ne!(a.scope_id, b.scope_id, "a metered root opens its own");
+        scope::leave(2);
     }
 
     /// Spec 23 §4, seam: a scan's one handle serves every in-root object
