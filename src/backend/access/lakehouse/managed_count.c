@@ -1439,6 +1439,22 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
+		/*
+		 * Virtual columns look like ordinary Vars until the core planner
+		 * expands them. Pushing a predicate below a join can evaluate their
+		 * expressions on rows that the join would have rejected.
+		 */
+		if (rte->rtekind == RTE_RELATION)
+		{
+			Relation	rel = table_open(rte->relid, NoLock);
+			TupleConstr *constraints = RelationGetDescr(rel)->constr;
+			bool		has_virtual = constraints && constraints->has_generated_virtual;
+
+			table_close(rel, NoLock);
+			if (has_virtual)
+				return false;
+		}
+
 		/* The wrapper adds a query level. Do not move outer CTE references. */
 		if (rte->rtekind == RTE_GROUP)
 		{
@@ -2207,25 +2223,22 @@ q4_pivot_apply(Query *parse)
 	 * attno while the SortGroupClause still references the original output —
 	 * simplest to decline that family.
 	 */
-	if (parse->sortClause != NIL)
+	foreach(lc, parse->sortClause)
 	{
-		foreach(lc, parse->sortClause)
-		{
-			SortGroupClause *gc = lfirst_node(SortGroupClause, lc);
-			ListCell   *lc3;
+		SortGroupClause *gc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *te = get_sortgroupclause_tle(gc, parse->targetList);
+		Oid			coltype = exprType((Node *) te->expr);
+		TypeCacheEntry *typ;
 
-			foreach(lc3, parse->targetList)
-			{
-				TargetEntry *te = lfirst_node(TargetEntry, lc3);
-
-				if (te->ressortgroupref == gc->tleSortGroupRef &&
-					q4_reads_agg_walker((Node *) te->expr, &ctx))
-				{
-					elog(DEBUG1, "q4-pivot: declined: ORDER BY over redirected aggregate");
-					return false;
-				}
-			}
-		}
+		/* A custom USING operator may invoke an unseen comparison function. */
+		if (!q4_key_type(coltype) ||
+			q4_reads_agg_walker((Node *) te->expr, &ctx))
+			return false;
+		typ = lookup_type_cache(coltype,
+								TYPECACHE_LT_OPR | TYPECACHE_GT_OPR | TYPECACHE_EQ_OPR);
+		if (gc->eqop != typ->eq_opr ||
+			(gc->sortop != typ->lt_opr && gc->sortop != typ->gt_opr))
+			return false;
 	}
 
 	/*

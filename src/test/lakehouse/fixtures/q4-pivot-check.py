@@ -124,6 +124,20 @@ def check_grouping_boundaries(db):
           RETURN (nextval('pivot_ctr') < 3)::int::text;
         END $$;
         CREATE CAST (pivot_key AS text) WITH FUNCTION pivot_string(pivot_key);
+        CREATE TABLE pivot_gen (k int,n int,v int,d int GENERATED ALWAYS AS (10/n) VIRTUAL);
+        INSERT INTO pivot_gen VALUES (1,10,10),(1,5,20),(2,0,40);
+        CREATE TABLE pivot_dim (id int);
+        INSERT INTO pivot_dim VALUES (1);
+        CREATE TABLE pivot_sort (k int,d int,v int);
+        INSERT INTO pivot_sort SELECT k,d,k*10+d FROM generate_series(1,50) k,
+                                                       generate_series(1,3) d;
+        CREATE FUNCTION pivot_lt(int,int) RETURNS boolean VOLATILE STRICT
+          LANGUAGE SQL AS 'SELECT $1 < $2';
+        CREATE OPERATOR @< (PROCEDURE=pivot_lt,LEFTARG=int,RIGHTARG=int);
+        CREATE FUNCTION pivot_cmp(int,int) RETURNS int VOLATILE STRICT LANGUAGE plpgsql AS
+        $$ BEGIN PERFORM nextval('pivot_ctr'); RETURN btint4cmp($1,$2); END $$;
+        CREATE OPERATOR CLASS pivot_sort_ops FOR TYPE int USING btree AS
+          OPERATOR 1 @<, OPERATOR 3 =, FUNCTION 1 pivot_cmp(int,int);
         CREATE TABLE pivot_flags (k int,flag pivot_key);
         INSERT INTO pivot_flags SELECT k,'sequence' FROM generate_series(1,40) k;
         CREATE TABLE pivot_sales (k int,d int,v int,txt text);
@@ -258,6 +272,9 @@ def check_grouping_boundaries(db):
             WHERE a.d=1 AND b.d=2 AND a.s>0 AND b.s>0 AND a.k=b.k AND u.ff=a.txt
             ORDER BY a.k;
         """,
+        "virtual year before join": single("pivot_gen JOIN pivot_dim ON k=id"),
+        "custom sort comparator": single("pivot_sort").replace(
+            ";", " ORDER BY a.k USING @< LIMIT 5;"),
         "computed row limit": single("pivot_input").replace(";", " LIMIT 1+1;"),
         "array element comparator": """
             WITH t AS (SELECT k,d,sum(v) s,'{A}'::pivot_tag[] AS tag FROM pivot_sparse GROUP BY k,d)
