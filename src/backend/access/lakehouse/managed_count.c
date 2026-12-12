@@ -369,9 +369,9 @@ rewrite_to_managed_count(Query *parse, Oid relid, bool bound)
  * key's FILTERed clone (attno = base_natts + keyidx * nagg + ordinal).
  *
  * Equivalence obligations (spec 19 §5 entry 3 table):
- *   - SUM(expr) FILTER (WHERE p) over the coarsened groups = the exact
- *     subset sum the original per-year scan saw, for non-DISTINCT,
- *     non-FILTERed, non-ordered aggregates (validated per Aggref).
+ *   - FILTER restores the input multiset of each original group. Unordered
+ *     floating aggregates retain PostgreSQL's order sensitivity. Use
+ *     exact numeric inputs when reproducible sums are required.
  *   - Empty subsets: the original shape has no (group, year) row; the
  *     pivot yields NULL. Check safe scan expressions independently of
  *     q4_truth's proof that a missing subset cannot reach the output.
@@ -453,7 +453,11 @@ q4_unsafe_call(Node *node, void *context)
 	{
 		FuncExpr   *f = (FuncExpr *) node;
 
-		if (list_length(f->args) != get_func_nargs(f->funcid))
+		/* Built-ins such as to_json can invoke a user-defined cast. */
+		if (f->funcformat != COERCE_IMPLICIT_CAST ||
+			list_length(f->args) != 1 || !IsA(linitial(f->args), Const) ||
+			!func_strict(f->funcid) ||
+			func_volatile(f->funcid) != PROVOLATILE_IMMUTABLE)
 			return true;
 	}
 	if (IsA(node, OpExpr) &&
@@ -540,17 +544,28 @@ q4_safe_operand(Node *node, Q4PivotCtx *ctx)
 		q4_reads_agg_walker(lsecond(ratio->args), ctx);
 }
 
-/* banned-node walker for RHS discriminator expressions */
+/* Only literals and the benchmark's exact integer year addition move. */
 static bool
-q4_rhs_banned_walker(Node *node, void *context)
+q4_disc_literal(Node *node)
 {
-	if (node == NULL)
+	OpExpr	   *op;
+	ListCell   *lc;
+
+	if (IsA(node, Const))
+		return !((Const *) node)->constisnull;
+	if (!IsA(node, OpExpr))
 		return false;
-	if (IsA(node, Var) || IsA(node, Param) || IsA(node, SubLink) ||
-		IsA(node, Aggref) || IsA(node, WindowFunc) ||
-		IsA(node, CaseTestExpr) || IsA(node, SubscriptingRef))
-		return true;
-	return expression_tree_walker(node, q4_rhs_banned_walker, context);
+	op = (OpExpr *) node;
+	if (get_opcode(op->opno) != F_INT4PL || list_length(op->args) != 2)
+		return false;
+	foreach(lc, op->args)
+	{
+		Node	   *arg = lfirst(lc);
+
+		if (!IsA(arg, Const) || ((Const *) arg)->constisnull)
+			return false;
+	}
+	return true;
 }
 
 /* flatten an AND-only quals tree into a list of conjunct nodes */
@@ -697,7 +712,7 @@ q4_match_disc_qual(Node *qual, Q4PivotCtx *ctx, Q4DiscCond **out_cond)
 		  !get_collation_isdeterministic(var->varcollid))) ||
 		!op_strict(op->opno))
 		return NULL;
-	if (IsA(rhs, Const) && ((Const *) rhs)->constisnull)
+	if (!q4_disc_literal(rhs))
 		return NULL;
 
 	foreach(lc, ctx->refs)
@@ -714,9 +729,6 @@ q4_match_disc_qual(Node *qual, Q4PivotCtx *ctx, Q4DiscCond **out_cond)
 		return NULL;
 	/* aggregate outputs are redirected reads, not discriminator columns */
 	if (list_member_int(ctx->agg_resnos, var->varattno))
-		return NULL;
-	if (contain_var_clause(rhs) || contain_volatile_functions(rhs) ||
-		q4_rhs_banned_walker(rhs, NULL))
 		return NULL;
 
 	set_opfuncid(op);
@@ -1312,7 +1324,17 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
 		/* The wrapper adds a query level. Do not move outer CTE references. */
-		if (rte->lateral ||
+		if (rte->rtekind == RTE_GROUP)
+		{
+			ListCell   *item;
+
+			foreach(item, rte->groupexprs)
+			{
+				if (!IsA(lfirst(item), Var))
+					return false;
+			}
+		}
+		if (rte->lateral || rte->tablesample || rte->securityQuals != NIL ||
 			(rte->rtekind != RTE_RELATION && rte->rtekind != RTE_JOIN &&
 			 rte->rtekind != RTE_GROUP))
 			return false;
@@ -1723,8 +1745,7 @@ q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos)
 			  coltype == BOOLOID || coltype == DATEOID || coltype == TIMEOID ||
 			  coltype == TIMESTAMPOID || coltype == TIMESTAMPTZOID ||
 			  coltype == TEXTOID || coltype == VARCHAROID ||
-			  coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID ||
-			  get_typtype(coltype) == TYPTYPE_ENUM))
+			  coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID))
 			return false;
 		if (type_is_collatable(coltype) &&
 			(!OidIsValid(colcoll) || !get_collation_isdeterministic(colcoll)))
