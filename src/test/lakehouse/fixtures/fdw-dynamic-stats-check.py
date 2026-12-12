@@ -52,8 +52,11 @@ WIDE_ROWS = ("SELECT {off} + x, DATE_ADD('day', {part}, DATE '2023-01-01'), "
 
 
 def plan(db, prefix, query):
-    """The plan of one statement, run after `prefix` in the same session."""
-    return sql(db, prefix + "EXPLAIN " + query)
+    """The plan of one statement, run after `prefix` in the same session.
+
+    Keep planning serial so per-node `rows=` pins observe full table/join
+    estimates rather than per-worker shares under Parallel Hash Join."""
+    return sql(db, "SET max_parallel_workers_per_gather = 0; " + prefix + "EXPLAIN " + query)
 
 
 def scan_rows(db, prefix, query):
