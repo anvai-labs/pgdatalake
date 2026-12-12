@@ -35,6 +35,7 @@
 #include "postgres.h"
 
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_type_d.h"
 #include "catalog/pg_inherits.h"
@@ -371,13 +372,8 @@ rewrite_to_managed_count(Query *parse, Oid relid, bool bound)
  *     subset sum the original per-year scan saw, for non-DISTINCT,
  *     non-FILTERed, non-ordered aggregates (validated per Aggref).
  *   - Empty subsets: the original shape has no (group, year) row; the
- *     pivot yields NULL. These behave identically ONLY under strict
- *     propagation, so the validator requires every remaining qual that
- *     touches a redirected column to be an AND-tree of strict operator
- *     comparisons, decline COALESCE/NullTest/OR/NOT and any other
- *     node that can absorb NULL (q4's CASE ratios are strict-comparison
- *     operands, which is the allowed form), and require each reference
- *     to consume its aggregate column in at least one remaining qual.
+ *     pivot yields NULL. Check safe scan expressions independently of
+ *     q4_truth's proof that a missing subset cannot reach the output.
  *   - GROUP BY coarsening is safe because every non-aggregate output
  *     must already be a group key (or a constant) — validated.
  *
@@ -428,6 +424,109 @@ typedef struct Q4PivotCtx
 								 * (branch-native types: clones are per
 								 * branch) */
 } Q4PivotCtx;
+
+/*
+ * Volatility on the raw parse tree misses omitted default arguments.
+ * Only move fully supplied built-ins. Avoid expanding user functions or
+ * evaluating their defaults just to decide whether the fold is eligible.
+ */
+static bool
+q4_unsafe_call(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, q4_unsafe_call, context, 0);
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *f = (FuncExpr *) node;
+
+		if (f->funcid >= FirstGenbkiObjectId ||
+			list_length(f->args) != get_func_nargs(f->funcid))
+			return true;
+	}
+	if (IsA(node, OpExpr) &&
+		((OpExpr *) node)->opno >= FirstGenbkiObjectId)
+		return true;
+	return expression_tree_walker(node, q4_unsafe_call, context);
+}
+
+/* A direct column or literal, possibly with an implicit numeric coercion. */
+static bool
+q4_simple_operand(Node *node)
+{
+	if (IsA(node, RelabelType))
+		return q4_simple_operand((Node *) ((RelabelType *) node)->arg);
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *f = (FuncExpr *) node;
+
+		return f->funcformat == COERCE_IMPLICIT_CAST &&
+			list_length(f->args) == 1 && func_strict(f->funcid) &&
+			IsA(linitial(f->args), Const);
+	}
+	return IsA(node, Var) || IsA(node, Const);
+}
+
+static bool
+q4_comparison(Node *node)
+{
+	OpExpr	   *op;
+	TypeCacheEntry *typ;
+
+	if (!IsA(node, OpExpr))
+		return false;
+	op = (OpExpr *) node;
+	if (op->opresulttype != BOOLOID || list_length(op->args) != 2 ||
+		!op_strict(op->opno))
+		return false;
+	typ = lookup_type_cache(exprType(linitial(op->args)), TYPECACHE_BTREE_OPFAMILY);
+	return OidIsValid(typ->btree_opf) &&
+		get_op_opfamily_strategy(op->opno, typ->btree_opf) != 0;
+}
+
+static bool q4_reads_agg_walker(Node *node, void *context);
+
+/*
+ * A scan qual can run on a missing subset before another qual eliminates
+ * it. Only a plain comparison or the benchmark's guarded ratio can be
+ * evaluated there. In particular, never evaluate a new expression in the
+ * ELSE arm when a synthetic NULL changes which arm is selected.
+ */
+static bool
+q4_safe_operand(Node *node, Q4PivotCtx *ctx)
+{
+	CaseExpr   *ce;
+	CaseWhen   *arm;
+	OpExpr	   *test;
+	OpExpr	   *ratio;
+	Oid			fn;
+
+	if (q4_simple_operand(node))
+		return true;
+	if (!IsA(node, CaseExpr))
+		return false;
+	ce = (CaseExpr *) node;
+	if (ce->arg || list_length(ce->args) != 1 || !ce->defresult ||
+		!q4_simple_operand((Node *) ce->defresult) ||
+		contain_var_clause((Node *) ce->defresult))
+		return false;
+	arm = linitial_node(CaseWhen, ce->args);
+	if (!q4_comparison((Node *) arm->expr) || !IsA(arm->result, OpExpr))
+		return false;
+	test = (OpExpr *) arm->expr;
+	ratio = (OpExpr *) arm->result;
+	fn = get_opcode(ratio->opno);
+	return IsA(linitial(test->args), Var) &&
+		q4_reads_agg_walker(linitial(test->args), ctx) &&
+		q4_simple_operand(lsecond(test->args)) &&
+		!contain_var_clause(lsecond(test->args)) &&
+		(fn == F_NUMERIC_DIV || fn == F_FLOAT8DIV || fn == F_FLOAT4DIV) &&
+		list_length(ratio->args) == 2 &&
+		IsA(linitial(ratio->args), Var) && IsA(lsecond(ratio->args), Var) &&
+		q4_reads_agg_walker(linitial(ratio->args), ctx) &&
+		q4_reads_agg_walker(lsecond(ratio->args), ctx);
+}
 
 /* banned-node walker for RHS discriminator expressions */
 static bool
@@ -503,7 +602,11 @@ q4_setop_leaves_walker(Node *node, Query *scope, Q4PivotCtx *ctx)
 	{
 		SetOperationStmt *s = (SetOperationStmt *) node;
 
-		if (s->op != SETOP_UNION || !s->all)
+		/* Appended clones must follow the same intermediate coercions. */
+		if (s->op != SETOP_UNION || !s->all ||
+			!equal(s->colTypes, ctx->cte->ctecoltypes) ||
+			!equal(s->colTypmods, ctx->cte->ctecoltypmods) ||
+			!equal(s->colCollations, ctx->cte->ctecolcollations))
 			return false;
 		return q4_setop_leaves_walker(s->larg, scope, ctx) &&
 			q4_setop_leaves_walker(s->rarg, scope, ctx);
@@ -1764,7 +1867,7 @@ q4_pivot_apply(Query *parse)
 		parse->hasGroupRTE ||
 		parse->hasWindowFuncs ||
 		parse->windowClause != NIL ||
-		parse->hasTargetSRFs ||
+		parse->hasTargetSRFs || parse->hasSubLinks ||
 		parse->hasModifyingCTE ||
 		parse->havingQual != NULL ||
 		IsInParallelMode())
@@ -1780,7 +1883,8 @@ q4_pivot_apply(Query *parse)
 	{
 		CommonTableExpr *c = (CommonTableExpr *) lfirst(lc);
 
-		if (c->cterefcount < 2 || c->cterecursive)
+		if (c->cterefcount < 2 || c->cterecursive ||
+			c->ctematerialized != CTEMaterializeDefault)
 			continue;
 		if (!IsA(c->ctequery, Query) || c->aliascolnames != NIL)
 			continue;
@@ -1949,18 +2053,19 @@ q4_pivot_apply(Query *parse)
 	 * 4b. The fold changes which rows the outer query evaluates and when:
 	 * decline volatile functions in outer expressions and any LATERAL RTE.
 	 */
-	if (contain_volatile_functions((Node *) parse))
+	if (contain_volatile_functions((Node *) parse) ||
+		q4_unsafe_call((Node *) parse, NULL))
 	{
-		elog(DEBUG1, "q4-pivot: declined: volatile function in outer query");
+		elog(DEBUG1, "q4-pivot: declined: volatile or unsupported function");
 		return false;
 	}
 	foreach(lc, parse->rtable)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-		if (rte->lateral || rte->rtekind == RTE_JOIN)
+		if (rte->lateral || rte->rtekind != RTE_CTE)
 		{
-			elog(DEBUG1, "q4-pivot: declined: LATERAL or join alias in outer query");
+			elog(DEBUG1, "q4-pivot: declined: unsupported outer source");
 			return false;
 		}
 	}
@@ -1985,6 +2090,26 @@ q4_pivot_apply(Query *parse)
 		{
 			ctx.keys = lappend(ctx.keys, ri->conds);
 			ri->keyidx = list_length(ctx.keys) - 1;
+		}
+	}
+
+	if (ctx.keys == NIL ||
+		ctx.nagg > (MaxTupleAttributeNumber - ctx.base_natts) / list_length(ctx.keys))
+	{
+		elog(DEBUG1, "q4-pivot: declined: clone columns exceed tuple width");
+		return false;
+	}
+
+	foreach(lc, remaining)
+	{
+		Node	   *qual = lfirst(lc);
+
+		if (!q4_comparison(qual) ||
+			!q4_safe_operand(linitial(((OpExpr *) qual)->args), &ctx) ||
+			!q4_safe_operand(lsecond(((OpExpr *) qual)->args), &ctx))
+		{
+			elog(DEBUG1, "q4-pivot: declined: unsafe expression on missing subset");
+			return false;
 		}
 	}
 
@@ -2396,9 +2521,9 @@ q4_pivot_apply(Query *parse)
 			 * Fix B5-C: push disjunction of live non-constant discriminator
 			 * conditions (e.g. d_year = 1999 OR d_year = 1999 + 1) into this
 			 * leaf's top-level WHERE.  Sound because every outer agg read is
-			 * remapped to a FILTER clone, every agg has agginitval IS NULL,
-			 * havingQual/groupingSets are empty, and all-NULL-clone groups
-			 * are strictly rejected by the outer WHERE.
+			 * remapped to a FILTER clone, every admitted aggregate returns
+			 * NULL on empty input, havingQual/groupingSets are empty, and
+			 * all-NULL-clone groups are strictly rejected by the outer WHERE.
 			 */
 			if (live_key_count > 0 && all_live_have_nonconst &&
 				push_disjuncts != NIL)

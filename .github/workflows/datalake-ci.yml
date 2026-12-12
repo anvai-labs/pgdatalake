@@ -150,7 +150,7 @@ jobs:
             ccache-
 
       - name: Install Meson, Ninja and the physical Iceberg fixture libraries
-        run: pip3 install --user meson ninja pyarrow==20.0.0 avro-python3==1.10.2
+        run: pip3 install --user meson ninja pyarrow==20.0.0 avro-python3==1.10.2 duckdb==1.4.4
         # keep versions conservative; meson >= 0.57.2 required by meson.build
 
       - name: Install pinned Rust toolchain + cbindgen
@@ -351,6 +351,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/reader-reuse-many-files.py
           python3 src/test/lakehouse/fixtures/q4-cte-stats-check.py
           python3 src/test/lakehouse/fixtures/q4-pivot-check.py
+          python3 src/test/lakehouse/fixtures/q4-pivot-parity.py
           python3 src/test/lakehouse/fixtures/telemetry-stats-check.py
           python3 src/test/lakehouse/fixtures/scan-stats-check.py
           python3 src/test/lakehouse/fixtures/publication-ledger-load-check.py

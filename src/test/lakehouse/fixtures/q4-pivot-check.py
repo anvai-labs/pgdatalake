@@ -93,7 +93,13 @@ def check_grouping_boundaries(db):
         INSERT INTO pivot_posix VALUES ('a',2,20);
         CREATE TABLE pivot_join (x int);
         INSERT INTO pivot_join VALUES (1),(2);
+        CREATE TABLE pivot_round (k int, d int, v int);
+        INSERT INTO pivot_round VALUES (1,1,16777217),(1,2,20),(1,3,30);
+        CREATE TABLE pivot_sparse (k int, d int, v int);
+        INSERT INTO pivot_sparse VALUES (1,1,10),(1,2,20),(2,2,30);
         CREATE SEQUENCE pivot_ctr;
+        CREATE FUNCTION pivot_default(x int DEFAULT nextval('pivot_ctr')::int)
+            RETURNS int IMMUTABLE LANGUAGE SQL AS 'SELECT x';
         CREATE FUNCTION pivot_step(int, int) RETURNS int LANGUAGE plpgsql VOLATILE AS
         $$ BEGIN PERFORM nextval('pivot_ctr'); RETURN coalesce($1,0)+$2; END $$;
         CREATE AGGREGATE pivot_sum(int) (sfunc=pivot_step, stype=int);
@@ -140,6 +146,31 @@ def check_grouping_boundaries(db):
         cases["different discriminator collation"] = single(
             "pivot_disc", predicate="a.d='a' COLLATE ci_test AND b.d='b' COLLATE ci_test")
 
+    many = ",".join(f"sum(v) s{i}" for i in range(560))
+    cases.update({
+        "intermediate rounding": """
+            WITH t AS (
+                SELECT k,d,sum(v) s FROM pivot_round WHERE d=1 GROUP BY k,d
+                UNION ALL SELECT k,d,sum(v::real) FROM pivot_round WHERE d=2 GROUP BY k,d
+                UNION ALL SELECT k,d,sum(v::float8) FROM pivot_round WHERE d=3 GROUP BY k,d)
+            SELECT a.k,a.s,b.s FROM t a,t b
+            WHERE a.k=b.k AND a.d=1 AND b.d=2 AND a.s>0 AND b.s>0;
+        """,
+        "volatile argument default": single(
+            "pivot_input", predicate="a.d=pivot_default() AND b.d=2"),
+        "synthetic null causes an error": """
+            WITH t AS (SELECT k,d,sum(v) s FROM pivot_sparse GROUP BY k,d)
+            SELECT a.k,a.s,b.s FROM t a,t b
+            WHERE a.k=b.k AND a.d=1 AND b.d=2 AND a.s+b.s>0
+              AND CASE WHEN a.s IS NULL THEN 1/(a.k-a.k) ELSE a.s END > 0;
+        """,
+        "too many clone columns": f"""
+            WITH t AS (SELECT k,d,{many} FROM pivot_sparse GROUP BY k,d)
+            SELECT a.k,a.s0,b.s0 FROM t a,t b
+            WHERE a.k=b.k AND a.d=1 AND b.d=2 AND a.s0>0 AND b.s0>0;
+        """,
+        "materialized fence": single("pivot_input").replace("t AS (", "t AS MATERIALIZED ("),
+    })
     failures = []
     for label, query in cases.items():
         def run(mode):
@@ -162,6 +193,13 @@ def check_grouping_boundaries(db):
         if ("q4-pivot: folded" in trace) != (label == "unused sum overflow"):
             failures.append((label, "unexpected fold decision"))
     assert not failures, failures
+
+    # Predicate pushdown must not suppress an error inside a materialization fence.
+    sql(db, "INSERT INTO pivot_sparse VALUES (1,3,0)")
+    fenced = single("pivot_sparse").replace("t AS (", "t AS MATERIALIZED (").replace(
+        "sum(v)", "sum(10/v)")
+    for mode in ("off", "on"):
+        sql(db, f"SET lakehouse.q4_pivot={mode}; " + fenced, error="22012")
 
 
 def main():
