@@ -194,10 +194,13 @@ network). TPC-DS SF1, 3 samples per query, one pinned snapshot set:
 
 ### 1.2 Findings
 
-1. **q4 DNF is fixed** by the q4-pivot fold (PR #102, merged): 6-way
-   CTE self-join collapses to per-key FILTERed aggregate clones over a
-   coarsened GROUP BY. >900s DNF → completes at both cache
-   temperatures.
+1. **q4 completed at SF1** after the original pivot fold (#102), moving
+   from over 900 seconds to 529.8 seconds on that run. The subsequent SF10
+   investigation found a six-way join estimate of 1.32e23 rows with an
+   assumed distinct count of 200. The statistics hook (#279), branch-local
+   filtered aggregates, predicate pushdown and eligible branch merge target
+   that plan. The small SQL parity and fresh-FDW fixtures cover results and
+   plan shape. SF10 completion and speed still require a timed run.
 2. **EXPLAIN cache counters are backend-wide deltas**. Sibling scans'
    intervals can overlap, so their cache hits, misses and fetched bytes
    cannot be added as per-scan I/O. PR #106 keeps the values with an

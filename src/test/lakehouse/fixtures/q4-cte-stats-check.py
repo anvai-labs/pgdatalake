@@ -188,7 +188,12 @@ def main():
                 p_off = explain(name, q4_t1, "off", extra)
                 p_on = explain(name, q4_t1, "on", extra)
                 if pivot_mode == "on":
-                    assert p_off["max_join_rows"] > 1e8, ("expected ndv=200 explosion with hook off", pivot_mode, p_off)
+                    # The any_value() branch merge (B5-A1) bounds the row
+                    # estimates, but ndv=200 on the merged CTE's join key still
+                    # selects Nested Loops over CTE Scans with the hook off;
+                    # Tier 1 restores the group-key NDV and Hash Joins.
+                    assert p_off["nl_over_cte"], (
+                        "expected Nested Loop over merged CTE with hook off", pivot_mode, p_off)
                 else:
                     assert p_off["nl_over_cte"] and max(p_off["cte_scan_rows"]) <= 10, (
                         "expected DEFAULT_EQ_SEL underestimate with hook off", pivot_mode, p_off)
@@ -254,10 +259,14 @@ def main():
                 p_off = explain(name, q4_t2, "off", extra)
                 p_on = explain(name, q4_t2, "on", extra)
                 if pivot_mode == "on":
-                    assert p_off["max_join_rows"] > 50_000 and p_off["nl_over_cte"], (
-                        "expected ndv=200 explosion + Nested Loop on fresh FDW", pivot_mode, p_off)
+                    # With the any_value() branch merge the fresh-FDW q4 is
+                    # Nested-Loop-free even with the hook off (the merge
+                    # bounds the row estimates); the hook keeps it bounded.
+                    assert not p_off["nl_over_cte"] and p_off["max_join_rows"] < 1e6, (
+                        "merged fresh-FDW CTE must not plan Nested Loops with hook off",
+                        pivot_mode, p_off)
                     assert p_on["max_join_rows"] < 5_000 and not p_on["nl_over_cte"], (
-                        "Tier 2 must eliminate ndv=200 explosion and Nested Loops on fresh FDW", pivot_mode, p_on)
+                        "hook on must keep the merged fresh-FDW CTE Nested-Loop-free", pivot_mode, p_on)
                 else:
                     assert p_off["nl_over_cte"] and max(p_off["cte_scan_rows"]) <= 10, (
                         "expected DEFAULT_EQ_SEL underestimate on fresh FDW", pivot_mode, p_off)
