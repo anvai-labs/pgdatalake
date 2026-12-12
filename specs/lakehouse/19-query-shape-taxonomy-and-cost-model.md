@@ -760,6 +760,30 @@ relsize slice grounds the cost model in Iceberg metadata:
   EXPLAIN skips scan initialization. Remote estimate mode can still contact
   the origin while building a plan and may load delete data through the
   existing scan constructor. Use it in an isolated profiling session.
+- **CTE discriminator and group-key statistics synthesis (`cte_stats_hook.c`,
+  extended 2026-12-11):** Core's `examine_simple_variable` (`selfuncs.c:6099`)
+  punts on flattened `UNION ALL` CTEs (`rte->inh == true`) and falls back to
+  `DEFAULT_NUM_DISTINCT = 200`, which explodes multi-way CTE self-joins
+  (`q4` estimated `1.32e23` rows and timed out at >900 s under `LIMIT 100`
+  Nested Loops even after `q4_pivot` folded discriminator quals; `q11`
+  estimated `4.22e15` rows). `lakehouse.cte_stats_hook` (planning input only,
+  §6.1 doctrine) collects both discriminator equality literals (`>= 2`
+  distinct literals) and CTE self-join keys (`Var(ref1, a) = Var(ref2, a)`)
+  before `q4_pivot_apply` runs, chains to `prev_stats_hook` on decline, and
+  unwinds its stack frame in `PG_FINALLY` on planning errors. When no
+  literal entry matches a CTE column, it inspects the CTE's `subroot` (and
+  all appendrel children of a flattened `UNION ALL` of grouped subqueries):
+  - *Tier 1 (known base-column NDV):* resolves the underlying base column
+    past `rte->inh` and takes the maximum known `stadistinct` across branches
+    (clamped to CTE tuples), recovering exact `pg_statistic` NDV on analyzed
+    tables and dynamic integer/date NDV without inflating low-cardinality
+    group keys.
+  - *Tier 2 (un-analyzed join-key fallback):* when every branch's base column
+    has unknown `stadistinct` (e.g., an un-analyzed `text` join key such as
+    `customer.c_customer_id` under `dynamic` stats on `sf10_fresh`) and the
+    column is a recorded CTE self-join key, synthesizes
+    `Min(cte_tuples / nbranches, max_base_tuples)`. Non-join columns decline
+    Tier 2. Pinned in `q4-cte-stats-check.py`.
 
 Canonical data law (2026-11-26): ONE Iceberg dataset copy lives in the
 dataserver3 Garage bucket `warehouse`; compute servers target it over the
