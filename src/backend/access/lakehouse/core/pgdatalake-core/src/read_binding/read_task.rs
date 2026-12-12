@@ -423,7 +423,7 @@ impl PreparedReadPlan {
             let file = &self.plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
             let (io, key) = self.authority.open(&file.file_path, Some(&self.s3), root)?;
-            let io = self.declare_len(file, interrupt_io(io, options))?;
+            let io = configure_io(self.declare_len(file, interrupt_io(io, options))?, options);
             Ok((io, key))
         };
 
@@ -481,7 +481,6 @@ impl PreparedReadPlan {
                     }
                 }
                 let (io, key) = open(index)?;
-                let io = configure_io(io, options);
                 Ok(ParquetRows::open_with_field_ids(
                     &io, &key, projection, deletes, predicate, fields, columns,
                 )?)

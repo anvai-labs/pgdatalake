@@ -39,13 +39,13 @@ Legacy header buffers, exact page reads, temporary decode buffers, retained
 output batches and simultaneous readers have separate resource requirements.
 In a single-group scan without row-level reader predicates (`PruningOnly`
 coverage bounds stay eligible) or deletes, both narrow (`1..=4` leaves, 1 MiB
-slots) and wide (`5..=64` leaves) `budgeted`/`auto` paths fill an existing slot
-in one request on a header or boundary miss once continuation is observed —
-after the second physical pull on file 1, and immediately at open on later
-demanded files (`continued_file`, after an earlier file supplied live rows to
-EOF). On later files with declared length `>= 128 KiB`, `read_footer` fetches a
-16 KiB suffix tail so ordinary footers complete in one range GET (fetching only
-the missing non-overlapping prefix if metadata exceeds 16 KiB). The request
+slots, `auto` and `budgeted`) and wide (`5..=64` leaves, `budgeted`) paths fill
+an existing slot in one request on a header or boundary miss once continuation
+is observed — after the second physical pull on file 1, and immediately at open
+on later demanded files (`continued_file`, after an earlier file supplied live
+rows to EOF). On later files with declared length `>= 128 KiB`, `read_footer`
+fetches a 16 KiB suffix tail so ordinary footers complete in one range GET
+(fetching only the missing non-overlapping prefix if metadata exceeds 16 KiB). The request
 stays inside its own projected chunk. The header stream sees only its ordinary
 small prefix, and an obsolete window is released before a refill. File 1's first
 pull and byte validation follow the ordinary path. The adapter records the
@@ -57,7 +57,7 @@ existing 4 MiB per-file budget with ordinary windows.
 [Later-file merge](02c-parquet-range-delivery.md#touching-columns-in-a-later-file) [Wide projection
 and cost evidence](08e-iceberg-join-tiles.md#qualification-of-budgeted-read-windows)
 
-Growth and later-file pairing preserve the ordinary first-pull prefix for the eligible wide scan. Small-batch coalescing has its own admission rule. Within-scan concurrent range-window prefetch (`lakehouse.range_prefetch_concurrency`, default `1`, range `1..=16`) composes with promoted `on`, `auto`, and `budgeted` windows inside the same 4 MiB per-open-file retained budget without prefetching on the first physical batch of `auto` or `budgeted` scans. The `on` mode sets growth at open, so a scan explicitly pinned to `on` with prefetch > 1 MAY prefetch on its first physical batch when the small coalescer is ineligible (disjoint projected columns); this is deliberate — `on` is the operator's explicit opt-out of the demand-gated default modes. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
+Growth and later-file pairing preserve the ordinary first-pull prefix for the eligible wide scan. Small-batch coalescing has its own admission rule. Within-scan concurrent range-window prefetch (`lakehouse.range_prefetch_concurrency`, default `1`, range `1..=16`) composes with promoted `on`, `auto`, and `budgeted` windows inside the same 4 MiB per-open-file retained budget without prefetching on the first physical batch of the scan's first file under `auto` or `budgeted`. The `on` mode sets growth at open, so a scan explicitly pinned to `on` with prefetch > 1 MAY prefetch on its first physical batch when the small coalescer is ineligible (disjoint projected columns); this is deliberate — `on` is the operator's explicit opt-out of the demand-gated default modes. A selective predicate or deletes can require two physical batches before producing a single visible row. The default, explicit modes, error handling and early-close behavior need to be compared through real cursor consumption. The transition assumes neither a query template nor a reliable SQL LIMIT. The decision reads state already in memory and issues zero provider requests of its own.
 
 | Contract boundary | State and operation | Independent qualification |
 |---|---|---|

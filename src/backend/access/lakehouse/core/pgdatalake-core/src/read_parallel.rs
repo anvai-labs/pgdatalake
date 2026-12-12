@@ -927,4 +927,121 @@ mod tests {
             wide_tail.metadata_length() + FOOTER_SIZE
         );
     }
+
+    /// Finding 1 regression: `FileOpenQueue::take` -> `load_footer` uses the
+    /// 1-GET suffix tail on continued large files when `io` is configured
+    /// before queuing, and stays on the 2-GET path on file 1.
+    #[test]
+    fn file_open_queue_uses_single_get_suffix_footer_on_continued_file() {
+        use crate::parquet::ReadWindowGrowth;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        #[derive(Debug)]
+        struct GetCounting(LocalFileSystem, Arc<AtomicU64>, Arc<AtomicU64>);
+        impl std::fmt::Display for GetCounting {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "GetCounting({})", self.0)
+            }
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for GetCounting {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.0.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.0.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if options.head {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.2.fetch_add(1, Ordering::Relaxed);
+                }
+                self.0.get_opts(location, options).await
+            }
+            fn delete_stream(
+                &self,
+                locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+            ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+                self.0.delete_stream(locations)
+            }
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+            {
+                self.0.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.0.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.0.copy_opts(from, to, options).await
+            }
+        }
+
+        let rows = 32_768usize;
+        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let len = bytes.len() as u64;
+        assert!(len >= FOOTER_PREFETCH_MIN_FILE_LEN);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.parquet"), &bytes).unwrap();
+
+        for (continued, expected_gets) in [(false, 2_u64), (true, 1_u64)] {
+            let heads = Arc::new(AtomicU64::new(0));
+            let gets = Arc::new(AtomicU64::new(0));
+            let store = GetCounting(
+                LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+                heads.clone(),
+                gets.clone(),
+            );
+            let mut io = StorageIo::test_handle(Box::new(store), "test-queue-suffix")
+                .with_declared_len(len)
+                .with_read_window_growth(ReadWindowGrowth::Budgeted);
+            io.continued_file = continued;
+            let mut queue = FileOpenQueue::new(2);
+            let prepared = queue
+                .take(0, 1, |_| true, |_| Ok((io.clone(), "f.parquet".into())))
+                .unwrap()
+                .expect("queue prepared footer");
+            assert_eq!(rows_of(&prepared.footer), rows as i64);
+            assert_eq!(heads.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                gets.load(Ordering::Relaxed),
+                expected_gets,
+                "continued={continued}"
+            );
+        }
+    }
 }
