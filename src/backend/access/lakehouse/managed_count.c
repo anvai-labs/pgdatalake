@@ -39,6 +39,7 @@
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_type_d.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
@@ -425,6 +426,12 @@ typedef struct Q4PivotCtx
 								 * branch) */
 } Q4PivotCtx;
 
+static bool
+q4_external_function(Oid funcid, void *context)
+{
+	return funcid >= FirstGenbkiObjectId;
+}
+
 /*
  * Volatility on the raw parse tree misses omitted default arguments.
  * Only move fully supplied built-ins. Avoid expanding user functions or
@@ -437,12 +444,16 @@ q4_unsafe_call(Node *node, void *context)
 		return false;
 	if (IsA(node, Query))
 		return query_tree_walker((Query *) node, q4_unsafe_call, context, 0);
+	/* Domain checks can call functions absent from the expression tree. */
+	if (IsA(node, CoerceToDomain) || IsA(node, CoerceViaIO) ||
+		IsA(node, MinMaxExpr) || IsA(node, XmlExpr) ||
+		check_functions_in_node(node, q4_external_function, context))
+		return true;
 	if (IsA(node, FuncExpr))
 	{
 		FuncExpr   *f = (FuncExpr *) node;
 
-		if (f->funcid >= FirstGenbkiObjectId ||
-			list_length(f->args) != get_func_nargs(f->funcid))
+		if (list_length(f->args) != get_func_nargs(f->funcid))
 			return true;
 	}
 	if (IsA(node, OpExpr) &&
@@ -524,6 +535,7 @@ q4_safe_operand(Node *node, Q4PivotCtx *ctx)
 		(fn == F_NUMERIC_DIV || fn == F_FLOAT8DIV || fn == F_FLOAT4DIV) &&
 		list_length(ratio->args) == 2 &&
 		IsA(linitial(ratio->args), Var) && IsA(lsecond(ratio->args), Var) &&
+		linitial_node(Var, ratio->args)->varno != lsecond_node(Var, ratio->args)->varno &&
 		q4_reads_agg_walker(linitial(ratio->args), ctx) &&
 		q4_reads_agg_walker(lsecond(ratio->args), ctx);
 }
@@ -1166,6 +1178,73 @@ q4_agg_null_on_empty(Oid aggfnoid)
 static bool q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos);
 
 /*
+ * UNION can insert casts after this pass. The unfiltered result of a
+ * missing key must stay NULL even when a branch has a different type.
+ */
+static bool
+q4_preserves_null(Oid source, Oid target)
+{
+	Oid			func;
+	CoercionPathType path;
+
+	if (source == target)
+		return true;
+	path = find_coercion_pathway(target, source, COERCION_IMPLICIT, &func);
+	return path == COERCION_PATH_RELABELTYPE ||
+		(path == COERCION_PATH_FUNC && func < FirstGenbkiObjectId &&
+		 func_strict(func) && func_volatile(func) == PROVOLATILE_IMMUTABLE);
+}
+
+/*
+ * FILTER and predicate pushdown can skip evaluation for discarded years.
+ * Limit measures to an input column or the additive price arithmetic used
+ * by q4/q11. Only a literal divisor of two is supported. In particular,
+ * never hide a division-by-zero error by moving a discriminator.
+ */
+static bool
+q4_measure(Node *expr)
+{
+	OpExpr	   *op;
+	Node	   *lhs;
+	Node	   *rhs;
+
+	if (IsA(expr, Var))
+		return true;
+	if (!IsA(expr, OpExpr))
+		return false;
+	op = (OpExpr *) expr;
+	if (list_length(op->args) != 2)
+		return false;
+	lhs = linitial(op->args);
+	rhs = lsecond(op->args);
+	switch (get_opcode(op->opno))
+	{
+		case F_NUMERIC_ADD:
+		case F_NUMERIC_SUB:
+		case F_FLOAT8PL:
+		case F_FLOAT8MI:
+			return q4_measure(lhs) && q4_measure(rhs);
+		case F_NUMERIC_DIV:
+		case F_FLOAT8DIV:
+			if (IsA(rhs, FuncExpr))
+			{
+				FuncExpr   *cast = (FuncExpr *) rhs;
+
+				if ((cast->funcid != F_NUMERIC_INT4 && cast->funcid != F_FLOAT8_INT4) ||
+					list_length(cast->args) != 1)
+					return false;
+				rhs = linitial(cast->args);
+			}
+			return IsA(rhs, Const) && ((Const *) rhs)->consttype == INT4OID &&
+				!((Const *) rhs)->constisnull &&
+				DatumGetInt32(((Const *) rhs)->constvalue) == 2 &&
+				q4_measure(lhs);
+		default:
+			return false;
+	}
+}
+
+/*
  * Validate one UNION-ALL leaf without mutating it.
  *   - Plain grouped SELECT with no grouping sets, window functions, SRFs,
  *     DISTINCT, SubLinks, HAVING, LIMIT/OFFSET, ORDER BY, nested set-ops
@@ -1263,6 +1342,8 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 			if (agg->aggdistinct != NIL || agg->aggfilter != NULL ||
 				agg->aggorder != NIL || agg->aggdirectargs != NIL ||
 				agg->aggstar || !q4_agg_null_on_empty(agg->aggfnoid) ||
+				list_length(agg->args) != 1 ||
+				!q4_measure((Node *) linitial_node(TargetEntry, agg->args)->expr) ||
 				contain_volatile_functions((Node *) agg->args))
 				return false;
 			aggs = lappend(aggs, te);
@@ -1867,7 +1948,7 @@ q4_pivot_apply(Query *parse)
 		parse->hasGroupRTE ||
 		parse->hasWindowFuncs ||
 		parse->windowClause != NIL ||
-		parse->hasTargetSRFs || parse->hasSubLinks ||
+		parse->hasTargetSRFs || parse->hasSubLinks || parse->hasAggs ||
 		parse->hasModifyingCTE ||
 		parse->havingQual != NULL ||
 		IsInParallelMode())
@@ -2017,6 +2098,21 @@ q4_pivot_apply(Query *parse)
 					return false;
 				}
 			}
+		}
+	}
+
+	/*
+	 * Only expose logical values, never the physical representation of a
+	 * representative from a different branch (e.g. pg_column_size).
+	 */
+	foreach(lc, parse->targetList)
+	{
+		TargetEntry *te = lfirst_node(TargetEntry, lc);
+
+		if (!IsA(te->expr, Var) && !IsA(te->expr, Const))
+		{
+			elog(DEBUG1, "q4-pivot: declined: computed outer projection");
+			return false;
 		}
 	}
 
@@ -2182,12 +2278,10 @@ q4_pivot_apply(Query *parse)
 						   a->resno <= list_length(ctx.cte->ctecoltypes));
 					resolved = list_nth_oid(ctx.cte->ctecoltypes,
 											a->resno - 1);
-					if (!can_coerce_type(1, &aa->aggtype, &resolved,
-										 COERCION_IMPLICIT) ||
-						!can_coerce_type(1, &ba->aggtype, &resolved,
-										 COERCION_IMPLICIT))
+					if (!q4_preserves_null(aa->aggtype, resolved) ||
+						!q4_preserves_null(ba->aggtype, resolved))
 					{
-						elog(DEBUG1, "q4-pivot: declined: branch agg type not coercible to resolved CTE type");
+						elog(DEBUG1, "q4-pivot: declined: unsafe branch aggregate conversion");
 						return false;
 					}
 				}
@@ -2857,6 +2951,36 @@ q4_pivot_apply(Query *parse)
 		{
 			List	   *remapped = NIL;
 			ListCell   *lc3;
+
+			/*
+			 * The proof in step 7 excludes an all-NULL clone vector from the
+			 * result. Enforce that restriction on EACH reference scan. A
+			 * missing subset must not create a join pair on which another
+			 * alias's ratio can overflow before the comparison sees NULL. OR
+			 * across all measures so one NULL does not hide a real group.
+			 */
+			foreach(lc3, ctx.refs)
+			{
+				Q4RefInfo  *ri = lfirst(lc3);
+				List	   *present = NIL;
+				int			j;
+
+				for (j = 0; j < ctx.nagg; j++)
+				{
+					int			idx = ctx.base_natts + ri->keyidx * ctx.nagg + j;
+					NullTest   *test = makeNode(NullTest);
+
+					test->arg = (Expr *) makeVar(ri->rtindex, idx + 1,
+												 list_nth_oid(ctx.cte->ctecoltypes, idx),
+												 list_nth_int(ctx.cte->ctecoltypmods, idx),
+												 list_nth_oid(ctx.cte->ctecolcollations, idx), 0);
+					test->nulltesttype = IS_NOT_NULL;
+					test->location = -1;
+					present = lappend(present, test);
+				}
+				remapped = lappend(remapped, ctx.nagg == 1 ?
+								   linitial(present) : (Node *) make_orclause(present));
+			}
 
 			foreach(lc3, remaining)
 			{

@@ -98,6 +98,21 @@ def check_grouping_boundaries(db):
         CREATE TABLE pivot_sparse (k int, d int, v int);
         INSERT INTO pivot_sparse VALUES (1,1,10),(1,2,20),(2,2,30);
         CREATE SEQUENCE pivot_ctr;
+        CREATE DOMAIN pivot_domain AS integer CHECK (nextval('pivot_ctr')>0);
+        CREATE TABLE pivot_plain (k text,d int,v int);
+        ALTER TABLE pivot_plain ALTER COLUMN k SET STORAGE PLAIN;
+        CREATE TABLE pivot_compressed (k text,d int,v int);
+        INSERT INTO pivot_plain VALUES (repeat('e',3000),1,8);
+        INSERT INTO pivot_compressed VALUES (repeat('e',3000),2,10);
+        CREATE FUNCTION pivot_cast(money) RETURNS float8 LANGUAGE SQL IMMUTABLE
+          AS 'SELECT coalesce($1::numeric::float8,99)';
+        CREATE CAST (money AS float8) WITH FUNCTION pivot_cast(money) AS IMPLICIT;
+        CREATE TABLE pivot_cash (k int,d int,v money);
+        CREATE TABLE pivot_float (k int,d int,v float8);
+        INSERT INTO pivot_cash VALUES (1,1,1),(2,2,2);
+        INSERT INTO pivot_float VALUES (1,2,3),(2,2,4);
+        CREATE TABLE pivot_ratio (k int,d int,v float8,w float8);
+        INSERT INTO pivot_ratio VALUES (1,1,8,16),(1,2,1,1),(2,1,1e-100,1e308);
         CREATE FUNCTION pivot_default(x int DEFAULT nextval('pivot_ctr')::int)
             RETURNS int IMMUTABLE LANGUAGE SQL AS 'SELECT x';
         CREATE FUNCTION pivot_step(int, int) RETURNS int LANGUAGE plpgsql VOLATILE AS
@@ -107,7 +122,7 @@ def check_grouping_boundaries(db):
     def single(source, agg="sum", predicate="a.d=1 AND b.d=2"):
         return f"""
             WITH t AS (SELECT k,d,{agg}(v) s FROM {source} GROUP BY k,d)
-            SELECT a.k::text,b.k::text,a.s,b.s FROM t a,t b
+            SELECT a.k,b.k,a.s,b.s FROM t a,t b
             WHERE a.k=b.k AND {predicate} AND a.s>0 AND b.s>0;
         """
 
@@ -171,6 +186,23 @@ def check_grouping_boundaries(db):
         """,
         "materialized fence": single("pivot_input").replace("t AS (", "t AS MATERIALIZED ("),
     })
+    cases.update({
+        "non-strict UNION cast": """
+            WITH t AS (SELECT k,d,sum(v) s FROM pivot_cash GROUP BY k,d
+                       UNION ALL SELECT k,d,sum(v) FROM pivot_float GROUP BY k,d)
+            SELECT a.k,a.s,b.s FROM t a,t b WHERE a.k=b.k AND a.d=1 AND b.d=2
+              AND a.s>0 AND b.s>0 ORDER BY a.k;
+        """,
+        "domain check": single("pivot_input").replace("sum(v)", "sum(v::pivot_domain)"),
+        "domain predicate": single("pivot_input", predicate="a.d=1::pivot_domain AND b.d=2"),
+        "storage representation": union("pivot_plain", "pivot_compressed").replace(
+            "SELECT a.s,b.s", "SELECT pg_column_size(a.k),pg_column_size(b.k),a.s,b.s"),
+        "overflow before join rejection": """
+            WITH t AS (SELECT k,d,sum(v) s,sum(w) t FROM pivot_ratio GROUP BY k,d)
+            SELECT a.k,a.s,b.s FROM t a,t b WHERE a.k=b.k AND a.d=1 AND b.d=2
+              AND a.s>0 AND CASE WHEN a.s>0 THEN a.t/a.s ELSE NULL END > b.s;
+        """,
+    })
     failures = []
     for label, query in cases.items():
         def run(mode):
@@ -199,7 +231,19 @@ def check_grouping_boundaries(db):
     fenced = single("pivot_sparse").replace("t AS (", "t AS MATERIALIZED (").replace(
         "sum(v)", "sum(10/v)")
     for mode in ("off", "on"):
-        sql(db, f"SET lakehouse.q4_pivot={mode}; " + fenced, error="22012")
+        for materialization in ("MATERIALIZED", ""):
+            stmt = fenced.replace("MATERIALIZED", materialization)
+            sql(db, f"SET lakehouse.q4_pivot={mode}; " + stmt, error="22012")
+
+    # The default CTE permits pruning an unused year. An explicit
+    # materialization fence must still evaluate its overflowing SUM.
+    sql(db, "INSERT INTO pivot_large VALUES (1,3,1e308),(1,3,1e308)")
+    ordinary = single("pivot_large")
+    pinned = ordinary.replace("t AS (", "t AS MATERIALIZED (")
+    for mode in ("off", "on"):
+        sql(db, f"SET lakehouse.q4_pivot={mode}; " + pinned, error="22003")
+    sql(db, "SET lakehouse.q4_pivot=off; " + ordinary, error="22003")
+    assert sql(db, "SET lakehouse.q4_pivot=on; " + ordinary) == "1|1|1e+308|1e+308"
 
 
 def main():

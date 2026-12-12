@@ -98,6 +98,15 @@ def check(seed):
         sql(db, setup)
         with duckdb.connect(":memory:") as oracle:
             oracle.execute(setup)
+            # The web ratio overflows if a missing store year is allowed to
+            # participate in the join. The original has no such pair.
+            sparse = """
+                INSERT INTO customer VALUES (29,'missing','f29','last','Y','CA',NULL,'m29');
+                INSERT INTO store_sales VALUES (29,1,1,0,0,0);
+                INSERT INTO web_sales VALUES (29,1,1e-100,0,0,0),(29,2,1e308,0,0,0);
+            """
+            oracle.execute(sparse)
+            sql(db, sparse)
             for n, copies in [(4, 64), (11, 16)]:
                 query = (QUERIES / f"query{n}.sql").read_text()
                 rows = oracle.execute(query).fetchall()
@@ -105,7 +114,7 @@ def check(seed):
                 assert sum(row[0] == "shared" for row in rows) == copies, (n, rows)
                 assert len(rows) < 100, "LIMIT must not hide unexpected duplicates"
                 assert any(row[0] == "id06" for row in rows)
-                assert not any(row[0] in ("id03", "id04", "id05") for row in rows)
+                assert not any(row[0] in ("id03", "id04", "id05", "missing") for row in rows)
                 for hashagg in ("on", "off"):
                     for fold in ("off", "on"):
                         actual = postgres(db, query, fold, hashagg)
