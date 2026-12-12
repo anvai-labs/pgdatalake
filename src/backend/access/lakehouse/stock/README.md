@@ -43,12 +43,18 @@ SET lakehouse.q4_pivot = on;
 ```
 
 The first statement that causes PostgreSQL to load the FDW can already be
-in planning. A custom setting alone cannot install the hook. Use a fresh
-plan when switching settings, for example with `DISCARD PLANS`. Check
+in planning. A custom setting alone cannot install the hook. Check
 `EXPLAIN (VERBOSE, COSTS OFF)` for filtered aggregates and, when the
-branches merge, `any_value`. Heap-only CTEs and CTEs that directly name
-another FDW handler keep their ordinary plans. Local dimensions can join
-a lakehouse fact table.
+branches merge, `any_value`. Local dimensions can join a lakehouse fact
+table. Heap-only CTEs and CTEs that name another FDW handler keep their
+ordinary plans. Parent scans that may expand to partitions or inheritance
+children also keep the ordinary plan, even when every child is local.
+An explicit `ONLY` scan avoids that expansion.
+
+The planner checks the switch and handler identity when it builds a plan.
+After switching settings, renaming the handler or changing its extension
+membership, run `DISCARD PLANS` in each affected session or reconnect.
+Otherwise an existing generic plan can retain the old choice.
 
 Review [entry 3](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#5-remedy-registry-l1)
 before enabling the rewrite. Grouping can change floating-point addition

@@ -455,18 +455,31 @@ The stock PG19 preview defaults to off. Load `anvai_lake_fdw` before
 planning and enable `lakehouse.q4_pivot` independently of
 `lakehouse.agg_pullup`. Require a direct foreign input with the extension's
 handler in the candidate CTE. Local tables can supply dimension rows.
-Decline any direct foreign input with another handler. The scope check
-uses only PostgreSQL catalogs. The FDW retains its existing planning,
-mapping and execution rules. Use fresh plans to compare the switch.
+Decline any direct foreign input with another handler. Core expands
+partitions and inheritance children after this hook, so the stock adapter
+also declines parent scans that may include descendants. Check the
+partitioned relation kind or PostgreSQL's `has_subclass` flag when
+inheritance is enabled. The flag can remain set after a child is dropped.
+This conservative check avoids opening descendants. An explicit `ONLY`
+scan still qualifies for the usual checks.
+
+The scope check reads PostgreSQL catalogs at plan time. The FDW retains
+its existing planning, mapping and execution rules. A generic plan can
+survive a setting change or a metadata-only change such as renaming the
+handler or detaching it from the extension. Run `DISCARD PLANS` in each
+affected session or reconnect to apply the new policy to cached queries.
+The role and `any_value` grant dependencies above replan automatically.
 
 The [stock fixture](../../src/test/lakehouse/fixtures/stock-pivot-check.py)
 uses five Iceberg v2 tables at pin 501 with position deletes. Compare q4
 and q11 ordered rows and multiplicities with DuckDB, the disabled plan and
 an explicit materialization fence. Require foreign scans, filtered
 aggregates and the branch merge on the enabled queries. Check separate
-heap, unrelated-handler and mixed-handler plans. Repeat the generic plan
-role and grant sequence used by the fork. This local correctness check
-does not qualify a stock performance default.
+heap, unrelated-handler and mixed-handler plans, including a foreign
+partition and an inherited foreign child. Check that a discarded generic
+plan no longer folds after the handler is renamed or detached. Repeat the
+generic plan role and grant sequence used by the fork. This local
+correctness check does not qualify a stock performance default.
 
 ### Joined-input extension to entry 1
 

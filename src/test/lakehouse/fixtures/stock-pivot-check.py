@@ -68,6 +68,32 @@ def check_plan(db, query, schema, setting, folded):
     return plan
 
 
+def check_handler_metadata(db, query):
+    # Handler ownership and name restrict planning. Metadata changes alone
+    # can leave a previously built generic plan in this backend.
+    handler = "lakehouse.lakehouse_fdw_handler()"
+    for change in [f"ALTER EXTENSION lakehouse DROP FUNCTION {handler}",
+                   f"ALTER FUNCTION {handler} RENAME TO another_handler"]:
+        plans = sql(db, LOAD + f"""
+            BEGIN;
+            SET LOCAL search_path = remote;
+            SET LOCAL lakehouse.q4_pivot = on;
+            SET LOCAL plan_cache_mode = force_generic_plan;
+            PREPARE tagged AS {query.rstrip().rstrip(";")};
+            EXPLAIN (COSTS OFF, VERBOSE) EXECUTE tagged;
+            {change};
+            DISCARD PLANS;
+            SELECT 'after_discard';
+            EXPLAIN (COSTS OFF, VERBOSE) EXECUTE tagged;
+            ROLLBACK;
+        """)
+        before, after = plans.split("after_discard")
+        assert "any_value(" in before and "FILTER (WHERE" in before, (change, before)
+        assert "Foreign Scan" in after and "FILTER (WHERE" not in after, (change, after)
+        assert "any_value(" not in after, (change, after)
+    print("discarded generic plan declined after handler detach and rename")
+
+
 def exercise(db, oracle, root):
     setup = parity.fixture(288)
     oracle.execute(setup)
@@ -92,6 +118,14 @@ def exercise(db, oracle, root):
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             CREATE SCHEMA unrelated;
             {foreign.replace("remote.", "unrelated.").replace("SERVER catalog", "SERVER other")}
+
+            -- Only the parent appears in the CTE before core expands its children.
+            CREATE TABLE public.partitioned_date (LIKE public.date_dim) PARTITION BY LIST (d_year);
+            CREATE FOREIGN TABLE unrelated.date_partition PARTITION OF public.partitioned_date
+                DEFAULT SERVER other OPTIONS (table '{db}.date_dim', snapshot_id '501');
+            CREATE TABLE public.inherited_date (LIKE public.date_dim);
+            CREATE FOREIGN TABLE unrelated.date_child () INHERITS (public.inherited_date)
+                SERVER other OPTIONS (table '{db}.date_dim', snapshot_id '501');
         """)
         for n, copies in [(4, 64), (11, 16)]:
             query = (parity.QUERIES / f"query{n}.sql").read_text()
@@ -101,20 +135,29 @@ def exercise(db, oracle, root):
             check_plan(db, query, "public", "on", False)
             check_plan(db, query, "unrelated", "on", False)
             check_plan(db, query.replace("store_sales", "unrelated.store_sales"), "remote", "on", False)
-            check_plan(db, query.replace("date_dim", "public.date_dim"), "remote", "on", True)
+            local = query.replace("date_dim", "public.date_dim")
+            check_plan(db, local, "remote", "on", True)
+            check_plan(db, query.replace("date_dim", "ONLY public.inherited_date"), "remote", "on", True)
+            controls = [(query, "off"), (query, "on"), (local, "on")]
+            for parent, child in [("partitioned_date", "date_partition"), ("inherited_date", "date_child")]:
+                indirect = query.replace("date_dim", f"public.{parent}")
+                plan = check_plan(db, indirect, "remote", "on", False)
+                assert f"Foreign Scan on unrelated.{child}" in plan, plan
+                controls.append((indirect, "on"))
             check_plan(db, query, "remote", None, False)
             check_plan(db, query, "remote", "off", False)
             plan = check_plan(db, query, "remote", "on", True)
             fenced = query.replace("year_total as (", "year_total as materialized (")
             assert fenced != query
             check_plan(db, fenced, "remote", "on", False)
-            for statement, setting in [(query, "off"), (query, "on"), (fenced, "on")]:
+            controls.append((fenced, "on"))
+            for statement, setting in controls:
                 actual = sql(db, LOAD + f"SET search_path = remote; SET lakehouse.q4_pivot = {setting}; "
                              + statement)
                 assert actual.splitlines() == expected, (n, setting, actual, expected)
             print(f"stock q{n} rows={len(rows)} shared={copies} duckdb={duckdb.__version__} "
                   f"foreign_scans={plan.count('Foreign Scan')} filtered_aggregates=yes "
-                  "merge=yes heap=unchanged materialized=unchanged")
+                  "merge=yes heap=unchanged materialized=unchanged partition=unchanged inheritance=unchanged")
             if n == 11:
                 pivot.check_prepared_permissions(db, query, expected, """
                     GRANT USAGE ON SCHEMA remote TO {role};
@@ -123,6 +166,7 @@ def exercise(db, oracle, root):
                         (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
                 """, LOAD + "SET search_path = remote; ")
                 print("generic plan merged across role/grant changes = yes/no/yes/no")
+                check_handler_metadata(db, query)
         assert sql(db, LOAD + "SHOW lakehouse.q4_pivot") == "off"
         paths = {path for method, path in calls if method == "GET"}
         for table in TABLES:

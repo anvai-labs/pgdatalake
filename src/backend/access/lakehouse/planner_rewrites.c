@@ -6,6 +6,7 @@
 #include "postgres.h"
 
 #include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
 #include "commands/extension.h"
 #include "optimizer/planner.h"
 #include "utils/fmgroids.h"
@@ -58,8 +59,18 @@ stock_pivot_scope(List *leaves)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, item);
 
-			if (rte->rtekind != RTE_RELATION ||
-				rte->relkind != RELKIND_FOREIGN_TABLE)
+			if (rte->rtekind != RTE_RELATION)
+				continue;
+
+			/*
+			 * Core expands partitions and inheritance children later. A
+			 * parent may hide a different FDW. Decline possible expansion
+			 * without opening descendants. ONLY scans stay eligible.
+			 */
+			if (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
+							 has_subclass(rte->relid)))
+				return false;
+			if (rte->relkind != RELKIND_FOREIGN_TABLE)
 				continue;
 			if (!lakehouse_is_fdw_relation(rte->relid, extid))
 				return false;

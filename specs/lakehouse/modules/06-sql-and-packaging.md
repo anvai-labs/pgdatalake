@@ -14,7 +14,10 @@ The optional [grouped CTE pivot](../19-query-shape-taxonomy-and-cost-model.md#5-
 uses the shared PostgreSQL planner implementation. Stock PG19 requires
 `lakehouse.q4_pivot=on` and a loaded FDW library before planning. The CTE
 must directly reference a foreign table served by the extension's handler.
-The stock adapter declines CTEs that also name a different foreign handler.
+The stock adapter declines CTEs that also name a different foreign handler
+or scan parents that could expand into partitions or inheritance children.
+This policy applies at planning time. Discard cached plans in each affected
+session after renaming the handler or changing its extension membership.
 The [stock pivot check](../../../src/test/lakehouse/fixtures/stock-pivot-check.py)
 uses loopback REST and object fixtures with pinned Iceberg v2 tables and
 position deletes. The existing SQL installation and upgrade graph apply.
