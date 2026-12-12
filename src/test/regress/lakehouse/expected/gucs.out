@@ -393,3 +393,32 @@ SHOW lakehouse.range_prefetch_concurrency;
  1
 (1 row)
 
+-- Guard against unmaterialized Nested Loop rescans over remote lakehouse inner inputs (B6).
+SHOW lakehouse.nestloop_guard;
+ lakehouse.nestloop_guard 
+--------------------------
+ on
+(1 row)
+
+BEGIN;
+SET LOCAL lakehouse.nestloop_guard = off;
+SHOW lakehouse.nestloop_guard;
+ lakehouse.nestloop_guard 
+--------------------------
+ off
+(1 row)
+
+ROLLBACK;
+SHOW lakehouse.nestloop_guard;
+ lakehouse.nestloop_guard 
+--------------------------
+ on
+(1 row)
+
+RESET lakehouse.nestloop_guard;
+SHOW lakehouse.nestloop_guard;
+ lakehouse.nestloop_guard 
+--------------------------
+ on
+(1 row)
+
