@@ -406,6 +406,65 @@ def exercise(db, directory):
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p in (route, small_route)]
         assert len(loads) == 2, ("one leader loadTable per foreign scan", loads)
         assert sql(db, realistic + non_aware) == non_aware_serial
+
+        # Small-dimension Parallel Hash unlock (Gap 1): with default
+        # min_parallel_table_scan_size (8MB = 1024 pages) and default parallel
+        # costs, eventssmall (3 pages) gets a 1-worker parallel-aware partial
+        # path with undivided total_cost.  A star join against events (2400
+        # pages) puts Gather ABOVE Parallel Hash Join + Partial HashAggregate,
+        # launches workers, sends one leader loadTable per table, and matches
+        # serial rows; meanwhile a standalone scan or aggregate on a medium-
+        # small table (300 pages < 1024) stays strictly serial.
+        def plan_nodes(node):
+            yield node
+            for child in node.get("Plans", ()):
+                yield from plan_nodes(child)
+
+        default_par = "SET max_parallel_workers_per_gather = 2; "
+        star_q = ("SELECT s.label, count(*), sum(a.score) "
+                  "FROM events a JOIN eventssmall s ON a.score = s.score "
+                  "GROUP BY s.label ORDER BY s.label")
+        star_serial = sql(db, SERIAL + star_q)
+        star_plan_json = json.loads(sql(db, default_par + "EXPLAIN (FORMAT JSON) " + star_q))[0]["Plan"]
+        gathers = [n for n in plan_nodes(star_plan_json) if n["Node Type"] in ("Gather", "Gather Merge")]
+        assert len(gathers) == 1, ("expected Gather over star join", star_plan_json)
+        under_gather = list(plan_nodes(gathers[0]))
+        assert any(n["Node Type"] == "Hash Join" and n.get("Parallel Aware") for n in under_gather), (
+            "expected Parallel Hash Join under Gather", star_plan_json)
+        assert any(n["Node Type"] == "Foreign Scan" and n.get("Relation Name") == "eventssmall"
+                   and n.get("Parallel Aware") for n in under_gather), (
+            "expected Parallel Foreign Scan on small dimension", star_plan_json)
+        assert any(n["Node Type"] == "Foreign Scan" and n.get("Relation Name") == "events"
+                   and n.get("Parallel Aware") for n in under_gather), (
+            "expected Parallel Foreign Scan on fact table", star_plan_json)
+        n_before = len(calls)
+        star_analyzed = sql(db, default_par + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + star_q)
+        assert "Workers Launched" in star_analyzed and "Workers Launched: 0" not in star_analyzed, star_analyzed
+        star_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p in (route, small_route)]
+        assert len(star_loads) == 2, ("one leader loadTable per table in Parallel Hash Join", star_loads)
+        assert sql(db, default_par + star_q) == star_serial
+
+        # Standalone small/medium-small table (300 pages < 1024, cost ~3750 >
+        # 1000 / 0.41) must stay serial under default costs because the small
+        # partial path keeps total_cost undivided.
+        (directory / "med").mkdir()
+        analyze.materialize(directory / "med", f"s3://warehouse/{db}med", uuid4(), 1, 30000)
+        for extra in (directory / "med").iterdir():
+            objects[f"/warehouse/{db}med/{extra.name}"] = extra.read_bytes()
+        med_route = f"{ns}/tables/eventsmed"
+        objects[med_route] = json.dumps({
+            "metadata-location": f"s3://warehouse/{db}med/metadata.json",
+            "metadata": json.loads((directory / "med" / "metadata.json").read_bytes())}).encode()
+        sql(db, f"""
+            CREATE FOREIGN TABLE eventsmed (score bigint, label text) SERVER catalog
+                OPTIONS (table '{db}.eventsmed');
+            ANALYZE eventsmed;
+        """)
+        med_agg_plan = sql(db, default_par + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM eventsmed")
+        assert "Gather" not in med_agg_plan, ("standalone small-table agg must stay serial", med_agg_plan)
+        small_agg_plan = sql(db, default_par + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM eventssmall")
+        assert "Gather" not in small_agg_plan, ("standalone tiny-table agg must stay serial", small_agg_plan)
+        sql(db, "DROP FOREIGN TABLE eventsmed")
         sql(db, "DROP FOREIGN TABLE eventssmall")
 
         # Spec 23 §6's validated reuse composes: with
@@ -544,6 +603,8 @@ def exercise(db, directory):
                           "two_scans_one_load_under_defaults": True,
                           "two_scans_two_loads_scope_off": True,
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
+                          "small_dim_star_join_parallel": True,
+                          "small_standalone_stays_serial": True,
                           "reuse_scope_composes_on_and_off": True,
                           "skip_file_head_travels_with_plan_both_ways": True,
                           "workers_head_each_file_when_the_leader_sets_it_off": len(heads),

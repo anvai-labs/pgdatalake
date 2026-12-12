@@ -268,7 +268,13 @@ storage access uses each process's own `USER MAPPING` credentials, because the
 export carries none; and every task is opened by exactly one process through
 the shared task counter. The serial foreign path is parallel-unsafe, so a
 worker never loads a foreign table on its own: one snapshot per foreign scan
-per statement. Partial execution never runs in parallel: core
+per statement. To keep small dimension tables (below
+`min_parallel_table_scan_size`) from starving `Parallel Hash Join` on larger
+fact scans, both the FDW and managed `CustomScan` still offer a 1-worker
+`parallel_aware` partial path when `max_parallel_workers_per_gather > 0` and
+`rel_parallel_workers != 0`, dividing `rows` by `lakehouse_parallel_divisor`
+for exact hash-table sizing while keeping `total_cost` undivided so standalone
+scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
 forces a plan that was already executed or is asked to stop early to run
 without parallelism. On the managed face an `ExecutorRun` hook applies the
 same lever — a statement that holds a plain managed scan, or a managed table

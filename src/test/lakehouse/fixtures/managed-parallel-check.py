@@ -297,6 +297,65 @@ def exercise(db, directory):
             "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)"))
         assert "Workers Launched: 0" in non_aware_analyzed, non_aware_analyzed
         assert sql(db, realistic + non_aware) == non_aware_serial
+
+        # 1c2. Small-dimension Parallel Hash unlock (Gap 1): with default
+        #      min_parallel_table_scan_size (8MB = 1024 pages) and default
+        #      parallel costs, eventssmall (3 pages) gets a 1-worker
+        #      parallel-aware partial CustomScan with undivided total_cost so
+        #      star joins against events (2400 pages) plan Gather above
+        #      Parallel Hash Join + Partial HashAggregate, while standalone
+        #      aggregates on small/medium-small tables stay serial.
+        def plan_nodes(node):
+            yield node
+            for child in node.get("Plans", ()):
+                yield from plan_nodes(child)
+
+        small_route = f"/v1/enrolled/namespaces/{db}/tables/eventssmall"
+        default_par = "SET max_parallel_workers_per_gather = 2; "
+        star_q = ("SELECT s.label, count(*), sum(a.score) "
+                  "FROM events a JOIN eventssmall s ON a.score = s.score "
+                  "GROUP BY s.label ORDER BY s.label")
+        star_serial = sql(db, SERIAL + star_q)
+        star_plan_json = json.loads(sql(db, default_par + "EXPLAIN (FORMAT JSON) " + star_q))[0]["Plan"]
+        gathers = [n for n in plan_nodes(star_plan_json) if n["Node Type"] in ("Gather", "Gather Merge")]
+        assert len(gathers) == 1, ("expected Gather over managed star join", star_plan_json)
+        under_gather = list(plan_nodes(gathers[0]))
+        assert any(n["Node Type"] == "Hash Join" and n.get("Parallel Aware") for n in under_gather), (
+            "expected Parallel Hash Join under Gather", star_plan_json)
+        assert any(n["Node Type"] == "Custom Scan" and n.get("Relation Name") == "eventssmall"
+                   and n.get("Parallel Aware") for n in under_gather), (
+            "expected Parallel Custom Scan on small managed dimension", star_plan_json)
+        assert any(n["Node Type"] == "Custom Scan" and n.get("Relation Name") == "events"
+                   and n.get("Parallel Aware") for n in under_gather), (
+            "expected Parallel Custom Scan on managed fact table", star_plan_json)
+        n_before = len(calls)
+        star_analyzed = sql(db, default_par + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + star_q)
+        assert "Workers Launched" in star_analyzed and "Workers Launched: 0" not in star_analyzed, star_analyzed
+        star_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p in (route, small_route)]
+        assert len(star_loads) == 2, ("one leader loadTable per managed table in Parallel Hash Join", star_loads)
+        assert sql(db, default_par + star_q) == star_serial
+
+        (directory / "med").mkdir()
+        analyze.materialize(directory / "med", f"s3://warehouse/{db}med", uuid4(), 1, 30000)
+        for extra in (directory / "med").iterdir():
+            objects[f"/warehouse/{db}med/{extra.name}"] = extra.read_bytes()
+        objects[f"/v1/enrolled/namespaces/{db}/tables/eventsmed"] = json.dumps({
+            "metadata-location": f"s3://warehouse/{db}med/metadata.json",
+            "metadata": json.loads((directory / "med" / "metadata.json").read_bytes())}).encode()
+        sql(db, f"""
+            CREATE TABLE eventsmed (score bigint, label text) USING lakehouse WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('eventsmed', '{db}.eventsmed', 'catalog');
+            ANALYZE eventsmed;
+        """)
+        med_default_plan = sql(db, default_par + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM eventsmed")
+        assert "Gather" not in med_default_plan, ("standalone managed small-table agg must stay serial", med_default_plan)
+        # With parallel_setup_cost = 150, dividing total_cost (540) by 1.7
+        # would undercut serial (540/1.7 + 150 < 540); undivided keeps it serial.
+        med_tuned_plan = sql(db, default_par + "SET parallel_setup_cost = 150; "
+                             "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM eventsmed")
+        assert "Gather" not in med_tuned_plan, ("undivided small partial cost keeps standalone serial", med_tuned_plan)
+        sql(db, "DROP TABLE eventsmed")
+        receipt.update({"small_dim_star_join_parallel": True, "small_standalone_stays_serial": True})
         # appendrel members: core's Parallel Append over partial SeqScans of
         # managed tables failed at executor start before this slice
         union_all = "SELECT count(*) FROM (SELECT score FROM events UNION ALL SELECT score FROM events2) u"

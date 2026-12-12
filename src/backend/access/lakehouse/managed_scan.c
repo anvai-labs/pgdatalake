@@ -319,27 +319,48 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	if (parallel_ok)
 	{
-		CustomPath *ppath = lakehouse_managed_make_path(rel, startup_cost,
-														total_cost, pred_json,
-														projection_attrs, false);
-
-		ppath->path.parallel_aware = true;
-		ppath->path.parallel_safe = true;
-		ppath->path.parallel_workers =
+		int			parallel_workers =
 			compute_parallel_worker(rel, rel->pages, -1,
 									max_parallel_workers_per_gather);
-		if (ppath->path.parallel_workers > 0)
+		bool		small_partial = false;
+
+		if (parallel_workers == 0 &&
+			max_parallel_workers_per_gather > 0 &&
+			rel->rel_parallel_workers != 0)
 		{
 			/*
-			 * A partial path is costed per process, as core's own scan
-			 * costers do: the run cost is divided by the number of processes
-			 * that share the work.
+			 * Mirror fdw_plan.c: a small managed table below
+			 * min_parallel_table_scan_size still needs a 1-worker
+			 * parallel-aware partial path so a larger parallel scan can join
+			 * it via Parallel Hash Join without exposing a parallel-unsafe
+			 * plain scan inside a Gather.  Keep total_cost undivided so
+			 * standalone scans and aggregates stay serial.
 			 */
-			double		divisor = lakehouse_parallel_divisor(&ppath->path);
+			parallel_workers = 1;
+			small_partial = true;
+		}
+		if (parallel_workers > 0)
+		{
+			CustomPath *ppath = lakehouse_managed_make_path(rel, startup_cost,
+															total_cost, pred_json,
+															projection_attrs, false);
+			double		divisor;
 
+			ppath->path.parallel_aware = true;
+			ppath->path.parallel_safe = true;
+			ppath->path.parallel_workers = parallel_workers;
+
+			/*
+			 * A partial path is costed per process, as core's own scan
+			 * costers do: divide rows by the parallel divisor so
+			 * final_cost_hashjoin recovers exact full inner rows, and divide
+			 * run cost only when compute_parallel_worker sized the table
+			 * above min_parallel_table_scan_size.
+			 */
+			divisor = lakehouse_parallel_divisor(&ppath->path);
 			ppath->path.rows = clamp_row_est(rel->rows / divisor);
-			ppath->path.total_cost = startup_cost +
-				(total_cost - startup_cost) / divisor;
+			ppath->path.total_cost = small_partial ? total_cost :
+				startup_cost + (total_cost - startup_cost) / divisor;
 			add_partial_path(rel, &ppath->path);
 		}
 	}
