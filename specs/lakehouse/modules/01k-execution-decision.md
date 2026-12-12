@@ -49,7 +49,7 @@ a particular build includes.
 | Package | Consumes | Produces | Cannot establish |
 |---|---|---|---|
 | 01f execution research | 01e and 02d | Alternatives and investment gates | Automatic routing |
-| 01g worker handoff | Verified selection and complete ordered plan | Run-bound ticket for one split | Permission on a later request |
+| 01g worker handoff | Verified selection and independent enrollment of one alias | Public run-bound descriptor for that input. The consuming engine plans the ordered inventory and issues its own split tickets. | A portable split index or permission on a later request |
 | 01h integer aggregate | 01g, immutable file and delete evidence | Optional per-file typed state | A current result or grant |
 | 01i sharing | 01h and independently verified scope per caller | One concurrent build per eligible key, bounded waiters and retention | Admission of arbitrary jobs |
 | 01j job admission and templates | Host lane identity and 01i limits | Bounded starts and optional projection reuse | Reuse of data or authorization from a template hit |
@@ -161,16 +161,28 @@ proof of split ownership and physical delete positions.
    parallel arms. Cross eligible routes with cold and warm state, dimension
    changes, rewrite, compaction, policy change, unique keys and a hot key.
    Include failed and refused runs. Check every answer against independent SQL.
+   Repeat with concurrent, independently authorized assignments over the
+   same files and different dimensions. Compare isolated jobs against
+   shared admission at equal aggregate capacity. Vary projection template
+   reuse independently of file retention. Include disjoint files and an
+   incompatible scope as controls. Revoke one waiter during a shared build
+   and verify that the remaining authorized callers get exactly their answers.
 2. Measure request and response bytes separately, including enrollment,
    repeated proofs and retries. Report storage requests and bytes, retained
    and peak memory, scratch peak and bytes read/written, CPU, queue and
    service time, end-to-end p50/p95/p99 with sample counts, recovery time,
-   duplicate work and full cost. Report unmeasured counters explicitly.
+   duplicate work and full cost. Count builds, waits, file hits, template
+   hits, refusals and successful deliveries separately. Report unmeasured
+   counters explicitly.
 3. If redistribution is still material, evaluate an existing streaming
    runtime and a staged exchange before custom transport. [Exoshuffle](https://arxiv.org/abs/2203.05072)
-   illustrates the separation of scheduling from movement. Require real
-   multi-machine bytes, leader loss, partition, slow consumer and stale
-   reply tests before distributed claims.
+   illustrates the separation of scheduling from movement. Regardless of
+   transport choice, keep step C open until a multi-machine run measures
+   actual remote bytes, spill, p99 and recovery time. Inject leader loss,
+   network partition, a slow consumer, stale replies and a lost commit
+   acknowledgement. Require exactly one complete winner for each recovered
+   output and zero duplicate publications. Local evidence qualifies only
+   local behavior.
 4. Retain the adapter unless a new engine demonstrates p95 at most half
    or fully allocated cost at least 30% lower than the best tuned alternative
    at matched correctness, freshness and p99 objective. Include refresh,
