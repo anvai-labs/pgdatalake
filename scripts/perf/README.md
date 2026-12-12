@@ -283,6 +283,78 @@ before the first attempt and says so. `lakehouse.request_stats()` and its
 reset are revoked from PUBLIC; a role they are not granted to gets the
 ledger recorded as unavailable (`not granted`) and the pair may pass.
 
+### Request-geometry matrix on q35
+
+One setting varied per cell and everything else the server's, on the shipped
+q35: three bound tables at exact pins (the attachments of the reuse pair) and
+the same remote tables unbound with three columns each, at SF1 and SF10, each
+cell in one backend, with a warmup and five samples per cell (one sample in
+the two SF10 growth-off cells) and the result digest checked on every attempt.
+Three settings are pinned in every cell: `lakehouse.agg_pullup = on`,
+`lakehouse.stats_source = recorded` and `max_parallel_workers_per_gather = 0`
+(the cells that vary the last two say so). The record holds each attempt's
+origin ledger and block-cache counters, the load average before and after each
+cell, what preceded each pass's cells, and a reading of every cell against its
+baseline: [matrix record](../../specs/lakehouse/modules/fixtures/q35-request-geometry-matrix.json).
+
+Three passes: A on the LAN workstation at `19e99e08f5d`, where
+`lakehouse.range_prefetch_concurrency` defaulted to 1, with no load gate (36
+of its 42 cells began with the one-minute load average above 3: its counts and
+bytes are exact, its timings provisional), in five runner invocations (its SF1
+bound cells for two or four parallel workers and the dynamic statistics
+source, and its two SF10 growth-off cells, were read against a baseline from
+an earlier backend); B, two cells on that host at `314a2ae3385` behind a load
+gate; D on dataserver3 at `314a2ae3385`, where the default is 4 (#282), on a
+host where nothing else of ours ran during the pass, which began when the
+package's build had ended (the one-minute load average was 7.8 at its first
+cell and below 2.7 at every SF10 cell; it was 1.35 to 2.67 when an SF10 cell
+ended, a running scan being itself a load).
+
+**What it showed.**
+
+- **Range prefetch is the one lever.** At the earlier commit 4 cut the bound
+  SF10 median from 36.9 s to 25.9 s (-29.7%) with 22% fewer range GETs (2,016
+  → 1,574) at the same bytes, and 16 cut the unbound statement from 21.5 s to
+  16.5 s (-23.2%), in both with no overlap between the two cells' samples. The
+  one prefetch cell of that pass that went the other way is its bound SF1 cell
+  with 4, 39% slower with no overlap, begun at a load average of 19. At the
+  tip, with 4 the default, 1 is slower on all four cells of pass D: by 7.7% to
+  8.7% on three, with no overlap (the bound SF10 statement 46.5 s against 50.2
+  s), and by 4.2% on the unbound SF10 statement, with overlap; behind the LAN
+  gate it is 4.4% slower with overlap. 16 is within 1.6% of 4 on every cell.
+- **File-open width 2** moved the median by -10.8% to +3.1% on the four cells
+  at the earlier commit, faster without overlap only on the unbound SF10
+  statement (-4.5%), and by -0.6% to +3.5% on the four at the tip, all with
+  overlap. On the bound path at the earlier commit it issued a different
+  number of range GETs on different attempts, up to 4 more than the baseline
+  (2,017 to 2,020 at SF10); at the tip it issues the same requests on every
+  sample. The unbound path issued the same requests throughout. Width 4 was
+  slower by median on all four cells at the earlier commit, +15.0% and +19.1%
+  on the two SF10 statements, all with overlap, and up to 5 more range GETs on
+  the bound path.
+- **`read_window_growth = off`** issues about four times the ranges (2,016 →
+  8,204 bound and 1,014 → 4,115 unbound at SF10) and takes about three times
+  as long (one sample per cell); `auto` issues the same requests as `budgeted`
+  and moved no cell without overlap (-3.4% to +7.5%).
+- **Coalescing off, `parallel_small_ranges`, the transport pool, two or four
+  parallel workers and the dynamic statistics source** change no request count
+  on this statement; the plans stay serial, and no cell moved without overlap
+  (-10.8% to +14.1% on the loaded host; these cells ran at SF1, coalescing off
+  at SF10 too).
+- **Between the two commits the statement's requests fell by three quarters,
+  #282's default among them.** The bound SF10 statement issued 2,016 range
+  GETs for 189 MB at the earlier commit and 496 at the tip; the unbound
+  statement 1,014 and 253. Prefetch 4 at the earlier commit accounts for 2,016
+  → 1,574 of the bound fall; at the tip the setting moves the count by two
+  ranges (496 against 498). On one host, the bound SF1 statement went from 263
+  requests in pass A to 115 in pass B.
+
+No default change follows from this record. Range prefetch at 4 passed the
+four rules on the SF10 statements of pass A and was made the default by #282
+between the two passes; it failed them on that pass's bound SF1 cell, the one
+cell above that went the other way; and no other setting passes them on every
+cell where it was read.
+
 ## Scan microbench (fast, no full TPC-DS fixture needed)
 
 ```bash

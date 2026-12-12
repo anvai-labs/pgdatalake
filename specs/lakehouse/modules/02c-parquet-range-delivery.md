@@ -97,6 +97,22 @@ per-open-file budget. First-pull (`LIMIT 1`) wire parity is preserved under
 `auto` and `budgeted` modes, and revocation (`401`/`403`) or cancellation
 (`57014`) fails closed across the entire wave.
 
+**Measured on the shipped q35 (2026-12-12).** With 4 the default, 1 was
+slower on all four cells on dataserver3: by 7.7% to 8.7% on three, with no
+overlap between the five samples' ranges (the bound SF10 statement 46.5 s
+against 50.2 s), and by 4.2% on the unbound SF10 statement, with overlap;
+16 was within 1.6% of 4 on every cell ([matrix record](fixtures/q35-request-geometry-matrix.json)). At the earlier commit
+`19e99e08f5d`, where 1 was the default, 4 cut the bound SF10 median by
+29.7% and the range GETs by 22% at the same bytes.
+
+**Measured on the shipped q35 (2026-12-12).** With 4 the default, 1 was
+slower on all four cells on dataserver3: by 7.7% to 8.7% on three, with no
+overlap between the five samples' ranges (the bound SF10 statement 46.5 s
+against 50.2 s), and by 4.2% on the unbound SF10 statement, with overlap;
+16 was within 1.6% of 4 on every cell ([matrix record](fixtures/q35-request-geometry-matrix.json)). At the earlier commit
+`19e99e08f5d`, where 1 was the default, 4 cut the bound SF10 median by
+29.7% and the range GETs by 22% at the same bytes.
+
 ## Bounded range overlap
 
 The shared Rust task opener can opt into overlapping disjoint byte windows
