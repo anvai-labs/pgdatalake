@@ -45,12 +45,13 @@ Include the first unmet stop condition when handing off a blocked package.
 
 The shared Rust Parquet reader can overlap bounded range-window GETs inside a
 single open file once continuation is observed (`lakehouse.range_prefetch_concurrency` (the gap-closure program previously called this `range_prefetch_depth`; the shipped name is authoritative),
-`PGC_USERSET`, range `1..=16`, default `1`; embedded callers configure the same
+`PGC_USERSET`, range `1..=16`, PostgreSQL default `4`, embedded Rust default `1`; embedded callers configure the same
 bound via `VisibleBatchStream::with_range_prefetch_concurrency`).
 
-With the default `1`, every file scan uses the existing serial range path. With
-values `> 1`, once `read_window_growth` has promoted past the first physical
-batch (or on continued multi-row-group delivery and later-file touching pairs),
+Setting `1` restores the serial range path. With the PostgreSQL default `4` (or
+any value `> 1`), once `read_window_growth` has promoted past the first physical
+batch (or immediately at open on a continued file, or on continued
+multi-row-group delivery and later-file touching runs),
 a window miss issues up to `N` concurrent ranged GETs on the existing
 single-thread Tokio runtime before returning:
 
