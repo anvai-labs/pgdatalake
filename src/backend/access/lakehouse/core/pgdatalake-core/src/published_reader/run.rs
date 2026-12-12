@@ -94,7 +94,7 @@ pub(super) fn open_recorded<'a>(
         match authorize()? {
             RunAccess::Direct {
                 generation: current,
-            } if generation == current => Ok(()),
+            } if generation == current => grant_token.check().map_err(VisibleReadError::from),
             RunAccess::Direct { .. } => Err(VisibleReadError::BindingChanged(
                 "current grant generation differs".into(),
             )),
@@ -104,7 +104,10 @@ pub(super) fn open_recorded<'a>(
         }
     };
     check()?;
-    let observed = observe(&io_token)?;
+    let observed = observe(&io_token);
+    // A local observation can wrap an interrupted storage read in a generic error.
+    io_token.check()?;
+    let observed = observed?;
     check()?;
     let plan = observed.plan_recorded(pin, schema_id, list_digest);
     check()?;

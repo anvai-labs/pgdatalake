@@ -83,12 +83,18 @@ def worker(library, root, metadata):
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     checked = []
 
-    def check(label, config, status, *, permit=1, revoke=False, cancel=False, partial=False, after_first=None):
+    def check(label, config, status, *, permit=1, revoke=False, cancel=False, partial=False, after_first=None,
+              interrupt_grant=None):
         batches = []
         callback_errors = []
+        grants = 0
+        first_delivery = None
 
         @DELIVER
         def deliver(array, schema):
+            nonlocal first_delivery
+            if first_delivery is None:
+                first_delivery = grants
             try:
                 batches.append(pa.RecordBatch._import_from_c(array, schema))
                 if len(batches) == 1 and after_first:
@@ -100,6 +106,10 @@ def worker(library, root, metadata):
 
         @GRANT
         def grant():
+            nonlocal grants
+            grants += 1
+            if grants == interrupt_grant:
+                return -1
             return 0 if batches and revoke else permit
 
         observed = api(fd, json.dumps(config).encode(), grant, deliver)
@@ -117,10 +127,14 @@ def worker(library, root, metadata):
         else:
             assert Counter(rows) == Counter(expected if status == 0 else []), (label, rows)
         checked.append(label)
+        return first_delivery
 
     try:
         config = assignment(root, pin, metadata)
-        check("exact pin with deletes and retained Arrow batches", config, 0)
+        last_grant = check("exact pin with deletes and retained Arrow batches", config, 0)
+        assert last_grant and last_grant > 1
+        check("cancel inside final grant before first delivery", config, 5, interrupt_grant=last_grant)
+        check("cancel inside first grant", config, 5, interrupt_grant=1)
         compressed = metadata.with_suffix(".json.gz")
         compressed.write_bytes(gzip.compress(metadata.read_bytes()))
         check("stored gzip digest", assignment(root, pin, compressed), 0)

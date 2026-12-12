@@ -73,6 +73,11 @@ fn run(
             cancellation: cancellation.clone(),
         },
         |_| match grant() {
+            // Simulate cancellation inside an otherwise successful grant callback.
+            -1 => {
+                cancellation.cancel();
+                Ok(RunAccess::Direct { generation: 1 })
+            }
             0 => Err(VisibleReadError::PermissionDenied(
                 "fixture grant revoked".into(),
             )),
