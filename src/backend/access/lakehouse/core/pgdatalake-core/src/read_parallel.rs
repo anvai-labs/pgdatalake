@@ -1018,7 +1018,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f.parquet"), &bytes).unwrap();
 
-        for (continued, expected_gets) in [(false, 2_u64), (true, 1_u64)] {
+        for (continued, expected_gets) in [(false, 4_u64), (true, 2_u64)] {
             let heads = Arc::new(AtomicU64::new(0));
             let gets = Arc::new(AtomicU64::new(0));
             let store = GetCounting(
@@ -1031,11 +1031,21 @@ mod tests {
                 .with_read_window_growth(ReadWindowGrowth::Budgeted);
             io.continued_file = continued;
             let mut queue = FileOpenQueue::new(2);
-            let prepared = queue
-                .take(0, 1, |_| true, |_| Ok((io.clone(), "f.parquet".into())))
+            let first = queue
+                .take(0, 2, |_| true, |_| Ok((io.clone(), "f.parquet".into())))
                 .unwrap()
-                .expect("queue prepared footer");
-            assert_eq!(rows_of(&prepared.footer), rows as i64);
+                .expect("queue prepared first footer");
+            assert_eq!(rows_of(&first.footer), rows as i64);
+            let second = queue
+                .take(
+                    1,
+                    2,
+                    |_| true,
+                    |_| panic!("second footer should come from wave"),
+                )
+                .unwrap()
+                .expect("queue prepared second footer");
+            assert_eq!(rows_of(&second.footer), rows as i64);
             assert_eq!(heads.load(Ordering::Relaxed), 0);
             assert_eq!(
                 gets.load(Ordering::Relaxed),
