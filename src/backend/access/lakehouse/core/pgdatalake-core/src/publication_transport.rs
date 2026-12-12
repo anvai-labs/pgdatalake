@@ -17,7 +17,7 @@ use crate::publication_worker::{
     CapturedMember, ClaimState, PublicationBindingIdentity, PublicationCatalog, PublicationClaim,
     MAX_PUBLICATION_MEMBERS,
 };
-use crate::read_binding::{checked_endpoint, valid_component, valid_path, S3ReadRoot};
+use crate::read_binding::{checked_endpoint, valid_component, valid_path, ScopedReadRoot};
 use crate::snapshot_write::{write_bounded_snapshot, NewDataFile, SnapshotParams};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use crate::writer::{parse_row_json, BatchWriter, WriteColumn};
@@ -111,7 +111,7 @@ pub struct PublicationLimits {
 
 pub struct ScopedPublisher {
     target: PublicationTarget,
-    root: S3ReadRoot,
+    root: ScopedReadRoot,
     catalog: RestCatalog,
     objects: S3Options,
     s3_credentials: AwsCredentialProvider,
@@ -187,7 +187,7 @@ impl ScopedPublisher {
                 "invalid target, credentials or limits for scoped publication".into(),
             ));
         }
-        let root = S3ReadRoot::parse(target.table_root.clone())
+        let root = ScopedReadRoot::parse_s3(target.table_root.clone())
             .map_err(|_| StorageError::Config("publication requires a canonical S3 root".into()))?;
         let mut catalog = RestCatalog::new_scoped(
             &canonical_endpoint(&target.catalog_endpoint, false)?,

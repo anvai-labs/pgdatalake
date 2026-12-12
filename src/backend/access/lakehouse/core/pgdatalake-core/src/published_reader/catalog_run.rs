@@ -1,0 +1,67 @@
+//! Reopen a committed main-branch run over the direct REST/S3 reader.
+use super::run::{open_recorded, RunEnrollment};
+pub use super::run::{
+    RecordedRun, RunAccess as CatalogRunAccess, RunReadLimits, RunStream as CatalogRunStream,
+};
+use super::{PublishedTable, StorageCredentials, VisibleReadError};
+use crate::catalog::run_input::{MetadataIdentity, ResolutionSource};
+
+/// Immutable host enrollment for a direct whole-table grant. The table contains
+/// the enrolled UUID, catalog route, object endpoint and permitted storage root.
+pub struct CatalogRunBinding<'a> {
+    pub table: &'a PublishedTable,
+    pub namespace: &'a [&'a str],
+    pub table_name: &'a str,
+    pub installation: &'a str,
+    pub authority: &'a str,
+    pub profile: &'a str,
+    pub binding_id: &'a str,
+    pub generation: i64,
+    pub reference: &'a str,
+}
+
+impl CatalogRunBinding<'_> {
+    /// The host checks the effective principal's current grant for this entire
+    /// enrollment (including generation, pinned routes and storage credentials).
+    /// A change or expiry returns an error. Hosts may signal cancellation during I/O.
+    pub fn open<'a>(
+        &'a self,
+        run: RecordedRun<'_>,
+        credentials: StorageCredentials,
+        limits: RunReadLimits,
+        mut authorize: impl FnMut(&Self) -> Result<CatalogRunAccess, VisibleReadError> + 'a,
+    ) -> Result<CatalogRunStream<'a>, VisibleReadError> {
+        let input = run.assigned(&RunEnrollment {
+            installation: self.installation,
+            authority: self.authority,
+            profile: self.profile,
+            binding_id: self.binding_id,
+            generation: self.generation,
+            reference: self.reference,
+            table_uuid: self.table.binding.table_uuid(),
+        })?;
+        let (ResolutionSource::Catalog, Some(MetadataIdentity::ManifestListSha256(witness))) =
+            (input.resolved_by, input.metadata_identity.as_ref())
+        else {
+            return Err(VisibleReadError::Unsupported(
+                "catalog replay requires a main snapshot and its manifest list digest".into(),
+            ));
+        };
+        open_recorded(
+            input,
+            limits,
+            self.generation,
+            move || authorize(self),
+            |token| {
+                self.table.observe_with_errors(
+                    self.namespace,
+                    self.table_name,
+                    credentials,
+                    token,
+                    crate::storage::BoundedReadErrors::Provider,
+                )
+            },
+            Some(witness),
+        )
+    }
+}

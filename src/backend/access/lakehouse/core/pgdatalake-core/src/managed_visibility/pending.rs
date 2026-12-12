@@ -9,7 +9,7 @@ use crate::{
         rest::RestError,
     },
     publication_worker::MAX_PUBLICATION_MEMBERS,
-    read_binding::{checked_endpoint, S3ReadRoot},
+    read_binding::{checked_endpoint, ScopedReadRoot},
     storage::S3Options,
 };
 
@@ -85,7 +85,7 @@ impl ManagedAncestry<'_> {
         else {
             return Ok(None);
         };
-        let Ok(root) = S3ReadRoot::parse(self.scope.storage_root.clone()) else {
+        let Ok(root) = ScopedReadRoot::parse_s3(self.scope.storage_root.clone()) else {
             return Ok(None);
         };
         let s3 = S3Options {

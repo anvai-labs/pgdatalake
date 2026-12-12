@@ -14,7 +14,7 @@ use crate::manifest::{
     DataContent, DataFile, ManifestEntry, ManifestEntryStatus, ManifestReadProfile,
 };
 use crate::parquet::{ScopedFieldMode, ScopedFields};
-use crate::read_binding::{ReadError, S3ReadRoot};
+use crate::read_binding::{ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,7 +147,7 @@ impl ScanPlan {
     pub(crate) fn validate_scoped_content(
         &self,
         format: FormatVersion,
-        root: &S3ReadRoot,
+        root: &ScopedReadRoot,
     ) -> Result<(), ReadError> {
         let Some(data_files) = &self.scoped_v3_data else {
             return self.validate_task_readers(true);
@@ -594,7 +594,7 @@ pub(crate) fn ensure_within_table_root(
 pub(crate) fn open_read_object(
     uri: &str,
     s3: Option<&S3Options>,
-    root: Option<&crate::read_binding::S3ReadRoot>,
+    root: Option<&crate::read_binding::ScopedReadRoot>,
 ) -> Result<(StorageIo, String), StorageError> {
     open_read_object_through(uri, s3, root, None)
 }
@@ -605,7 +605,7 @@ pub(crate) fn open_read_object(
 pub(crate) fn open_read_object_through(
     uri: &str,
     s3: Option<&S3Options>,
-    root: Option<&crate::read_binding::S3ReadRoot>,
+    root: Option<&crate::read_binding::ScopedReadRoot>,
     shared: Option<&StorageIo>,
 ) -> Result<(StorageIo, String), StorageError> {
     match root {
@@ -621,7 +621,7 @@ pub(crate) fn open_read_object_through(
 fn check_read_object(
     uri: &str,
     metadata_root: &str,
-    bound_root: Option<&crate::read_binding::S3ReadRoot>,
+    bound_root: Option<&crate::read_binding::ScopedReadRoot>,
 ) -> Result<(), StorageError> {
     match bound_root {
         Some(root) => root.check_object(uri),
@@ -695,16 +695,22 @@ pub(crate) fn plan_observed(
     )
 }
 
+pub(crate) struct SnapshotScope<'a> {
+    pub root: &'a ScopedReadRoot,
+    pub manifest_sha256: Option<&'a str>,
+}
+
 pub(crate) fn plan_snapshot(
     md: &TableMetadata,
     snapshot: &Snapshot,
     schema: Option<&Schema>,
     s3: Option<&S3Options>,
     predicate: Option<&ScanPredicate>,
-    bound_root: Option<&crate::read_binding::S3ReadRoot>,
+    scope: Option<SnapshotScope<'_>>,
     authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<ScanPlan, StorageError> {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
+    let bound_root = scope.as_ref().map(|s| s.root);
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = authority.open(&snapshot.manifest_list, s3, bound_root)?;
@@ -713,7 +719,24 @@ pub(crate) fn plan_snapshot(
     // validate` a one-byte conditional GET of bytes an earlier statement
     // stored. A bound read's handles carry no storage authority and always
     // fetch.
-    let list_bytes = crate::reuse::validate::read(&list_io, &list_key)?;
+    let list_bytes = if let Some(expected) = scope.and_then(|s| s.manifest_sha256) {
+        use crate::catalog::publication::{hex_digest, sha256};
+        use crate::read_binding::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
+        let bytes = list_io.get_bytes_bounded_with_errors(
+            &list_key,
+            SCOPED_METADATA_BYTES as u64,
+            SCOPED_METADATA_DEADLINE,
+            crate::storage::BoundedReadErrors::Provider,
+        )?;
+        if hex_digest(sha256(&bytes)) != expected {
+            return Err(StorageError::Precondition(
+                "recorded manifest list digest differs".into(),
+            ));
+        }
+        bytes
+    } else {
+        crate::reuse::validate::read(&list_io, &list_key)?
+    };
     let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
     let manifests = ManifestReadProfile::new(md.format_version, bound_root.is_some());
     let list_entries = manifests.list(&list_bytes)?;
@@ -942,7 +965,7 @@ pub(crate) fn load_row_deletes_with_root(
     plan: &ScanPlan,
     s3: Option<&S3Options>,
     schema: &crate::catalog::metadata::Schema,
-    read_scope: Option<(&crate::read_binding::S3ReadRoot, ScopedFieldMode)>,
+    read_scope: Option<(&crate::read_binding::ScopedReadRoot, ScopedFieldMode)>,
     authority: &crate::reuse::authority::ReadAuthority,
     skip_file_head: bool,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
@@ -1378,14 +1401,17 @@ mod scoped_v3_delete_tests {
             secret_access_key: Some("fixture".into()),
             path_style: true,
         };
-        let root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
         let plan = plan_snapshot(
             &md,
             md.current_snapshot().unwrap(),
             md.current_schema(),
             Some(&s3),
             predicate,
-            Some(&root),
+            Some(SnapshotScope {
+                root: &root,
+                manifest_sha256: None,
+            }),
             &crate::reuse::authority::ReadAuthority::PerOpen,
         );
         worker.join().unwrap();
@@ -1712,7 +1738,7 @@ mod scoped_v3_delete_tests {
 
     #[test]
     fn validates_snapshot_vector_scope_even_for_a_pruned_target() {
-        let root = S3ReadRoot::parse(ROOT.into()).unwrap();
+        let root = ScopedReadRoot::parse_s3(ROOT.into()).unwrap();
         let mut plan = plan(vector());
         plan.validate_scoped_content(FormatVersion::V3, &root)
             .unwrap();
@@ -1796,7 +1822,7 @@ mod scoped_v3_delete_tests {
         let descriptor = DeletionVectorDescriptor::read(&active.entry.data_file).unwrap();
         let target = descriptor.target.to_owned();
         let table = target.split_once("/data/").unwrap().0;
-        let root = S3ReadRoot::parse(table.to_owned()).unwrap();
+        let root = ScopedReadRoot::parse_s3(table.to_owned()).unwrap();
 
         let mut pruned = active.clone();
         let pruned_target = format!("{table}/data/pruned.parquet");
@@ -1888,7 +1914,7 @@ mod scoped_v3_delete_tests {
         let descriptor = DeletionVectorDescriptor::read(&entry.data_file).unwrap();
         let target = descriptor.target.to_owned();
         let table = target.split_once("/data/").unwrap().0;
-        let root = S3ReadRoot::parse(table.to_owned()).unwrap();
+        let root = ScopedReadRoot::parse_s3(table.to_owned()).unwrap();
         let name = entry
             .data_file
             .file_path

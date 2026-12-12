@@ -3,6 +3,11 @@
 //! of its own, or through a clone of the scan's one handle under the statement scope (spec
 //! 23 §4). Hosts supply their transport fields and evaluate residual predicates.
 
+pub mod catalog_run;
+#[cfg(target_os = "linux")]
+pub mod local_run;
+pub mod run;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -26,8 +31,8 @@ pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
 use crate::retained_batch::RetainedBatchBudget;
 pub use crate::retained_batch::{RetainedBatch, RetainedBatchError, VisibleBatchStats};
 use crate::session::S3ClientOptions;
+use crate::storage::{BoundedReadErrors, ReadInterrupt, StorageError};
 pub use crate::storage::{ReadCancellation, S3RequestMeter, S3RequestMetrics};
-use crate::storage::{ReadInterrupt, StorageError};
 
 /// Locally trusted binding. The host authenticates its caller and chooses the enrolled
 /// routes, root and credentials applicable to that caller.
@@ -191,6 +196,23 @@ impl PublishedTable {
         credentials: StorageCredentials,
         token: &ReadCancellation,
     ) -> Result<crate::read_binding::BoundReadObservation, VisibleReadError> {
+        self.observe_with_errors(
+            namespace,
+            table,
+            credentials,
+            token,
+            BoundedReadErrors::Transport,
+        )
+    }
+
+    fn observe_with_errors(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        token: &ReadCancellation,
+        errors: BoundedReadErrors,
+    ) -> Result<crate::read_binding::BoundReadObservation, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
         let storage = S3ClientOptions {
@@ -204,6 +226,7 @@ impl PublishedTable {
             table,
             storage,
             Some(ReadInterrupt::Token(token.clone())),
+            errors,
         );
         token.check()?;
         Ok(observed?)

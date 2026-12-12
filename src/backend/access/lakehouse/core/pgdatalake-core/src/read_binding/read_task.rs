@@ -1,6 +1,6 @@
 //! Prepare projected data tasks from a selected snapshot and its read authority.
 
-use super::{BoundSnapshotPlan, ReadError, S3ReadRoot, TaskOpenError};
+use super::{BoundSnapshotPlan, ReadError, ScopedReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
@@ -15,7 +15,7 @@ use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageErr
 use std::collections::BTreeMap;
 
 struct TaskScope {
-    root: S3ReadRoot,
+    root: ScopedReadRoot,
     field_mode: ScopedFieldMode,
     fields: IcebergFields,
     /// The expected field IDs a file may lack: those the table's admission
@@ -191,7 +191,7 @@ impl PreparedReadPlan {
         let absent = e.absent;
         let scope = match (e.root_uri.as_deref(), e.field_mode) {
             (Some(uri), Some(mode)) => {
-                let root = S3ReadRoot::parse(uri.to_string()).map_err(|_| {
+                let root = ScopedReadRoot::parse_s3(uri.to_string()).map_err(|_| {
                     "plan import: the exported storage root is not a valid scope".to_string()
                 })?;
                 Some(TaskScope {
@@ -654,7 +654,7 @@ mod v3_position_tests {
     fn scoped_plan(absent: AbsentFields) -> PreparedReadPlan {
         let mut prepared = plan();
         prepared.scope = Some(TaskScope {
-            root: S3ReadRoot::parse("s3://warehouse/ns/events".into()).unwrap(),
+            root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
             field_mode: ScopedFieldMode::Evolved,
             fields: BTreeMap::from([(
                 "id".to_owned(),

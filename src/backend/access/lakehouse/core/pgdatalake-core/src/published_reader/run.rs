@@ -1,0 +1,158 @@
+//! Assignment, grant checks and batch delivery shared by published-run resolvers.
+use super::{
+    ReadCancellation, ReadWindowGrowth, RetainedBatch, VisibleBatchStream, VisibleReadError,
+};
+use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
+use crate::read_binding::BoundReadObservation;
+
+/// The host recovered this record from its trusted run store. For a new named
+/// release it verifies the publisher manifest before committing the first winner.
+#[derive(Clone, Copy)]
+pub struct RecordedRun<'a> {
+    pub request: &'a RunRequest,
+    pub record: &'a RunRecord,
+    pub run_id: &'a str,
+    pub alias: &'a str,
+}
+
+pub struct RunReadLimits {
+    pub max_outstanding_batches: usize,
+    pub max_retained_bytes: usize,
+    pub cancellation: ReadCancellation,
+}
+
+/// Current access at the enrolled identity and route for the effective caller.
+/// A governed grant requires a separate provider plan.
+pub enum RunAccess {
+    Direct { generation: i64 },
+    Governed,
+}
+
+/// Host-owned identity shared by catalog and directory-backed workers.
+pub struct RunEnrollment<'a> {
+    pub installation: &'a str,
+    pub authority: &'a str,
+    pub profile: &'a str,
+    pub binding_id: &'a str,
+    pub generation: i64,
+    pub reference: &'a str,
+    pub table_uuid: uuid::Uuid,
+}
+
+impl<'a> RecordedRun<'a> {
+    pub(super) fn assigned(
+        self,
+        enrollment: &RunEnrollment<'_>,
+    ) -> Result<&'a RunInput, VisibleReadError> {
+        self.record
+            .verify_assignment(self.request, enrollment.installation, self.run_id)
+            .map_err(|e| VisibleReadError::BindingChanged(e.to_string()))?;
+        let input = self
+            .record
+            .inputs()
+            .get(self.alias)
+            .ok_or_else(|| VisibleReadError::BindingChanged("unassigned input alias".into()))?;
+        if input.authority != enrollment.authority
+            || input.profile != enrollment.profile
+            || input.binding_id != enrollment.binding_id
+            || input.generation != enrollment.generation
+            || input.reference != enrollment.reference
+            || input.table_uuid != enrollment.table_uuid
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "record differs from host enrollment".into(),
+            ));
+        }
+        Ok(input)
+    }
+}
+
+pub(super) fn open_recorded<'a>(
+    input: &RunInput,
+    limits: RunReadLimits,
+    generation: i64,
+    mut authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
+    observe: impl FnOnce(&ReadCancellation) -> Result<BoundReadObservation, VisibleReadError>,
+    list_digest: Option<&str>,
+) -> Result<RunStream<'a>, VisibleReadError> {
+    let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
+        (input.reference.as_str(), input.snapshot_id, input.schema_id)
+    else {
+        return Err(VisibleReadError::Unsupported(
+            "recorded replay requires a retained main snapshot and its schema".into(),
+        ));
+    };
+    if limits.max_outstanding_batches == 0 {
+        return Err(VisibleReadError::Unsupported(
+            "a stream needs at least one batch slot".into(),
+        ));
+    }
+    let io_token = limits.cancellation;
+    let grant_token = io_token.clone();
+    let mut check = move || {
+        grant_token.check()?;
+        match authorize()? {
+            RunAccess::Direct {
+                generation: current,
+            } if generation == current => grant_token.check().map_err(VisibleReadError::from),
+            RunAccess::Direct { .. } => Err(VisibleReadError::BindingChanged(
+                "current grant generation differs".into(),
+            )),
+            RunAccess::Governed => Err(VisibleReadError::Unsupported(
+                "grant requires governed execution".into(),
+            )),
+        }
+    };
+    check()?;
+    let observed = observe(&io_token);
+    // A local observation can wrap an interrupted storage read in a generic error.
+    io_token.check()?;
+    let observed = observed?;
+    check()?;
+    let plan = observed.plan_recorded(pin, schema_id, list_digest);
+    check()?;
+    let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
+    let scan = plan?
+        .prepare_visible(
+            &fields,
+            limits.max_outstanding_batches,
+            limits.max_retained_bytes,
+            &io_token,
+            ReadWindowGrowth::Off,
+            None,
+        )?
+        .open_all(io_token)?;
+    check()?;
+    Ok(RunStream {
+        stream: Some(scan),
+        check: Box::new(check),
+        error: None,
+    })
+}
+
+/// A serial worker stream. Refused pulls discard the scan and never deliver a
+/// pending batch. A batch already handed to the host retains its Arrow ownership.
+pub struct RunStream<'a> {
+    stream: Option<VisibleBatchStream>,
+    check: Box<dyn FnMut() -> Result<(), VisibleReadError> + 'a>,
+    error: Option<VisibleReadError>,
+}
+
+impl RunStream<'_> {
+    pub fn next_batch(&mut self) -> Result<Option<RetainedBatch>, VisibleReadError> {
+        let Some(stream) = &mut self.stream else {
+            return self.error.clone().map_or(Ok(None), Err);
+        };
+        let result = (|| {
+            (self.check)()?;
+            let batch = stream.next_batch()?;
+            (self.check)()?;
+            Ok(batch)
+        })();
+        if !matches!(&result, Ok(Some(_))) {
+            self.stream = None;
+            self.error = result.as_ref().err().cloned();
+        }
+        result
+    }
+}

@@ -12,6 +12,8 @@ use crate::catalog::metadata::TableMetadata;
 use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
 use crate::read_profile::{measure, Timer};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod local_file;
 mod request_meter;
 mod transport;
 pub(crate) use request_meter::{begin_request_capture, end_request_capture};
@@ -76,6 +78,14 @@ impl From<object_store::Error> for StorageError {
             error => Self::Http(error.to_string()),
         }
     }
+}
+
+/// Existing bounded reads report an object fetch failure as transport failure.
+/// Options for reporting metadata fetch errors are chosen by the host protocol.
+#[derive(Clone, Copy)]
+pub(crate) enum BoundedReadErrors {
+    Transport,
+    Provider,
 }
 
 impl StorageError {
@@ -184,8 +194,7 @@ impl S3Options {
 /// manifests supply absolute paths, so a compromised catalog must not be
 /// able to direct reads at arbitrary local paths. The flag is process-
 /// global, monotonic (false -> true, never reset) and test-only — the
-/// shipped binary has NO API to enable local stores (explicit local
-/// deployments arrive with the M3 profile work).
+/// host directory attachment uses its own read-only capability.
 static ALLOW_LOCAL_STORES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -194,7 +203,7 @@ fn local_stores_allowed() -> bool {
 }
 
 /// Construct the local object store with an explicit opt-in decision —
-/// the only place file:// stores are ever created.
+/// used by the generic path-based storage opener.
 fn open_local_store(root: &str, allowed: bool) -> Result<Box<dyn ObjectStore>, StorageError> {
     if !allowed {
         return Err(StorageError::Config(format!(
@@ -210,7 +219,7 @@ fn open_local_store(root: &str, allowed: bool) -> Result<Box<dyn ObjectStore>, S
 
 /// Fixture opt-in (13-review #6): test code ONLY — cfg(test), monotonic
 /// (once opted in the process stays opted in; parallel tests never
-/// un-opt-in). The production binary structurally cannot open file://
+/// un-opt-in). The production path-based opener refuses file://
 /// stores.
 #[cfg(test)]
 pub fn test_allow_local_stores() {
@@ -234,8 +243,15 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-// A newly opened network client must re-establish access with the provider.
-static NEXT_REMOTE_CACHE_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Reopening an enrolled object must re-establish access before using cached bytes.
+fn new_cache_scope(kind: &str) -> Result<String, StorageError> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT
+        .try_update(Relaxed, Relaxed, |v| v.checked_add(1))
+        .map_err(|_| StorageError::Config("storage cache scope exhausted".into()))?;
+    Ok(format!("{kind}:{id}"))
+}
 
 /// Observe interruption on the calling thread without unwinding through Rust.
 pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
@@ -575,14 +591,7 @@ impl StorageIo {
         }
         let scope_id = match loc {
             Location::Local { root } => format!("local:{root}"),
-            Location::S3 { .. } | Location::Http { .. } => {
-                use std::sync::atomic::Ordering::Relaxed;
-
-                let scope = NEXT_REMOTE_CACHE_SCOPE
-                    .try_update(Relaxed, Relaxed, |value| value.checked_add(1))
-                    .map_err(|_| StorageError::Config("remote cache scope exhausted".into()))?;
-                format!("remote:{scope}")
-            }
+            Location::S3 { .. } | Location::Http { .. } => new_cache_scope("remote")?,
         };
         // Only an unbound S3 handle has a principal to keep entries under:
         // the endpoint, region and keys it was opened with, and its bucket.
@@ -592,8 +601,16 @@ impl StorageIo {
             }
             _ => None,
         };
-        Ok(Self {
-            scope_id: scope_id.into(),
+        Ok(Self::from_store(store, &scope_id, authority))
+    }
+
+    fn from_store(
+        store: Box<dyn ObjectStore>,
+        scope: &str,
+        authority: Option<crate::reuse::store::Authority>,
+    ) -> Self {
+        Self {
+            scope_id: scope.into(),
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
@@ -604,7 +621,7 @@ impl StorageIo {
             read_window_growth: ReadWindowGrowth::Off,
             declared_len: None,
             authority,
-        })
+        }
     }
 
     /// The principal this handle was opened for, when it is one the metadata
@@ -637,19 +654,7 @@ impl StorageIo {
     /// `scope`: for stores a test observes directly.
     #[cfg(test)]
     pub(crate) fn test_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
-        Self {
-            scope_id: scope.into(),
-            store: std::sync::Arc::from(store),
-            read_interrupt: None,
-            group_read_policy: GroupReadPolicy::default(),
-            read_coalescing: false,
-            continued_file: false,
-            parallel_small_ranges: false,
-            range_prefetch_concurrency: 1,
-            read_window_growth: ReadWindowGrowth::Off,
-            declared_len: None,
-            authority: None,
-        }
+        Self::from_store(store, scope, None)
     }
 
     /// Give a test handle the principal an unbound handle opened with
@@ -883,7 +888,13 @@ impl StorageIo {
         deadline: std::time::Duration,
     ) -> Result<[u8; 32], StorageError> {
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-        self.stream_bounded(key, max_bytes, deadline, |chunk| hasher.update(chunk))?;
+        self.stream_bounded(
+            key,
+            max_bytes,
+            deadline,
+            BoundedReadErrors::Transport,
+            |chunk| hasher.update(chunk),
+        )?;
         let mut digest = [0; 32];
         digest.copy_from_slice(hasher.finish().as_ref());
         Ok(digest)
@@ -897,8 +908,18 @@ impl StorageIo {
         max_bytes: u64,
         deadline: std::time::Duration,
     ) -> Result<Vec<u8>, StorageError> {
+        self.get_bytes_bounded_with_errors(key, max_bytes, deadline, BoundedReadErrors::Transport)
+    }
+
+    pub(crate) fn get_bytes_bounded_with_errors(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        deadline: std::time::Duration,
+        errors: BoundedReadErrors,
+    ) -> Result<Vec<u8>, StorageError> {
         let mut bytes = Vec::new();
-        self.stream_bounded(key, max_bytes, deadline, |chunk| {
+        self.stream_bounded(key, max_bytes, deadline, errors, |chunk| {
             bytes.extend_from_slice(chunk);
         })?;
         Ok(bytes)
@@ -909,6 +930,7 @@ impl StorageIo {
         key: &str,
         max_bytes: u64,
         deadline: std::time::Duration,
+        errors: BoundedReadErrors,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), StorageError> {
         use object_store::{GetOptions, GetRange};
@@ -936,6 +958,12 @@ impl StorageIo {
                         .map_err(|error| match error {
                             object_store::Error::NotFound { .. } => {
                                 StorageError::NotFound("scoped object is unavailable".into())
+                            }
+                            e @ (object_store::Error::PermissionDenied { .. }
+                            | object_store::Error::Unauthenticated { .. })
+                                if matches!(errors, BoundedReadErrors::Provider) =>
+                            {
+                                StorageError::from_provider_read(e)
                             }
                             _ => StorageError::Http("could not read scoped object".into()),
                         })?
@@ -1080,14 +1108,20 @@ pub(crate) fn fetch_metadata_bytes_bounded(
     key: &str,
     max_bytes: usize,
     deadline: std::time::Duration,
+    errors: BoundedReadErrors,
+) -> Result<Vec<u8>, StorageError> {
+    let bytes = io.get_bytes_bounded_with_errors(key, max_bytes as u64, deadline, errors)?;
+    expand_metadata_bounded(bytes, max_bytes)
+}
+
+pub(crate) fn expand_metadata_bounded(
+    bytes: Vec<u8>,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, StorageError> {
     use std::io::Read;
-
-    let probe_limit = u64::try_from(max_bytes)
-        .ok()
-        .and_then(|limit| limit.checked_add(1))
+    let probe_limit = (max_bytes as u64)
+        .checked_add(1)
         .ok_or_else(|| StorageError::Config("invalid scoped metadata byte limit".into()))?;
-    let bytes = io.get_bytes_bounded(key, probe_limit - 1, deadline)?;
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut expanded = Vec::new();
         flate2::read::MultiGzDecoder::new(&bytes[..])
@@ -1514,7 +1548,9 @@ mod tests {
             ("expanded.json", "expansion exceeds"),
             ("oversized.json", "byte limit"),
         ] {
-            let error = fetch_metadata_bytes_bounded(&io, key, 256, deadline).unwrap_err();
+            let error =
+                fetch_metadata_bytes_bounded(&io, key, 256, deadline, BoundedReadErrors::Transport)
+                    .unwrap_err();
             assert!(matches!(error, StorageError::Config(reason) if reason.contains(diagnostic)));
         }
     }
