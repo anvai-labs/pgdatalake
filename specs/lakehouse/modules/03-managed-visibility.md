@@ -447,8 +447,9 @@ pins what follows (CI):
   catalog and moves nothing (pinned), so it took one write and one publish
   to move the base. A fresh staged table attached to an already-populated
   remote table behaved the same way. **Adopt the published base
-  (extension 1.38):** `lakehouse.adopt_base(t)` writes a zero-row published
-  marker at the catalog's `main` head and returns that snapshot, and the
+  (extension 1.38):** `lakehouse.adopt_base(t)` records a zero-row published
+  marker whose snapshot is the catalog's `main` head — a local ledger row;
+  the catalog is only read — and returns that snapshot, and the
   table reads its published rows at once — the re-attached table and a
   fresh one alike (pinned; the CI dump/restore fixture also pins that a
   publish itself records the pointer, that a publish which only reconciles
@@ -547,9 +548,13 @@ enrolled authority, table UUID, ref and local source lineage. Each candidate
 carries an exact pin and either a complete included segment set or an explicit
 unknown result. Completeness includes prior capture generations in that
 lineage and source transactions the PostgreSQL reader cannot see. A provider
-can assert an empty set only with proof of absence within a protected retention
-horizon. Scope mismatch stops selection. Unknown membership or retention loss
-permits trying an earlier candidate only when its proof is complete.
+can assert an empty set only by enumerating the snapshots the catalog still
+lists in that lineage and finding none that can contain the member. A window
+it cannot enumerate is unknown, never empty. The enrollment anchor is the
+exception: its additions are asserted empty on the enrollment's own proof
+(`lakehouse--1.14--1.15.sql`), not by enumeration. Scope mismatch stops selection.
+Unknown membership or retention loss permits trying an earlier candidate only
+when its proof is complete.
 
 The PostgreSQL-side observation holds the statement's original MVCC snapshot
 and enumerates visible segment IDs with retained payload. Publication completion
@@ -683,8 +688,11 @@ The executor must copy selected payloads into scan-owned memory and verify
 SHA-256 of each copied payload against the sealed expected digest before
 emitting any row. Rescans use the retained copy. The C executor also needs
 to consume the shared [bounded observation](01-catalog-storage.md) and secure
-a retained object lease or equivalent provider proof. Reanchoring beyond retained history needs a
-durable membership checkpoint.
+the transaction-scoped hold of [retention](retention.md). Reanchoring beyond retained history needs a
+durable membership checkpoint. Before enabling expiry, serialize every
+binding and anchor mutation including initial enrollment under the UUID
+publication key and revalidate after acquisition. Online re-anchoring
+remains a separate prerequisite for retiring an anchor during a cut.
 
 TableAM must additionally integrate own-command visibility and prove the whole
 statement pin vector before first output. The baseline `0A000` from the bound
@@ -721,8 +729,10 @@ The retained scan state owns the immutable pin, the ordered overlay
 members, decoded readers and their resource lifetimes. Rescan rewinds its
 base and overlay readers without another catalog resolution or ledger
 selection. EndScan and the executor's error path release both. Portals
-continue using their installed cut across fetches. Object retention
-must protect the selected pin for the supported portal lifetime. Bound
+continue using their installed cut across fetches. The hold of
+[retention](retention.md) protects the selected pin for the rest of the
+reading transaction: through commit for `WITH HOLD`, after which fetches read
+the tuplestore and open no object. Bound
 COUNT continues to decline until it can preserve the same privileges,
 snapshot and cut. **Reconciled 2026-11-23:** bound COUNT keeps its
 ordinary aggregate — the executor's bound scan preserves all three, so
@@ -936,7 +946,7 @@ and a bound cut is always admitted outside parallel mode. The parallel-aware
 CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
 where the identity lookup answers from the statement being started.
 Receipt:
-`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object lease or equivalent provider proof across portal lifetime still needs qualification, along with separate telemetry for compatibility refusal, origin timeout and oversized proof (unchanged by this slice).
+`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object hold of [retention](retention.md) still needs implementation and qualification; a portal that outlives its transaction reads the tuplestore and opens no object. Separate telemetry for compatibility refusal, origin timeout and oversized proof is unchanged by this slice.
 
 Use a v2 Lakekeeper table with parent pin `P` containing `[10]`. Hold one
 PostgreSQL snapshot before both source commits and another between them.

@@ -8,6 +8,8 @@
 
 The scheduler considers size or oldest committed segment age. The initial target is 128 MiB per file with 32 MiB–4 GiB configurable bounds, and a proposed 60-second default age target (experimental 20 seconds, proposed range 5–300 seconds). A time-triggered flush can emit a smaller file. Cap each claim by bytes, rows and segment count. Wake after commit and use a bounded periodic recovery scan. Do not hold a SQL transaction across unbounded network waits.
 
+Before destructive maintenance is enabled, every publisher must implement the [retention protocol](retention.md#publication-and-orphan-removal). Under the table UUID publication key, independently commit an upload reservation before the first write and record unresolved publication before catalog submission. This includes current-ref appends and streamed FDW writes before PRE_COMMIT. Reserve existing dependencies before reading and revalidate them under the key. Preserve the parent assertion. Fence cleanup across crashes until the outcome and all pending writes are settled.
+
 | Persistent stage | Transition and rule |
 |---|---|
 | Eligible | Persist an exact claim and stable operation ID before uploading files. Record table UUID/ref and membership digest. |

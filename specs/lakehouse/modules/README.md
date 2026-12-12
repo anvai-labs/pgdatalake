@@ -42,7 +42,8 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [tiled Iceberg joins in native plans](08e-iceberg-join-tiles.md) (02/03/06/08),
 [cloud profiles](09-cloud-profiles.md) (01),
 [BI marketplace](09a-bi-marketplace.md) (02),
-[downstream handoff](10-downstream-handoff.md) (00).
+[downstream handoff](10-downstream-handoff.md) (00),
+[retained object leases](retention.md) (03/01/04/08).
 
 ## Delivery order and dependencies
 

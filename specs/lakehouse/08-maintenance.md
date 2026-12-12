@@ -206,12 +206,18 @@ selection is a flagged M5 extension on the writer, not part of optimize.
 ## 3. Safety rules
 
 - Orphan removal refuses files newer than `orphan_grace_period` (default 3d,
-  minimum enforced 1h) — an in-flight commit from a slow writer must never be
-  deleted. **This is the one operation that can destroy data if wrong**; dry-run
+  minimum enforced 1h). Require the [publication fence](modules/retention.md#publication-and-orphan-removal)
+  and defer on any active upload or unresolved publication regardless of age. **This is the one operation that can destroy data if wrong**; dry-run
   report lists paths + last-modified + estimated recoverability.
 - Snapshot expiry never expires the current ref snapshot, tagged snapshots
-  (unless `force`), or snapshots referenced by in-progress Postgres transactions
-  (checked against the local `pg_lakehouse_table` pinned-snapshot registry).
+  (unless explicitly named and atomically removed with `force`), the enrollment anchor or a certified-chain pin, or a
+  snapshot whose `(table_uuid, pin)` retention key it
+  cannot take exclusively; a reading cut in the same database holds that key
+  shared from acquisition to the end of its transaction
+  ([retention](modules/retention.md)). Only a dedicated maintenance backend can delete.
+  A durable reservation protects writers separately from the reader lock. The protection is cut-only — the staged
+  managed read, the plain managed base read and every FDW read hold no key
+  and remain unprotected until their slices land.
 - Compaction reads at the current snapshot, writes new files, commits
   atomically — the same optimistic protocol as DML (doc 07). A compaction that
   loses the commit race retries (up to 3) then reports; it never blocks user
