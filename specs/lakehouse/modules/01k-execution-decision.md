@@ -26,17 +26,20 @@ interface, provider permission or release status.
 
 The diagram covers one aggregate. Existing streaming scans keep their own
 [delivery and cancellation rules](02d-embedded-published-reader.md).
-A Python job can run entirely in process on an enrolled export. A local
-return needs no ledger unless the host promises restartable publication.
+A Python job can run entirely in process on an enrolled export. A one-shot
+job may keep its selection in memory. Every restartable read must retain
+the request and commit the input assignment before dispatch, even for a
+local return. A durable output winner is a separate requirement for
+restartable publication.
 PostgreSQL retains MVCC, overlays, permissions and residuals. Neither a
 managed scan nor a [governed read](06c-governed-published-read.md) may be
 converted into a direct export by this optimization.
 
 | Owner | Decision and dependency |
 |---|---|
-| Public reader and contracts | [00](00-integration-contracts.md) defines pins and tasks. [01e](01e-catalog-run-design.md) selects the group. [02d](02d-embedded-published-reader.md) owns fallible visible batches, physical positions and split ownership. No dependency on a scheduler or commercial service. |
+| Public reader and contracts | [00](00-integration-contracts.md) defines pins and tasks. [01e](01e-catalog-run-design.md) selects the group. [02d](02d-embedded-published-reader.md) owns fallible visible batches, physical positions and disjoint tile enumeration. No dependency on a scheduler or commercial service. |
 | Execution adapter | Prove operator eligibility, use the native reader or existing engine, account for its allocations and return checked state. Catalog implementations do not pick the join. |
-| Host | Supply trust, live scope, resource limits, routing, cancellation and any durable output authority. Hosted placement and tenant policy stay outside the reader. |
+| Host | Assign each tile once per scan and enforce complete disjoint coverage. Supply trust, live scope, resource limits, routing, cancellation and any durable output authority. Hosted placement and tenant policy stay outside the reader. |
 | Qualification | [08](08-qualification.md) owns independent oracles and measurements. Update shared vectors and provider and consumer tests under the [change protocol](00-integration-contracts.md#change-protocol) before an interface change. |
 
 The proposed 01f–01j work packages have distinct responsibilities. The
@@ -51,8 +54,9 @@ a particular build includes.
 | 01i sharing | 01h and independently verified scope per caller | One concurrent build per eligible key, bounded waiters and retention | Admission of arbitrary jobs |
 | 01j job admission and templates | Host lane identity and 01i limits | Bounded starts and optional projection reuse | Reuse of data or authorization from a template hit |
 
-01k governs the comparison across these packages. Use 01f step C for shared
-execution evidence and step D for investment. The proposed 08g experiments
+01k governs the comparison across these packages. [Decision gates](#decision-gates)
+1–3 define the shared execution evidence for proposed 01f step C. Gate 4
+defines the investment test for step D. Proposed 08g experiments would
 supply observations. No host must implement all five packages to read a file.
 
 ## Choose the least work that preserves the answer
