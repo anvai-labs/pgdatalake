@@ -25,6 +25,7 @@ from pinned_receipt import (
     summarize_samples,
     verify_attachments,
     write_receipt,
+    WARMUP_TAKEN,
 )
 
 from sweep99 import query_files, summarize
@@ -190,12 +191,14 @@ class PinnedReceiptTest(unittest.TestCase):
                                workload="shipped_tpcds_q35_pullup", timeout=1, samples=1,
                                oracle="unused", queries="unused", profile_id="fixture")
         oracle = {"tables": {}, "queries": {"query35": {}}}
-        for file_open_settings in ({}, {"lakehouse.file_open_concurrency": "3",
-                                        "lakehouse.file_open_server_limit": "6"}):
-            with self.subTest(file_open_settings=file_open_settings):
+        for file_open_settings, cache_state in (({}, "absent"),
+                                                ({"lakehouse.file_open_concurrency": "3",
+                                                  "lakehouse.file_open_server_limit": "6"}, "exposed")):
+            with self.subTest(file_open_settings=file_open_settings, cache_state=cache_state):
                 conn = MagicMock()
                 cur = conn.cursor.return_value.__enter__.return_value
-                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "0", "off"), (False,)]
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "0", "off"), (cache_state,), (False,)]
+                cache_captured = []
 
                 def settings_rows():
                     query, (requested,) = cur.execute.call_args.args
@@ -205,7 +208,9 @@ class PinnedReceiptTest(unittest.TestCase):
 
                 cur.fetchall.side_effect = settings_rows
 
-                def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin):
+                def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin,
+                                capture_cache):
+                    cache_captured.append(capture_cache)
                     record["status"] = "PASS"
 
                 output = StringIO()
@@ -214,7 +219,13 @@ class PinnedReceiptTest(unittest.TestCase):
                       patch("pinned_receipt.collect_pullup_statistics", return_value={}),
                       patch("pinned_receipt.collect_pullup_samples", side_effect=finish_pair)):
                     self.assertTrue(write_receipt(lambda: conn, args, ("query35",), RuntimeError, output))
-                observed = json.loads(output.getvalue())["observed_settings"]
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["block_cache"], cache_state)
+                self.assertEqual(cache_captured, [cache_state == "exposed"])
+                # the receipt says whether a warmup ran, not what it did to a cache
+                self.assertEqual(receipt["warmup"], "none")
+                self.assertNotIn("cache_state", receipt)
+                observed = receipt["observed_settings"]
                 admitted = {name: value for name, value in observed.items()
                             if name.startswith("lakehouse.file_open_")}
                 self.assertEqual(admitted, file_open_settings)
@@ -238,6 +249,7 @@ class PinnedReceiptTest(unittest.TestCase):
 
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
+            connection = SimpleNamespace(closed=False)
             def __init__(self, same_plan=False, late_mismatch=False, missing_join=None,
                          initplan=None, cartesian=None, quoted=False, scalar_threshold=False):
                 self.same_plan = same_plan
@@ -397,10 +409,15 @@ class ReuseCursor:
     plan other than the shared one, `origin` and `requests` what the nth
     attempt of an arm reads from its ledgers."""
 
-    def __init__(self, effective=None, plans=None, origin=None, requests=None, pid=42):
+    def __init__(self, effective=None, plans=None, origin=None, requests=None, pid=42, cache=None):
+        self.connection = SimpleNamespace(closed=False)
         self.effective, self.plans = effective or {}, plans or {}
         self.origin = origin or (lambda arm, number: ORIGIN[arm])
         self.requests = requests or (lambda arm, number: REQUESTS)
+        # the block cache's counters on the nth read of `cache_stats()`
+        self.cache = cache or (lambda number: (number * 10, number * 2, number * 1000))
+        self.cache_reads = 0
+        self.kinds = []
         self.pid = pid
         self.sets, self.resets, self.explains = [], [], []
         self.reads = {}
@@ -408,6 +425,9 @@ class ReuseCursor:
 
     def execute(self, query, params=None):
         self.query = query
+        for kind in ("origin_stats_reset()", "request_stats_reset()"):
+            if kind in query:
+                self.kinds.append(kind)
         if query.startswith("SET LOCAL lakehouse."):
             self.sets.append(query)
             self.values = {name: value.strip("'") for name, value in
@@ -429,10 +449,16 @@ class ReuseCursor:
             names = re.findall(r"current_setting\('([^']+)'\)", self.query)
             return (self.pid, *(self.effective.get(name, self.values[name]) for name in names))
         if "origin_stats()" in self.query:
+            self.kinds.append("origin_stats()")
             self.reads[self.arm] = self.reads.get(self.arm, 0) + 1
             return (dict(self.origin(self.arm, self.reads[self.arm])),)
         if "request_stats()" in self.query:
+            self.kinds.append("request_stats()")
             return (dict(self.requests(self.arm, self.reads[self.arm])),)
+        if "cache_stats()" in self.query:
+            self.cache_reads += 1
+            self.kinds.append("cache_stats()")
+            return tuple(self.cache(self.cache_reads))
         raise AssertionError(self.query)
 
 
@@ -627,13 +653,13 @@ class ReusePairReceiptTest(unittest.TestCase):
         before = [("lakehouse.reuse_metadata", "off", "default"),
                   ("lakehouse.reuse_scope", "statement", "default"),
                   ("lakehouse.skip_file_head", "on", "default")]
-        for ledgers, capture in ((("exposed", "exposed"), (True, True)),
-                                 (("exposed", "not granted"), (True, False)),
-                                 (("absent", "exposed"), (False, True))):
-            with self.subTest(ledgers=ledgers):
+        for ledgers, cache_state, capture in ((("exposed", "exposed"), "exposed", (True, True, True)),
+                                              (("exposed", "not granted"), "not granted", (True, False, False)),
+                                              (("absent", "exposed"), "absent", (False, True, False))):
+            with self.subTest(ledgers=ledgers, cache_state=cache_state):
                 conn = MagicMock()
                 cur = conn.cursor.return_value.__enter__.return_value
-                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ledgers]
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), (cache_state,), ledgers]
 
                 def settings_rows():
                     query, (requested,) = cur.execute.call_args.args
@@ -645,8 +671,8 @@ class ReusePairReceiptTest(unittest.TestCase):
                 calls = []
 
                 def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin,
-                                capture_requests):
-                    calls.append((capture_origin, capture_requests))
+                                capture_requests, capture_cache):
+                    calls.append((capture_origin, capture_requests, capture_cache))
                     record["status"] = "PASS"
 
                 output = StringIO()
@@ -665,12 +691,17 @@ class ReusePairReceiptTest(unittest.TestCase):
                                  {name: {"setting": setting, "source": source} for name, setting, source in before})
                 self.assertEqual(receipt["ledgers"], {"lakehouse.origin_stats()": ledgers[0],
                                                       "lakehouse.request_stats()": ledgers[1]})
+                self.assertEqual(receipt["block_cache"], cache_state)
+                # the receipt says a warmup ran, not that a cache was filled by it
+                self.assertEqual(receipt["warmup"], WARMUP_TAKEN)
+                self.assertNotIn("cache_state", receipt)
                 self.assertEqual(receipt["observed_settings"]["lakehouse.agg_pullup"], "on")
 
         # a server whose pg_settings lacks a reuse setting would echo a placeholder
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
-        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed", "exposed")]
+        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed",),
+                                    ("exposed", "exposed")]
         cur.fetchall.side_effect = [[], before[1:]]
         output = StringIO()
         with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query35": "SELECT 1"})),
@@ -685,6 +716,165 @@ class ReusePairReceiptTest(unittest.TestCase):
                 "SELECT name, setting, source FROM pg_settings WHERE name = ANY(%s) ORDER BY name",
                 (["lakehouse.reuse_metadata", "lakehouse.reuse_scope", "lakehouse.skip_file_head"],))])
         self.assertIn("does not expose the reader reuse settings", json.loads(output.getvalue())["validation_error"])
+
+    def test_failed_attempt_records_available_counters_before_stopping(self):
+        for warmup, status, closed, cleanup in (
+            (True, "RESULT_MISMATCH", False, False),
+            (False, "TIMEOUT", False, False),
+            (False, "ERROR", True, False),
+            (True, "CLEANUP_ERROR", False, True),
+        ):
+            with self.subTest(status=status):
+                cur = ReuseCursor()
+                sample = {"status": status, "elapsed_seconds": 1}
+                if cleanup:
+                    sample["cleanup_error"] = {"sqlstate": "XX000"}
+
+                def fail(*args):
+                    cur.connection.closed = closed
+                    return sample
+
+                record = {}
+                with patch("pinned_receipt.attempt", side_effect=fail):
+                    collect_reuse_samples(cur, "SELECT 1", {}, 1, warmup, record,
+                                          capture_origin=True, capture_requests=True, capture_cache=True)
+                self.assertEqual(record["status"], "FAIL")
+                self.assertIn(status, record["failure"])
+                self.assertNotIn("summary", record["arms"]["off"])
+                if closed or cleanup:
+                    self.assertEqual(cur.cache_reads, 1)
+                    self.assertNotIn("cache", sample)
+                else:
+                    self.assertEqual(sample["cache"], {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+                    self.assertIn("origin", sample)
+                    self.assertIn("requests", sample)
+
+    def test_each_attempt_carries_the_block_cache_counters_when_captured(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 2, True, record,
+                                  capture_origin=True, capture_requests=True, capture_cache=True)
+        self.assertEqual(record["status"], "PASS")
+        # the counters are read just before each attempt and again after its ledgers
+        self.assertEqual(cur.cache_reads, 12)
+        one_attempt = ["cache_stats()", "origin_stats_reset()", "request_stats_reset()", "origin_stats()",
+                       "request_stats()", "cache_stats()"]
+        self.assertEqual(cur.kinds, one_attempt * 6)
+        for mode, arm in record["arms"].items():
+            for observed in [arm["warmup"], *arm["samples"]]:
+                self.assertEqual(observed["cache"], {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+        with patch("pinned_receipt.attempt", return_value=sample):
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 1, False, record,
+                                  capture_origin=True, capture_requests=True)
+            self.assertEqual(cur.cache_reads, 0)
+            self.assertNotIn("cache", record["arms"]["off"]["samples"][0])
+        # the planner pair captures them too: one backend, the two plans, no catalog ledger
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
+            class PullupCacheCursor(ReuseCursor):
+                def __init__(self):
+                    super().__init__()
+                    self.mode = None
+
+                def execute(self, query, params=None):
+                    self.query = query
+                    if query.startswith("SET LOCAL lakehouse.agg_pullup"):
+                        (self.mode,) = params
+                    if "origin_stats_reset()" in query:
+                        self.kinds.append("origin_stats_reset()")
+
+                def fetchone(self):
+                    if self.query.startswith("EXPLAIN"):
+                        sales = {"Node Type": "Foreign Scan", "Relation Name": "catalog_sales",
+                                 "Alias": "sales_inner", "Parent Relationship": "Outer"}
+                        date = {"Node Type": "Foreign Scan", "Relation Name": "date_dim",
+                                "Alias": "date_inner", "Parent Relationship": "Inner"}
+                        join = {"Node Type": "Merge Join", "Join Type": "Inner", "Parent Relationship": "Outer",
+                                "Merge Cond": "(sales_inner.cs_sold_date_sk = date_inner.d_date_sk)",
+                                "Plans": [sales, date]}
+                        node = {"Node Type": "Aggregate", "Plans": [join],
+                                "Output": ["(1.3 * avg(sales_inner.cs_ext_discount_amt))"]}
+                        if self.mode == "on":
+                            node["Group Key"] = ["sales_inner.cs_item_sk"]
+                        else:
+                            node["Parent Relationship"] = "SubPlan"
+                        return ([{"Plan": {"Plans": [date, node]}}],)
+                    if "pg_backend_pid()" in self.query:
+                        return (42, self.mode)
+                    if "origin_stats()" in self.query:
+                        self.kinds.append("origin_stats()")
+                        return ({"range_gets": 1},)
+                    return super().fetchone()
+
+            cur = PullupCacheCursor()
+            record = {}
+            collect_pullup_samples(cur, "SELECT 1", {}, 1, True, record, capture_origin=True,
+                                   capture_cache=True)
+            self.assertEqual(record["status"], "PASS")
+            # a warmup and a sample in each of the two arms
+            self.assertEqual(cur.cache_reads, 8)
+            self.assertEqual(cur.kinds, ["cache_stats()", "origin_stats_reset()", "origin_stats()",
+                                         "cache_stats()"] * 4)
+            self.assertEqual(record["arms"]["on"]["samples"][0]["cache"],
+                             {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+            self.assertEqual(record["arms"]["off"]["warmup"]["cache"],
+                             {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+
+    def test_plain_sample_survives_a_failed_final_counter_read(self):
+        class CounterError(Exception):
+            pgcode = "57014"
+
+        args = SimpleNamespace(source_sha="0"*40, package_sha256="0"*64, configuration="fixture",
+                               warmup=False, fixture_schema="fixture", workload="custom_exploratory",
+                               timeout=1, samples=1, oracle="unused", queries="unused")
+        oracle = {"tables": {}, "queries": {"query1": {"row_count": 1, "sha256": "0"*64}}}
+        conn = MagicMock()
+        conn.closed = False
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed",),
+                                    (0, 0, 0), CounterError()]
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        output = StringIO()
+        with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query1": "SELECT 1"})),
+              patch("pinned_receipt.preflight"), patch("pinned_receipt.attempt", return_value=sample)):
+            self.assertFalse(write_receipt(lambda: conn, args, ("query1",), CounterError, output))
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["database_error"]["sqlstate"], "57014")
+        self.assertEqual(receipt["queries"]["query1"]["samples"], [sample])
+
+    def test_plain_canaries_carry_the_block_cache_counters_when_exposed(self):
+        args = SimpleNamespace(source_sha="0" * 40, package_sha256="0" * 64,
+                               configuration="fixture", warmup=True, fixture_schema="fixture",
+                               workload="custom_exploratory", timeout=1, samples=2, oracle="unused",
+                               queries="unused")
+        oracle = {"tables": {}, "queries": {"query1": {"row_count": 1, "sha256": "0" * 64}}}
+        for cache_state, counters in (("exposed", [(0, 0, 0), (3, 5, 1000), (10, 20, 2000), (13, 25, 3000),
+                                    (20, 30, 4000), (23, 35, 5000)]),
+                                      ("absent", [])):
+            with self.subTest(cache_state=cache_state):
+                conn = MagicMock()
+                conn.closed = False
+                cur = conn.cursor.return_value.__enter__.return_value
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), (cache_state,)] + counters
+                output = StringIO()
+                with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query1": "SELECT 1"})),
+                      patch("pinned_receipt.preflight"),
+                      patch("pinned_receipt.attempt", return_value={"status": "PASS", "elapsed_seconds": 1})):
+                    self.assertTrue(write_receipt(lambda: conn, args, ("query1",), RuntimeError, output))
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["block_cache"], cache_state)
+                self.assertEqual(receipt["warmup"], WARMUP_TAKEN)
+                canary = receipt["queries"]["query1"]
+                if cache_state == "exposed":
+                    for observed in [canary["warmup"], *canary["samples"]]:
+                        self.assertEqual(observed["cache"], {"hits": 3, "misses": 5, "fetched_bytes": 1000})
+                else:
+                    for observed in [canary["warmup"], *canary["samples"]]:
+                        self.assertNotIn("cache", observed)
+                    self.assertEqual(cur.fetchone.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -44,4 +44,9 @@ Use the median after five verified samples and nearest-rank p95/p99 after 100.
 A missed or failed sample prevents a passing canary. Keep CPU, RSS, I/O,
 network request counts and independently established cache state in the
 deployment receipt. The runner captures PostgreSQL settings and client wall
-clock, and classifies cache state only by whether its warmup ran.
+clock. Record warmup separately from observed cache behavior. When the
+backend exposes its block counters, report the change in hits, misses and
+fetched bytes for each completed attempt, including mismatches and
+timeouts recovered through a savepoint. A lost connection or failed
+savepoint cleanup leaves the final counters unavailable. Keep the
+original failure and omit the delta in those cases.
