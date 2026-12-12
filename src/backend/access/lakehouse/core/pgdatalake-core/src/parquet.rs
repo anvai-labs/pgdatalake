@@ -2076,18 +2076,20 @@ pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
 
 /// A column of the table's current schema as an unscoped read needs it
 /// (spec 05 §4): the Iceberg field ID a data file's own IDs must agree
-/// with, and — when a file may lack the column — the Arrow type its rows
-/// read NULL as. `absent` is `None` for a required column or one with an
-/// initial default: a file lacking it does not read NULL.
+/// with, and — when a file may lack the column — what its rows read for
+/// it there: NULL of the Arrow type, or the schema's initial default.
+/// `absent` is `None` for a required column, or one whose default this
+/// reader does not carry: a file lacking it is the schema-drift error.
 #[derive(Clone)]
 pub(crate) struct SchemaColumn {
     pub(crate) id: i64,
-    pub(crate) absent: Option<arrow::datatypes::DataType>,
+    pub(crate) absent: Option<Absence>,
 }
 
 /// The columns of the table's current schema, by name. A file written
-/// before an optional column was added lacks it, and its rows read NULL
-/// for it once the file's own field IDs prove that ([`logical_field_index`]).
+/// before an optional column was added lacks it, and its rows read NULL or
+/// the column's initial default for it once the file's own field IDs prove
+/// that ([`logical_field_index`]).
 pub(crate) type SchemaColumns<'a> = &'a BTreeMap<String, SchemaColumn>;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2097,6 +2099,64 @@ pub(crate) enum ScopedFieldMode {
     Evolved,
     /// Stable binding rules, with footer validation also covering omitted fields.
     StableFullSchema,
+}
+
+/// What a file that provably lacks a column reads for it (spec 05 §4):
+/// NULL of the column's type, or the schema's initial default — the value
+/// Iceberg defines for the rows of files written before the field was
+/// added.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Absence {
+    Null(arrow::datatypes::DataType),
+    Default(arrow::datatypes::DataType, CellValue),
+}
+
+impl Absence {
+    fn data_type(&self) -> &arrow::datatypes::DataType {
+        match self {
+            Absence::Null(ty) | Absence::Default(ty, _) => ty,
+        }
+    }
+
+    /// A column of `rows` rows, each carrying this absence. A default the
+    /// reader does not carry for the column's type is an error, never a
+    /// NULL: the column map refuses to build such a pair, and a reader
+    /// handed one must not invent values.
+    fn column(&self, rows: usize) -> Result<arrow::array::ArrayRef, StorageError> {
+        use arrow::array::{BooleanArray, Int32Array, Int64Array, StringArray};
+        use arrow::datatypes::DataType;
+        Ok(match self {
+            Absence::Null(ty) => arrow::array::new_null_array(ty, rows),
+            Absence::Default(DataType::Boolean, CellValue::Bool(b)) => {
+                Arc::new(BooleanArray::from(vec![Some(*b); rows]))
+            }
+            Absence::Default(DataType::Int32, CellValue::Int64(v)) if i32::try_from(*v).is_ok() => {
+                Arc::new(Int32Array::from(vec![Some(*v as i32); rows]))
+            }
+            Absence::Default(DataType::Int64, CellValue::Int64(v)) => {
+                Arc::new(Int64Array::from(vec![Some(*v); rows]))
+            }
+            Absence::Default(DataType::Float32, CellValue::Float64(f))
+                if (*f as f32).is_finite() =>
+            {
+                Arc::new(arrow::array::Float32Array::from(vec![
+                    Some(*f as f32);
+                    rows
+                ]))
+            }
+            Absence::Default(DataType::Float64, CellValue::Float64(f)) => {
+                Arc::new(arrow::array::Float64Array::from(vec![Some(*f); rows]))
+            }
+            Absence::Default(DataType::Utf8, CellValue::Str(value)) => {
+                Arc::new(StringArray::from(vec![Some(value.as_str()); rows]))
+            }
+            Absence::Default(ty, _) => {
+                return Err(StorageError::Decode(format!(
+                    "parquet read: a default the reader does not carry for a column of type {ty}"
+                )))
+            }
+        })
+    }
 }
 
 /// The field IDs an evolved table added after some of its retained schemas:
@@ -2201,6 +2261,23 @@ fn logical_parquet_names<'a>(
     Ok(names)
 }
 
+/// The Iceberg field ID of each root field of a Parquet schema, in file
+/// order: `None` where the field carries none (an ID starts at 1: anything
+/// else is no ID).
+fn root_field_ids(parquet: &parquet::schema::types::SchemaDescriptor) -> Vec<Option<i64>> {
+    parquet
+        .root_schema()
+        .get_fields()
+        .iter()
+        .map(|field| {
+            let info = field.get_basic_info();
+            info.has_id()
+                .then(|| i64::from(info.id()))
+                .filter(|id| *id > 0)
+        })
+        .collect()
+}
+
 /// Resolve a column of the table's schema against a file this read
 /// addresses by NAME (the unscoped path). `Ok(Some(i))` is the Arrow field
 /// that carries it. `Ok(None)` means the file provably predates the column
@@ -2217,7 +2294,9 @@ fn logical_parquet_names<'a>(
 /// is absent here (its values are not the new column's). Without IDs the
 /// name alone decides, and absence proves nothing: such a file cannot tell
 /// a column added later from one renamed. A required column, or one with
-/// an initial default, never reads NULL for its absence.
+/// an initial default, never reads NULL for its absence; a defaulted column
+/// reads its initial default when the reader carries that value
+/// ([`Absence::Default`]).
 fn logical_field_index(
     name: &str,
     logical_names: &[&str],
@@ -2231,16 +2310,8 @@ fn logical_field_index(
         .map(|(index, _)| index)
         .collect();
     let fields = parquet.root_schema().get_fields();
-    // an Iceberg field ID starts at 1: anything else is no ID
-    let file_ids: Option<Vec<i64>> = fields
-        .iter()
-        .map(|field| {
-            let info = field.get_basic_info();
-            info.has_id()
-                .then(|| i64::from(info.id()))
-                .filter(|id| *id > 0)
-        })
-        .collect();
+    // an ID-bearing file: every root field carries an Iceberg field ID
+    let file_ids: Option<Vec<i64>> = root_field_ids(parquet).into_iter().collect();
     let by_name_alone = by_name
         .first()
         .copied()
@@ -2275,8 +2346,8 @@ fn logical_field_index(
         } else {
             Err(StorageError::Config(format!(
                 "column {name:?} (Iceberg field ID {}) is written in this file under field ID {}, \
-                 a dropped column of that name; a required column, or one with an initial default, \
-                 a file lacks does not read as NULL",
+                 a dropped column of that name; a required column, or one whose default this \
+                 reader does not carry, a file lacks does not read as NULL",
                 column.id, file_ids[index]
             )))
         };
@@ -2294,8 +2365,9 @@ fn logical_field_index(
 fn absent_column(name: &str, logical_names: &[&str]) -> StorageError {
     StorageError::Config(format!(
         "column {name:?} not in parquet schema for projection {logical_names:?}; a column a \
-         file lacks reads as NULL only when it is optional in the table's schema, has no \
-         initial default, and the file's Iceberg field IDs prove the column was not yet written"
+         file lacks reads as NULL, or as the schema's initial default, only when it is \
+         optional in the table's schema and the file's Iceberg field IDs prove the column \
+         was not yet written"
     ))
 }
 
@@ -2383,9 +2455,12 @@ pub struct ParquetRows {
     eq_col_indices: Vec<Vec<usize>>,
     /// Columns of the projection or the equality-delete keys this file
     /// provably lacks (schema evolution, spec 05 §4): every batch gains
-    /// that many all-NULL columns of their own types after the file's own,
-    /// and the index maps point the absent names at them.
+    /// that many columns of their own types after the file's own -- NULL,
+    /// or the schema's initial default -- and the index maps point the
+    /// absent names at them.
     null_columns: usize,
+    /// What each of those columns carries, in their order.
+    absent_as: Vec<Absence>,
     /// The batch schema with those NULL columns (the file's projected
     /// fields, then one all-NULL field per absent name).
     null_schema: Option<SchemaRef>,
@@ -2422,6 +2497,7 @@ impl ParquetRows {
             eq_col_indices: Vec::new(),
             null_columns: 0,
             null_schema: None,
+            absent_as: Vec::new(),
         }
     }
 
@@ -2454,9 +2530,9 @@ impl ParquetRows {
     }
 
     /// `columns` describes the table's current schema (spec 05 §4): a
-    /// column the schema lets a file lack reads as NULL for the file's rows
-    /// when the file's field IDs prove the absence; any other absence is an
-    /// error ([`logical_field_index`]).
+    /// column the schema lets a file lack reads as NULL, or as its initial
+    /// default, for the file's rows when the file's field IDs prove the
+    /// absence; any other absence is an error ([`logical_field_index`]).
     pub(crate) fn open_with_field_ids(
         io: &StorageIo,
         key: &str,
@@ -2556,9 +2632,9 @@ impl ParquetRows {
     }
 
     /// `columns` describes the table's current schema (spec 05 §4): a
-    /// column the schema lets a file lack reads as NULL for the file's rows
-    /// when the file's field IDs prove the absence; any other absence is an
-    /// error ([`logical_field_index`]).
+    /// column the schema lets a file lack reads as NULL, or as its initial
+    /// default, for the file's rows when the file's field IDs prove the
+    /// absence; any other absence is an error ([`logical_field_index`]).
     #[allow(clippy::too_many_arguments)]
     fn open_internal_columns(
         io: &StorageIo,
@@ -2653,8 +2729,9 @@ impl ParquetRows {
         // equality-delete keys, each once. A column no field of the file
         // carries is schema evolution's ordinary case — an optional field
         // added after the file was written — and every row of the file
-        // reads NULL for it when its field IDs prove that; everything else
-        // absent is the schema-drift error it always was (#224).
+        // reads NULL for it, or the schema's initial default, when its
+        // field IDs prove that; everything else absent is the schema-drift
+        // error it always was (#224).
         let parquet_schema = builder.parquet_schema();
         let mut read_names: Vec<String> = Vec::with_capacity(projection.len());
         let mut read_field_indices = Vec::with_capacity(projection.len());
@@ -2828,6 +2905,32 @@ impl ParquetRows {
                             *name = "";
                         }
                     }
+                } else if let Some(columns) = columns {
+                    // a field that merely spells a column's name is not that
+                    // column: in a file that carries field IDs a field IS
+                    // its ID (spec 05 §4), and a dropped column of that name
+                    // is spelled here under another ID -- its statistics
+                    // must not stand in for the column's, or a predicate on
+                    // the column prunes by values no row reads. A field under
+                    // the column's own ID keeps its name, projected or not:
+                    // its statistics are the statistics of the values those
+                    // rows read: the read resolves the column to that
+                    // field and to no other ([`logical_field_index`]). A
+                    // file without field IDs is pruned by name, as it
+                    // always was -- there the read resolves by name too.
+                    let field_ids = root_field_ids(md.file_metadata().schema_descr());
+                    if field_ids.iter().all(Option::is_some) {
+                        for (index, name) in names.iter_mut().enumerate() {
+                            if name.is_empty() {
+                                continue;
+                            }
+                            if let Some(column) = columns.get(*name) {
+                                if field_ids[index] != Some(column.id) {
+                                    *name = "";
+                                }
+                            }
+                        }
+                    }
                 }
                 let mut keep = Vec::new();
                 for rg_idx in 0..md.num_row_groups() {
@@ -2917,8 +3020,8 @@ impl ParquetRows {
         };
 
         // a column's position in the masked batch: its own when the file
-        // carries it, else the NULL column `augment_batch` appends after
-        // the file's columns, in `missing` order
+        // carries it, else the column `augment_batch` appends after the
+        // file's columns, in `missing` order
         let base = physical_indices.len();
         let null_columns = missing.len();
         let resolve = |name: &str| match read_names.iter().position(|n| n == name) {
@@ -2932,23 +3035,35 @@ impl ParquetRows {
         };
         // projected column c -> its position in the masked batch
         let column_indices: Vec<usize> = projection.iter().map(|name| resolve(name)).collect();
-        let null_schema = (null_columns > 0).then(|| {
-            // the masked batch's fields (the file's, in its order), then
-            // one all-NULL field of the column's own type per absent name
+        // what each absent column carries: NULL of its type, or the
+        // schema's initial default for the rows of files written before it
+        let absent_as: Vec<Absence> = if null_columns > 0 {
             let columns = columns.expect("an absent column is one the schema lists");
-            let mut fields = Vec::with_capacity(base + null_columns);
-            for &index in &physical_indices {
-                fields.push(arrow_schema.field(index).clone());
-            }
-            for name in &missing {
-                fields.push(arrow::datatypes::Field::new(
-                    (*name).to_string(),
+            missing
+                .iter()
+                .map(|name| {
                     columns
                         .get(*name)
                         .expect("absent column")
                         .absent
                         .clone()
-                        .expect("an absent column reads NULL of a type"),
+                        .expect("an absent column reads NULL or its default")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let null_schema = (null_columns > 0).then(|| {
+            // the masked batch's fields (the file's, in its order), then
+            // one field of the column's own type per absent name
+            let mut fields = Vec::with_capacity(base + null_columns);
+            for &index in &physical_indices {
+                fields.push(arrow_schema.field(index).clone());
+            }
+            for (name, absence) in missing.iter().zip(&absent_as) {
+                fields.push(arrow::datatypes::Field::new(
+                    (*name).to_string(),
+                    absence.data_type().clone(),
                     true,
                 ));
             }
@@ -2963,10 +3078,10 @@ impl ParquetRows {
             .filter(|f| !f.is_empty());
 
         // eq columns resolve within the masked batch too (they may be
-        // projected or internal-only); one the file lacks meets NULL in
-        // every row, exactly as that row's value reads, so the delete
-        // matches what it would match in SQL (`col IS NULL` keys match,
-        // any other value does not)
+        // projected or internal-only); one the file lacks meets NULL -- or
+        // its initial default -- in every row, exactly as that row's value
+        // reads, so the delete matches what it would match in SQL
+        // (`col IS NULL` keys match a NULL, any other value none)
         let eq_col_indices = deletes
             .equality
             .iter()
@@ -2996,6 +3111,7 @@ impl ParquetRows {
             row_filter,
             null_columns,
             null_schema,
+            absent_as,
         })
     }
 
@@ -3074,6 +3190,7 @@ impl ParquetRows {
             eq_col_indices: Vec::new(),
             null_columns: 0,
             null_schema: None,
+            absent_as: Vec::new(),
         })
     }
 
@@ -3132,8 +3249,8 @@ impl ParquetRows {
 
     /// Join the columns this file lacks to a decoded batch (schema
     /// evolution, spec 05 §4): the file's own columns first, then one
-    /// all-NULL column of the column's type per absent name, in `missing`
-    /// order.
+    /// column per absent name, in `missing` order -- NULL of the column's
+    /// type, or the schema's initial default.
     fn augment_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StorageError> {
         let schema = self
             .null_schema
@@ -3150,9 +3267,19 @@ impl ParquetRows {
             })?;
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         columns.extend(batch.columns().iter().cloned());
-        columns.extend((batch.num_columns()..schema.fields().len()).map(|index| {
-            arrow::array::new_null_array(schema.field(index).data_type(), batch.num_rows())
-        }));
+        let appended: Result<Vec<arrow::array::ArrayRef>, StorageError> = (batch.num_columns()
+            ..schema.fields().len())
+            .map(
+                |index| match self.absent_as.get(index - batch.num_columns()) {
+                    Some(absence) => absence.column(batch.num_rows()),
+                    None => Err(StorageError::Decode(format!(
+                        "parquet read: appended column {} carries neither NULL nor a default",
+                        schema.field(index).name()
+                    ))),
+                },
+            )
+            .collect();
+        columns.extend(appended?);
         RecordBatch::try_new_with_options(
             schema.clone(),
             columns,
@@ -4256,7 +4383,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 4,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let read = |key: &str| {
@@ -4382,7 +4509,7 @@ mod tests {
                 "extra".to_owned(),
                 SchemaColumn {
                     id: 3,
-                    absent: Some(DataType::Utf8),
+                    absent: Some(Absence::Null(DataType::Utf8)),
                 },
             ),
         ]);
@@ -4497,6 +4624,477 @@ mod tests {
         );
     }
 
+    /// Spec 05 §4 on the unscoped read path: a column the table's schema
+    /// added with an initial default reads that default from a file written
+    /// before the column, of every type the reader carries a default for —
+    /// never NULL — and an equality delete keyed on the column meets the
+    /// default in every row of such a file, as it meets a stored value.
+    #[test]
+    fn a_defaulted_column_added_after_a_file_reads_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        write_evolution_file(
+            dir.path(),
+            "has_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(3))),
+        );
+        let io = evolution_io(dir.path());
+        let defaulted = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "grade".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Default(DataType::Int64, CellValue::Int64(7))),
+                },
+            ),
+            (
+                "ok".to_owned(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(DataType::Boolean, CellValue::Bool(true))),
+                },
+            ),
+            (
+                "ratio".to_owned(),
+                SchemaColumn {
+                    id: 5,
+                    absent: Some(Absence::Default(DataType::Float64, CellValue::Float64(0.5))),
+                },
+            ),
+            (
+                "label".to_owned(),
+                SchemaColumn {
+                    id: 6,
+                    absent: Some(Absence::Default(
+                        DataType::Utf8,
+                        CellValue::Str("none".into()),
+                    )),
+                },
+            ),
+        ]);
+        let projection = ["id", "val", "grade", "ok", "ratio", "label"];
+
+        // the file written before the columns were added carries the defaults
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &projection,
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for (row, (id, val)) in [(1, "a"), (2, "b"), (3, "c")].into_iter().enumerate() {
+            assert!(rows.next().unwrap(), "row {}", row + 1);
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Str(val.into()));
+            assert_eq!(rows.value(2), CellValue::Int64(7));
+            assert_eq!(rows.value(3), CellValue::Bool(true));
+            assert_eq!(rows.value(4), CellValue::Float64(0.5));
+            assert_eq!(rows.value(5), CellValue::Str("none".into()));
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // a file written after carries its own values
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "has_grade.parquet",
+            &projection,
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert!(rows.next().unwrap());
+        assert_eq!(rows.value(2), CellValue::Str("x".into()));
+
+        // COUNT is admitted
+        ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &[],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+
+        // the column's name spelled in a file under ANOTHER ID belongs to a
+        // dropped column: the defaulted column is absent there and reads
+        // its default, never the dropped values
+        write_evolution_file(
+            dir.path(),
+            "old_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(9))),
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "old_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(7));
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // a stored value wins over the default, a stored NULL included
+        let field = |name: &str, id: i64| {
+            Field::new(name, DataType::Int64, true).with_metadata(std::collections::HashMap::from(
+                [("PARQUET:field_id".to_string(), id.to_string())],
+            ))
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![Some(5), None, Some(6)])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("stored_grade.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "stored_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for (id, grade) in [(1, 5), (2, 0), (3, 6)] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            if id == 2 {
+                assert_eq!(rows.value(1), CellValue::Null);
+            } else {
+                assert_eq!(rows.value(1), CellValue::Int64(grade));
+            }
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // the same file with numeric values under the dropped ID: its
+        // statistics (9..9) are not the column's, so a predicate on the
+        // column prunes nothing -- every row reads 7, and `grade = 7` and
+        // `grade < 8` return them all
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 9)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![9, 9, 9])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("old_grade_int.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        for predicate in [
+            crate::scan::ScanPredicate::Eq {
+                field: "grade".into(),
+                value: serde_json::json!(7),
+            },
+            crate::scan::ScanPredicate::Lt {
+                field: "grade".into(),
+                value: serde_json::json!(8),
+            },
+        ] {
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                "old_grade_int.parquet",
+                &["id", "grade"],
+                RowDeletes::default(),
+                Some(&predicate),
+                None,
+                Some(&defaulted),
+            )
+            .unwrap();
+            for id in [1, 2, 3] {
+                assert!(rows.next().unwrap(), "row {id} under {predicate:?}");
+                assert_eq!(rows.value(0), CellValue::Int64(id));
+                assert_eq!(rows.value(1), CellValue::Int64(7));
+            }
+            assert!(!rows.next().unwrap(), "exhausted under {predicate:?}");
+        }
+
+        // a predicate on a column the file carries under its own ID still
+        // prunes by the file's statistics, projected or not: the blanking
+        // spares a field that IS the column (round 3: the first form of the
+        // fix disabled pruning for every predicate-only column)
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("prunable.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let predicate =
+            crate::scan::ScanPredicate::PruningOnly(Box::new(crate::scan::ScanPredicate::Gt {
+                field: "grade".into(),
+                value: serde_json::json!(10),
+            }));
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "prunable.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.row_groups_pruned, 1,
+            "the column's own statistics prune"
+        );
+        assert!(!rows.next().unwrap(), "every row was pruned");
+
+        // a file without field IDs is pruned by name, as it always was:
+        // there is no ID to hold the field to, and the read resolves the
+        // column by name too
+        let plain = |name: &str| arrow::datatypes::Field::new(name, DataType::Int64, true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![plain("id"), plain("grade")])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("no_ids.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "no_ids.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert_eq!(rows.row_groups_pruned, 1, "pruned by name: no IDs here");
+        assert!(!rows.next().unwrap(), "every row was pruned");
+
+        // an equality delete keyed on the column meets the default
+        let remaining = |key: CellValue| {
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["label".into()],
+                values: vec![key],
+                sequence_number: 0,
+            });
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                "before.parquet",
+                &["id"],
+                deletes,
+                None,
+                None,
+                Some(&defaulted),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            while rows.next().unwrap() {
+                let CellValue::Int64(id) = rows.value(0) else {
+                    panic!("id");
+                };
+                seen.push(id);
+            }
+            seen
+        };
+        assert!(
+            remaining(CellValue::Str("none".into())).is_empty(),
+            "a key equal to the default deletes every row of the file"
+        );
+        assert_eq!(
+            remaining(CellValue::Str("other".into())),
+            vec![1, 2, 3],
+            "any other key matches nothing"
+        );
+
+        // a default the reader does not carry for the column's type is an
+        // error at the first batch, never a NULL column (the column map
+        // refuses to build such a pair; a reader handed one invents nothing)
+        let mut uncarried = defaulted.clone();
+        uncarried.insert(
+            "label".to_owned(),
+            SchemaColumn {
+                id: 6,
+                absent: Some(Absence::Default(DataType::Date32, CellValue::Int64(0))),
+            },
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &["label"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&uncarried),
+        )
+        .unwrap();
+        let Err(error) = rows.next() else {
+            panic!("a default the reader does not carry read as NULL");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("a default the reader does not carry"),
+            "{error}"
+        );
+    }
+
+    /// Spec 05 §4: an int and a float default read through the constant
+    /// column the builder makes for them — an Int32 and a Float32 column of
+    /// the column's own type (the defaulted read above pins long, boolean,
+    /// double and string).
+    #[test]
+    fn an_int_and_a_float_default_read_as_their_own_column_types() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let defaulted: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "count".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Default(DataType::Int32, CellValue::Int64(-3))),
+                },
+            ),
+            (
+                "rate".to_owned(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(
+                        DataType::Float32,
+                        CellValue::Float64(0.25),
+                    )),
+                },
+            ),
+        ]);
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &["id", "count", "rate"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(-3), "the int default");
+            assert_eq!(rows.value(2), CellValue::Float64(0.25), "the float default");
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+    }
+
+    /// Spec 05 §4: the constant-column builder carries the pairs the column
+    /// map builds — a default as a column of its own type — and refuses a
+    /// pair the map never hands it: an int default beyond 32 bits, a float
+    /// default beyond single precision, a default of a type it does not
+    /// carry. It invents no value and no NULL for those.
+    #[test]
+    fn a_constant_column_carries_a_carried_default_and_refuses_any_other() {
+        use arrow::array::{Float32Array, Int32Array};
+        let int = Absence::Default(DataType::Int32, CellValue::Int64(-3))
+            .column(3)
+            .unwrap();
+        assert_eq!(int.data_type(), &DataType::Int32);
+        assert_eq!(
+            int.as_any().downcast_ref::<Int32Array>().unwrap().value(1),
+            -3
+        );
+        let float = Absence::Default(DataType::Float32, CellValue::Float64(0.25))
+            .column(3)
+            .unwrap();
+        assert_eq!(float.data_type(), &DataType::Float32);
+        assert_eq!(
+            float
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .value(2),
+            0.25
+        );
+        let nulls = Absence::Null(DataType::Date32).column(3).unwrap();
+        assert_eq!(nulls.data_type(), &DataType::Date32);
+        assert!((0..3).all(|row| nulls.is_null(row)));
+        for (absence, ty) in [
+            (
+                Absence::Default(DataType::Int32, CellValue::Int64(7_000_000_000)),
+                "Int32",
+            ),
+            (
+                Absence::Default(DataType::Float32, CellValue::Float64(1e39)),
+                "Float32",
+            ),
+            (
+                Absence::Default(DataType::Date32, CellValue::Int64(0)),
+                "Date32",
+            ),
+        ] {
+            let error = absence.column(3).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("for a column of type {ty}")),
+                "{error}"
+            );
+        }
+    }
+
     /// Spec 05 §4 on the unscoped read path (#224): a file written before an
     /// OPTIONAL column was added lacks it, and its rows read NULL for it —
     /// through the per-row, batch and owned readers alike. A projection of
@@ -4511,7 +5109,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let open = || {
@@ -4614,7 +5212,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let none: BTreeMap<String, SchemaColumn> = BTreeMap::new();
@@ -4635,7 +5233,7 @@ mod tests {
             (
                 "old.parquet",
                 Some(&required),
-                "a required or defaulted column",
+                "a required column, or one whose default this reader does not carry",
             ),
             (
                 "idless.parquet",
@@ -4717,7 +5315,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 7,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         );
         assert_eq!(
@@ -4754,7 +5352,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         assert_eq!(
@@ -4784,7 +5382,7 @@ mod tests {
             "d".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Decimal128(10, 2)),
+                absent: Some(Absence::Null(DataType::Decimal128(10, 2))),
             },
         )]);
         let mut rows = ParquetRows::open_with_field_ids(
@@ -4819,7 +5417,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let deleted = |value: CellValue, optional: Option<&BTreeMap<String, SchemaColumn>>| {
@@ -4894,7 +5492,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let predicate = crate::scan::ScanPredicate::Eq {

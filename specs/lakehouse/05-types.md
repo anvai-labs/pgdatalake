@@ -108,9 +108,12 @@ so casts and operator classes behave. This is additive Postgres-level machinery
 
 Allowed and transparent (both table kinds):
 - Add optional column (any position — Iceberg field-IDs make positions moot).
-- Add column with initial default (Iceberg v2 initial-default semantics) —
-  *not read yet: a scan projecting a defaulted column that a file lacks still
-  fails (2026-12-09, see below).*
+- Add column with initial default — the Iceberg format defines column
+  defaults for format version 3 (the REST catalog this reader is qualified
+  against refuses a non-null default on a version-2 table; this reader
+  itself does not check the format version) — read as the default from the
+  files written before the column (2026-12-11, see below), on the unscoped
+  path.
 - Widen int→long, float→double, decimal P widening.
 - Reorder columns.
 - Drop column (becomes hidden; data retained in old files).
@@ -130,25 +133,29 @@ one live file predated a projected column. The unscoped read path (a
 `PreparedReadPlan` without a scope: every attached and staged table, and an
 unbound foreign table) now reads a column a file provably lacks as NULL,
 of the column's own type, when (1) the table's current schema lists the
-column as optional, without an initial default, and of a type the reader
+column as optional, without an initial default (a defaulted one reads that
+default since 2026-12-11 — the next paragraph), and of a type the reader
 carries, and (2) the file's root fields all carry Iceberg field IDs and
 none carries the column's. On such a file a column IS its field ID, as
 the format says ("columns in Iceberg data files are selected by field
 id"): among the fields spelled like a column, the one carrying the
 column's ID is it, so a dropped column's name reused by a
 later column never serves the dropped values as the new column — the new
-column is absent there (NULL, or the schema-drift error naming both IDs
-when the schema does not let a file lack it). Absence of a name proves
+column is absent there (NULL — or, since 2026-12-11, its initial default —
+or the schema-drift error naming both IDs when the schema does not let a
+file lack it). Absence of a name proves
 nothing on its own: a file without field IDs cannot distinguish a column
 added later from one renamed and is read by name as before, a file that
 carries the column's ID under another spelling is a rename this path does
-not resolve (reported with the spelling it found), and a required or
-defaulted column a file lacks stays the schema-drift error. A name the
+not resolve (reported with the spelling it found), and a required column a
+file lacks stays the schema-drift error — as a defaulted one did until
+2026-12-11 (the next paragraph). A name the
 table's current schema does not carry at all — one the remote table
 dropped without relisting — has no entry to hold an ID-bearing file to,
 and the file's field of that name is served as it always was. An equality
 delete keyed on a column a file provably lacks meets NULL in every row of
-the file, as the format's projection rule says
+the file — or the column's initial default, when it has one (the next
+paragraph) — as the format's projection rule says
 ("the column value is read for older data files using normal projection
 rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
 row, any other value none. **The bound path followed (2026-12-11).** Its
@@ -161,23 +168,56 @@ well; a field only a LATER
 schema has was added after that snapshot and does not concern it. A
 snapshot whose schema dropped a field (a delete keyed on it could not be
 resolved), and a field whose type or requiredness differs between two
-schemas, are still refused before any file opens (module 06b), and
-materializing initial defaults stays open on both paths — a defaulted
-column a file lacks still fails the scan. Pins:
+schemas, are still refused before any file opens (module 06b).
+
+**Materializing initial defaults (2026-12-11).** The unscoped path reads a
+column the table's schema added with an `initial-default` as that default,
+never NULL, from a file written before the column — for boolean, int,
+long, float, double and string defaults, spelled as the writers do — a
+JSON number or a numeric string for the numeric types (an integer spelled
+as a float is not carried). An equality delete
+keyed on the column meets the default in every row of such a file, as it
+meets a stored value; a stored NULL in a file that carries the column reads
+NULL. In a file that carries field IDs, row-group pruning resolves a
+column only through the field that carries the column's field ID, as the
+read does: a file that spells a DROPPED column under the column's name (a
+column dropped and added again under a new ID) lends no statistics to a
+predicate on the column, which prunes by no values the rows do not read,
+while a field under the column's own ID still prunes for it, projected or
+not. A file without field IDs is pruned by name, as before. A required
+column stays the schema-drift error even with a default. A default of any
+other type — the date and time types (date, time, timestamp, timestamptz
+and the nanosecond timestamps), decimal, fixed, binary, uuid, and the
+nested, variant and unknown types — is no default, and so is a value not
+of the field's type: one the column cannot hold, as an int default beyond
+32 bits or a float default beyond single precision, or an integer spelled
+as a float. Such a column a file lacks stays the schema-drift error.
+The bound path still refuses a defaulted addition at admission (spec 14,
+row 8). Pins:
 `cargo test --lib` (`optional_column_added_after_a_file_reads_null`,
 `absent_column_without_proof_stays_an_error`,
 `a_dropped_columns_name_does_not_stand_for_the_new_column`,
 `equality_delete_on_an_absent_optional_column_reads_null`,
 `predicate_on_an_absent_optional_column_keeps_rows`,
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
-`a_name_the_schema_does_not_carry_is_served_by_name`; on the bound path
+`a_name_the_schema_does_not_carry_is_served_by_name`,
+`a_defaulted_column_added_after_a_file_reads_the_default`,
+`an_int_and_a_float_default_read_as_their_own_column_types`,
+`a_constant_column_carries_a_carried_default_and_refuses_any_other`,
+`the_column_map_names_what_a_file_lacking_a_column_reads`,
+`an_initial_default_becomes_the_value_of_the_rows_that_predate_it`), the CI
+fixtures
+[`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
+whose step 10 drops the column and re-adds it under a new ID, and
+[`initial-default-read-check.py`](../../src/test/lakehouse/fixtures/initial-default-read-check.py)
+(Trino writes a version-3 table, the REST API adds the defaulted column, the
+unscoped foreign table reads Trino's rows and counts; the column is then
+dropped and added again under a new ID, over a file that spells the dropped
+column, and predicates on it return Trino's rows); on the bound path
 `bound_reads_admit_a_table_that_added_optional_fields`,
 `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
 the scoped-read fixture's `historical-schema-add-column` case in
-[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py))
-and the CI fixture
-[`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
-whose step 10 drops the column and re-adds it under a new ID.
+[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py).
 
 ## 5. Defaults, nullability, constraints
 

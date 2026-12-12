@@ -4,8 +4,8 @@ use super::{BoundSnapshotPlan, ReadError, S3ReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
 use crate::manifest::{DataContent, DataFile};
 use crate::parquet::{
-    AbsentFields, GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth,
-    SchemaColumn, ScopedFieldMode, ScopedFields,
+    Absence, AbsentFields, CellValue, GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows,
+    ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
@@ -427,38 +427,12 @@ impl PreparedReadPlan {
             Ok((io, key))
         };
 
-        // Schema evolution on the unscoped path (spec 05 §4): a file written
-        // before an optional column was added lacks it, and its rows read
-        // NULL for it. A scoped read carries the same schema when its
-        // admission found the table evolved by adding fields (module 06b):
-        // then `absent` names the IDs a file may lack, and only those read
-        // NULL. A required column, or one with an initial default, is not
-        // NULL where a file lacks it.
+        // Schema evolution on the unscoped path, and on a scoped read whose
+        // admission found absent fields (spec 05 §4): the table's schema,
+        // column by column -- what a file lacking the column reads for it.
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if self.reads_column_schema() {
-            schema_columns = self
-                .schema
-                .fields
-                .iter()
-                .map(|field| {
-                    // what a file that lacks the column reads for it: NULL
-                    // of the reader's type when the schema lets it be NULL
-                    // (optional, no initial default, a type the reader has),
-                    // else nothing — a refusal
-                    let absent = if field.required || field.initial_default.is_some() {
-                        None
-                    } else {
-                        crate::writer::arrow_type(&field.r#type).ok()
-                    };
-                    (
-                        field.name.clone(),
-                        SchemaColumn {
-                            id: field.id,
-                            absent,
-                        },
-                    )
-                })
-                .collect();
+            schema_columns = column_schema_map(&self.schema);
             Some(&schema_columns)
         } else {
             None
@@ -486,6 +460,78 @@ impl PreparedReadPlan {
                 )?)
             }
         }
+    }
+}
+
+/// The table's schema as a read needs it per column (spec 05 §4): the
+/// column's field ID, and what a file that lacks the column reads for it --
+/// nothing for a required column; the schema's initial default when it has
+/// one this reader carries; else NULL of the reader's type when the reader
+/// has the type. Nothing is the schema-drift error ([`logical_field_index`]).
+fn column_schema_map(schema: &Schema) -> BTreeMap<String, SchemaColumn> {
+    schema
+        .fields
+        .iter()
+        .map(|field| {
+            let absent = if field.required {
+                None
+            } else if let Some(default) = &field.initial_default {
+                materialize_default(&field.r#type, default)
+                    .zip(crate::writer::arrow_type(&field.r#type).ok())
+                    .map(|(value, ty)| Absence::Default(ty, value))
+            } else {
+                crate::writer::arrow_type(&field.r#type)
+                    .ok()
+                    .map(Absence::Null)
+            };
+            (
+                field.name.clone(),
+                SchemaColumn {
+                    id: field.id,
+                    absent,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The value an Iceberg `initial-default` names for a field of type `ty`
+/// (spec 05 §4): the value of the rows in files written before the field
+/// was added. The metadata carries a JSON value -- a number or a string
+/// for the numeric types, as the writers spell either. `None` for a type
+/// this reader does not carry a default for (every other type: the date
+/// and time types, decimal, fixed, binary, uuid, and the nested, variant
+/// and unknown types), and for a value that is not of the field's type --
+/// an integer spelled as a float, or one the column's type cannot hold:
+/// such a default is no default, and the column a file lacks stays the
+/// schema-drift error.
+fn materialize_default(
+    ty: &crate::catalog::metadata::IcebergType,
+    json: &serde_json::Value,
+) -> Option<CellValue> {
+    use crate::catalog::metadata::IcebergType as IT;
+    let number = || match json {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    };
+    let integer = || match json {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    };
+    match ty {
+        IT::Boolean => json.as_bool().map(CellValue::Bool),
+        IT::Int => integer()
+            .filter(|v| i32::try_from(*v).is_ok())
+            .map(CellValue::Int64),
+        IT::Long => integer().map(CellValue::Int64),
+        IT::Float => number()
+            .filter(|f| f.is_finite() && (*f as f32).is_finite())
+            .map(CellValue::Float64),
+        IT::Double => number().filter(|f| f.is_finite()).map(CellValue::Float64),
+        IT::String => json.as_str().map(|s| CellValue::Str(s.to_owned())),
+        _ => None,
     }
 }
 
@@ -617,6 +663,150 @@ mod v3_position_tests {
             absent,
         });
         prepared
+    }
+
+    /// Spec 05 §4: an Iceberg `initial-default` becomes the value the rows
+    /// of files written before the field read, for every type the reader
+    /// carries a default for and in either spelling the writers use; a
+    /// type it does not, or a value that is not of the field's type, is
+    /// no default — the column stays the schema-drift error.
+    #[test]
+    fn an_initial_default_becomes_the_value_of_the_rows_that_predate_it() {
+        use crate::catalog::metadata::IcebergType as IT;
+        use serde_json::json;
+        for (ty, spellings, expected) in [
+            (IT::Boolean, vec![json!(true)], CellValue::Bool(true)),
+            (IT::Int, vec![json!(7), json!("7")], CellValue::Int64(7)),
+            (IT::Long, vec![json!(-9), json!("-9")], CellValue::Int64(-9)),
+            (
+                IT::Float,
+                vec![json!(0.5), json!("0.5")],
+                CellValue::Float64(0.5),
+            ),
+            (
+                IT::Double,
+                vec![json!(2.25), json!("2.25")],
+                CellValue::Float64(2.25),
+            ),
+            (IT::Float, vec![json!(3e38)], CellValue::Float64(3e38)),
+            (IT::Double, vec![json!(1e39)], CellValue::Float64(1e39)),
+            (
+                IT::String,
+                vec![json!("none")],
+                CellValue::Str("none".into()),
+            ),
+        ] {
+            for spelling in spellings {
+                assert_eq!(
+                    materialize_default(&ty, &spelling),
+                    Some(expected.clone()),
+                    "{ty:?} as {spelling}"
+                );
+            }
+        }
+        // not carried: every other type, a value of another type, a
+        // non-finite float, a value the column's type cannot hold (an int
+        // default beyond 32 bits, a float default beyond single precision),
+        // an integer spelled as a float
+        for (ty, spelling) in [
+            (IT::Int, json!(7_000_000_000_i64)),
+            (IT::Int, json!("7000000000")),
+            (IT::Float, json!(1e39)),
+            (IT::Int, json!(7.0)),
+            (IT::Long, json!(7.0)),
+            (IT::Int, json!("7.0")),
+            (IT::Date, json!(19700)),
+            (IT::Time, json!(36_000_000)),
+            (IT::Timestamp, json!(1_704_067_200_000_i64)),
+            (IT::Timestamptz, json!(1_704_067_200_000_i64)),
+            (IT::TimestampNanos, json!(1_704_067_200_000_000_000_i64)),
+            (IT::TimestamptzNanos, json!(1_704_067_200_000_000_000_i64)),
+            (
+                IT::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!(1.5),
+            ),
+            (IT::String, json!(7)),
+            (IT::Long, json!("seven")),
+            (IT::Double, json!("NaN")),
+            (IT::Boolean, json!("true")),
+            (IT::Uuid, json!("00000000-0000-0000-0000-000000000000")),
+            (IT::Fixed(16), json!(1)),
+            (IT::Binary, json!(1)),
+            (IT::Variant, json!({})),
+            (IT::Unknown, json!(1)),
+            (IT::Struct(vec![]), json!({})),
+            (
+                IT::List(crate::catalog::metadata::ListType {
+                    element_id: 1,
+                    element_required: true,
+                    element: Box::new(IT::String),
+                }),
+                json!(["a"]),
+            ),
+            (
+                IT::Map(crate::catalog::metadata::MapType {
+                    key_id: 1,
+                    key: Box::new(IT::String),
+                    value_id: 2,
+                    value_required: true,
+                    value: Box::new(IT::String),
+                }),
+                json!({}),
+            ),
+        ] {
+            assert_eq!(
+                materialize_default(&ty, &spelling),
+                None,
+                "{ty:?} as {spelling}"
+            );
+        }
+    }
+
+    /// Spec 05 §4: the column map gives a required column nothing (the
+    /// schema-drift error where a file lacks it, whatever its default), an
+    /// optional column without a default NULL of the reader's type, and a
+    /// column with a carried default that default -- and a column whose
+    /// default this reader does not carry nothing.
+    #[test]
+    fn the_column_map_names_what_a_file_lacking_a_column_reads() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true},
+                {"id": 2, "name": "note", "type": "string", "required": false},
+                {"id": 3, "name": "grade", "type": "long", "required": false,
+                 "initial-default": 7},
+                {"id": 4, "name": "stamp", "type": "timestamp", "required": false,
+                 "initial-default": "2024-01-01T00:00:00"},
+                {"id": 5, "name": "flag", "type": "boolean", "required": true,
+                 "initial-default": true}
+            ]
+        }))
+        .unwrap();
+        let map = column_schema_map(&schema);
+        assert_eq!(map["id"].absent, None);
+        assert_eq!(map["note"].id, 2);
+        assert_eq!(
+            map["note"].absent,
+            Some(Absence::Null(arrow::datatypes::DataType::Utf8))
+        );
+        assert_eq!(
+            map["grade"].absent,
+            Some(Absence::Default(
+                arrow::datatypes::DataType::Int64,
+                CellValue::Int64(7)
+            ))
+        );
+        assert_eq!(
+            map["stamp"].absent, None,
+            "a default this reader does not carry"
+        );
+        assert_eq!(
+            map["flag"].absent, None,
+            "a required column, whatever its default"
+        );
     }
 
     /// Module 06b: the absent fields the admission named survive the export
