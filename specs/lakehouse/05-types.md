@@ -133,25 +133,29 @@ one live file predated a projected column. The unscoped read path (a
 `PreparedReadPlan` without a scope: every attached and staged table, and an
 unbound foreign table) now reads a column a file provably lacks as NULL,
 of the column's own type, when (1) the table's current schema lists the
-column as optional, without an initial default, and of a type the reader
+column as optional, without an initial default (a defaulted one reads that
+default since 2026-12-11 — the next paragraph), and of a type the reader
 carries, and (2) the file's root fields all carry Iceberg field IDs and
 none carries the column's. On such a file a column IS its field ID, as
 the format says ("columns in Iceberg data files are selected by field
 id"): among the fields spelled like a column, the one carrying the
 column's ID is it, so a dropped column's name reused by a
 later column never serves the dropped values as the new column — the new
-column is absent there (NULL, or the schema-drift error naming both IDs
-when the schema does not let a file lack it). Absence of a name proves
+column is absent there (NULL — or, since 2026-12-11, its initial default —
+or the schema-drift error naming both IDs when the schema does not let a
+file lack it). Absence of a name proves
 nothing on its own: a file without field IDs cannot distinguish a column
 added later from one renamed and is read by name as before, a file that
 carries the column's ID under another spelling is a rename this path does
-not resolve (reported with the spelling it found), and a required or
-defaulted column a file lacks stays the schema-drift error. A name the
+not resolve (reported with the spelling it found), and a required column a
+file lacks stays the schema-drift error — as a defaulted one did until
+2026-12-11 (the next paragraph). A name the
 table's current schema does not carry at all — one the remote table
 dropped without relisting — has no entry to hold an ID-bearing file to,
 and the file's field of that name is served as it always was. An equality
 delete keyed on a column a file provably lacks meets NULL in every row of
-the file, as the format's projection rule says
+the file — or the column's initial default, when it has one (the next
+paragraph) — as the format's projection rule says
 ("the column value is read for older data files using normal projection
 rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
 row, any other value none. **The bound path followed (2026-12-11).** Its
@@ -181,12 +185,13 @@ column dropped and added again under a new ID) lends no statistics to a
 predicate on the column, which prunes by no values the rows do not read,
 while a field under the column's own ID still prunes for it, projected or
 not. A file without field IDs is pruned by name, as before. A required
-column stays the schema-drift error even with a default. A
-default of a type this reader does not carry (date,
-time, timestamp, decimal, binary, uuid), or a value not of the field's
-type — one the column cannot hold, as an int default beyond 32 bits or a
-float default beyond single precision — is no default: the column a file
-lacks stays the schema-drift error.
+column stays the schema-drift error even with a default. A default of any
+other type — the date and time types (date, time, timestamp, timestamptz
+and the nanosecond timestamps), decimal, fixed, binary, uuid, and the
+nested, variant and unknown types — is no default, and so is a value not
+of the field's type: one the column cannot hold, as an int default beyond
+32 bits or a float default beyond single precision, or an integer spelled
+as a float. Such a column a file lacks stays the schema-drift error.
 The bound path still refuses a defaulted addition at admission (spec 14,
 row 8). Pins:
 `cargo test --lib` (`optional_column_added_after_a_file_reads_null`,
@@ -197,6 +202,8 @@ row 8). Pins:
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
 `a_name_the_schema_does_not_carry_is_served_by_name`,
 `a_defaulted_column_added_after_a_file_reads_the_default`,
+`an_int_and_a_float_default_read_as_their_own_column_types`,
+`a_constant_column_carries_a_carried_default_and_refuses_any_other`,
 `the_column_map_names_what_a_file_lacking_a_column_reads`,
 `an_initial_default_becomes_the_value_of_the_rows_that_predate_it`), the CI
 fixtures

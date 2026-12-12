@@ -4981,6 +4981,120 @@ mod tests {
         );
     }
 
+    /// Spec 05 §4: an int and a float default read through the constant
+    /// column the builder makes for them — an Int32 and a Float32 column of
+    /// the column's own type (the defaulted read above pins long, boolean,
+    /// double and string).
+    #[test]
+    fn an_int_and_a_float_default_read_as_their_own_column_types() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let defaulted: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "count".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Default(DataType::Int32, CellValue::Int64(-3))),
+                },
+            ),
+            (
+                "rate".to_owned(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(
+                        DataType::Float32,
+                        CellValue::Float64(0.25),
+                    )),
+                },
+            ),
+        ]);
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &["id", "count", "rate"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(-3), "the int default");
+            assert_eq!(rows.value(2), CellValue::Float64(0.25), "the float default");
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+    }
+
+    /// Spec 05 §4: the constant-column builder carries the pairs the column
+    /// map builds — a default as a column of its own type — and refuses a
+    /// pair the map never hands it: an int default beyond 32 bits, a float
+    /// default beyond single precision, a default of a type it does not
+    /// carry. It invents no value and no NULL for those.
+    #[test]
+    fn a_constant_column_carries_a_carried_default_and_refuses_any_other() {
+        use arrow::array::{Float32Array, Int32Array};
+        let int = Absence::Default(DataType::Int32, CellValue::Int64(-3))
+            .column(3)
+            .unwrap();
+        assert_eq!(int.data_type(), &DataType::Int32);
+        assert_eq!(
+            int.as_any().downcast_ref::<Int32Array>().unwrap().value(1),
+            -3
+        );
+        let float = Absence::Default(DataType::Float32, CellValue::Float64(0.25))
+            .column(3)
+            .unwrap();
+        assert_eq!(float.data_type(), &DataType::Float32);
+        assert_eq!(
+            float
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .value(2),
+            0.25
+        );
+        let nulls = Absence::Null(DataType::Date32).column(3).unwrap();
+        assert_eq!(nulls.data_type(), &DataType::Date32);
+        assert!((0..3).all(|row| nulls.is_null(row)));
+        for (absence, ty) in [
+            (
+                Absence::Default(DataType::Int32, CellValue::Int64(7_000_000_000)),
+                "Int32",
+            ),
+            (
+                Absence::Default(DataType::Float32, CellValue::Float64(1e39)),
+                "Float32",
+            ),
+            (
+                Absence::Default(DataType::Date32, CellValue::Int64(0)),
+                "Date32",
+            ),
+        ] {
+            let error = absence.column(3).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("for a column of type {ty}")),
+                "{error}"
+            );
+        }
+    }
+
     /// Spec 05 §4 on the unscoped read path (#224): a file written before an
     /// OPTIONAL column was added lacks it, and its rows read NULL for it —
     /// through the per-row, batch and owned readers alike. A projection of

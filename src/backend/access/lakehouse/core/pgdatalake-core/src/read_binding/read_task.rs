@@ -499,10 +499,12 @@ fn column_schema_map(schema: &Schema) -> BTreeMap<String, SchemaColumn> {
 /// (spec 05 §4): the value of the rows in files written before the field
 /// was added. The metadata carries a JSON value -- a number or a string
 /// for the numeric types, as the writers spell either. `None` for a type
-/// this reader does not carry a default for (date, time, timestamp,
-/// decimal, binary, uuid), and for a value that is not of the field's
-/// type -- a default the column's type cannot hold is no default: such a
-/// column a file lacks stays the schema-drift error.
+/// this reader does not carry a default for (every other type: the date
+/// and time types, decimal, fixed, binary, uuid, and the nested, variant
+/// and unknown types), and for a value that is not of the field's type --
+/// an integer spelled as a float, or one the column's type cannot hold:
+/// such a default is no default, and the column a file lacks stays the
+/// schema-drift error.
 fn materialize_default(
     ty: &crate::catalog::metadata::IcebergType,
     json: &serde_json::Value,
@@ -702,15 +704,23 @@ mod v3_position_tests {
                 );
             }
         }
-        // not carried: temporal and exact types, a value of another type, a
+        // not carried: every other type, a value of another type, a
         // non-finite float, a value the column's type cannot hold (an int
-        // default beyond 32 bits, a float default beyond single precision)
+        // default beyond 32 bits, a float default beyond single precision),
+        // an integer spelled as a float
         for (ty, spelling) in [
             (IT::Int, json!(7_000_000_000_i64)),
             (IT::Int, json!("7000000000")),
             (IT::Float, json!(1e39)),
+            (IT::Int, json!(7.0)),
+            (IT::Long, json!(7.0)),
+            (IT::Int, json!("7.0")),
             (IT::Date, json!(19700)),
-            (IT::Timestamp, json!("2024-01-01T00:00:00")),
+            (IT::Time, json!(36_000_000)),
+            (IT::Timestamp, json!(1_704_067_200_000_i64)),
+            (IT::Timestamptz, json!(1_704_067_200_000_i64)),
+            (IT::TimestampNanos, json!(1_704_067_200_000_000_000_i64)),
+            (IT::TimestamptzNanos, json!(1_704_067_200_000_000_000_i64)),
             (
                 IT::Decimal {
                     precision: 10,
@@ -722,6 +732,30 @@ mod v3_position_tests {
             (IT::Long, json!("seven")),
             (IT::Double, json!("NaN")),
             (IT::Boolean, json!("true")),
+            (IT::Uuid, json!("00000000-0000-0000-0000-000000000000")),
+            (IT::Fixed(16), json!(1)),
+            (IT::Binary, json!(1)),
+            (IT::Variant, json!({})),
+            (IT::Unknown, json!(1)),
+            (IT::Struct(vec![]), json!({})),
+            (
+                IT::List(crate::catalog::metadata::ListType {
+                    element_id: 1,
+                    element_required: true,
+                    element: Box::new(IT::String),
+                }),
+                json!(["a"]),
+            ),
+            (
+                IT::Map(crate::catalog::metadata::MapType {
+                    key_id: 1,
+                    key: Box::new(IT::String),
+                    value_id: 2,
+                    value_required: true,
+                    value: Box::new(IT::String),
+                }),
+                json!({}),
+            ),
         ] {
             assert_eq!(
                 materialize_default(&ty, &spelling),
