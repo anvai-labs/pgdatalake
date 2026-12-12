@@ -1,5 +1,7 @@
 # 01 — Architecture
 
+The [embedded published reader](modules/02d-embedded-published-reader.md) defines the in-process boundary for host adapters. The PostgreSQL FDW and the managed published arm share admitted Iceberg work. PostgreSQL owns execution permissions, SQL residuals, the managed cut and staged overlay.
+
 ## 1. Two kinds of Iceberg tables, one core
 
 ```
@@ -29,10 +31,10 @@
 
 **Decision D1 — single Rust core, two Postgres faces.**
 *(Naming amended 2026-11-19: the core is `pgdatalake-core` and the SQL surface
-(`lakehouse` schema/extension/TableAM) is format-generic, so Delta, Parquet,
-Avro and engine integrations (DataFusion, Polars) can reuse it; Iceberg is the
-first FORMAT value, not the product name. Iceberg-specific behavior below still
-describes the Iceberg format layer — other formats add sibling drivers.)*
+(`lakehouse` schema/extension/TableAM) is format-generic, so future table protocols such as Delta can add sibling drivers. Iceberg is the
+first table protocol. Physical row codecs such as Parquet operate below that
+boundary. Embedded hosts reuse authorized published work through the Rust reader.
+See the [file-reader contract and implementation gates](modules/02f-file-reader-dispatch.md).)*
 
 - **Managed tables** use a **Table Access Method** (`lakehouse` AM, registered like
   `heap` in `pg_am`, handler `lakehouse_tableam_handler()`). This gives native
@@ -43,9 +45,13 @@ describes the Iceberg format layer — other formats add sibling drivers.)*
   `pg_class`. The FDW shares 100% of the core (same catalog client, same scan
   planner, same writer) with the TableAM. `Import Foreign Schema` maps namespaces.
 
-Both faces call the same C-ABI functions; the difference is only lifecycle and
-ownership. This prevents the classic two-implementation drift (see pg_lake/pxf in
-[11-related-work.md](11-related-work.md)).
+Both faces call the same C-ABI functions; the difference is lifecycle,
+ownership, and write architecture (direct-to-Iceberg for FDW vs. heap-staged
+delta coalescing + MVCC managed cut for TableAM). This prevents the classic
+two-implementation drift (see pg_lake/pxf in [11-related-work.md](11-related-work.md)).
+For the current implemented shape comparison, ecosystem best-practice alignment,
+and parity roadmap (`ANALYZE`/sizing, pushdown, `COPY`/`TRUNCATE`, `IMPORT FOREIGN SCHEMA`),
+see [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md).
 
 **Decision D2 — Rust core as a static library, not a loadable "engine".**
 `pgdatalake-core` compiles with `cargo build --release` into `libpgdatalake_core.a`
@@ -70,7 +76,12 @@ exception-safety across `ereport`).
 
 *(Mermaid renders on GitHub; module names are the real ones in the tree —
 Rust under `src/backend/access/lakehouse/core/pgdatalake-core/src/`, C
-under `src/backend/access/lakehouse/`.)*
+under `src/backend/access/lakehouse/`. A current file-by-file source map,
+the end-to-end read paths, snapshot rules and a troubleshooting playbook
+live in [`src/backend/access/lakehouse/README.md`](../../src/backend/access/lakehouse/README.md)
+— that map supersedes this section where the tree has grown since
+2026-11-20, e.g. `managed_count.c`, `managed_credentials.c`,
+`managed_send.c`, `managed_lookup.c` and the `fdw_plan`/`fdw_exec` split.)*
 
 ```mermaid
 flowchart TB

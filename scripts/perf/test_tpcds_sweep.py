@@ -1,0 +1,455 @@
+import types
+import unittest
+from unittest import mock
+
+from tpcds_sweep import (
+    CATALOG_KEYS,
+    CSV_COLUMNS,
+    TARIFF,
+    TIMEOUT_SQLSTATE,
+    Arm,
+    analyze_facts,
+    arm_defect,
+    csv_row,
+    explain_document,
+    explain_plan_arm,
+    failed,
+    foreign_scan_relations,
+    list_attempts,
+    measure,
+    p50,
+    plan_shape,
+    per_execution,
+    request_cost_usd,
+    run_pair_pass,
+    sample_of,
+    sample_plan,
+    sweep_list_row,
+    sweep_plan_row,
+    sweep_rows,
+)
+
+EMPTY = {key: 0 for key in ("head_gets", "whole_gets", "whole_bytes", "range_gets",
+                            "range_bytes", "stream_gets", "stream_bytes")}
+NO_CATALOG = {"catalog_config_gets": 0, "catalog_load_table_gets": 0}
+
+
+class RequestCostTests(unittest.TestCase):
+    def test_prices_gets_and_heads_at_the_read_rate_and_lists_at_their_rate(self):
+        self.assertEqual(TARIFF.get_head_usd_per_1000, 0.0004)
+        self.assertEqual(TARIFF.list_usd_per_1000, 0.005)
+        origin = dict(EMPTY, head_gets=1000, whole_gets=10, range_gets=990, stream_gets=2)
+        # 2,002 GET+HEAD at $0.0004/1,000 = $0.0008008 ...
+        self.assertAlmostEqual(request_cost_usd(origin), 0.0008008)
+        # ... plus 200 LIST at $0.005/1,000 = $0.001 -> $0.0018008
+        self.assertAlmostEqual(request_cost_usd(origin, list_attempts=200), 0.0018008)
+
+    def test_an_empty_ledger_costs_nothing(self):
+        self.assertEqual(request_cost_usd(dict(EMPTY)), 0.0)
+
+
+class SamplePlanTests(unittest.TestCase):
+    def test_a_short_first_execution_earns_a_warmup_and_samples_to_the_maximum(self):
+        self.assertEqual(sample_plan(3.5, 120), (1, 2))
+        self.assertEqual(sample_plan(3.5, 120, samples_max=5), (1, 4))
+
+    def test_a_long_first_execution_keeps_its_single_sample(self):
+        self.assertEqual(sample_plan(300.0, 120), (0, 0))
+
+    def test_the_threshold_itself_counts_as_long(self):
+        self.assertEqual(sample_plan(120.0, 120), (0, 0))
+
+    def test_a_maximum_of_one_sample_never_adds_a_warmup(self):
+        self.assertEqual(sample_plan(1.0, 120, samples_max=1), (0, 0))
+
+
+class SampleRecordTests(unittest.TestCase):
+    """A sample is recorded as a dict and summarized by name (a pair pass once
+    crashed summarizing tuples by name)."""
+
+    def test_a_timed_outcome_is_a_sample_and_a_failure_is_not(self):
+        sample = sample_of((1.23456, 100, "ab" * 32))
+        self.assertEqual(sample, {"wall_s": 1.235, "rows": 100, "digest": "ab" * 32})
+        self.assertFalse(failed((1.0, 100, "ab" * 32)))
+        self.assertTrue(failed(("timeout", "canceling statement due to statement timeout")))
+        self.assertTrue(failed(("error", "relation does not exist")))
+
+    def test_p50_is_the_median_of_recorded_samples(self):
+        rec = {"samples": [{"wall_s": 1.0}, {"wall_s": 5.0}, {"wall_s": 2.0}]}
+        self.assertEqual(p50(rec), 2.0)
+        self.assertIsNone(p50({"samples": []}))
+
+
+class ArmDefectTests(unittest.TestCase):
+    relations = ["catalog_sales", "item", "date_dim"]
+
+    def test_dynamic_requires_at_least_one_table_load_and_configuration(self):
+        catalog = {"catalog_config_gets": 1, "catalog_load_table_gets": 3}
+        self.assertIsNone(arm_defect("dynamic", catalog, self.relations))
+        # unrestricted UNION ALL legs (e.g. TPC-DS q2, q58) do not trigger
+        # get_relation_stats_hook: fewer loads than planned tables is valid as
+        # long as at least one table and configuration were loaded
+        self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 1, "catalog_load_table_gets": 1},
+                                     self.relations))
+
+    def test_dynamic_without_a_table_load_is_not_in_effect(self):
+        catalog = {"catalog_config_gets": 1, "catalog_load_table_gets": 0}
+        defect = arm_defect("dynamic", catalog, self.relations)
+        self.assertIn("0 load-table requests for 3 planned table(s)", defect)
+
+    def test_dynamic_without_a_configuration_request_is_not_in_effect(self):
+        defect = arm_defect("dynamic", {"catalog_config_gets": 0, "catalog_load_table_gets": 3},
+                            self.relations)
+        self.assertIn("0 configuration", defect)
+
+    def test_recorded_makes_no_catalog_request(self):
+        self.assertIsNone(arm_defect("recorded", dict(NO_CATALOG), self.relations))
+        defect = arm_defect("recorded", {"catalog_config_gets": 1, "catalog_load_table_gets": 3},
+                            self.relations)
+        self.assertIn("recorded", defect)
+        defect_list = arm_defect("recorded", dict(NO_CATALOG, catalog_list_gets=1), self.relations)
+        self.assertIn("recorded", defect_list)
+        defect_val = arm_defect("recorded", dict(NO_CATALOG, validate_gets=1), self.relations)
+        self.assertIn("recorded", defect_val)
+
+    def test_nothing_to_check_without_a_source_or_a_foreign_table(self):
+        self.assertIsNone(arm_defect(None, {"catalog_config_gets": 9}, self.relations))
+        self.assertIsNone(arm_defect("recorded", {"catalog_config_gets": 9}, []))
+
+
+class PlanParsingTests(unittest.TestCase):
+    def test_foreign_scan_relations_are_distinct_and_parsed_from_every_node(self):
+        plan = [" Gather  (cost=..)",
+                "   ->  Foreign Scan on store_sales ss  (cost=..)",
+                "         Parallel Aware: true",
+                "   ->  Foreign Scan on item",
+                "   ->  Hash",
+                "         ->  Foreign Scan on store_sales ss2",
+                "         ->  Seq Scan on dates d"]
+        self.assertEqual(foreign_scan_relations(plan), ["item", "store_sales"])
+
+    def test_analyze_facts_walks_the_plan_for_foreign_scans_and_times(self):
+        document = [{"Planning Time": 1.25, "Execution Time": 420.0, "Plan": {
+            "Node Type": "Gather", "Plans": [{
+                "Node Type": "Foreign Scan", "Relation Name": "store_sales",
+                "Plan Rows": 1000, "Actual Rows": 28800992, "Actual Loops": 1,
+                "Actual Total Time": 400.0, "Parallel Aware": True}]}}]
+        facts = analyze_facts(document)
+        self.assertEqual(facts["planning_ms"], 1.25)
+        self.assertEqual(facts["execution_ms"], 420.0)
+        self.assertEqual(facts["foreign_scans"], [{
+            "relation": "store_sales", "plan_rows": 1000, "actual_rows": 28800992,
+            "actual_loops": 1, "actual_total_ms": 400.0, "parallel_aware": True}])
+
+    def test_an_explain_document_arrives_parsed_or_as_text(self):
+        document = [{"Plan": {"Node Type": "Foreign Scan"}}]
+        self.assertEqual(explain_document(document), document)
+        self.assertEqual(explain_document('[{"Plan": {"Node Type": "Foreign Scan"}}]'), document)
+
+    def test_list_attempts_sum_the_list_outcomes_of_the_reader_event(self):
+        event = {"storage": {"scoped_s3": {"operations": {
+            "whole_get": {"http_2xx": 40}, "range_get": {"http_2xx": 900},
+            "list": {"in_flight": 0, "http_2xx": 3, "http_4xx": 1}}}}}
+        self.assertEqual(list_attempts(event), 4)
+
+    def test_list_attempts_are_unknown_without_a_storage_event(self):
+        self.assertIsNone(list_attempts({"origin": {}}))
+        self.assertIsNone(list_attempts(None))
+
+
+class PlanShapeTests(unittest.TestCase):
+    def test_costs_rows_and_the_settings_block_are_stripped(self):
+        plan = [" Gather  (cost=1000.00..2004.75 rows=2 width=8)",
+                "   Workers Planned: 2",
+                "   Workers Launched: 0",
+                "   ->  Parallel Foreign Scan on events  (cost=0.00..4.00 rows=400 width=8)",
+                " Settings: num_workers = 2",
+                "   lakehouse.stats_source = 'recorded'"]
+        self.assertEqual(plan_shape(plan),
+                         " Gather\n   Workers Planned: 2\n   Workers Launched: 0\n"
+                         "   ->  Parallel Foreign Scan on events")
+
+    def test_plans_that_differ_only_in_estimates_share_a_shape(self):
+        a = [" Nested Loop  (cost=1.00 rows=10 width=8)", "   ->  Foreign Scan on item  (cost=0.00 rows=1 width=4)"]
+        b = [" Nested Loop  (cost=9.00 rows=1000 width=8)", "   ->  Foreign Scan on item  (cost=0.00 rows=102000 width=4)"]
+        self.assertEqual(plan_shape(a), plan_shape(b))
+
+
+class ArmSpecTests(unittest.TestCase):
+    def test_the_source_and_the_session_settings_come_apart(self):
+        arm = Arm("recorded|source=recorded|lakehouse.stats_source=recorded|work_mem=64MB")
+        self.assertEqual(arm.name, "recorded")
+        self.assertEqual(arm.source, "recorded")
+        self.assertEqual(arm.set_statements,
+                         ["SET lakehouse.stats_source = 'recorded'", "SET work_mem = '64MB'"])
+
+    def test_an_arm_may_assert_nothing(self):
+        self.assertIsNone(Arm("defaults").source)
+
+    def test_an_unknown_source_is_refused(self):
+        with self.assertRaises(ValueError):
+            Arm("typo|source=static")
+
+
+class SweepRowTests(unittest.TestCase):
+    def test_request_columns_are_per_execution_means_and_the_plan_is_its_own(self):
+        execution = dict(EMPTY, head_gets=0, whole_gets=30, range_gets=9000, range_bytes=900_000_000,
+                         whole_bytes=30_000)
+        rec = {"status": "ok", "samples": [{"wall_s": 1.0}, {"wall_s": 1.2}, {"wall_s": 0.8}],
+               "warmups": 1, "executions": 4, "digest": "d" * 64, "rows": 100, "p50": 1.0,
+               "workers": [2], "relations": ["store_sales"],
+               "plan": {"origin": dict(EMPTY, whole_gets=3, whole_bytes=9000),
+                        "catalog": {"catalog_config_gets": 1, "catalog_load_table_gets": 1}},
+               "execution": {"origin": execution, "server_origin": dict(execution),
+                             "catalog": dict(NO_CATALOG, catalog_config_gets=8,
+                                             catalog_load_table_gets=8),
+                             "beyond_backend": dict(EMPTY)},
+               "analyze": {"planning_ms": 2.0, "execution_ms": 990.0},
+               "request_usd": {"plan": 0.0000012, "execution": 0.003612, "beyond_backend": 0.0}}
+        row = sweep_rows("sf10-smoke10", 72, "SELECT 1", "dynamic", rec)
+        self.assertEqual(tuple(row), CSV_COLUMNS)
+        self.assertEqual(row["requests"], 2257.5)          # (30 + 9000) / 4 executions
+        self.assertEqual(row["range_get"], 2250.0)
+        self.assertEqual(row["exec_catalog_config_gets"], 2.0)
+        self.assertEqual(row["plan_object_gets"], 3)      # the plan's own ledger, not divided
+        self.assertEqual(row["plan_catalog_load_table_gets"], 1)
+        self.assertEqual(row["seconds"], 1.0)
+        self.assertEqual(row["samples"], 3)
+        self.assertAlmostEqual(row["request_usd"], 0.0000012 + 0.003612 / 4)
+
+    def test_a_timeout_keeps_the_requests_it_made_and_says_why(self):
+        rec = {"status": "TIMEOUT: canceling statement due to statement timeout", "samples": [],
+               "warmups": 0, "executions": 1, "workers": [], "relations": ["catalog_sales"],
+               "plan": {"origin": dict(EMPTY), "catalog": dict(NO_CATALOG, catalog_config_gets=1,
+                                                               catalog_load_table_gets=1)},
+               "execution": {"origin": dict(EMPTY, range_gets=5000), "catalog": dict(NO_CATALOG)}}
+        row = sweep_rows("c", 98, "SELECT 1", "recorded", rec)
+        self.assertTrue(row["status"].startswith("TIMEOUT"))
+        self.assertEqual(row["requests"], 5000.0)
+        self.assertIsNone(row["seconds"])
+        self.assertEqual(row["reason"], rec["status"])
+
+    def test_per_execution_divides_and_rounds(self):
+        self.assertEqual(per_execution(9, 4), 2.25)
+        self.assertIsNone(per_execution(None, 1))
+
+
+class PassRowTests(unittest.TestCase):
+    def test_a_row_is_in_the_declared_column_order_and_refuses_unknown_columns(self):
+        row = csv_row(q=7, arm="dynamic", list_gets=3)
+        self.assertEqual(tuple(row), CSV_COLUMNS)
+        self.assertEqual((row["q"], row["arm"], row["list_gets"], row["seconds"]), (7, "dynamic", 3, None))
+        with self.assertRaises(KeyError):
+            csv_row(secnods=1.0)
+
+    def test_the_list_pass_row_says_unknown_when_the_query_did_not_finish(self):
+        timed_out = sweep_list_row("c", 98, "SELECT 1", "dynamic",
+                                   {"status": "TIMEOUT: ...", "list": None})
+        self.assertEqual(timed_out["list_gets"], None)
+        self.assertIn("unknown", timed_out["reason"])
+        self.assertIn("TIMEOUT", timed_out["status"])
+        done = sweep_list_row("c", 1, "SELECT 1", "dynamic", {"status": "ok", "list": 0})
+        self.assertEqual((done["list_gets"], done["reason"], done["status"]), (0, "", "ok"))
+
+    def test_the_plan_pass_row_reports_what_one_explain_cost(self):
+        rec = {"catalog": {"catalog_config_gets": 1, "catalog_load_table_gets": 2},
+               "origin": dict(EMPTY, whole_gets=5, range_gets=2), "request_usd": 2.8e-06,
+               "arm_defect": None}
+        row = sweep_plan_row("c", 3, "SELECT 1", "cold", rec)
+        self.assertEqual((row["arm"], row["status"], row["plan_object_gets"],
+                          row["plan_catalog_load_table_gets"], row["request_usd"]),
+                         ("cold", "ok", 7, 2, 2.8e-06))
+        self.assertIsNone(row["seconds"])
+        invalid = sweep_plan_row("c", 3, "SELECT 1", "warm", dict(rec, arm_defect="dynamic: 0 loads"))
+        self.assertEqual((invalid["status"], invalid["reason"]), ("INVALID", "dynamic: 0 loads"))
+        failed = sweep_plan_row("c", 3, "SELECT 1", "cold", {"error": "boom"})
+        self.assertEqual((failed["status"], failed["reason"]), ("INVALID", "boom"))
+
+
+class _FakeTimeout(Exception):
+    pgcode = TIMEOUT_SQLSTATE
+
+
+class _FakeArm:
+    """In-memory stand-in for Arm: records statements, timeouts, resets, and
+    returns controlled plans, ledgers, and query rows."""
+
+    def __init__(self, name, source, plan_catalog=None, plan_origin=None, rows=None,
+                 timeout_first=False, fail_on_executions=None, reported_source=None,
+                 raise_on_explain=None, log=None):
+        self.name = name
+        self.source = source
+        self.reported_source = source if reported_source is None else reported_source
+        self.plan_catalog = plan_catalog if plan_catalog is not None else (
+            {"catalog_config_gets": 1, "catalog_load_table_gets": 1} if source == "dynamic" else {})
+        self.plan_origin = plan_origin if plan_origin is not None else (
+            {"whole_gets": 3} if source == "dynamic" else {})
+        self.rows = [(1,)] if rows is None else rows
+        self.timeout_first = timeout_first
+        self.fail_on_executions = set(fail_on_executions or ())
+        self.raise_on_explain = raise_on_explain
+        self.log = log if log is not None else []
+        self.timeouts = []
+        self.query_executions = 0
+        self._origin = dict(EMPTY)
+        self._catalog = {k: 0 for k in CATALOG_KEYS}
+        self._last = None
+        self.cur = self
+
+    def timeout(self, seconds):
+        self.timeouts.append(seconds)
+
+    def reset(self):
+        self._origin = dict(EMPTY)
+        self._catalog = {k: 0 for k in CATALOG_KEYS}
+
+    def ledgers(self):
+        return dict(self._origin), dict(self._origin), dict(self._catalog)
+
+    def loadavg(self):
+        return "0.10"
+
+    def execute(self, sql, params=None):
+        if sql.startswith("EXPLAIN (COSTS ON"):
+            self.log.append((self.name, "explain", sql))
+            if self.raise_on_explain is not None:
+                raise self.raise_on_explain
+            for k, v in self.plan_origin.items():
+                self._origin[k] += v
+            for k, v in self.plan_catalog.items():
+                self._catalog[k] += v
+            self._last = [("Foreign Scan on store_sales  (cost=0.00..1.00 rows=10 width=4)",)]
+        elif sql == "SELECT current_setting('lakehouse.stats_source')":
+            self._last = [(self.reported_source,)]
+        elif sql.startswith("EXPLAIN (ANALYZE"):
+            self._last = [([{"Planning Time": 1.0, "Execution Time": 2.0,
+                             "Plan": {"Node Type": "Foreign Scan", "Relation Name": "store_sales",
+                                      "Plan Rows": 10, "Actual Rows": 10, "Actual Loops": 1,
+                                      "Actual Total Time": 1.5, "Parallel Aware": False}}],)]
+        else:
+            self.log.append((self.name, "exec", sql))
+            self.query_executions += 1
+            self._origin["range_gets"] += 2
+            if (self.timeout_first and self.query_executions == 1) or self.query_executions in self.fail_on_executions:
+                raise _FakeTimeout("canceling statement due to statement timeout")
+            self._last = list(self.rows)
+
+    def fetchall(self):
+        return self._last
+
+    def fetchone(self):
+        return self._last[0]
+
+
+def _opts(**overrides):
+    defaults = dict(cap=300, retry_cap=900, adaptive_under=120.0, samples_max=3)
+    defaults.update(overrides)
+    return types.SimpleNamespace(**defaults)
+
+
+class MeasureAndPairTests(unittest.TestCase):
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_measure_resets_before_explain_so_prior_requests_do_not_pollute_plan(self):
+        arm = _FakeArm("recorded", "recorded")
+        # Stale activity left in the ledgers from before measure() started.
+        arm._origin["whole_gets"] = 77
+        arm._catalog["catalog_config_gets"] = 5
+        arm._catalog["catalog_load_table_gets"] = 5
+        rec = measure(arm, "SELECT 1", _opts())
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["plan"]["origin"]["whole_gets"], 0)
+        self.assertEqual(rec["plan"]["catalog"]["catalog_load_table_gets"], 0)
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_measure_rejects_an_arm_whose_plan_disproves_its_source(self):
+        bad_dynamic = _FakeArm("dynamic", "dynamic", plan_catalog={})
+        rec = measure(bad_dynamic, "SELECT 1", _opts())
+        self.assertTrue(rec["status"].startswith("ARM_INVALID:"), rec["status"])
+        self.assertEqual(bad_dynamic.query_executions, 0)
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_retried_query_keeps_its_single_sample_and_never_runs_more_under_retry_cap(self):
+        arm = _FakeArm("recorded", "recorded", timeout_first=True)
+        # Even when the paired arm decided (1, 2), a retried arm takes no extra samples.
+        rec = measure(arm, "SELECT 1", _opts(cap=10, retry_cap=30), samples_for=(1, 2))
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["retried_at"], 30)
+        self.assertEqual(len(rec["samples"]), 1)
+        self.assertEqual(rec["warmups"], 0)
+        self.assertEqual(arm.query_executions, 2)       # 1 timed-out + 1 retried, no further samples
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_pair_pass_interleaves_arms_and_alternates_which_goes_first(self):
+        log = []
+        dyn = _FakeArm("dynamic", "dynamic", log=log)
+        rec_arm = _FakeArm("recorded", "recorded", log=log)
+        records = {}
+        mismatches, invalid, driver_errors = run_pair_pass(
+            [dyn, rec_arm], [(1, "SELECT 1"), (2, "SELECT 2"), (3, "SELECT 3")],
+            _opts(samples_max=1), records)
+        self.assertEqual((mismatches, invalid, driver_errors), ([], 0, 0))
+        self.assertEqual([records[q]["first"] for q in (1, 2, 3)],
+                         ["dynamic", "recorded", "dynamic"])
+        explains = [(name, sql) for name, kind, sql in log if kind == "explain"]
+        self.assertEqual(explains, [
+            ("dynamic", "EXPLAIN (COSTS ON, SETTINGS ON) SELECT 1"),
+            ("recorded", "EXPLAIN (COSTS ON, SETTINGS ON) SELECT 1"),
+            ("recorded", "EXPLAIN (COSTS ON, SETTINGS ON) SELECT 2"),
+            ("dynamic", "EXPLAIN (COSTS ON, SETTINGS ON) SELECT 2"),
+            ("dynamic", "EXPLAIN (COSTS ON, SETTINGS ON) SELECT 3"),
+            ("recorded", "EXPLAIN (COSTS ON, SETTINGS ON) SELECT 3"),
+        ])
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_pair_pass_flags_digest_mismatch_and_invalid_arm(self):
+        dyn = _FakeArm("dynamic", "dynamic", rows=[(1,)])
+        rec_arm = _FakeArm("recorded", "recorded", rows=[(2,)])
+        records = {}
+        mismatches, invalid, driver_errors = run_pair_pass(
+            [dyn, rec_arm], [(7, "SELECT 7")], _opts(samples_max=1), records)
+        self.assertEqual(mismatches, [7])
+        self.assertEqual(records[7]["pair"], "DIGEST_MISMATCH")
+        self.assertEqual((invalid, driver_errors), (0, 0))
+
+        bad = _FakeArm("dynamic", "dynamic", plan_catalog={})
+        ok = _FakeArm("recorded", "recorded")
+        records2 = {}
+        mismatches2, invalid2, _ = run_pair_pass([bad, ok], [(8, "SELECT 8")], _opts(samples_max=1), records2)
+        self.assertEqual((mismatches2, invalid2), ([], 1))
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_failed_warmup_and_failed_later_sample_are_counted_in_executions(self):
+        # Warm-up fails on execution #2; two further samples succeed (#3, #4).
+        # Ledger covers all 4 attempts -> executions must be 4, not 3.
+        arm = _FakeArm("dynamic", "dynamic", fail_on_executions={2})
+        rec = measure(arm, "SELECT 1", _opts(samples_max=3))
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual((len(rec["samples"]), rec["warmups"], rec["executions"]), (3, 0, 4))
+        self.assertEqual(rec["execution"]["origin"]["range_gets"], 8)
+        row = sweep_rows("c", 1, "SELECT 1", "dynamic", rec)
+        self.assertEqual(row["range_get"], 2.0)
+
+        # Later sample fails on execution #3 (after sample #1 + warm-up #2).
+        arm2 = _FakeArm("dynamic", "dynamic", fail_on_executions={3})
+        rec2 = measure(arm2, "SELECT 1", _opts(samples_max=3))
+        self.assertTrue(rec2["status"].startswith("RUN_FAIL:"))
+        self.assertEqual((len(rec2["samples"]), rec2["warmups"], rec2["executions"]), (1, 1, 3))
+        self.assertEqual(rec2["execution"]["origin"]["range_gets"], 6)
+
+    def test_explain_plan_arm_checks_catalog_proof_and_session_stats_source(self):
+        good = _FakeArm("cold", "dynamic")
+        ok = explain_plan_arm(good, "SELECT 1", 900)
+        self.assertEqual((ok["status"], ok["source"], ok["arm_defect"]), ("ok", "dynamic", None))
+
+        wrong_setting = _FakeArm("cold", "dynamic", reported_source="recorded")
+        bad_setting = explain_plan_arm(wrong_setting, "SELECT 1", 900)
+        self.assertTrue(bad_setting["status"].startswith("ARM_INVALID:"))
+        self.assertIn("session is on recorded", bad_setting["arm_defect"])
+
+        wrong_catalog = _FakeArm("cold", "dynamic", plan_catalog={})
+        bad_catalog = explain_plan_arm(wrong_catalog, "SELECT 1", 900)
+        self.assertTrue(bad_catalog["status"].startswith("ARM_INVALID:"))
+
+
+if __name__ == "__main__":
+    unittest.main()

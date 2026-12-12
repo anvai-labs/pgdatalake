@@ -13,7 +13,7 @@ CREATE TABLE lakehouse.lakehouse_delta_segments (
     staged_at              timestamptz NOT NULL DEFAULT now(),
     published              boolean NOT NULL DEFAULT false,
     published_snapshot_id  bigint
-);
+) USING heap;
 CREATE INDEX lakehouse_delta_unpublished_idx
     ON lakehouse.lakehouse_delta_segments (relid, staged_at)
     WHERE NOT published;

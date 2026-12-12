@@ -1,14 +1,10 @@
-//! Immutable-path block cache (spec 15 §6.2, slice P0). Iceberg data,
-//! manifest and metadata objects are immutable — a rewritten table
-//! produces NEW paths — so a cached byte range for path P is correct for
-//! P forever. THERE IS NO INVALIDATION PATH by construction: capacity
-//! eviction only (LRU). The namespace must include the warehouse (a
-//! path is only unique within its warehouse — caller responsibility,
-//! see `BlockCache::scoped_key`).
+//! Bounded byte cache for immutable Iceberg objects (spec 15 §6.2).
+//! Network entries belong to one open storage handle and its clones. A
+//! new handle establishes access with the provider. Eviction is capacity-based.
 
-use crate::storage::{StorageError, StorageIo};
+use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One cached entry: bytes + position in the LRU order.
 struct Entry {
@@ -16,22 +12,56 @@ struct Entry {
     tick: u64,
 }
 
-/// Thread-safe byte-capable LRU of byte ranges. Keys are
-/// `(scoped_key, offset, len)` where `scoped_key` embeds the warehouse
-/// (see below). Eviction is capacity-only: inserting past `max_bytes`
-/// evicts least-recently-used entries until the new entry fits (a
-/// single entry larger than the cap is NOT cached).
+/// Thread-safe LRU for object bytes and ranges. Keys include the storage
+/// scope, caller namespace, object key and range. Oversized and empty
+/// entries pass through uncached.
 pub struct BlockCache {
     inner: Mutex<CacheInner>,
     max_bytes: u64,
 }
 
+/// Runtime pass-through switch (spec 15 §6.3a measurement gate). Both
+/// whole-object and ranged reads bypass the map, fills and counters when
+/// disabled. The Parquet reader's per-open read window is independent.
+/// Disabling the cache leaves existing immutable entries intact.
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Runtime gate set by the `lakehouse.cache_enabled` GUC assign hook.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Wipe all entries and counters (diagnostics: measurement isolation for
+/// cold-warm A/B in one backend). Safe by §6.2 — a cleared entry is a
+/// miss, never a wrong answer.
+pub fn clear() {
+    let mut inner = global().inner.lock().unwrap();
+    inner.map.clear();
+    inner.used = 0;
+    inner.hits = 0;
+    inner.misses = 0;
+    inner.fetched = 0;
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct CacheKey {
+    storage: Arc<str>,
+    scope: String,
+    key: String,
+    range: Option<(u64, u64)>,
+}
+
 struct CacheInner {
-    map: HashMap<String, Entry>,
+    map: HashMap<CacheKey, Entry>,
     used: u64,
     tick: u64,
     hits: u64,
     misses: u64,
+    fetched: u64,
 }
 
 impl BlockCache {
@@ -46,15 +76,19 @@ impl BlockCache {
                 tick: 0,
                 hits: 0,
                 misses: 0,
+                fetched: 0,
             }),
             max_bytes,
         }
     }
 
-    /// Namespaced key: paths are only unique within a warehouse, so the
-    /// scope string (warehouse/endpoint identity) must prefix the path.
-    fn scoped_key(scope: &str, key: &str, offset: u64, len: u64) -> String {
-        format!("{scope}\u{1}{key}\u{1}{offset}\u{1}{len}")
+    fn scoped_key(io: &StorageIo, scope: &str, key: &str, range: Option<(u64, u64)>) -> CacheKey {
+        CacheKey {
+            storage: io.scope_id.clone(),
+            scope: scope.to_owned(),
+            key: key.to_owned(),
+            range,
+        }
     }
 
     /// Ranged GET through the cache: hit = bytes served without I/O,
@@ -69,24 +103,60 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        let sk = Self::scoped_key(scope, key, offset, len);
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.tick += 1;
-            let tick = inner.tick;
-            let hit = inner.map.get_mut(&sk).map(|e| {
-                e.tick = tick;
-                e.bytes.clone()
-            });
-            if let Some(bytes) = hit {
-                inner.hits += 1;
-                return Ok(bytes);
-            }
-            inner.misses += 1;
+        if !enabled() {
+            return io.get_range(key, offset, len);
+        }
+        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok(bytes);
         }
         let bytes = io.get_range(key, offset, len)?;
-        self.fill(sk, bytes.clone());
-        Ok(bytes)
+        Ok(self.fill_read(sk, bytes))
+    }
+
+    pub(crate) async fn get_range_async(
+        &self,
+        io: &StorageIo,
+        scope: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        if !enabled() {
+            return io.get_range_async(key, offset, len).await;
+        }
+        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok(bytes);
+        }
+        let bytes = io.get_range_async(key, offset, len).await?;
+        Ok(self.fill_read(sk, bytes))
+    }
+
+    /// `get_range_async` for a reader that also takes what the store said
+    /// about the whole object (spec 23 §5). A hit made no request, so it
+    /// carries no metadata: this handle's own earlier miss fetched the entry
+    /// and saw that response.
+    pub(crate) async fn get_range_with_meta_async(
+        &self,
+        io: &StorageIo,
+        scope: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Vec<u8>, Option<ObjectMetadata>), StorageError> {
+        if !enabled() {
+            return io
+                .get_range_with_meta_async(key, offset, len)
+                .await
+                .map(|(bytes, meta)| (bytes, Some(meta)));
+        }
+        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok((bytes, None));
+        }
+        let (bytes, meta) = io.get_range_with_meta_async(key, offset, len).await?;
+        Ok((self.fill_read(sk, bytes), Some(meta)))
     }
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —
@@ -97,39 +167,69 @@ impl BlockCache {
         scope: &str,
         key: &str,
     ) -> Result<Vec<u8>, StorageError> {
-        // whole-object entries key on (scope, key, 0, 0) — ranges never
-        // collide with them because their keys carry a real offset
-        let sk = Self::scoped_key(scope, key, 0, 0);
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.tick += 1;
-            let tick = inner.tick;
-            let hit = inner.map.get_mut(&sk).map(|e| {
-                e.tick = tick;
-                e.bytes.clone()
-            });
-            if let Some(bytes) = hit {
-                inner.hits += 1;
-                return Ok(bytes);
-            }
-            inner.misses += 1;
+        if !enabled() {
+            return io.get_bytes(key);
+        }
+        let sk = Self::scoped_key(io, scope, key, None);
+        if let Some(bytes) = self.lookup(&sk) {
+            return Ok(bytes);
         }
         let bytes = io.get_bytes(key)?;
-        self.fill(sk, bytes.clone());
-        Ok(bytes)
+        Ok(self.fill_read(sk, bytes))
     }
 
-    /// Cache-fill with capacity-only LRU eviction (immutable-path law:
-    /// this is the ONLY way entries leave the cache). Oversized entries
-    /// pass through uncached.
-    fn fill(&self, sk: String, bytes: Vec<u8>) {
+    /// The whole object `key` as this handle read it, when it did: what it
+    /// fetched itself, or kept after the provider validated it (spec 23
+    /// §6). A hit made no request. For a reader that fetches on a miss by
+    /// other means (`keep_bytes` follows); the cache must be enabled.
+    pub(crate) fn held_bytes(&self, io: &StorageIo, key: &str) -> Option<Vec<u8>> {
+        self.lookup(&Self::scoped_key(io, "", key, None))
+    }
+
+    /// Keep whole-object bytes a handle just obtained: `fetched` from the
+    /// provider, or served from the metadata store after its validation.
+    /// The cache must be enabled.
+    pub(crate) fn keep_bytes(&self, io: &StorageIo, key: &str, bytes: &[u8], fetched: bool) {
+        if fetched {
+            self.inner.lock().unwrap().fetched += bytes.len() as u64;
+        }
+        self.fill(Self::scoped_key(io, "", key, None), bytes);
+    }
+
+    fn lookup(&self, key: &CacheKey) -> Option<Vec<u8>> {
         let mut inner = self.inner.lock().unwrap();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let hit = inner.map.get_mut(key).map(|entry| {
+            entry.tick = tick;
+            entry.bytes.clone()
+        });
+        if hit.is_some() {
+            inner.hits += 1;
+        } else {
+            inner.misses += 1;
+        }
+        hit
+    }
+
+    fn fill_read(&self, key: CacheKey, bytes: Vec<u8>) -> Vec<u8> {
+        self.inner.lock().unwrap().fetched += bytes.len() as u64;
+        self.fill(key, &bytes);
+        bytes
+    }
+
+    /// Fill an absent entry, evicting by capacity.
+    fn fill(&self, sk: CacheKey, bytes: &[u8]) {
         let cost = bytes.len() as u64;
-        let max = self.max_bytes;
-        if cost > max {
+        if cost == 0 || cost > self.max_bytes {
             return;
         }
-        while inner.used + cost > max {
+        let mut inner = self.inner.lock().unwrap();
+        // Another miss can fill this key while the store request is in flight.
+        if inner.map.contains_key(&sk) {
+            return;
+        }
+        while cost > self.max_bytes - inner.used {
             let victim = inner
                 .map
                 .iter()
@@ -138,14 +238,19 @@ impl BlockCache {
             let Some(victim) = victim else {
                 break;
             };
-            if let Some(e) = inner.map.remove(&victim) {
-                let after = inner.used.saturating_sub(e.bytes.len() as u64);
-                inner.used = after;
+            if let Some(entry) = inner.map.remove(&victim) {
+                inner.used -= entry.bytes.len() as u64;
             }
         }
         inner.tick += 1;
         let tick = inner.tick;
-        inner.map.insert(sk, Entry { bytes, tick });
+        inner.map.insert(
+            sk,
+            Entry {
+                bytes: bytes.to_vec(),
+                tick,
+            },
+        );
         inner.used += cost;
     }
 
@@ -153,6 +258,30 @@ impl BlockCache {
     pub fn counters(&self) -> (u64, u64) {
         let inner = self.inner.lock().unwrap();
         (inner.hits, inner.misses)
+    }
+
+    /// Cumulative BYTES fetched from real I/O (miss fills). The P0b
+    /// laziness metric: a ranged parquet reader must fetch strictly less
+    /// than the whole file for partial scans, and cache hits must add
+    /// nothing. Test/diagnostics only.
+    /// Full diagnostic snapshot (spec 15 §6.3a measurement gate): hit and
+    /// miss counts, cumulative miss-fill bytes, live entry count, used
+    /// bytes. Diagnostics only — never a policy input and never a store
+    /// (§6.3a: the block cache IS the reader's stats surface).
+    pub fn stats(&self) -> (u64, u64, u64, usize, u64) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.hits,
+            inner.misses,
+            inner.fetched,
+            inner.map.len(),
+            inner.used,
+        )
+    }
+
+    pub fn fetched_bytes(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner.fetched
     }
 }
 
@@ -178,7 +307,20 @@ pub fn global() -> &'static BlockCache {
 /// manifest / manifest-list paths are immutable per snapshot — no
 /// invalidation path exists. Byte-identity with `io.get_bytes`.
 pub fn cached_get_bytes(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    global().get_bytes(io, &io.scope_id, key)
+    global().get_bytes(io, "", key)
+}
+
+/// Ranged GET through the global cache — the ranged counterpart of
+/// `cached_get_bytes` (spec 15 §6.2/§6.3a: parquet footers, column
+/// chunks, page indexes and bloom filters are byte ranges of immutable
+/// files, so the same no-invalidation law covers them).
+pub fn cached_get_range(
+    io: &StorageIo,
+    key: &str,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, StorageError> {
+    global().get_range(io, "", key, offset, len)
 }
 
 #[cfg(test)]
@@ -248,6 +390,112 @@ mod tests {
         assert!(matches!(err, Err(StorageError::NotFound(_))));
     }
 
+    #[test]
+    fn reopened_remote_cache_requires_storage_authorization() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let location = crate::storage::Location::S3 {
+            bucket: "fixture".into(),
+            key: "table".into(),
+        };
+        let options = crate::storage::S3Options {
+            endpoint: Some(format!("http://{addr}")),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some("test".into()),
+            path_style: true,
+        };
+        let responder = std::thread::spawn(move || {
+            for is_range in [false, true] {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .unwrap()
+                    .expect("cold reads must consult the store");
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert!(request.url().ends_with("/table/manifest.avro"));
+                let range = request.headers().iter().find(|h| h.field.equiv("Range"));
+                assert_eq!(
+                    range.map(|h| h.value.as_str()),
+                    is_range.then_some("bytes=0-2")
+                );
+                let mut response = if is_range {
+                    tiny_http::Response::from_string("row").with_status_code(206)
+                } else {
+                    tiny_http::Response::from_string("rows")
+                };
+                for (name, value) in [
+                    ("ETag", "\"fixture\""),
+                    ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
+                ] {
+                    response.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
+                }
+                if is_range {
+                    response.add_header(
+                        tiny_http::Header::from_bytes("Content-Range", "bytes 0-2/4").unwrap(),
+                    );
+                }
+                request.respond(response).unwrap();
+            }
+            for is_range in [false, true] {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .unwrap()
+                    .expect("fresh handles must consult the store");
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert!(request.url().ends_with("/table/manifest.avro"));
+                assert_eq!(
+                    request.headers().iter().any(|h| h.field.equiv("Range")),
+                    is_range
+                );
+                request.respond(tiny_http::Response::empty(403)).unwrap();
+            }
+        });
+        let cache = BlockCache::new(1024);
+        let authorized = StorageIo::open(&location, Some(&options)).unwrap();
+        let key = "table/manifest.avro";
+        assert_eq!(cache.get_bytes(&authorized, "", key).unwrap(), b"rows");
+        assert_eq!(cache.get_range(&authorized, "", key, 0, 3).unwrap(), b"row");
+
+        let same_handle = authorized.clone();
+        assert_eq!(cache.get_bytes(&same_handle, "", key).unwrap(), b"rows");
+        assert_eq!(
+            cache.get_range(&same_handle, "", key, 0, 3).unwrap(),
+            b"row"
+        );
+
+        // The provider revoked access without changing the configured credentials.
+        let reopened = StorageIo::open(&location, Some(&options)).unwrap();
+        assert!(matches!(
+            cache.get_bytes(&reopened, "", key),
+            Err(StorageError::ReadDenied(_))
+        ));
+        assert!(matches!(
+            cache.get_range(&reopened, "", key, 0, 3),
+            Err(StorageError::ReadDenied(_))
+        ));
+        responder.join().unwrap();
+        assert_eq!(cache.counters(), (2, 4));
+        assert_eq!(cache.fetched_bytes(), 7);
+    }
+
+    #[test]
+    fn duplicate_fill_preserves_capacity_accounting() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(8);
+        let first = BlockCache::scoped_key(&io, "", "first", None);
+        let second = BlockCache::scoped_key(&io, "", "second", None);
+
+        // Two misses can finish reading the same key before either fill.
+        cache.fill(first.clone(), b"rows");
+        cache.fill(first.clone(), b"rows");
+        cache.fill(second, b"more");
+
+        let state = cache.inner.lock().unwrap();
+        assert_eq!(state.used, 8);
+        assert_eq!(state.map.len(), 2);
+        assert!(state.map.contains_key(&first));
+    }
+
     /// Capacity law: inserting past the cap evicts LRU entries; the cap
     /// itself is respected; oversized entries are not cached (they pass
     /// through). Order: A, B cached; C evicts A (LRU); re-touch B keeps
@@ -295,5 +543,30 @@ mod tests {
         let got2 = cache.get_bytes(&io, "wh", "data/blob.bin").unwrap();
         assert_eq!(got2, truth, "hit after object deletion");
         assert_eq!(cache.counters(), (1, 1));
+    }
+
+    /// P0b laziness metric: `fetched_bytes` counts ONLY real I/O bytes —
+    /// every miss adds its payload size, every hit adds nothing, and the
+    /// total is exact across mixed range/whole-object traffic.
+    #[test]
+    fn fetched_bytes_counts_real_io_only() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(1 << 20);
+        assert_eq!(cache.fetched_bytes(), 0);
+        // miss: 1000-byte object -> +1000
+        cache.get_bytes(&io, "wh", "data/blob.bin").unwrap();
+        assert_eq!(cache.fetched_bytes(), 1000);
+        // hit: no new I/O
+        cache.get_bytes(&io, "wh", "data/blob.bin").unwrap();
+        assert_eq!(cache.fetched_bytes(), 1000);
+        // ranged miss: +16; ranged repeat: hit, +0
+        cache
+            .get_range(&io, "wh", "data/blob.bin", 500, 16)
+            .unwrap();
+        assert_eq!(cache.fetched_bytes(), 1016);
+        cache
+            .get_range(&io, "wh", "data/blob.bin", 500, 16)
+            .unwrap();
+        assert_eq!(cache.fetched_bytes(), 1016);
     }
 }

@@ -1,0 +1,147 @@
+{
+  "evidence_class": "local runtime and synthetic object-store fixture",
+  "host": "x86_64 WSL2 Linux 6.18.33.2, Python 3.12.2, PyArrow 20.0.0, avro-python3 1.10.2",
+  "date_utc": "2026-12-04",
+  "benchmark": "src/test/lakehouse/fixtures/file-open-benchmark.py",
+  "reproduce": "python3 src/test/lakehouse/fixtures/file-open-benchmark.py --bindir <pg-bin> --module <matching-module.so> --engine-revision <module-source-revision>",
+  "build_order": [
+    "stock",
+    "fork"
+  ],
+  "results": {
+    "stock": {
+      "workload": "40-file FDW scan, local signed HTTP fixture, PostgreSQL EXPLAIN ANALYZE execution time",
+      "engine_source_revision": "2afb543f047a545e235e12ea93d5a4c53c8ce40e",
+      "postgres_version": "19.0",
+      "postgres_sha256": "5ade48ad63105fbdf50fd064b76415cf2f7c832426557683990981d99cf7e901",
+      "module": "anvai_lake_fdw.so",
+      "module_sha256": "9d6203a01a07bfa26eef43f0a0b7f9af460350759eae168915753464497143a4",
+      "benchmark_sha256": "1911ebb29130115db784e617d3169c9d7f00d9679b7021af2998a71632e9bc81",
+      "vector_sha256": "6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac",
+      "materializer_sha256": "7a6e8816c8ae1c9f9381b1e00ac9dfb74837dc0cffd723ac4362eaeaaf4ff236",
+      "table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c",
+      "snapshot_id": "9007199254740993",
+      "visible_rows": 44,
+      "limit_one_files": 1,
+      "catalog_loads_for_two_scan_loops": 1,
+      "data_path_delay_ms": 8,
+      "file_open_server_limit": 4,
+      "cache_enabled": false,
+      "samples": [
+        {
+          "width": 1,
+          "execution_ms": 1437.153,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 1
+        },
+        {
+          "width": 4,
+          "execution_ms": 702.745,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 4
+        },
+        {
+          "width": 4,
+          "execution_ms": 707.014,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 4
+        },
+        {
+          "width": 1,
+          "execution_ms": 1432.217,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 1
+        },
+        {
+          "width": 1,
+          "execution_ms": 1436.01,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 1
+        },
+        {
+          "width": 4,
+          "execution_ms": 704.076,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 4
+        }
+      ],
+      "median_ms": {
+        "1": 1436.01,
+        "4": 704.076
+      }
+    },
+    "fork": {
+      "workload": "40-file FDW scan, local signed HTTP fixture, PostgreSQL EXPLAIN ANALYZE execution time",
+      "engine_source_revision": "2afb543f047a545e235e12ea93d5a4c53c8ce40e",
+      "postgres_version": "20devel",
+      "postgres_sha256": "cdc3c8383354cbe13fd97506b86df559bfedaeab843ade5979ce4ff809aca33b",
+      "module": "lakehouse.so",
+      "module_sha256": "b0a48660bd792261eb66e60a8238ea8d90370f49ba578619cbfdefb0eb115cc2",
+      "benchmark_sha256": "1911ebb29130115db784e617d3169c9d7f00d9679b7021af2998a71632e9bc81",
+      "vector_sha256": "6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac",
+      "materializer_sha256": "7a6e8816c8ae1c9f9381b1e00ac9dfb74837dc0cffd723ac4362eaeaaf4ff236",
+      "table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c",
+      "snapshot_id": "9007199254740993",
+      "visible_rows": 44,
+      "limit_one_files": 1,
+      "catalog_loads_for_two_scan_loops": 1,
+      "data_path_delay_ms": 8,
+      "file_open_server_limit": 4,
+      "cache_enabled": false,
+      "samples": [
+        {
+          "width": 1,
+          "execution_ms": 1439.249,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 1
+        },
+        {
+          "width": 4,
+          "execution_ms": 704.472,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 4
+        },
+        {
+          "width": 4,
+          "execution_ms": 703.348,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 4
+        },
+        {
+          "width": 1,
+          "execution_ms": 1445.655,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 1
+        },
+        {
+          "width": 1,
+          "execution_ms": 1440.119,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 1
+        },
+        {
+          "width": 4,
+          "execution_ms": 702.37,
+          "object_requests": 168,
+          "data_file_heads": 40,
+          "peak_wave": 4
+        }
+      ],
+      "median_ms": {
+        "1": 1440.119,
+        "4": 703.348
+      }
+    }
+  }
+}

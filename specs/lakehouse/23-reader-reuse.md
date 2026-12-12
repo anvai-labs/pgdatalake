@@ -1,0 +1,1033 @@
+# 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
+
+Status: v1 (2026-12-05), implemented in part as of 2026-12-08. Slices 0
+(§2, measure), 1 (§4, statement scope) and 2 (§5, manifest-length open) are
+implemented, and their two settings are on by default since 2026-12-06
+(§9). Slice 3 (§6) has its `validate` mode implemented, behind a GUC that
+defaults to today's behavior; its `root` mode is planned. Slices 1 and 2
+amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
+spec 15 §6.3, spec 09 and spec 21 §6. Evidence classes follow RULES §10;
+every claim below names where it was observed.
+
+## 1. Problem
+
+Every scan open is a full cold walk and nothing is reused, not even between
+two scans of the same table inside one SQL statement.
+
+- `CatalogClient::scan_table` runs config, loadTable, metadata and planning
+  on every scan, and every scan builds a new catalog HTTP client.
+- `plan_snapshot` opens a new storage handle for the manifest list and one
+  for each manifest. Every data file open does the same, then one HEAD for its
+  length, then two footer ranges.
+- `StorageIo::open_inner` builds a new S3 client and mints a fresh `scope_id`
+  on every open, and `BlockCache` keys include that id. The existing block
+  cache therefore cannot hit across opens. That is deliberate: it is how spec
+  21's invariant I1 is enforced, and it stays.
+- The manifest already carries `file_size_in_bytes`, used today only to
+  validate deletion vectors. `object_store` returns the full object length and
+  ETag on every ranged GET; `StorageIo` discards both.
+- `lakehouse.origin_stats()` counts object-store operations and no catalog
+  request.
+
+On a q9-shaped statement that is 16 catalog GETs, 16 metadata ranges, 47
+whole-object GETs and 81 HEADs per execution (spec 21 §5.2.4). The reader
+reuses nothing because every object gets a fresh handle, so the fix is to
+open fewer handles and to validate before reusing anything across statements.
+
+Iceberg writes a data file, a manifest, a manifest list and each metadata
+version under a name it never uses again. Only the catalog pointer moves. A
+commit by any engine therefore produces a new pointer, which is a cache miss
+by construction. `metadata.json` is the exception the code already names: its
+path may be re-served with new content, while manifests, manifest lists and
+deletion-vector files are content-unique (`storage.rs`, `fetch_metadata`).
+
+## 2. Slice 0 — measure first (implemented)
+
+No behavior change. A claim about requests needs something to reconcile with,
+so this slice adds the counter and the smoke before any optimization.
+
+**Request ledger.** `lakehouse.request_stats()` returns one jsonb object per
+backend with `catalog_config_gets`, `catalog_load_table_gets` and
+`catalog_list_gets`. The ledger counts the requests the client sends: one
+per request once its exchange completes, whatever its status. A request that
+got no response is not counted, because a recorder at the wire may never have
+seen it. A redirect the client follows is one request, so a catalog that
+redirects shows more on the wire than in the ledger. Token-endpoint requests
+and commit requests are not counted; beyond the read path the ledger counts
+only the listTables request of `IMPORT FOREIGN SCHEMA`.
+`lakehouse.request_stats_reset()` moves the diagnostic baseline. Both are
+operator functions (extension 1.31) and are per-backend (counting catalog and
+validator requests only, not S3 data reads). Object-store operations stay in
+`lakehouse.origin_stats()` (per-backend) and, for instance-wide parallel
+accounting across Gather workers and sessions, in `lakehouse.server_origin_stats()`
+/ `lakehouse.server_origin_stats_reset()` (extension 1.36, operator functions
+backed by a named DSM segment that accumulates each backend's monotonic
+`StorageIo` lifetime deltas on scan end, statement end, transaction end,
+process exit, and before snapshots/resets).
+
+**Smoke.** `src/test/lakehouse/fixtures/reader-reuse-smoke.py` serves the REST
+catalog and the object store from one in-process loopback origin and records
+every request with its method, path, range, status and body size. Each
+workload statement runs in one backend with both ledgers reset before it.
+The smoke asserts the exact request count per class, the exact result, and
+that the product ledgers equal the wire record. It runs on both faces: a
+foreign table and an attached managed table. Read-path settings are pinned in
+the session so the shape does not move with a default.
+
+Besides the workloads, a trivial `SELECT count(*)` runs on both faces at the
+head of three tables (the one-file, the twelve-file and a two-snapshot table)
+and at a pin of the last (200 rows at snapshot 1, 100 more at the head). The foreign table answers from the manifests and opens no data file;
+the managed table runs the ordinary aggregate, so it must return the rows a
+scan returns with a scan's requests. An answer with no request behind it
+cannot be reconciled, and was the defect this check was written for
+([the ledger is the table only for a delta-only scan](modules/03-managed-visibility.md#the-ledger-is-the-table-only-for-a-delta-only-scan)).
+
+| Workload | Statement | Files opened | Manifests |
+|---|---|---:|---:|
+| W1 short read | `SELECT sum(id)` over a one-file table | 1 | 1 |
+| W2 three scans | three-way self-join of a one-file table | 3 | 3 |
+| W3 wide scan | `SELECT sum(id)` over a twelve-file table | 12 | 2 |
+
+**Baseline.** Seven samples per workload per face, one backend, emulated
+10 ms per request at the origin. Requests are identical across samples and
+across runs, so one count is reported. Medians and ranges are client wall time in
+milliseconds. Evidence: emulator or fixture for request behavior (in-process
+origin), local runtime for SQL results (PostgreSQL 20devel, release build
+with assertions, arm64 Darwin). Latency under an emulated delay is
+fixture-class and is not a provider claim.
+[Receipt](modules/fixtures/reader-reuse-before.json)
+
+| Workload | Face | Requests | Non-data | Median | Min–max | Non-data bytes | Data bytes |
+|---|---|---:|---:|---:|---|---:|---:|
+| W1 short read | FDW | 9 | 8 | 112.4 | 102.7–120.3 | 3,775 | 1,883 |
+| W1 short read | managed | 9 | 8 | 111.7 | 104.1–117.7 | 3,775 | 1,883 |
+| W2 three scans | FDW | 27 | 24 | 339.3 | 322.7–353.8 | 11,325 | 5,649 |
+| W2 three scans | managed | 27 | 24 | 342.1 | 337.7–366.1 | 11,325 | 5,649 |
+| W3 wide scan | FDW | 54 | 42 | 679.9 | 657.4–692.5 | 9,204 | 11,688 |
+| W3 wide scan | managed | 54 | 42 | 673.4 | 663.6–724.9 | 9,204 | 11,688 |
+
+What the baseline establishes:
+
+1. **Both faces issue the same requests.** The foreign table and the managed
+   table agree on every count and every byte, so one optimization at the
+   shared seam serves both.
+2. **The request shape is arithmetic.** Per statement with S scans, M
+   manifests and F files: S config GETs, S loadTable GETs, S metadata.json
+   GETs, S manifest-list GETs, S×M manifest GETs, S×F HEADs and 2×S×F footer
+   ranges, then the data ranges. The smoke asserts these formulas.
+3. **A short read is request-bound.** Eight of its nine requests and twice
+   its payload in bytes carry no row data.
+4. **Latency scales with request count.** With 10 ms emulated per request
+   the median divided by the request count is 12.4–12.7 ms on all six
+   workloads; the remainder is loopback fixture overhead. Requests are
+   issued one after another, so a removed request removes its round trip.
+
+The product ledgers equal the wire record on every workload, against an
+origin that does not redirect: `request_stats` equals the catalog requests by
+kind, `whole_gets` equals the metadata objects, and `head_gets` and
+`range_gets` equal the object-store requests.
+
+## 3. Invariants (binding on every slice)
+
+Spec 21's invariants carry over unchanged: I1 (a storage handle's first read
+reaches the provider and receives its access decision), I2 (reuse never
+alters plans, rows or results; digests are identical across settings), I3
+(every performance claim carries the counters and the paired protocol) and
+I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
+The two settings of slices 1 and 2 left that default by the owner's decision
+(§9; spec 21's Superseded section has the entry); I4 binds every later
+setting.
+
+Three rules make the reuse tiers satisfy them:
+
+- **R1 — a shared handle only removes re-reads.** A key or range not yet
+  read in the handle's context is always a cache miss and always reaches the
+  provider. Sharing one handle inside a statement removes no provider
+  decision for an object that statement has not read.
+- **R2 — a scope serves only its statement, and only while that statement
+  runs.** It is entered before the previous `ExecutorStart` hook and left
+  after the previous `ExecutorEnd` hook, with pop-on-error and an abort
+  callback. The core joins only a scope the host is running. A scan opened
+  at any other time gets an implicit per-call scope.
+- **R3 — cross-statement reuse validates before it serves.** The catalog
+  pointer is re-read every statement. A conditional GET decides whether cached
+  bytes may be reused. A refusal fails closed.
+
+## 4. Slice 1 — statement scope (implemented)
+
+GUC `lakehouse.reuse_scope`: `off` or `statement`, `statement` by default
+since 2026-12-06 (§9). It is read when a statement starts; a statement that
+started with it off never shares, whatever a function does to the setting
+meanwhile.
+
+**What a statement shares.** With the setting on, all scans of one table
+inside one statement share one observation: one `loadTable`, one metadata and
+manifest fetch, and one storage handle. The handle is one object-store client
+and one `scope_id`, so the existing `BlockCache` serves what the statement
+already read whenever a later scan reads it again; there is no new cache.
+Scans through one catalog endpoint, warehouse and token share its config
+response and its HTTP client. A write session takes that client too and
+always asks the catalog afresh. A selector (`FOR … AS OF`) resolves inside
+the observation.
+
+With the setting off nothing is shared: every scan walks, and every object
+opens a handle of its own, as before.
+
+**How long, and who may use it.** The host enters the scope before the
+executor starts, marks it running while it runs the executor (its start and
+each `ExecutorRun`), and leaves it when the executor ends (`reader_scope.c`,
+compiled into both faces). The core joins only a running scope. Every scan a
+statement opens while it runs is its own. A cursor's scope stays from DECLARE
+to CLOSE, but between its fetches the cursor is not running: a scan opened
+then, by ANALYZE, a planner estimate, the truncate proof at `PRE_COMMIT` or
+another statement, joins nothing it did not read. The core gives it a scope
+of its own, which ends with the call that opened it, and what it observes
+stays out of the cursor's scope. A caller does not say where it runs, so a
+new one is held by the same rule.
+
+Running is an order, not a place on the stack: the statement the host took
+up last is the one executing, wherever its scope sits. A cursor can be
+fetched for the first time from inside a later statement, by a function that
+runs `FETCH`; the cursor's scan then opens in the cursor's own scope, and the
+statement around it keeps its observation.
+
+PostgreSQL skips a failed statement's executor shutdown, so a statement that
+failed inside a savepoint would never reach that end: the host remembers each
+scope with its subtransaction, and the subtransaction abort callback ends
+every scope entered in the aborted part. An abort, a commit and a prepare end
+every scope. Each ends with its own statement and no other: closing one
+cursor leaves the scopes of the cursors opened above it and below it.
+
+Every executor statement has a scope of its own while it runs, sharing or
+not, so a scan always joins the statement that opens it, and a statement
+that started with the setting off reaches no scope below its own.
+
+`lakehouse.request_stats()` reports `read_scopes`, the live scopes whose
+statement is not running. Between statements it is the number of cursors the
+transaction holds open; anything else is a scope that outlived its statement.
+Whatever reads it sees the same number. The reading statement's own scope is
+running, and a `DO` block, which is no executor statement, has none.
+
+**What is bound.** An observation belongs to one catalog endpoint, warehouse
+and bearer token, one set of storage credentials (endpoint, region, access
+key, secret) and one `namespace.table`. The parts are hashed; only the
+digest is kept. Two scans share only if they present the same catalog token
+and the same storage credentials. To the catalog and the store that is one
+principal, whichever PostgreSQL logins present it. A client whose token comes
+from a token provider shares nothing.
+
+**Seam.** A `ReadAuthority` travels with the prepared plan and is passed
+explicitly: per-open, the statement's handle, or a bound scan's own handle.
+With the setting on, objects in the statement's bucket are read through
+clones of that handle; anything else opens as before. The length probe (HEAD)
+is sent on every file open unless the manifest-length open is on too (§5).
+Bound and scoped reads share per scan:
+under the setting a bound scan opens one handle when it is prepared, and
+every object it opens from the manifest list on is read through a clone of
+it, each open keeping its own token and root-scoping check, while the
+metadata observation that admits the scan keeps a handle of its own
+([06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)).
+The scan takes the setting when it is prepared from the statement running
+now (R2), or, with no statement running, as the setting is then: a scan
+prepared between a cursor's fetches shares within itself only and takes
+nothing from the cursor. The managed cut's authorization flow is not
+touched. A parallel worker is a process of its own with scopes of its own;
+nothing crosses from the leader.
+
+**What changes for rows.** Inside a statement every scan of a table now
+observes one snapshot. Before, a commit by another engine between two scans
+of one statement could be seen by the later scan and not by the earlier one.
+Across statements nothing changes: the first scan of each statement observes
+the catalog afresh, and nothing that runs between a cursor's fetches changes
+what the cursor reads.
+
+**Measured.** Same drill, same origin, the reuse setting the only
+difference. The two settings were measured in pairs in one backend, which
+arm goes first alternating, 7 pairs, 10 ms emulated per request, FDW face
+(the managed face's medians are within 5 ms of these). Requests are
+identical on both faces and across pairs, and so are the results. Latency is
+client wall time in milliseconds. Evidence: emulator or fixture for request
+behavior; local runtime for SQL results.
+[Paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 9 | 113.6 (111.1–130.1) | 109.9 (107.4–118.1) |
+| W2 three scans of one table | 27 | 11 | 328.2 (323.9–338.8) | 134.4 (133.5–138.8) |
+| W3 twelve-file scan, one scan | 54 | 54 | 668.9 (654.5–689.3) | 657.8 (657.1–668.0) |
+| W8 function and two subqueries | 27 | 19 | 333.0 (327.2–359.3) | 235.1 (232.5–236.5) |
+| W9 two warehouses, two scans | 18 | 18 | 221.0 (214.2–225.4) | 221.4 (218.3–228.5) |
+
+What this establishes:
+
+1. **A statement reads each object once.** In W2 the second and third scan
+   stay off the catalog and read their file through the statement's handle:
+   16 fewer requests, and the three scans' identical ranges are fetched once.
+2. **Latency follows requests.** W2 drops about 60% of its median and W8
+   about 30%: each request removed takes its round trip with it, about 12 ms
+   here, the emulated 10 and the loopback's own. W1, W3 and W9, which share
+   nothing and issue identical requests, moved by at most 3.2% in the
+   receipt, taken while an unrelated build loaded the machine: that is this
+   fixture's noise band under load.
+3. **Two warehouses stay apart.** W9 reads one table in each of two
+   warehouses behind one catalog endpoint and token, and each is asked.
+4. **Nothing leaks past a statement, and nothing joins a cursor.** After
+   another engine's commit, a statement returns the committed rows and makes
+   a full walk. A statement that failed inside a savepoint, and a planner
+   estimate that failed on an unreachable catalog or an unknown table, leave
+   no scope behind, checked inside the transaction. With a cursor open on
+   either face, ANALYZE of either face walks the catalog and reads the
+   committed rows, and a planner estimate walks. A foreign-table cursor
+   returns the rows of the snapshot it was declared on; a managed cursor,
+   which opens its scan at its first fetch, keeps the snapshot of that fetch.
+   The count reads one from a `DO` block, and seventy open cursors keep
+   seventy scopes until each is closed.
+5. **A nested statement is separate.** In W8 the function's query makes its
+   own walk. A managed cursor fetched for the first time from inside a later
+   statement makes its own walk as well: two scans of one table, two walks.
+6. **A single-scan statement is unchanged.** There is nothing for it to
+   share, and every HEAD remains: that is slice 2.
+
+## 5. Slice 2 — manifest-length open (implemented)
+
+GUC `lakehouse.skip_file_head`, bool, `PGC_USERSET`, `on` by default since
+2026-12-06 (§9). It is read once per scan, when the scan's plan is prepared,
+so every file that scan opens, its delete files included, is opened the same
+way. With the setting off every request sequence is exactly what it was.
+
+**What it does.** Every Parquet file open sent one HEAD to learn the
+object's length, then two ranged GETs for the footer. The manifest already
+declares that length (`file_size_in_bytes` on every data and delete file
+entry) and the first footer range's response names it again
+(`Content-Range`). With the setting on the opener takes the declared
+length, places the footer from it, and sends no HEAD. The ranged read
+behind it, `StorageIo::get_range_with_meta`, returns what the response
+carries besides its bytes, the full object length and the ETag, with the
+same request, accounting (`range_gets`, `range_bytes`, the header and body
+timers) and body validation as `get_range`. The ETag is returned for slice
+3's conditional GET; nothing reads it yet. A `file://` store answers the
+same call from the file it opened: its length as stat'ed on that handle,
+and an ETag the store builds from inode, mtime and length. A local stat is
+not a provider request, and the setting applies there unchanged.
+
+**One footer read for both open paths.** `read_parallel::read_footer` reads
+the footer for the per-task open (`ParquetRows::open_internal`, through the
+block cache, as the builder's own footer reads were) and for the lookahead
+wave (`load_footer`, through the handle and never the cache, as before). It
+takes an optional declared length. Without one it sends the HEAD, as before.
+With one it reads the last 8 bytes at once, and a response the store gave
+must name the declared length. A range the block cache served made no
+request and is not checked again: that entry was fetched under the same
+handle, which saw the response. The wave keeps its footer-slot admission,
+its timeout and its cancellation; only its HEAD is gone.
+
+**The loud-mismatch rule.** A length in a response that differs from the
+manifest's is `StorageError::Decode`: "object size N differs from the
+manifest's M". The open raises it before that file yields a row, and no
+HEAD follows. What the file has cost by then depends on how it was opened.
+A footer read costs up to two ranges. A file a look-ahead wave had read is
+read twice: the wave keeps no failed footer and caches nothing, so the open
+the file then gets reads its footer again before raising. The per-task open
+alone has cost the file at most two requests; with the wave before it, at
+most four. Earlier files of the same scan may have returned rows by
+then. A shorter and a longer declared length both fail this
+way (the store clips a longer one, and the `Content-Range` still names the
+true length). A declared length too short to hold a footer, or a negative
+manifest size, is refused without a request. A declared length whose footer
+would begin past the object's end is refused by the store itself (416 on
+S3), before the reader has a length to compare. The deletion-vector reader
+applies the same law: its trailer's range response supplies the length the
+HEAD used to.
+
+**Which opens skip the HEAD.** Every row but two is pinned by a signed wire
+test in the Rust core (`read_task_tests.rs`, `puffin/selected.rs`,
+`scan.rs`). The format 2 deletion-vector path and the
+last row, the COW rewrite and the write path's deletion-vector read, are
+read from the code: no test counts their requests. The smoke, through
+PostgreSQL on both faces, establishes the data file's per-task open and the
+scans opened outside the executor. Its tables carry no deletion vector and
+no Parquet delete file, and it opens one file at a time
+(`lakehouse.file_open_concurrency` is 1), so the wave row and the
+deletion-vector and Parquet delete rows are Rust-only.
+
+| Open | Setting off | Setting on |
+|---|---|---|
+| Data file, per-task open (both faces) | HEAD, then 2 footer ranges | 2 footer ranges |
+| Data file, lookahead wave (bound reads) | HEAD, then 2 footer ranges per file | 2 footer ranges per file |
+| Deletion-vector (Puffin) file, format 2 | one whole-object GET | unchanged: no HEAD to skip |
+| Deletion-vector (Puffin) file, format 3 | HEAD, trailer, magic, footer, blob ranges | the same without the HEAD; the trailer's response must name the manifest's size |
+| Parquet position-delete file | one whole-object GET | unchanged: no HEAD to skip |
+| Parquet equality-delete file | one whole-object GET | unchanged: no HEAD to skip |
+| COW rewrite (`pg_datalake_rows_open_path`), the write path's deletion-vector read | HEAD | unchanged: no manifest entry to trust |
+
+**What is unchanged.** With the setting off, every request sequence is
+exactly what it was, pinned by the same tests. The setting is a per-scan
+snapshot like `lakehouse.read_coalescing`: a parallel worker prepares its
+own plan and reads it there, and a scan opened outside the executor reads
+it too. Rows, plans and digests do not depend on it (I2). A first read of
+any object still reaches the provider (I1, R1): the footer's tail range
+stands where the HEAD stood. Bound and scoped reads open their objects as
+the seam in §4 says.
+The format 2 deletion-vector path and the Parquet delete files, read whole,
+make the same requests under both settings.
+
+**Measured.** Same drill, same origin, the two reuse settings the only
+difference: arm off has both off; arm on has `lakehouse.reuse_scope =
+statement` and `lakehouse.skip_file_head = on`. The arms were measured in
+pairs in one backend, which arm goes first alternating, 7 pairs, 10 ms
+emulated per request, FDW face (the managed face's medians are within 4 ms
+of these). Requests are identical on both faces and across pairs, and so
+are the results. Latency is client wall time in milliseconds. Evidence:
+emulator or fixture for request behavior; local runtime for SQL results.
+The machine carried an unrelated build's load during the run, which the
+pairing shares between the arms; the request counts are the oracle here.
+[Paired receipt](modules/fixtures/reader-reuse-length-paired.json)
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 112.1 (105.3–115.5) | 98.9 (96.3–101.5) |
+| W2 three scans of one table | 27 | 8 | 328.9 (318.9–332.5) | 96.9 (91.8–102.5) |
+| W3 twelve-file scan, one scan | 54 | 42 | 655.6 (643.7–658.6) | 508.5 (504.2–531.8) |
+| W8 function and two subqueries | 27 | 16 | 328.4 (321.3–331.6) | 195.0 (188.8–200.4) |
+| W9 two warehouses, two scans | 18 | 16 | 217.7 (215.3–219.0) | 193.8 (191.6–195.0) |
+
+What this establishes:
+
+1. **No file open sends a HEAD.** The on arm records `data_head` 0 on every
+   workload and the product ledger agrees (`head_gets` 0). Against slice 1
+   alone (statement scope on, this setting off) each workload lost exactly
+   one request per file open: W1 9 → 8, W2 11 → 8, W3 54 → 42, W8 19 → 16,
+   W9 18 → 16. A scan opened outside the executor honors the setting too:
+   in the cursor probe, ANALYZE of either face, before a cursor is opened
+   and while one is open, sent no HEAD and the same footer and data ranges
+   as with HEADs (one open, then two: two and four footer ranges). The
+   drill asserts both counts.
+2. **Latency follows requests.** On the FDW face each arm's median divided
+   by its request count is 12.1–12.5 ms on all five workloads: a removed
+   request removes its round trip, about 12 ms here as in §4. W2 keeps 29%
+   of the off arm's median, W8 59% and W3 78%. W1 and W9 differ by one and
+   two requests, 13 ms and 24 ms less: the expected direction. This run's
+   ranges lie within 12 ms of the median, except the on arm of W3, which
+   reaches 23 ms above it.
+3. **The managed face issues the same requests**, and its medians track the
+   FDW face's within 4 ms on every workload and arm (108.8 → 97.9,
+   328.7 → 100.0, 653.7 → 509.5, 332.2 → 194.5, 219.2 → 196.3).
+4. **Rows do not depend on the setting** (I2). Every workload returned its
+   expected value under both arms. With both settings on, a foreign-table
+   cursor returned the rows of the snapshot it was declared on and a
+   managed cursor those of its first fetch; a statement after another
+   engine's commit made a full walk (12 requests instead of 14, the two
+   HEADs gone) and returned the committed rows; seventy open cursors kept
+   seventy scopes, and the failed planner estimates left none, as on the
+   base.
+5. **Nothing else moved.** This slice's two arms differ in more than the
+   HEADs, since the on arm also turns the statement scope on: W2 goes from
+   3 catalog walks to 1, from 6 footer ranges to 2 and from 3 data ranges
+   to 1, and W8 from 3 to 2, 6 to 4 and 3 to 2. Against slice 1 alone (the
+   statement scope on, this setting off) the on arm of this receipt differs
+   from the on arm of slice 1's in `data_head` alone, on every workload and
+   both faces (W1 1 → 0, W2 3 → 0, W3 12 → 0, W8 3 → 0, W9 2 → 0): every
+   other request kind is identical, and exactly one HEAD per file open is
+   gone.
+
+## 6. Slice 3 — cross-statement reuse: `validate` (implemented), `root` (planned)
+
+GUC `lakehouse.reuse_metadata`, enum: `off` (default) or `validate`.
+`lakehouse.reuse_max_bytes`, integer bytes, default 67108864 (64 MB). Both
+`PGC_USERSET`; the first is read at each read of a metadata object, the
+second when it is set. `root` is not offered: it would serve the objects a
+validated `metadata.json` names without a request of their own, which
+amends invariant I1 and needs the owner's sign-off as such. With the setting
+off, every request sequence is exactly what it was.
+
+The smoke's `default` arm sets none of the three reuse settings, and checks
+all three at their default from the default source before anything runs.
+The check matters for this one: the arm's shape cannot tell a probe from a
+whole fetch, so a role's, a database's or the configuration file's
+`lakehouse.reuse_metadata` would pass it unnoticed. The workloads of every
+arm but `validate` also assert that no probe is sent. The 56-file drill of
+§9 does the same: all three at their default from the default source before
+anything runs and before each of its `default` samples, and no probe from
+either of its arms.
+
+**What it does.** A handle's first read of a metadata object it reads
+through an unbound S3 location (`metadata.json`, a manifest list, a
+manifest) is, when an earlier statement through the same principal stored
+that object, a one-byte conditional GET: `GET` with `Range: bytes=0-0` and
+`If-None-Match: <etag>`, signed with the handle's credentials. A 304 serves
+the stored bytes; a 206 fetches the whole object again and replaces the
+entry; 401 and 403 fail closed and drop the entry; 404 drops it and raises
+not-found; a full body (200) answering the ranged probe means the provider
+is unqualified for conditional requests: the plain fetch follows and the
+object is never filled again. No other answer serves stored bytes.
+
+The mode cuts bytes and parse time, not request count. Each stored object
+still costs one request per handle that reads it, a one-byte probe where it
+was a whole GET; the catalog walk is unchanged, and the catalog pointer is
+re-read by every statement (R3), so another engine's commit is a plain walk
+of the objects it names.
+
+**The store** (`reuse/store.rs`). A bounded per-backend map of an object's
+bytes and the ETag they were served with, keyed by the storage authority a
+handle was opened for (endpoint, region, access key and secret, as one
+SHA-256 digest), its bucket and its key: the statement scope's handle key,
+with the bucket beside it. Only the digest is kept; no credential is. Only
+an unbound S3 handle carries an authority (`StorageIo::open`); a bound
+read's handles, and local and `http` stores, carry none, so nothing of a
+bound read reaches the store and nothing of the store reaches a bound read.
+A parallel worker is a process of its own. `lakehouse.reuse_max_bytes` caps
+the payload bytes held; past it the entry used longest ago is dropped, and
+an object larger than the cap is never kept. The setting reaches the store
+when it is set, reset or rolled back: the cap is applied at once, and what
+no longer fits is dropped the same way; a cap of 0 holds nothing. The cap
+counts payload bytes only. Per entry a 32-byte digest, the key and bucket
+strings and the map slot are outside it, as is the set of up to 1024
+unqualified objects; eviction scans the map once per victim. That is the
+accounting of the block cache in spec 15 §6.2.
+
+Only a completed, authorized plain fetch fills the store, and only from a
+strong `ETag` (not `W/`): a weak validator compares representations that are
+merely equivalent, and no validator leaves nothing to ask by. An object
+served without one is fetched, and that read does not keep it; a later
+plain fetch that comes with a strong `ETag` stores it, and the reads after
+that probe again.
+
+**How a validated entry meets the block cache** (`reuse/validate.rs`). The
+validator sits where the metadata reads were: `metadata.json` in the
+statement's observation (`CatalogClient::observe`), through
+`reuse::validate::read_pointer_target`, and the manifest list and each
+manifest in `plan_snapshot`, through `reuse::validate::read`. With the
+setting off, or through a handle without an authority, each is the read it
+was: a manifest list and a manifest the cached read of spec 15 §6.2;
+`metadata.json` the uncached read of spec 15 §2a's correction, a GET on
+every read, because its path may be served with new content. With the
+setting on, the handle's block cache is asked first: a hit is no request,
+the entry having been fetched by this handle or kept after its validation
+in this statement. On a miss the validator runs, and what it returns is
+kept under the handle as a fetched entry is, so the handle's next read of
+the object is again no request (I1: the probe was that handle's first read,
+and it reached the provider). Under the statement scope the statement's one
+handle reads each object once, as before; with the scope off, each object's
+handle of its own asks for itself, once per scan.
+
+`metadata.json` under `validate` is served from the handle's block cache
+to a later read of the same statement, as the other two kinds are. That is
+one snapshot per statement (§4, "What changes for rows"): every scan of a
+statement observes the table as its first scan did, and the statement's
+first read of the pointer's target reached the provider, by its fetch or by
+its probe. A client that binds no statement (a token provider's) leaves no
+observation in the scope and walks again inside the statement, through the
+statement's handle: its second walk reads the pointer's target from that
+handle, and sees the first walk's snapshot. The next statement's first read
+asks again. With the setting off the same second walk fetches, and sees
+what the provider serves now.
+
+**The store is independent of `lakehouse.cache_enabled`.** With the cache
+off nothing is kept under the handle, so every read of a stored object is
+its own probe. Under the statement scope the scans after the first of one
+table plan from the shared observation and read its manifest list and
+manifest again: three scans of a one-manifest table make seven probes where
+the cache on makes three (one per object, and two more per later scan),
+each answered 304 and each still reaching the provider. The rows and the
+catalog walk are the statement's either way. The block cache's own reads
+answer to spec 15 §6.2: with the cache off each scan reads its file's
+footer and data itself.
+
+**Every answer to the probe.**
+
+| The probe's answer | The read | The entry | Counted as |
+|---|---|---|---|
+| 304 | the stored bytes | kept | `validated_reuses` |
+| 206, strong `ETag` | the object fetched again, behind `If-Match` of the `ETag` the 206 named | replaced | `invalidated_discards` |
+| 206, weak or no `ETag` | the object fetched again | dropped; this read does not fill, and a later plain fetch under a strong `ETag` stores the object again | `invalidated_discards` |
+| 401, 403 | denied: an error, no bytes | dropped | `auth_failures` |
+| 404 | not found: an error | dropped | `invalidated_discards` |
+| 412 on the refetch, or a body that is not the length the 206 named | an error: replaced after its validation, or not what its validator said; two generations of one object are never read | dropped | `invalidated_discards` |
+| anything else, then a plain fetch that succeeds | the plain fetch | dropped; the object is remembered as unqualified, in a bounded set of 1024, and is never probed or filled again | `invalidated_discards` |
+| anything else, then a plain fetch that fails | that error | kept: nothing was learned | nothing |
+| the client's retries exhausted (5xx, 408, 429) | by the plain fetch's outcome, as one of the two rows above | | |
+
+`validate_gets` counts each probe when it is sent, whatever comes back: a
+probe the client retries internally is one probe in the ledger and more on
+the wire, and a probe to a provider that cannot be reached counts with no
+exchange at all (the catalog ledger of §2 counts no request that got no
+response). Each probe then ends in exactly one of the other three counters,
+unless it had no outcome: the read was interrupted, or the provider failed
+the probe and the plain fetch alike
+(`a_probe_to_an_unreachable_provider_counts_with_no_exchange` and
+`a_failed_provider_raises_and_the_entry_stays` show probes with none).
+In `lakehouse.origin_stats()` a probe answered 304 counts as a ranged read
+of no bytes, and one answered 206 with the one byte it asked for as a
+ranged read of one byte; no other probe counts there (a 206 with another
+body is an error before it is counted).
+
+**What a 304 proves.** What the server that answers it says: `If-None-Match`
+is compared by weak comparison and the client follows redirects, so the
+decider is whoever answers the probe. That is why a deployment is qualified
+before its 304s are trusted, by the protocol of spec 21 §6.1 (the provider
+build, encryption mode and credential path pinned under test, and a full
+body to a ranged conditional GET disqualifying), which no fixture receipt
+stands in for.
+
+**Why the refetch is pinned.** The 206 names the object's new `ETag` and
+its length. The read behind it carries `If-Match` of that `ETag` and must
+return a body of that length under that same `ETag` (spec 21 §6.2: later
+misses of a pinned object carry its version, and a replacement of a pinned
+object is an error, never a silent refresh). A body under another tag is
+not the generation the probe named, its length notwithstanding: the read
+raises `object … is not the bytes its validation named` and the entry drops.
+A metadata object is read whole, so the refetch is the only read that
+follows a validation in the same statement.
+
+**What the client can and cannot tell.** `object_store` reports 304, 401,
+403, 404 and 412 as errors of their own kinds. Every other answer is one
+generic error: a full body to a ranged request, a `Content-Range` for
+another range, 416, a redirect, a 400, a 5xx or a 408 once the client's
+retries run out, and a transport failure.
+The validator does not tell among them by their message: it makes the plain
+fetch that a read is always allowed, and the fetch's outcome decides (the
+two "anything else" rows). A provider that fails the probe and the plain
+read alike costs the statement one more round of the client's retries before
+the error it would have raised, and teaches the store nothing.
+
+**Not changed.** The managed cut's authorization flow: a bound read admits
+its objects through its root and never consults the store. The write path's
+`metadata.json` reads (`write_table_open`, `commit_append`) are plain
+fetches: a write session asks the catalog afresh and reads what it names.
+Rows, plans and digests do not depend on the setting (I2): the stored bytes
+are the provider's, or the provider's 304 says so.
+
+**Pinned by.** In the Rust core (`reuse/validate_tests.rs`, in the order
+spec 21 §6.3 sets, then the rest):
+`validated_reuse_fails_closed_when_the_provider_revokes_between_statements`,
+`validated_reuse_denies_a_single_object`,
+`validated_reuse_never_crosses_sibling_roots_or_credentials`,
+`validated_reuse_errors_when_an_object_is_replaced_after_validation`,
+`full_body_answer_to_a_ranged_probe_is_unqualified_not_reused`,
+`reuse_store_evicts_by_byte_cap` (`reuse/store_tests.rs`) and
+`reuse_off_reproduces_the_baseline_request_counts`, with
+`reuse_off_reads_metadata_json_by_a_get_never_from_the_block_cache` as its
+mate for the pointer's target; then
+`a_stored_object_is_served_only_after_its_one_byte_validation` (spec 21
+§6.1's probe: a signed GET, `bytes=0-0`, `If-None-Match`, never a HEAD),
+`a_replaced_object_is_fetched_again_and_replaces_its_entry`,
+`an_object_the_provider_no_longer_has_is_not_found_and_dropped`,
+`a_range_the_object_cannot_satisfy_drops_the_entry_and_refetches`,
+`a_probe_answered_with_another_range_is_unqualified`,
+`a_206_with_another_body_than_the_byte_it_asked_for_is_unqualified`,
+`a_failed_provider_raises_and_the_entry_stays`,
+`a_probe_to_an_unreachable_provider_counts_with_no_exchange`,
+`a_probe_the_client_retries_is_one_probe_to_the_ledger`,
+`an_object_without_a_strong_etag_is_fetched_and_never_stored`,
+`a_replacement_without_a_strong_etag_ends_the_objects_reuse`,
+`a_body_that_is_not_the_length_the_probe_named_is_an_error`,
+`a_refetch_answered_under_another_etag_is_an_error`,
+`a_failed_refetch_drops_the_entry_the_probe_showed_stale`,
+`a_validated_read_is_kept_in_the_handles_block_cache`,
+`under_validate_a_statement_handle_serves_metadata_json_to_its_second_walk`,
+`under_the_statement_scope_only_the_first_scan_asks`,
+`only_an_unbound_s3_handle_carries_a_store_authority`; the ledger's export
+in `ffi.rs` (`request_stats_export_keeps_each_counter_in_its_field`,
+`request_stats_counts_the_validators_events`); the settings and the
+jsonb's fields in `gucs.sql` and `request_stats.sql`; and the smoke's
+`validate` arm, where every metadata read of every statement is checked
+against a model of the store (a held object is probed, an unheld one
+fetched whole, an unqualified one fetched whole and never probed, the cap
+applied as the store applies it):
+
+- `w14_the_byte_cap_reaches_the_store`: `lakehouse.reuse_max_bytes` set to
+  0 makes the next statement three whole fetches and no probe; `RESET`
+  makes the statement after the next probe again; the same setting inside
+  a transaction acts at once, and its `ROLLBACK` restores the cap; and a
+  cap that fits the manifest list and the manifest but not all three
+  objects holds those two alone: under it every statement is three whole
+  fetches, and the first statement after the cap is raised asks about the
+  two and fetches `metadata.json`.
+- `w15_the_store_without_the_block_cache`: with `lakehouse.cache_enabled`
+  off a statement's three scans of one table make seven probes and with it
+  on three, the rows and the catalog walk the same.
+- `w12_the_validators_contract`: the scripted provider, with an object
+  replaced in place, refused, gone, and answered with a full body.
+- `w13_way_back` (§9), in the `validate` arm as well: with validation on,
+  every way back to the defaults leaves a statement whose metadata reads
+  are probes and whose shape is the defaults'.
+
+**Parallel plans.** Observed (2026-12-06) on both faces with
+`lakehouse.reuse_metadata = validate` and the store warm: on the
+twelve-file table of the smoke's world against the smoke's origin, which
+answers a probe with 304, and on the six-file table of the parallel
+fixtures against theirs, which does not honor `If-None-Match`. Evidence:
+emulator or fixture for request behavior (in-process loopback origin);
+local runtime for the plan shape and the workers launched (PostgreSQL
+20devel, release build with assertions, arm64 Darwin). The request counts
+are the record; no timing is claimed.
+
+With 2 workers launched, and with 4 allowed (2 launched on the foreign
+face, 3 on the managed one), the parallel statement's metadata traffic
+was the leader's one walk and nothing more: two catalog requests, and one
+probe per object (four on the twelve-file table: its `metadata.json`,
+manifest list and two manifests), the same as a serial statement's. The
+workers read data files from the leader's exported plan
+([spec 22](22-managed-vs-fdw-shapes.md)): with the leader opted out of
+reading, that statement's 36 data ranges were the workers' and no metadata
+read accompanied them. So no worker reads a metadata object. A worker
+never plans: it imports the leader's plan and opens the data files it
+names, so the store of its own process is neither asked nor filled; there
+is no plain fetch to make. Pinned by one assertion in each parallel
+fixture (`fdw-parallel-check.py`, `managed-parallel-check.py`): in one
+session a serial statement fills the store, then a parallel statement with
+workers launched makes exactly the leader's two GETs per object (a probe
+answered 206, then the read behind `If-Match`), and nothing more. Still
+not exercised: a worker's own handle meeting a stored metadata object,
+which no plan asks of it.
+
+**Measured.** Same drill, same origin, `lakehouse.reuse_metadata` the only
+difference: arm on has `lakehouse.reuse_scope = statement` and
+`lakehouse.skip_file_head = on` with it off, arm validate the same two with
+`validate`. The arms were measured in pairs in one backend, which arm goes
+first alternating, 7 pairs, 10 ms emulated per request, FDW face (the
+managed face's counts and bytes are identical, and its medians are within
+12 ms of these, except the validate arm of W3, 31 ms lower). Every reuse
+setting is set explicitly in both arms. Requests are identical on both faces and
+across pairs, and so are the results. Latency is client wall time in
+milliseconds. Evidence: emulator or fixture for request behavior; local
+runtime for SQL results. The machine was shared, its load average 8 to 13
+during the run; the pairing shares that between the arms, and the request
+counts and bytes are the oracle here.
+[Paired receipt](modules/fixtures/reader-reuse-validate-paired.json),
+measured on the commit of an identical patch before the branch's rebase
+(§8).
+
+| Workload | Requests on | Requests validate | Metadata bytes on | Metadata bytes validate | Median on, ms (min–max) | Median validate, ms (min–max) |
+|---|---:|---:|---:|---:|---|---|
+| W1 short read, one scan | 8 | 8 | 3,364 | 0 | 122.5 (103.7–126.2) | 120.4 (117.9–124.6) |
+| W2 three scans of one table | 8 | 8 | 3,364 | 0 | 123.4 (104.8–127.0) | 114.2 (99.0–126.5) |
+| W3 twelve-file scan, one scan | 42 | 42 | 5,463 | 0 | 641.5 (602.7–661.4) | 643.0 (587.8–663.6) |
+| W8 function and two subqueries | 16 | 16 | 6,728 | 0 | 197.6 (190.8–205.6) | 202.0 (192.1–210.1) |
+| W9 two warehouses, two scans | 16 | 16 | 6,748 | 0 | 202.5 (199.1–208.4) | 205.1 (196.7–212.6) |
+
+"Metadata bytes" are the bodies of the `metadata.json`, manifest-list and
+manifest responses a statement received, whole or by a probe. Catalog
+requests (111 to 245 bytes a statement) and data bytes are identical in the
+two arms.
+
+What this establishes:
+
+1. **No stored object is fetched whole.** In the validate arm every metadata
+   read is a probe answered 304: 3, 3, 4, 6 and 6 per statement, one per
+   object per walk, and the metadata bodies a statement received fell from
+   3,364 to 6,748 bytes to none. The product ledger agrees on every
+   workload: `validate_gets` equals the probes, `validated_reuses` the
+   same, `whole_gets` 0, and `range_gets` counts each probe as a ranged
+   read.
+2. **No request is saved.** Every workload issues the same count in both
+   arms, 8, 8, 42, 16 and 16, and the medians differ by at most 9.3 ms on
+   the FDW face and 23.1 ms on the managed face, inside the spread of the
+   samples: on the FDW face each arm's least and greatest sample lie 6.8 to
+   75.8 ms apart (on the managed face 13.1 to 86.8 ms). At 10 ms per
+   request there is no round trip to remove, and the bytes removed are a
+   few kilobytes on loopback. The saving this mode claims is in bytes
+   transferred and in parsing, neither of which this fixture prices: the
+   parse time is not measured here, and this receipt makes no latency
+   claim.
+3. **The walk is unchanged**, in the receipt and in the drill's `validate`
+   arm, which CI runs and whose probes run with validation on: the catalog
+   is asked once per walk in both arms. After another engine's commit the
+   first statement fetched the new `metadata.json`, manifest list and
+   manifest whole and asked about the one manifest the commit carried
+   forward; the cursor, ANALYZE, planner-estimate and seventy-cursor probes
+   hold as in the on arm, every metadata read among them a probe answered
+   304, and every read checked against the drill's model of the store.
+4. **The validator's contract holds through PostgreSQL** (the `validate`
+   arm's `w12`, one statement each, its counters asserted). With the
+   provider replacing the manifest list in place, the statement read the
+   new content (no rows) after a 206 and a read behind `If-Match`; with
+   the provider refusing the object, the statement failed with the read
+   denied and the next one fetched the object again; with the object gone,
+   the statement failed not-found; with a full body answering the probe,
+   the statement read the plain fetch and the object was never probed
+   again.
+5. **A cold store is the on arm's walk.** The first statement through the
+   store fetched every object whole, as the on arm does, and filled it.
+
+**`root` (planned, opt-in, needs a sign-off as an I1 amendment).** One probe
+per table per statement on `metadata.json`; the content-unique objects it
+names are then served without requests. This is the mode that cuts request
+count for a repeated single-scan statement. The store and the validator
+above are its base.
+
+## 7. Not in this spec
+
+Data-byte reuse across statements (spec 21 Slice D; the store and validator in
+§6 are its base), a disk or cross-backend cache, caching catalog credentials
+across statements, fetching manifests concurrently, and a transaction-wide
+observation under REPEATABLE READ.
+
+## 8. Evidence index
+
+- Baseline, slice 0:
+  [reader-reuse-before.json](modules/fixtures/reader-reuse-before.json)
+- Slice 1, statement scope:
+  [paired receipt](modules/fixtures/reader-reuse-scope-paired.json)
+- Slice 2, manifest-length open:
+  [paired receipt](modules/fixtures/reader-reuse-length-paired.json),
+  measured on the commit of an identical patch before the branch's last rebase
+- Slice 3, the `validate` mode: [paired receipt](modules/fixtures/reader-reuse-validate-paired.json),
+  the on arm against the validate arm, measured on the commit of an
+  identical patch before the branch's rebase (the `source_sha` the receipt
+  records names that commit, which is not in the delivered history); its
+  request and byte counts reproduce on the rebased branch; the `root` mode
+  is pending.
+- The defaults (§9):
+  [paired receipt](modules/fixtures/reader-reuse-defaults-paired.json),
+  the off arm set explicitly against the defaults, measured on the commit of
+  an identical patch before the branch's later rebases
+- The way back to the defaults and the `default` arm's premise (§9): the
+  smoke's w13 and its `default` arm, both in CI
+- A table of 56 small files, scanned once and twice (§9):
+  [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json);
+  the drill's own premise check and its no-probe assertion, in CI
+
+## 9. The defaults (2026-12-06)
+
+`lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is `on`
+in a session that sets neither. The owner decided this on the evidence
+below. A session that wants the earlier behavior sets one or both off.
+
+Three ways back need no restart, and each must return to the defaults in the
+core as well as in the setting: `RESET`, `SET ... = DEFAULT` (one path in
+the server), and the end of a transaction that set them locally, by a
+rollback or by a commit. The smoke sets both settings off, takes each way,
+checks that `pg_settings` shows both back at their default from the default
+source, and holds the statement that follows to the defaults' shape (w13).
+Inside each transaction it also runs a statement and holds it to the shape
+with both off, so the local settings are known to have reached the core. A
+hook that stopped short of the default would leave the setting reading
+`statement` and `on` while the core still shared nothing and sent a HEAD;
+nothing else in the repository would notice.
+
+A hosted backend takes the defaults from the C side. PostgreSQL runs a
+setting's assign hook with its boot value when the variable is defined
+(`InitializeOneGUCOption`, from `define_custom_variable`, inside the
+module's `_PG_init`), so the core holds the C default before the backend's
+first statement, whatever a session later sets or never sets. The core's own
+initial values are the same defaults for a reader that embeds the crate
+without a host, which today is its tests; for such a reader this decision
+changes behavior too. Two Rust tests pin those initial values on a thread
+that never ran a setting.
+
+The smoke's `default` arm sets nothing. It first checks its premise where
+PostgreSQL keeps it: `pg_settings` must show both settings, and
+`lakehouse.reuse_metadata` beside them (§6), at their default from the
+default source, so that neither a role's nor a database's setting nor the
+configuration file is supplying what the arm claims to leave alone. The arm
+is then held to the `on` arm's shape.
+
+What the decision rests on:
+
+1. **Every request costs.** A GET or a HEAD is a billed request, and the
+   measured pipeline latency was 14 to 26 ms per request on loopback and on
+   the LAN alike, wall time following request count in every placement (spec
+   21 §14.4).
+2. **Repeated scans are expensive.** One q9 plan opened its eight
+   fact-table objects ten times in one statement (spec 21 §4) and issued
+   16 catalog GETs, 16 metadata ranges, 47 whole-object GETs and 81 HEADs:
+   160 metadata requests against 513 data ranges once window growth is on
+   (spec 21 §5.2).
+3. **Neither setting adds a request.** A statement that shares nothing
+   issues what it did, and a file opened at its manifest length issues one
+   request fewer, the HEAD.
+4. **The receipts.** Paired in one backend, 7 pairs, 10 ms emulated per
+   request, FDW face (the managed face within a few milliseconds):
+   [statement scope](modules/fixtures/reader-reuse-scope-paired.json),
+   [manifest-length open](modules/fixtures/reader-reuse-length-paired.json)
+   and the table in §5. Against both settings off, the defaults issue
+   9 → 8, 27 → 8, 54 → 42, 27 → 16 and 18 → 16 requests on the five
+   workloads: 31% fewer on average, unweighted.
+
+[Paired receipt](modules/fixtures/reader-reuse-defaults-paired.json) on the
+commit that changed the defaults, 2026-12-06, measured on the commit of an
+identical patch before the branch's later rebases: the off arm with both
+settings set off, the on arm with the shape the defaults produce, as the
+`default` arm asserts. FDW face; the managed face's medians are within
+8 ms.
+
+| Workload | Requests off | Requests on | Median off, ms (min–max) | Median on, ms (min–max) |
+|---|---:|---:|---|---|
+| W1 short read, one scan | 9 | 8 | 117.7 (107.4–123.5) | 103.6 (96.8–112.0) |
+| W2 three scans of one table | 27 | 8 | 348.7 (330.1–355.5) | 106.9 (98.7–112.3) |
+| W3 twelve-file scan, one scan | 54 | 42 | 693.8 (676.9–705.5) | 535.1 (519.1–546.3) |
+| W8 function and two subqueries | 27 | 16 | 347.0 (339.2–364.0) | 205.7 (197.3–210.6) |
+| W9 two warehouses, two scans | 18 | 16 | 225.8 (220.6–237.3) | 206.0 (197.9–221.2) |
+
+An unweighted average of the five: 31% fewer requests, 31% less time at
+10 ms per request. Latency under an emulated delay is fixture class and
+is not a provider claim.
+
+What it does not rest on: a paired run of the new defaults on the SF10
+data. That server was out of reach when the decision was taken; the SF10
+paired run was taken later, on 2026-12-10, and is recorded below. What the
+receipts of spec 21 do say is where the saving is, and where it is not:
+
+- **A statement that scans a table once** has nothing repeated for the scope
+  to remove. The SF10 guarded q9 opens each of its files once, with one HEAD
+  and two footer ranges: 56 HEADs and 112 footer ranges (spec 21 §3). The
+  defaults remove those HEADs and nothing else: 56 of its 1,057 requests
+  with window growth on, about 5%; 56 of 9,515 with it off, under 1%
+  ([receipt](modules/fixtures/parquet-window-receipt.json)).
+- **A statement that scans a table more than once** also loses the repeated
+  walks, HEADs, footer ranges and data ranges. In the q9 plan of item 2,
+  metadata is 24% of the requests with window growth on and 3% with it off
+  (spec 21 §5.2). That is where the scans of one statement share one
+  observation (§4). Two distinct scans of a bound table are the exception:
+  "Bound and scoped reads share per scan" (§4), and
+  [module 06b](modules/06b-scoped-read-handoff.md) says why: "Two bound
+  scans never share a handle", and "The only requests one handle can remove
+  are re-reads of an object the same scan already read". There the repeated
+  walks stay, and the statement loses the HEAD of each open and what a scan
+  it runs again would have asked for a second time. The pinned q35's tables
+  are bound, so the paired run of the defaults on the default plan can show
+  the HEAD and whatever a re-executed scan saves.
+
+The tooling for that paired run is in the tree:
+`scripts/perf/lakehouse_perf.py --qualification-set q35-reuse-defaults`
+pairs the pinned q35 with both settings set off against the defaults and
+holds each attempt to result parity, to one plan in both arms and to the
+HEAD the manifest-length open sends or saves
+([how it runs](../../scripts/perf/README.md#compare-the-two-reuse-defaults-on-q35));
+until 2026-12-10 it had run only against the reader-reuse smoke's loopback
+origin. The paired run on the SF10 data was taken on that date, and nothing
+above rests on its outcome.
+
+**Taken, 2026-12-10.** The pair ran on the LAN rig's SF10 and SF1 data, with
+the server on a WSL2 workstation and the three tables attached as bound
+tables at exact snapshots: [SF10 receipt](modules/fixtures/q35-reuse-defaults-sf10.json),
+[SF1 receipt](modules/fixtures/q35-reuse-defaults-sf1.json) and the
+[host record](modules/fixtures/q35-reuse-defaults-host.json) that names the
+host, the build and the route. In both profiles the two arms recorded one
+plan and the reference result in every attempt, and the HEAD predicate held
+in all six attempts of each arm.
+
+The plan runs each of its five scans once (`lakehouse.agg_pullup` is on; the
+analyzed plans show one loop per scan in both arms), and `catalog_sales` and
+`date_dim` are each scanned twice. Two bound scans share nothing (§4), so
+the ledgers of the two arms differ in the HEADs alone: the same range,
+whole-object and stream GETs in either arm (2,016, 22 and 5 at SF10; 248, 10
+and 5 at SF1) and five catalog loads in either arm, one per scan. The
+defaults' whole effect on this statement is the HEAD of each open: one for
+each of the 55 files that each `catalog_sales` scan opens, one for each
+`date_dim` scan and one for `item` (six files per `catalog_sales` scan at
+SF1).
+
+| Profile | HEADs, off → defaults | Median off, s (min–max) | Median defaults, s (min–max) |
+|---|---:|---:|---:|
+| SF10 | 113 → 0 | 35.85 (35.64–36.82) | 33.83 (33.62–34.46) |
+| SF1 | 15 → 0 | 4.34 (4.23–5.40) | 4.03 (3.87–4.95) |
+
+The HEADs are 113 of the off arm's 2,156 origin requests at SF10 and 15 of
+278 at SF1, and the medians of five moved by 2.0 s (5.6%) and 0.31 s (7.1%):
+17.9 ms and 20.5 ms per HEAD, inside the 14 to 26 ms of item 1. The bytes
+read are the same in the two arms. This is local runtime on a LAN (RULES
+§10): the counts are the server's own ledgers per attempt and the times are
+medians of five after a warmup, not a provider claim. The bound read profile
+accepts cleartext only on https or a numeric loopback host and the rig is
+cleartext on the LAN, so the server reached the rig's catalog and object
+store through loopback TCP forwarders on the same host. The run shows what
+the second bullet of the list above says of two distinct scans of a bound
+table: the repeated walks stay and the statement loses the HEAD of each
+open. No scan runs again in this plan, so there was nothing else to save.
+
+**Taken on dataserver3, 2026-12-10.** The same pair ran on the other named
+host profile, with PostgreSQL, the catalog and the object store all on
+dataserver3 and the store read over the host's own loopback:
+[SF10 receipt](modules/fixtures/q35-reuse-defaults-dataserver3-sf10.json),
+[SF1 receipt](modules/fixtures/q35-reuse-defaults-dataserver3-sf1.json) and
+the [host record](modules/fixtures/q35-reuse-defaults-dataserver3-host.json).
+Both passed as above: one plan, the reference result in every attempt, the
+HEAD predicate in all six attempts of each arm, and ledgers identical to
+the LAN run's, the arms differing in the HEADs alone.
+
+| Profile | HEADs, off → defaults | Median off, s (min–max) | Median defaults, s (min–max) |
+|---|---:|---:|---:|
+| SF10 | 113 → 0 | 77.29 (76.96–77.58) | 71.11 (70.80–72.03) |
+| SF1 | 15 → 0 | 8.49 (8.37–8.53) | 7.66 (7.59–7.84) |
+
+The medians of five moved by 6.2 s (8.0%) and 0.83 s (9.8%): 54.7 ms and
+55.6 ms per HEAD, where the LAN run paid 17.9 ms and 20.5 ms, above the 14
+to 26 ms per request of item 1. The two runs differ in build and in
+route, so each figure is its own run's and the two are not a comparison of
+hosts; and where the store keeps its data is what the host is, not a shown
+cause. On this host the store's data is on the system volume, a rotational
+logical volume, on the same machine as the server. Local runtime on one
+host (RULES §10): the server's own ledgers per attempt and medians of five
+after a warmup; not a provider claim.
+
+What changes for a session that sets neither:
+
+- Every scan of a table inside one statement observes one snapshot (§4).
+- **A file whose stored length differs from its manifest's
+  `file_size_in_bytes` is an error** on both faces, where it was read after
+  a HEAD (§5). The open fails when the file is opened, so at execution: a
+  scan, `EXPLAIN ANALYZE`, `ANALYZE`, a managed `DELETE` or `UPDATE` and a
+  cursor's fetch all fail, a plain `EXPLAIN` succeeds, and a cursor first
+  returns the rows that precede that file. The message names the file and
+  both sizes, `lakehouse: could not open task 2
+  (s3://warehouse/…/data-3.parquet): storage decode error: parquet: object
+  size 2262 differs from the manifest's 2263 (…/data-3.parquet)`, with
+  SQLSTATE 58030; `ANALYZE` of a foreign table raises 22000. A declared
+  length of zero fails as shorter than a footer, a negative one as not a
+  byte length. Tables whose writers record the exact size are not affected.
+- **A bare `count(*)` on a foreign table still answers from the manifest**
+  while a scan of that table fails, as it does for any file that cannot be
+  read: the count is true to the manifest. On a managed table `count(*)`
+  scans, and fails the same way.
+- **The way back:** `SET lakehouse.skip_file_head = off` reads the table
+  after a HEAD again; `SET lakehouse.reuse_scope = off` gives each scan its
+  own walk again.
+
+Tests whose subject is not the reuse settings set them off where they
+assert the earlier request sequence, so that each keeps testing what it was
+written for; `origin-stats-check.py` also has a block for the defaults,
+against the fixture servers. The smoke sets every reuse setting explicitly
+for the workloads of every arm but `default`; on the way back it sets the
+two of this section off only to return to the defaults. #172's parallel
+fixtures set neither where they check the defaults: a parallel statement's
+leader loads the table once and no process sends a HEAD, on both faces;
+with the scope off each scan loads; and with `skip_file_head` off in a
+leader that opted out of reading, the workers send one HEAD per file, on
+the leader's setting.
+
+### A table of 56 small files, scanned once and twice
+
+`src/test/lakehouse/fixtures/reader-reuse-many-files.py` reads one table of
+56 small files, on both faces, with both settings off and with the
+defaults. One statement scans it once: the guarded q9's shape in how often
+it opens a file, once, and in nothing else, so only the HEAD of each open
+can go. Another scans it twice, so that the second scan's walk, footer
+ranges and data ranges can go too, and the HEAD of every open in both
+scans. Each file holds one group of ten rows, so both are fixture class:
+on a table whose data ranges dominate, metadata is a much smaller share of
+the requests, and so is the saving. CI holds both arms of both statements
+to their exact counts. Before anything runs, and again before each of its
+`default` samples, the drill checks that all three reuse settings are at
+their default from the default source, as the smoke does; neither arm sends
+a probe.
+
+[Receipt](modules/fixtures/reader-reuse-many-files-paired.json) on the
+commit that renamed the drill, 2026-12-06: the off arm with both settings
+set off against the defaults, 7 pairs in one backend, 10 ms emulated per
+request.
+
+| Statement | Arm | Requests, both faces | Median ms, foreign table (min–max) | Median ms, managed table (min–max) |
+|---|---|---:|---|---|
+| One scan | both settings off | 231 | 3272.5 (3205.9–3359.7) | 3314.2 (3272.6–3364.3) |
+| One scan | the defaults | 175 | 2476.6 (2436.4–2533.5) | 2480.8 (2404.3–2522.5) |
+| Two scans | both settings off | 462 | 6602.4 (6539.1–6690.3) | 6309.8 (5895.9–6656.6) |
+| Two scans | the defaults | 175 | 2491.0 (2411.1–2526.8) | 2448.0 (2184.9–2497.0) |
+
+Both faces issue the same requests. On the single scan the defaults remove
+the 56 HEADs and nothing else, 24%: the manifest-length open does all of
+it. On the two-scan statement they remove 287 of 462, 62%: the 112 HEADs
+by the manifest-length open, and the second scan's walk of seven requests,
+112 footer ranges and 56 data ranges by the scope. The time saved is the
+emulated latency of the requests removed and is not a provider claim.

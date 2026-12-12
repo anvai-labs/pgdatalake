@@ -1,0 +1,382 @@
+{
+  "environment": "WSL local stock PostgreSQL 19, Lakekeeper and SeaweedFS",
+  "reader_source_git_blob": "84431dd0d35dea80a015d718518ebcf0305557c1",
+  "timed_module_sha256": "d5126582790b983ce764de0eb5c619d13baaa68a7ba4df8cccc18b5036826237",
+  "timed_backend": 2323202,
+  "cpus": 8,
+  "memory_gib": 16,
+  "swap_bytes": 0,
+  "work_mem_mib": 4,
+  "parallel_workers": 0,
+  "block_cache": false,
+  "transport_pool": false,
+  "read_coalescing": false,
+  "read_profile": true,
+  "provider_caches_cleared": false,
+  "pins": [
+    {
+      "scale": 1,
+      "table": "customer",
+      "pin": "435440307183232278",
+      "rows": 100000
+    },
+    {
+      "scale": 1,
+      "table": "date_dim",
+      "pin": "3772903015732154917",
+      "rows": 73049
+    },
+    {
+      "scale": 1,
+      "table": "store",
+      "pin": "1319710910578019641",
+      "rows": 12
+    },
+    {
+      "scale": 1,
+      "table": "store_returns",
+      "pin": "3441278985122790132",
+      "rows": 287867
+    },
+    {
+      "scale": 10,
+      "table": "reason",
+      "pin": "6022565482785397505",
+      "rows": 45
+    },
+    {
+      "scale": 10,
+      "table": "store_sales",
+      "pin": "4465591256272772111",
+      "rows": 28800991
+    }
+  ],
+  "paired_queries": {
+    "q1_grouped": {
+      "scale": 1,
+      "sql_sha256": "b289150d1357b5129526052c5cf6b8501560b6dda0250266f58657e1c5b3c29d",
+      "rows": 100,
+      "sha256": "e0829454ba49698031aec04c5a8395b29271ed887c4b492a0635021923dbcd69",
+      "off": {
+        "client_seconds": [
+          0.571764,
+          0.578652,
+          0.599146,
+          0.641044,
+          0.598416
+        ],
+        "attempts": {
+          "catalog/get": 4,
+          "s3/HEAD": 4,
+          "s3/get": 8,
+          "s3/json_range": 4,
+          "s3/parquet_range": 179
+        },
+        "response_body_bytes": {
+          "catalog/get": 15498,
+          "s3/HEAD": 0,
+          "s3/get": 31677,
+          "s3/json_range": 3437,
+          "s3/parquet_range": 3179820
+        }
+      },
+      "on": {
+        "client_seconds": [
+          0.365504,
+          0.356629,
+          0.398151,
+          0.413006,
+          0.363671
+        ],
+        "attempts": {
+          "catalog/get": 4,
+          "s3/HEAD": 4,
+          "s3/get": 8,
+          "s3/json_range": 4,
+          "s3/parquet_range": 36
+        },
+        "response_body_bytes": {
+          "catalog/get": 15498,
+          "s3/HEAD": 0,
+          "s3/get": 31677,
+          "s3/json_range": 3437,
+          "s3/parquet_range": 3178629
+        }
+      }
+    },
+    "q9_shipped": {
+      "scale": 10,
+      "sql_sha256": "b7047a9585ddd4d8597ebf0cb5ac2b94bc4de929e8413a354927444c1ee3eee9",
+      "rows": 1,
+      "sha256": "19bd367c7d70da0a0b75638854d434f5a0aaa41a2ea9507080fd26db51b6a0ee",
+      "off": {
+        "client_seconds": [
+          32.04435,
+          32.584375,
+          32.361073,
+          31.562854,
+          39.38404
+        ],
+        "attempts": {
+          "catalog/get": 2,
+          "s3/HEAD": 56,
+          "s3/get": 4,
+          "s3/json_range": 2,
+          "s3/parquet_range": 9451
+        },
+        "response_body_bytes": {
+          "catalog/get": 6440,
+          "s3/HEAD": 0,
+          "s3/get": 47496,
+          "s3/json_range": 1520,
+          "s3/parquet_range": 261992424
+        }
+      },
+      "on": {
+        "client_seconds": [
+          20.983621,
+          20.938469,
+          20.950899,
+          20.948769,
+          24.527552
+        ],
+        "attempts": {
+          "catalog/get": 2,
+          "s3/HEAD": 56,
+          "s3/get": 4,
+          "s3/json_range": 2,
+          "s3/parquet_range": 993
+        },
+        "response_body_bytes": {
+          "catalog/get": 6440,
+          "s3/HEAD": 0,
+          "s3/get": 47496,
+          "s3/json_range": 1520,
+          "s3/parquet_range": 261992424
+        }
+      }
+    }
+  },
+  "phase_probe": {
+    "module_sha256": "dd83d3053898fc6817d99a26e165ec54fcd9b0a0a30285e16bddedb6a1c1729e",
+    "backend": 2475252,
+    "stock_build_only_changes": [
+      "Expose the existing 15-field timing diagnostic in pg_temp.",
+      "Flush per-node slot totals at EndForeignScan."
+    ],
+    "samples": [
+      {
+        "oracle": "q9_shipped",
+        "growth": false,
+        "sample": 1,
+        "seconds": 33.73923796415329,
+        "pid": 2475252,
+        "phase": {
+          "scan_open_ns": 39438834,
+          "catalog_ns": 12671052,
+          "manifest_plan_ns": 16961439,
+          "delete_plan_ns": 390,
+          "task_open_ns": 333261137,
+          "batch_ns": 19184259762,
+          "head_ns": 63669913,
+          "whole_headers_ns": 6579655,
+          "whole_body_ns": 252092,
+          "range_headers_ns": 12818055292,
+          "range_body_ns": 607006360,
+          "stream_headers_ns": 4656696,
+          "stream_body_ns": 92428,
+          "slot_fill_ns": 7492551927,
+          "slot_rows": 28800992
+        },
+        "temp_bytes": 0
+      },
+      {
+        "oracle": "q9_shipped",
+        "growth": true,
+        "sample": 2,
+        "seconds": 21.55654525803402,
+        "pid": 2475252,
+        "phase": {
+          "scan_open_ns": 38797176,
+          "catalog_ns": 13736808,
+          "manifest_plan_ns": 15733845,
+          "delete_plan_ns": 440,
+          "task_open_ns": 390901141,
+          "batch_ns": 7460271379,
+          "head_ns": 110707031,
+          "whole_headers_ns": 6198910,
+          "whole_body_ns": 130858,
+          "range_headers_ns": 1501104313,
+          "range_body_ns": 359244993,
+          "stream_headers_ns": 4580824,
+          "stream_body_ns": 112227,
+          "slot_fill_ns": 7143464030,
+          "slot_rows": 28800992
+        },
+        "temp_bytes": 0
+      },
+      {
+        "oracle": "limit1",
+        "growth": false,
+        "sample": 1,
+        "seconds": 0.030280570033937693,
+        "pid": 2475252,
+        "phase": {
+          "scan_open_ns": 17886281,
+          "catalog_ns": 5415566,
+          "manifest_plan_ns": 7999498,
+          "delete_plan_ns": 150,
+          "task_open_ns": 5255793,
+          "batch_ns": 6716771,
+          "head_ns": 1035375,
+          "whole_headers_ns": 2443178,
+          "whole_body_ns": 157074,
+          "range_headers_ns": 7482518,
+          "range_body_ns": 1106870,
+          "stream_headers_ns": 2071139,
+          "stream_body_ns": 45279,
+          "slot_fill_ns": 8657,
+          "slot_rows": 1
+        },
+        "temp_bytes": 0
+      },
+      {
+        "oracle": "limit1",
+        "growth": true,
+        "sample": 2,
+        "seconds": 0.026958514004945755,
+        "pid": 2475252,
+        "phase": {
+          "scan_open_ns": 17202734,
+          "catalog_ns": 4924084,
+          "manifest_plan_ns": 8267388,
+          "delete_plan_ns": 70,
+          "task_open_ns": 5314211,
+          "batch_ns": 4128029,
+          "head_ns": 1097843,
+          "whole_headers_ns": 2850652,
+          "whole_body_ns": 61008,
+          "range_headers_ns": 5027652,
+          "range_body_ns": 937845,
+          "stream_headers_ns": 1821608,
+          "stream_body_ns": 41019,
+          "slot_fill_ns": 5278,
+          "slot_rows": 1
+        },
+        "temp_bytes": 0
+      }
+    ]
+  },
+  "integrated_smoke": {
+    "merged_parent": "a68b9713635ef46942ee1285e3860ffa51f88dbd",
+    "module_sha256": "84454b1c65f88dbf9f7261c57aa7d7351a4eddfb0fff429255a24c97e3659a6c",
+    "backend": 2498943,
+    "sqlstate": "57014",
+    "cancel_ms": 26.402,
+    "held_signed": true,
+    "held_response_bytes": 235915,
+    "rows_before_cancel": 0,
+    "retry_rows": 1,
+    "retry_digest": "19bd367c7d70da0a0b75638854d434f5a0aaa41a2ea9507080fd26db51b6a0ee",
+    "retry_parquet_gets": 993,
+    "retry_parquet_bytes": 261992424,
+    "limits": [
+      {
+        "limit": 0,
+        "growth": false,
+        "cache": false,
+        "rows": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "object_heads": 0,
+        "parquet_gets": 0,
+        "parquet_bytes": 0
+      },
+      {
+        "limit": 0,
+        "growth": false,
+        "cache": true,
+        "rows": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "object_heads": 0,
+        "parquet_gets": 0,
+        "parquet_bytes": 0
+      },
+      {
+        "limit": 0,
+        "growth": true,
+        "cache": false,
+        "rows": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "object_heads": 0,
+        "parquet_gets": 0,
+        "parquet_bytes": 0
+      },
+      {
+        "limit": 0,
+        "growth": true,
+        "cache": true,
+        "rows": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "object_heads": 0,
+        "parquet_gets": 0,
+        "parquet_bytes": 0
+      },
+      {
+        "limit": 1,
+        "growth": false,
+        "cache": false,
+        "rows": 1,
+        "sha256": "cf7ff20f28fb8909f8d1b2e3fda45468e999c059c7f18d7edab74d9c46c39d04",
+        "object_heads": 1,
+        "parquet_gets": 6,
+        "parquet_bytes": 592346
+      },
+      {
+        "limit": 1,
+        "growth": false,
+        "cache": true,
+        "rows": 1,
+        "sha256": "cf7ff20f28fb8909f8d1b2e3fda45468e999c059c7f18d7edab74d9c46c39d04",
+        "object_heads": 1,
+        "parquet_gets": 6,
+        "parquet_bytes": 592346
+      },
+      {
+        "limit": 1,
+        "growth": true,
+        "cache": false,
+        "rows": 1,
+        "sha256": "cf7ff20f28fb8909f8d1b2e3fda45468e999c059c7f18d7edab74d9c46c39d04",
+        "object_heads": 1,
+        "parquet_gets": 4,
+        "parquet_bytes": 619746
+      },
+      {
+        "limit": 1,
+        "growth": true,
+        "cache": true,
+        "rows": 1,
+        "sha256": "cf7ff20f28fb8909f8d1b2e3fda45468e999c059c7f18d7edab74d9c46c39d04",
+        "object_heads": 1,
+        "parquet_gets": 4,
+        "parquet_bytes": 619746
+      }
+    ]
+  },
+  "replay": {
+    "q9_trace_sha256": "03208d3acbecac78c9d84f9e3065749fa3edcc2962031291d872e042605cde7e",
+    "queries": [
+      "q1_grouped",
+      "q9_shipped",
+      "limit0",
+      "limit1"
+    ],
+    "baseline_64k_ordered_range_equality": true,
+    "policy_candidates_kib": [
+      64,
+      128,
+      256
+    ],
+    "selected": "Finish at the chunk boundary if remaining tail <= 256 KiB and retained window <= 1 MiB. Otherwise start with 64 KiB."
+  }
+}

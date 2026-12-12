@@ -1,0 +1,745 @@
+{
+  "base": "9e8b544c93ca1a0025274b0b5b810a532d29c381",
+  "signed_scans": {
+    "sf1": {
+      "scale": "sf1",
+      "pin": {
+        "uuid": "01a20b45-63f8-7509-b601-909afa2b48b1",
+        "snapshot_id": "7550140865775105066",
+        "file_count": 8,
+        "physical_rows": 2880404
+      },
+      "fields": [
+        [
+          "ss_sold_date_sk",
+          1,
+          "long"
+        ],
+        [
+          "ss_item_sk",
+          3,
+          "long"
+        ],
+        [
+          "ss_customer_sk",
+          4,
+          "long"
+        ],
+        [
+          "ss_store_sk",
+          8,
+          "long"
+        ],
+        [
+          "ss_ticket_number",
+          10,
+          "long"
+        ],
+        [
+          "ss_net_profit",
+          23,
+          "decimal(7, 2)"
+        ]
+      ],
+      "module_sha256": "fb6aaf101df3acdea464d859be8e07bc3024aed493810a0d11e587b61ce90926",
+      "scope": {
+        "cache": "off",
+        "file_open_width": 1,
+        "parallel_workers": 0,
+        "coverage": "complete projection, no row-group filter"
+      },
+      "complete_sql": "SELECT count(ss_sold_date_sk), sum(ss_sold_date_sk), count(ss_item_sk), sum(ss_item_sk), count(ss_customer_sk), sum(ss_customer_sk), count(ss_store_sk), sum(ss_store_sk), count(ss_ticket_number), sum(ss_ticket_number), count(ss_net_profit), sum(ss_net_profit) FROM bench.store_sales",
+      "first_sql": "SELECT ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_net_profit FROM bench.store_sales LIMIT 1",
+      "first": [
+        {
+          "mode": "auto",
+          "seconds": 0.3415716798044741,
+          "typed_digest": "fdc4cfb1c10f3dac6d613624455d4e01501bf2b04c5cba794b58b91d433a53e2",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 20,
+            "whole_get": 3,
+            "head": 1,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 1,
+            "range_gets": 19,
+            "whole_gets": 3,
+            "range_bytes": 937022,
+            "stream_gets": 1,
+            "whole_bytes": 17842,
+            "stream_bytes": 973
+          },
+          "body_bytes": 955837,
+          "max_parquet_range_bytes": 654305,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 8,
+              "opened": 1,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 16682950
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 1
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "auto",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        },
+        {
+          "mode": "budgeted",
+          "seconds": 0.32767162285745144,
+          "typed_digest": "fdc4cfb1c10f3dac6d613624455d4e01501bf2b04c5cba794b58b91d433a53e2",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 20,
+            "whole_get": 3,
+            "head": 1,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 1,
+            "range_gets": 19,
+            "whole_gets": 3,
+            "range_bytes": 937022,
+            "stream_gets": 1,
+            "whole_bytes": 17842,
+            "stream_bytes": 973
+          },
+          "body_bytes": 955837,
+          "max_parquet_range_bytes": 654305,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 8,
+              "opened": 1,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 16682950
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 1
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "budgeted",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        }
+      ],
+      "complete": [
+        {
+          "mode": "auto",
+          "seconds": 19.494887432083488,
+          "typed_digest": "2a841413e0ab7bf09df4e5c5ab3d088f4a8b7adca1c1f01d000ddbba7cba40b0",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 1267,
+            "whole_get": 3,
+            "head": 8,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 8,
+            "range_gets": 1266,
+            "whole_gets": 3,
+            "range_bytes": 22162532,
+            "stream_gets": 1,
+            "whole_bytes": 17842,
+            "stream_bytes": 973
+          },
+          "body_bytes": 22181347,
+          "max_parquet_range_bytes": 654305,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 8,
+              "opened": 8,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 115250787
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 8
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "auto",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        },
+        {
+          "mode": "budgeted",
+          "seconds": 6.627839846070856,
+          "typed_digest": "2a841413e0ab7bf09df4e5c5ab3d088f4a8b7adca1c1f01d000ddbba7cba40b0",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 279,
+            "whole_get": 3,
+            "head": 8,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 8,
+            "range_gets": 278,
+            "whole_gets": 3,
+            "range_bytes": 20534379,
+            "stream_gets": 1,
+            "whole_bytes": 17842,
+            "stream_bytes": 973
+          },
+          "body_bytes": 20553194,
+          "max_parquet_range_bytes": 654305,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 8,
+              "opened": 8,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 115250787
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 8
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "budgeted",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        }
+      ],
+      "illustrative_gateway_replay": {
+        "provider": "aws_s3",
+        "catalog_revision": "illustrative-aws-s3-standard-2026-12-04",
+        "objective": "priced_storage_work",
+        "estimates": {
+          "auto": {
+            "api_usd": 0.0005112,
+            "transfer_usd": 0.0,
+            "retrieval_usd": 0.0,
+            "usd_by_meter": {
+              "read": 0.0005112,
+              "list": 0.0,
+              "transfer_bytes": 0.0
+            }
+          },
+          "budgeted": {
+            "api_usd": 0.000116,
+            "transfer_usd": 0.0,
+            "retrieval_usd": 0.0,
+            "usd_by_meter": {
+              "read": 0.000116,
+              "list": 0.0,
+              "transfer_bytes": 0.0
+            }
+          }
+        },
+        "choice": {
+          "candidate": {
+            "name": "budgeted",
+            "latency_seconds": 6.627839846070856,
+            "cost_per_execution": 0.000116,
+            "cost_unit": "USD per execution",
+            "body_bytes": 20553194,
+            "peak_retained_bytes": null
+          },
+          "cost_ratio": 0.2269170579029734,
+          "latency_ratio": 0.3399783594114611,
+          "score": 0.2269170579029734
+        }
+      }
+    },
+    "sf10": {
+      "scale": "sf10",
+      "pin": {
+        "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7",
+        "snapshot_id": "4463670873295696396",
+        "file_count": 73,
+        "physical_rows": 28800991
+      },
+      "fields": [
+        [
+          "ss_sold_date_sk",
+          1,
+          "long"
+        ],
+        [
+          "ss_item_sk",
+          3,
+          "long"
+        ],
+        [
+          "ss_customer_sk",
+          4,
+          "long"
+        ],
+        [
+          "ss_store_sk",
+          8,
+          "long"
+        ],
+        [
+          "ss_ticket_number",
+          10,
+          "long"
+        ],
+        [
+          "ss_net_profit",
+          23,
+          "decimal(7, 2)"
+        ]
+      ],
+      "module_sha256": "fb6aaf101df3acdea464d859be8e07bc3024aed493810a0d11e587b61ce90926",
+      "scope": {
+        "cache": "off",
+        "file_open_width": 1,
+        "parallel_workers": 0,
+        "coverage": "complete projection, no row-group filter"
+      },
+      "complete_sql": "SELECT count(ss_sold_date_sk), sum(ss_sold_date_sk), count(ss_item_sk), sum(ss_item_sk), count(ss_customer_sk), sum(ss_customer_sk), count(ss_store_sk), sum(ss_store_sk), count(ss_ticket_number), sum(ss_ticket_number), count(ss_net_profit), sum(ss_net_profit) FROM bench.store_sales",
+      "first_sql": "SELECT ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_net_profit FROM bench.store_sales LIMIT 1",
+      "first": [
+        {
+          "mode": "auto",
+          "seconds": 0.4537858869880438,
+          "typed_digest": "e45207e57f164d725e6ac3195c4cd2d4461f4dd01c8c4b54ae7d014ed812d654",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 20,
+            "whole_get": 2,
+            "head": 1,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 1,
+            "range_gets": 19,
+            "whole_gets": 2,
+            "range_bytes": 1293796,
+            "stream_gets": 1,
+            "whole_bytes": 51602,
+            "stream_bytes": 826
+          },
+          "body_bytes": 1346224,
+          "max_parquet_range_bytes": 701018,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 73,
+              "opened": 1,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 18820170
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 1
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "auto",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        },
+        {
+          "mode": "budgeted",
+          "seconds": 0.44233886804431677,
+          "typed_digest": "e45207e57f164d725e6ac3195c4cd2d4461f4dd01c8c4b54ae7d014ed812d654",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 20,
+            "whole_get": 2,
+            "head": 1,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 1,
+            "range_gets": 19,
+            "whole_gets": 2,
+            "range_bytes": 1293796,
+            "stream_gets": 1,
+            "whole_bytes": 51602,
+            "stream_bytes": 826
+          },
+          "body_bytes": 1346224,
+          "max_parquet_range_bytes": 701018,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 73,
+              "opened": 1,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 18820170
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 1
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "budgeted",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        }
+      ],
+      "complete": [
+        {
+          "mode": "auto",
+          "seconds": 173.9032725340221,
+          "typed_digest": "d1d749ff90f70e5228ba420da635125e8ada1dfd5d53e177b9ca1b010e0e7b7f",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 12530,
+            "whole_get": 2,
+            "head": 73,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 73,
+            "range_gets": 12529,
+            "whole_gets": 2,
+            "range_bytes": 247176478,
+            "stream_gets": 1,
+            "whole_bytes": 51602,
+            "stream_bytes": 826
+          },
+          "body_bytes": 247228906,
+          "max_parquet_range_bytes": 701018,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 73,
+              "opened": 73,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 1176216171
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 73
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "auto",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        },
+        {
+          "mode": "budgeted",
+          "seconds": 57.791838192846626,
+          "typed_digest": "d1d749ff90f70e5228ba420da635125e8ada1dfd5d53e177b9ca1b010e0e7b7f",
+          "row_count": 1,
+          "api_attempts": {
+            "range_get": 2555,
+            "whole_get": 2,
+            "head": 73,
+            "list": 0
+          },
+          "catalog_attempts": 1,
+          "logical_origin": {
+            "head_gets": 73,
+            "range_gets": 2554,
+            "whole_gets": 2,
+            "range_bytes": 231887278,
+            "stream_gets": 1,
+            "whole_bytes": 51602,
+            "stream_bytes": 826
+          },
+          "body_bytes": 231939706,
+          "max_parquet_range_bytes": 701018,
+          "scan": {
+            "node": 1,
+            "files": {
+              "tasks": 73,
+              "opened": 73,
+              "join_skipped": 0,
+              "opened_manifest_bytes": 1176216171
+            },
+            "groups": {
+              "pruned": 0,
+              "examined": 73
+            },
+            "policy": {
+              "cache": false,
+              "read_window": "budgeted",
+              "read_coalescing": false,
+              "join_key_pruning": false,
+              "rowgroup_pruning": true,
+              "parallel_small_ranges": false
+            },
+            "file_open": {
+              "waits": 0,
+              "requested": 1,
+              "peak_grant": 1
+            },
+            "join_bound": null,
+            "projection": {
+              "nullable_fields": 6,
+              "fixed_width_fields": 5,
+              "variable_width_fields": 1
+            },
+            "rescan_calls": 0,
+            "file_open_queue": {
+              "waves": 0,
+              "peak_wave_files": 0,
+              "lookahead_reused": 0,
+              "lookahead_started": 0,
+              "lookahead_buffered": 0,
+              "lookahead_deferred": 0,
+              "lookahead_discarded": 0
+            },
+            "projected_fields": 6,
+            "estimated_width_bytes": 54,
+            "estimated_rows_per_scan": 1000
+          }
+        }
+      ],
+      "illustrative_gateway_replay": {
+        "provider": "aws_s3",
+        "catalog_revision": "illustrative-aws-s3-standard-2026-12-04",
+        "objective": "priced_storage_work",
+        "estimates": {
+          "auto": {
+            "api_usd": 0.005042,
+            "transfer_usd": 0.0,
+            "retrieval_usd": 0.0,
+            "usd_by_meter": {
+              "read": 0.005042,
+              "list": 0.0,
+              "transfer_bytes": 0.0
+            }
+          },
+          "budgeted": {
+            "api_usd": 0.001052,
+            "transfer_usd": 0.0,
+            "retrieval_usd": 0.0,
+            "usd_by_meter": {
+              "read": 0.001052,
+              "list": 0.0,
+              "transfer_bytes": 0.0
+            }
+          }
+        },
+        "choice": {
+          "candidate": {
+            "name": "budgeted",
+            "latency_seconds": 57.791838192846626,
+            "cost_per_execution": 0.001052,
+            "cost_unit": "USD per execution",
+            "body_bytes": 231939706,
+            "peak_retained_bytes": null
+          },
+          "cost_ratio": 0.20864736215787386,
+          "latency_ratio": 0.33232174041773904,
+          "score": 0.20864736215787386
+        }
+      }
+    }
+  }
+}

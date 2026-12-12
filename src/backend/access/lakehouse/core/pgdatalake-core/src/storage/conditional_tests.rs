@@ -1,0 +1,253 @@
+use std::time::Duration;
+
+use object_store::{Error, GetOptions, GetRange};
+use tiny_http::{Header, Method, Response, Server};
+
+use super::{runtime, Location, S3Options, StorageIo};
+
+const CASES: [(&str, u16, Option<&str>, &str); 6] = [
+    ("If-None-Match", 304, None, ""),
+    ("If-None-Match", 206, Some("bytes 0-0/8"), "a"),
+    ("If-None-Match", 403, None, ""),
+    ("If-Match", 412, None, ""),
+    ("If-None-Match", 200, None, "abcdefgh"),
+    ("If-None-Match", 206, Some("bytes 1-1/8"), "b"),
+];
+
+fn range_response(
+    status: u16,
+    content_range: Option<&str>,
+    body: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut response = Response::from_string(body).with_status_code(status);
+    let validator = if status == 304 {
+        "\"old\""
+    } else {
+        "\"current\""
+    };
+    for (name, value) in [
+        ("ETag", validator),
+        ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
+    ] {
+        response.add_header(Header::from_bytes(name, value).unwrap());
+    }
+    if let Some(value) = content_range {
+        response.add_header(Header::from_bytes("Content-Range", value).unwrap());
+    }
+    response
+}
+
+fn open_bound_fixture(endpoint: String) -> StorageIo {
+    let location = Location::S3 {
+        bucket: "fixture".into(),
+        key: "table/data.parquet".into(),
+    };
+    let s3 = S3Options {
+        endpoint: Some(endpoint),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("read-fixture".into()),
+        secret_access_key: Some("fixture-secret".into()),
+        path_style: true,
+    };
+    StorageIo::open_bound_s3(&location, &s3).unwrap()
+}
+
+#[test]
+fn scoped_conditional_range_classifies_wire_outcomes() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    let responder = std::thread::spawn(move || {
+        for (condition, status, content_range, body) in CASES {
+            let request = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .expect("one signed range GET for each probe");
+            assert_eq!(request.method(), &Method::Get);
+            assert_eq!(request.url(), "/fixture/table/data.parquet");
+            let header = |name: &'static str| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str())
+            };
+            assert_eq!(header("Range"), Some("bytes=0-0"));
+            assert_eq!(header(condition), Some("\"old\""));
+            let authorization = header("Authorization").expect("signed request");
+            assert!(authorization.contains("Credential=read-fixture/"));
+            let (signed, _) = authorization
+                .split_once("SignedHeaders=")
+                .unwrap()
+                .1
+                .split_once(',')
+                .unwrap();
+            let signed_header = condition.to_ascii_lowercase();
+            assert!(signed.split(';').any(|name| name == signed_header));
+            assert!(signed.split(';').any(|name| name == "range"));
+
+            request
+                .respond(range_response(status, content_range, body))
+                .unwrap();
+        }
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+    });
+
+    let key = StorageIo::full_path("table/data.parquet");
+    for (condition, status, content_range, _) in CASES {
+        let io = open_bound_fixture(endpoint.clone());
+        let mut options = GetOptions {
+            range: Some(GetRange::Bounded(0..1)),
+            ..Default::default()
+        };
+        if condition == "If-Match" {
+            options.if_match = Some("\"old\"".into());
+        } else {
+            options.if_none_match = Some("\"old\"".into());
+        }
+        let result = runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), io.store.get_opts(&key, options))
+                .await
+                .expect("fixture responds within the deadline")
+        });
+        match (status, content_range, result) {
+            (304, _, Err(Error::NotModified { .. }))
+            | (403, _, Err(Error::PermissionDenied { .. }))
+            | (412, _, Err(Error::Precondition { .. }))
+            | (200, None, Err(Error::Generic { .. }))
+            | (206, Some("bytes 1-1/8"), Err(Error::Generic { .. })) => {}
+            (206, Some("bytes 0-0/8"), Ok(result)) => {
+                assert_eq!(result.range, 0..1);
+                assert_eq!(result.meta.size, 8);
+                assert_eq!(result.meta.e_tag.as_deref(), Some("\"current\""));
+                assert_eq!(runtime().block_on(result.bytes()).unwrap(), b"a"[..]);
+            }
+            (status, _, result) => {
+                panic!("unexpected response classification for {status}: {result:?}")
+            }
+        }
+    }
+    responder.join().unwrap();
+}
+
+#[test]
+fn malformed_range_bodies_never_fill_the_block_cache() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let io = open_bound_fixture(format!("http://{}", server.server_addr()));
+    let responder = std::thread::spawn(move || {
+        for body in ["abcdefgh", "", "a"] {
+            let request = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .expect("one origin fetch per attempted fill");
+            assert_eq!(request.method(), &Method::Get);
+            assert_eq!(request.url(), "/fixture/table/data.parquet");
+            assert!(request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Range") && h.value.as_str() == "bytes=0-0"));
+            request
+                .respond(range_response(206, Some("bytes 0-0/8"), body))
+                .unwrap();
+        }
+    });
+
+    let cache = crate::cache::BlockCache::new(64);
+    let read = || cache.get_range(&io, "", "table/data.parquet", 0, 1);
+    for message in [
+        "exceeds its declared range",
+        "ends before its declared range",
+    ] {
+        let result = read();
+        assert!(
+            matches!(&result, Err(super::StorageError::Decode(reason)) if reason.contains(message)),
+            "{result:?}"
+        );
+        assert_eq!(cache.stats().3, 0);
+    }
+    assert_eq!(read().unwrap(), b"a");
+    assert_eq!(read().unwrap(), b"a");
+    assert_eq!(cache.stats(), (1, 3, 1, 1, 1));
+    responder.join().unwrap();
+}
+
+#[test]
+fn local_range_returns_an_error_if_the_open_file_shrinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.parquet");
+    std::fs::write(&file, b"abcd").unwrap();
+    let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let path = object_store::path::Path::from("data.parquet");
+
+    runtime().block_on(async {
+        use object_store::ObjectStore;
+        let range = store
+            .get_opts(
+                &path,
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..4)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.range, 0..4);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(2)
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(1), super::collect_range_body(range))
+            .await
+            .expect("an incomplete local range must return promptly");
+        assert!(result.is_err(), "{result:?}");
+    });
+}
+
+/// What a ranged read's response carries about the whole object (spec 23
+/// §5): an S3 answer names the full length in `Content-Range` and sends its
+/// `ETag`; a `file://` answer is the opened file's stat, with an `ETag` the
+/// store builds from inode, mtime and length.
+#[test]
+fn ranged_read_returns_the_object_length_and_etag() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let io = open_bound_fixture(format!("http://{}", server.server_addr()));
+    let responder = std::thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .expect("one signed range GET");
+        request
+            .respond(range_response(206, Some("bytes 4-7/16"), "wxyz"))
+            .unwrap();
+    });
+    let (bytes, meta) = io.get_range_with_meta("table/data.parquet", 4, 4).unwrap();
+    assert_eq!(bytes, b"wxyz");
+    assert_eq!(
+        meta,
+        super::ObjectMetadata {
+            size: 16,
+            e_tag: Some("\"current\"".into())
+        }
+    );
+    responder.join().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.parquet"), b"0123456789abcdef").unwrap();
+    let local = super::StorageIo::test_handle(
+        Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+        "test-local-meta",
+    );
+    let (bytes, meta) = local.get_range_with_meta("data.parquet", 4, 4).unwrap();
+    assert_eq!(bytes, b"4567");
+    assert_eq!(meta.size, 16);
+    let etag = meta.e_tag.expect("the local store builds an ETag");
+    // `"<inode>-<mtime>-<length>"`: the length is the object's, in hex
+    let parts: Vec<&str> = etag.trim_matches('"').split('-').collect();
+    assert_eq!(parts.len(), 3, "{etag}");
+    assert_eq!(parts[2], "10", "{etag}");
+}

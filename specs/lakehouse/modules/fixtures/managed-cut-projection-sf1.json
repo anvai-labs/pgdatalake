@@ -1,0 +1,1600 @@
+{
+  "scale": "sf1",
+  "rounds": 1,
+  "proxy_tcp_nodelay": true,
+  "effective_scan_settings": {
+    "max_parallel_workers_per_gather": 0,
+    "jit": "off",
+    "telemetry": "on",
+    "telemetry_storage_attempts": "on"
+  },
+  "script_sha256": "67f2af8ab46ea6fef586c7b20b74fbb3b9af7908e05c9821ae9d4e3d2d370f28",
+  "local_client_install_module_sha256": "17929bbae32484b6dd9ec3cc9586dca483d7e1f15a8e96c453c7ae67efa8ef41",
+  "reader_settings": {
+    "default_statistics_target": "100",
+    "enable_hashagg": "on",
+    "lakehouse.cache_enabled": "on",
+    "lakehouse.file_open_concurrency": "1",
+    "lakehouse.file_open_server_limit": "4",
+    "lakehouse.read_coalescing": "on",
+    "lakehouse.read_window_growth": "budgeted",
+    "lakehouse.reuse_max_bytes": "67108864",
+    "lakehouse.reuse_metadata": "off",
+    "lakehouse.skip_file_head": "on",
+    "lakehouse.stats_memo_tables": "64",
+    "lakehouse.stats_source": "recorded",
+    "lakehouse.transport_pool": "off",
+    "work_mem": "4096"
+  },
+  "v3_schema_id": 0,
+  "v3_spec_id": 0,
+  "source": "tpcds_sf1.catalog_sales",
+  "source_uuid": "01a20b45-567b-72a1-b3c2-40cac1b22dc5",
+  "source_pin": "6059338192992041751",
+  "v3_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+  "v3_pin": "9211299717683394293",
+  "source_rows": 1441548,
+  "v3_files": 22,
+  "identity_values": 22,
+  "postgres": "20devel",
+  "extension": "1.42",
+  "trino": "484",
+  "shapes": {
+    "three_columns": {
+      "reference_sha256": "6058e72c0cd3350b3eeaf814a06bfc8a7412928e517ac61aa2bff5ae69c2f9b3",
+      "calibration": {
+        "managed_on": {
+          "sample": {
+            "methods": {
+              "GET": 33
+            },
+            "bytes": 145884,
+            "parquet_files": 1,
+            "client_ms": 96.736,
+            "managed_published": {
+              "scope": "backend_executor_calls",
+              "source": "tableam_getnextslot",
+              "file_opens": 1,
+              "row_groups_pruned": 0,
+              "row_groups_examined": 9,
+              "parallel_workers_included": false
+            },
+            "server_ms": 93.423,
+            "executor_active_ms": 92.132551,
+            "storage_attempts": 33,
+            "whole_gets": 3,
+            "range_gets": 30
+          },
+          "trace": {
+            "shared": {
+              "gets": 4,
+              "heads": 0,
+              "response_bytes": 24617
+            },
+            "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+            "observed_file": {
+              "gets": 29,
+              "heads": 0,
+              "response_bytes": 121267
+            },
+            "ranges": [
+              [
+                4,
+                74
+              ],
+              [
+                74,
+                6169
+              ],
+              [
+                6169,
+                13644
+              ],
+              [
+                13644,
+                13714
+              ],
+              [
+                13714,
+                20240
+              ],
+              [
+                20240,
+                27696
+              ],
+              [
+                27696,
+                27766
+              ],
+              [
+                27766,
+                33265
+              ],
+              [
+                33265,
+                40707
+              ],
+              [
+                40707,
+                40777
+              ],
+              [
+                40777,
+                46246
+              ],
+              [
+                46246,
+                53755
+              ],
+              [
+                53755,
+                53825
+              ],
+              [
+                53825,
+                60406
+              ],
+              [
+                60406,
+                67858
+              ],
+              [
+                67858,
+                67928
+              ],
+              [
+                67928,
+                73478
+              ],
+              [
+                73478,
+                80931
+              ],
+              [
+                80931,
+                81001
+              ],
+              [
+                81001,
+                86599
+              ],
+              [
+                86599,
+                94051
+              ],
+              [
+                94051,
+                94121
+              ],
+              [
+                94121,
+                99630
+              ],
+              [
+                99630,
+                107083
+              ],
+              [
+                107083,
+                107150
+              ],
+              [
+                107150,
+                111915
+              ],
+              [
+                111915,
+                118297
+              ],
+              [
+                118297,
+                121263
+              ],
+              [
+                121263,
+                121271
+              ]
+            ]
+          },
+          "candidates": [
+            {
+              "leaves": [
+                0,
+                1,
+                2
+              ],
+              "scope": {
+                "table_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+                "snapshot_id": "9211299717683394293",
+                "visibility": "ce76ed5468d155d8d295d4a2e34c36ed569a29abe9cc274e1232289f7d495079",
+                "geometry": "a032ba097535f2e08f7c33af91b4e62595cca2165578c64c7b8723b8438819c3",
+                "reader_profile": "e6619cd0adb2af360df3f0aef61e7ce3fc5c18ba72819fdfab6d20ee6e2e85b0"
+              },
+              "forecasts": {
+                "changed_profile": null,
+                "interior": {
+                  "file": {
+                    "gets": 17,
+                    "heads": 0,
+                    "response_bytes": 69350
+                  },
+                  "with_shared": {
+                    "gets": 21,
+                    "heads": 0,
+                    "response_bytes": 93967
+                  }
+                },
+                "partial": null,
+                "point": {
+                  "file": {
+                    "gets": 8,
+                    "heads": 0,
+                    "response_bytes": 30125
+                  },
+                  "with_shared": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 54742
+                  }
+                },
+                "prefix": {
+                  "file": {
+                    "gets": 17,
+                    "heads": 0,
+                    "response_bytes": 70828
+                  },
+                  "with_shared": {
+                    "gets": 21,
+                    "heads": 0,
+                    "response_bytes": 95445
+                  }
+                },
+                "suffix": {
+                  "file": {
+                    "gets": 17,
+                    "heads": 0,
+                    "response_bytes": 67516
+                  },
+                  "with_shared": {
+                    "gets": 21,
+                    "heads": 0,
+                    "response_bytes": 92133
+                  }
+                }
+              }
+            }
+          ],
+          "compatible_leaves": [
+            0,
+            1,
+            2
+          ]
+        },
+        "fdw_on": {
+          "sample": {
+            "methods": {
+              "GET": 33
+            },
+            "bytes": 145884,
+            "parquet_files": 1,
+            "client_ms": 77.603,
+            "row_groups_examined": 9,
+            "row_groups_pruned": 0,
+            "server_ms": 74.295,
+            "executor_active_ms": 73.427787,
+            "storage_attempts": 33,
+            "whole_gets": 3,
+            "range_gets": 30
+          },
+          "trace": {
+            "shared": {
+              "gets": 4,
+              "heads": 0,
+              "response_bytes": 24617
+            },
+            "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+            "observed_file": {
+              "gets": 29,
+              "heads": 0,
+              "response_bytes": 121267
+            },
+            "ranges": [
+              [
+                4,
+                74
+              ],
+              [
+                74,
+                6169
+              ],
+              [
+                6169,
+                13644
+              ],
+              [
+                13644,
+                13714
+              ],
+              [
+                13714,
+                20240
+              ],
+              [
+                20240,
+                27696
+              ],
+              [
+                27696,
+                27766
+              ],
+              [
+                27766,
+                33265
+              ],
+              [
+                33265,
+                40707
+              ],
+              [
+                40707,
+                40777
+              ],
+              [
+                40777,
+                46246
+              ],
+              [
+                46246,
+                53755
+              ],
+              [
+                53755,
+                53825
+              ],
+              [
+                53825,
+                60406
+              ],
+              [
+                60406,
+                67858
+              ],
+              [
+                67858,
+                67928
+              ],
+              [
+                67928,
+                73478
+              ],
+              [
+                73478,
+                80931
+              ],
+              [
+                80931,
+                81001
+              ],
+              [
+                81001,
+                86599
+              ],
+              [
+                86599,
+                94051
+              ],
+              [
+                94051,
+                94121
+              ],
+              [
+                94121,
+                99630
+              ],
+              [
+                99630,
+                107083
+              ],
+              [
+                107083,
+                107150
+              ],
+              [
+                107150,
+                111915
+              ],
+              [
+                111915,
+                118297
+              ],
+              [
+                118297,
+                121263
+              ],
+              [
+                121263,
+                121271
+              ]
+            ]
+          },
+          "candidates": [
+            {
+              "leaves": [
+                0,
+                1,
+                2
+              ],
+              "scope": {
+                "visibility": "9e511d95c152f43b51a81fce08acd63636e219dbc6cf7071e4bdb0da7addf193",
+                "table_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+                "snapshot_id": "9211299717683394293",
+                "geometry": "a032ba097535f2e08f7c33af91b4e62595cca2165578c64c7b8723b8438819c3",
+                "reader_profile": "5730d169ef75ce60d0a1960e04b9750eb69a7294ebbf63b5741dc06ddf6b98e3"
+              },
+              "forecasts": {
+                "changed_profile": null,
+                "interior": {
+                  "file": {
+                    "gets": 17,
+                    "heads": 0,
+                    "response_bytes": 69350
+                  },
+                  "with_shared": {
+                    "gets": 21,
+                    "heads": 0,
+                    "response_bytes": 93967
+                  }
+                },
+                "partial": null,
+                "point": {
+                  "file": {
+                    "gets": 8,
+                    "heads": 0,
+                    "response_bytes": 30125
+                  },
+                  "with_shared": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 54742
+                  }
+                },
+                "prefix": {
+                  "file": {
+                    "gets": 17,
+                    "heads": 0,
+                    "response_bytes": 70828
+                  },
+                  "with_shared": {
+                    "gets": 21,
+                    "heads": 0,
+                    "response_bytes": 95445
+                  }
+                },
+                "suffix": {
+                  "file": {
+                    "gets": 17,
+                    "heads": 0,
+                    "response_bytes": 67516
+                  },
+                  "with_shared": {
+                    "gets": 21,
+                    "heads": 0,
+                    "response_bytes": 92133
+                  }
+                }
+              }
+            }
+          ],
+          "compatible_leaves": [
+            0,
+            1,
+            2
+          ]
+        }
+      },
+      "held_out": {
+        "prefix": {
+          "result_sha256": "f41e3ae496efe02d5a805357fc4a7317d3582ef3ea24513329e218ae36c6cad3",
+          "matching_rows": 32777,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 21
+                },
+                "bytes": 95445,
+                "parquet_files": 1,
+                "client_ms": 76.561,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 4,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 72.109,
+                "executor_active_ms": 70.81006,
+                "storage_attempts": 21,
+                "whole_gets": 3,
+                "range_gets": 18
+              },
+              "file": {
+                "gets": 17,
+                "heads": 0,
+                "response_bytes": 70828
+              },
+              "ranges_sha256": "ebd6d067379f75a9af008492f51cd2be92dca38bcf1045ea6dbadbbac4f35c53",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 21
+                },
+                "bytes": 95445,
+                "parquet_files": 1,
+                "client_ms": 53.765,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 4,
+                "server_ms": 50.292,
+                "executor_active_ms": 49.245062,
+                "storage_attempts": 21,
+                "whole_gets": 3,
+                "range_gets": 18
+              },
+              "file": {
+                "gets": 17,
+                "heads": 0,
+                "response_bytes": 70828
+              },
+              "ranges_sha256": "ebd6d067379f75a9af008492f51cd2be92dca38bcf1045ea6dbadbbac4f35c53",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        },
+        "suffix": {
+          "result_sha256": "178e791e14c24e4828727717a5ffaeae0fb8eb49e23e0f0f289f19a17e00f630",
+          "matching_rows": 31565,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 21
+                },
+                "bytes": 92133,
+                "parquet_files": 1,
+                "client_ms": 70.98,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 4,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 68.023,
+                "executor_active_ms": 66.669333,
+                "storage_attempts": 21,
+                "whole_gets": 3,
+                "range_gets": 18
+              },
+              "file": {
+                "gets": 17,
+                "heads": 0,
+                "response_bytes": 67516
+              },
+              "ranges_sha256": "e0dbe91976f69db222a6d00d826b01bd1ada2661364dd46637efd39b750ed892",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 21
+                },
+                "bytes": 92133,
+                "parquet_files": 1,
+                "client_ms": 56.7,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 4,
+                "server_ms": 53.393,
+                "executor_active_ms": 52.425389,
+                "storage_attempts": 21,
+                "whole_gets": 3,
+                "range_gets": 18
+              },
+              "file": {
+                "gets": 17,
+                "heads": 0,
+                "response_bytes": 67516
+              },
+              "ranges_sha256": "e0dbe91976f69db222a6d00d826b01bd1ada2661364dd46637efd39b750ed892",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        },
+        "interior": {
+          "result_sha256": "2fd2b126eca9259a5a09b44f7a1dbfe9294fff915b0f76fe8af6d0df99075031",
+          "matching_rows": 32773,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 21
+                },
+                "bytes": 93967,
+                "parquet_files": 1,
+                "client_ms": 71.775,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 4,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 67.87,
+                "executor_active_ms": 66.474547,
+                "storage_attempts": 21,
+                "whole_gets": 3,
+                "range_gets": 18
+              },
+              "file": {
+                "gets": 17,
+                "heads": 0,
+                "response_bytes": 69350
+              },
+              "ranges_sha256": "be343faa7df597f4c50b416bc571ceffc78c1bdeb247855bae379c030c8caf1e",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 21
+                },
+                "bytes": 93967,
+                "parquet_files": 1,
+                "client_ms": 54.285,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 4,
+                "server_ms": 50.885,
+                "executor_active_ms": 50.004994,
+                "storage_attempts": 21,
+                "whole_gets": 3,
+                "range_gets": 18
+              },
+              "file": {
+                "gets": 17,
+                "heads": 0,
+                "response_bytes": 69350
+              },
+              "ranges_sha256": "be343faa7df597f4c50b416bc571ceffc78c1bdeb247855bae379c030c8caf1e",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        },
+        "point": {
+          "result_sha256": "1f4f6ba9bac128bf8aea015804b3c8a3a2e67fddcbf09d57b994ef323b5cc970",
+          "matching_rows": 14,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 12
+                },
+                "bytes": 54742,
+                "parquet_files": 1,
+                "client_ms": 52.444,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 7,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 49.265,
+                "executor_active_ms": 48.061505,
+                "storage_attempts": 12,
+                "whole_gets": 3,
+                "range_gets": 9
+              },
+              "file": {
+                "gets": 8,
+                "heads": 0,
+                "response_bytes": 30125
+              },
+              "ranges_sha256": "5044c0ab6dd7bf49b3094abf4642528e4b6b4d049ea78fcffa59e6bb2a78d03f",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 12
+                },
+                "bytes": 54742,
+                "parquet_files": 1,
+                "client_ms": 41.18,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 7,
+                "server_ms": 38.276,
+                "executor_active_ms": 37.338698,
+                "storage_attempts": 12,
+                "whole_gets": 3,
+                "range_gets": 9
+              },
+              "file": {
+                "gets": 8,
+                "heads": 0,
+                "response_bytes": 30125
+              },
+              "ranges_sha256": "5044c0ab6dd7bf49b3094abf4642528e4b6b4d049ea78fcffa59e6bb2a78d03f",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        }
+      }
+    },
+    "two_columns": {
+      "reference_sha256": "c20d2eb4473f4ce1205ad5ffd3d7ecdde5f718d199674077e7a8ac007b89c824",
+      "calibration": {
+        "managed_on": {
+          "sample": {
+            "methods": {
+              "GET": 24
+            },
+            "bytes": 79810,
+            "parquet_files": 1,
+            "client_ms": 78.37,
+            "managed_published": {
+              "scope": "backend_executor_calls",
+              "source": "tableam_getnextslot",
+              "file_opens": 1,
+              "row_groups_pruned": 0,
+              "row_groups_examined": 9,
+              "parallel_workers_included": false
+            },
+            "server_ms": 73.97,
+            "executor_active_ms": 72.572324,
+            "storage_attempts": 24,
+            "whole_gets": 3,
+            "range_gets": 21
+          },
+          "trace": {
+            "shared": {
+              "gets": 4,
+              "heads": 0,
+              "response_bytes": 24617
+            },
+            "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+            "observed_file": {
+              "gets": 20,
+              "heads": 0,
+              "response_bytes": 55193
+            },
+            "ranges": [
+              [
+                4,
+                74
+              ],
+              [
+                74,
+                6169
+              ],
+              [
+                13644,
+                13714
+              ],
+              [
+                13714,
+                20240
+              ],
+              [
+                27696,
+                27766
+              ],
+              [
+                27766,
+                33265
+              ],
+              [
+                40707,
+                40777
+              ],
+              [
+                40777,
+                46246
+              ],
+              [
+                53755,
+                53825
+              ],
+              [
+                53825,
+                60406
+              ],
+              [
+                67858,
+                67928
+              ],
+              [
+                67928,
+                73478
+              ],
+              [
+                80931,
+                81001
+              ],
+              [
+                81001,
+                86599
+              ],
+              [
+                94051,
+                94121
+              ],
+              [
+                94121,
+                99630
+              ],
+              [
+                107083,
+                107150
+              ],
+              [
+                107150,
+                111915
+              ],
+              [
+                118297,
+                121263
+              ],
+              [
+                121263,
+                121271
+              ]
+            ]
+          },
+          "candidates": [
+            {
+              "leaves": [
+                0,
+                1
+              ],
+              "scope": {
+                "table_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+                "snapshot_id": "9211299717683394293",
+                "visibility": "ce76ed5468d155d8d295d4a2e34c36ed569a29abe9cc274e1232289f7d495079",
+                "geometry": "179d2f6a01cd7e1a25654129804323f7c8edb967ff01295a23cc6f4be43eea35",
+                "reader_profile": "e6619cd0adb2af360df3f0aef61e7ce3fc5c18ba72819fdfab6d20ee6e2e85b0"
+              },
+              "forecasts": {
+                "changed_profile": null,
+                "interior": {
+                  "file": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 32031
+                  },
+                  "with_shared": {
+                    "gets": 16,
+                    "heads": 0,
+                    "response_bytes": 56648
+                  }
+                },
+                "partial": null,
+                "point": {
+                  "file": {
+                    "gets": 6,
+                    "heads": 0,
+                    "response_bytes": 15164
+                  },
+                  "with_shared": {
+                    "gets": 10,
+                    "heads": 0,
+                    "response_bytes": 39781
+                  }
+                },
+                "prefix": {
+                  "file": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 33494
+                  },
+                  "with_shared": {
+                    "gets": 16,
+                    "heads": 0,
+                    "response_bytes": 58111
+                  }
+                },
+                "suffix": {
+                  "file": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 31324
+                  },
+                  "with_shared": {
+                    "gets": 16,
+                    "heads": 0,
+                    "response_bytes": 55941
+                  }
+                }
+              }
+            },
+            {
+              "leaves": [
+                0,
+                1,
+                2
+              ],
+              "scope": {
+                "table_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+                "snapshot_id": "9211299717683394293",
+                "visibility": "ce76ed5468d155d8d295d4a2e34c36ed569a29abe9cc274e1232289f7d495079",
+                "geometry": "a032ba097535f2e08f7c33af91b4e62595cca2165578c64c7b8723b8438819c3",
+                "reader_profile": "e6619cd0adb2af360df3f0aef61e7ce3fc5c18ba72819fdfab6d20ee6e2e85b0"
+              },
+              "forecasts": {
+                "changed_profile": null,
+                "interior": null,
+                "partial": null,
+                "point": null,
+                "prefix": null,
+                "suffix": null
+              }
+            }
+          ],
+          "compatible_leaves": [
+            0,
+            1
+          ]
+        },
+        "fdw_on": {
+          "sample": {
+            "methods": {
+              "GET": 24
+            },
+            "bytes": 79810,
+            "parquet_files": 1,
+            "client_ms": 63.722,
+            "row_groups_examined": 9,
+            "row_groups_pruned": 0,
+            "server_ms": 60.469,
+            "executor_active_ms": 59.573898,
+            "storage_attempts": 24,
+            "whole_gets": 3,
+            "range_gets": 21
+          },
+          "trace": {
+            "shared": {
+              "gets": 4,
+              "heads": 0,
+              "response_bytes": 24617
+            },
+            "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+            "observed_file": {
+              "gets": 20,
+              "heads": 0,
+              "response_bytes": 55193
+            },
+            "ranges": [
+              [
+                4,
+                74
+              ],
+              [
+                74,
+                6169
+              ],
+              [
+                13644,
+                13714
+              ],
+              [
+                13714,
+                20240
+              ],
+              [
+                27696,
+                27766
+              ],
+              [
+                27766,
+                33265
+              ],
+              [
+                40707,
+                40777
+              ],
+              [
+                40777,
+                46246
+              ],
+              [
+                53755,
+                53825
+              ],
+              [
+                53825,
+                60406
+              ],
+              [
+                67858,
+                67928
+              ],
+              [
+                67928,
+                73478
+              ],
+              [
+                80931,
+                81001
+              ],
+              [
+                81001,
+                86599
+              ],
+              [
+                94051,
+                94121
+              ],
+              [
+                94121,
+                99630
+              ],
+              [
+                107083,
+                107150
+              ],
+              [
+                107150,
+                111915
+              ],
+              [
+                118297,
+                121263
+              ],
+              [
+                121263,
+                121271
+              ]
+            ]
+          },
+          "candidates": [
+            {
+              "leaves": [
+                0,
+                1
+              ],
+              "scope": {
+                "visibility": "9e511d95c152f43b51a81fce08acd63636e219dbc6cf7071e4bdb0da7addf193",
+                "table_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+                "snapshot_id": "9211299717683394293",
+                "geometry": "179d2f6a01cd7e1a25654129804323f7c8edb967ff01295a23cc6f4be43eea35",
+                "reader_profile": "5730d169ef75ce60d0a1960e04b9750eb69a7294ebbf63b5741dc06ddf6b98e3"
+              },
+              "forecasts": {
+                "changed_profile": null,
+                "interior": {
+                  "file": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 32031
+                  },
+                  "with_shared": {
+                    "gets": 16,
+                    "heads": 0,
+                    "response_bytes": 56648
+                  }
+                },
+                "partial": null,
+                "point": {
+                  "file": {
+                    "gets": 6,
+                    "heads": 0,
+                    "response_bytes": 15164
+                  },
+                  "with_shared": {
+                    "gets": 10,
+                    "heads": 0,
+                    "response_bytes": 39781
+                  }
+                },
+                "prefix": {
+                  "file": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 33494
+                  },
+                  "with_shared": {
+                    "gets": 16,
+                    "heads": 0,
+                    "response_bytes": 58111
+                  }
+                },
+                "suffix": {
+                  "file": {
+                    "gets": 12,
+                    "heads": 0,
+                    "response_bytes": 31324
+                  },
+                  "with_shared": {
+                    "gets": 16,
+                    "heads": 0,
+                    "response_bytes": 55941
+                  }
+                }
+              }
+            },
+            {
+              "leaves": [
+                0,
+                1,
+                2
+              ],
+              "scope": {
+                "visibility": "9e511d95c152f43b51a81fce08acd63636e219dbc6cf7071e4bdb0da7addf193",
+                "table_uuid": "01a2635a-7c7f-75a5-a20d-95093e319b49",
+                "snapshot_id": "9211299717683394293",
+                "geometry": "a032ba097535f2e08f7c33af91b4e62595cca2165578c64c7b8723b8438819c3",
+                "reader_profile": "5730d169ef75ce60d0a1960e04b9750eb69a7294ebbf63b5741dc06ddf6b98e3"
+              },
+              "forecasts": {
+                "changed_profile": null,
+                "interior": null,
+                "partial": null,
+                "point": null,
+                "prefix": null,
+                "suffix": null
+              }
+            }
+          ],
+          "compatible_leaves": [
+            0,
+            1
+          ]
+        }
+      },
+      "held_out": {
+        "prefix": {
+          "result_sha256": "f9bfb4ae1b1b4457e0df2af5be53347b31b1288c830422c1998f11d47bce05cb",
+          "matching_rows": 32777,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 16
+                },
+                "bytes": 58111,
+                "parquet_files": 1,
+                "client_ms": 62.936,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 4,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 58.359,
+                "executor_active_ms": 57.160022,
+                "storage_attempts": 16,
+                "whole_gets": 3,
+                "range_gets": 13
+              },
+              "file": {
+                "gets": 12,
+                "heads": 0,
+                "response_bytes": 33494
+              },
+              "ranges_sha256": "27a91f8aec08e56fef2e30830618f960a38b0d85efbf01ba5a56b57ce15091ef",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 16
+                },
+                "bytes": 58111,
+                "parquet_files": 1,
+                "client_ms": 56.542,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 4,
+                "server_ms": 53.503,
+                "executor_active_ms": 52.197971,
+                "storage_attempts": 16,
+                "whole_gets": 3,
+                "range_gets": 13
+              },
+              "file": {
+                "gets": 12,
+                "heads": 0,
+                "response_bytes": 33494
+              },
+              "ranges_sha256": "27a91f8aec08e56fef2e30830618f960a38b0d85efbf01ba5a56b57ce15091ef",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        },
+        "suffix": {
+          "result_sha256": "6a207bae10cd2bb2defdb037bb2f6dcb750c36288d5b67c3c8d3343d464a83f9",
+          "matching_rows": 31565,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 16
+                },
+                "bytes": 55941,
+                "parquet_files": 1,
+                "client_ms": 62.137,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 4,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 59.078,
+                "executor_active_ms": 57.912222,
+                "storage_attempts": 16,
+                "whole_gets": 3,
+                "range_gets": 13
+              },
+              "file": {
+                "gets": 12,
+                "heads": 0,
+                "response_bytes": 31324
+              },
+              "ranges_sha256": "21b557b88d3b093ddd77105bf5b780705141758b682039b585f8e87ee795d449",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 16
+                },
+                "bytes": 55941,
+                "parquet_files": 1,
+                "client_ms": 49.945,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 4,
+                "server_ms": 46.479,
+                "executor_active_ms": 45.542689,
+                "storage_attempts": 16,
+                "whole_gets": 3,
+                "range_gets": 13
+              },
+              "file": {
+                "gets": 12,
+                "heads": 0,
+                "response_bytes": 31324
+              },
+              "ranges_sha256": "21b557b88d3b093ddd77105bf5b780705141758b682039b585f8e87ee795d449",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        },
+        "interior": {
+          "result_sha256": "49073f6c0a6031bae06123d622e933fae50ea30485d0e7507c107575325dbf23",
+          "matching_rows": 32773,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 16
+                },
+                "bytes": 56648,
+                "parquet_files": 1,
+                "client_ms": 66.293,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 4,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 62.897,
+                "executor_active_ms": 61.50314,
+                "storage_attempts": 16,
+                "whole_gets": 3,
+                "range_gets": 13
+              },
+              "file": {
+                "gets": 12,
+                "heads": 0,
+                "response_bytes": 32031
+              },
+              "ranges_sha256": "d2e4331e6dd0b9a41f83d9298811a29024569d1f53f509e45cb6d7f73a0d84a4",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 16
+                },
+                "bytes": 56648,
+                "parquet_files": 1,
+                "client_ms": 52.311,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 4,
+                "server_ms": 48.855,
+                "executor_active_ms": 47.758556,
+                "storage_attempts": 16,
+                "whole_gets": 3,
+                "range_gets": 13
+              },
+              "file": {
+                "gets": 12,
+                "heads": 0,
+                "response_bytes": 32031
+              },
+              "ranges_sha256": "d2e4331e6dd0b9a41f83d9298811a29024569d1f53f509e45cb6d7f73a0d84a4",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        },
+        "point": {
+          "result_sha256": "17d8893ac8354c2bb0236f28e347b7c5c8ae5520f37b0efc891ce32be5473a68",
+          "matching_rows": 14,
+          "arms": {
+            "managed_on": {
+              "sample": {
+                "methods": {
+                  "GET": 10
+                },
+                "bytes": 39781,
+                "parquet_files": 1,
+                "client_ms": 51.717,
+                "managed_published": {
+                  "scope": "backend_executor_calls",
+                  "source": "tableam_getnextslot",
+                  "file_opens": 1,
+                  "row_groups_pruned": 7,
+                  "row_groups_examined": 9,
+                  "parallel_workers_included": false
+                },
+                "server_ms": 48.535,
+                "executor_active_ms": 46.903486,
+                "storage_attempts": 10,
+                "whole_gets": 3,
+                "range_gets": 7
+              },
+              "file": {
+                "gets": 6,
+                "heads": 0,
+                "response_bytes": 15164
+              },
+              "ranges_sha256": "824d98b90fde4e275a6c54e328ba2aed12aac48b0a5f1764ad266914a896fcaa",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            },
+            "fdw_on": {
+              "sample": {
+                "methods": {
+                  "GET": 10
+                },
+                "bytes": 39781,
+                "parquet_files": 1,
+                "client_ms": 36.071,
+                "row_groups_examined": 9,
+                "row_groups_pruned": 7,
+                "server_ms": 33.203,
+                "executor_active_ms": 32.275914,
+                "storage_attempts": 10,
+                "whole_gets": 3,
+                "range_gets": 7
+              },
+              "file": {
+                "gets": 6,
+                "heads": 0,
+                "response_bytes": 15164
+              },
+              "ranges_sha256": "824d98b90fde4e275a6c54e328ba2aed12aac48b0a5f1764ad266914a896fcaa",
+              "ranges_match": true,
+              "shared_sha256": "7d0cc54fe01edd7e322e81fcc357c2fd4ff7900f3d9f0de408587b567e1dafb7",
+              "totals_match": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "driver_sha256": "2eccd3e2d1d5f817a0c07302a56a8deff6d987f0e598edc0dce90f835286615b",
+  "fixture_sha256": "b86ae20f1797f3cb3b45d304a24ac4e0629e71980ba6a60602bd8b70fc06ba1b",
+  "geometry_fixture_sha256": "28b55988578f6c55b9d55b7a7558b7301da3b5269bae85f23f8e91b9b3d87d21",
+  "file": {
+    "bytes": 121271,
+    "footer_sha256": "80bfd4c9c479315bb9c5af3f57598bd4161fc43460742c5d6e0276aa53c416b5",
+    "footer_zlib_base64": "eJy11V9IU1EcB/Bz7+7m1TnIhx2dSI2gXysSCYx6CCOIiAiKYPZYrlYNnH/WNehlzT0YypCQYSIjSpaIROoeUkSHVJiiUa3NoPYgPlgME3UlPazonG0Hg7vaxrh72eU39v3effjtHj1vOHdGLTVYGq16DdIL+/gK1Q1Hi5lPXQs2yWo3C+kPWqU7Zg3Cnm+iwWc4DqhKLxiOaETBkPyOvhS7XBy+iT0cnAKxqkKss6Hka+cKI1OGaVkZMhzSkxI9rU2+IfR3fPI20vnhOIcfXob+SvBypCNexNI4tNMhn2btoL8uXbHmxKsS/LRA4AppuIZkDQdNGaYZG/BQnKeZIOL7EQ79Xy0c4aAvwiklt+7iccIKsS8c+JdoS/Eulse8aIt8mo/drBPPSLAa5OHRFJ9Zb2/uej6XKqlHVPDc52x+vjEVLI+qlPLzbnJ42wyulypYG6Mt8XKWx8ySuyeb5uM37MR+CYa6BFi5J2T2q8zdb3AjtX1EBQ8uZPN7kRCgIyEo5hfj8KQZvN1q6PlFW17tYXk/ynda5NN8/Ebv4uE26ImoYTGkzuxXl7vf01jKj6jgjax+gTkNbL/WKOX3vZ3Hsesw80kD7nna8mE/y2NmtEU+zccv6MQTEgQCRbA2UpTZb3fufv3tqf8vUcHPotn8lv0i+P2KnRwT5OSI1kP0uQijT2jL+xqWx8xoi3yaj9+ME09KEPotgichFvz8W95K7R9RwQOL2fzcm8Uwu1GslN/XLQ5PXYKYuwRCm7Rl/CjLY2a0RT7Nf//CCyXQPV9S8P51p/2ICna9yeoX1MLstFYpv16yf131sP5WC6EgbXl8guUxM9oin+a/fwMPSiHqLS14/4LMb1qL3/3r+eexYwvu4CDUqYPeTp0SfKQiOEdOj7Ow1acDXxctOX+axTExWiKf5qpHOlbsOHoVfB91sBTWFXz4usd5EkpJsG+EQyZTS4Ojtc0qVdsd1ZLD1tRsvG113LI1Nxlrj9UaTZY2W+M1Y1NNwwHUq0XowsmLh/8Ax4Ct2Q==",
+    "field_names": [
+      "grp",
+      "item",
+      "qty"
+    ],
+    "item_bounds": [
+      [
+        1,
+        2035
+      ],
+      [
+        2035,
+        4105
+      ],
+      [
+        4105,
+        6131
+      ],
+      [
+        6133,
+        8132
+      ],
+      [
+        8132,
+        10195
+      ],
+      [
+        10195,
+        12241
+      ],
+      [
+        12241,
+        14263
+      ],
+      [
+        14263,
+        16289
+      ],
+      [
+        16289,
+        17999
+      ]
+    ],
+    "envelopes": [
+      [
+        4,
+        13644
+      ],
+      [
+        13644,
+        27696
+      ],
+      [
+        27696,
+        40707
+      ],
+      [
+        40707,
+        53755
+      ],
+      [
+        53755,
+        67858
+      ],
+      [
+        67858,
+        80931
+      ],
+      [
+        80931,
+        94051
+      ],
+      [
+        94051,
+        107083
+      ],
+      [
+        107083,
+        118297
+      ]
+    ],
+    "acquisition": {
+      "methods": {
+        "HEAD": 1,
+        "GET": 2
+      },
+      "bytes": 68510,
+      "parquet_files": 1
+    }
+  },
+  "band": 26942,
+  "targets": {
+    "prefix": {
+      "predicate": "grp=26942 AND item<=8132",
+      "groups": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "suffix": {
+      "predicate": "grp=26942 AND item>=10195",
+      "groups": [
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    "interior": {
+      "predicate": "grp=26942 AND item>=6133 AND item<=14263",
+      "groups": [
+        3,
+        4,
+        5,
+        6,
+        7
+      ]
+    },
+    "point": {
+      "predicate": "grp=26942 AND item>=8132 AND item<=8132",
+      "groups": [
+        3,
+        4
+      ]
+    }
+  },
+  "projection_parity": {
+    "three_columns": {
+      "expected_leaves": [
+        0,
+        1,
+        2
+      ],
+      "calibration_match": true,
+      "held_out": {
+        "prefix": true,
+        "suffix": true,
+        "interior": true,
+        "point": true
+      }
+    },
+    "two_columns": {
+      "expected_leaves": [
+        0,
+        1
+      ],
+      "calibration_match": true,
+      "held_out": {
+        "prefix": true,
+        "suffix": true,
+        "interior": true,
+        "point": true
+      }
+    }
+  }
+}

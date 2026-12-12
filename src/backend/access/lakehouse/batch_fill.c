@@ -11,6 +11,7 @@
 
 #include "catalog/pg_type_d.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
 #include "utils/builtins.h"
 #include "datatype/timestamp.h"
 #include "varatt.h"
@@ -26,6 +27,98 @@ enum
 	LAKE_PG_EPOCH_DAYS = 10957,
 	LAKE_PG_DATE_MIN_DAYS = -2451545
 };
+
+/*
+ * An Iceberg timestamp value (microseconds since 1970-01-01) in
+ * PostgreSQL's epoch and range: false when the shift overflows (the top of
+ * PostgreSQL's range does not fit in the file's epoch), when the value is
+ * the not-finite sentinel -- in the file, or landed on after the shift --
+ * or when it is outside what timestamp_in accepts. #186: the fast path used
+ * to check only the shift's overflow, so a value that shifted onto DT_NOBEGIN
+ * read back as -infinity, and anything below PostgreSQL's lower bound reached
+ * the executor where the text path errors. (The range cannot be tested before
+ * the shift: END_TIMESTAMP + epoch does not fit in int64.) Pure, so the
+ * contract check pins it.
+ */
+bool
+lakehouse_timestamp_to_pg(int64 v, int64 *pg_us)
+{
+	if (__builtin_sub_overflow(v,
+							   (int64) LAKE_PG_EPOCH_DAYS * USECS_PER_DAY,
+							   pg_us))
+		return false;
+	return IS_VALID_TIMESTAMP(*pg_us);
+}
+
+/*
+ * AdjustTimestampForTypmod on a finite, range-checked PostgreSQL-epoch
+ * value: the same tables and the same sign split ON THE POSTGRESQL VALUE.
+ * The epoch matters: a half second between 1970 and 2000 is positive in the
+ * file's epoch and negative in PostgreSQL's, and PostgreSQL rounds away
+ * from zero -- rounding the file value instead (as this path once did)
+ * disagreed with timestamp_in by one unit on every exact half of that
+ * window. typmod -1 and 6 are exact: no rounding. Pure.
+ */
+int64
+lakehouse_timestamp_round_typmod(int64 t, int32 typmod)
+{
+	static const int64 scales[6] = {
+		1000000, 100000, 10000, 1000, 100, 10
+	};
+	static const int64 offsets[6] = {
+		500000, 50000, 5000, 500, 50, 5
+	};
+
+	if (typmod < 0 || typmod >= 6)
+		return t;
+	if (t >= 0)
+		return ((t + offsets[typmod]) / scales[typmod]) * scales[typmod];
+	return -((((-t) + offsets[typmod]) / scales[typmod]) * scales[typmod]);
+}
+
+/* LAKE_PG_DATE_MIN_DAYS is IS_VALID_DATE's lower bound, PostgreSQL's epoch */
+StaticAssertDecl(LAKE_PG_DATE_MIN_DAYS ==
+				 DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE,
+				 "lakehouse date lower bound equals PostgreSQL's");
+
+/*
+ * An Iceberg date value (days since 1970-01-01) in PostgreSQL's epoch and
+ * range (IS_VALID_DATE), or false when outside. #204: the fast path's upper
+ * bound was PG_INT32_MAX, 2,451,699 days past date_in's 5874897-12-31, so a
+ * file value for a later date passed as a Datum the text path refuses; and
+ * its shift of INT64_MIN overflowed. The lower bound is checked in the
+ * file's epoch first, so the shift cannot overflow. Pure, so the contract
+ * check pins it.
+ */
+bool
+lakehouse_date_to_pg(int64 v, int32 *days)
+{
+	int64		d;
+
+	if (v < (int64) LAKE_PG_DATE_MIN_DAYS + LAKE_PG_EPOCH_DAYS)
+		return false;
+	d = v - LAKE_PG_EPOCH_DAYS;
+	if (!IS_VALID_DATE(d))
+		return false;
+	*days = (int32) d;
+	return true;
+}
+
+int
+lakehouse_next_nonempty_batch(RowsHandle *rows, PgDatalakeRowBatch *batch,
+							  char *err, size_t err_len)
+{
+	for (;;)
+	{
+		int			status;
+
+		CHECK_FOR_INTERRUPTS();
+		status = pg_datalake_rows_batch_next(rows, batch, err, err_len);
+		CHECK_FOR_INTERRUPTS();
+		if (status != 0 || batch->live_count != 0)
+			return status;
+	}
+}
 
 void
 lakehouse_batch_map_column(Form_pg_attribute attr,
@@ -92,10 +185,18 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 		case 4:					/* TimestampUs (epoch micros) */
 			if ((attr->atttypid == TIMESTAMPOID ||
 				 attr->atttypid == TIMESTAMPTZOID) &&
-				(attr->atttypmod == -1 ||
-				 attr->atttypmod >= MAX_TIMESTAMP_PRECISION))
-				/* typmod IS the precision (0..6); 6/-1 need no rounding */
+				(attr->atttypmod == -1 || attr->atttypmod >= 0) &&
+				attr->atttypmod <= MAX_TIMESTAMP_PRECISION)
+			{
+				/*
+				 * typmod IS the precision (0..6); 6/-1 need no rounding.
+				 * Sub-6 precisions take the exact AdjustTimestampForTypmod
+				 * integer arithmetic (TimestampOffsets/Scales tables) —
+				 * byte-identical to timestamp_in's rounding (B2 widening).
+				 */
 				map->target = LAKE_FAST_TIMESTAMP;
+				map->typmod = attr->atttypmod;
+			}
 			break;
 
 		case 7:					/* Date32 (days since 1970-01-01) */
@@ -108,7 +209,12 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 				map->target = LAKE_FAST_TEXT;
 			else if (attr->atttypid == VARCHAROID)
 				map->target = LAKE_FAST_VARCHAR;	/* length checked per row */
-			/* bpchar (blank padding) / name (64-byte truncation) fallback */
+			else if (attr->atttypid == BPCHAROID &&
+					 attr->atttypmod >= 0)
+				/* typmod IS the char length + VARHDRSZ; padded per row */
+				map->target = LAKE_FAST_BPCHAR;
+			else if (attr->atttypid == NAMEOID)
+				map->target = LAKE_FAST_NAME;	/* truncated per row */
 			break;
 
 		case 6:					/* Bytes (raw span) */
@@ -145,29 +251,47 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 
 		case LAKE_FAST_TIMESTAMP:
 			{
-				int64		v = ((const int64 *) col->values)[r];
 				int64		out;
 
-				if (__builtin_sub_overflow(v,
-										   (int64) LAKE_PG_EPOCH_DAYS * USECS_PER_DAY,
-										   &out))
+				/*
+				 * PostgreSQL's epoch and range first (#186): a value that
+				 * shifts onto DT_NOBEGIN used to pass through as -infinity,
+				 * and anything below PostgreSQL's lower bound reached the
+				 * executor where the text path errors. The range cannot be
+				 * tested before the shift: the top of PostgreSQL's range does
+				 * not fit in the file's epoch.
+				 */
+				if (!lakehouse_timestamp_to_pg(((const int64 *) col->values)[r],
+											   &out))
 					ereport(ERROR,
 							(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
 							 errmsg("lakehouse: timestamp value out of range for column \"%s\"",
 									attname)));
+
+				/*
+				 * B2 widening: timestamp_in's rounding, on the same value. It
+				 * cannot leave the range: MIN_TIMESTAMP is a multiple of
+				 * every scale (a negative value rounds to or above it), and
+				 * the largest file value is some 294247, far below
+				 * END_TIMESTAMP. PostgreSQL itself does not re-check after
+				 * rounding.
+				 */
+				out = lakehouse_timestamp_round_typmod(out, map->typmod);
+
 				return Int64GetDatum(out);
 			}
 
 		case LAKE_FAST_DATE:
 			{
-				int64		d = ((const int64 *) col->values)[r] - LAKE_PG_EPOCH_DAYS;
+				int32		d;
 
-				if (d < LAKE_PG_DATE_MIN_DAYS || d > PG_INT32_MAX)
+				/* date_in's range (IS_VALID_DATE), not the Datum's (#204) */
+				if (!lakehouse_date_to_pg(((const int64 *) col->values)[r], &d))
 					ereport(ERROR,
 							(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
 							 errmsg("lakehouse: date value out of range for column \"%s\"",
 									attname)));
-				return Int32GetDatum((int32) d);
+				return Int32GetDatum(d);
 			}
 
 		case LAKE_FAST_TEXT:
@@ -202,6 +326,55 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 				SET_VARSIZE(b, VARHDRSZ + sp->len);
 				memcpy(VARDATA(b), sp->ptr, sp->len);
 				return PointerGetDatum(b);
+			}
+
+		case LAKE_FAST_BPCHAR:
+			{
+				const BatchSpan *sp = &col->spans[r];
+				int32		maxlen = map->typmod - VARHDRSZ;
+				int32		chars = pg_mbstrlen_with_len((const char *) sp->ptr,
+														 (int) sp->len);
+				text	   *t;
+
+				/*
+				 * bpchar semantics: shorter values pad with spaces, longer
+				 * values error (same as varchar's length check).
+				 */
+				if (chars > maxlen)
+					ereport(ERROR,
+							(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+							 errmsg("value too long for type character(%d)",
+									maxlen)));
+
+				/*
+				 * Data area = byte length + pad: the pad count is the
+				 * CHARACTER shortfall but the stored bytes are sp->len
+				 * (round-7 B2: maxlen-minus-charlen byte-math overflows the
+				 * allocation on multibyte input).
+				 */
+				t = (text *) palloc(VARHDRSZ + sp->len + (maxlen - chars));
+				SET_VARSIZE(t, VARHDRSZ + sp->len + (maxlen - chars));
+				memcpy(VARDATA(t), sp->ptr, sp->len);
+
+				/*
+				 * blank-pad by CHARACTER count: space is single-byte in all
+				 * server encodings (bpcharin pads the same way)
+				 */
+				memset(VARDATA(t) + sp->len, ' ', maxlen - chars);
+				return PointerGetDatum(t);
+			}
+
+		case LAKE_FAST_NAME:
+			{
+				const BatchSpan *sp = &col->spans[r];
+				Name		n = (Name) palloc0(NAMEDATALEN);
+
+				if (sp->len >= NAMEDATALEN)
+					ereport(ERROR,
+							(errcode(ERRCODE_NAME_TOO_LONG),
+							 errmsg("identifier too long")));
+				memcpy(NameStr(*n), sp->ptr, sp->len);
+				return NameGetDatum(n);
 			}
 
 		default:

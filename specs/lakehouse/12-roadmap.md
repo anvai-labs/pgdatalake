@@ -1,7 +1,33 @@
 # 12 — Roadmap (M0 → M5)
 
-Each milestone ends with the named acceptance gate; no milestone overlaps
-another's gate. Rough sizing assumes 1–2 engineers + this agent.
+The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
+
+The [file-reader delivery sequence](modules/02f-file-reader-dispatch.md#delivery-dependencies) gates new file encodings on exact visible rows and resource bounds. A host planner can cost a qualified codec independently of work on a second encoding.
+
+Reader performance work follows two paths. The PostgreSQL extension validates
+query rewrites before any cost-based selection, and the Rust reader qualifies
+physical I/O policies before exposing them to embedded hosts. A future ML
+selector depends on labeled execution telemetry and the L1 cost model.
+ProximaDB and Python adapter qualification depends on the owned-stream
+contract and can proceed independently of planner policy. [Dependency order
+and acceptance evidence](modules/README.md#reader-performance-and-planner-dependencies)
+
+The [current milestone status and estimates](20-foundation-audit.md) reconcile this roadmap with the merged runtime and qualification receipts.
+
+Each milestone has its own acceptance gate. Work can proceed concurrently once its prerequisites hold. The current schedule states its staffing and access assumptions.
+
+Use the [milestone TDD and smoke protocol](10-testing.md#milestone-tdd-and-smoke-receipts)
+for each acceptance gate. The [progress tracker](PROGRESS.md) describes
+what has landed and which evidence the current candidate still needs.
+
+The [DML qualification gates](18-anvai-lake-dml.md#7-milestones-and-gates)
+define the ordering for external reads, staged append, direct corrections,
+and selective deferred mutations. The [core release gates](modules/08a-core-release-gates.md) add stock installation, tenant scope and independent consumer checks.
+
+Use the [module briefs](modules/README.md) to plan implementation slices and
+parallel work on short-lived changes. The
+[shared contracts](modules/00-integration-contracts.md) and fixture vectors
+define the seam tests that must pass before production wiring.
 
 ## M0 — Repo & build foundation (days) — DONE 2026-11-19, tag `milestone/m0`
 - [x] `main` as fork base (upstream `master` at fork creation `61f6021b110`,
@@ -11,7 +37,7 @@ another's gate. Rough sizing assumes 1–2 engineers + this agent.
       crate, `cbindgen` header generation, meson feature `-Ddatalake=auto`
 - [x] CI: build PG with feature on (ubuntu, cargo toolchain pinned), S3-compatible fixture (SeaweedFS, see doc 10) +
       Lakekeeper docker-compose fixture
-- **Gate**: `meson setup build -Ddatalake=enabled && ninja && meson test --suite
+- **Gate**: `meson setup build -Ddatalake=enabled -Dcassert=true && ninja && meson test --suite
   regress` green on CI (meson-only tree: autoconf `make check` cannot coexist
   with meson in the same checkout, and the upstream `parallel_schedule` suite
   runs unchanged under `meson test`); `SELECT lakehouse.version()`
@@ -33,7 +59,12 @@ another's gate. Rough sizing assumes 1–2 engineers + this agent.
 - Write path: batch accumulator, Parquet writer, snapshot commit protocol with
   requirements + retry (doc 07 §2), overlay for own-writes visibility
 - INSERT, UPDATE (COW), DELETE (COW), TRUNCATE, MERGE
+  *(2026-12-08: at a v3 anchor one DELETE is captured locally in WAL behind a
+  superuser setting, and its publication is open — spec 18)*
 - Managed type matrix incl. NOT NULL, defaults, schema evolution (add/rename/drop)
+  *(2026-12-08: a managed table's column layout is fixed once it has an
+  identity or any segment — `ADD` and `RENAME COLUMN` are refused there, and
+  `DROP COLUMN` while unpublished rows exist — spec 22, #199)*
 - **Gate**: PyIceberg reads our managed table (all types + partition transforms);
   round-trip write→read→update→read green; crash-point fuzz suite (doc 10 §4)
   shows zero partial-visibility violations.
@@ -69,9 +100,7 @@ another's gate. Rough sizing assumes 1–2 engineers + this agent.
 ## M5 — The seamless layer (ongoing)
 - Deletion vectors as managed write mode (merge-on-read), bloom-filtered DV
   reads *(v3 conformance slices V1–V5: specs/lakehouse/14-v3-conformance.md
-  — V0 loud gates landed 2026-11-20; V1 DV-read is the next read-correctness
-  item; v2→v3 table migration rides slice V3 with the reader-first
-  precondition)*
+  — V1 DV read and V2 fixture coverage landed; v2→v3 table migration rides slice V3 with the reader-first precondition)*
 - `metadata_only` plans (count/min/max from Parquet stats), metadata cache tuning
 - variant type read/write, `lakehouse.map`/`struct` domain types (doc 05 v2)
 - Logical decoding from commit journal; `lakehouse.migrate_table` GA

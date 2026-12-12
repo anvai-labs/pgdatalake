@@ -1,0 +1,1693 @@
+/*
+ * publisher.c — the lakehouse publisher background worker (P4c, spec 15
+ * §4): coalesces unpublished delta segments into ONE append snapshot per
+ * relation, plus the SQL entry points (start_publisher, publish_staged).
+ * Rides the write-state machinery exported from tableam.c via
+ * lakehouse_tableam.h.
+ */
+#include "postgres.h"
+
+#include "access/xact.h"
+#include "access/table.h"
+#include "access/relation.h"
+#include "catalog/namespace.h"
+#include "utils/acl.h"
+#include "commands/defrem.h"
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "pgstat.h"
+#include "postmaster/bgworker.h"
+#include "executor/spi.h"
+#include "funcapi.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "libpq/pqsignal.h"
+#include "storage/ipc.h"
+#include "storage/latch.h"
+#include "tcop/tcopprot.h"
+#include "utils/builtins.h"
+#include "utils/snapmgr.h"
+
+#include "lakehouse_tableam.h"
+#include "pg_datalake_core.h"
+
+
+
+/*
+ * Extension 1.3 has no binding column. Hold the ledger lock to the end
+ * of the transaction so an upgrade cannot change the eligibility rule
+ * between discovery/selection and the update.
+ */
+static const char *
+legacy_segment_filter(void)
+{
+	Relation	segments;
+	bool		has_binding;
+
+	segments = table_openrv(makeRangeVar("lakehouse", "lakehouse_delta_segments", -1),
+							AccessShareLock);
+	has_binding = get_attnum(RelationGetRelid(segments), "authority_id") != InvalidAttrNumber;
+	table_close(segments, NoLock);
+	return has_binding ? " AND authority_id IS NULL" : "";
+}
+
+/*
+ * "AND NOT EXISTS (a capture-binding state row for the same relation)":
+ * a relation under bound capture has a row in
+ * lakehouse.managed_capture_state (tableam.c: lookup_capture_binding); the
+ * table arrived in 1.7, so before it there is nothing to exclude (spec 15
+ * §4.3.2, #201). `alias` names the ledger rows in the caller's FROM clause.
+ */
+static const char *
+bound_capture_exclusion(const char *alias)
+{
+	Oid			state;
+
+	state = RangeVarGetRelid(makeRangeVar("lakehouse", "managed_capture_state", -1),
+							 AccessShareLock, true);
+	if (!OidIsValid(state))
+		return "";
+	return psprintf(" AND NOT EXISTS (SELECT 1 FROM lakehouse.managed_capture_state s"
+					" WHERE s.relid OPERATOR(pg_catalog.=) %s.relid)", alias);
+}
+
+/*
+ * The discovery query's filter: the legacy segments of relations that are
+ * NOT under bound capture (spec 15 §4.3.2, #201). A restored legacy row on a
+ * capture-bound relation can never publish -- publish_staged refuses the
+ * relation (0A000) -- so selecting it only logged a failure every cycle.
+ */
+static const char *
+legacy_discovery_filter(void)
+{
+	return psprintf("%s%s", legacy_segment_filter(),
+					bound_capture_exclusion("lakehouse.lakehouse_delta_segments"));
+}
+
+void
+register_publisher_worker(void)
+{
+	BackgroundWorker bgw;
+	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+	memset(&bgw, 0, sizeof(bgw));
+	snprintf(bgw.bgw_name, BGW_MAXLEN, "lakehouse publisher");
+	snprintf(bgw.bgw_type, BGW_MAXLEN, "lakehouse publisher");
+	bgw.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	bgw.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	bgw.bgw_restart_time = 30;
+	snprintf(bgw.bgw_library_name, BGW_MAXLEN, "lakehouse");
+	snprintf(bgw.bgw_function_name, BGW_MAXLEN, "lakehouse_publisher_main");
+	bgw.bgw_main_arg = 0;
+	RegisterBackgroundWorker(&bgw);
+	MemoryContextSwitchTo(old);
+}
+
+/*
+ * pg_lakehouse_start_publisher (P4c, dynamic path): register the
+ * publisher worker from a NORMAL backend — no preload required (tests,
+ * dev, and upgrades of an existing installation). Returns true when a
+ * worker was registered; false when one is already running (checked via
+ * pg_stat_activity; the static preload path makes this a no-op).
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_start_publisher);
+
+Datum
+pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
+{
+	BackgroundWorker bgw;
+	BackgroundWorkerHandle *handle;
+	int			running = 0;
+	int			ret;
+
+	if (!lakehouse_publisher_enabled)
+		PG_RETURN_BOOL(false);
+
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	ret = SPI_execute("SELECT count(*) FROM pg_stat_activity"
+					  " WHERE backend_type = 'lakehouse publisher'",
+					  true, 0);
+	if (ret == SPI_OK_SELECT && SPI_processed > 0)
+	{
+		bool		isnull;
+
+		running = DatumGetInt32(SPI_getbinval(SPI_tuptable->vals[0],
+											  SPI_tuptable->tupdesc, 1,
+											  &isnull));
+	}
+	PopActiveSnapshot();
+	SPI_finish();
+	if (running > 0)
+		PG_RETURN_BOOL(false);
+
+	memset(&bgw, 0, sizeof(bgw));
+	snprintf(bgw.bgw_name, BGW_MAXLEN, "lakehouse publisher");
+	snprintf(bgw.bgw_type, BGW_MAXLEN, "lakehouse publisher");
+	bgw.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	bgw.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	bgw.bgw_restart_time = 30;
+	snprintf(bgw.bgw_library_name, BGW_MAXLEN, "lakehouse");
+	snprintf(bgw.bgw_function_name, BGW_MAXLEN, "lakehouse_publisher_main");
+	bgw.bgw_main_arg = 0;
+
+	if (!RegisterDynamicBackgroundWorker(&bgw, &handle))
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("lakehouse: could not register the publisher worker")));
+	PG_RETURN_BOOL(true);
+}
+
+/*
+ * publisher_main (P4c, spec 15 §4/§G5): the hands-off publisher loop.
+ * One cycle per publish_max_lag: find every table with unpublished
+ * delta segments and run lakehouse.publish_staged() for it (the
+ * emission core + ledger flip of slices P4.1/2). Each table publishes
+ * in its OWN transaction so one bad table never wedges the loop; a
+ * failing table (e.g. unreachable catalog) logs a WARNING and is
+ * retried next cycle — never fatal to the worker.
+ */
+static volatile sig_atomic_t got_sigterm = false;
+
+static void
+publisher_sigterm(SIGNAL_ARGS)
+{
+	got_sigterm = true;
+	SetLatch(MyLatch);
+}
+
+PGDLLEXPORT void
+			lakehouse_publisher_main(Datum main_arg);	/* bgw entry: must be
+														 * exported */
+
+void
+lakehouse_publisher_main(Datum main_arg)
+{
+	const char *dbname = lakehouse_publish_database
+		? lakehouse_publish_database : "postgres";
+
+	pqsignal(SIGTERM, publisher_sigterm);
+	BackgroundWorkerUnblockSignals();
+	BackgroundWorkerInitializeConnection(dbname, NULL, 0);
+
+	while (!got_sigterm)
+	{
+		int			rc;
+		int			ret;
+		int			nrels = 0;
+
+		/*
+		 * relids lives in TopMemoryContext so it survives the discovery
+		 * transaction's commit; it is pfree'd at the end of every cycle (and
+		 * on the discovery failure path) — before the scope filter, nothing
+		 * was ever freed, and with the filter every non-opted or orphan relid
+		 * with unpublished legacy segments is rediscovered on every cycle
+		 * forever, so the leak became the silent default steady state.
+		 * volatile: assigned in the TRY, read in the CATCH.
+		 */
+		Oid		   *volatile relids = NULL;
+
+		/* one transaction per CYCLE: discover + publish + flip */
+		SetCurrentStatementStartTimestamp();
+		StartTransactionCommand();
+		PushActiveSnapshot(GetTransactionSnapshot());
+		SPI_connect();
+		PG_TRY();
+		{
+			ret = SPI_execute(psprintf("SELECT DISTINCT relid FROM"
+									   " lakehouse.lakehouse_delta_segments"
+									   " WHERE NOT published%s",
+									   legacy_discovery_filter()), true, 0);
+			if (ret == SPI_OK_SELECT && SPI_processed > 0)
+			{
+				/*
+				 * TopMemoryContext: the array must SURVIVE the discovery
+				 * transaction's commit — allocating in the txn context
+				 * freed it before the per-table publish loop read it
+				 * (use-after-free: garbage relids, worker SEGV — the same
+				 * context-lifetime class as the M2 entry bug)
+				 */
+				MemoryContext sc = MemoryContextSwitchTo(TopMemoryContext);
+
+				relids = (Oid *) palloc(sizeof(Oid) * SPI_processed);
+				for (int i = 0; i < SPI_processed; i++)
+				{
+					bool		isnull;
+
+					relids[nrels] = DatumGetObjectId(SPI_getbinval(
+																   SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1,
+																   &isnull));
+					if (!isnull)
+						nrels++;
+				}
+				MemoryContextSwitchTo(sc);
+
+				/*
+				 * Scope (spec 15 §4.1): only a table that opted in with WITH
+				 * (auto_publish = on) is drained by the worker. Nothing is
+				 * handed over by default — the ds3 pilot flushed
+				 * dump-restored fixture tables (27-column, 456k rows) on the
+				 * first cycle because every relid with unpublished legacy
+				 * segments qualified. Manual publish_staged(relid) is
+				 * explicit intent and never consults this. The check opens
+				 * relations and decodes options, so it runs back in the
+				 * TRANSACTION context (the array above is already in
+				 * TopMemoryContext) and compacts in place.
+				 */
+				{
+					int			k = 0;
+
+					for (int i = 0; i < nrels; i++)
+						if (lakehouse_publisher_scoped(relids[i]))
+							relids[k++] = relids[i];
+					nrels = k;
+				}
+			}
+		}
+		PG_CATCH();
+		{
+			/* keep the worker alive no matter what */
+			FlushErrorState();
+			SPI_finish();
+			PopActiveSnapshot();
+			AbortCurrentTransaction();
+			if (relids != NULL)
+			{
+				pfree(relids);
+				relids = NULL;
+			}
+			ereport(LOG,
+					(errmsg("lakehouse publisher: discovery failed, retrying")));
+			goto sleep_cycle;
+		}
+		PG_END_TRY();
+		SPI_finish();
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+
+		for (int i = 0; i < nrels; i++)
+		{
+			SetCurrentStatementStartTimestamp();
+			StartTransactionCommand();
+			PushActiveSnapshot(GetTransactionSnapshot());
+			SPI_connect();
+			PG_TRY();
+			{
+				StringInfoData sql;
+
+				initStringInfo(&sql);
+				appendStringInfo(&sql,
+								 "SELECT lakehouse.publish_staged(%u)",
+								 (unsigned) relids[i]);
+				SPI_execute(sql.data, false, 0);
+				SPI_finish();
+				PopActiveSnapshot();
+
+				/*
+				 * COMMIT, not abort: the ledger flip of publish_staged must
+				 * SURVIVE the cycle, or the segment stays unpublished and
+				 * re-publishes every cycle (duplicate rows remote-side —
+				 * caught live: 4 cycles x same 10 rows).
+				 */
+				CommitTransactionCommand();
+			}
+			PG_CATCH();
+			{
+				/*
+				 * failure path: abort (ledger untouched) — the segment
+				 * retries next cycle
+				 */
+				FlushErrorState();
+				AbortCurrentTransaction();
+				ereport(LOG,
+						(errmsg("lakehouse publisher: publish of %u failed,"
+								" retrying next cycle",
+								(unsigned) relids[i])));
+			}
+			PG_END_TRY();
+		}
+
+		/* the discovery array is per-cycle: release it before sleeping */
+		if (relids != NULL)
+		{
+			pfree(relids);
+			relids = NULL;
+		}
+
+sleep_cycle:
+		rc = WaitLatch(MyLatch,
+					   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
+					   (long) lakehouse_publish_max_lag * 1000,
+					   PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		if (rc & WL_POSTMASTER_DEATH || got_sigterm)
+			break;
+	}
+	proc_exit(0);
+}
+
+
+/*
+ * Shared drain core (foreground flush + the SQL entry points) — the legacy
+ * publish protocol of spec 15 §4.3.1 (#150). LEGACY segments only
+ * (authority_id IS NULL; bound segments go through the certified
+ * publication ledger). The ledger claim is TRANSACTION-scoped (the advisory
+ * lock, FOR UPDATE over the exact set, exact-cardinality flips) and the
+ * accounting is the in-row (published, published_snapshot_id) pair; this
+ * path never writes publication_claims/publication_attempts, by design. A
+ * legacy publish carries no lease — a SQL function cannot commit mid-call —
+ * so the catalog's own snapshot log is the durable record, and every
+ * publisher reconciles against it before emitting:
+ *
+ *   rule 1  reconcile before emitting: a selected segment already carried
+ *           by a snapshot in main's ancestry is flipped to that snapshot
+ *           and never re-emitted (heals a crash between the catalog commit
+ *           and the flip, an unknown outcome, and a concurrent publisher);
+ *   rule 2  the rest is committed under a marker derived from the set's
+ *           content (operation id = digest prefix, the input digest, the
+ *           segment ids, the ledger id; at most LAKEHOUSE_PUBLISH_BATCH_MAX
+ *           per snapshot);
+ *   rule 3  the commit inspects EVERY freshly loaded base before proposing:
+ *           the same marker there means an earlier attempt of this set
+ *           landed (finalize against it, never commit again); overlapping
+ *           segment ids means a concurrent publisher covered part of the
+ *           set (restart with a fresh selection, bounded); an unknown
+ *           outcome aborts and is reconciled by the next cycle's rule 1 —
+ *           never retried in place;
+ *   rule 4  the marker is verified on main's ancestry before the flip.
+ *
+ * Every carrier the rules look at must be THIS ledger's: segment ids are
+ * ledger-local (each database's identity sequence starts at 1), so a
+ * remote table shared by two ledgers carries carriers with overlapping ids.
+ * A carrier from another ledger is never ours: its ids are ignored here,
+ * and each ledger emits its own snapshots.
+ *
+ * A database whose extension is still at <= 1.31 (the binary newer than its
+ * installed SQL) has no ledger identity: its publish runs the path this
+ * protocol replaced (no reconcile, no marker, no base check), and a LOG
+ * line names the fix. The protection arrives with ALTER EXTENSION lakehouse
+ * UPDATE; refusing to
+ * publish would turn a binary upgrade into an outage for every database that
+ * has not updated its extension yet.
+ *
+ * Returns the count of segments published (emitted or reconciled) and, when
+ * anything was, the snapshot the last batch landed in. Same failures as
+ * before, unchanged.
+ */
+#define LAKEHOUSE_PUBLISH_BATCH_MAX 256
+#define LAKEHOUSE_PUBLISH_RESTARTS_MAX 3
+
+/*
+ * Flip exactly `expected` unpublished segments of `relid` to `snap`. The
+ * exact-cardinality check is the ledger's integrity guard: anything else
+ * means the ledger moved under our lock — surface it, never paper over it.
+ */
+static void
+flip_published(Oid relid, int64 snap, const char *ids_csv, int expected,
+			   const char *what)
+{
+	int			ret = SPI_execute(psprintf("UPDATE lakehouse.lakehouse_delta_segments"
+										   " SET published = true, published_snapshot_id = %lld"
+										   " WHERE relid = %u AND NOT published"
+										   " AND seg_id = ANY(ARRAY[%s])",
+										   (long long) snap,
+										   (unsigned) relid, ids_csv),
+								  false, 0);
+
+	if (ret != SPI_OK_UPDATE || SPI_processed != expected)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: publisher %s flip marked %d segments but expected %d",
+						what, ret == SPI_OK_UPDATE ? (int) SPI_processed : -1,
+						expected),
+				 errdetail("The flip must cover exactly the selected segment"
+						   " set — refusing to leave the ledger inconsistent.")));
+}
+
+/*
+ * Run a statement on one of the extension's internal tables as that
+ * table's owner: the ledger and managed_tables carry no privilege for
+ * PUBLIC, and a table's owner adopts (and, with the pointer it sets, is
+ * read back) without one -- the same local user switch the staged scan
+ * reads the ledger under. The caller has SPI connected; SPI_tuptable is
+ * the statement's until the next SPI command.
+ */
+static int
+internal_exec(const char *table, const char *sql, bool read_only)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+	volatile int ret = -1;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(capture_table_owner(table, false),
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	PG_TRY();
+	{
+		ret = SPI_execute(sql, read_only, 0);
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
+	return ret;
+}
+
+/*
+ * The relation's PUBLISHED BASE (module 03): managed_tables.base_snapshot_id,
+ * the snapshot a staged read pins (install_staged_read) — the relation's
+ * newest published snapshot. An explicit pointer and not a rule over the
+ * ledger's published segments: segment ids are minted at staging and need
+ * not commit in order, snapshot ids are not ordered across engines (this
+ * stack's legacy publish mints them from the clock, the bound transports
+ * and other engines at random), so neither numbers the rows by publish
+ * time. Set at the end of every publish (the last committed snapshot, or
+ * after a reconciliation-only cycle the newest of the carriers and the
+ * current base by ancestry), by adopt_base (the head), and re-pointed by
+ * a truncate with every published row. The caller has SPI connected.
+ */
+static void
+set_published_base(Oid relid, int64 snapshot)
+{
+	int			ret;
+
+	/* an installed SQL without the column keeps the ledger's own rule */
+	if (!AttributeNumberIsValid(get_attnum(get_managed_tables_relid(),
+										   "base_snapshot_id")))
+		return;
+	ret = internal_exec("managed_tables",
+						psprintf("UPDATE lakehouse.managed_tables"
+								 " SET base_snapshot_id = %lld WHERE relid = %u",
+								 (long long) snapshot, (unsigned) relid),
+						false);
+	if (ret != SPI_OK_UPDATE)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not record the published base of relation %u",
+						(unsigned) relid)));
+}
+
+/* Comma-separated id list of `ids[0..n)` in a palloc'd string. */
+static char *
+seg_csv(const int64 *ids, int n)
+{
+	StringInfoData out;
+
+	initStringInfo(&out);
+	for (int i = 0; i < n; i++)
+		appendStringInfo(&out, "%s%lld", i ? "," : "", (long long) ids[i]);
+	return out.data;
+}
+
+/*
+ * The ledger's identity (spec 15 §4.3.1 rule 2): a random 60-bit integer
+ * minted once per database by the extension script into the configuration
+ * sequence lakehouse.ledger_identity_seq (extension 1.32), read through its
+ * accessor lakehouse.ledger_identity(). Segment ids are ledger-local (every
+ * database's identity sequence starts at 1), so the marker a commit stamps
+ * names its ledger, and reconciliation (rules 1 and 3) only ever considers
+ * carriers of the same ledger. The identity must exist before the first
+ * publish (a publish that aborts, as an unknown outcome does, would roll
+ * back anything minted in its own transaction) and must survive what the
+ * ledger survives: pg_upgrade re-sets or copies it, and pg_dump carries a
+ * configuration sequence as setval, over the script's fresh value. The
+ * cluster's system identifier would not do: pg_upgrade mints a new one,
+ * which would turn every pre-upgrade carrier foreign and re-open the
+ * duplicate-row window for a publish left unresolved across the upgrade.
+ *
+ * A database whose extension is still at <= 1.31 (the binary newer than its
+ * installed SQL) has no identity: *marked is false and NULL is returned,
+ * a LOG line names the fix, and the publish runs the path this protocol
+ * replaced.
+ */
+static char *
+ledger_identity(bool *marked)
+{
+	int			ret;
+	bool		isnull;
+	bool		available;
+	Datum		id;
+	char	   *version;
+
+	/* same probe as the managed read admission below 1.19 */
+	ret = SPI_execute("SELECT to_regprocedure('lakehouse.ledger_identity()')"
+					  " IS NOT NULL", true, 1);
+	if (ret != SPI_OK_SELECT || SPI_processed != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: publisher could not probe for the ledger"
+						" identity")));
+	available = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+										   SPI_tuptable->tupdesc, 1, &isnull));
+	if (!available)
+	{
+		version = "unknown";
+		ret = SPI_execute("SELECT extversion FROM pg_extension"
+						  " WHERE extname = 'lakehouse'", true, 1);
+		if (ret == SPI_OK_SELECT && SPI_processed == 1)
+			version = TextDatumGetCString(SPI_getbinval(
+														SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+
+		/*
+		 * the server log, not the client: an installation-level condition
+		 * every publish of this database repeats until the extension is
+		 * updated -- a warning per statement would fall on every application
+		 * instead of the operator
+		 */
+		ereport(LOG,
+				(errmsg("lakehouse: publishing without the operation marker:"
+						" the lakehouse extension is at version %s", version),
+				 errdetail("Spec 15 §4.3.1 (reconcile before emitting; every"
+						   " attempt checks its own base) needs the ledger identity"
+						   " that extension 1.32 adds."),
+				 errhint("Run ALTER EXTENSION lakehouse UPDATE.")));
+		*marked = false;
+		return NULL;
+	}
+	ret = SPI_execute("SELECT lakehouse.ledger_identity()::text", false, 0);
+	if (ret != SPI_OK_SELECT || SPI_processed != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: publisher could not read the ledger identity")));
+	id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1,
+					   &isnull);
+	if (isnull)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: the ledger identity is NULL")));
+	*marked = true;
+	return TextDatumGetCString(id);
+}
+
+/*
+ * spec 15 §4.3.2 (#201): a certified publication target is not a legacy one.
+ * The certified walk needs contiguity, so a legacy carrier beside certified
+ * ones stops every certified read of the table at the last certified pin
+ * below it, for good, and nothing re-anchors past it. Raised before anything
+ * is emitted, and again (as a dedicated commit failure) when the base an
+ * attempt just loaded carries a bound-transport snapshot that landed after
+ * the first check.
+ */
+static void
+refuse_certified_target(Relation rel)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: legacy publish refused for \"%s\":"
+					" its remote table carries certified publications",
+					RelationGetRelationName(rel)),
+			 errdetail("A snapshot on the table's main was published"
+					   " by the bound transport; a legacy carrier beside"
+					   " certified ones stops every certified read of the"
+					   " table at the last certified pin below it, and"
+					   " nothing re-anchors past it."),
+			 errhint("Publish these rows through a capture-bound relation,"
+					 " or copy them to a table of their own.")));
+}
+
+static void
+publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
+{
+	Relation	rel;
+	LakehouseWriteEntry *entry = NULL;
+	LakehouseWriteEntry *volatile entry_v = NULL;
+	int			published_count = 0;
+	int64		snapshot_id = 0;
+	int			restarts = 0;
+	int			ret;
+	MemoryContext cb_ctx = CurrentMemoryContext;
+	char		errbuf[1024];
+
+	rel = table_open(relid, AccessShareLock);
+	entry = get_write_entry(rel);
+	entry_v = entry;
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	{
+		/*
+		 * SERIALIZE per table (spec 16, "Publishing must reconcile"): a
+		 * manual publish and the worker cycle must not interleave
+		 * selection/emission/flip for the same relation. The transaction
+		 * advisory lock releases at COMMIT/ABORT, so failures never wedge the
+		 * table.
+		 */
+		SPI_execute(psprintf("SELECT pg_advisory_xact_lock(%lld)",
+							 (long long) (unsigned) relid),
+					false, 0);
+
+restart:
+		{
+			int64	   *claimed;
+			bool	   *reconciled;
+			int		   *remaining;
+			char	   *ledger_id;
+			bool		marked;
+			bool		do_restart = false;
+			bool		emitted = false;
+			int64		base = 0;
+			int64	   *carriers = NULL;
+			int			n_carriers = 0;
+			bool		base_present;
+			int			n_claimed = 0;
+			int			n_remaining = 0;
+
+			/*
+			 * The exact unpublished legacy set, locked. The old code selected
+			 * unbounded and flipped with a blanket "WHERE relid = %u AND NOT
+			 * published" — a concurrent INSERT's segment landing between
+			 * selection and flip was marked published WITHOUT its rows ever
+			 * being emitted (silent loss). The claim is what is emitted AND
+			 * what is flipped; anything else stays unpublished for the next
+			 * cycle.
+			 */
+			ret = SPI_execute(psprintf("SELECT seg_id FROM"
+									   " lakehouse.lakehouse_delta_segments"
+									   " WHERE relid = %u AND NOT published"
+									   "%s ORDER BY seg_id FOR UPDATE",
+									   (unsigned) relid, legacy_segment_filter()),
+							  false, 0);
+			if (ret != SPI_OK_SELECT)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: publisher could not read delta segments")));
+			if (SPI_processed == 0)
+				goto done;
+			claimed = (int64 *) palloc(sizeof(int64) * SPI_processed);
+			reconciled = (bool *) palloc0(sizeof(bool) * SPI_processed);
+			for (int i = 0; i < SPI_processed; i++)
+			{
+				bool		isnull;
+
+				claimed[n_claimed++] = DatumGetInt64(SPI_getbinval(
+																   SPI_tuptable->vals[i],
+																   SPI_tuptable->tupdesc, 1,
+																   &isnull));
+			}
+			if (entry->ws == NULL)
+				open_write_session(entry, RelationGetDescr(rel));
+
+			/*
+			 * spec 15 §4.3.2 (#201): a table a certified transport writes to
+			 * is not a legacy target. The certified walk needs contiguity, so
+			 * a legacy carrier beside certified ones stops every certified
+			 * read of the table at the last certified pin below it, for good,
+			 * and nothing re-anchors past it: refuse before anything is
+			 * emitted.
+			 */
+			switch (pg_datalake_write_certified_target(entry->ws, errbuf,
+													   sizeof(errbuf)))
+			{
+				case 0:
+					break;
+				case 1:
+					refuse_certified_target(rel);
+					break;
+				default:
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: publisher could not check the target"
+									" table for certified publications: %s", errbuf)));
+			}
+			ledger_id = ledger_identity(&marked);
+			if (marked && !pg_datalake_write_set_ledger(entry->ws, ledger_id,
+														errbuf,
+														sizeof(errbuf)))
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: publisher could not name its ledger"
+								" to the write session: %s", errbuf)));
+
+			/*
+			 * ---- rule 1: reconcile against the catalog's snapshot log ----
+			 * One table load: which of the selected segments does main's
+			 * ancestry already carry for THIS ledger (oldest carrier of this
+			 * ledger wins; other ledgers' carriers are not ours)?
+			 */
+			{
+				char	   *found_json;
+				int			n_found;
+				int64	   *found_seg;
+				int64	   *found_snap;
+
+				char	   *csv = seg_csv(claimed, n_claimed);
+
+				if (marked)
+					found_json = pg_datalake_write_find_published(entry->ws, csv,
+																  errbuf,
+																  sizeof(errbuf));
+				else
+					found_json = pstrdup("{}"); /* no identity: nothing
+												 * reconciles */
+				pfree(csv);
+				if (found_json == NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: publisher could not reconcile"
+									" against the catalog: %s", errbuf)));
+				ret = SPI_execute(psprintf("SELECT key::bigint, value::bigint"
+										   " FROM jsonb_each_text('%s'::jsonb)",
+										   found_json),
+								  true, 0);
+				if (marked)
+					pg_datalake_write_commit_result_free(found_json);
+				else
+					pfree(found_json);
+				if (ret != SPI_OK_SELECT)
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: publisher could not read the"
+									" reconciliation result")));
+				n_found = (int) SPI_processed;
+				found_seg = (int64 *) palloc(sizeof(int64) * (n_found > 0 ? n_found : 1));
+				found_snap = (int64 *) palloc(sizeof(int64) * (n_found > 0 ? n_found : 1));
+				for (int i = 0; i < n_found; i++)
+				{
+					bool		isnull;
+
+					found_seg[i] = DatumGetInt64(SPI_getbinval(
+															   SPI_tuptable->vals[i],
+															   SPI_tuptable->tupdesc, 1,
+															   &isnull));
+					found_snap[i] = DatumGetInt64(SPI_getbinval(
+																SPI_tuptable->vals[i],
+																SPI_tuptable->tupdesc, 2,
+																&isnull));
+				}
+				/* one flip per carrying snapshot, grouped; each segment once */
+				for (int g = 0; g < n_found; g++)
+				{
+					StringInfoData group;
+					int			n_group = 0;
+					int64		gsnap = found_snap[g];
+
+					if (gsnap < 0)
+						continue;	/* consumed by an earlier group */
+					/* the carriers this cycle flipped to, for the base */
+					if (carriers == NULL)
+						carriers = palloc(sizeof(int64) * n_found);
+					if (n_carriers == 0 || carriers[n_carriers - 1] != gsnap)
+						carriers[n_carriers++] = gsnap;
+					initStringInfo(&group);
+					for (int k = g; k < n_found; k++)
+					{
+						if (found_snap[k] != gsnap)
+							continue;
+						appendStringInfo(&group, "%s%lld", n_group ? "," : "",
+										 (long long) found_seg[k]);
+						n_group++;
+						found_snap[k] = -1; /* consumed */
+					}
+					flip_published(relid, gsnap, group.data, n_group,
+								   "reconciliation");
+					published_count += n_group;
+					snapshot_id = gsnap;
+				}
+				/* drop the reconciled segments from the emission set */
+				for (int i = 0; i < n_claimed; i++)
+					for (int k = 0; k < n_found; k++)
+						if (found_seg[k] == claimed[i])
+							reconciled[i] = true;
+			}
+
+			/*
+			 * the emission set: indices of the selected, unreconciled
+			 * segments
+			 */
+			remaining = (int *) palloc(sizeof(int) * n_claimed);
+			for (int i = 0; i < n_claimed; i++)
+				if (!reconciled[i])
+					remaining[n_remaining++] = i;
+			if (n_remaining == 0)
+			{
+				/*
+				 * everything was already published: the base is the newest of
+				 * the carriers this cycle flipped to and the current pointer
+				 * by ancestry -- a carrier may be older or newer than the
+				 * pointer (a lost flip of an earlier attempt, or of one that
+				 * landed after the last publish)
+				 */
+				if (n_carriers > 0)
+				{
+					int64		current;
+					int64	   *candidates;
+					int			n_candidates = n_carriers;
+
+					base = lakehouse_managed_base_pointer(relid, &base_present);
+					current = base_present ? base : 0;
+					base = 0;
+					candidates = (int64 *) palloc(sizeof(int64) * (n_carriers + 1));
+					memcpy(candidates, carriers, sizeof(int64) * n_carriers);
+					if (current > 0)
+						candidates[n_candidates++] = current;
+					base = pg_datalake_write_newest_snapshot(entry->ws,
+															 seg_csv(candidates,
+																	 n_candidates),
+															 errbuf, sizeof(errbuf));
+					if (base < 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_IO_ERROR),
+								 errmsg("lakehouse: publisher could not order the base"
+										" against its carriers: %s", errbuf)));
+					if (base > 0)
+						set_published_base(relid, base);
+				}
+				goto done;
+			}
+
+			/*
+			 * ---- rules 2-4: emit the remainder in marked batches ----
+			 */
+
+			/*
+			 * ---- rules 2-4: emit the remainder in marked batches ----
+			 *
+			 * The marker is armed per batch and dropped after its verify. An
+			 * error raised while it is armed must drop it too: a publish
+			 * caught in a subtransaction keeps the write session alive, and
+			 * the transaction's own COW commit would then run under a marker
+			 * naming segments that were never emitted; the next publish would
+			 * reconcile them as published and lose their rows.
+			 */
+			PG_TRY();
+			{
+				for (int start = 0; start < n_remaining; start += LAKEHOUSE_PUBLISH_BATCH_MAX)
+				{
+					char	   *chunk;
+					int64	   *chunk_ids;
+					int			n_chunk = Min(LAKEHOUSE_PUBLISH_BATCH_MAX,
+											  n_remaining - start);
+					char	   *digest;
+
+					chunk_ids = (int64 *) palloc(sizeof(int64) * n_chunk);
+					for (int k = 0; k < n_chunk; k++)
+						chunk_ids[k] = claimed[remaining[start + k]];
+					chunk = seg_csv(chunk_ids, n_chunk);
+
+					if (marked)
+					{
+						/*
+						 * the content-derived input digest, computed where
+						 * the rows are
+						 */
+						ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg("
+												   "int8send(seg_id) || int8send(octet_length(payload)::bigint)"
+												   " || sha256(payload), ''::bytea ORDER BY seg_id)), 'hex'),"
+												   " count(*) FROM lakehouse.lakehouse_delta_segments"
+												   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])",
+												   (unsigned) relid, chunk),
+										  true, 0);
+						if (ret != SPI_OK_SELECT || SPI_processed != 1)
+							ereport(ERROR,
+									(errcode(ERRCODE_IO_ERROR),
+									 errmsg("lakehouse: publisher could not digest the batch")));
+						{
+							bool		digest_isnull;
+							bool		count_isnull;
+							Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+														  SPI_tuptable->tupdesc, 1,
+														  &digest_isnull);
+							int64		n = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+																		SPI_tuptable->tupdesc, 2,
+																		&count_isnull));
+
+							/*
+							 * each column's own null flag: a NULL digest must
+							 * never reach TextDatumGetCString
+							 */
+							if (digest_isnull || count_isnull || n != n_chunk)
+								ereport(ERROR,
+										(errcode(ERRCODE_IO_ERROR),
+										 errmsg("lakehouse: publisher batch digest covered"
+												" %lld segments but selected %d",
+												(long long) n, n_chunk)));
+							digest = TextDatumGetCString(d);
+						}
+						if (!pg_datalake_write_set_marker(entry->ws, digest, chunk,
+														  errbuf, sizeof(errbuf)))
+							ereport(ERROR,
+									(errcode(ERRCODE_IO_ERROR),
+									 errmsg("lakehouse: publisher could not arm the"
+											" operation marker: %s", errbuf)));
+						pfree(digest);
+					}
+
+					/*
+					 * Emission core (Rust): the batch's payload rows ->
+					 * writer -> flush. COALESCED emission: every segment's
+					 * rows go into ONE accumulator (rollover bounds file
+					 * sizes), ONE commit. The payloads are re-fetched by id
+					 * because SPI_tuptable has been reused since the
+					 * selection; under our locks the set is exact.
+					 */
+					ret = SPI_execute(psprintf("SELECT seg_id, payload FROM"
+											   " lakehouse.lakehouse_delta_segments"
+											   " WHERE relid = %u AND NOT published"
+											   " AND seg_id = ANY(ARRAY[%s]) ORDER BY seg_id",
+											   (unsigned) relid, chunk),
+									  true, 0);
+					if (ret != SPI_OK_SELECT || SPI_processed != n_chunk)
+						ereport(ERROR,
+								(errcode(ERRCODE_IO_ERROR),
+								 errmsg("lakehouse: publisher batch of %d segments"
+										" read back %d rows", n_chunk,
+										ret == SPI_OK_SELECT ? (int) SPI_processed : -1)));
+					for (int i = 0; i < n_chunk; i++)
+					{
+						bool		isnull;
+						Datum		payload = SPI_getbinval(SPI_tuptable->vals[i],
+															SPI_tuptable->tupdesc, 2,
+															&isnull);
+						char	   *payload_c;
+
+						if (isnull)
+							continue;
+						payload_c = TextDatumGetCString(payload);
+						if (!pg_datalake_publish_segment(entry->ws, payload_c,
+														 errbuf, sizeof(errbuf)))
+							ereport(ERROR,
+									(errcode(ERRCODE_DATA_EXCEPTION),
+									 errmsg("lakehouse: publisher emission failed for"
+											" segment %lld: %s",
+											(long long) chunk_ids[i], errbuf)));
+					}
+
+					{
+						char	   *loc;
+						int64		snap_id;
+						int64		verified;
+
+						/* ONE append snapshot for the batch, under its marker */
+						loc = pg_datalake_write_commit(entry->ws,
+													   lakehouse_commit_retries,
+													   errbuf, sizeof(errbuf));
+						if (loc == NULL)
+						{
+							PgDatalakeCommitFailure failure =
+								pg_datalake_write_last_commit_failure(entry->ws);
+
+							if (failure == PgDatalakeCommitFailure_Overlap)
+							{
+								/*
+								 * rule 3: a concurrent publisher covered part
+								 * of this set (its files are orphans, never
+								 * referenced); restart with a fresh selection —
+								 * rule 1 then flips what it published —
+								 * bounded.
+								 */
+								pg_datalake_write_clear_marker(entry->ws);
+								if (++restarts > LAKEHOUSE_PUBLISH_RESTARTS_MAX)
+									ereport(ERROR,
+											(errcode(ERRCODE_IO_ERROR),
+											 errmsg("lakehouse: publisher lost %d"
+													" publication races (the bound is %d)",
+													restarts,
+													LAKEHOUSE_PUBLISH_RESTARTS_MAX),
+											 errdetail("A concurrent publisher keeps covering"
+													   " part of the selection.")));
+								do_restart = true;
+								break;
+							}
+
+							/*
+							 * §4.3.2, the per-attempt half: a bound publish
+							 * landed after the check above; the base this
+							 * attempt loaded carries its stamp
+							 */
+							if (failure == PgDatalakeCommitFailure_CertifiedTarget)
+								refuse_certified_target(rel);
+							if (failure != PgDatalakeCommitFailure_AlreadyCommitted)
+								ereport(ERROR,
+										(errcode(lakehouse_commit_errcode(entry)),
+										 errmsg("lakehouse: publisher commit failed: %s",
+												errbuf)));
+
+							/*
+							 * rule 3: an earlier attempt of this very set
+							 * landed
+							 */
+							snap_id = pg_datalake_write_last_snapshot_id(entry->ws);
+						}
+						else
+						{
+							snap_id = pg_datalake_write_last_snapshot_id(entry->ws);
+							pg_datalake_write_commit_result_free(loc);
+						}
+
+						if (marked)
+						{
+							/*
+							 * rule 4: verify the carrier on main's ancestry
+							 * before the flip
+							 */
+							verified = pg_datalake_write_verify_marker(entry->ws, errbuf,
+																	   sizeof(errbuf));
+							if (verified == 0)
+								ereport(ERROR,
+										(errcode(ERRCODE_IO_ERROR),
+										 errmsg("lakehouse: publication of %d segments could"
+												" not be verified: %s", n_chunk, errbuf)));
+							if (verified != snap_id)
+								ereport(ERROR,
+										(errcode(ERRCODE_IO_ERROR),
+										 errmsg("lakehouse: publication verified as snapshot"
+												" %lld but the commit reported %lld",
+												(long long) verified,
+												(long long) snap_id),
+										 errdetail("Refusing to flip the ledger to an"
+												   " unverified snapshot.")));
+						}
+						pg_datalake_write_clear_marker(entry->ws);
+
+						/*
+						 * ledger flip: ONLY this batch's seg_ids, by explicit
+						 * id list — never a blanket relid flip (exact
+						 * cardinality).
+						 */
+						flip_published(relid, snap_id, chunk, n_chunk, "ledger");
+						published_count += n_chunk;
+						snapshot_id = snap_id;
+						emitted = true;
+					}
+				}
+			}
+			PG_CATCH();
+			{
+				pg_datalake_write_clear_marker(entry_v->ws);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+			if (do_restart)
+				goto restart;
+
+			/*
+			 * the base is the last snapshot this cycle committed: built on
+			 * the head, it descends from every carrier reconciled above
+			 */
+			if (emitted)
+				set_published_base(relid, snapshot_id);
+		}
+	}
+done:
+	PopActiveSnapshot();
+	SPI_finish();
+	table_close(rel, AccessShareLock);
+	MemoryContextSwitchTo(cb_ctx);
+
+	*published_count_out = published_count;
+	*snapshot_id_out = snapshot_id;
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_publish_staged);
+
+Datum
+pg_lakehouse_publish_staged(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	int			published_count = 0;
+	int64		snapshot_id = 0;
+
+	publish_staged_core(relid, &published_count, &snapshot_id);
+	PG_RETURN_INT32(published_count);
+}
+
+/*
+ * lakehouse.table_auto_publish(regclass): the operator-visible answer to
+ * "will the worker drain this table on its own cycle?" — the SAME predicate
+ * the discovery loop applies (spec 15 §4.1), so a fixture can pin the scope
+ * without waiting on a publish cycle. NULL or a relid without a lakehouse
+ * relation in this database reads false.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_table_auto_publish);
+
+Datum
+pg_lakehouse_table_auto_publish(PG_FUNCTION_ARGS)
+{
+	/*
+	 * Not STRICT: a NULL target reads false rather than NULL, so the answer
+	 * to "will the worker drain this?" is always a definite yes/no. A
+	 * non-strict C function must not read a NULL argument's Datum.
+	 */
+	if (PG_ARGISNULL(0))
+		PG_RETURN_BOOL(false);
+	PG_RETURN_BOOL(lakehouse_publisher_scoped(PG_GETARG_OID(0)));
+}
+
+/*
+ * lakehouse.legacy_publish_pending(target regclass): true when the publisher
+ * worker's discovery would select the table (spec 15 §4.3.2, #201) -- it has
+ * unpublished legacy rows, it is not under bound capture, and it opted in
+ * with WITH (auto_publish = on). The worker's own predicate, so a test can
+ * pin the exclusion of bound relations without a worker cycle. NULL or a
+ * relid without a lakehouse relation in this database reads false.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_legacy_publish_pending);
+Datum
+pg_lakehouse_legacy_publish_pending(PG_FUNCTION_ARGS)
+{
+	Oid			relid;
+	int			ret;
+	bool		isnull;
+	bool		pending;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_BOOL(false);
+	relid = PG_GETARG_OID(0);
+	if (!lakehouse_publisher_scoped(relid))
+		PG_RETURN_BOOL(false);
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	ret = SPI_execute(psprintf("SELECT EXISTS (SELECT 1 FROM"
+							   " lakehouse.lakehouse_delta_segments d"
+							   " WHERE d.relid OPERATOR(pg_catalog.=) %u AND NOT d.published%s%s)",
+							   (unsigned) relid, legacy_segment_filter(),
+							   bound_capture_exclusion("d")),
+					  true, 1);
+	if (ret != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "lakehouse: legacy publish pending could not read the ledger");
+	pending = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+										 SPI_tuptable->tupdesc, 1, &isnull));
+	PopActiveSnapshot();
+	SPI_finish();
+	PG_RETURN_BOOL(pending);
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_publish_table);
+
+/*
+ * Foreground flush with a typed receipt (spec 17 §3 publish-and-wait,
+ * serverless flush-before-shutdown): drains the relation's unpublished
+ * staged segments synchronously and returns the verified snapshot.
+ * state: 'no change' | 'published'.
+ */
+Datum
+pg_lakehouse_publish_table(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	int			published_count = 0;
+	int64		snapshot_id = 0;
+	TupleDesc	tupdesc;
+	HeapTuple	tuple;
+	Datum		values[3];
+	bool		nulls[3];
+
+	TypeFuncClass ftype;
+
+	publish_staged_core(relid, &published_count, &snapshot_id);
+
+	ftype = get_call_result_type(fcinfo, NULL, &tupdesc);
+
+	if (ftype != TYPEFUNC_COMPOSITE)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("publish_table expects a composite return type")));
+	BlessTupleDesc(tupdesc);
+
+	values[0] = Int32GetDatum(published_count);
+	nulls[0] = false;
+	values[1] = Int64GetDatum(snapshot_id);
+	nulls[1] = snapshot_id == 0;
+	values[2] = CStringGetTextDatum(snapshot_id == 0 ? "no change" : "published");
+	nulls[2] = false;
+
+	tuple = heap_form_tuple(tupdesc, values, nulls);
+	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
+}
+
+/*
+ * pg_lakehouse_adopt_base (module 03, "adopt the published base"): a staged
+ * table reads the published base as of its own newest published segment
+ * (install_staged_read), so one attached to an existing remote table, or
+ * re-attached after a logical restore, reads nothing until it publishes a
+ * row of its own. This adopts the remote table's head as that base
+ * (managed_tables.base_snapshot_id, beside a zero-row published marker)
+ * and moves nothing else. Refused while the table has unpublished legacy
+ * rows (publish_table moves the base itself),
+ * for a table with capture state (it reads through its enrollment), for a
+ * table that does not read in the staged mode (only a staged read consults
+ * the ledger's base), for a table with a time-travel pin (it reads the
+ * pin), and when the table's history carries a snapshot of this
+ * database's ledger identity naming a segment id AHEAD of the ledger's
+ * highest: a logical restore
+ * carries the identity and not the ledger, so the segment ids start again
+ * under it and rule 1 would reconcile the next publish against that
+ * carrier — rotate the identity first (spec 15 §4.3.1). Returns the
+ * adopted snapshot id.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_adopt_base);
+
+Datum
+pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
+{
+	Oid			relid;
+	Relation	rel;
+	LakehouseWriteEntry *entry;
+	char		errbuf[1024];
+	char	   *ledger_id;
+	bool		marked = false;
+	bool		isnull;
+	int64		max_segment;
+	int64		head = 0;
+	int			status;
+	int			ret;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("adopt_base requires a table")));
+	relid = PG_GETARG_OID(0);
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be owner of %s to adopt its published base",
+						get_rel_name(relid) ? get_rel_name(relid) : "?")));
+
+	rel = table_open(relid, AccessShareLock);
+	if (rel->rd_rel->relkind != RELKIND_RELATION ||
+		rel->rd_rel->relam != lakehouse_am_oid())
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("%s is not a lakehouse managed table",
+						RelationGetRelationName(rel))));
+	/* a table with capture state reads through its enrollment */
+	if (lakehouse_rel_is_capture_bound(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a capture-bound table reads through its enrollment")));
+	if (!lakehouse_rel_is_staged_write_mode(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("only a table read in the staged mode has a ledger base to adopt"),
+				 errhint("%s reads the catalog base directly in its write mode.",
+						 RelationGetRelationName(rel))));
+
+	/* identity and credentials, or the clean feature error with its hint */
+	entry = get_write_entry(rel);
+	if (entry->opts.snapshot_id != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a table with a time-travel pin reads the pinned snapshot"),
+				 errhint("Clear the pin (lakehouse.managed_tables.snapshot_id) first.")));
+
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	PG_TRY();
+	{
+		/*
+		 * the publish lock: adoption must not interleave with a publish
+		 * selecting and flipping this relation's segments
+		 */
+		SPI_execute(psprintf("SELECT pg_catalog.pg_advisory_xact_lock(%llu)",
+							 (unsigned long long) (unsigned) relid),
+					false, 0);
+		ret = internal_exec("lakehouse_delta_segments",
+							psprintf("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+									 " WHERE relid = %u AND NOT published%s",
+									 (unsigned) relid, legacy_segment_filter()),
+							true);
+		if (ret != SPI_OK_SELECT || SPI_processed != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not read the table's staged rows")));
+		{
+			int64		staged = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+															 SPI_tuptable->tupdesc, 1,
+															 &isnull));
+
+			if (staged > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot adopt a published base while the table has"
+								" unpublished staged rows (%lld)", (long long) staged),
+						 errhint("lakehouse.publish_table moves the base itself.")));
+		}
+
+		ledger_id = ledger_identity(&marked);
+
+		/*
+		 * the ledger's own high-water mark: a carrier of this identity AHEAD
+		 * of it in the table's history is a ledger restored without a
+		 * rotation (the identity travels by dump, the segment ids do not)
+		 */
+		max_segment = 0;
+		if (marked)
+		{
+			ret = SPI_execute("SELECT lakehouse.ledger_max_segment()", true, 1);
+			if (ret != SPI_OK_SELECT || SPI_processed != 1)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not read the ledger's highest segment id")));
+			max_segment = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+													  SPI_tuptable->tupdesc, 1,
+													  &isnull));
+			if (isnull)
+				max_segment = 0;
+		}
+		errbuf[0] = '\0';
+		status = pg_datalake_write_adoptable_head(entry->opts.endpoint,
+												  entry->opts.warehouse ? entry->opts.warehouse : "",
+												  entry->opts.token ? entry->opts.token : "",
+												  entry->opts.namespace,
+												  entry->opts.table,
+												  marked ? ledger_id : "",
+												  max_segment,
+												  &head, errbuf, sizeof(errbuf));
+		switch (status)
+		{
+			case 0:
+				break;
+			case 1:
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("the remote table has no snapshot to adopt"),
+						 errhint("lakehouse.publish_table creates it.")));
+				break;
+			case 2:
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("the remote table's history carries a segment of this"
+								" database's ledger ahead of its highest segment id"),
+						 errhint("A ledger restored without a rotation publishes into"
+								 " its own history. After a logical restore rotate the"
+								 " identity first: SELECT lakehouse.ledger_identity_rotate();")));
+				break;
+			default:
+				ereport(ERROR,
+						(errcode(ERRCODE_CONNECTION_EXCEPTION),
+						 errmsg("lakehouse: could not read the remote table's head: %s",
+								errbuf)));
+		}
+
+		/*
+		 * the adopted head is the relation's published base
+		 * (managed_tables.base_snapshot_id), and a zero-row published marker
+		 * keeps "this table has a base" true for every consumer that reads it
+		 * off the ledger: no payload to decode (published segments are never
+		 * read back), no rows for a count.
+		 */
+		ret = internal_exec("lakehouse_delta_segments",
+							psprintf("INSERT INTO lakehouse.lakehouse_delta_segments"
+									 " (relid, payload, row_count, published,"
+									 " published_snapshot_id)"
+									 " VALUES (%u, convert_to('[]', 'UTF8'), 0, true, %lld)",
+									 (unsigned) relid, (long long) head),
+							false);
+		if (ret != SPI_OK_INSERT)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not record the adopted base")));
+		set_published_base(relid, head);
+	}
+	PG_CATCH();
+	{
+		PopActiveSnapshot();
+		SPI_finish();
+		table_close(rel, AccessShareLock);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	PopActiveSnapshot();
+	SPI_finish();
+	table_close(rel, AccessShareLock);
+
+	PG_RETURN_INT64(head);
+}
+
+/*
+ * pg_lakehouse_reattach_dumped_tables (module 03, "the table identity
+ * travels with the table"): after a logical restore, rebuild every managed
+ * table's attach row from the by-name record the dump carried
+ * (lakehouse.managed_table_attachments), for the tables the caller owns.
+ * Nothing keyed by an OID survives a restore; the record is keyed by name.
+ * Each record whose table is in this database, of this access method and
+ * without an attach row is attached to its identity and server (an explicit
+ * server argument overrides every record's); a record whose table is
+ * missing, is not a managed table or is not the caller's is skipped with a
+ * WARNING. Returns the number re-attached.
+ *
+ * The ledger identity (spec 15 §4.3.1) travels by dump too, and the ledger
+ * does not: a restored database's segment ids start again under the source's
+ * identity, and its first publish would be reconciled away against the
+ * source's carriers (module 03, "Logical dump and restore"). So the identity
+ * is rotated here when at least one table was re-attached and the ledger has
+ * produced no segment (lakehouse.ledger_max_segment() = 0: a restored
+ * ledger, never a live one); a ledger that already holds segments is left
+ * alone with a WARNING naming the rotation.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_reattach_dumped_tables);
+
+Datum
+pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
+{
+	char	   *server_override = PG_ARGISNULL(0) ? NULL :
+		text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *schema_name;
+	char	   *table_name;
+	char	   *identity;
+	char	   *server_name;
+	char	   *srvname;
+	char	  **record_schema;
+	char	  **record_table;
+	char	  **record_identity;
+	char	  **record_server;
+	Oid			relid;
+	Oid			nspid;
+	Oid			srvid;
+	Relation	rel;
+	int			reattached = 0;
+	int			n_alloc;
+	int			n_records;
+	int64		max_segment = 0;
+	int			ret;
+
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	PG_TRY();
+	{
+		ret = internal_exec("managed_table_attachments",
+							"SELECT schema_name, table_name, identity,"
+							" coalesce(server_name, '')"
+							" FROM lakehouse.managed_table_attachments"
+							" ORDER BY schema_name, table_name",
+							true);
+		if (ret != SPI_OK_SELECT)
+			ereport(ERROR,
+					(errcode(ERRCODE_IO_ERROR),
+					 errmsg("lakehouse: could not read the tables' identity records")));
+		n_records = (int) SPI_processed;
+
+		/*
+		 * The tuple table lives only until the next SPI command, and the loop
+		 * runs many: copy every record's four values first.
+		 */
+		n_alloc = n_records > 0 ? n_records : 1;
+		record_schema = (char **) palloc0(sizeof(char *) * n_alloc);
+		record_table = (char **) palloc0(sizeof(char *) * n_alloc);
+		record_identity = (char **) palloc0(sizeof(char *) * n_alloc);
+		record_server = (char **) palloc0(sizeof(char *) * n_alloc);
+		for (int i = 0; i < n_records; i++)
+		{
+			HeapTuple	tuple = SPI_tuptable->vals[i];
+
+			record_schema[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 1);
+			record_table[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
+			record_identity[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 3);
+			record_server[i] = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 4);
+		}
+
+		for (int i = 0; i < n_records; i++)
+		{
+			schema_name = record_schema[i];
+			table_name = record_table[i];
+			identity = record_identity[i];
+			server_name = record_server[i];
+			if (schema_name == NULL || table_name == NULL || identity == NULL)
+				continue;
+			srvname = server_override != NULL ? server_override :
+				(server_name[0] != '\0' ? server_name : NULL);
+
+			/*
+			 * the table, by name: a restore gives it a new OID. A catalog
+			 * lookup with no schema-USAGE check -- a caller who cannot see
+			 * the schema cannot own the table, and is told so below
+			 */
+			nspid = get_namespace_oid(schema_name, true);
+			relid = InvalidOid;
+			if (OidIsValid(nspid))
+				relid = get_relname_relid(table_name, nspid);
+			if (!OidIsValid(relid))
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: no table %s.%s in this database;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				continue;
+			}
+			rel = relation_open(relid, AccessShareLock);
+			if ((rel->rd_rel->relkind != RELKIND_RELATION &&
+				 rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE) ||
+				rel->rd_rel->relam != lakehouse_am_oid())
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: %s.%s is not a lakehouse managed table;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				relation_close(rel, AccessShareLock);
+				continue;
+			}
+
+			/*
+			 * a record written before 1.41 refused temporary tables may name
+			 * one: no path gives a temporary table an identity (the writer
+			 * refuses it too). A record may name another session's temporary
+			 * table by its pg_temp_N schema as well: the catalog lookup finds
+			 * it by name, and the gate skips it alike
+			 */
+			if (RelationGetForm(rel)->relpersistence == RELPERSISTENCE_TEMP)
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: %s.%s is a temporary table;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				relation_close(rel, AccessShareLock);
+				continue;
+			}
+			relation_close(rel, AccessShareLock);
+
+			/* already attached: the record has nothing to add, whoever asks */
+			ret = internal_exec("managed_tables",
+								psprintf("SELECT 1 FROM lakehouse.managed_tables"
+										 " WHERE relid = %u",
+										 (unsigned) relid),
+								true);
+			if (ret != SPI_OK_SELECT)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not read the attach rows")));
+			if (SPI_processed > 0)
+				continue;
+
+			if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: must be owner of %s.%s to re-attach it;"
+								" its identity record is skipped",
+								schema_name, table_name)));
+				continue;
+			}
+
+			if (srvname == NULL)
+			{
+				ereport(WARNING,
+						(errmsg("lakehouse: the identity record of %s.%s names no"
+								" server; give reattach_dumped_tables one",
+								schema_name, table_name)));
+				continue;
+			}
+			ret = SPI_execute(psprintf("SELECT oid FROM pg_catalog.pg_foreign_server"
+									   " WHERE srvname OPERATOR(pg_catalog.=) (%s)::pg_catalog.name",
+									   quote_literal_cstr(srvname)),
+							  true, 1);
+			if (ret != SPI_OK_SELECT || SPI_processed != 1)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("server \"%s\" does not exist", srvname),
+						 errhint("The dump carries its CREATE SERVER; restore the"
+								 " whole dump, or name another server.")));
+			{
+				bool		srv_isnull;
+
+				srvid = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0],
+													   SPI_tuptable->tupdesc, 1,
+													   &srv_isnull));
+			}
+
+			ret = internal_exec("managed_tables",
+								psprintf("INSERT INTO lakehouse.managed_tables"
+										 " (relid, identity, serverid, snapshot_id)"
+										 " VALUES (%u, %s, %u, NULL)"
+										 " ON CONFLICT (relid) DO NOTHING",
+										 (unsigned) relid,
+										 quote_literal_cstr(identity),
+										 (unsigned) srvid),
+								false);
+			if (ret != SPI_OK_INSERT)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not re-attach %s.%s",
+								schema_name, table_name)));
+
+			/*
+			 * ON CONFLICT DO NOTHING: an attach that another session landed
+			 * between the check above and this INSERT is not this call's
+			 * work, and is not reported as one
+			 */
+			if (SPI_processed == 1)
+				reattached++;
+		}
+
+		if (reattached > 0)
+		{
+			bool		max_isnull;
+
+			/*
+			 * the ledger identity travels by dump and the ledger does not: a
+			 * ledger that never produced a segment is a restored one, and
+			 * publishes under the source's carriers otherwise
+			 */
+			ret = SPI_execute("SELECT lakehouse.ledger_max_segment()", true, 1);
+			if (ret != SPI_OK_SELECT || SPI_processed != 1)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not read the ledger's highest segment id")));
+			max_segment = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+													  SPI_tuptable->tupdesc, 1,
+													  &max_isnull));
+			if (max_isnull || max_segment == 0)
+			{
+				/*
+				 * the extension owner may run the rotation; the caller may
+				 * not (ledger_identity_rotate carries no PUBLIC privilege:
+				 * revoked in 1.32). That revoke is bypassed here on this
+				 * branch only, where the ledger holds no segment and so no
+				 * carrier under its identity: a rotation there is harmless.
+				 * Do not loosen "no segment means a restored ledger" without
+				 * revisiting this.
+				 */
+				ret = internal_exec("managed_tables",
+									"SELECT lakehouse.ledger_identity_rotate()",
+									false);
+				if (ret != SPI_OK_SELECT)
+					ereport(ERROR,
+							(errcode(ERRCODE_IO_ERROR),
+							 errmsg("lakehouse: could not rotate the ledger identity")));
+				ereport(NOTICE,
+						(errmsg("lakehouse: re-attached %d table(s) and rotated the"
+								" ledger identity: a restored database publishes as a"
+								" new ledger",
+								reattached)));
+			}
+			else
+				ereport(WARNING,
+						(errmsg("lakehouse: re-attached %d table(s); the ledger already"
+								" holds segments, so its identity is not rotated",
+								reattached)),
+						errhint("If this database was restored from a dump, run"
+								" lakehouse.ledger_identity_rotate() before it"
+								" publishes."));
+		}
+	}
+	PG_CATCH();
+	{
+		PopActiveSnapshot();
+		SPI_finish();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	PopActiveSnapshot();
+	SPI_finish();
+
+	PG_RETURN_INT32(reattached);
+}

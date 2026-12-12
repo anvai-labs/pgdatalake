@@ -55,6 +55,35 @@ known upstream quirk, not a reader bug.
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =
   truncate` (default), truncate with a DEBUG log; `= error` raises
   `iceberg_precision_loss`. Never round.
+- Infinite values (`infinity` / `-infinity` for `date`, `timestamp`,
+  `timestamptz`) have no Iceberg representation. PG carries them as integer
+  sentinels, and the write path's epoch shift turned those sentinels into a
+  wrong FINITE value — a `date` infinity into year −5877611, a timestamp
+  infinity into year −290278 — after which every read of the staged rows
+  errored out. Managed writes therefore reject them at the row emitter with
+  `22008` (datetime value out of range), naming the column, before anything is
+  staged (#154). The emitter runs in the pre-commit capture: an autocommit
+  `INSERT` fails; inside a transaction block the error surfaces at `COMMIT`.
+- The epoch shift is bounded as well: int64 unix micros end at
+  294247-01-10 04:00:54.775807 UTC, so a FINITE PG timestamp past that instant
+  would overflow into the same unreadable rows and is refused with `22008`
+  too. Finite dates cannot overflow. Pinned by `regress/lakehouse/staged_insert`.
+- Years before 1 CE are stored as the correct day/microsecond counts, and
+  every text path that hands them to PostgreSQL's input functions spells
+  them PostgreSQL's way: `1 − astronomical_year` with a ` BC` suffix and no
+  year 0. Those paths are the staged delta rows, the per-row parquet
+  renderer (`cell_from_arrow` — the UPDATE row-version fetch and the COW
+  rewrite read through it), the parquet batch fallback, and the write-side
+  `{"d": days}` cell that the batch writer parses back at publish. The
+  renderers used to print astronomical years (`-0099`, `0000`), which
+  PostgreSQL rejects, so a BC row made the table unreadable — and, on the
+  per-row path, un-UPDATE-able (#183). One function
+  (`pg_year_month_day`) decides the spelling for all of them; dates go
+  through `format_pg_date_days`, timestamps through
+  `format_timestamp_micros` (` BC` kept last). Pinned by the
+  `bc_year_tests` unit tests, `format_date_roundtrips_bc`, the BC row in
+  `write_read_type_matrix_roundtrip` (per-row renderer), and
+  `regress/lakehouse/staged_insert`.
 - `numeric`: PG numeric has no fixed precision internally; Iceberg requires
   `(P,S)`. Unconstrained `numeric` columns are rejected on CREATE with hint
   `numeric(38,S)`; a computed scale from existing data is suggested by
@@ -79,7 +108,9 @@ so casts and operator classes behave. This is additive Postgres-level machinery
 
 Allowed and transparent (both table kinds):
 - Add optional column (any position — Iceberg field-IDs make positions moot).
-- Add column with initial default (Iceberg v2 initial-default semantics).
+- Add column with initial default (Iceberg v2 initial-default semantics) —
+  *not read yet: a scan projecting a defaulted column that a file lacks still
+  fails (2026-12-09, see below).*
 - Widen int→long, float→double, decimal P widening.
 - Reorder columns.
 - Drop column (becomes hidden; data retained in old files).
@@ -91,6 +122,62 @@ we support rename since v2 field-IDs decouple name from data).
 **Field-ID discipline:** managed-table writer stores Iceberg field-IDs as the
 sole schema truth; PG attnums are a view. Renaming a column in PG renames in
 Iceberg (field-ID preserved) — data files untouched.
+
+**Reads of files that predate a column (2026-12-09, #224).** Probing a grown
+remote schema (spec 22 §2.2) found the unscoped reader refusing the whole
+scan — `column "extra" not in parquet schema for projection …` — as soon as
+one live file predated a projected column. The unscoped read path (a
+`PreparedReadPlan` without a scope: every attached and staged table, and an
+unbound foreign table) now reads a column a file provably lacks as NULL,
+of the column's own type, when (1) the table's current schema lists the
+column as optional, without an initial default, and of a type the reader
+carries, and (2) the file's root fields all carry Iceberg field IDs and
+none carries the column's. On such a file a column IS its field ID, as
+the format says ("columns in Iceberg data files are selected by field
+id"): among the fields spelled like a column, the one carrying the
+column's ID is it, so a dropped column's name reused by a
+later column never serves the dropped values as the new column — the new
+column is absent there (NULL, or the schema-drift error naming both IDs
+when the schema does not let a file lack it). Absence of a name proves
+nothing on its own: a file without field IDs cannot distinguish a column
+added later from one renamed and is read by name as before, a file that
+carries the column's ID under another spelling is a rename this path does
+not resolve (reported with the spelling it found), and a required or
+defaulted column a file lacks stays the schema-drift error. A name the
+table's current schema does not carry at all — one the remote table
+dropped without relisting — has no entry to hold an ID-bearing file to,
+and the file's field of that name is served as it always was. An equality
+delete keyed on a column a file provably lacks meets NULL in every row of
+the file, as the format's projection rule says
+("the column value is read for older data files using normal projection
+rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
+row, any other value none. **The bound path followed (2026-12-11).** Its
+admission refused a table whose retained schemas differed in any field, so
+one added optional column made every pinned read of the table fail. Now a
+field an EARLIER schema lacks — one the snapshot's schema added — is
+admitted when it is optional and without an initial default in every
+retained schema, and a file written before it reads NULL for it there as
+well; a field only a LATER
+schema has was added after that snapshot and does not concern it. A
+snapshot whose schema dropped a field (a delete keyed on it could not be
+resolved), and a field whose type or requiredness differs between two
+schemas, are still refused before any file opens (module 06b), and
+materializing initial defaults stays open on both paths — a defaulted
+column a file lacks still fails the scan. Pins:
+`cargo test --lib` (`optional_column_added_after_a_file_reads_null`,
+`absent_column_without_proof_stays_an_error`,
+`a_dropped_columns_name_does_not_stand_for_the_new_column`,
+`equality_delete_on_an_absent_optional_column_reads_null`,
+`predicate_on_an_absent_optional_column_keeps_rows`,
+`owned_reader_refuses_an_absent_column_it_cannot_own`,
+`a_name_the_schema_does_not_carry_is_served_by_name`; on the bound path
+`bound_reads_admit_a_table_that_added_optional_fields`,
+`a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
+the scoped-read fixture's `historical-schema-add-column` case in
+[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py))
+and the CI fixture
+[`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
+whose step 10 drops the column and re-adds it under a new ID.
 
 ## 5. Defaults, nullability, constraints
 

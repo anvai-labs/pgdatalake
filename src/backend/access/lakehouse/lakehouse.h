@@ -33,8 +33,85 @@ typedef struct LakehouseOptions
 	char	   *predicate_json; /* translated quals (slice 15) */
 	int			write_mode;		/* 0 = unset (GUC wins), 1 = cow, 2 = staged
 								 * (R2: CREATE/WITH-time sticky mode) */
+
+	/*
+	 * WITH (auto_publish = on|off): whether the publisher bgworker may drain
+	 * this table's unpublished legacy segments on its own cycle. Default
+	 * false — only an explicit opt-in hands a table to the worker; manual
+	 * lakehouse.publish_staged(relid) / publish_table never consult it.
+	 */
+	bool		auto_publish;
 	char	   *snapshot_id;	/* time travel pin (slice 18); NULL = current */
+	bool		writable;		/* FDW direct-append opt-in: OPTIONS (writable
+								 * 'true') (module 05b) */
+	PgDatalakeReadBinding read_binding; /* FDW server-owned read scope */
 } LakehouseOptions;
+
+/* PG host admission shared by the FDW and TableAM. */
+typedef struct LakehouseFileOpen
+{
+	int			requested;
+	int			peak_grant;
+	uint64		waits;
+} LakehouseFileOpen;
+
+extern int	lakehouse_file_open_concurrency;
+extern int	lakehouse_file_open_server_limit;
+extern void lakehouse_file_open_guc_init(void);
+extern bool lakehouse_read_interrupted(void);
+extern void lakehouse_origin_stats_prepare(void);
+extern void lakehouse_origin_stats_flush(void);
+extern void lakehouse_server_origin_stats_snapshot(PgDatalakeOriginStats *out);
+extern void lakehouse_server_origin_stats_reset(void);
+extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 task,
+												const char *projection, LakehouseFileOpen *cursor,
+												char *errbuf, size_t errlen);
+#ifndef LAKEHOUSE_STOCK_FDW
+extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char *path,
+											   const char *projection, char *errbuf, size_t errlen);
+#endif
+
+extern void lakehouse_fdw_plan_guc_init(void);
+extern void lakehouse_analyze_guc_init(void);
+
+/*
+ * fdw_stats.c: the dynamic planner statistics provider (spec 19 §6.5, stats
+ * tiering), for both faces. Installed after the other planner hooks so its
+ * memo wraps the whole planning cycle.
+ */
+extern void lakehouse_stats_provider_init(void);
+extern bool lakehouse_OptionsBindOrigin(const LakehouseOptions *opts);
+extern char *lakehouse_SelectorJson(const LakehouseOptions *opts,
+									const char *rte_selector);
+extern bool lakehouse_stats_dynamic(void);
+extern bool lakehouse_stats_rel_rows(Oid relid, const char *selector,
+									 int64 *rows_out);
+
+/*
+ * lakehouse.commit_retries: commitTable attempts after the first for an
+ * append commit on a requirement conflict (fdw_modify.c, both packages).
+ */
+extern int	lakehouse_commit_retries;
+extern void lakehouse_commit_guc_init(void);
+
+/*
+ * lakehouse.direct_stage_max_size (kB): memory a direct append stages in
+ * the transaction before streaming rows into the writer; 0 streams from
+ * the first row (module 05c).
+ */
+extern int	lakehouse_direct_stage_max_size;
+extern void lakehouse_stage_guc_init(void);
+
+/*
+ * reader_scope.c: the statement scope and its GUC, for both faces. A caller
+ * opens its session with lakehouse_OpenSession wherever it runs: the core
+ * gives it the statement's scope only while that statement is running it,
+ * and a scope of its own otherwise.
+ */
+extern void lakehouse_reader_scope_init(void);
+
+/* Detect read-only binding options on a foreign server. */
+extern bool lakehouse_IsBoundServerOption(const char *name);
 
 /*
  * Canonical RTE selector string ("ts:<ms>" / "id:<n>" / "ref:<name>") ->
@@ -47,8 +124,48 @@ extern char *lakehouse_BuildSelectorJson(const char *sel);
  * RTE pin > snapshot_id option > current). Errors out with
  * ERRCODE_CONNECTION_EXCEPTION on failure — the FDW and the AM share the
  * same fail-fast contract (doc 03 §5).
+ *
+ * The session shares the scope of the statement running it, if that
+ * statement shares (spec 23 §4); opened anywhere else it shares with itself
+ * alone. Callers need not tell which: lakehouse_OpenSessionWithProbe does
+ * the same.
  */
-extern ScanSession * lakehouse_OpenSession(LakehouseOptions *opts,
-										   const char *rte_selector);
+extern ScanSession *lakehouse_OpenSession(LakehouseOptions *opts,
+										  const char *rte_selector);
+extern ScanSession *lakehouse_OpenSessionWithProbe(LakehouseOptions *opts,
+												   const char *rte_selector,
+												   bool (*read_interrupt) (void));
+
+/* Optional planner input. NULL for scoped attachments or unsupported inventory. */
+extern ScanSession *lakehouse_TryOpenEstimateSession(LakehouseOptions *opts,
+													 const char *rte_selector);
+
+extern int64 lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open);
+
+/*
+ * Local v3 tombstone (spec 18, "Experimental local DELETE at a v3 anchor"):
+ * COUNT through the live Parquet batches, leaving out one absolute position
+ * of one task.  Never answers from manifest counts.
+ */
+extern int64 lakehouse_count_pinned_scan_excluding(ScanSession *session,
+												   LakehouseFileOpen *file_open,
+												   uint64 excluded_task,
+												   uint64 excluded_position);
+
+extern bool lakehouse_rowgroup_pruning;
+extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
+											List *scan_clauses, Index bound_relid);
+extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);
+extern BlockNumber lakehouse_relpages_from_rows(double rows);
+
+/*
+ * Executor-checked role for managed-table admission (managed_identity.c):
+ * the role core checked for relid in the live execution (view owner inside a
+ * definer's-rights view), else InvalidOid.  lakehouse_effective_role falls
+ * back to the session user.
+ */
+extern Oid	lakehouse_checked_role_for_rel(Oid relid);
+extern Oid	lakehouse_effective_role(Oid relid);
+extern void install_lakehouse_managed_identity(void);
 
 #endif							/* LAKEHOUSE_H */

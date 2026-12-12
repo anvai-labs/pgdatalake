@@ -1,0 +1,741 @@
+//! Prepare projected data tasks from a selected snapshot and its read authority.
+
+use super::{BoundSnapshotPlan, ReadError, S3ReadRoot, TaskOpenError};
+use crate::catalog::metadata::Schema;
+use crate::manifest::{DataContent, DataFile};
+use crate::parquet::{
+    AbsentFields, GroupReadPolicy, IcebergFields, LoadedDeletes, ParquetRows, ReadWindowGrowth,
+    SchemaColumn, ScopedFieldMode, ScopedFields,
+};
+use crate::read_parallel::{skip_file_head, FileOpenQueue};
+use crate::reuse::authority::ReadAuthority;
+use crate::row_file::RowFileReader;
+use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
+use crate::storage::{ReadCancellation, ReadInterruptProbe, S3Options, StorageError, StorageIo};
+use std::collections::BTreeMap;
+
+struct TaskScope {
+    root: S3ReadRoot,
+    field_mode: ScopedFieldMode,
+    fields: IcebergFields,
+    /// The expected field IDs a file may lack: those the table's admission
+    /// found a retained schema without (module 06b). Empty for a table that
+    /// did not evolve by adding fields.
+    absent: AbsentFields,
+}
+
+/// The file inventory and delete membership for one authorized scan.
+/// Task indexes refer only to this plan; each open has its own decoder and windows.
+pub(crate) struct PreparedReadPlan {
+    plan: ScanPlan,
+    schema: Schema,
+    scope: Option<TaskScope>,
+    s3: S3Options,
+    predicate: Option<ScanPredicate>,
+    deletes: LoadedDeletes,
+    /// What the plan's files open under: a handle per object, the statement's
+    /// handle for a legacy scan planned inside a scope, or the bound scan's
+    /// own handle (spec 23 §4).
+    authority: ReadAuthority,
+    /// Whether this scan's opens trust the manifest's file sizes and send no
+    /// HEAD (spec 23 §5). Read from `lakehouse.skip_file_head` once, here,
+    /// before any file is opened.
+    skip_file_head: bool,
+}
+
+/// Serializable form of a prepared read: everything a parallel worker needs
+/// to open the planned files WITHOUT a catalog request.  The leader exports
+/// it once the scan is planned; a worker reassembles a `PreparedReadPlan`
+/// from it (`from_export`), so workers consume the leader's authorized,
+/// immutable task list and delete membership instead of re-loading the table
+/// (spec 02-iceberg-reader "Reopening parallel admission requires the
+/// leader's immutable task list").
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct PlanExport {
+    plan: ScanPlan,
+    schema: Schema,
+    s3: S3Options,
+    predicate: Option<ScanPredicate>,
+    field_mode: Option<ScopedFieldMode>,
+    root_uri: Option<String>,
+    /// The scope's may-be-absent field IDs, empty without a scope.
+    #[serde(default)]
+    absent: AbsentFields,
+    deletes: LoadedDeletes,
+    /// The leader's plan-time `lakehouse.skip_file_head` (spec 23 §5): a
+    /// worker opens the files exactly as the leader planned them, instead of
+    /// re-reading the setting in its own process.
+    skip_file_head: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReadTaskOptions<'a> {
+    pub(crate) interrupt: Option<ReadInterruptProbe>,
+    pub(crate) cancellation: Option<&'a ReadCancellation>,
+    pub(crate) coalescing: bool,
+    pub(crate) continued_file: bool,
+    pub(crate) group_read_policy: GroupReadPolicy,
+    pub(crate) parallel_small_ranges: bool,
+    pub(crate) range_prefetch_concurrency: usize,
+    pub(crate) window_growth: ReadWindowGrowth,
+    pub(crate) join_predicate: Option<&'a ScanPredicate>,
+}
+
+impl PreparedReadPlan {
+    pub(super) fn scoped(bound: BoundSnapshotPlan) -> Result<Self, StorageError> {
+        let BoundSnapshotPlan {
+            plan,
+            schema,
+            s3,
+            predicate,
+            root,
+            authority,
+            field_mode,
+            absent,
+            format_version: _,
+        } = bound;
+        let fields = schema
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+            .collect();
+        Self::prepare(
+            plan,
+            schema,
+            s3,
+            predicate,
+            Some(TaskScope {
+                root,
+                field_mode,
+                fields,
+                absent,
+            }),
+            authority,
+        )
+    }
+
+    /// Delete loading used the admission interrupt. Each owned cursor supplies
+    /// its own token when it subsequently opens a data file.
+    pub(super) fn scoped_for_owned(bound: BoundSnapshotPlan) -> Result<Self, StorageError> {
+        let mut prepared = Self::scoped(bound)?;
+        if let Some(scope) = &mut prepared.scope {
+            scope.root.interrupt = None;
+        }
+        Ok(prepared)
+    }
+
+    /// Whether a file open carries the table's per-column schema (spec 05
+    /// §4): always on the unscoped path, and on a scoped read only when its
+    /// admission named fields a file may lack.
+    fn reads_column_schema(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_none_or(|scope| !scope.absent.is_empty())
+    }
+
+    /// `legacy`, under the storage authority the table was observed with.
+    pub(crate) fn legacy_under(
+        plan: ScanPlan,
+        schema: Schema,
+        s3: S3Options,
+        predicate: Option<ScanPredicate>,
+        authority: ReadAuthority,
+    ) -> Result<Self, ReadError> {
+        plan.validate_task_readers(false)?;
+        Ok(Self::prepare(plan, schema, s3, predicate, None, authority)?)
+    }
+
+    /// Serialize this prepared read for parallel workers.  The object-store
+    /// credentials in `s3` are NOT part of it (`S3Options` skips them): an
+    /// export lives in shared memory, so each importing process supplies its
+    /// own with `set_s3_credentials`.
+    pub(crate) fn to_export(&self) -> PlanExport {
+        PlanExport {
+            plan: self.plan.clone(),
+            schema: self.schema.clone(),
+            s3: self.s3.clone(),
+            predicate: self.predicate.clone(),
+            field_mode: self.scope.as_ref().map(|s| s.field_mode),
+            root_uri: self.scope.as_ref().map(|s| s.root.uri().to_string()),
+            absent: self
+                .scope
+                .as_ref()
+                .map_or_else(Default::default, |s| s.absent.clone()),
+            deletes: self.deletes.clone(),
+            skip_file_head: self.skip_file_head,
+        }
+    }
+
+    /// Supply this process's own object-store credentials to an imported
+    /// read (they are deliberately absent from the export).
+    pub(crate) fn set_s3_credentials(
+        &mut self,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+    ) {
+        self.s3.access_key_id = access_key_id;
+        self.s3.secret_access_key = secret_access_key;
+    }
+
+    /// Reassemble a prepared read from a leader's export.  No I/O: the delete
+    /// membership the leader already loaded (and admitted) is reused.  The
+    /// read opens per object (`ReadAuthority::PerOpen`): a parallel worker
+    /// is not the statement that planned the read, so it joins no statement
+    /// scope and inherits no provider handle — the export carries none, and
+    /// each open is admitted on its own (spec 23 §4 R1).  Workers claim whole
+    /// tasks, so nothing they read repeats across processes anyway.
+    pub(crate) fn from_export(e: PlanExport) -> Result<Self, String> {
+        // A scoped export must rebuild its scope exactly: dropping it would
+        // turn a corrupted plan into an unscoped read in the importing
+        // process, and an incomplete pair is not a scope anyone authorized.
+        let absent = e.absent;
+        let scope = match (e.root_uri.as_deref(), e.field_mode) {
+            (Some(uri), Some(mode)) => {
+                let root = S3ReadRoot::parse(uri.to_string()).map_err(|_| {
+                    "plan import: the exported storage root is not a valid scope".to_string()
+                })?;
+                Some(TaskScope {
+                    root,
+                    field_mode: mode,
+                    fields: e
+                        .schema
+                        .fields
+                        .iter()
+                        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+                        .collect(),
+                    absent,
+                })
+            }
+            (None, None) => None,
+            _ => return Err("plan import: the exported scope is incomplete".into()),
+        };
+        e.plan
+            .validate_task_readers(scope.is_some())
+            .map_err(|e| e.1)?;
+        Ok(Self {
+            plan: e.plan,
+            schema: e.schema,
+            scope,
+            s3: e.s3,
+            predicate: e.predicate,
+            deletes: e.deletes,
+            authority: ReadAuthority::PerOpen,
+            skip_file_head: e.skip_file_head,
+        })
+    }
+
+    fn prepare(
+        plan: ScanPlan,
+        schema: Schema,
+        s3: S3Options,
+        predicate: Option<ScanPredicate>,
+        scope: Option<TaskScope>,
+        authority: ReadAuthority,
+    ) -> Result<Self, StorageError> {
+        let skip_file_head = skip_file_head();
+        let deletes = load_row_deletes_with_root(
+            &plan,
+            Some(&s3),
+            &schema,
+            scope.as_ref().map(|scope| (&scope.root, scope.field_mode)),
+            &authority,
+            skip_file_head,
+        )?;
+        Ok(Self {
+            plan,
+            schema,
+            scope,
+            s3,
+            predicate,
+            deletes,
+            authority,
+            skip_file_head,
+        })
+    }
+
+    /// The handle for one data file, held to the length the manifest
+    /// declares for it when this scan sends no HEAD (spec 23 §5).
+    fn declare_len(&self, file: &DataFile, io: StorageIo) -> Result<StorageIo, StorageError> {
+        if !self.skip_file_head {
+            return Ok(io);
+        }
+        let len = u64::try_from(file.file_size_in_bytes).map_err(|_| {
+            StorageError::Decode(format!(
+                "manifest file size {} for {} is not a byte length",
+                file.file_size_in_bytes, file.file_path
+            ))
+        })?;
+        Ok(io.with_declared_len(len))
+    }
+
+    /// Called before tiles are issued and after the complete snapshot and its
+    /// deletes passed admission. Only the data inventory is narrowed.
+    pub(crate) fn restrict_integer_join(
+        &mut self,
+        field_id: i64,
+        domain: crate::published_reader::IntegerBuildRange,
+        cancellation: &crate::storage::ReadCancellation,
+    ) -> Result<crate::published_reader::JoinPruningStats, StorageError> {
+        let field = self
+            .schema
+            .fields
+            .iter()
+            .find(|f| f.id == field_id && f.r#type == crate::catalog::metadata::IcebergType::Long)
+            .ok_or_else(|| {
+                StorageError::Config("join bound requires a matching Iceberg long field".into())
+            })?;
+        let before = self.plan.tasks.len();
+        if let Some(hint) = domain.pruning_predicate(&field.name) {
+            let mut selected = 0;
+            let mut rows: i64 = 0;
+            for index in 0..before {
+                if index % 128 == 0 {
+                    cancellation.check()?;
+                }
+                let file = &self.plan.tasks[index].entry.data_file;
+                if crate::scan::bounds_keep(file, &self.schema, &hint) {
+                    rows = rows.checked_add(file.record_count).ok_or_else(|| {
+                        StorageError::Config("selected file row count overflow".into())
+                    })?;
+                    self.plan.tasks.swap(selected, index);
+                    selected += 1;
+                }
+            }
+            self.plan.tasks.truncate(selected);
+            self.plan.data_files = selected;
+            self.plan.total_rows = rows;
+            self.plan.files_after_pruning -= before - self.plan.data_files;
+            self.predicate = Some(match self.predicate.take() {
+                Some(existing) => ScanPredicate::And(vec![existing, hint]),
+                None => hint,
+            });
+        }
+        Ok(crate::published_reader::JoinPruningStats {
+            build_non_null_keys: domain.keys,
+            files_considered: before,
+            files_selected: self.plan.tasks.len(),
+        })
+    }
+
+    pub(crate) fn plan(&self) -> &ScanPlan {
+        &self.plan
+    }
+
+    pub(crate) fn same_file_format(&self, first: usize, next: usize) -> bool {
+        self.plan.tasks[first]
+            .entry
+            .data_file
+            .file_format
+            .eq_ignore_ascii_case(&self.plan.tasks[next].entry.data_file.file_format)
+    }
+
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Require every logical field to be validated at file open before the
+    /// host uses a narrowed descriptor. The caller has checked the cut's
+    /// overlay state and matched its complete row descriptor to the pin.
+    pub(crate) fn enable_full_schema_projection(&mut self) -> bool {
+        let Some(scope) = &mut self.scope else {
+            return false;
+        };
+        if !self.plan.delete_tasks.is_empty() || !scope.absent.is_empty() {
+            return false;
+        }
+        match scope.field_mode {
+            ScopedFieldMode::Stable => scope.field_mode = ScopedFieldMode::StableFullSchema,
+            // ID-based binding already checks every field on this admitted pin.
+            ScopedFieldMode::StableFullSchema | ScopedFieldMode::Evolved => {}
+            ScopedFieldMode::StableWithNameMapping => return false,
+        }
+        true
+    }
+
+    pub(crate) fn manifest_count_safe(&self) -> bool {
+        self.plan.delete_tasks.is_empty()
+            && self
+                .scope
+                .as_ref()
+                .is_none_or(|scope| scope.field_mode == ScopedFieldMode::Stable)
+    }
+
+    pub(crate) fn v3_position_is_live(&self, task_index: u64, position: u64) -> bool {
+        let Some(task) = usize::try_from(task_index)
+            .ok()
+            .and_then(|index| self.plan.tasks.get(index))
+        else {
+            return false;
+        };
+        let file = &task.entry.data_file;
+        u64::try_from(file.record_count).is_ok_and(|rows| position < rows)
+            && self
+                .deletes
+                .v3_position_is_live(&file.file_path, task.sequence_number, position)
+    }
+
+    pub(crate) fn open_task(
+        &self,
+        task_index: u64,
+        projection: &[&str],
+        options: ReadTaskOptions<'_>,
+    ) -> Result<ParquetRows, TaskOpenError> {
+        self.open_task_with_lookahead(task_index, projection, options, None)
+    }
+
+    pub(crate) fn open_task_with_lookahead(
+        &self,
+        task_index: u64,
+        projection: &[&str],
+        options: ReadTaskOptions<'_>,
+        lookahead: Option<(&mut FileOpenQueue, usize)>,
+    ) -> Result<ParquetRows, TaskOpenError> {
+        let invalid = || TaskOpenError::IndexOutOfRange(task_index);
+        let index = usize::try_from(task_index).map_err(|_| invalid())?;
+        let task = self.plan.tasks.get(index).ok_or_else(invalid)?;
+        let file = &task.entry.data_file;
+        let scope = self.scope.as_ref();
+        if let Some(token) = options.cancellation {
+            token.check()?;
+        }
+        let deletes =
+            self.deletes
+                .for_task(&file.file_path, task.sequence_number, task.partitioned)?;
+
+        let fields = scope.map(|scope| ScopedFields {
+            fields: &scope.fields,
+            mode: scope.field_mode,
+            absent: &scope.absent,
+        });
+        let combined;
+        let predicate = match (&self.predicate, options.join_predicate) {
+            (Some(base), Some(hint)) => {
+                combined = ScanPredicate::And(vec![base.clone(), hint.clone()]);
+                Some(&combined)
+            }
+            (base, hint) => base.as_ref().or(hint),
+        };
+        let open = |index: usize| {
+            let file = &self.plan.tasks[index].entry.data_file;
+            let root = scope.map(|scope| &scope.root);
+            let (io, key) = self.authority.open(&file.file_path, Some(&self.s3), root)?;
+            let io = configure_io(self.declare_len(file, interrupt_io(io, options))?, options);
+            Ok((io, key))
+        };
+
+        // Schema evolution on the unscoped path (spec 05 §4): a file written
+        // before an optional column was added lacks it, and its rows read
+        // NULL for it. A scoped read carries the same schema when its
+        // admission found the table evolved by adding fields (module 06b):
+        // then `absent` names the IDs a file may lack, and only those read
+        // NULL. A required column, or one with an initial default, is not
+        // NULL where a file lacks it.
+        let schema_columns: BTreeMap<String, SchemaColumn>;
+        let columns = if self.reads_column_schema() {
+            schema_columns = self
+                .schema
+                .fields
+                .iter()
+                .map(|field| {
+                    // what a file that lacks the column reads for it: NULL
+                    // of the reader's type when the schema lets it be NULL
+                    // (optional, no initial default, a type the reader has),
+                    // else nothing — a refusal
+                    let absent = if field.required || field.initial_default.is_some() {
+                        None
+                    } else {
+                        crate::writer::arrow_type(&field.r#type).ok()
+                    };
+                    (
+                        field.name.clone(),
+                        SchemaColumn {
+                            id: field.id,
+                            absent,
+                        },
+                    )
+                })
+                .collect();
+            Some(&schema_columns)
+        } else {
+            None
+        };
+        match RowFileReader::resolve(&file.file_format, DataContent::Data)
+            .map_err(StorageError::Decode)?
+        {
+            RowFileReader::Parquet => {
+                if let Some((queue, end)) = lookahead.filter(|_| scope.is_some()) {
+                    // The queue reads Parquet footers. Stop a speculative wave at
+                    // the first task with a different physical encoding.
+                    let same_format = |next| self.same_file_format(index, next);
+                    if let Some(mut footer) =
+                        queue.take(index, end.min(self.plan.tasks.len()), same_format, open)?
+                    {
+                        footer.io = configure_io(footer.io, options);
+                        return Ok(ParquetRows::open_with_footer(
+                            footer, projection, deletes, predicate, fields, columns,
+                        )?);
+                    }
+                }
+                let (io, key) = open(index)?;
+                Ok(ParquetRows::open_with_field_ids(
+                    &io, &key, projection, deletes, predicate, fields, columns,
+                )?)
+            }
+        }
+    }
+}
+
+fn interrupt_io(io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
+    match options.cancellation {
+        Some(token) => io.with_cancellation(token.clone()),
+        None => io.with_read_interrupt(options.interrupt),
+    }
+}
+
+fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
+    let interruptible = io.read_interrupt().is_some();
+    io = io.with_read_window_growth(if interruptible {
+        options.window_growth
+    } else {
+        ReadWindowGrowth::Off
+    });
+    io.read_coalescing = interruptible && options.coalescing;
+    io.continued_file = interruptible && options.continued_file;
+    io.group_read_policy = if interruptible {
+        options.group_read_policy
+    } else {
+        GroupReadPolicy::default()
+    };
+    io.parallel_small_ranges = interruptible && options.parallel_small_ranges;
+    io.range_prefetch_concurrency = if interruptible {
+        options
+            .range_prefetch_concurrency
+            .clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX)
+    } else {
+        1
+    };
+    io
+}
+
+#[cfg(test)]
+mod v3_position_tests {
+    use super::*;
+    use crate::scan::ScanPlan;
+    use std::collections::BTreeSet;
+
+    const PLAIN: &str = "s3://warehouse/ns/events/data/a.parquet";
+    const VECTORED: &str = "s3://warehouse/ns/events/data/b.parquet";
+
+    fn task(path: &str, rows: i64, sequence: i64) -> serde_json::Value {
+        serde_json::json!({
+            "entry": {
+                "status": "Added",
+                "snapshot_id": 1,
+                "sequence_number": sequence,
+                "file_sequence_number": sequence,
+                "data_file": {
+                    "content": "Data",
+                    "file_path": path,
+                    "file_format": "PARQUET",
+                    "partition": null,
+                    "record_count": rows,
+                    "file_size_in_bytes": 1,
+                    "referenced_data_file": null,
+                    "content_offset": null,
+                    "content_size_in_bytes": null,
+                    "column_sizes": {},
+                    "value_counts": {},
+                    "null_value_counts": {},
+                    "nan_value_counts": {},
+                    "lower_bounds": {},
+                    "upper_bounds": {},
+                    "key_metadata": null,
+                    "split_offsets": null,
+                    "equality_ids": null,
+                    "sort_order_id": null
+                }
+            },
+            "sequence_number": sequence,
+            "partition_spec_id": 0,
+            "partitioned": false
+        })
+    }
+
+    /// A scoped v3 plan of two three-row files at sequence 1: `a.parquet`
+    /// carries no deletion vector, the vector of `b.parquet` masks position 1.
+    fn plan() -> PreparedReadPlan {
+        let plan: ScanPlan = serde_json::from_value(serde_json::json!({
+            "table_uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+            "schema_id": 0,
+            "default_spec_id": 0,
+            "snapshot_id": 1,
+            "tasks": [task(PLAIN, 3, 1), task(VECTORED, 3, 1)],
+            "delete_tasks": [],
+            "total_rows": 6,
+            "data_files": 2,
+            "files_before_pruning": 2,
+            "files_after_pruning": 2,
+            "scoped_v3_data": null
+        }))
+        .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": []
+        }))
+        .unwrap();
+        let mut deletes = LoadedDeletes {
+            scoped_v3: true,
+            ..LoadedDeletes::default()
+        };
+        deletes
+            .deletion_vectors
+            .insert(VECTORED.into(), (1, std::sync::Arc::new([1].into())));
+        PreparedReadPlan {
+            plan,
+            schema,
+            scope: None,
+            s3: S3Options::default(),
+            predicate: None,
+            deletes,
+            authority: ReadAuthority::PerOpen,
+            skip_file_head: false,
+        }
+    }
+
+    fn scoped_plan(absent: AbsentFields) -> PreparedReadPlan {
+        let mut prepared = plan();
+        prepared.scope = Some(TaskScope {
+            root: S3ReadRoot::parse("s3://warehouse/ns/events".into()).unwrap(),
+            field_mode: ScopedFieldMode::Evolved,
+            fields: BTreeMap::from([(
+                "id".to_owned(),
+                (1, crate::catalog::metadata::IcebergType::Long),
+            )]),
+            absent,
+        });
+        prepared
+    }
+
+    /// Module 06b: the absent fields the admission named survive the export
+    /// a parallel worker reassembles the read from, and decide which reads
+    /// carry the per-column schema.
+    #[test]
+    fn an_export_carries_the_absent_fields_and_an_import_rebuilds_them() {
+        let absent = BTreeSet::from([3]);
+        let exported = scoped_plan(absent.clone()).to_export();
+        assert_eq!(exported.absent, absent);
+        let imported = PreparedReadPlan::from_export(exported).unwrap();
+        let scope = imported
+            .scope
+            .as_ref()
+            .expect("the scope survived the export");
+        assert!(matches!(scope.field_mode, ScopedFieldMode::Evolved));
+        assert_eq!(scope.absent, absent);
+        assert!(imported.reads_column_schema());
+
+        // an export from before the field existed names nothing: the
+        // stricter direction, a file may lack no expected ID
+        let mut json = serde_json::to_value(scoped_plan(absent).to_export()).unwrap();
+        json.as_object_mut().unwrap().remove("absent");
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_value(json).unwrap()).unwrap();
+        assert!(imported.scope.as_ref().unwrap().absent.is_empty());
+        assert!(!imported.reads_column_schema());
+
+        // unscoped reads always carry the column schema
+        assert!(plan().reads_column_schema());
+    }
+
+    #[test]
+    fn a_position_the_vector_does_not_mask_is_live() {
+        let plan = plan();
+        assert!(plan.v3_position_is_live(1, 0));
+        assert!(plan.v3_position_is_live(1, 2));
+    }
+
+    #[test]
+    fn a_masked_position_is_not_live() {
+        assert!(!plan().v3_position_is_live(1, 1));
+    }
+
+    #[test]
+    fn a_position_at_or_beyond_the_row_count_is_not_live() {
+        let plan = plan();
+        for task_index in [0, 1] {
+            for position in [3, 4, u64::MAX] {
+                assert!(!plan.v3_position_is_live(task_index, position));
+            }
+        }
+    }
+
+    /// No vector, nothing masked: every in-bounds position of the file is
+    /// live under the pinned snapshot.
+    #[test]
+    fn a_file_without_a_vector_keeps_its_positions_live() {
+        let plan = plan();
+        for position in 0..3 {
+            assert!(plan.v3_position_is_live(0, position));
+        }
+    }
+
+    /// The vector is looked up by the task's own file: position 1 is masked
+    /// in `b.parquet` alone.
+    #[test]
+    fn a_position_of_another_file_is_judged_by_its_own_vector() {
+        let plan = plan();
+        assert!(plan.v3_position_is_live(0, 1));
+        assert!(!plan.v3_position_is_live(1, 1));
+    }
+
+    /// The vector applies to the file of its own sequence and to files of an
+    /// earlier one: a task at sequence 2 is not masked by a vector of
+    /// sequence 1.
+    #[test]
+    fn a_vector_applies_only_to_files_at_or_before_its_sequence() {
+        let plan = plan();
+        assert!(!plan.v3_position_is_live(1, 1));
+        let mut later = plan;
+        later.plan.tasks[1].sequence_number = 2;
+        assert!(later.v3_position_is_live(1, 1));
+    }
+
+    #[test]
+    fn a_task_index_outside_the_plan_is_not_live() {
+        let plan = plan();
+        for task_index in [2, u64::MAX] {
+            assert!(!plan.v3_position_is_live(task_index, 0));
+        }
+    }
+
+    /// The proof exists for a scoped v3 plan with deletion vectors alone
+    /// (the FFI contract): any other delete profile answers false, even for
+    /// a position no vector masks.
+    #[test]
+    fn other_delete_profiles_prove_nothing() {
+        let mut unscoped = plan();
+        unscoped.deletes.scoped_v3 = false;
+        assert!(!unscoped.v3_position_is_live(1, 0));
+        assert!(!unscoped.v3_position_is_live(0, 0));
+
+        let mut positioned = plan();
+        positioned.deletes.positions_by_file.insert(
+            "s3://warehouse/ns/events/data/c.parquet".into(),
+            [(1, [0u64].into_iter().collect())].into_iter().collect(),
+        );
+        assert!(!positioned.v3_position_is_live(1, 0));
+
+        let mut equalized = plan();
+        equalized
+            .deletes
+            .equality
+            .push(crate::parquet::EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![crate::parquet::CellValue::Int64(7)],
+                sequence_number: 1,
+            });
+        assert!(!equalized.v3_position_is_live(1, 0));
+    }
+}

@@ -3,10 +3,15 @@
 //! data files via the blob's `referenced-data-file` property). Slice V1
 //! of the v3 conformance plan (specs/lakehouse/14-v3-conformance.md).
 //!
-//! Wire format references: pyiceberg 0.12's `table/puffin.py` +
-//! `table/deletion_vector.py`; fixtures in
-//! `tests/fixtures/v3_dv_table/` are written by the Apache Iceberg Java
-//! reference implementation (the v3 writer of record).
+//! The legacy decoder supports the hand-built `tests/fixtures/v3_dv_table/`.
+//! The encoder and scoped reader use standard Iceberg and Puffin framing.
+//! A live fixture compares the same pinned rows with Trino.
+
+mod encode;
+mod selected;
+
+pub use encode::{encode_deletion_vector, EncodedDeletionVector};
+pub(crate) use selected::PuffinDvReader;
 
 use crate::storage::StorageError;
 use roaring::RoaringTreemap;
@@ -14,6 +19,16 @@ use serde::Deserialize;
 
 /// Puffin magic: "Puffin Fratercula arctica", version 1.
 const MAGIC: &[u8; 4] = b"PFA1";
+const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
+const MAX_FOOTER_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -217,11 +232,9 @@ mod tests {
             .expect("fixture parquet name")
     }
 
-    /// V1 acceptance anchor: the Apache Iceberg JAVA reference writer
-    /// produced this container; our decoder must yield positions {2, 4}
-    /// on the referenced parquet file (ids 3 and 5 suppressed).
+    /// The hand-built legacy container selects positions 2 and 4 in one file.
     #[test]
-    fn decodes_java_written_deletion_vector() {
+    fn decodes_legacy_fixture_deletion_vector() {
         let referenced = fixture_data_file_name();
         let bytes = fixture_puffin_bytes();
         let dvs = decode_dv_container(&bytes).expect("decode container");

@@ -1,0 +1,229 @@
+/*
+ * lakehouse_fdw.h — shared surface of the lakehouse FDW (specs/lakehouse
+ * 06-execution.md). fdw.c = assembly (handler/validator/options/sessions),
+ * fdw_plan.c = planning hooks + elision + predicate translation,
+ * fdw_exec.c = execution hooks + parallel coordination.
+ */
+#ifndef LAKEHOUSE_FDW_H
+#define LAKEHOUSE_FDW_H
+
+#include "c.h"
+#include "port/atomics.h"
+#include "foreign/fdwapi.h"
+#include "nodes/pathnodes.h"
+#include "utils/palloc.h"
+#include "pg_datalake_core.h"
+#include "lakehouse.h"
+#include "batch_fill.h"
+
+/*
+ * parallel-scan coordination state (slice 17, 13-review #7): the DSM
+ * queue shared by leader + workers of one scan
+ */
+typedef struct LakehouseShared
+{
+	pg_atomic_uint64 next_task;
+
+	/*
+	 * The LEADER's pinned snapshot id (13-review #7 stable-task-mapping
+	 * contract; 0 = no snapshot, carried explicitly).  Workers do NOT plan
+	 * from it: they import the leader's exported plan below, which already
+	 * encodes this snapshot's task inventory and delete membership.
+	 */
+	uint64		snapshot_id;
+
+	/*
+	 * The leader's authorized immutable task list (spec 02-iceberg-reader): a
+	 * JSON document produced by pg_datalake_scan_export_plan, stored inline
+	 * after this struct.  A worker rebuilds its scan session from it with
+	 * pg_datalake_scan_import_plan and makes NO catalog request, so a
+	 * concurrent commit can never make task index N mean different files in
+	 * different processes, and an explicit no-snapshot plan (snapshot_id 0)
+	 * yields zero rows instead of re-resolving to whatever is current.
+	 */
+	Size		plan_len;
+	char		plan[FLEXIBLE_ARRAY_MEMBER];
+} LakehouseShared;
+
+/*
+ * per-executor-node state (owned by fdw_exec.c; planned data flows in
+ * via fdw_private)
+ */
+/* per-executor-node state */
+typedef struct LakehouseJoinBuild LakehouseJoinBuild;
+
+typedef struct LakehouseExecState
+{
+	MemoryContextCallback cleanup;
+	LakehouseOptions opts;
+	char	   *predicate_json; /* translated quals (slice 15) */
+	char	   *rte_selector;	/* time travel pin from fdw_private (slice 19) */
+	bool		parallel;		/* running as a parallel worker (slice 17) */
+	ScanSession *session;
+	RowsHandle *rows;
+	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
+	LakehouseSlotProfile slot_profile;
+	uint64		observed_build_keys;
+	bool		build_completed;
+	bool		bound_before_probe;
+	uint64		groups_considered;
+	uint64		groups_pruned;
+	uint64		files_opened;
+	uint64		rescan_calls;
+	uint64		join_files_skipped;
+	int			projected_fields;
+	int			window_mode;
+	bool		parallel_ranges;
+	bool		cache_enabled;
+	bool		join_pruning_enabled;
+	bool		rowgroup_pruning_enabled;
+	bool		read_coalescing;
+	uint64		opened_manifest_bytes;
+	bool		probe_started;
+	bool		join_bound_active;
+	bool		preserve_first_slot;
+	bool		empty_probe_retried;
+	LakehouseJoinBuild *build_source;
+	LakehouseJoinBuild *probe_dependency;
+	uint64		current_task;
+	LakehouseFileOpen file_open;
+	uint64		task_count;
+	char	   *projection_csv; /* visible attribute names, comma-joined */
+
+	/*
+	 * THIS node's parallel coordination (13-review #7): per-executor-node,
+	 * never a process global — two scans in one query (self-join) must not
+	 * claim from or clear each other's queues.
+	 */
+	LakehouseShared *shared;
+
+	/*
+	 * The leader's exported plan (spec 02-iceberg-reader), serialized ONCE at
+	 * BeginForeignScan.  Estimate and InitializeDSM both size and copy this
+	 * same string, so the shared-memory chunk can never be measured from one
+	 * serialization and filled from another.
+	 */
+	char	   *plan_json;
+	int			natts;
+	FmgrInfo   *in_funcs;		/* per visible attribute */
+	Oid		   *typioparams;
+	int		   *slot_index;		/* attribute slot per projection column */
+
+	/*
+	 * M3-R1 typed batch cursor: one arrow batch at a time, Datums built
+	 * directly (batch_fill.c); the per-row renderer is gone from this path.
+	 * rows_next is no longer called here.
+	 */
+	PgDatalakeRowBatch batch;
+	bool		batch_valid;
+	uint64		batch_cursor;
+	LakehouseBatchMap *maps;	/* per visible attribute */
+	Datum	   *row_values;		/* reused per row */
+	bool	   *row_nulls;
+
+	/*
+	 * Execution-time COUNT (spec 16 successor): one-row upper scan whose
+	 * answer is resolved on first demand. Sum manifest counts for a proved
+	 * delete-free pin and count visible rows otherwise.
+	 */
+	bool		count_exec;
+	bool		count_done;
+	bool		count_resolved;
+	bool		count_from_manifest;
+	int64		count_value;
+	char	   *count_selector; /* descriptor from the plan (no count) */
+	Oid			count_ftid;
+} LakehouseExecState;
+
+extern void lakehouse_join_bound_init(void);
+extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
+extern void lakehouse_join_guard_init(void);
+
+extern bool lakehouse_trivial_count_shape(Query *parse);
+extern double lakehouse_parallel_divisor(Path *path);
+
+/* fdw.c */
+extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts);
+
+/* fdw_plan.c */
+extern bool lakehouse_cache_enabled;
+extern bool lakehouse_join_key_pruning;
+extern bool lakehouse_read_coalescing;
+extern int	lakehouse_read_window_growth;
+extern bool lakehouse_parallel_small_ranges;
+extern int	lakehouse_range_prefetch_concurrency;
+extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
+										Oid foreigntableid);
+extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
+									  Oid foreigntableid);
+extern void lakehouse_GetForeignUpperPaths(PlannerInfo *root,
+										   UpperRelationKind stage,
+										   RelOptInfo *input_rel,
+										   RelOptInfo *output_rel,
+										   void *extra);
+extern ForeignScan *lakehouse_GetForeignPlan(PlannerInfo *root,
+											 RelOptInfo *baserel,
+											 Oid foreigntableid,
+											 ForeignPath *best_path,
+											 List *tlist,
+											 List *scan_clauses,
+											 Plan *outer_plan);
+
+/* fdw_analyze.c */
+extern bool lakehouse_AnalyzeForeignTable(Relation rel,
+										  AcquireSampleRowsFunc *func,
+										  BlockNumber *totalpages);
+extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
+										HeapTuple *rows, int targrows,
+										double *totalrows,
+										double *totaldeadrows);
+
+/* fdw_exec.c */
+extern void lakehouse_agg_pullup_guc_init(void);
+extern void lakehouse_agg_pullup(Query *parse);
+extern bool lakehouse_safe_reader_predicate(Node *node);
+extern void lakehouse_rewrite_count_exists(Query *parse);
+#ifdef LAKEHOUSE_STOCK_FDW
+extern void lakehouse_fdw_install_planner_hook(void);
+#endif
+
+extern void lakehouse_BeginForeignScan(ForeignScanState *node, int eflags);
+extern TupleTableSlot *lakehouse_IterateForeignScan(ForeignScanState *node);
+extern void lakehouse_ReScanForeignScan(ForeignScanState *node);
+extern void lakehouse_EndForeignScan(ForeignScanState *node);
+extern Size lakehouse_EstimateDSMForeignScan(ForeignScanState *node,
+											 ParallelContext *pcxt);
+extern void lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
+											   ParallelContext *pcxt,
+											   void *coordinate);
+extern void lakehouse_InitializeWorkerForeignScan(ForeignScanState *node,
+												  shm_toc *toc,
+												  void *coordinate);
+extern void lakehouse_ShutdownForeignScan(ForeignScanState *node);
+extern bool lakehouse_IsForeignScanParallelSafe(PlannerInfo *root,
+												RelOptInfo *baserel, RangeTblEntry *rte);
+extern void lakehouse_ExplainForeignScan(ForeignScanState *node,
+										 ExplainState *es);
+
+/* fdw_modify.c (module 05b: direct append, opt-in per table) */
+extern int	lakehouse_IsForeignRelUpdatable(Relation rel);
+extern void lakehouse_BeginForeignModify(ModifyTableState *mtstate,
+										 ResultRelInfo *rinfo,
+										 List *fdw_private,
+										 int subplan_index, int eflags);
+extern TupleTableSlot *lakehouse_ExecForeignInsert(EState *estate,
+												   ResultRelInfo *rinfo,
+												   TupleTableSlot *slot,
+												   TupleTableSlot *planSlot);
+extern TupleTableSlot **lakehouse_ExecForeignBatchInsert(EState *estate,
+														 ResultRelInfo *rinfo,
+														 TupleTableSlot **slots,
+														 TupleTableSlot **planSlots,
+														 int *numSlots);
+extern int	lakehouse_GetForeignModifyBatchSize(ResultRelInfo *rinfo);
+extern void lakehouse_EndForeignModify(EState *estate, ResultRelInfo *rinfo);
+extern void lakehouse_BeginForeignInsert(ModifyTableState *mtstate,
+										 ResultRelInfo *rinfo);
+extern void lakehouse_EndForeignInsert(EState *estate, ResultRelInfo *rinfo);
+
+#endif							/* LAKEHOUSE_FDW_H */

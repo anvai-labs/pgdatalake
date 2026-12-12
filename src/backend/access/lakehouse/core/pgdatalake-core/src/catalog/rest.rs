@@ -4,11 +4,18 @@
 //! `TokenProvider` (`OAuth2` client-credentials flow with proactive refresh
 //! lands in the next slice; `SigV4` profiles after that).
 
-use std::time::Duration;
+use std::error::Error;
+use std::io;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use super::types::CatalogConfig;
+use crate::reuse::meter::{self, CatalogCall};
+use crate::storage::{wait_for_read, ReadInterrupt};
+
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Source of the `Authorization: Bearer …` value for each request.
 pub trait TokenProvider: Send + Sync {
@@ -92,14 +99,176 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn table_url(endpoint: &str, namespace: &[&str], table: &str, prefix: Option<&str>) -> String {
+    let ns = namespace
+        .iter()
+        .map(|c| urlencoding::encode(c))
+        .collect::<Vec<_>>()
+        .join("%1F");
+    format!(
+        "{endpoint}/v1{}/namespaces/{ns}/tables/{}",
+        prefix.map_or_default(|p| format!("/{p}")),
+        urlencoding::encode(table),
+    )
+}
+
+fn check_table_status(
+    status: reqwest::StatusCode,
+    url: &str,
+    scoped: bool,
+) -> Result<(), RestError> {
+    use reqwest::StatusCode;
+    let message = || format!("GET {} -> {status}", redact_url(url));
+    match status {
+        StatusCode::NOT_FOUND => Err(RestError::NotFound(message())),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if scoped => {
+            Err(RestError::Denied(message()))
+        }
+        _ if !status.is_success() => Err(RestError::Http(message())),
+        _ => Ok(()),
+    }
+}
+
+/// Retry config discovery only on transient socket errors during connection setup.
+fn retryable_config_connect(error: &reqwest::Error) -> bool {
+    if !error.is_connect() || error.is_timeout() {
+        return false;
+    }
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+            );
+        }
+        cause = error.source();
+    }
+    false
+}
+
+fn send_config(
+    timeout: Duration,
+    send: impl Fn(Duration) -> Result<reqwest::blocking::Response, reqwest::Error>,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    let started = Instant::now();
+    let response = send(timeout);
+    if response.as_ref().is_err_and(retryable_config_connect) {
+        if let Some(remaining) = timeout
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+        {
+            return send(remaining);
+        }
+    }
+    response
+}
+
+/// Read only the metadata pointer within the enrolled route and byte budget.
+/// The asynchronous transport lets an FDW drop the entire response wait on
+/// its backend thread. Publication uses the separate commit client.
+pub(crate) struct ScopedCatalogReader {
+    endpoint: String,
+    token: String,
+    client: reqwest::Client,
+}
+
+impl ScopedCatalogReader {
+    pub(crate) fn new(endpoint: &str, token: String) -> Result<Self, RestError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()
+            .map_err(|e| RestError::Http(e.to_string()))?;
+        Ok(Self {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            token,
+            client,
+        })
+    }
+
+    pub(crate) fn load_metadata_location(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        prefix: Option<&str>,
+        max_bytes: usize,
+        deadline: Duration,
+        interrupt: Option<&ReadInterrupt>,
+    ) -> Result<String, RestError> {
+        #[derive(Deserialize)]
+        struct MetadataPointer {
+            #[serde(rename = "metadata-location")]
+            location: String,
+        }
+
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
+        if deadline.is_zero() || max_bytes == 0 {
+            return Err(RestError::Http("invalid scoped catalog load budget".into()));
+        }
+        let too_large =
+            || RestError::Decode("scoped catalog response exceeds its size limit".into());
+        let url = table_url(&self.endpoint, namespace, table, prefix);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| RestError::Http(format!("start scoped catalog runtime: {error}")))?;
+        let result = runtime.block_on(wait_for_read(interrupt, async {
+            let mut response = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.token)
+                .timeout(deadline)
+                .send()
+                .await
+                .map_err(|error| RestError::Http(error.without_url().to_string()))?;
+            meter::record(CatalogCall::LoadTable);
+            check_table_status(response.status(), &url, true)?;
+            if response
+                .content_length()
+                .is_some_and(|length| length > max_bytes as u64)
+            {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                RestError::Http("scoped catalog body read failed or exceeded its deadline".into())
+            })? {
+                if chunk.len() > max_bytes - bytes.len() {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        }));
+        // Reqwest can have a connection task in the runtime even after the
+        // request future is dropped. Close its socket before returning to an
+        // idle backend, without waiting on blocking DNS work.
+        runtime.shutdown_background();
+        let bytes = result.map_err(|error| RestError::Http(error.to_string()))??;
+        let pointer: MetadataPointer = serde_json::from_slice(&bytes)
+            .map_err(|_| RestError::Decode("invalid scoped catalog metadata pointer".into()))?;
+        Ok(pointer.location)
+    }
+}
+
 /// HTTP client for one REST catalog endpoint.
+#[derive(Clone)]
 pub struct RestCatalog {
     pub(crate) endpoint: String,
-    pub(crate) tokens: Box<dyn TokenProvider>,
+    pub(crate) tokens: Arc<dyn TokenProvider>,
     pub(crate) inner: reqwest::blocking::Client,
+    // Reads follow approved redirects. Commit POSTs may be sent only once.
+    scoped: bool,
+    commit_client: Arc<OnceLock<Result<reqwest::blocking::Client, String>>>,
     /// Table-route prefix from the config response (`overrides.prefix` in
     /// the Iceberg REST spec); set via `with_prefix()` or `fetch_config()`.
-    pub(crate) prefix: std::sync::Mutex<Option<String>>,
+    pub(crate) prefix: Arc<Mutex<Option<String>>>,
 }
 
 /// Wire type for the config response; alias to the domain type.
@@ -117,12 +286,28 @@ pub enum RestError {
     /// 404 from loadTable/dropTable etc. — distinct because the caller can
     /// react (doc 03 §5: remote table deleted under us → rel invalid).
     NotFound(String),
+    /// Explicit authentication or authorization refusal from a scoped load.
+    Denied(String),
     /// commitTable returned 409 `CommitFailedException` — a requirement we
     /// sent failed server-side (concurrent commit won). The ONLY retryable
     /// error class (doc 03 §5): `commit_with_retry` re-plans from a fresh
     /// loadTable; everything else aborts the transaction.
     Conflict(String),
+    CommitStateUnknown(String),
+    /// Spec 15 §4.3.2: the freshly loaded base carries a snapshot stamped by
+    /// the bound transport; a legacy carrier above it is refused (see
+    /// `StorageError::CertifiedTarget`).
+    CertifiedTarget(String),
     Decode(String),
+    /// Spec 15 §4.3.1 rule 3: the freshly loaded base already carries this
+    /// operation (both marker keys) as `snapshot_id` — an earlier attempt of
+    /// the same set landed. Not an error condition; `commit_with_retry`
+    /// returns it so the caller finalizes instead of committing again.
+    AlreadyCommitted(i64),
+    /// Spec 15 §4.3.1 rule 3: the base carries some of this set's segment ids
+    /// under another operation — a concurrent publisher covered part of the
+    /// set. The caller restarts at rule 1 with a fresh selection.
+    SegmentOverlap(i64),
 }
 
 impl std::fmt::Display for RestError {
@@ -130,8 +315,25 @@ impl std::fmt::Display for RestError {
         match self {
             RestError::Http(m) => write!(f, "REST catalog HTTP error: {m}"),
             RestError::NotFound(m) => write!(f, "REST catalog object not found: {m}"),
+            RestError::Denied(m) => write!(f, "REST catalog access denied: {m}"),
+            RestError::AlreadyCommitted(id) => {
+                write!(
+                    f,
+                    "REST catalog already carries this operation as snapshot {id}"
+                )
+            }
+            RestError::SegmentOverlap(id) => {
+                write!(
+                    f,
+                    "REST catalog snapshot {id} already carries some of this publication's segments"
+                )
+            }
             RestError::Conflict(m) => {
                 write!(f, "REST catalog commit conflict (stale base): {m}")
+            }
+            RestError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
+            RestError::CertifiedTarget(m) => {
+                write!(f, "the table carries certified publications: {m}")
             }
             RestError::Decode(m) => write!(f, "REST catalog decode error: {m}"),
         }
@@ -142,16 +344,66 @@ impl std::error::Error for RestError {}
 
 impl RestCatalog {
     pub fn new(endpoint: &str, tokens: Box<dyn TokenProvider>) -> Result<Self, RestError> {
+        Self::with_read_client(
+            endpoint,
+            tokens,
+            reqwest::blocking::Client::builder().redirect(same_origin_redirect_policy()),
+            false,
+        )
+    }
+
+    pub(crate) fn new_scoped(
+        endpoint: &str,
+        tokens: Box<dyn TokenProvider>,
+    ) -> Result<Self, RestError> {
+        Self::with_read_client(
+            endpoint,
+            tokens,
+            reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_proxy(),
+            true,
+        )
+    }
+
+    fn with_read_client(
+        endpoint: &str,
+        tokens: Box<dyn TokenProvider>,
+        client: reqwest::blocking::ClientBuilder,
+        scoped: bool,
+    ) -> Result<Self, RestError> {
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
-            tokens,
-            inner: reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(same_origin_redirect_policy())
+            tokens: tokens.into(),
+            scoped,
+            commit_client: Arc::default(),
+            inner: client
+                .timeout(CATALOG_REQUEST_TIMEOUT)
                 .build()
                 .map_err(|e| RestError::Http(e.to_string()))?,
-            prefix: std::sync::Mutex::new(None),
+            prefix: Arc::default(),
         })
+    }
+
+    pub(super) fn commit_client(&self) -> Result<&reqwest::blocking::Client, RestError> {
+        self.commit_client
+            .get_or_init(|| {
+                let client = reqwest::blocking::Client::builder();
+                let client = if self.scoped {
+                    client.no_proxy()
+                } else {
+                    client
+                };
+                client
+                    .timeout(CATALOG_REQUEST_TIMEOUT)
+                    .retry(reqwest::retry::never())
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| RestError::Http(e.clone()))
     }
 
     /// Set the table-route prefix explicitly (normally stored automatically
@@ -172,18 +424,28 @@ impl RestCatalog {
         table: &str,
     ) -> Result<super::types::LoadTableResult, RestError> {
         let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
-        let ns = namespace
-            .iter()
-            .map(|c| urlencoding::encode(c))
-            .collect::<Vec<_>>()
-            .join("%1F");
-        // branch/snapshot pinning via query params lands with time travel (doc 02 §4)
-        let url = format!(
-            "{}/v1{}/namespaces/{ns}/tables/{}",
-            self.endpoint,
-            prefix.as_ref().map_or_default(|p| format!("/{p}")),
-            urlencoding::encode(table),
-        );
+        self.load_table_at_prefix(namespace, table, prefix.as_deref())
+    }
+
+    pub(crate) fn load_table_at_prefix(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        prefix: Option<&str>,
+    ) -> Result<super::types::LoadTableResult, RestError> {
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
+        self.get_table_response(namespace, table, prefix)?
+            .json()
+            .map_err(|e| RestError::Decode(e.to_string()))
+    }
+
+    fn get_table_response(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        prefix: Option<&str>,
+    ) -> Result<reqwest::blocking::Response, RestError> {
+        let url = table_url(&self.endpoint, namespace, table, prefix);
         let resp = self
             .inner
             .get(&url)
@@ -194,22 +456,84 @@ impl RestCatalog {
             )
             .send()
             .map_err(|e| RestError::Http(e.to_string()))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(RestError::NotFound(format!(
-                "GET {} -> {status}",
-                redact_url(&url)
-            )));
+        meter::record(CatalogCall::LoadTable);
+        check_table_status(resp.status(), &url, self.scoped)?;
+        Ok(resp)
+    }
+
+    /// `GET /v1/{prefix}/namespaces/{ns}/tables` — listTables in a namespace.
+    /// Returns the table names (the `name` component of each identifier).
+    /// Follows `next-page-token` to completion so paginated catalogs do not
+    /// yield a silently partial listing.
+    pub fn list_tables(&self, namespace: &[&str]) -> Result<Vec<String>, RestError> {
+        const MAX_PAGES: usize = 1000;
+        #[derive(serde::Deserialize)]
+        struct TableIdent {
+            /// Present in REST responses; unread here because the caller
+            /// already scoped the request to one namespace.
+            #[serde(default)]
+            #[allow(dead_code)]
+            namespace: Vec<String>,
+            name: String,
         }
-        if !status.is_success() {
-            return Err(RestError::Http(format!(
-                "GET {} -> {status}",
-                redact_url(&url)
-            )));
+        #[derive(serde::Deserialize)]
+        struct ListTablesResponse {
+            #[serde(default)]
+            identifiers: Vec<TableIdent>,
+            #[serde(default, rename = "next-page-token")]
+            next_page_token: Option<String>,
         }
-        let wire: super::types::LoadTableResult =
-            resp.json().map_err(|e| RestError::Decode(e.to_string()))?;
-        Ok(wire)
+
+        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let ns = namespace
+            .iter()
+            .map(|c| urlencoding::encode(c))
+            .collect::<Vec<_>>()
+            .join("%1F");
+        let base = format!(
+            "{}/v1{}/namespaces/{ns}/tables",
+            self.endpoint,
+            prefix.as_ref().map_or_default(|p| format!("/{p}"))
+        );
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        for page in 0..MAX_PAGES {
+            let mut req = self.inner.get(&base).bearer_auth(
+                self.tokens
+                    .token()
+                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
+            );
+            if let Some(tok) = &page_token {
+                req = req.query(&[("page-token", tok)]);
+            }
+            let resp = req.send().map_err(|e| RestError::Http(e.to_string()))?;
+            meter::record(CatalogCall::ListTables);
+            check_table_status(resp.status(), &base, self.scoped)?;
+
+            let body: ListTablesResponse =
+                resp.json().map_err(|e| RestError::Decode(e.to_string()))?;
+            out.extend(body.identifiers.into_iter().map(|i| i.name));
+            match body.next_page_token {
+                Some(next) if !next.is_empty() => {
+                    // A token seen before means the catalog is cycling.
+                    if !seen_tokens.insert(next.clone()) {
+                        return Err(RestError::Decode(format!(
+                            "listTables page token repeated after {page} pages"
+                        )));
+                    }
+                    // Never return a silently partial listing.
+                    if page + 1 == MAX_PAGES {
+                        return Err(RestError::Decode(format!(
+                            "listTables exceeded {MAX_PAGES} pages; refusing a partial listing"
+                        )));
+                    }
+                    page_token = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
     }
 
     /// `POST /v1/{prefix}/namespaces` — createNamespace; 409 (already
@@ -322,29 +646,46 @@ impl RestCatalog {
     /// Lakekeeper) require it — doc 03 §2: profile quirks are data, and the
     /// caller supplies the right value per profile.
     pub fn fetch_config(&self, warehouse: Option<&str>) -> Result<CatalogConfig, RestError> {
+        let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
         let mut url = format!("{}/v1/config", self.endpoint);
         if let Some(w) = warehouse {
             use std::fmt::Write as _;
             let _ = write!(url, "?warehouse={}", urlencoding::encode(w));
         }
-        let resp = self
-            .inner
-            .get(&url)
-            .bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            )
-            .send()
-            .map_err(|e| RestError::Http(e.to_string()))?;
+        let token = self
+            .tokens
+            .token()
+            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        let resp = send_config(CATALOG_REQUEST_TIMEOUT, |remaining| {
+            self.inner
+                .get(&url)
+                .bearer_auth(&token)
+                .timeout(remaining)
+                .send()
+        })
+        .map_err(|e| RestError::Http(format!("GET {}: {}", redact_url(&url), e.without_url())))?;
+        meter::record(CatalogCall::Config);
         let status = resp.status();
+        if self.scoped
+            && (status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN)
+        {
+            // Bad or expired credentials on a scoped/import client are a
+            // refusal, not a transport failure, so callers can map SQLSTATE 28000.
+            return Err(RestError::Denied(format!(
+                "GET {} -> {status}",
+                redact_url(&url)
+            )));
+        }
         if !status.is_success() {
             return Err(RestError::Http(format!(
                 "GET {} -> {status}",
                 redact_url(&url)
             )));
         }
-        let wire: ConfigWire = resp.json().map_err(|e| RestError::Decode(e.to_string()))?;
+        let wire: ConfigWire = resp
+            .json()
+            .map_err(|e| RestError::Decode(e.without_url().to_string()))?;
         let cfg = CatalogConfig {
             defaults: wire.defaults,
             overrides: wire.overrides,
@@ -474,6 +815,302 @@ mod tests {
         );
     }
 
+    /// Spec 23 §2: every catalog request the reader issues is counted by
+    /// purpose, so a claim about request counts can be reconciled with an
+    /// independent wire recorder. Only a completed exchange counts: a
+    /// request that never got a response did not reach the ledger. The
+    /// ledger is process-global and tests run in parallel, so attribution
+    /// uses this thread's capture.
+    #[test]
+    fn rest_calls_are_counted_in_the_request_ledger() {
+        use crate::reuse::meter::RequestCounters;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let responder = std::thread::spawn(move || {
+            for (url, body) in [
+                (
+                    "/v1/config?warehouse=wh",
+                    r#"{"defaults": {}, "overrides": {}}"#,
+                ),
+                (
+                    "/v1/namespaces/analytics/tables/events",
+                    r#"{"metadata-location": "file:///tmp/00001.metadata.json"}"#,
+                ),
+                (
+                    "/v1/namespaces/analytics/tables",
+                    r#"{"identifiers": [{"namespace": ["analytics"], "name": "events"}]}"#,
+                ),
+                (
+                    "/v1/namespaces/analytics/tables/events",
+                    r#"{"metadata-location": "file:///tmp/00001.metadata.json"}"#,
+                ),
+            ] {
+                let req = server
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .expect("one request per catalog call");
+                assert_eq!(req.url(), url);
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+            assert!(server
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none());
+        });
+
+        let catalog = RestCatalog::new(
+            &format!("http://{addr}"),
+            Box::new(StaticToken("tok-123".into())),
+        )
+        .unwrap();
+
+        crate::reuse::meter::begin_capture();
+        catalog.fetch_config(Some("wh")).expect("fetch_config");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                config: 1,
+                ..RequestCounters::default()
+            }
+        );
+
+        crate::reuse::meter::begin_capture();
+        catalog
+            .load_table(&["analytics"], "events")
+            .expect("load_table");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                load_table: 1,
+                ..RequestCounters::default()
+            }
+        );
+
+        crate::reuse::meter::begin_capture();
+        catalog.list_tables(&["analytics"]).expect("list_tables");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                list_tables: 1,
+                ..RequestCounters::default()
+            }
+        );
+
+        let scoped = ScopedCatalogReader::new(&format!("http://{addr}"), "tok-123".into()).unwrap();
+        crate::reuse::meter::begin_capture();
+        scoped
+            .load_metadata_location(
+                &["analytics"],
+                "events",
+                None,
+                4096,
+                Duration::from_secs(4),
+                None,
+            )
+            .expect("scoped pointer");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                load_table: 1,
+                ..RequestCounters::default()
+            }
+        );
+        responder.join().unwrap();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let catalog = RestCatalog::new(
+            &format!("http://{dead}"),
+            Box::new(StaticToken("tok-123".into())),
+        )
+        .unwrap();
+        crate::reuse::meter::begin_capture();
+        assert!(catalog.fetch_config(None).is_err());
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters::default()
+        );
+    }
+
+    /// The ledger counts the requests the client sends, not the exchanges
+    /// on the wire: a same-origin redirect the client follows is one
+    /// request. A redirecting catalog therefore shows more on the wire than
+    /// in the ledger (spec 23 §2 names this limit).
+    #[test]
+    fn a_followed_redirect_is_one_ledger_request() {
+        use crate::reuse::meter::RequestCounters;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let responder = std::thread::spawn(move || {
+            // two exchanges on the wire for one client request
+            let req = server.recv().unwrap();
+            assert_eq!(req.url(), "/v1/config");
+            let _ = req.respond(tiny_http::Response::empty(302).with_header(
+                tiny_http::Header::from_bytes(&b"Location"[..], &b"/v1/config-moved"[..]).unwrap(),
+            ));
+            let req = server.recv().unwrap();
+            assert_eq!(req.url(), "/v1/config-moved");
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"defaults": {}, "overrides": {}}"#,
+            ));
+        });
+
+        let catalog = RestCatalog::new(
+            &format!("http://{addr}"),
+            Box::new(StaticToken("tok-123".into())),
+        )
+        .unwrap();
+        crate::reuse::meter::begin_capture();
+        catalog
+            .fetch_config(None)
+            .expect("follows a same-origin redirect");
+        assert_eq!(
+            crate::reuse::meter::end_capture(),
+            RequestCounters {
+                config: 1,
+                ..RequestCounters::default()
+            }
+        );
+        responder.join().unwrap();
+    }
+
+    /// Count actual connection attempts, with one address per resolution.
+    struct ConfigResolver {
+        lookups: std::sync::atomic::AtomicUsize,
+        refused: std::net::SocketAddr,
+        live: std::net::SocketAddr,
+        refusals: usize,
+    }
+
+    impl reqwest::dns::Resolve for ConfigResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            assert_eq!(name.as_str(), "catalog.test");
+            let attempt = self.lookups.fetch_add(1, Relaxed);
+            let addr = if attempt < self.refusals {
+                self.refused
+            } else {
+                self.live
+            };
+            Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs) })
+        }
+    }
+
+    #[test]
+    fn fetch_config_recovers_from_one_connection_refusal() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for refusals in [1, 2] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let resolver = Arc::new(ConfigResolver {
+                lookups: std::sync::atomic::AtomicUsize::new(0),
+                refused: closed.local_addr().unwrap(),
+                live: server.server_addr().to_ip().unwrap(),
+                refusals,
+            });
+            drop(closed);
+            let catalog = RestCatalog::with_read_client(
+                "http://catalog.test",
+                Box::new(StaticToken("fixture-token".into())),
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .dns_resolver(resolver.clone()),
+                false,
+            )
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                if refusals == 2 {
+                    assert!(server
+                        .recv_timeout(Duration::from_millis(150))
+                        .unwrap()
+                        .is_none());
+                    return;
+                }
+                let req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.method(), &tiny_http::Method::Get);
+                assert_eq!(req.url(), "/v1/config?warehouse=fixture%2Fwarehouse");
+                assert!(req.headers().iter().any(|h| h.field.equiv("Authorization")
+                    && h.value.as_str() == "Bearer fixture-token"));
+                req.respond(tiny_http::Response::from_string(
+                    r#"{"overrides":{"prefix":"site"}}"#,
+                ))
+                .unwrap();
+            });
+
+            let result = catalog.fetch_config(Some("fixture/warehouse"));
+            worker.join().unwrap();
+            assert_eq!(resolver.lookups.load(Relaxed), 2, "{result:?}");
+            if refusals == 1 {
+                assert_eq!(result.unwrap().overrides["prefix"], "site");
+                assert_eq!(catalog.prefix.lock().unwrap().as_deref(), Some("site"));
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("warehouse=***"), "{message}");
+                assert!(!message.contains("fixture"), "{message}");
+                assert!(catalog.prefix.lock().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn config_retry_uses_only_the_remaining_timeout() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/config", closed.local_addr().unwrap());
+        drop(closed);
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let send = |timeout| {
+            attempted.borrow_mut().push(timeout);
+            client.get(&url).timeout(Duration::from_secs(1)).send()
+        };
+        let budget = Duration::from_secs(3);
+        assert!(send_config(budget, send).is_err());
+        {
+            let attempted = attempted.borrow();
+            assert_eq!(attempted.len(), 2);
+            assert_eq!(attempted[0], budget);
+            assert!(attempted[1] < attempted[0] && !attempted[1].is_zero());
+        }
+        attempted.borrow_mut().clear();
+        let budget = Duration::from_millis(5);
+        assert!(send_config(budget, |timeout| {
+            let response = send(timeout);
+            std::thread::sleep(budget);
+            response
+        })
+        .is_err());
+        assert_eq!(*attempted.borrow(), [budget]);
+    }
+
+    #[test]
+    fn config_request_does_not_retry_a_response_timeout() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/config", server.server_addr());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        // The listener accepts TCP connections but supplies no HTTP headers.
+        let result = send_config(Duration::from_millis(50), |timeout| {
+            calls.set(calls.get() + 1);
+            client.get(&url).timeout(timeout).send()
+        });
+        assert!(result.unwrap_err().is_timeout());
+        assert_eq!(calls.get(), 1);
+    }
+
     /// Warehouse parameter is appended and URL-encoded (Lakekeeper requires
     /// it; doc 03 §2 profile quirk handled by the caller).
     #[test]
@@ -576,6 +1213,112 @@ mod tests {
         assert!(matches!(err, RestError::NotFound(_)), "{err}");
     }
 
+    #[test]
+    fn scoped_load_distinguishes_missing_table_from_unavailable_publication() {
+        for status in [404, 500] {
+            let fixture = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", fixture.server_addr().to_ip().unwrap());
+            let worker = std::thread::spawn(move || {
+                let request = fixture
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/namespaces/ns/tables/events");
+                let response = tiny_http::Response::from_string(
+                    r#"{"metadata-location":"s3://warehouse/events/metadata/md.json"}"#,
+                )
+                .with_status_code(status);
+                request.respond(response).unwrap();
+            });
+
+            let catalog = ScopedCatalogReader::new(&endpoint, "test".into()).unwrap();
+            let error = catalog
+                .load_metadata_location(&["ns"], "events", None, 256, Duration::from_secs(2), None)
+                .unwrap_err();
+            worker.join().unwrap();
+            match (status, error) {
+                (404, RestError::NotFound(_)) | (500, RestError::Http(_)) => {}
+                (status, other) => panic!("unexpected error for {status}: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_metadata_pointer_caps_declared_and_streamed_responses() {
+        use std::io::Cursor;
+
+        for known_length in [true, false] {
+            let fixture = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", fixture.server_addr().to_ip().unwrap());
+            let worker = std::thread::spawn(move || {
+                let request = fixture.recv().unwrap();
+                assert_eq!(request.url(), "/v1/fixed/namespaces/ns/tables/events");
+                let body = format!(
+                    r#"{{"metadata-location":"s3://warehouse/events/metadata/md.json","metadata":"{}"}}"#,
+                    "x".repeat(2048)
+                );
+                let len = known_length.then_some(body.len());
+                let _ = request.respond(tiny_http::Response::new(
+                    200.into(),
+                    vec![],
+                    Cursor::new(body),
+                    len,
+                    None,
+                ));
+            });
+
+            let catalog = ScopedCatalogReader::new(&endpoint, "test".into()).unwrap();
+            let error = catalog
+                .load_metadata_location(
+                    &["ns"],
+                    "events",
+                    Some("fixed"),
+                    256,
+                    Duration::from_secs(2),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, RestError::Decode(ref reason) if reason.contains("size limit"))
+            );
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn scoped_metadata_pointer_deadline_covers_the_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (finished, completed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut headers = [0u8; 2048];
+            assert!(stream.read(&mut headers).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n{\"metadata-location\":")
+                .unwrap();
+            assert!(completed.recv_timeout(Duration::from_secs(3)).is_ok());
+        });
+
+        let catalog = ScopedCatalogReader::new(&endpoint, "test".into()).unwrap();
+        let error = catalog
+            .load_metadata_location(
+                &["ns"],
+                "events",
+                None,
+                256,
+                Duration::from_millis(250),
+                None,
+            )
+            .unwrap_err();
+        finished.send(()).unwrap();
+        assert!(matches!(error, RestError::Http(ref reason) if reason.contains("deadline")));
+        worker.join().unwrap();
+    }
+
     /// Non-2xx responses surface as Http errors with the status code.
     #[test]
     fn fetch_config_surfaces_http_status() {
@@ -584,7 +1327,11 @@ mod tests {
         let server_thread = std::thread::spawn(move || {
             let req = server.recv().unwrap();
             let resp = tiny_http::Response::from_string("not found").with_status_code(404);
-            let _ = req.respond(resp);
+            req.respond(resp).unwrap();
+            assert!(server
+                .recv_timeout(Duration::from_millis(150))
+                .unwrap()
+                .is_none());
         });
 
         let catalog =

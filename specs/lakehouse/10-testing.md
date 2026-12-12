@@ -1,5 +1,9 @@
 # 10 — Testing Strategy
 
+Cross-host qualification uses the [portable reader oracle](modules/02d-embedded-published-reader.md#portable-oracle-and-handoff). Retain independent counts and row bags at an exact pin, then exercise cancellation, partial errors and outstanding batch lifetimes in each real host.
+
+The [core release gates](modules/08a-core-release-gates.md) define the current milestone fixtures and distinguish merged provider tests, live integration and proposed release evidence.
+
 ## 1. Environment matrix
 
 | Tier | Stores | Catalogs | Runs where |
@@ -22,6 +26,8 @@ fixture* swapped. Revisit if Iceberg workloads hit SeaweedFS-specific gaps
 (listing semantics, checksum headers).)*
 
 ### 1a. CI/CD strategy — pipelines, gates, coverage (amended 2026-11-20)
+
+The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.py -v` on pushes and PRs, including specification-only changes. It checks the internal consistency of the versioned examples. Provider, SQL and live-catalog tests exercise their implementation at the corresponding milestone.
 
 **Pipeline map** (what runs, where, on what trigger):
 
@@ -192,6 +198,71 @@ for external locations). Our analogous lever stays retro #3
 subplans). proximaDB's side: TD-OLAP-4, branch
 feat/external-table-df-exec.
 
+### 5.2 INTERNAL receipts — post perf-fix #1 read-path state (2026-11-21)
+
+NOT a marketable benchmark: single run, in-flight measurements, no
+protocol polish yet. Recorded as ENGINEERING evidence for the next
+slices (P0b4 etc.). Same fixture as §5.1 (TPC-DS SF=10, store_sales
+73 files), release build (parquet/arrow 60.1.0 + object_store 0.14.2
++ P0b ranged/cached opens), fresh instance, postgres-native diagnosis:
+
+- `EXPLAIN (VERBOSE) SELECT count(*) FROM store_sales`: the Parallel
+  Foreign Scan's Output list carries **ALL 23 columns** — count(*)
+  materializes and transports 28.8M rows × 23 columns across the FDW
+  boundary; the aggregate sits ABOVE the scan.
+- `pg_stat_activity`: 3 backends (leader + 2 parallel workers) all
+  `active` with **empty wait events** — 100% CPU in row decode/
+  transport, 0% blocked on I/O. The fetch side (P0b) is NOT the
+  bottleneck anymore; executor-side transport is.
+- Full-table `count(*)` measured 11:29.8 clean (689.8 s; solo run,
+  no contention) — row transport; with an
+  empty projection P0b's ProjectionMask already fetches no column
+  chunks — elision (P0b4, spec 15 §6.6) removes the transport too by
+  answering from manifest record_counts (exact for this snapshot).
+- q1/q2-class queries (predicate-pruned, small results) are expected
+  to show the batch-ABI + P0b wins; the q3-class full-scan canary
+  remains gated on executor-side aggregation (P0b4/P0b3).
+
+**P0b4 slice A LANDED (this PR)**: count(*) on the 28.8M-row
+store_sales = **22.5-31ms** (plan-time manifest Const, exact
+28,800,991) vs 11:29.8 pre-elision — ~30,000x on this shape.
+EXPLAIN shows the elision marker and no data-file access; the
+WHERE case correctly falls back to a real scan (1.06s on the 288k
+sample, exact). Marketed §5.1-style comparison table: deferred until
+the P0b3 slice lands and a clean warmup+3 protocol completes.
+
+## Milestone TDD and smoke receipts
+
+Use this protocol for each milestone in the [roadmap](12-roadmap.md) and
+for the release blockers in the [current review](16-release-reassessment-and-scale.md).
+It extends the cold-room ceremony in [RULES §9](RULES.md). A slice can land
+behind a feature gate while the milestone awaits qualification.
+
+1. **Red.** Before changing behavior, write a regression against the parent SHA. At the smallest useful layer, assert the contract with exact rows or an observable resource counter. Add a normal SQL entry-point test for bugs spanning planning, permissions, transactions or publishing. Use independent expected rows and deterministic fault barriers for concurrent cases. Confirm that the regression fails for the intended reason and record its output.
+2. **Green.** Run the new test and the closest existing suites. For an optimization, run the same fixed inputs with the optimization enabled and disabled, including a negative control that forces the fallback. For a crash test, verify logical rows and the physical or ledger state after restart. Keep the test and fix in the same change.
+3. **Clean.** Run formatting and lint, the locked Rust suite, the assertion-enabled SQL regressions and the relevant integration suite. Include an instrumented run for changes to ABI, buffers or handle lifetime. Exercise fresh extension install and upgrades when touching extension SQL.
+4. **Smoke after each milestone.** Use a new database and disposable catalog at the candidate SHA. Build and install into an isolated directory. Run the previously accepted smoke cases plus the new milestone's positive and failure cases. Check actual rows and SQLSTATEs, remote state where applicable, and the absence of test processes after cancellation or restart. Run the full cold-room ceremony before promoting a milestone.
+5. **Measure on a separate release build.** Pin inputs by snapshot and result digest. Use the same machine, fixture, settings and cache state for before and after runs. Keep instrumented and release timings separate. Record failed runs and server-side timeouts. Warm measurements need at least five comparable repetitions for a median and range. Report tail quantiles only with enough samples and a documented method. Each claim names the path it measured.
+
+| Milestone | Required new smoke case | Measurements to retain |
+|---|---|---|
+| **M0** | Clean build with feature on and off, extension install and version | Build time, test totals, binary and extension versions |
+| **M1** | Live FDW read with projection, pruning, deletes and a historical snapshot. Check exact rows against an independent reader and serial/parallel equality. | Planning and first-row time, rows returned, files and groups examined/pruned/read, GET counts and bytes, peak RSS |
+| **M2** | Two appends with historical reads, disjoint and conflicting writers, staged crash and replay. Include rollback and external reader results. | Foreground commit and publish times, staged bytes, file count and size, conflicts, retries, and ledger age |
+| **M3** | Execution-time snapshot semantics, prepared plans, fallbacks, representative cloud transport/auth and cancellation. Run the supported four-store matrix. | End-to-end p50 and range, first-row time, request count, transferred bytes, decoded memory, aggregate input/output rows and concurrent throughput |
+| **M4** | Compact and expire while snapshots are pinned. Recover a publisher backlog and run qualified SF10 canaries plus a concurrent read/write case. | SF10 per-query wall/CPU/peak RSS, cache hit ratio, disk and WAL peaks, backlog recovery, bytes rewritten, exact row digests |
+| **M5** | Compare the chosen engine to the reference path on pinned inputs, including null, type and permission cases | Exact result equivalence, plan and FFI overhead, throughput, latency, CPU and memory |
+
+File one receipt per milestone in [retro/](retro/README.md) and link it from
+[PROGRESS](PROGRESS.md). Include candidate and baseline SHA, supported
+feature/format matrix, toolchain, fixture IDs or digests, settings and
+concurrency, test commands with pass/fail counts, manual SQL and external
+oracle results, and a link to red/green output. Record each gate as PASS,
+FAIL or NOT RUN with a reason. Keep raw per-run metrics and profile artifact
+IDs. Measure CPU sampling and allocation or RSS profiling with symbols
+for both PostgreSQL and Rust. A smoke run can establish behavior on a
+small fixture. Use the qualification matrix for performance claims.
+
 ## 6. Developer loop
 
 ```bash
@@ -206,6 +277,48 @@ These root targets are forwarded to `src/test/lakehouse/` by a small block in th
 root `Makefile` (`[core-allowlist]`, 2026-11-19) — it is only reachable in
 meson-only trees (no `GNUmakefile`), which is the supported build mode; see
 RULES.md §9 for the meson-vs-autoconf note.
+
+### Testing on a Mac (2026-12-05)
+
+The lakehouse suites run on macOS with two things the Linux hosts do not
+need.
+
+- **The module must bind the server's symbols to the server.** macOS's
+  linker binds a module's undefined reference to a library on the link line
+  before it leaves it for load-time lookup, and macOS 26's system library
+  exports `hash_create`, `hash_search` and `hash_destroy`. The managed write
+  state therefore reached the system's functions and the backend crashed on
+  its first INSERT into a managed table, in every write-path regress file.
+  PostgreSQL's own modules are linked against the server executable
+  (`-bundle_loader`), which needs the executable when the module links. The
+  lakehouse module is defined earlier in the build, so it assembles its own
+  link line and cannot. `src/backend/access/lakehouse/server_symbols.c`
+  defines the three names in the module as private forwards to the server's
+  functions. `scripts/check_core_symbol_bindings.py` reads the linker's
+  record of the linked module and fails when a server symbol is bound to a
+  library; the meson build runs it as the `lakehouse/core-symbol-bindings`
+  test on macOS, so a new collision fails the suite. Another name gets a
+  forward there. `dyld_info` lists an image linked with chained fixups with an
+  ordinal column first, and each slice of a universal image on its own; the
+  script reads all of these, and a symbol bound to a library in one slice
+  fails. Its `--self-test` of these listings runs as
+  `lakehouse/core-symbol-bindings-parser` on every host.
+- **`psql` must find the build tree's `libpq`.** macOS strips
+  `DYLD_LIBRARY_PATH` from the environment when the regress driver launches
+  `psql` through `/bin/sh`. Configure with
+  `-Dc_link_args=-Wl,-rpath,<build>/tmp_install/usr/local/pgsql/lib`, and
+  after each `meson install` rewrite the installed client tools so that
+  `libpq` is found through that path: `install_name_tool -change
+  /usr/local/pgsql/lib/libpq.5.dylib @rpath/libpq.5.dylib <binary>` followed
+  by `codesign -f -s - <binary>`.
+
+With both, `meson test --suite lakehouse` and `meson test --suite regress` run
+unchanged. The lakehouse suite loads the installed module, so after every
+rebuild run the install step again (and the `libpq` rewrite) before trusting
+a regress result: the binding check inspects the module in the build tree and
+can fail while the suite still passes against the previous install. Evidence
+produced on macOS is local-runtime evidence for the build that produced it;
+provider behavior still needs the Linux hosts' fixtures.
 
 ### Write-staging serialization decision (2026-11-20)
 

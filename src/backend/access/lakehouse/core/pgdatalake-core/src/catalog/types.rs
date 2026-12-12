@@ -58,6 +58,25 @@ mod tests {
         assert!(cfg.defaults.is_empty());
         assert!(cfg.overrides.is_empty());
     }
+    #[test]
+    fn lakekeeper_family_uses_data_location_and_never_mistakes_metadata_transport() {
+        use crate::read_pricing::StorageFamily;
+        let mut json = serde_json::json!({
+            "metadata-location": "s3://metadata/catalog/table.json",
+            "metadata": {
+                "format-version": 2,
+                "table-uuid": "884ca111-c000-4a00-b000-000000000111",
+                "location": "abfss://container@account.dfs.core.windows.net/table",
+                "schemas": [],
+                "current-schema-id": 0
+            }
+        });
+        let table: LoadTableResult = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(table.storage_family(), Some(StorageFamily::AzureDataLake));
+        json.as_object_mut().unwrap().remove("metadata");
+        let pointer: LoadTableResult = serde_json::from_value(json).unwrap();
+        assert_eq!(pointer.storage_family(), None);
+    }
 }
 
 /// Response of loadTable (Iceberg REST spec `LoadTableResult`).
@@ -72,4 +91,15 @@ pub struct LoadTableResult {
     pub config: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub metadata: Option<crate::catalog::metadata::TableMetadata>,
+}
+
+impl LoadTableResult {
+    /// Prefer the table location from Iceberg metadata. A metadata pointer
+    /// can use a different transport and cannot establish the data family.
+    #[must_use]
+    pub fn storage_family(&self) -> Option<crate::read_pricing::StorageFamily> {
+        self.metadata
+            .as_ref()
+            .map(|table| crate::read_pricing::StorageFamily::from_location(&table.location))
+    }
 }

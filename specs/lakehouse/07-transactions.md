@@ -4,6 +4,18 @@ The hardest part of the design. Postgres MVCC (tuple versions, WAL, snapshot
 xmin/cxmax) and Iceberg MVCC (immutable snapshots, optimistic catalog commits)
 are different systems; this doc pins the exact semantics we commit to.
 
+**Qualification update.** [Doc 18](18-anvai-lake-dml.md)
+defines the proposed published and managed read contracts, compatible snapshot
+cuts and supported DML gates. It supersedes retrying a changed row with
+last-writer-wins semantics, assuming a metadata TTL closes a commit recovery
+window, and treating PostgreSQL SERIALIZABLE as cross-engine SSI. The older
+protocol and phase goals below record design history. Claims about active
+capabilities require the tests in doc 18.
+
+## Superseded
+
+2026-11-21. The original COW replan in sections 2 and 4 could resurrect a row when a new delete file left the data path intact. For the first write profile a source snapshot with Iceberg delete work raises `0A000`. A moved source or rejected overwrite precondition raises `40001`. An ambiguous remote commit raises `40003` and requires reconciliation. The legacy staged worker still needs durable send intent and restart lookup before it can safely recover from that outcome. [Mutation guard](modules/05-iceberg-mutations.md) · [Staged recovery](modules/04a-publisher-recovery.md)
+
 ## 1. Visibility model
 
 | Scope | Heap behavior | Iceberg behavior (managed & external) |
@@ -25,9 +37,19 @@ default 64MB, in `pg_tmp`), deleted at commit/abort.
 ```
 PRE-COMMIT (at CommitTransaction):
   1. flush staged batches → Parquet data files / DV blobs in <location>/data
+     *(amended 2026-12-10: a direct append stages at most
+     `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
+     the rest into the writer, one file per subtransaction run, discarding by
+     subtransaction id on abort — module 05c)*
   2. build Iceberg commit: AppendFiles / OverwriteFiles / (Eq)DeleteFiles
      + requirements [AssertRefSnapshotId(main, base_snapshot)]
   3. commitTable via catalog, retry ≤ lakehouse.commit_retries w/ backoff
+     *(amended 2026-12-09: `lakehouse.commit_retries` is a GUC — integer 0–20,
+     default 3 attempts after the first — read at every APPEND commit on both
+     write faces and by the publisher; overwrites never retry inside the
+     writer, which must not re-plan them; every commit also asserts the
+     fresh base's current schema id and the default spec id the files were
+     written for)*
        - on requirement conflict: re-plan the delta (re-read affected files'
          current state), rebuild commit, retry (bounded)
 COMMIT:
@@ -165,3 +187,32 @@ append/rewrite).
 - Not sub-millisecond OLTP update latency (object-storage round trips per
   transaction commit: expect ≥ 1 RTT × (1 + retries) per table touched; tuned for
   analytical + micro-batch + app-server workloads, not point-update TPS).
+
+## TRUNCATE (landed 2026-12-04, spec 22 follow-up Slice 3)
+
+`TRUNCATE` is transactional on managed tables and never a local relfilelocator
+reset. A table from an earlier transaction is detected in the TableAM
+`relation_set_new_filelocator` callback by `rd_createSubid` being invalid; a
+same-transaction table truncated under a savepoint reaches the same callback
+and is told apart from CREATE by its `pg_class` row already existing (CREATE
+has none yet at callback time).
+`cow` commits an overwrite snapshot that deletes every live base file and adds
+none at `PRE_COMMIT` (`AssertRefSnapshotId`; a concurrent writer is `40001`).
+`staged` removes the table's unpublished ledger rows with a plain MVCC
+`DELETE` inside the truncating transaction (older snapshots keep them,
+`ROLLBACK` and `ROLLBACK TO SAVEPOINT` restore them, the publisher never
+selects them) and commits, at `PRE_COMMIT`, an overwrite of the catalog base
+readers pin to (spec 15 §3.4: `managed_tables.base_snapshot_id`, else the
+largest published snapshot id), proven against the same query's answer
+through `pg_datalake_write_matches_scan`; the ledger's published rows are then
+re-pointed at the new snapshot so readers follow. A catalog head past the
+ledger's base is `55000` (publication in flight). Mixing a truncate with
+writes in the same transaction is refused (`55000`) for a table from an
+earlier transaction; a table created in the same transaction may be written
+and then truncated — heap-like and ROLLBACK-safe: the truncate hides the
+transaction's own rows without discarding them, so `ROLLBACK TO SAVEPOINT`
+or a failed multi-table statement brings them back — and `ON COMMIT DELETE
+ROWS` on a table created in the same transaction is refused (`0A000`). The
+intent is armed only after every fallible step (the ledger `DELETE` and the
+base read), so a `TRUNCATE` that errors inside a savepoint leaves nothing to
+roll back and commits nothing.

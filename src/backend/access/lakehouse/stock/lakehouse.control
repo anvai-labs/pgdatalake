@@ -1,0 +1,5 @@
+comment = 'Anvai Lake Iceberg foreign-data wrapper: reads, and direct appends on tables that opt in'
+default_version = '1.1-fdw'
+module_pathname = '$libdir/anvai_lake_fdw'
+schema = 'lakehouse'
+relocatable = false

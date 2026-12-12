@@ -61,6 +61,9 @@ then ERROR. Tokens live only in backend-local memory (never in shared memory).
 - Managed tables: full PG GRANT model (`SELECT/INSERT/UPDATE/DELETE/TRUNCATE`)
   enforced by the AM hooks; `TRUNCATE` = fast append-only overwrite commit
   (`OverwriteFiles` on all files) — not a metadata delete.
+  `count(*)` costs a grantee nothing on the extension's schema: the COUNT
+  rewrite resolves its function from the catalog, not through the parser's
+  schema-`USAGE` check (module 03, 2026-12-07).
 - Row/column security on external tables: v1 OFF (`CREATE FOREIGN TABLE … RLS`
   → warning "evaluated in Postgres after fetch — do not rely for data
   exfiltration protection across tenants"). Column grants work (projection
@@ -93,6 +96,25 @@ schema dumps, and plain catalog reads. Therefore:
 - Interim state: RESOLVED for the managed side (13-review #6): the
   attach row carries identity + server oid only; credentials resolve
   from USER MAPPINGS on the referenced server (postgres_fdw pattern).
+- Effective identity (2026-12-04, spec 22 follow-up Slice 1): managed
+  reads resolve that USER MAPPING as the role **core checked** for the
+  relation — recorded per RTE by an `ExecutorStart` hook
+  (`managed_identity.c`) from `RTEPermissionInfo.checkAsUser`, exactly as
+  `ExecCheckPermissions` resolved it. Inside a definer's-rights view that is
+  the view owner (postgres_fdw semantics); `security_invoker` views and
+  direct scans use the session user. The same role drives the bound-path
+  `admit_managed_read(regclass, regrole)` reader argument and the managed
+  `COUNT(*)` ACL check. The staged delta ledger is internal table state and
+  is read as the LEDGER table's owner (the extension owner, not the user
+  table's owner) under a local user switch with restricted operations, so
+  a grantee without privileges on the `lakehouse` schema can still select
+  through a view. Both faces now resolve identity identically. In a
+  parallel scan (spec 22 follow-up Slice 2) the leader's exported plan
+  deliberately carries no object-store credentials — it lives in shared
+  memory — so a worker resolves the checked role's `USER MAPPING` itself
+  (the managed face re-reads the attach row under a copied snapshot; the FDW
+  face runs `ExtractOptions` with `checkAsUser`) and reads only the tasks
+  the leader planned.
 - Tracked as the doc 09 workstream; blocks M2's production-readiness
   claim, not the M2 gate itself (fixture credentials are fake per
   RULES §6).
@@ -128,3 +150,55 @@ credentials that were never mapped:
   the GC only touches rows for relations the drop actually removed;
   ordinary owners drop their own heap tables unaffected (regress:
   fdw_auth).
+
+## Reader statement scope (2026-12-05, spec 23 §4)
+
+With `lakehouse.reuse_scope = statement` the scans of one table inside one
+SQL statement share what the first of them observed: the catalog's answer,
+the metadata, and one object-store handle the provider already admitted for
+that statement's credentials. The sharing is bound by a digest of the catalog
+endpoint, warehouse and bearer token, the storage endpoint, region, access
+key and secret, and the `namespace.table`. Only the digest is kept. Two scans
+share only if they present the same catalog token and the same storage
+credentials; to the catalog and the store that is one principal, whichever
+PostgreSQL logins present it. A client whose token comes from a token provider
+shares nothing. The provider still decides every first read of a key or range
+(spec 21 I1, spec 23 R1). With the manifest-length open off every file open
+sends its length probe; with `lakehouse.skip_file_head = on` (2026-12-05,
+spec 23 §5) the probe is gone and the handle's first read is the footer's
+tail range, which still reaches the provider under the same credentials and
+carries its decision. A scan trusts only a length the catalog's manifest
+declares and the store's response confirms; a differing length is an error,
+no HEAD follows it, and the mismatched file has cost at most two footer
+reads (spec 23 §5).
+The reuse setting is on by default since 2026-12-06 (spec 23 §9); with it
+off nothing is shared.
+
+The scope serves only its statement, and only while that statement runs: it
+ends with the statement, including one that failed inside a savepoint, so no
+observation reaches a later statement or another transaction, nor anything
+that runs between the fetches of a cursor. A scan opened outside the executor
+(ANALYZE, a planner estimate, the truncate proof) shares nothing it did not
+read. `lakehouse.request_stats()` exposes `read_scopes`, the live scopes whose
+statement is not running, so a scope that outlived its statement is visible:
+between statements it is the number of cursors the transaction holds open, and
+nothing more.
+
+## The metadata store (2026-12-06, spec 23 §6)
+
+With `lakehouse.reuse_metadata = validate` a per-backend store keeps the
+bytes of metadata objects (`metadata.json`, manifest lists, manifests) with
+the ETag the provider served them with, so that a later statement can ask
+the provider, for one byte, whether they are still the object's. An entry
+belongs to one principal: the storage authority of the handle that fetched
+it, a SHA-256 digest of the endpoint, region, access key and secret, its
+bucket and its key, as the statement scope's handle key is. No credential
+is kept. Nothing is shared across credentials, endpoints or buckets; a
+bound read's handles have no entry in it, and the managed cut's
+authorization flow is not changed. Stored bytes are never served without the
+provider's 304 on a one-byte conditional GET signed by the same credentials:
+the provider decides every handle's first read of a stored object as it
+decided every read before (spec 21 I1). A 401 or 403 on that probe fails the
+statement and drops the entry; a 404 does the same as not-found; an answer
+that is not a validator's never serves stored bytes. With the setting off
+(default) nothing crosses a statement.

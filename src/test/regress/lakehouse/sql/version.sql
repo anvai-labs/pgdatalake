@@ -13,4 +13,130 @@ SELECT lakehouse.version()
 -- pg_datalake_core_version(); it is a single value for both faces.
 SELECT lakehouse.version() = lakehouse.version() AS stable;
 
+-- Fresh-install schema completeness (TDD for the stale-default bug): a plain
+-- CREATE EXTENSION must land on the CURRENT chain top, carrying the newest
+-- SQL objects. default_version in lakehouse.control tracks the highest
+-- lakehouse--<v>--<v+1>.sql; bump it in the same commit that adds a script.
+-- (count_elision.out's ALTER EXTENSION UPDATE notice also follows
+-- default_version — update that expectation in the same commit.)
+SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
+
+SELECT count(DISTINCT routine_name) AS newest_sql_objects
+  FROM information_schema.routines
+ WHERE routine_schema = 'lakehouse'
+   AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
+                         'table_auto_publish', 'legacy_publish_pending',
+                         'ledger_drop_legacy_segments');
+
+-- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
+-- accessor. A configuration SEQUENCE the script mints: the identity must
+-- exist before the first publish, and pg_dump carries a configuration
+-- sequence as setval.
+SELECT last_value > 0 AS identity_minted,
+       'lakehouse.ledger_identity_seq'::regclass = ANY(extconfig) AS identity_dumped
+  FROM lakehouse.ledger_identity_seq, pg_extension WHERE extname = 'lakehouse';
+SELECT lakehouse.ledger_identity() = lakehouse.ledger_identity()
+       AND lakehouse.ledger_identity() = last_value AS identity_reads_the_sequence
+  FROM lakehouse.ledger_identity_seq;
+
+-- 1.34's newest objects (spec 18, "Experimental local DELETE at a v3
+-- anchor"): the v3 tombstone ledger, a heap table whatever the default
+-- access method; its binding guard trigger on the capture state; and the
+-- drop collector, which discards a pending tombstone before the state row
+-- it references.
+SELECT relname, am.amname AS access_method, relkind
+  FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+ WHERE c.oid = 'lakehouse.managed_v3_tombstones'::regclass;
+SELECT tgname FROM pg_trigger
+ WHERE tgrelid = 'lakehouse.managed_capture_state'::regclass AND NOT tgisinternal;
+SELECT proname,
+       pg_get_functiondef(oid) LIKE '%DELETE FROM lakehouse.managed_v3_tombstones%' AS drop_gc_discards_tombstones
+  FROM pg_proc WHERE oid = 'lakehouse.managed_tables_drop_gc()'::regprocedure;
+
+-- 1.36's newest objects: instance-wide DSM provider-origin counters across all
+-- backends and Gather parallel workers, restricted from PUBLIC.
+SELECT proname,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE pronamespace = 'lakehouse'::regnamespace
+   AND proname IN ('server_origin_stats', 'server_origin_stats_reset')
+ ORDER BY proname;
+SELECT lakehouse.server_origin_stats_reset();
+SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, stream_gets, stream_bytes
+  FROM lakehouse.server_origin_stats();
+
+-- 1.37's newest object: what the dynamic planner statistics provider sees
+-- for a foreign table (module 06d), restricted from PUBLIC.
+SELECT proname,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE pronamespace = 'lakehouse'::regnamespace
+   AND proname = 'column_stats_view';
+
+-- 1.38's newest objects: adopt the remote table's head as a staged table's
+-- published base (module 03) and the ledger's highest segment id; the owner
+-- check is inside the function.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid IN ('lakehouse.adopt_base(regclass)'::regprocedure,
+               'lakehouse.ledger_max_segment()'::regprocedure)
+ ORDER BY proname;
+
+-- 1.39's newest objects: the tables' identities by name, a configuration
+-- table pg_dump carries (extconfig), and the function that rebuilds the
+-- attach rows from it after a restore; EXECUTE is PUBLIC and the owner
+-- check is per table.
+SELECT 'lakehouse.managed_table_attachments'::regclass = ANY(extconfig) AS attachments_dumped,
+       has_function_privilege('public', 'lakehouse.reattach_dumped_tables(text)'::regprocedure, 'EXECUTE') AS public_exec
+  FROM pg_extension WHERE extname = 'lakehouse';
+
+-- 1.40's follow-ups of the #247 reviews: the record table grants PUBLIC
+-- nothing, whatever the database's default privileges (the REVOKE keeps
+-- it so). The dropped-schema cleanup and the server's catalog name are
+-- pinned by regress managed_reattach.
+SELECT has_table_privilege('public', 'lakehouse.managed_table_attachments', 'SELECT') AS public_select,
+       has_table_privilege('public', 'lakehouse.managed_table_attachments', 'INSERT') AS public_insert;
+
+-- 1.41's extension-script hygiene: attach_table runs under a fixed
+-- search_path (it read pg_foreign_server unqualified, under the caller's)
+-- and refuses a temporary table (regress managed_reattach pins the
+-- refusal); every table the scripts create is heap, whatever the session's
+-- default access method (the install fixture pins it).
+SELECT coalesce(proconfig, '{}') AS attach_table_config
+  FROM pg_proc WHERE oid = 'lakehouse.attach_table(regclass, text, text)'::regprocedure;
+-- Catalog visibility and SQL multiplicity are part of the shadow contract.
+CREATE TEMP TABLE shadow_fact(k bigint, label text);
+INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;
+ANALYZE shadow_fact;
+SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1, 1, NULL]::bigint[]) = 100
+       AS duplicate_pairs;
+CREATE ROLE shadow_stats_reader;
+GRANT USAGE ON SCHEMA lakehouse TO shadow_stats_reader;
+GRANT SELECT (label) ON shadow_fact TO shadow_stats_reader;
+SET ROLE shadow_stats_reader;
+SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1]::bigint[]) IS NULL
+       AS restricted_column;
+RESET ROLE;
+GRANT SELECT (k) ON shadow_fact TO shadow_stats_reader;
+ALTER TABLE shadow_fact ENABLE ROW LEVEL SECURITY;
+SET ROLE shadow_stats_reader;
+SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1]::bigint[]) IS NULL
+       AS restricted_rows;
+RESET ROLE;
+DROP TABLE shadow_fact;
+REVOKE USAGE ON SCHEMA lakehouse FROM shadow_stats_reader;
+DROP ROLE shadow_stats_reader;
+
+SELECT node_id, actual_rows_per_loop, actual_loops
+  FROM lakehouse.shadow_plan_nodes(
+    '{"v":1,"coverage":{"parallel_plan":false},"plan_rows_truncated":false,"plan_rows":[
+       {"node":1,"kind":"material","estimated_rows_per_loop":2,"actual_rows":12,"actual_loops":4},
+       {"node":2,"kind":"foreign_scan","estimated_rows_per_loop":2,"actual_rows":0,"actual_loops":0}]}')
+ ORDER BY node_id;
+SELECT count(*) AS old_event_nodes FROM lakehouse.shadow_plan_nodes('{}');
+SELECT * FROM lakehouse.shadow_full_pass_io(
+  '{"target":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
+    "samples":[{"scope":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
+    "execution_id":"first","completed_full_pass":true,"logical_requests":8,"body_bytes":1024}]}');
+
 DROP EXTENSION lakehouse;

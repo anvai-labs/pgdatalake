@@ -15,11 +15,54 @@
 #define LAKEHOUSE_BATCH_FILL_H
 
 #include "postgres.h"
+#include "portability/instr_time.h"
 
 #include "utils/rel.h"			/* Form_pg_attribute */
 #include "fmgr.h"				/* FmgrInfo */
 
 #include "pg_datalake_core.h"
+
+/* Backend-local time spent filling successful scan slots, flushed at scan end. */
+extern bool lakehouse_read_profile_enabled;
+
+typedef struct LakehouseSlotProfile
+{
+	uint64		ns;
+	uint64		rows;
+} LakehouseSlotProfile;
+
+static inline instr_time
+lakehouse_slot_profile_start(void)
+{
+	instr_time	start;
+
+	if (lakehouse_read_profile_enabled)
+		INSTR_TIME_SET_CURRENT(start);
+	else
+		INSTR_TIME_SET_ZERO(start);
+	return start;
+}
+
+static inline void
+lakehouse_slot_profile_record(LakehouseSlotProfile *profile, instr_time start)
+{
+	if (!INSTR_TIME_IS_ZERO(start))
+	{
+		instr_time	elapsed;
+
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, start);
+		profile->ns += (uint64) INSTR_TIME_GET_NANOSEC(elapsed);
+		profile->rows++;
+	}
+}
+
+static inline void
+lakehouse_slot_profile_flush(const LakehouseSlotProfile *profile)
+{
+	if (profile->rows != 0)
+		pg_datalake_core_read_profile_slots(profile->ns, profile->rows);
+}
 
 /* fast-path targets chosen per (kind, atttypid, typmod) */
 typedef enum LakehouseFastTarget
@@ -36,6 +79,8 @@ typedef enum LakehouseFastTarget
 	LAKE_FAST_TEXT,
 	LAKE_FAST_VARCHAR,
 	LAKE_FAST_BYTEA,
+	LAKE_FAST_BPCHAR,
+	LAKE_FAST_NAME,
 } LakehouseFastTarget;
 
 typedef struct LakehouseBatchMap
@@ -45,6 +90,15 @@ typedef struct LakehouseBatchMap
 	Oid			typioparam;
 	int32		typmod;
 } LakehouseBatchMap;
+
+/*
+ * Skip physical batches with no row candidates, checking interrupts on
+ * both sides of each native call. Return the native BATCH/EOF/ERROR
+ * status. Batch output is valid only on BATCH.
+ */
+extern int	lakehouse_next_nonempty_batch(RowsHandle *rows,
+										  PgDatalakeRowBatch *batch,
+										  char *err, size_t err_len);
 
 /*
  * Decide the target once per batch for one attribute. `nrows` is the
@@ -63,5 +117,20 @@ extern void lakehouse_batch_map_column(Form_pg_attribute attr,
 extern Datum lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 									   const PgDatalakeBatchColumn *col,
 									   uint32 r, const char *attname);
+
+/*
+ * The timestamp fast path's two pure steps (#186), so the contract check can
+ * pin them: an Iceberg timestamp micros value to PostgreSQL's epoch and
+ * range (false when outside), and timestamp_in's typmod rounding on a
+ * range-checked PostgreSQL-epoch value.
+ */
+extern bool lakehouse_timestamp_to_pg(int64 v, int64 *pg_us);
+extern int64 lakehouse_timestamp_round_typmod(int64 t, int32 typmod);
+
+/*
+ * An Iceberg date (days since 1970-01-01) to PostgreSQL's epoch and range
+ * (IS_VALID_DATE), or false when outside (#204). Pure.
+ */
+extern bool lakehouse_date_to_pg(int64 v, int32 *days);
 
 #endif							/* LAKEHOUSE_BATCH_FILL_H */

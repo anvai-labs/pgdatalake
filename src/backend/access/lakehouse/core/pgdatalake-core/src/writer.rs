@@ -39,7 +39,7 @@ fn column_bounds(
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     use arrow::array::{
         Array as _, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
-        Time64MicrosecondArray,
+        Time64MicrosecondArray, TimestampMicrosecondArray,
     };
     use std::cmp::Ordering;
     macro_rules! prim_minmax {
@@ -106,8 +106,17 @@ fn column_bounds(
     }
     match ty {
         IcebergType::Int => prim_minmax!(Int32Array, i32, |v: i32| v.to_le_bytes().to_vec()),
-        IcebergType::Long | IcebergType::Timestamp | IcebergType::Timestamptz => {
-            prim_minmax!(Int64Array, i64, |v: i64| v.to_le_bytes().to_vec())
+        IcebergType::Long => prim_minmax!(Int64Array, i64, |v: i64| v.to_le_bytes().to_vec()),
+        // Timestamps are their own arrow primitive (TimestampMicrosecondArray,
+        // tz-aware or not), NOT an Int64Array: the arm this replaced lumped
+        // all three types into one Int64Array downcast, which returned None
+        // for every timestamp column, so neither type ever got bounds and
+        // was never file-pruned (#153). The Iceberg bound is the same LE i64
+        // micros the reader's decode_bound already expects for both.
+        IcebergType::Timestamp | IcebergType::Timestamptz => {
+            prim_minmax!(TimestampMicrosecondArray, i64, |v: i64| v
+                .to_le_bytes()
+                .to_vec())
         }
         IcebergType::Date => prim_minmax!(Date32Array, i32, |v: i32| v.to_le_bytes().to_vec()),
         IcebergType::Time => prim_minmax!(Time64MicrosecondArray, i64, |v: i64| v
@@ -199,12 +208,22 @@ enum Builder {
     Binary(arrow::array::BinaryBuilder),
     Date32(arrow::array::Date32Builder),
     Time64Us(arrow::array::Time64MicrosecondBuilder),
+    /// Iceberg `timestamp` — Arrow Timestamp(µs) WITHOUT a timezone.
     TsUs(arrow::array::TimestampMicrosecondBuilder),
+    /// Iceberg `timestamptz` — Arrow Timestamp(µs) WITH the "UTC" timezone.
+    ///
+    /// `arrow_type(Timestamptz)` projects `Timestamp(µs, Some("UTC"))`, and
+    /// `RecordBatch::try_new` compares the schema field's type against the
+    /// finished array's type exactly. A tz-less builder therefore fails every
+    /// flush of a timestamptz column with "column types must match schema
+    /// types, expected Timestamp(µs, \"UTC\") but found Timestamp(µs)" — the
+    /// pilot hit this on every `publish_staged` of a timestamptz table.
+    TsTzUs(arrow::array::TimestampMicrosecondBuilder),
     Decimal(arrow::array::Decimal128Builder),
     Uuid(arrow::array::FixedSizeBinaryBuilder),
 }
 
-fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
+pub(crate) fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
     use IcebergType as IT;
     Ok(match ty {
         IT::Boolean => DataType::Boolean,
@@ -228,30 +247,35 @@ fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
     })
 }
 
-/// Days since 1970-01-01 from a civil `YYYY-MM-DD` string.
+/// Days since 1970-01-01 from civil date text — `YYYY-MM-DD`, or
+/// `YYYY-MM-DD BC` the way PostgreSQL spells years before 1 CE (#183). The
+/// result uses astronomical numbering (year 0 = 1 BC), which
+/// `days_from_civil` expects.
 fn parse_date_days(s: &str) -> Option<i32> {
-    let mut it = s.split('-');
-    let y: i64 = it.next()?.parse().ok()?;
+    let (date, bc) = match s.strip_suffix(" BC") {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    };
+    let mut it = date.split('-');
+    let mut y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
     let d: u32 = it.next()?.parse().ok()?;
+    if it.next().is_some() || (bc && y < 1) {
+        return None;
+    }
+    if bc {
+        y = 1 - y;
+    }
     Some(days_from_civil(y, m, d) as i32)
 }
 
-/// Howard Hinnant's `civil_from_days`: canonical `YYYY-MM-DD` text from
-/// days since epoch — the write-side inverse of `parse_date_days` (used by
-/// the row-JSON parser for typed {"d": days} date cells).
+/// Canonical date text from days since epoch — the write-side inverse of
+/// `parse_date_days` (the row-JSON parser turns typed `{"d": days}` cells
+/// into text and the batch writer parses it back). Delegates to the parquet
+/// renderer so BC dates are spelled the way PostgreSQL expects (#183).
 #[must_use]
 pub fn format_date_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+    crate::parquet::format_pg_date_days(days)
 }
 
 /// Canonical `HH:MM:SS.ffffff` from microseconds since midnight (the
@@ -357,8 +381,18 @@ impl BatchWriter {
                     DataType::Time64(TimeUnit::Microsecond) => {
                         Builder::Time64Us(arrow::array::Time64MicrosecondBuilder::new())
                     }
-                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                    DataType::Timestamp(TimeUnit::Microsecond, None) => {
                         Builder::TsUs(arrow::array::TimestampMicrosecondBuilder::new())
+                    }
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => {
+                        // The schema already carries the tz from `arrow_type`
+                        // (today only "UTC"); the array must carry the SAME
+                        // one or the batch build rejects the column — so
+                        // forward whatever was projected rather than assume.
+                        Builder::TsTzUs(
+                            arrow::array::TimestampMicrosecondBuilder::new()
+                                .with_timezone(tz.clone()),
+                        )
                     }
                     DataType::Decimal128(p, s) => {
                         let mut b = arrow::array::Decimal128Builder::new();
@@ -426,6 +460,7 @@ impl BatchWriter {
                     | Builder::Str(_)
                     | Builder::Binary(_)
                     | Builder::TsUs(_)
+                    | Builder::TsTzUs(_)
                     | Builder::Date32(_)
                     | Builder::Time64Us(_)
                     | Builder::Decimal(_)
@@ -437,7 +472,7 @@ impl BatchWriter {
                 | (Builder::Float32(_) | Builder::Float64(_), CellValue::Float64(_))
                 | (Builder::Str(_), CellValue::Str(_))
                 | (Builder::Binary(_), CellValue::Bytes(_))
-                | (Builder::TsUs(_), CellValue::TimestampMicros(_)) => {}
+                | (Builder::TsUs(_) | Builder::TsTzUs(_), CellValue::TimestampMicros(_)) => {}
                 (Builder::Date32(_), CellValue::Str(x)) => {
                     parse_date_days(x).ok_or_else(|| {
                         StorageError::Config(format!("write path: bad date text {x:?}"))
@@ -522,8 +557,10 @@ impl BatchWriter {
                     b.append_value(us);
                 }
                 (Builder::Time64Us(b), CellValue::Null) => b.append_null(),
-                (Builder::TsUs(b), CellValue::TimestampMicros(x)) => b.append_value(*x),
-                (Builder::TsUs(b), CellValue::Null) => b.append_null(),
+                (Builder::TsUs(b) | Builder::TsTzUs(b), CellValue::TimestampMicros(x)) => {
+                    b.append_value(*x);
+                }
+                (Builder::TsUs(b) | Builder::TsTzUs(b), CellValue::Null) => b.append_null(),
                 (Builder::Decimal(b), CellValue::Str(x)) => {
                     // PASS 1 validated parse + scale reconciliation; redo
                     // the (cheap) conversion for the append
@@ -589,7 +626,7 @@ impl BatchWriter {
                 Builder::Binary(b) => Arc::new(b.finish()),
                 Builder::Date32(b) => Arc::new(b.finish()),
                 Builder::Time64Us(b) => Arc::new(b.finish()),
-                Builder::TsUs(b) => Arc::new(b.finish()),
+                Builder::TsUs(b) | Builder::TsTzUs(b) => Arc::new(b.finish()),
                 Builder::Decimal(b) => Arc::new(b.finish()),
                 Builder::Uuid(b) => Arc::new(b.finish()),
             })
@@ -622,15 +659,13 @@ impl BatchWriter {
                 .close()
                 .map_err(|e| StorageError::Config(format!("write path: parquet close: {e}")))?;
             // ArrowWriter::close() hands back the thrift FileMetaData:
-            // row_groups -> columns -> meta_data.total_compressed_size
-            for rg in &footer.row_groups {
-                for (ci, col) in rg.columns.iter().enumerate() {
-                    let Some(meta) = &col.meta_data else {
-                        continue;
-                    };
+            // row_groups -> columns -> compressed_size (parquet 60 accessor;
+            // <=54 exposed this as col.meta_data.total_compressed_size)
+            for rg in footer.row_groups() {
+                for (ci, col) in rg.columns().iter().enumerate() {
                     // schema field order == self.columns order (fields built above)
                     if let Some(id) = self.columns.get(ci).and_then(|c| c.field_id) {
-                        *stats.column_sizes.entry(id).or_insert(0) += meta.total_compressed_size;
+                        *stats.column_sizes.entry(id).or_insert(0) += col.compressed_size();
                     }
                 }
             }
@@ -662,7 +697,7 @@ impl BatchWriter {
             flush_id,
             seq
         );
-        io.put_bytes(&key, bytes)?;
+        io.put_bytes_new(&key, bytes)?;
         Ok(WrittenFile {
             key,
             record_count: rows as i64,
@@ -683,6 +718,38 @@ impl BatchWriter {
 /// {"d": days-since-epoch} date, {"t": micros} time, {"ts": micros}
 /// timestamp(tz), {"dec": "text"} decimal, {"u": "uuid"} uuid,
 /// {"b": "\\x hex"} binary.
+/// Parse one STORED segment row against `columns`, padding rows that predate
+/// appended columns.
+///
+/// A ledger segment's rows are positional and were written with every
+/// non-dropped column the relation had at the time. `ALTER TABLE ... ADD
+/// COLUMN` appends its attribute, so an older row is a prefix of the current
+/// column list: the cells it lacks belong to columns that did not exist when
+/// it was written and read as NULL (the table format has no column defaults,
+/// and the same row reads NULL from the table's files once published). A row
+/// with MORE cells than columns — written under a column that has since been
+/// dropped — is still an error: positions past a dropped middle column would
+/// shift silently. Rows arriving from the executor keep the strict
+/// [`parse_row_json`].
+pub fn parse_row_json_padded(
+    columns: &[WriteColumn],
+    row: &serde_json::Value,
+) -> Result<Vec<CellValue>, StorageError> {
+    let arr = row
+        .as_array()
+        .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
+    if arr.len() > columns.len() {
+        return Err(StorageError::Config(format!(
+            "write path: row has {} cells, schema has {} columns",
+            arr.len(),
+            columns.len()
+        )));
+    }
+    let mut out = parse_row_json(&columns[..arr.len()], row)?;
+    out.resize(columns.len(), CellValue::Null);
+    Ok(out)
+}
+
 pub fn parse_row_json(
     columns: &[WriteColumn],
     row: &serde_json::Value,
@@ -834,7 +901,7 @@ mod tests {
         w.push(&[CellValue::Str("123.45".into())]).unwrap();
         let wf = w.write_file(&io, "table/data", 0).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&io, &wf.key, &["amt"]).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         match rows.value(0) {
             CellValue::Str(txt) => {
                 assert_eq!(txt, "123.450", "value must land at scale 3");
@@ -886,12 +953,12 @@ mod tests {
         assert_eq!(wf.record_count, 2, "failed row contributes nothing");
         let mut rows =
             crate::parquet::ParquetRows::open(&io, &wf.key, &["id", "name", "at"]).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(1));
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(3));
         assert_eq!(rows.value(1), CellValue::Str("after".into()));
-        assert!(!rows.next());
+        assert!(!rows.next().unwrap());
     }
 
     /// Perf ground truth (13-review robustness question: is row-JSON the
@@ -986,6 +1053,10 @@ mod tests {
     #[test]
     fn write_read_roundtrip_with_nulls() {
         let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
         let io = StorageIo::open(
             &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
             None,
@@ -1010,16 +1081,16 @@ mod tests {
 
         let mut rows =
             crate::parquet::ParquetRows::open(&io, &wf.key, &["id", "name", "at"]).unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(1));
         assert_eq!(rows.value(1), CellValue::Str("alpha".into()));
         assert_eq!(
             rows.value(2),
             CellValue::TimestampMicros(1_700_000_000_000_000)
         );
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(1), CellValue::Null);
-        assert!(!rows.next());
+        assert!(!rows.next().unwrap());
     }
 
     /// Type-matrix round trip: bool/int32/float/date/time/decimal/uuid/
@@ -1027,6 +1098,10 @@ mod tests {
     #[test]
     fn write_read_type_matrix_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
         let io = StorageIo::open(
             &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
             None,
@@ -1082,6 +1157,20 @@ mod tests {
                 ty: IcebergType::Binary,
                 field_id: None,
             },
+            // The two timestamp types were the hole in this matrix. Other
+            // tests flush tz-less `timestamp` columns, but none flushed a
+            // `timestamptz` column, so the tz-less-array-under-a-UTC-field
+            // bug survived them all.
+            WriteColumn {
+                name: "ts".into(),
+                ty: IcebergType::Timestamp,
+                field_id: None,
+            },
+            WriteColumn {
+                name: "tstz".into(),
+                ty: IcebergType::Timestamptz,
+                field_id: None,
+            },
         ])
         .unwrap();
         w.push(&[
@@ -1094,6 +1183,8 @@ mod tests {
             CellValue::Str("1234567890.12".into()),
             CellValue::Str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into()),
             CellValue::Bytes(vec![0xde, 0xad]),
+            CellValue::TimestampMicros(1_700_000_000_000_000),
+            CellValue::TimestampMicros(1_700_000_000_000_000),
         ])
         .unwrap();
         let wf = w.write_file(&io, "t/data", 0).unwrap();
@@ -1101,10 +1192,12 @@ mod tests {
         let mut rows = crate::parquet::ParquetRows::open(
             &io,
             &wf.key,
-            &["b", "i", "f", "d", "day", "t", "dec", "u", "bin"],
+            &[
+                "b", "i", "f", "d", "day", "t", "dec", "u", "bin", "ts", "tstz",
+            ],
         )
         .unwrap();
-        assert!(rows.next());
+        assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Bool(true));
         assert_eq!(rows.value(1), CellValue::Int64(-42));
         assert_eq!(rows.value(3), CellValue::Float64(-2.25));
@@ -1116,7 +1209,151 @@ mod tests {
             CellValue::Str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())
         );
         assert_eq!(rows.value(8), CellValue::Str("\\xdead".into()));
-        assert!(!rows.next());
+        assert_eq!(
+            rows.value(9),
+            CellValue::TimestampMicros(1_700_000_000_000_000)
+        );
+        assert_eq!(
+            rows.value(10),
+            CellValue::TimestampMicros(1_700_000_000_000_000)
+        );
+        assert!(!rows.next().unwrap());
+
+        // #183: a second row at the BC/AD boundary, read back through the
+        // PER-ROW renderer (cell_from_arrow) — the path the UPDATE
+        // row-version fetch and the COW rewrite use. The date text must be
+        // PostgreSQL's spelling; the timestamp cells stay numeric here and
+        // are spelled by format_timestamp_micros (pinned in bc_year_tests).
+        let bc_instant = -755_687 * 86_400 * 1_000_000; // 0100-01-01 BC 00:00:00 UTC
+        w.push(&[
+            CellValue::Bool(false),
+            CellValue::Int64(-43),
+            CellValue::Float64(0.5),
+            CellValue::Float64(2.25),
+            CellValue::Str("0100-01-01 BC".into()),
+            CellValue::Str("10:10:10.123456".into()),
+            CellValue::Str("1234567890.12".into()),
+            CellValue::Str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into()),
+            CellValue::Bytes(vec![0xde, 0xad]),
+            CellValue::TimestampMicros(bc_instant),
+            CellValue::TimestampMicros(bc_instant),
+        ])
+        .unwrap();
+        let wf2 = w.write_file(&io, "t/data", 1).unwrap();
+        let mut rows = crate::parquet::ParquetRows::open(
+            &io,
+            &wf2.key,
+            &[
+                "b", "i", "f", "d", "day", "t", "dec", "u", "bin", "ts", "tstz",
+            ],
+        )
+        .unwrap();
+        assert!(rows.next().unwrap());
+        assert_eq!(rows.value(4), CellValue::Str("0100-01-01 BC".into()));
+        assert_eq!(rows.value(9), CellValue::TimestampMicros(bc_instant));
+        assert_eq!(rows.value(10), CellValue::TimestampMicros(bc_instant));
+        assert!(!rows.next().unwrap());
+    }
+
+    /// Regression (pilot, 2026-12): a `timestamptz` column could never
+    /// flush. `arrow_type(Timestamptz)` projects `Timestamp(µs, "UTC")` into
+    /// the schema, but the builder was the tz-less `TimestampMicrosecondBuilder`,
+    /// so `RecordBatch::try_new` rejected the column on every publish:
+    /// "column types must match schema types, expected Timestamp(µs, \"UTC\")
+    /// but found Timestamp(µs)". The array must carry the SAME tz as the
+    /// field, and the plain `timestamp` column must stay tz-less.
+    #[test]
+    fn timestamptz_column_flushes_tz_aware_array_matching_schema() {
+        use crate::catalog::metadata::IcebergType as IT;
+
+        // --- timestamptz: the exact production failure path ---
+        let mut w = BatchWriter::new(vec![WriteColumn {
+            name: "occurred_at".into(),
+            ty: IT::Timestamptz,
+            field_id: Some(1),
+        }])
+        .unwrap();
+        w.push(&[CellValue::TimestampMicros(1_700_000_000_000_000)])
+            .unwrap();
+        w.push(&[CellValue::Null]).unwrap();
+        // Before the fix this returned Err("... column types must match
+        // schema types ...") and no file was ever produced.
+        let (bytes, stats) = w.flush_bytes_with_stats().unwrap();
+
+        let schema =
+            parquet::arrow::arrow_reader::ArrowReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "timestamptz must be written as a UTC-zoned microsecond array"
+        );
+        assert_eq!(schema.field(0).name(), "occurred_at");
+        assert_eq!(stats.value_counts[&1], 2);
+        assert_eq!(stats.null_value_counts[&1], 1);
+
+        // --- timestamp: must stay tz-less (the other arm of the split) ---
+        let mut w = BatchWriter::new(vec![WriteColumn {
+            name: "written_at".into(),
+            ty: IT::Timestamp,
+            field_id: Some(2),
+        }])
+        .unwrap();
+        w.push(&[CellValue::TimestampMicros(1_700_000_000_000_000)])
+            .unwrap();
+        let (bytes, _) = w.flush_bytes_with_stats().unwrap();
+        let schema =
+            parquet::arrow::arrow_reader::ArrowReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+            "timestamp must NOT acquire a timezone"
+        );
+
+        // --- both in one batch, interleaved with other columns ---
+        let mut w = BatchWriter::new(vec![
+            WriteColumn {
+                name: "id".into(),
+                ty: IT::Long,
+                field_id: Some(1),
+            },
+            WriteColumn {
+                name: "tstz".into(),
+                ty: IT::Timestamptz,
+                field_id: Some(2),
+            },
+            WriteColumn {
+                name: "ts".into(),
+                ty: IT::Timestamp,
+                field_id: Some(3),
+            },
+        ])
+        .unwrap();
+        w.push(&[
+            CellValue::Int64(7),
+            CellValue::TimestampMicros(-1),
+            CellValue::Null,
+        ])
+        .unwrap();
+        let (bytes, _) = w.flush_bytes_with_stats().unwrap();
+        let schema =
+            parquet::arrow::arrow_reader::ArrowReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            schema.field(1).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            schema.field(2).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
     }
 
     /// Row-JSON cells map to canonical `CellValues` per column type (27b).
@@ -1189,6 +1426,21 @@ mod tests {
         .unwrap();
         assert_eq!(row[0], CellValue::Null);
         assert!(parse_row_json(&cols, &json!([1, 2])).is_err());
+        // a stored segment row that predates appended columns is a prefix of
+        // the column list: it reads with NULLs for the columns it lacks; a
+        // row with more cells than columns (a column dropped since) stays an
+        // error
+        let padded = parse_row_json_padded(&cols, &json!([1, "hi", {"d": 20000}])).unwrap();
+        assert_eq!(padded.len(), cols.len());
+        assert_eq!(padded[0], CellValue::Int64(1));
+        assert_eq!(padded[1], CellValue::Str("hi".into()));
+        assert_eq!(padded[2], CellValue::Str("2024-10-04".into()));
+        assert!(padded[3..].iter().all(|c| matches!(c, CellValue::Null)));
+        assert!(parse_row_json_padded(
+            &cols,
+            &json!([1, "hi", {"d": 20000}, {"ts": 0}, {"dec": "0"}, {"u": "x"}, {"b": "\\x00"}, 9])
+        )
+        .is_err());
         assert!(parse_row_json(
             &cols,
             &json!(["x", "", {"d": 0}, {"ts": 0}, {"dec": "0"}, {"u": "x"}, {"b": "\\x00"}])
@@ -1208,10 +1460,40 @@ mod tests {
         }
     }
 
+    /// Years before 1 CE round-trip through PostgreSQL's spelling: the
+    /// civil year is astronomical (0 = 1 BC), the text is `1 - y` with a
+    /// ` BC` suffix, and the parser maps it back (#183).
+    #[test]
+    fn format_date_roundtrips_bc() {
+        for (astronomical, spelled) in [
+            (-4712, "4713-01-01 BC"),
+            (-99, "0100-01-01 BC"),
+            (0, "0001-01-01 BC"),
+        ] {
+            let days = days_from_civil(astronomical, 1, 1);
+            assert_eq!(format_date_days(days), spelled);
+            assert_eq!(parse_date_days(spelled), Some(days as i32), "{spelled}");
+        }
+        assert_eq!(parse_date_days("0001-01-01"), Some(-719_162));
+        // no year 0 in PostgreSQL's spelling, and nothing else trailing
+        assert_eq!(parse_date_days("0000-01-01 BC"), None);
+        assert_eq!(parse_date_days("0001-01-01 BC extra"), None);
+        // the same digits without ` BC` are a different, AD day
+        assert_eq!(
+            parse_date_days("4713-01-01"),
+            Some(days_from_civil(4713, 1, 1) as i32)
+        );
+        assert_ne!(parse_date_days("4713-01-01"), Some(-2_440_550));
+    }
+
     /// The accumulator accepts many rows before one flush (insert batching).
     #[test]
     fn flush_drains_accumulated_rows() {
         let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
         let io = StorageIo::open(
             &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
             None,
@@ -1226,7 +1508,7 @@ mod tests {
         assert_eq!(wf.record_count, 1000);
         let mut rows = crate::parquet::ParquetRows::open(&io, &wf.key, &["id"]).unwrap();
         let mut seen = 0;
-        while rows.next() {
+        while rows.next().unwrap() {
             seen += 1;
         }
         assert_eq!(seen, 1000);
@@ -1263,24 +1545,44 @@ mod tests {
                 ty: IT::String,
                 field_id: Some(3),
             },
+            // #153: both timestamp types used to leave this map without bounds
+            WriteColumn {
+                name: "ts".into(),
+                ty: IT::Timestamp,
+                field_id: Some(4),
+            },
+            WriteColumn {
+                name: "tstz".into(),
+                ty: IT::Timestamptz,
+                field_id: Some(5),
+            },
         ])
         .unwrap();
+        let t0 = 1_700_000_000_000_000i64;
+        let t1 = 1_600_000_000_000_000i64;
+        let t2 = 1_800_000_000_000_000i64;
         w.push(&[
             CellValue::Int64(10),
             CellValue::Null,
             CellValue::Str("zebra".into()),
+            CellValue::TimestampMicros(t0),
+            CellValue::TimestampMicros(t0),
         ])
         .unwrap();
         w.push(&[
             CellValue::Int64(2),
             CellValue::Float64(1.5),
             CellValue::Str("apple".into()),
+            CellValue::TimestampMicros(t1),
+            CellValue::Null,
         ])
         .unwrap();
         w.push(&[
             CellValue::Int64(7),
             CellValue::Float64(9.25),
             CellValue::Str("mango".into()),
+            CellValue::TimestampMicros(t2),
+            CellValue::TimestampMicros(t2),
         ])
         .unwrap();
 
@@ -1304,10 +1606,54 @@ mod tests {
         assert_eq!(wf.lower_bounds[&3], b"apple".to_vec());
         assert_eq!(wf.upper_bounds[&3], b"zebra".to_vec());
 
+        // #153: LE i64 unix micros for both timestamp types; the timestamptz
+        // NULL (row 1) is excluded from the bounds and counted
+        assert_eq!(wf.lower_bounds[&4], t1.to_le_bytes().to_vec());
+        assert_eq!(wf.upper_bounds[&4], t2.to_le_bytes().to_vec());
+        assert_eq!(wf.null_value_counts[&4], 0);
+        assert_eq!(wf.lower_bounds[&5], t0.to_le_bytes().to_vec());
+        assert_eq!(wf.upper_bounds[&5], t2.to_le_bytes().to_vec());
+        assert_eq!(wf.null_value_counts[&5], 1);
+
         // column_sizes present for every field and positive (footer-derived)
-        for id in [1i64, 2, 3] {
+        for id in [1i64, 2, 3, 4, 5] {
             assert!(*wf.column_sizes.get(&id).unwrap_or(&0) > 0, "col {id} size");
         }
+    }
+
+    /// #153: `column_bounds` must read a timestamp array whatever its arrow
+    /// timezone — tz-aware (timestamptz) and tz-less (timestamp) are the same
+    /// primitive — and must keep returning None for an all-null column.
+    #[test]
+    fn column_bounds_read_both_timestamp_zones() {
+        use crate::catalog::metadata::IcebergType as IT;
+        let aware: Arc<dyn arrow::array::Array> = Arc::new(
+            arrow::array::TimestampMicrosecondArray::from(vec![Some(5i64), None, Some(-3)])
+                .with_timezone_utc(),
+        );
+        let naive: Arc<dyn arrow::array::Array> =
+            Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                Some(9i64),
+                Some(1),
+            ]));
+        let all_null: Arc<dyn arrow::array::Array> =
+            Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                None, None,
+            ]));
+        let le = |v: i64| v.to_le_bytes().to_vec();
+        assert_eq!(
+            column_bounds(&IT::Timestamptz, &aware),
+            Some((le(-3), le(5)))
+        );
+        assert_eq!(column_bounds(&IT::Timestamp, &naive), Some((le(1), le(9))));
+        // a tz-less array under a timestamptz type still bounds (the type
+        // decides the encoding, the array only carries the values)
+        assert_eq!(
+            column_bounds(&IT::Timestamptz, &naive),
+            Some((le(1), le(9)))
+        );
+        assert_eq!(column_bounds(&IT::Timestamp, &all_null), None);
+        assert_eq!(column_bounds(&IT::Timestamptz, &all_null), None);
     }
 
     /// Nulls excluded from bounds, all-null columns omit bounds entirely,

@@ -1,0 +1,926 @@
+/*-------------------------------------------------------------------------
+ *
+ * managed_scan.c
+ *		CustomScan provider for managed `USING lakehouse` tables (spec 22
+ *		Slice 4): pushes down column projection and conservative `Var op Const`
+ *		Iceberg pruning predicates (reusing `lakehouse_build_predicate_json`
+ *		from fdw_plan.c) while retaining all scan clauses in `plan.qual` for
+ *		exact local recheck over both the Iceberg base pin and the PG-visible
+ *		staged delta overlay.
+ *
+ * Portions Copyright (c) 2026, Anvai Labs
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/parallel.h"
+#include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "commands/explain.h"
+#include "commands/explain_format.h"
+#include "executor/executor.h"
+#include "executor/nodeCustom.h"
+#include "miscadmin.h"
+#include "nodes/extensible.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
+#include "optimizer/planmain.h"
+#include "optimizer/prep.h"
+#include "optimizer/restrictinfo.h"
+#include "parser/parsetree.h"
+#include "port/atomics.h"
+#include "storage/shm_toc.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+
+#include "lakehouse.h"
+#include "lakehouse_fdw.h"
+#include "lakehouse_tableam.h"
+
+static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
+static bool lakehouse_managed_scan_registered = false;
+
+/*
+ * Leader-to-worker state of a parallel managed scan (spec 22 follow-up
+ * Slice 2).  The leader opens its scan once at executor start and exports
+ * the planned read into `plan`; every process — the leader included — then
+ * claims whole tasks from `next_task`, so each file is read exactly once.
+ *
+ * A parallel pass is only ever started for a plain base read with no state
+ * the leader alone can see: the ExecutorRun hook below runs the statement
+ * without parallelism otherwise (see lakehouse_managed_exec_run), so there
+ * is no execution-time fallback here — inside a parallel-aware parent the
+ * leader is merely one participant, and "workers idle, leader scans
+ * serially" would break the parent's protocol or, with leader participation
+ * off, read nothing at all.
+ */
+typedef struct LakehouseManagedShared
+{
+	pg_atomic_uint32 next_task;
+	Size		plan_len;
+	char		plan[FLEXIBLE_ARRAY_MEMBER];
+} LakehouseManagedShared;
+
+typedef struct LakehouseManagedScanState
+{
+	CustomScanState css;
+	char	   *pred_json;
+	List	   *projection_attrs;
+	TableScanDesc scan;
+	bool		explain_only;
+	bool		cut_candidate;
+
+	/* parallel execution (spec 22 follow-up Slice 2) */
+	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
+	char	   *plan_json;		/* leader: its exported plan */
+} LakehouseManagedScanState;
+
+static Plan *lakehouse_managed_plan_custom_path(PlannerInfo *root,
+												RelOptInfo *rel,
+												CustomPath *best_path,
+												List *tlist,
+												List *clauses,
+												List *custom_plans);
+static Node *lakehouse_managed_create_scan_state(CustomScan *cscan);
+static void lakehouse_managed_begin_custom_scan(CustomScanState *node,
+												EState *estate,
+												int eflags);
+static TupleTableSlot *lakehouse_managed_exec_custom_scan(CustomScanState *node);
+static void lakehouse_managed_end_custom_scan(CustomScanState *node);
+static void lakehouse_managed_rescan_custom_scan(CustomScanState *node);
+static void lakehouse_managed_explain_custom_scan(CustomScanState *node,
+												  List *ancestors,
+												  ExplainState *es);
+static CustomPath *lakehouse_managed_make_path(RelOptInfo *rel,
+											   Cost startup_cost,
+											   Cost total_cost,
+											   char *pred_json,
+											   List *projection_attrs,
+											   bool cut_candidate);
+static void lakehouse_managed_confine_parallel(RelOptInfo *rel);
+static Size lakehouse_managed_estimate_dsm(CustomScanState *node,
+										   ParallelContext *pcxt);
+static void lakehouse_managed_initialize_dsm(CustomScanState *node,
+											 ParallelContext *pcxt,
+											 void *coordinate);
+static void lakehouse_managed_reinitialize_dsm(CustomScanState *node,
+											   ParallelContext *pcxt,
+											   void *coordinate);
+static void lakehouse_managed_initialize_worker(CustomScanState *node,
+												shm_toc *toc,
+												void *coordinate);
+static void lakehouse_managed_check_parallel(LakehouseManagedScanState *state);
+static void lakehouse_managed_shutdown(CustomScanState *node);
+static bool lakehouse_managed_plan_needs_serial(PlanState *node, void *context);
+static void lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
+									   uint64 count);
+static char *lakehouse_managed_export_plan(LakehouseManagedScanState *state);
+
+static const CustomPathMethods lakehouse_managed_path_methods = {
+	.CustomName = "LakehouseManagedScan",
+	.PlanCustomPath = lakehouse_managed_plan_custom_path,
+};
+
+static const CustomScanMethods lakehouse_managed_scan_methods = {
+	.CustomName = "LakehouseManagedScan",
+	.CreateCustomScanState = lakehouse_managed_create_scan_state,
+};
+
+static const CustomExecMethods lakehouse_managed_exec_methods = {
+	.CustomName = "LakehouseManagedScan",
+	.BeginCustomScan = lakehouse_managed_begin_custom_scan,
+	.ExecCustomScan = lakehouse_managed_exec_custom_scan,
+	.EndCustomScan = lakehouse_managed_end_custom_scan,
+	.ReScanCustomScan = lakehouse_managed_rescan_custom_scan,
+	.ExplainCustomScan = lakehouse_managed_explain_custom_scan,
+	.EstimateDSMCustomScan = lakehouse_managed_estimate_dsm,
+	.InitializeDSMCustomScan = lakehouse_managed_initialize_dsm,
+	.ReInitializeDSMCustomScan = lakehouse_managed_reinitialize_dsm,
+	.InitializeWorkerCustomScan = lakehouse_managed_initialize_worker,
+	.ShutdownCustomScan = lakehouse_managed_shutdown,
+};
+
+static void
+lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
+								   RelOptInfo *rel,
+								   Index rti,
+								   RangeTblEntry *rte)
+{
+	Relation	pgrel;
+	TupleDesc	tupdesc;
+	List	   *scan_clauses;
+	char	   *pred_json;
+	Oid			amoid;
+	Bitmapset  *used_attrs = NULL;
+	List	   *projection_attrs = NIL;
+	int			member;
+	int			n_visible = 0;
+	int			i;
+	CustomPath *cpath;
+	Cost		startup_cost = 0.0;
+	Cost		total_cost;
+	bool		narrows;
+	bool		parallel_ok;
+	bool		bound;
+
+	if (prev_set_rel_pathlist_hook)
+		prev_set_rel_pathlist_hook(root, rel, rti, rte);
+
+	if ((rel->reloptkind != RELOPT_BASEREL &&
+		 rel->reloptkind != RELOPT_OTHER_MEMBER_REL) ||
+		rte->rtekind != RTE_RELATION ||
+		!OidIsValid(rte->relid))
+		return;
+
+	/*
+	 * Planner hooks run in every database; without the extension installed no
+	 * relation can use the AM, so decline quietly (lakehouse_am_oid() would
+	 * ereport and break unrelated queries).  The lookup is cached per
+	 * backend, including the negative result, so unrelated databases pay no
+	 * pg_am probe.
+	 */
+	amoid = lakehouse_am_oid_if_exists();
+	if (!OidIsValid(amoid) || get_rel_relam(rte->relid) != amoid)
+		return;
+
+	/*
+	 * Parallel execution of a managed relation is offered only through the
+	 * CustomScan twin below (spec 22 follow-up Slice 2): a worker must
+	 * consume the leader's authorized task list, which the plain TableAM scan
+	 * cannot hand it — it refuses a parallel descriptor, and run as a plain
+	 * scan in a worker it could not see the leader's own staged rows or
+	 * truncate intent.  Core nevertheless made the plain paths parallel-safe
+	 * and created a partial SeqScan (a parallel-safe query makes every
+	 * baserel "consider parallel"); such a plan would fail at executor start
+	 * instead of running.
+	 */
+	lakehouse_managed_confine_parallel(rel);
+
+	/*
+	 * An appendrel member (a UNION ALL arm, an inheritance or partition
+	 * child) is confined like every other managed relation — core's partial
+	 * SeqScan of a member would fail the same way under a Parallel Append —
+	 * but the CustomScan and its twin are baserel features.
+	 */
+	if (rel->reloptkind == RELOPT_OTHER_MEMBER_REL)
+		return;
+
+	/*
+	 * Cheap declines first (no catalog I/O, no JSON): DML targets (positioned
+	 * UPDATE/DELETE decode the managed synthetic ctid from the plain TableAM
+	 * scan), inheritance children, TABLESAMPLE (the SampleScan path must stay
+	 * in the plan so the sampling semantics are preserved) and row-marked
+	 * relations (FOR UPDATE/SHARE).
+	 */
+	if (rti == (Index) root->parse->resultRelation ||
+		rte->inh ||
+		rte->tablesample != NULL ||
+		get_plan_rowmark(root->rowMarks, rti) != NULL)
+		return;
+
+	/*
+	 * System columns (ctid, tableoid, xmin, ...) and whole-row references
+	 * cannot be served by a CustomScan: its scan slot cannot carry them, and
+	 * the managed synthetic ctid is the row identity that positioned
+	 * UPDATE/DELETE decode through the plain TableAM scan.  pull_varattnos
+	 * maps whole-row (attno 0) to member 0 -
+	 * FirstLowInvalidHeapAttributeNumber and system columns to members below
+	 * that.
+	 */
+	scan_clauses = extract_actual_clauses(rel->baserestrictinfo, false);
+	pull_varattnos((Node *) rel->reltarget->exprs, rel->relid, &used_attrs);
+	pull_varattnos((Node *) scan_clauses, rel->relid, &used_attrs);
+	member = bms_next_member(used_attrs, -1);
+	if (member <= -FirstLowInvalidHeapAttributeNumber)
+	{
+		bms_free(used_attrs);
+		list_free(scan_clauses);
+		return;
+	}
+
+	/* Bound paths can carry an integer candidate to the certified pin. */
+	bound = lakehouse_rel_is_capture_bound(rte->relid);
+	if (bound && (!lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
+				  root->parse->hasModifyingCTE || root->qual_security_level != 0 ||
+				  contain_volatile_functions((Node *) scan_clauses)))
+	{
+		bms_free(used_attrs);
+		list_free(scan_clauses);
+		return;
+	}
+
+	pgrel = table_open(rte->relid, NoLock);
+	tupdesc = RelationGetDescr(pgrel);
+
+	/*
+	 * Only an enrolled table can transfer the candidate during cut selection.
+	 * The ordinary staged base-plus-delta scan still needs full coverage.
+	 */
+	if (!bound && lakehouse_rel_is_staged_write_mode(pgrel))
+	{
+		table_close(pgrel, NoLock);
+		bms_free(used_attrs);
+		list_free(scan_clauses);
+		return;
+	}
+
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		if (!TupleDescAttr(tupdesc, i)->attisdropped)
+			n_visible++;
+	}
+
+	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, bound ? rti : 0);
+	projection_attrs = lakehouse_projection_attrs(used_attrs);
+	/* Qualify narrowing on the existing filtered cut path first. */
+	if (bound && (pred_json == NULL || list_length(projection_attrs) >= n_visible))
+	{
+		list_free(projection_attrs);
+		projection_attrs = NIL;
+	}
+	bms_free(used_attrs);
+	table_close(pgrel, NoLock);
+
+	/*
+	 * The serial CustomScan is offered only when projection or predicate
+	 * pruning actually narrows the work compared to a full SeqScan — a
+	 * full-width scan without quals keeps the plain SeqScan.  The parallel
+	 * twin is offered whenever the statement can run in parallel, narrowed or
+	 * not: it is the only way a managed table executes with workers, and its
+	 * Gather competes with the serial SeqScan on cost, so small tables stay
+	 * serial.
+	 */
+	narrows = pred_json != NULL ||
+		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
+	parallel_ok = !bound && rel->consider_parallel && !root->parse->hasModifyingCTE;
+	if (!narrows && !parallel_ok)
+	{
+		list_free(scan_clauses);
+		return;
+	}
+
+	/*
+	 * Prefer CustomScan over unpruned SeqScan by discounting I/O & CPU.
+	 */
+	total_cost = (rel->pages * seq_page_cost * 0.9) +
+		(rel->tuples * cpu_tuple_cost * 0.9);
+
+	/*
+	 * The parallel twin (spec 22 follow-up Slice 2): the same read, claimed
+	 * task by task across the leader and its workers from one exported plan.
+	 * Declined for a statement with a data-modifying CTE: its sub-statements
+	 * run alongside the main query, so writes to this table can appear while
+	 * the scan is under way, and only the leader would see them.
+	 */
+	if (parallel_ok)
+	{
+		int			parallel_workers =
+			compute_parallel_worker(rel, rel->pages, -1,
+									max_parallel_workers_per_gather);
+		bool		small_partial = false;
+
+		if (parallel_workers == 0 &&
+			max_parallel_workers_per_gather > 0 &&
+			rel->rel_parallel_workers != 0)
+		{
+			/*
+			 * Mirror fdw_plan.c: a small managed table below
+			 * min_parallel_table_scan_size still needs a 1-worker
+			 * parallel-aware partial path so a larger parallel scan can join
+			 * it via Parallel Hash Join without exposing a parallel-unsafe
+			 * plain scan inside a Gather.  Keep total_cost undivided so
+			 * standalone scans and aggregates stay serial.
+			 */
+			parallel_workers = 1;
+			small_partial = true;
+		}
+		if (parallel_workers > 0)
+		{
+			CustomPath *ppath = lakehouse_managed_make_path(rel, startup_cost,
+															total_cost, pred_json,
+															projection_attrs, false);
+			double		divisor;
+
+			ppath->path.parallel_aware = true;
+			ppath->path.parallel_safe = true;
+			ppath->path.parallel_workers = parallel_workers;
+
+			/*
+			 * A partial path is costed per process, as core's own scan
+			 * costers do: divide rows by the parallel divisor so
+			 * final_cost_hashjoin recovers exact full inner rows, and divide
+			 * run cost only when compute_parallel_worker sized the table
+			 * above min_parallel_table_scan_size.
+			 */
+			divisor = lakehouse_parallel_divisor(&ppath->path);
+			ppath->path.rows = clamp_row_est(rel->rows / divisor);
+			ppath->path.total_cost = small_partial ? total_cost :
+				startup_cost + (total_cost - startup_cost) / divisor;
+			add_partial_path(rel, &ppath->path);
+		}
+	}
+
+	if (narrows)
+	{
+		cpath = lakehouse_managed_make_path(rel, startup_cost, total_cost,
+											pred_json, projection_attrs, bound);
+		add_path(rel, &cpath->path);
+	}
+
+	if (rel->partial_pathlist != NIL)
+		generate_gather_paths(root, rel, false);
+}
+
+/*
+ * One CustomPath for this relation.  Serial by default (parallel_aware and
+ * parallel_safe false); the planner hook marks its parallel twin.
+ */
+static CustomPath *
+lakehouse_managed_make_path(RelOptInfo *rel, Cost startup_cost, Cost total_cost,
+							char *pred_json, List *projection_attrs, bool cut_candidate)
+{
+	CustomPath *cpath = makeNode(CustomPath);
+
+	cpath->path.pathtype = T_CustomScan;
+	cpath->path.parent = rel;
+	cpath->path.pathtarget = rel->reltarget;
+	cpath->path.param_info = NULL;
+	cpath->path.parallel_aware = false;
+	cpath->path.parallel_safe = false;
+	cpath->path.parallel_workers = 0;
+	cpath->path.rows = rel->rows;
+	cpath->path.pathkeys = NIL;
+	cpath->path.startup_cost = startup_cost;
+	cpath->path.total_cost = total_cost;
+	cpath->flags = 0;
+	cpath->custom_paths = NIL;
+	cpath->custom_private = list_make3(makeString(pred_json ? pred_json : ""),
+									   projection_attrs, makeBoolean(cut_candidate));
+	cpath->methods = &lakehouse_managed_path_methods;
+	return cpath;
+}
+
+/*
+ * Keep every managed path out of parallel sections except the CustomScan
+ * twin the planner hook adds below (see there).  Core created a partial
+ * SeqScan for this relation (a parallel-safe query makes every baserel
+ * "consider parallel") whose execution would fail at start — the plain
+ * TableAM scan refuses a parallel descriptor — and whose serial path, marked
+ * parallel-safe by core, could run inside a worker as a plain scan that
+ * cannot see this transaction's staged rows, tombstones or truncate intent.
+ * The partial path and the Gathers on it go, and the remaining plain SeqScan
+ * is made parallel-unsafe; an empty partial_pathlist also leaves nothing for
+ * generate_useful_gather_paths to gather later.
+ */
+static void
+lakehouse_managed_confine_parallel(RelOptInfo *rel)
+{
+	ListCell   *lc;
+	List	   *kept = NIL;
+
+	rel->partial_pathlist = NIL;
+	foreach(lc, rel->pathlist)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		if (IsA(path, Gather) || IsA(path, GatherMerge))
+			continue;
+		path->parallel_safe = false;
+		kept = lappend(kept, path);
+	}
+	rel->pathlist = kept;
+}
+
+static Plan *
+lakehouse_managed_plan_custom_path(PlannerInfo *root,
+								   RelOptInfo *rel,
+								   CustomPath *best_path,
+								   List *tlist,
+								   List *clauses,
+								   List *custom_plans)
+{
+	CustomScan *cscan = makeNode(CustomScan);
+	List	   *scan_clauses = extract_actual_clauses(clauses, false);
+
+	cscan->scan.scanrelid = rel->relid;
+	cscan->scan.plan.targetlist = tlist;
+	cscan->scan.plan.qual = scan_clauses;
+	cscan->flags = best_path->flags;
+	cscan->custom_plans = custom_plans;
+	cscan->custom_exprs = NIL;
+	cscan->custom_private = list_copy(best_path->custom_private);
+	if (boolVal(lthird(cscan->custom_private)) && lsecond(cscan->custom_private) != NIL)
+	{
+		Bitmapset  *used = NULL;
+
+		/*
+		 * Include the final target and executor rechecks, including join
+		 * keys.
+		 */
+		pull_varattnos((Node *) tlist, rel->relid, &used);
+		pull_varattnos((Node *) scan_clauses, rel->relid, &used);
+		lsecond(cscan->custom_private) = lakehouse_projection_attrs(used);
+		bms_free(used);
+	}
+	cscan->custom_scan_tlist = NIL;
+	cscan->custom_relids = bms_make_singleton(rel->relid);
+	cscan->methods = &lakehouse_managed_scan_methods;
+
+	/*
+	 * The parallel twin is the one core executes under a Gather: its DSM
+	 * hooks run only for a parallel_aware plan node (ExecCustomScanEstimate
+	 * and friends are gated on it), and workers are handed exactly this plan.
+	 */
+	cscan->scan.plan.parallel_aware = best_path->path.parallel_aware;
+	cscan->scan.plan.parallel_safe = best_path->path.parallel_safe;
+
+	return &cscan->scan.plan;
+}
+
+static Node *
+lakehouse_managed_create_scan_state(CustomScan *cscan)
+{
+	LakehouseManagedScanState *state = palloc0(sizeof(LakehouseManagedScanState));
+
+	NodeSetTag(state, T_CustomScanState);
+	state->css.flags = cscan->flags;
+	state->css.methods = &lakehouse_managed_exec_methods;
+	return (Node *) state;
+}
+
+static void
+lakehouse_managed_begin_custom_scan(CustomScanState *node,
+									EState *estate,
+									int eflags)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	CustomScan *cscan = (CustomScan *) node->ss.ps.plan;
+
+	state->pred_json = strVal(linitial(cscan->custom_private));
+	state->projection_attrs = (List *) lsecond(cscan->custom_private);
+	state->cut_candidate = boolVal(lthird(cscan->custom_private));
+	state->scan = NULL;
+	state->explain_only = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
+	state->shared = NULL;
+	state->plan_json = NULL;
+
+	/*
+	 * A parallel plan (spec 22 follow-up Slice 2): the LEADER opens its scan
+	 * now, at executor start.  The planned read has to be in shared memory
+	 * before the workers launch, and the scan's begin does catalog-local SPI
+	 * work (capture-binding lookup, attach ledger) that core forbids once the
+	 * executor has entered parallel mode.  This is the only catalog load of
+	 * the plan: workers import the exported plan.  Plain EXPLAIN still opens
+	 * nothing; a worker opens nothing here either (it has no leader plan
+	 * until core hands over the shared state).  Unlike the serial node, a
+	 * parallel plan therefore opens at executor start even for LIMIT 0 —
+	 * and when the ExecutorRun hook then runs the statement without
+	 * parallelism, the scan opened here is simply read serially.
+	 */
+	if (cscan->scan.plan.parallel_aware && !state->explain_only &&
+		!IsParallelWorker())
+	{
+		state->scan = lakehouse_begin_managed_custom_scan(
+														  node->ss.ss_currentRelation,
+														  estate->es_snapshot,
+														  state->pred_json,
+														  state->projection_attrs, state->cut_candidate);
+		state->plan_json = lakehouse_managed_export_plan(state);
+	}
+}
+
+static TupleTableSlot *
+lakehouse_managed_scan_next(ScanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	TupleTableSlot *slot = node->ss_ScanTupleSlot;
+
+	if (state->explain_only)
+		return ExecClearTuple(slot);
+
+	/*
+	 * A parallel worker builds its scan from the leader's plan at the first
+	 * fetch (no catalog request).  A worker that gets here with no leader
+	 * plan at all would otherwise read an empty session silently: refuse
+	 * loudly.
+	 */
+	if (IsParallelWorker())
+	{
+		if (state->shared == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: a managed scan cannot run in a parallel worker without the leader's plan")));
+		if (state->scan == NULL)
+			state->scan = lakehouse_begin_managed_worker_scan(
+															  node->ss_currentRelation,
+															  node->ps.state->es_snapshot,
+															  state->pred_json,
+															  state->projection_attrs,
+															  state->shared->plan,
+															  &state->shared->next_task);
+	}
+
+	if (state->scan == NULL)
+	{
+		state->scan = lakehouse_begin_managed_custom_scan(
+														  node->ss_currentRelation,
+														  node->ps.state->es_snapshot,
+														  state->pred_json,
+														  state->projection_attrs, state->cut_candidate);
+	}
+
+	if (!table_scan_getnextslot(state->scan, ForwardScanDirection, slot))
+		return ExecClearTuple(slot);
+
+	return slot;
+}
+
+static bool
+lakehouse_managed_scan_recheck(ScanState *node, TupleTableSlot *slot)
+{
+	return true;
+}
+
+static TupleTableSlot *
+lakehouse_managed_exec_custom_scan(CustomScanState *node)
+{
+	return ExecScan(&node->ss,
+					(ExecScanAccessMtd) lakehouse_managed_scan_next,
+					(ExecScanRecheckMtd) lakehouse_managed_scan_recheck);
+}
+
+static void
+lakehouse_managed_end_custom_scan(CustomScanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	if (state->scan != NULL)
+	{
+		table_endscan(state->scan);
+		state->scan = NULL;
+	}
+	state->shared = NULL;
+	lakehouse_origin_stats_flush();
+}
+
+static void
+lakehouse_managed_rescan_custom_scan(CustomScanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	if (state->scan != NULL)
+		table_rescan(state->scan, NULL);
+	ExecScanReScan(&node->ss);
+}
+
+static void
+lakehouse_managed_explain_custom_scan(CustomScanState *node,
+									  List *ancestors,
+									  ExplainState *es)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	uint64		tasks = 0;
+	uint64		files_examined = 0;
+	uint64		files_pruned = 0;
+	int			projected = 0;
+
+	if (state->pred_json != NULL && state->pred_json[0] != '\0')
+		ExplainPropertyText(state->cut_candidate
+							? "Lakehouse Cut Pruning Candidate" : "Lakehouse Pushdown",
+							state->pred_json, es);
+	if (state->projection_attrs != NIL)
+		ExplainPropertyInteger(state->cut_candidate ? "Lakehouse Cut Projection Candidate Columns" :
+							   "Lakehouse Projected Columns", NULL,
+							   list_length(state->projection_attrs), es);
+	if (es->analyze && state->scan != NULL)
+	{
+		bool		applied;
+
+		applied = lakehouse_managed_scan_explain_stats(state->scan, &tasks,
+													   &files_examined, &files_pruned, &projected);
+		if (state->cut_candidate && state->projection_attrs != NIL)
+			ExplainPropertyInteger("Lakehouse Cut Projected Columns Applied", NULL, projected, es);
+		if (state->cut_candidate)
+			ExplainPropertyBool("Lakehouse Cut Pruning Applied", applied, es);
+		ExplainPropertyInteger("Lakehouse Scan Tasks", NULL, (int64) tasks, es);
+		ExplainPropertyInteger("Lakehouse Files Examined", NULL,
+							   (int64) files_examined, es);
+		ExplainPropertyInteger("Lakehouse Files Pruned", NULL,
+							   (int64) files_pruned, es);
+	}
+}
+
+/*
+ * Parallel execution (spec 22 follow-up Slice 2).  Core runs these hooks for
+ * a parallel_aware CustomScan from inside the Gather's first execution,
+ * before it launches the workers: Estimate and Initialize in the leader,
+ * then InitializeWorker in each worker.  The leader's scan (and with it the
+ * exported plan) exists since BeginCustomScan; nothing here may do SPI or
+ * snapshot work, because the executor is in parallel mode by now.
+ */
+static Size
+lakehouse_managed_estimate_dsm(CustomScanState *node, ParallelContext *pcxt)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	Assert(state->scan != NULL);
+	return offsetof(LakehouseManagedShared, plan) +
+		(state->plan_json != NULL ? strlen(state->plan_json) : 0) + 1;
+}
+
+/*
+ * The leader's planned read for its workers.  NULL means "no session": the
+ * leader serves nothing either (an explicit no-snapshot plan), so the
+ * workers get an empty plan and idle.  An export failure is loud.
+ */
+static char *
+lakehouse_managed_export_plan(LakehouseManagedScanState *state)
+{
+	char		errbuf[512] = {0};
+	bool		has_session = false;
+	char	   *plan;
+
+	plan = lakehouse_export_scan_plan(state->scan, &has_session, errbuf,
+									  sizeof(errbuf));
+	if (plan == NULL && has_session)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not export the scan plan for parallel workers: %s",
+						errbuf[0] ? errbuf : "unknown error")));
+	return plan;
+}
+
+static void
+lakehouse_managed_initialize_dsm(CustomScanState *node,
+								 ParallelContext *pcxt,
+								 void *coordinate)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	LakehouseManagedShared *shared = (LakehouseManagedShared *) coordinate;
+
+	/*
+	 * The ExecutorRun hook admits only plain base reads into parallel mode;
+	 * anything else is a bug that would otherwise read differently in the
+	 * leader and the workers.
+	 */
+	lakehouse_managed_check_parallel(state);
+
+	shared->plan_len = state->plan_json != NULL ? strlen(state->plan_json) : 0;
+	if (state->plan_json != NULL)
+		memcpy(shared->plan, state->plan_json, shared->plan_len + 1);
+	else
+		shared->plan[0] = '\0';
+	pg_atomic_init_u32(&shared->next_task, 0);
+	state->shared = shared;
+	lakehouse_scan_set_claim(state->scan, &shared->next_task);
+}
+
+/*
+ * A rescan of a Gather that kept its workers: core has stopped them and
+ * restarts them after this call, so the pass is new for everyone — the task
+ * counter restarts too.  A statement that acquired leader-only state since
+ * the plan was made never got here (the ExecutorRun hook ran it without
+ * parallelism); one that acquires it mid-statement, through a volatile
+ * function writing to the table, is refused rather than read two ways.
+ */
+static void
+lakehouse_managed_reinitialize_dsm(CustomScanState *node,
+								   ParallelContext *pcxt,
+								   void *coordinate)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+	LakehouseManagedShared *shared = (LakehouseManagedShared *) coordinate;
+
+	lakehouse_managed_check_parallel(state);
+	pg_atomic_write_u32(&shared->next_task, 0);
+	state->shared = shared;
+	lakehouse_scan_set_claim(state->scan, &shared->next_task);
+}
+
+/*
+ * The leader's scan must be a plain base read with nothing the leader alone
+ * can see: a session-backed read (no staged-mode install, no capture-bound
+ * cut) and no staged rows, tombstones or truncate intent in this
+ * transaction.
+ */
+static void
+lakehouse_managed_check_parallel(LakehouseManagedScanState *state)
+{
+	if (!lakehouse_scan_parallel_capable(state->scan))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: managed table %s acquired state only this backend can see while a parallel scan was under way",
+						RelationGetRelationName(state->scan->rs_rd)),
+				 errdetail("Rows staged, deleted or updated in this transaction, or a truncate, cannot be read consistently by parallel workers."),
+				 errhint("Keep such writes out of a parallel statement, or run it with max_parallel_workers_per_gather = 0.")));
+}
+
+static void
+lakehouse_managed_initialize_worker(CustomScanState *node,
+									shm_toc *toc,
+									void *coordinate)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	state->shared = (LakehouseManagedShared *) coordinate;
+	/* the worker's scan is built from the leader's plan at the first fetch */
+}
+
+/*
+ * Core stops the workers and destroys the shared segment at the end of an
+ * executor run.  A parallel run is always a complete one: core forces a
+ * partially executed plan (a cursor's FETCH, a portal resumed by Execute
+ * with a row limit) to run without parallelism rather than resume it with
+ * workers (standard_ExecutorRun: "Parallel mode only supports complete
+ * execution of a plan"), so no row is asked for after this point in
+ * parallel mode.  The leader's scan is detached from the counter; should it
+ * ever run again, it reads on its own.
+ */
+static void
+lakehouse_managed_shutdown(CustomScanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	if (state->scan != NULL)
+		lakehouse_scan_set_claim(state->scan, NULL);
+	state->shared = NULL;
+	lakehouse_origin_stats_flush();
+}
+
+/*
+ * ExecutorRun hook (spec 22 follow-up Slice 2): does this statement hold a
+ * managed scan that must not run inside a parallel section?
+ *
+ *  - the parallel-aware CustomScan: when its table carries state only the
+ *    leader can see (this transaction's staged rows, tombstones or a
+ *    truncate intent), or is not a plain base read at execution time (the
+ *    session GUC switched a reloption-less table to staged; a cached plan
+ *    outlives the state it was planned in).  Inside a parallel-aware parent
+ *    the leader is merely one participant: there is no "leader reads
+ *    serially while workers idle".
+ *  - every other managed scan (the plain TableAM scan — sequential, sample,
+ *    TID point or TID range — or the serial CustomScan): it starts at its
+ *    first fetch, i.e. already inside parallel
+ *    mode, where its begin cannot take the latest snapshot the capture
+ *    policy read needs.  Such statements failed on core's snapshot rule
+ *    before parallel scans existed on this AM.
+ *
+ * When so, the statement runs WITHOUT parallelism for this execution: core
+ * executes the plan's local copy in the leader alone, exactly as it does for
+ * a resumed portal.  The cached plan itself is untouched (the flag is
+ * restored after the run).  A plan with no such scan keeps its workers.
+ */
+static bool
+lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
+{
+	Relation	rel;
+
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, CustomScanState))
+	{
+		CustomScanState *css = (CustomScanState *) node;
+
+		if (css->methods == &lakehouse_managed_exec_methods)
+		{
+			if (!css->ss.ps.plan->parallel_aware)
+				return true;
+			return lakehouse_table_needs_serial_read(
+													 RelationGetRelid(css->ss.ss_currentRelation));
+		}
+
+		/*
+		 * Another provider's node: nothing of ours to decide here, but its
+		 * custom_ps children are still walked below.
+		 */
+	}
+
+	/*
+	 * The plain TableAM scans this AM can serve: sequential, sample, TID
+	 * point and TID range (no indexes exist).  Their relation is opened at
+	 * node init.  The AM lookup must not throw: the library is preloaded
+	 * backend-wide, so this hook runs for every parallel statement of every
+	 * database, extension or not (lakehouse_am_oid() would ereport and break
+	 * unrelated queries — the same reason the planner hook uses the cached,
+	 * non-throwing variant).
+	 */
+	if (IsA(node, SeqScanState) || IsA(node, SampleScanState) ||
+		IsA(node, TidScanState) || IsA(node, TidRangeScanState))
+	{
+		Oid			amoid = lakehouse_am_oid_if_exists();
+
+		rel = ((ScanState *) node)->ss_currentRelation;
+		if (rel != NULL && OidIsValid(amoid) &&
+			RelationGetForm(rel)->relam == amoid)
+			return true;
+	}
+
+	return planstate_tree_walker(node, lakehouse_managed_plan_needs_serial, context);
+}
+
+static ExecutorRun_hook_type prev_exec_run_hook = NULL;
+
+static void
+lakehouse_managed_exec_run(QueryDesc *queryDesc, ScanDirection direction,
+						   uint64 count)
+{
+	PlannedStmt *pstmt = queryDesc->plannedstmt;
+	bool		saved;
+
+	if (pstmt == NULL || !pstmt->parallelModeNeeded ||
+		queryDesc->planstate == NULL ||
+		!lakehouse_managed_plan_needs_serial(queryDesc->planstate, NULL))
+	{
+		if (prev_exec_run_hook)
+			prev_exec_run_hook(queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+		return;
+	}
+
+	/*
+	 * standard_ExecutorRun reads parallelModeNeeded once, before it enters
+	 * parallel mode; cleared for this run, the Gather launches no workers and
+	 * the leader executes the plan alone.
+	 */
+	saved = pstmt->parallelModeNeeded;
+	pstmt->parallelModeNeeded = false;
+	PG_TRY();
+	{
+		if (prev_exec_run_hook)
+			prev_exec_run_hook(queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+	}
+	PG_FINALLY();
+	{
+		pstmt->parallelModeNeeded = saved;
+	}
+	PG_END_TRY();
+}
+
+void
+install_lakehouse_managed_scan(void)
+{
+	/*
+	 * Required for plan serialization: a Gather over a plan containing this
+	 * CustomScan ships nodeToString output to workers, whose stringToNode
+	 * resolves the methods by CustomName.  Registration errors on duplicates
+	 * and _PG_init may run more than once per backend, so guard.
+	 */
+	if (!lakehouse_managed_scan_registered)
+	{
+		RegisterCustomScanMethods(&lakehouse_managed_scan_methods);
+		lakehouse_managed_scan_registered = true;
+	}
+	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
+	set_rel_pathlist_hook = lakehouse_managed_set_rel_pathlist;
+	prev_exec_run_hook = ExecutorRun_hook;
+	ExecutorRun_hook = lakehouse_managed_exec_run;
+}

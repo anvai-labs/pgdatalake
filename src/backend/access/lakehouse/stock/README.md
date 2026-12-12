@@ -1,0 +1,32 @@
+# Stock PostgreSQL 19 FDW
+
+This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+
+From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
+
+```sh
+make -j4 PG_CONFIG=/path/to/postgresql-19/bin/pg_config
+make install PG_CONFIG=/path/to/postgresql-19/bin/pg_config
+```
+
+Set `CARGO_TARGET_DIR` on the build if reusing a Rust build cache. The build uses the workspace toolchain and Cargo.lock. For the following SQL, replace the endpoints, warehouse, table, role and example snapshot with the values from your catalog. Supply credentials through your normal secret provisioning process.
+
+```sql
+CREATE EXTENSION lakehouse;
+CREATE SERVER analytics FOREIGN DATA WRAPPER lakehouse_fdw
+  OPTIONS (endpoint 'https://catalog.example/catalog', warehouse 'analytics',
+           s3_endpoint 'https://storage.example');
+CREATE USER MAPPING FOR CURRENT_USER SERVER analytics
+  OPTIONS (s3_access_key '<access key>', s3_secret_key '<secret key>');
+CREATE FOREIGN TABLE events_at_snapshot (id bigint) SERVER analytics
+  OPTIONS (table 'events.daily', snapshot_id '123456789');
+SELECT id FROM events_at_snapshot ORDER BY id;
+```
+
+Direct appends are opt-in per foreign table (`OPTIONS (writable 'true')`) and append-only: `INSERT` and `COPY FROM` stage their rows for the transaction and commit one Iceberg append snapshot per table at PostgreSQL's pre-commit, through the same writer the managed distribution uses. `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused, as does every write to a table without the option. The commit unit is the transaction, so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot; every transaction pays its own object-store round trips and produces its own files ([module 05b](../../../../../specs/lakehouse/modules/05b-fdw-direct-writes.md)). The `fdw-direct-write-check.py --stock` fixture qualifies the band on this package; this package has no `lakehouse.target_file_size` setting and rolls data files at the managed distribution's default; `lakehouse.commit_retries` (default 3) bounds the attempts an append commit makes after a requirement conflict, and `lakehouse.direct_stage_max_size` (default 256 MB) the memory a direct append stages before streaming rows into the writer, as on the managed distribution.
+
+Omit `snapshot_id` to resolve the current table state at execution. A stock read uses foreign table options. Native `FOR ... AS OF` grammar belongs to the fork. The package exposes serial foreign scans. Parallel workers require a separate proof of shared table UUID and snapshot identity across ref movement, including an empty ref. Existing stock 1.0-fdw installations can run `ALTER EXTENSION lakehouse UPDATE` after installing the package. Cross-flavor in-place upgrades remain unsupported. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
+
+For an ordinary serial scan PostgreSQL supplies the role whose privileges apply to the foreign table. An owner-rights view uses the owner mapping, while a security-invoker view uses the caller mapping. The FDW resolves the mapping at execution, including when a generic prepared plan is reused. Plan sizing uses local statistics if available and PostgreSQL’s foreign-table estimate otherwise. This trades remote cardinality estimates for local planning. EXPLAIN can still start a scan to produce its execution diagnostics.
+
+The additive v1 smoke check `view_mapping_roles` exercises both view modes and dropping the owner mapping between executions at one explicit pin. The positive result covers SQL mapping selection. Storage-root isolation, shared cache authorization, and hosted routing require their own evidence.

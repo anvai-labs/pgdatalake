@@ -1,0 +1,107 @@
+# Planner statistics sources
+
+Where the planner's statistics for a lakehouse foreign table come from, and what each source can be trusted for. `lakehouse.stats_source` (`USERSET`) selects the source per session. The default is `dynamic`: a plan reads the snapshot's manifest metrics. `recorded` is for planning that must make no request to the table's origin; it is set per session, role or database.
+
+| Source | Supplies | Plan-time cost | Drifts |
+|---|---|---|---|
+| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | two catalog requests per table per plan (configuration, load-table); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
+| `recorded` | `pg_statistic` as `ANALYZE` wrote it (spec 19 §6.5) | no request to the table's origin | with the table, until the next `ANALYZE` |
+
+The statistics are a planning input only (spec 19 §6.1): they change estimates, never rows.
+
+Why two requests are the floor: a plan must learn which snapshot the catalog points at. Everything the statistics take beyond that — metadata, the manifest list, the manifests — depends only on the `metadata-location` the load-table answer names, so it is read once per pointer and kept. A commit moves the pointer, so every commit is a miss by construction and the statistics can never describe a snapshot the catalog no longer answers.
+
+The pointer's path is the one name a writer may use again (spec 23 §1): a table dropped and recreated where metadata names are reused answers it as another table. An entry is therefore served only to the table whose UUID the metadata at the pointer named, wherever the catalog's answer names the table (it carries the metadata; a catalog that does not leaves the pointer to decide).
+
+This is the one place the fork serves what the pointer's target yielded without asking the object store again. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
+
+## What a table's attribute receives
+
+Per attribute, the provider builds one `pg_statistic` tuple for the planning cycle.
+
+| Quantity | From the metadata, when | Otherwise |
+|---|---|---|
+| Null fraction | every data file reports a null count: `1 − non-null / records`, with non-null the smaller of the value count and `records − nulls`, since some writers count nulls as values | the recorded null fraction, else zero |
+| Bounds | every data file reports both bounds, decodable for the attribute's type: `int2`, `int4`, `int8`, `date`, `time`, `timestamp`, `timestamptz`, `float4`, `float8`, `numeric`; string, uuid, fixed, binary and boolean bounds are never decoded | none |
+| Distinct count | the bounds bound it exactly: a dense `int2`, `int4`, `int8` or `date` column takes the smaller of its range and its number of values; any single-valued column takes one | the recorded count, else core's default |
+| Histogram | 101 evenly spaced points between the bounds, for every bound type with a sort operator, when no recorded most common values stand: the synthesized histogram spreads the non-null values evenly over the whole range, and a histogram must exclude the MCV values | beside recorded most common values the recorded histogram; else none |
+| Most common values | one value for a single-valued column, with the non-null fraction | the recorded list, else none |
+
+A file without bounds for the attribute leaves the bounds declined for the whole table: a partial bound is an estimate, never a fact. A foreign column whose type does not match its field's Iceberg type keeps the recorded statistics.
+
+The synthesized histogram knows the range, not the shape: it assumes the non-null values spread evenly between the bounds. On a skewed column that misestimates a range by the skew's measure (an eighty-percent cluster of four values put a range over the rest at five times the truth), which is why the recorded shape stands whenever `ANALYZE` supplied one. Recorded slots other than the most common values and the histogram (correlation, most common elements, distinct-count histograms) are not carried: a foreign table has no index correlation for them to inform.
+
+The table's row count under `dynamic` is the metadata record count, whether or not the table was analyzed: `lakehouse_GetForeignRelSize` takes it from the same fetch, with `lakehouse.plan_rows_scale` and `lakehouse.plan_rows_max` applied as in the operator's metadata mode, so a table `ANALYZE` never touched is sized for a parallel scan too. The row count excludes nothing: position deletes still count, as the manifest does.
+
+A format layer that cannot supply column metrics reports no file with metrics, and the same fallback chain applies.
+
+## What the default changes
+
+With `dynamic` as the default, for a foreign table an unbound server serves:
+
+- every plan makes two catalog requests per table, and a backend's first look at a catalog pointer reads metadata and the manifests once;
+- a table `ANALYZE` never touched is estimated from its metadata — row count, null fraction, bounds — and is sized for a parallel scan, so plans for such tables differ from what the 1,000-row default produced;
+- an origin that cannot be reached while planning costs the failed attempts and nothing more: the statement plans as `recorded` would plan it (Conduct, fail open);
+- a backend that has not loaded the library plans its first statement without the hooks, on `recorded` statistics (Limitation).
+
+`recorded` restores the earlier conduct wherever it is set: a session (`SET`), a role (`ALTER ROLE … SET`), a database (`ALTER DATABASE … SET`) or the cluster (`postgresql.conf`).
+
+The fixtures follow one rule. A fixture whose subject is the planner statistics pins both sources, each by name. A fixture whose subject is something else — a request ledger, a plan designed on the default estimates, a scan's captured pin — runs on `recorded` (`sql_recorded` in `publication_fixture.py`), so that what it pins keeps its meaning; the `gucs` test pins the default itself.
+
+## Conduct
+
+- **Fetch once per table per plan.** Statistics are held for one planning cycle in a memory context of their own, keyed by relation and snapshot selector, so a table referenced six times costs one fetch. The fetch goes through the core's statistics head and its answer is copied and released at once.
+- **Memoized per backend.** The core keeps a table's statistics under digests of the catalog endpoint, warehouse and token and the storage credentials (never the values), the namespace, the table and the snapshot selector, valid for exactly the `metadata-location` they were composed at and for the table whose UUID the metadata there named. While the catalog answers that pointer, a plan's fetch is the two catalog requests and nothing else; after a commit it reads again and keeps the new answer. Only a `dynamic` plan asks the memo. `lakehouse.stats_memo_tables` bounds it (`USERSET`, default 64, first in first out; 0 keeps nothing, so every plan reads).
+- **Fail open.** An unreachable origin, a missing object or a missing user mapping (SQLSTATE classes 08 and `42704`) leaves the table with the statistics `recorded` would give. An inventory the reader cannot admit — a file format the scan would refuse — leaves the estimate unavailable too: the head validates the unfiltered inventory as the scan open does, before any manifest count is consumed, and remembers nothing for that table. Required row scans, COUNT and explicit statistics inspection enforce their own admission checks. PostgreSQL privilege errors and pending cancellation propagate. Unscoped remote errors retain the legacy transport classification. A pending cancel during an unscoped origin call is checked when control returns to PostgreSQL.
+- **Decline** whole-row references, system columns, CTE and subquery outputs, sampled or security-barriered relations, inheritance parents, and bound or scoped attachments, which planning never contacts. *(Note: `cte_stats_hook` sits below this hook on `get_relation_stats_hook` and handles `RTE_CTE` discriminator literals and grouped/flattened `UNION ALL` CTE group keys, including un-analyzed `text` self-join keys under `dynamic` stats — see [spec 19 §6.5](../19-query-shape-taxonomy-and-cost-model.md#65-l1-seam--planner-visible-foreign-table-cardinality-landed-2026-11-26).)*
+- **Release under core's rule for `pg_statistic`.** A caller may read the values only if it may select every row of the column (`all_rows_selectable`); otherwise only leakproof operators see them. A column the caller may not reference is refused by the permission check itself, and behind a security-barrier view the base relation is checked as the view owner, as core checks it. The fetch itself runs with the calling user's server options and user mapping, as the scan will; a caller without a mapping plans on the recorded path.
+- **End with the cycle.** The planner hook wraps the cycle so that a planning error releases the statistics too; each caller receives a private copy of the tuple.
+- **Snapshot.** The statistics are those of the snapshot the plan selects, a time-travel selector included. A commit between planning and execution is the ordinary anomaly of a plan.
+
+## Limitation
+
+The hooks exist in a backend only once the library is loaded. With `shared_preload_libraries = 'lakehouse'` every backend has them from its first statement. Without it, `SET lakehouse.stats_source` succeeds as a placeholder and the first statement of a backend plans without either hook, on `recorded` statistics under either source.
+
+The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-format inventory. The fixture loads the planner hooks before EXPLAIN. It checks recorded and dynamic statistics with both row-estimate modes, compares exact results to Trino, and counts object-store requests. With both optional providers enabled, a declined dynamic estimate triggers a single inventory fetch per planning cycle. [Mixed-format qualification](02f-file-reader-dispatch.md#mixed-format-inventory-and-planner-statistics)
+
+## Observability
+
+`lakehouse.column_stats_view(regclass)` returns one row per attribute whose field reported metrics: the type code, the counts with their coverage, and the bounds rendered through the attribute's own output function. It reaches the table's origin as `lakehouse.scan_files` does, so `EXECUTE` is revoked from `PUBLIC`, and it requires `SELECT` on the table besides: the counts and bounds describe the table's rows. An unavailable fetch is logged at `DEBUG1`.
+
+## Tests
+
+`fdw-dynamic-stats-check.py` builds a twenty-file table of one day per file and pins:
+
+- recorded and never analyzed: the 1,000-row default; dynamic: 5,000 rows for one day of twenty, a tenth for the nulls, the whole table for the single value and one row for any other, a hundredth for a dense integer value, a range and a decimal range within their tolerances, the default where neither source knows;
+- semi, anti and inner joins on a dense key: 500 rows on the default estimates against 100,000, 1 and 100,000 from the metadata, with the same result rows (the anti join returns 0);
+- a sparse key whose range is seven times its values: a self-join estimates 100,000 rows, the distinct count capped at the values;
+- the view's counts and bounds for the wide table's types, string and boolean bounds left empty, and `EXECUTE` denied to a role that may enter the schema;
+- a second table for `smallint`, `time`, `timestamptz` and a decimal running negative: bounds of 0…99, 00:00:01…00:16:40, a session-spelled timestamp range and −499.00…500.00, with equality and range estimates within tolerance;
+- a 4-byte bound written before its column was widened to `bigint`;
+- a file without finite bounds: the bounds decline and the default selectivity returns;
+- the request ledger, as exact tuples: no request while planning under `recorded`; under `dynamic` 2 catalog and 22 object requests for one table, the same for a table referenced twice, 4 and 25 for two;
+- a dead origin planning as `recorded` does; a planning error leaving no context behind and the next statement served;
+- statistics only for what a role may read: a granted column is estimated from the metadata, an ungranted one is refused (`42501`);
+- recorded most common values standing in for the text column under `dynamic`; the exact null fraction with recorded statistics present;
+- beside recorded most common values, the recorded histogram: a range over the non-common values of a skewed column estimates 1,020 rows under `dynamic` for a truth of 1,020 (the recorded source gives 1,029; the synthesized full-range histogram beside the common values gave 524);
+- a file committed after `ANALYZE`: the metadata moves, the recording does not;
+- the memo, in one backend: a plan's first look at a table costs 2 catalog and 22 object requests and the next costs 2 and 0; two tables cost 4 and 3, then 4 and 0; a commit makes the next look 2 and 23, then 2 and 0 again; with `lakehouse.stats_memo_tables = 0` every look reads, 2 and 23 twice;
+- a pinned snapshot, through the table's `snapshot_id` option: its own entry in the memo, 2 and 22 then 2 and 0, and 100,000 rows estimated for the twenty files it has while the table is at 105,000.
+
+Two pins live in the fixtures that own those tables. `fdw-count-check.py`'s mixed-format inventory estimates the same rows under `recorded` and `dynamic` with either row-estimate mode: an inventory the reader cannot admit gives no dynamic estimate (module 02f). `scoped-read-check.py` plans a scoped attachment under `dynamic` with no catalog and no object request.
+
+The default itself is pinned beside the fixtures that noticed it change:
+
+- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`;
+- `analyze-check.py`: before `ANALYZE`, an equality on a 5,000-row table estimates 25 rows under the default and 1,000 under `recorded`;
+- `relsize-check.py`: before `ANALYZE`, 5,000 rows under the default with the operator's mode at its default, and 1,000 under `recorded`; the operator's row clamp declines the default's rows as it declines the metadata mode's;
+- `fdw-parallel-check.py`: a table `ANALYZE` never touched plans a `Gather` under the default, and planning costs exactly the configuration and the load-table (the statement loads the library first: on the stock package a backend has not loaded it before its first statement, Limitation);
+- `agg-pullup-check.py`: the rewrite applies under the default — no `SubPlan` — and its rows are the `recorded` source's.
+
+## Next
+
+The projected-range qualification runs with `lakehouse.stats_source=recorded` and records the memo capacity. When costing a whole statement under `dynamic`, add planning requests according to the pointer check and memo outcome, then account for the physical scan. [Projected-range qualification](08f-shadow-estimates.md#projected-ranges-after-row-group-pruning)
+
+The qualification rig is re-baselined under the new default and against `recorded`. The B6 planner guard (`lakehouse.nestloop_guard`, `PGC_USERSET`, default `on`, `fdw_join_guard.c`) suppresses unmaterialized plain `Nested Loop` rescans over remote lakehouse inner inputs (and all `Nested Loop` variants on both orientations of hashable equijoins involving a lakehouse relation when `Hash Join` is available and either side exceeds `100` estimated rows), addressing the SF10 correlated multi-key `rows=1` timeouts (`q14a`, `q14b`, `q50`) across both `dynamic` and `recorded` sources; pinned in `fdw-nestloop-guard-check.py` and `gucs.sql`.
+
+[Provider](../../../src/backend/access/lakehouse/fdw_stats.c) · [Core export](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs) · [Fixture](../../../src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py)

@@ -53,7 +53,8 @@ Options (all optional):
 | `branch` / `tag` | pin reads/writes to a ref | catalog default ref |
 | `snapshot_id` | pin reads to a snapshot (read-only) | latest |
 | `format_version` | max accepted metadata version | v3 *(status: the writer emits v2 and v3 reads are gated loudly — doc 14 §3 slices V1–V3 lift this; the option is honored at `create_remote` in slice V3)* |
-| `readonly` | forbid DML at FDW level | false |
+| `readonly` | forbid DML at FDW level | false *(superseded 2026-12-08, module 05b: writes are opt-in per table, so the default already is read-only and the option is not needed)* |
+| `writable` | opt the table into direct appends (`INSERT`, `COPY FROM`; one append snapshot per transaction per table — [module 05b](modules/05b-fdw-direct-writes.md)) | false |
 | `scan_tasks_per_worker` | parallel scan granularity | 8 |
 
 `ALTER FOREIGN TABLE … OPTIONS (SET branch 'audit-2026')` re-pins without re-attach.
@@ -88,8 +89,19 @@ WITH (catalog = 'prod', location = 's3://anvai-warehouse/public/sessions',
   AMs get no drop hook). Supported in the skeleton: scans (delegating to the
   FDW session pipeline — one scan engine, two attach surfaces) and
   `DEFAULT_TABLE_ACCESS_METHOD`. Cleanly rejected until their slices: INSERT
-  (27), UPDATE/DELETE/TRUNCATE (28), MERGE (29), indexes / parallel scans /
-  TOAST / CLUSTER / TABLESPACE moves (29+).
+  (27), UPDATE/DELETE (28), MERGE (29), indexes / parallel scans /
+  TOAST / CLUSTER / TABLESPACE moves (29+). `TRUNCATE` landed with the
+  spec 22 follow-ups (transactional: overwrite snapshot for `cow`; for
+  `staged` an MVCC DELETE of unpublished segments plus a deferred overwrite
+  of the published base; `ON COMMIT DELETE ROWS` on a same-transaction table
+  stays `0A000`). *(Amended 2026-12-08: parallel scans landed with spec 22
+  follow-up Slice 2 (#172), single-row `INSERT` with M2 slice 27 and
+  `COPY FROM` with Phase 2 Slice 3, and `MERGE` decomposes through the
+  slice 28/29 DML contract ([07-transactions.md](07-transactions.md)); still
+  refused are indexes, TOAST, CLUSTER, TABLESPACE moves and any rebuild. Column DDL follows the fixed-layout rules of #199 (module 03,
+  "Column layout of staged rows"): `ADD COLUMN` and `RENAME COLUMN` are
+  refused once a table has an identity or rows, so the `ADD COLUMN` line of
+  the example below applies to a table that has neither.)*
 - Iceberg partition spec derived from `PARTITION BY`; supported partition
   transforms v1: identity, year, month, day, hour, bucket[N], truncate[W].
   Syntax: `PARTITION BY RANGE (month(at)), HASH (bucket(16, uid))` — parsed by the
@@ -103,6 +115,17 @@ ALTER TABLE public.sessions ADD COLUMN ip inet;          -- schema evolution
 ALTER TABLE public.sessions SET PARTITION BY ...         -- spec evolution (new specs, v2 style)
 SELECT lakehouse.write_to_branch('public.sessions', 'etl-2026-11-19', from => 'main');
 ```
+
+*(Amended 2026-12-07 — the column rules a managed table enforces today, module 03
+"Column layout of staged rows".) A managed table's column layout is fixed
+once it has an identity or staged rows: `ADD COLUMN` and `RENAME COLUMN`
+are refused (`0A000`); `DROP COLUMN` is refused while the table has
+unpublished staged rows (publish first: `lakehouse.publish_staged`); a
+rebuild — any `ALTER TABLE` action core rebuilds the table for — and
+`SET ACCESS METHOD` are refused as `CLUSTER` is, since managed rows do not
+live in a heap to be swapped. `ALTER COLUMN ... SET DEFAULT` and
+`DROP COLUMN IF EXISTS` on a missing column are ordinary catalog behavior,
+and a table without an identity may still add, drop and rename columns.
 
 DROP: `DROP TABLE` on managed tables deletes catalog entry and (async) removes the
 Iceberg table from the catalog with `purge` semantics — governed by
@@ -167,6 +190,27 @@ tables. `FOR …` clause was sketched as ~15 lines of grammar plus a
 `ParseNamespaceItem` field. The TableAM (managed tables) path will consume
 the same RTE field once M2 lands; external-table semantics above are final.
 
+## Reader execution telemetry
+
+Extension 1.28 captures foreign and managed reader executions into the
+admin-only `lakehouse.query_stats` under `lakehouse.telemetry` (default on).
+Training queries can project six stored scalar features directly. Use the
+versioned `reader_event jsonb` for per-scan geometry and policy details.
+Administrators can enable `lakehouse.telemetry_plan_rows` (default off) to
+include actual rows, loops and planner estimates for serial joins and foreign
+scans. [Row and loop diagnostics](19-query-shape-taxonomy-and-cost-model.md#join-and-scan-row-estimate-diagnostics)
+A tenant Iceberg archive can persist the same typed features and a UTF-8
+JSON event. The server administrator can separately enable
+`lakehouse.join_key_pruning` on eligible published scans (default off).
+`lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
+`join_path_setup_hook` to clear `PGS_NESTLOOP_PLAIN` on unmaterialized
+lakehouse inner inputs whenever `Hash Join` or `Materialize` is available, and
+clears `PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving
+a lakehouse relation when `Hash Join` is available and either side has
+`rows > 100`, preventing remote Parquet rescan storms and quadratic
+`Materialize` loops when correlated multi-key joins underestimate one side.
+[Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
 ## 5. GUCs
 
 ```ini
@@ -186,6 +230,11 @@ lakehouse.statement_snapshot = 'latest'     -- | snapshot id | 'tag:NAME'
 
 All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials are
 **never** GUC values (references only) — [09-security.md](09-security.md).
+
+| Reader performance setting | Defaults and scope |
+|---|---|
+| `lakehouse.agg_pullup` | On in the fork and off in the stock PG19 package. The extension library must be loaded before planning. The planner applies only validated shapes. [Rewrite registry](19-query-shape-taxonomy-and-cost-model.md#joined-input-extension-to-entry-1) |
+| `lakehouse.parallel_small_ranges` | Off in both builds. The FDW samples the setting at scan open. It selects bounded range overlap inside the shared Rust reader. [Range delivery](modules/02c-parquet-range-delivery.md#bounded-range-overlap) |
 
 ## 6. Metadata views (`pg_lakehouse` schema)
 

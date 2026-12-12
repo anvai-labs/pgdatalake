@@ -8,6 +8,11 @@
 # M0 gate (specs/lakehouse/12-roadmap.md): build with -Ddatalake=enabled,
 # upstream regress suite green, lakehouse regress green, cargo test green,
 # docker fixtures up.
+#
+# SMART PATH FILTERING (2026-11-21): a `changes` job classifies the diff and
+# gates the heavy jobs. The docs sentinel covers spec hygiene. Rust changes
+# also build the native binaries that link the Rust library. Workflow changes
+# exercise both code jobs and workflow_dispatch forces everything.
 
 name: datalake-ci
 
@@ -16,8 +21,10 @@ on:
     branches: ['**']
     paths:
       - 'src/backend/access/lakehouse/**'
+      - 'scripts/perf/**'
       - 'src/test/lakehouse/**'
       - 'src/test/regress/lakehouse/**'
+      - 'scripts/*shared_sources.py'
       - 'meson.build'
       - 'meson_options.txt'
       - 'src/backend/access/meson.build'
@@ -27,29 +34,62 @@ on:
     branches: [lakehouse-dev, main]
   workflow_dispatch:
 
+concurrency:
+  group: datalake-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   # Keep in sync with src/backend/access/lakehouse/core/rust-toolchain.toml
   RUST_PIN: '1.100.0'
   CC: /usr/bin/gcc
 
 jobs:
-  build-and-test:
+  changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      native: ${{ steps.filter.outputs.native }}
+      workflow: ${{ steps.filter.outputs.workflow }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install system dependencies
+      - name: Check shared source list and guard regression cases
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bison flex libreadline-dev zlib1g-dev libxml2-dev \
-            libicu-dev libssl-dev libzstd-dev liblz4-dev libnuma-dev \
-            pkg-config python3-pip
+          python3 scripts/check_shared_sources.py --check-list
+          python3 scripts/check_shared_sources.py --self-test
+      - name: Classify changed paths
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            # Rust core: crate sources + manifests/lock (drives fmt/clippy/
+            # test/audit AND the backend build, which links the staticlib)
+            rust:
+              - 'src/backend/access/lakehouse/core/**'
+            # Native sources, tests, and build wiring. Use positive patterns:
+            # paths-filter's default "some" treats a negation as an OR branch.
+            native:
+              - 'scripts/*shared_sources.py'
+              - 'src/**'
+              - 'meson.build'
+              - 'meson_options.txt'
+              - 'src/backend/access/meson.build'
+              - 'Makefile'
+            # The workflow itself: run the gates defined in it so a broken
+            # step (e.g. an invalid flag) fails its own PR, not the next one
+            workflow:
+              - '.github/workflows/datalake-ci.yml'
 
-      - name: Install meson + ninja
-        run: pip3 install --user meson ninja
-        # keep versions conservative; meson >= 0.57.2 required by meson.build
+  rust-checks:
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain + cbindgen
         run: |
@@ -66,11 +106,70 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test --release
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit (dependency advisories fail the build)
+        working-directory: src/backend/access/lakehouse/core
+        # vulnerabilities fail the build by default; --deny would ADD
+        # classes (warnings/unmaintained/unsound/yanked) — the two
+        # "unmaintained" transitive notices (chrono, humantime) stay
+        # warnings until upstream offers fixed deps
+        run: cargo audit
+
+  build-and-test:
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.native == 'true' ||
+      needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison flex libreadline-dev zlib1g-dev libxml2-dev \
+            libicu-dev libssl-dev libzstd-dev liblz4-dev libnuma-dev \
+            pkg-config python3-pip ccache
+
+      - name: ccache cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.sha }}
+          restore-keys: |
+            ccache-
+
+      - name: Install Meson, Ninja and the physical Iceberg fixture libraries
+        run: pip3 install --user meson ninja pyarrow==20.0.0 avro-python3==1.10.2
+        # keep versions conservative; meson >= 0.57.2 required by meson.build
+
+      - name: Install pinned Rust toolchain + cbindgen
+        run: |
+          rustup toolchain install "$RUST_PIN" --profile default \
+            -c clippy,rustfmt
+          cargo install cbindgen
+        env:
+          RUSTUP_TOOLCHAIN: stable
+
       - name: Bring up docker fixtures (SeaweedFS S3, Lakekeeper, Azurite, fake-gcs)
         run: make lakehouse-up
 
-      - name: meson setup (-Ddatalake=enabled)
-        run: meson setup build -Ddatalake=enabled
+      - name: meson setup (-Ddatalake=enabled, -Dcassert=true)
+        # meson.build already defaults to buildtype=debugoptimized, so this
+        # line documents the existing default. The real change: -Dcassert=true
+        # compiles C Assert() in — CI has never run assertion-enabled, while
+        # the fixtures enforce Python assertions; catch C-side contract
+        # breaches in CI instead of locally. ccache absorbs rebuild cost on
+        # cache hits.
+        run: CC="ccache gcc" meson setup build -Ddatalake=enabled -Dcassert=true
 
       - name: ninja
         run: ninja -C build
@@ -83,6 +182,259 @@ jobs:
       - name: Lakehouse regress tests
         run: meson test -C build --suite lakehouse
 
+      - name: PostgreSQL batch reader and managed TID contracts
+        run: |
+          lake=src/backend/access/lakehouse
+          pg_config=build/tmp_install/usr/local/pgsql/bin/pg_config
+          cc -std=gnu17 -O2 -ffunction-sections -fdata-sections -Werror=implicit-function-declaration \
+            -I"$lake" -I"build/$lake" -I"$("$pg_config" --includedir-server)" \
+            src/test/lakehouse/fixtures/batch-pull-check.c "$lake/batch_fill.c" \
+            -Wl,--gc-sections -o "$RUNNER_TEMP/batch-pull-check"
+          "$RUNNER_TEMP/batch-pull-check"
+          for block_size in 1024 2048 4096 8192 16384 32768; do
+            cc -std=gnu17 -O2 -DTEST_BLCKSZ="$block_size" -I"$lake" -I"$("$pg_config" --includedir-server)" \
+              src/test/lakehouse/fixtures/managed-tid-check.c -o "$RUNNER_TEMP/managed-tid-check"
+            "$RUNNER_TEMP/managed-tid-check"
+          done
+
+      - name: Publication claims, COW and lost catalog replies with Trino
+        run: |
+          docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake \
+            up --no-deps --wait --wait-timeout 240 trino
+          pg_bin="$PWD/build/tmp_install/usr/local/pgsql/bin"
+          export PATH="$pg_bin:$PATH"
+          export LD_LIBRARY_PATH="$("$pg_bin/pg_config" --libdir)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592 PGUSER=postgres PGDATABASE=postgres
+          mkdir -m 700 "$PGHOST"
+          initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          # NOTE: lakehouse.so is preloaded so planner-hook fixtures see
+          # the hook in every backend (fresh psql per fixture call cannot
+          # warm one up). This couples every fixture in the job to
+          # library load success; the publisher worker stays off so
+          # publication fixtures keep controlling its lifecycle.
+          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
+          python3 src/test/lakehouse/fixtures/publication-claim-check.py --live --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/publication-intent-check.py --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/managed-capture-binding-check.py --provider --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/publication-admission-check.py
+          sh src/test/lakehouse/fixtures/cow-delete-guard.sh
+          python3 src/test/lakehouse/fixtures/catalog-reply-loss-check.py
+          # staged read = published base + unpublished delta (#149); needs the
+          # publisher OFF (drives publish_staged by hand) — this server has it off
+          sh src/test/lakehouse/fixtures/staged-read-check.sh
+          # a timestamptz column end to end (#155): the published Parquet
+          # footer says isAdjustedToUTC=true for it (false for timestamp), the
+          # stored instants and the read-back are exact; reads the data files
+          # from SeaweedFS with pyarrow
+          python3 src/test/lakehouse/fixtures/timestamptz-footer-check.py
+          # the batch fast path keeps a timestamp inside PostgreSQL's range
+          # and rounds it like timestamp_in does, on the PostgreSQL-epoch
+          # value (#186): lower-precision columns over files written at full
+          # precision; PostgreSQL's own cast is the oracle
+          python3 src/test/lakehouse/fixtures/timestamp-fast-path-check.py
+          # schema evolution on the unscoped read path (#224, spec 05 §4): a
+          # file written before an optional column was added lacks it and its
+          # rows read NULL for it; a second local table publishes under the
+          # grown schema beside it, and every reader sees every row
+          python3 src/test/lakehouse/fixtures/schema-evolution-read-check.py
+          # the publish-side layout pad (spec 22 §2.2, module 03): a segment
+          # written under an older layout — two cells on a three-column table —
+          # publishes with NULL for the column it lacks; with the pad removed
+          # the publish refuses the row
+          python3 src/test/lakehouse/fixtures/layout-pad-publish-check.py
+          # what a logical dump carries for a managed table and what a
+          # restore makes of it (spec 22 §2.2, module 03): identity and
+          # unpublished rows do not travel; the carried ledger identity
+          # loses a publish until rotated; adopt_base (1.38) makes the
+          # re-attached table read its published rows at once; the identity
+          # records travel by name and one call re-attaches and rotates (1.39)
+          python3 src/test/lakehouse/fixtures/managed-dump-restore-check.py
+          # legacy publish protocol (spec 15 §4.3.1, #150): lost reply, a
+          # growing set, the no-Conflict window, two ledgers on one remote
+          # table, and a publish below extension 1.32 — each must commit no
+          # segment twice; spawns its own gateway in front of Lakekeeper.
+          # Dedicated server + log: scenario I asserts the server-log line,
+          # and the shared cow-smoke postmaster's log is redirected by the
+          # restart fixtures above (managed-capture-binding restarts it onto
+          # capture-restart.log), so this server's log is the only live one
+          export MARKER_PGHOST="$RUNNER_TEMP/marker-smoke"
+          export PGHOST="$MARKER_PGHOST" PGPORT=52595
+          mkdir -m 700 "$PGHOST"
+          initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          marker_rc=0
+          SERVER_LOG="$PGHOST/server.log" python3 src/test/lakehouse/fixtures/legacy-publish-marker-check.py || marker_rc=$?
+          pg_ctl -D "$PGHOST/data" -m fast -w stop
+          export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
+          [ "$marker_rc" -eq 0 ] || exit "$marker_rc"
+          COUNT_FORK_SMOKE=1 python3 src/test/lakehouse/fixtures/fdw-count-check.py
+          # dedicated server + log: the shared cow-smoke postmaster's log
+          # gets redirected by restart fixtures, losing crash evidence —
+          # scoped-read's own window stays here (uploaded in testlogs)
+          export SCOPED_PGHOST="$RUNNER_TEMP/scoped-smoke"
+          export PGHOST="$SCOPED_PGHOST" PGPORT=52594
+          mkdir -m 700 "$SCOPED_PGHOST"
+          initdb -D "$SCOPED_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          # PGHOST and -k MUST agree: libpq treats a leading-slash PGHOST
+          # as the socket directory, and the fixture's psql inherits it
+          pg_ctl -D "$SCOPED_PGHOST/data" -l "$SCOPED_PGHOST/server.log" -o "-k $SCOPED_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          python3 src/test/lakehouse/fixtures/scoped-read-check.py
+          pg_ctl -D "$SCOPED_PGHOST/data" -m fast -w stop
+          # publisher scope (spec 15 §4.1) needs the worker ON with a short lag:
+          # its own server — the shared cow-smoke postmaster keeps the worker
+          # off so publication fixtures keep controlling its lifecycle
+          export SCOPE_PGHOST="$RUNNER_TEMP/scope-smoke"
+          export PGHOST="$SCOPE_PGHOST" PGPORT=52596
+          mkdir -m 700 "$SCOPE_PGHOST"
+          initdb -D "$SCOPE_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$SCOPE_PGHOST/data" -l "$SCOPE_PGHOST/server.log" -o "-k $SCOPE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_max_lag=2 -c lakehouse.publish_database=postgres" -w start
+          SERVER_LOG="$SCOPE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-scope-check.sh
+          pg_ctl -D "$SCOPE_PGHOST/data" -m fast -w stop
+          export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
+          rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
+          (
+            cd src/backend/access/lakehouse/core
+            cargo build --locked --release --target-dir "$rust_target" \
+              --example bound_publication_fixture --example published_reader_fixture \
+              --example managed_deletion_vector_fixture
+          )
+          python3 src/test/lakehouse/fixtures/bound-publication-restart.py \
+            --restart-fixture "$PGHOST/data" --worker "$rust_target/release/examples/bound_publication_fixture" \
+            --capture-adapter "$PWD/src/test/lakehouse/fixtures/managed-capture-binding-adapter.sql" \
+            --admitted-transport --native-lookup
+          python3 src/test/lakehouse/fixtures/publication-discovery-check.py
+          python3 src/test/lakehouse/fixtures/managed-cut-sql-check.py \
+            --worker "$rust_target/release/examples/bound_publication_fixture"
+          python3 src/test/lakehouse/fixtures/publish-table-check.py
+          python3 src/test/lakehouse/fixtures/cte-barrier-check.py
+          python3 src/test/lakehouse/fixtures/agg-pullup-check.py
+          python3 src/test/lakehouse/fixtures/relsize-check.py
+          python3 src/test/lakehouse/fixtures/analyze-check.py
+          python3 src/test/lakehouse/fixtures/fdw-analyze-spread-check.py
+          # planner statistics from the snapshot's manifest metrics (spec 19 §6.5, module 06d)
+          python3 src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py
+          python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$pg_bin" \
+            --module "$("$pg_bin/pg_config" --pkglibdir)/lakehouse.so" --server-limit 6
+          python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino --managed-anchor \
+            --rust-reader "$rust_target/release/examples/published_reader_fixture" \
+            --dv-writer "$rust_target/release/examples/managed_deletion_vector_fixture"
+          python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
+          python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py \
+            --local-delete --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/managed-locator-check.py
+          python3 src/test/lakehouse/fixtures/managed-analyze-check.py
+          # parallel scan parity (spec 22 follow-up Slice 2): workers consume
+          # the leader's exported plan; one catalog load per scan
+          python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
+          python3 src/test/lakehouse/fixtures/managed-parallel-check.py
+          python3 src/test/lakehouse/fixtures/fdw-nestloop-guard-check.py
+          python3 src/test/lakehouse/fixtures/managed-scan-origin-check.py
+          python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
+          # FDW direct append, opt-in per table: F1-F11 of module 05b against a commit-capturing origin
+          python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py
+          python3 src/test/lakehouse/fixtures/cache-counters-check.py
+          python3 src/test/lakehouse/fixtures/origin-stats-check.py
+          python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
+          python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm on
+          # validated cross-statement reuse of stored metadata (spec 23 §6)
+          python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm validate
+          # the defaults, set by nothing, must produce the on arm's shape (spec 23 §9)
+          python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm default
+          # a table of 56 small files, scanned once and twice: both settings off against the defaults (spec 23 §9)
+          python3 src/test/lakehouse/fixtures/reader-reuse-many-files.py
+          python3 src/test/lakehouse/fixtures/q4-cte-stats-check.py
+          python3 src/test/lakehouse/fixtures/q4-pivot-check.py
+          python3 src/test/lakehouse/fixtures/telemetry-stats-check.py
+          python3 src/test/lakehouse/fixtures/scan-stats-check.py
+          python3 src/test/lakehouse/fixtures/publication-ledger-load-check.py
+          python3 src/test/lakehouse/fixtures/native-managed-lookup-check.py --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/native-managed-send-hold-check.py --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/native-managed-prepare-check.py
+          python3 src/test/lakehouse/fixtures/native-managed-dispatch-check.py --restart-fixture "$PGHOST/data"
+          python3 src/test/lakehouse/fixtures/managed-cut-check.py \
+            --worker "$rust_target/release/examples/bound_publication_fixture" --expect-runtime-red --native-lookup
+          # every table the extension's scripts create is heap, whatever the
+          # session's default access method: an install at the oldest version
+          # and the upgrade to the top under default_table_access_method = lakehouse
+          sh src/test/lakehouse/fixtures/extension-script-hygiene-check.sh
+
+      - name: Fetch unmodified PostgreSQL 19.0 for stock package qualification
+        uses: actions/checkout@v4
+        with:
+          repository: postgres/postgres
+          ref: 5c839a2a08b9b87a349be97371fac6c5a2873b10
+          path: build/stock-pg19-src
+          persist-credentials: false
+
+      - name: Build and install the stock PG19 FDW with upstream PGXS
+        run: |
+          prefix="$RUNNER_TEMP/stock-pg19"
+          (
+            set -e
+            cd build/stock-pg19-src
+            ./configure --prefix="$prefix" --without-icu --without-readline --with-ssl=openssl
+            make -s -j4
+            make -s install
+          )
+          make -j4 -C src/backend/access/lakehouse/stock PG_CONFIG="$prefix/bin/pg_config" CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
+          make -C src/backend/access/lakehouse/stock PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
+
+      - name: Stock FDW pins, external position deletes and dump/restore
+        run: |
+          export PATH="$RUNNER_TEMP/stock-pg19/bin:$PATH"
+          export PGHOST="$RUNNER_TEMP/stock-fdw-smoke" PGPORT=52593 PGUSER=postgres PGDATABASE=postgres
+          mkdir -m 700 "$PGHOST"
+          initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses=''" -w start
+          trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
+          python3 src/test/lakehouse/fixtures/embedded-reader-physical-check.py
+          python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$RUNNER_TEMP/stock-pg19/bin" \
+            --module "$(pg_config --pkglibdir)/anvai_lake_fdw.so" --server-limit 2
+          examples="$PWD/build/src/backend/access/lakehouse/rust-target/release/examples"
+          python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino \
+            --rust-reader "$examples/published_reader_fixture" --dv-writer "$examples/managed_deletion_vector_fixture"
+          python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
+          python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw -c lakehouse.agg_pullup=on' \
+            python3 src/test/lakehouse/fixtures/agg-pullup-check.py
+          python3 src/test/lakehouse/fixtures/fdw-count-check.py
+          python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
+          python3 src/test/lakehouse/fixtures/fdw-nestloop-guard-check.py
+          # the same direct-append band on the stock package (module 05b F9)
+          python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py --stock
+          set -o pipefail
+          # Keep this TCP listener below the runner's ephemeral port range.
+          SCOPED_TLS_PORT=25294 src/test/lakehouse/fixtures/stock-scoped-tls.sh | tee "$RUNNER_TEMP/stock-scoped.log"
+          jq -Rsc '[split("\n")[] | fromjson? | objects | del(.mapping_key,.catalog_token)]' \
+            "$RUNNER_TEMP/stock-scoped.log" > "$RUNNER_TEMP/stock-scoped-tls.json"
+
+      - name: Collect installed stock package for downstream tests
+        run: |
+          pg_config="$RUNNER_TEMP/stock-pg19/bin/pg_config"
+          dest="$RUNNER_TEMP/stock-reader-test-package"
+          mkdir "$dest"
+          cp "$("$pg_config" --pkglibdir)/anvai_lake_fdw.so" "$dest/"
+          cp "$("$pg_config" --sharedir)/extension/"{lakehouse.control,lakehouse--1.0-fdw.sql,lakehouse--1.0-fdw--1.1-fdw.sql} "$dest/"
+
+      - name: Retain stock package for downstream tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-reader-test-package
+          path: ${{ runner.temp }}/stock-reader-test-package/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Retain stock reader smoke evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-reader-receipt
+          path: |
+            ${{ runner.temp }}/stock-reader.json
+            ${{ runner.temp }}/stock-scoped-tls.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -91,4 +443,9 @@ jobs:
           path: |
             build/meson-logs/
             build/testrun/
+            ${{ runner.temp }}/cow-smoke/server.log
+            ${{ runner.temp }}/stock-fdw-smoke/server.log
+            ${{ runner.temp }}/scoped-smoke/server.log
+            ${{ runner.temp }}/scope-smoke/server.log
+          if-no-files-found: ignore
           retention-days: 7

@@ -1,0 +1,788 @@
+{
+  "version": 1,
+  "evidence": "observations from the completed paired DuckDB experiment, reduced without rerunning",
+  "input_manifest_sha256": "d0c35a4a93949eba3ee83434d51439170e77ec6b094cea5959c7a22f844c344d",
+  "oracle_sha256": "ec79f826fa3cf4a64dfc38c10e0539401b701a2dc1b2f41059c801c3b8cd3653",
+  "facts": {
+    "1": {
+      "rows": 2880404,
+      "row_groups": 13,
+      "verified": {
+        "rows": 2880404,
+        "source_uncompact_compact_all_columns_exact_row_group_equality": true,
+        "compact_ordered_row_group_ipc_sha256": "9b7a6af8dc5cfd72b732020ddf1e49351fe511e4e28fccb9a4a88deb63fcd99a"
+      },
+      "codec_and_writer": {
+        "codec": "zstd",
+        "level": 3,
+        "dictionary": true,
+        "statistics": true,
+        "data_page_version": "1.0"
+      },
+      "source": {
+        "files": 2,
+        "bytes": 103992411
+      },
+      "uncompact": {
+        "files": 7,
+        "bytes": 119431865
+      },
+      "compact": {
+        "files": 2,
+        "bytes": 119418031
+      },
+      "reason": {
+        "unchanged_file": "reason.parquet",
+        "file_sha256": "3c5a29f1265c1a2ec4bf075989c3c8b9e6fe171b9756c11864d6a7d7da3d210b",
+        "rows": 35
+      },
+      "baseline_generation_seconds": 2.3551467400975525,
+      "compaction_read_decode_write_seconds": 2.4499572538770735,
+      "rewrite_inputs_bytes": 119431865,
+      "rewrite_outputs_bytes": 119418031,
+      "all_row_content_verification_seconds": 1.7147778738290071,
+      "rewriter": "PyArrow 20.0.0"
+    },
+    "10": {
+      "rows": 28800991,
+      "row_groups": 112,
+      "verified": {
+        "rows": 28800991,
+        "source_uncompact_compact_all_columns_exact_row_group_equality": true,
+        "compact_ordered_row_group_ipc_sha256": "1b0f2a34ef26b093be6e457cbb069c3d6dfa375f043d84c4b45f5f9ce4c720d7"
+      },
+      "codec_and_writer": {
+        "codec": "zstd",
+        "level": 3,
+        "dictionary": true,
+        "statistics": true,
+        "data_page_version": "1.0"
+      },
+      "source": {
+        "files": 11,
+        "bytes": 1035285052
+      },
+      "uncompact": {
+        "files": 56,
+        "bytes": 1229039724
+      },
+      "compact": {
+        "files": 10,
+        "bytes": 1228912094
+      },
+      "reason": {
+        "unchanged_file": "reason.parquet",
+        "file_sha256": "23d80556806123ed9c6527b955652ea4877e2b30c5e1b1c8faf1a214641c3246",
+        "rows": 45
+      },
+      "baseline_generation_seconds": 26.599587804172188,
+      "compaction_read_decode_write_seconds": 27.081140272086486,
+      "rewrite_inputs_bytes": 1229039724,
+      "rewrite_outputs_bytes": 1228912094,
+      "all_row_content_verification_seconds": 24.26646892610006,
+      "rewriter": "PyArrow 20.0.0"
+    }
+  },
+  "run_events": [
+    {
+      "kind": "config",
+      "engine": "DuckDB 1.4.4",
+      "transport": "local filesystem",
+      "threads": 4,
+      "sql_sha256": "b7047a9585ddd4d8597ebf0cb5ac2b94bc4de929e8413a354927444c1ee3eee9",
+      "process_and_os_page_caches": "retained",
+      "pairs": 5,
+      "wire_counts_available": false
+    },
+    {
+      "kind": "oracle",
+      "scale": 1,
+      "rational_values": [
+        "42784739599/53742600",
+        "123957539683/53611500",
+        "205151456001/53675500",
+        "286981299589/53752200",
+        "92177305228/13451525"
+      ]
+    },
+    {
+      "kind": "plan_summary",
+      "scale": 1,
+      "layout": "compact",
+      "parquet_scans": [
+        {
+          "function": "READ_PARQUET",
+          "projections": "",
+          "filters": "r_reason_sk=1",
+          "estimated_cardinality": "7"
+        },
+        {
+          "function": "READ_PARQUET",
+          "projections": [
+            "ss_quantity",
+            "ss_ext_list_price",
+            "ss_net_profit"
+          ],
+          "filters": null,
+          "estimated_cardinality": "5547816"
+        }
+      ]
+    },
+    {
+      "kind": "warmup",
+      "scale": 1,
+      "pair": 0,
+      "arm": "compact",
+      "elapsed_seconds": 0.06778738903813064,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.24298540500000004,
+        "total_bytes_read": 24480,
+        "system_peak_buffer_memory": 13377536
+      }
+    },
+    {
+      "kind": "plan_summary",
+      "scale": 1,
+      "layout": "uncompact",
+      "parquet_scans": [
+        {
+          "function": "READ_PARQUET",
+          "projections": "",
+          "filters": "r_reason_sk=1",
+          "estimated_cardinality": "7"
+        },
+        {
+          "function": "READ_PARQUET",
+          "projections": [
+            "ss_quantity",
+            "ss_ext_list_price",
+            "ss_net_profit"
+          ],
+          "filters": null,
+          "estimated_cardinality": "3670016"
+        }
+      ]
+    },
+    {
+      "kind": "warmup",
+      "scale": 1,
+      "pair": 0,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.06493032886646688,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.23468178599999998,
+        "total_bytes_read": 65434,
+        "system_peak_buffer_memory": 13410304
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 1,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.0656694951467216,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.236370789,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 14102528
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 1,
+      "arm": "compact",
+      "elapsed_seconds": 0.06370747904293239,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.22904080000000002,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 14102528
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 2,
+      "arm": "compact",
+      "elapsed_seconds": 0.06395259615965188,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.23418915000000004,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 14102528
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 2,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.06732448586262763,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.24000424899999992,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 14102528
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 3,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.06196261988952756,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.229931411,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 15122432
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 3,
+      "arm": "compact",
+      "elapsed_seconds": 0.06186486082151532,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.229689244,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 15130624
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 4,
+      "arm": "compact",
+      "elapsed_seconds": 0.0635690928902477,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.22935965000000003,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 15130624
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 4,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.06412626709789038,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.23073815499999997,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 15130624
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 5,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.0647533810697496,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.23153002400000006,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 15130624
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 1,
+      "pair": 5,
+      "arm": "compact",
+      "elapsed_seconds": 0.06477947905659676,
+      "row_count": 1,
+      "float_hex_digest": "6dfd734f26f6b5c7e1fcb58ef3e50c46be21bab82fc6954f4e004bf946eedc72",
+      "rows": [
+        [
+          796.1047585900199,
+          2312.1445899293994,
+          3822.0688396195656,
+          5338.968443877646,
+          6852.554281243205
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 0.23104678400000006,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 15130624
+      }
+    },
+    {
+      "kind": "oracle",
+      "scale": 10,
+      "rational_values": [
+        "426856240169/536840800",
+        "619982379953/268389950",
+        "513834177433/134327900",
+        "239254072999/44799325",
+        "245468335271/35799360"
+      ]
+    },
+    {
+      "kind": "plan_summary",
+      "scale": 10,
+      "layout": "compact",
+      "parquet_scans": [
+        {
+          "function": "READ_PARQUET",
+          "projections": "",
+          "filters": "r_reason_sk=1",
+          "estimated_cardinality": "9"
+        },
+        {
+          "function": "READ_PARQUET",
+          "projections": [
+            "ss_quantity",
+            "ss_ext_list_price",
+            "ss_net_profit"
+          ],
+          "filters": null,
+          "estimated_cardinality": "31457280"
+        }
+      ]
+    },
+    {
+      "kind": "warmup",
+      "scale": 10,
+      "pair": 0,
+      "arm": "compact",
+      "elapsed_seconds": 0.6328957360237837,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.485291908000002,
+        "total_bytes_read": 462014,
+        "system_peak_buffer_memory": 19124224
+      }
+    },
+    {
+      "kind": "plan_summary",
+      "scale": 10,
+      "layout": "uncompact",
+      "parquet_scans": [
+        {
+          "function": "READ_PARQUET",
+          "projections": "",
+          "filters": "r_reason_sk=1",
+          "estimated_cardinality": "9"
+        },
+        {
+          "function": "READ_PARQUET",
+          "projections": [
+            "ss_quantity",
+            "ss_ext_list_price",
+            "ss_net_profit"
+          ],
+          "filters": null,
+          "estimated_cardinality": "29360128"
+        }
+      ]
+    },
+    {
+      "kind": "warmup",
+      "scale": 10,
+      "pair": 0,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.6155252829194069,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.3945524739999993,
+        "total_bytes_read": 616732,
+        "system_peak_buffer_memory": 22458368
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 1,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.5963456470053643,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.3402981069999984,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 23025664
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 1,
+      "arm": "compact",
+      "elapsed_seconds": 0.6076098091434687,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.3799796950000003,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24100864
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 2,
+      "arm": "compact",
+      "elapsed_seconds": 0.6065840059891343,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.370030393999999,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24100864
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 2,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.5985621439758688,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.3415714139999975,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24100864
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 3,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.6037899449001998,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.3610685329999987,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24100864
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 3,
+      "arm": "compact",
+      "elapsed_seconds": 0.6380710639059544,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.5004993669999993,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24100864
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 4,
+      "arm": "compact",
+      "elapsed_seconds": 0.6217874740250409,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.441174268000002,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24113152
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 4,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.6463122819550335,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.5455322219999994,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24113152
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 5,
+      "arm": "uncompact",
+      "elapsed_seconds": 0.5991205689497292,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.3500189840000023,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24113152
+      }
+    },
+    {
+      "kind": "sample",
+      "scale": 10,
+      "pair": 5,
+      "arm": "compact",
+      "elapsed_seconds": 0.6299985139630735,
+      "row_count": 1,
+      "float_hex_digest": "9703e4f797a58a8ea6ad1d184f8fac8ba9515efb8e678f4412be8c451643bac7",
+      "rows": [
+        [
+          795.126302190519,
+          2310.005944533318,
+          3825.2230358175775,
+          5340.573167095709,
+          6856.779989111537
+        ]
+      ],
+      "verified_against_rational_oracle": true,
+      "profile": {
+        "cpu_time": 2.4662991649999992,
+        "total_bytes_read": 0,
+        "system_peak_buffer_memory": 24113152
+      }
+    }
+  ]
+}

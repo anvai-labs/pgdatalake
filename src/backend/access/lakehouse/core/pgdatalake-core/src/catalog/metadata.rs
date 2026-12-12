@@ -22,28 +22,39 @@ pub enum FormatVersion {
     V3,
 }
 
+impl FormatVersion {
+    pub(crate) fn from_number(version: u32) -> Option<Self> {
+        match version {
+            2 => Some(Self::V2),
+            3 => Some(Self::V3),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn number(self) -> u16 {
+        match self {
+            Self::V2 => 2,
+            Self::V3 => 3,
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for FormatVersion {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let v = u32::deserialize(deserializer)?;
-        match v {
-            2 => Ok(FormatVersion::V2),
-            3 => Ok(FormatVersion::V3),
-            other => Err(serde::de::Error::custom(format!(
-                "unsupported table format-version {other} (this reader targets v3, reads v2; v1 is out of scope)"
-            ))),
-        }
+        Self::from_number(v).ok_or_else(|| {
+            serde::de::Error::custom(format!("unsupported table format-version {v}"))
+        })
     }
 }
 
 impl serde::Serialize for FormatVersion {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u16(match self {
-            FormatVersion::V2 => 2,
-            FormatVersion::V3 => 3,
-        })
+        serializer.serialize_u16(self.number())
     }
 }
 
@@ -248,6 +259,9 @@ pub struct Field {
     pub r#type: IcebergType,
     #[serde(default)]
     pub doc: Option<String>,
+    /// Value supplied by the Iceberg reader when older files lack this ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_default: Option<serde_json::Value>,
 }
 
 /// A schema (ordered field list with an id).
@@ -256,7 +270,6 @@ pub struct Field {
 pub struct Schema {
     #[serde(rename = "type")]
     pub struct_type: IcebergTypeMarker,
-    #[serde(default)]
     pub schema_id: i64,
     pub fields: Vec<Field>,
 }
@@ -288,7 +301,6 @@ pub struct PartitionField {
 #[serde(rename_all = "kebab-case")]
 pub struct PartitionSpec {
     pub spec_id: i32,
-    #[serde(default)]
     pub fields: Vec<PartitionField>,
 }
 

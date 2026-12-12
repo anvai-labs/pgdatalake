@@ -1,0 +1,490 @@
+"""Dynamic planner statistics for lakehouse foreign tables (spec 19 §6.5).
+
+Under `lakehouse.stats_source = recorded` the planner knows only what
+ANALYZE wrote: a table it never analyzed is the 1,000-row default. Under
+`dynamic` the snapshot's manifest metrics are the statistics, read while
+planning: the row count, the null fraction, the bounds, and the distinct
+count of a dense integer or date column. What they cannot supply falls
+back to recorded statistics.
+
+A twenty-file table of one day per file pins the estimates; two joined
+tables pin the semi, anti and inner join; a widened table pins the
+promotion of a 4-byte bound; an all-NaN file pins the decline on partial
+coverage; a file added after ANALYZE pins that the metadata never drifts.
+The request ledger, a dead origin, a planning error and a role with one
+column pin the provider's conduct.
+"""
+
+import importlib
+import json
+import os
+import re
+from threading import Event
+from uuid import uuid4
+
+from publication_fixture import sql
+
+trino = importlib.import_module("bound-publication-restart").trino
+provider = importlib.import_module("scoped-read-check")
+visible = importlib.import_module("fdw-analyze-visible-check")
+
+CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
+S3 = os.getenv("LH_S3", "http://localhost:9000")
+S3_AK = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
+S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
+
+FILES = 20
+ROWS_PER_FILE = 5000
+ROWS = FILES * ROWS_PER_FILE
+DYNAMIC = "SET lakehouse.stats_source = 'dynamic'; "
+RECORDED = "SET lakehouse.stats_source = 'recorded'; "
+
+# One day per file; every column has a known shape.
+WIDE_COLUMNS = ("k bigint, d date, n integer, amt decimal(10,2), ratio double, "
+                "label varchar, flag boolean, ts timestamp, fixed integer, "
+                "seven bigint")
+WIDE_ROWS = ("SELECT {off} + x, DATE_ADD('day', {part}, DATE '2023-01-01'), "
+             "x % 100, IF(x % 10 = 0, NULL, CAST(x % 5000 AS decimal(10,2))), "
+             "x / 5000.0, CAST(x % 4 AS varchar), (x % 2) = 0, "
+             "TIMESTAMP '2023-01-01 00:00:00' + x * INTERVAL '1' SECOND, 7, "
+             "({off} + x) * 7 "
+             "FROM UNNEST(sequence(1, 5000)) u(x)")
+
+
+def plan(db, prefix, query):
+    """The plan of one statement, run after `prefix` in the same session.
+
+    Keep planning serial so per-node `rows=` pins observe full table/join
+    estimates rather than per-worker shares under Parallel Hash Join."""
+    return sql(db, "SET max_parallel_workers_per_gather = 0; " + prefix + "EXPLAIN " + query)
+
+
+def scan_rows(db, prefix, query):
+    """The rows= of the first Foreign Scan in the plan."""
+    text = plan(db, prefix, query)
+    match = re.search(r"Foreign Scan on \w+ [^\n]*rows=(\d+)", text)
+    assert match, text
+    return int(match.group(1))
+
+
+def join_node(db, prefix, query, kind):
+    """(node title, rows) of the join of `kind` in the plan."""
+    text = plan(db, prefix, query)
+    match = re.search(r"->\s+((?:\w+ )*%s Join)[^\n]*rows=(\d+)" % kind, text)
+    assert match, (kind, text)
+    return match.group(1), int(match.group(2))
+
+
+def view(db, table):
+    rows = sql(db, f"SELECT attname, type_code, record_count, null_count, value_count, "
+                   f"files, files_with_counts, files_with_null_counts, files_with_bounds, "
+                   f"coalesce(lower_bound, ''), coalesce(upper_bound, '') "
+                   f"FROM lakehouse.column_stats_view('{table}') ORDER BY attname")
+    out = {}
+    for line in rows.splitlines():
+        name, *rest = line.split("|")
+        out[name] = dict(zip(("type_code", "record_count", "null_count", "value_count", "files",
+                              "files_with_counts", "files_with_null_counts", "files_with_bounds",
+                              "lower", "upper"), rest))
+    return out
+
+
+def within(value, expected, tolerance, label):
+    assert expected * (1 - tolerance) <= value <= expected * (1 + tolerance), (label, value, expected)
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("the dynamic statistics fixture requires Python assertions")
+    ns = "dyn_" + uuid4().hex[:12]
+    name = "dyn_" + uuid4().hex[:8]
+    role = "dynr_" + uuid4().hex[:8]
+    wide = f"iceberg.{ns}.wide"
+    fact = f"iceberg.{ns}.fact"
+    dim = f"iceberg.{ns}.dim"
+    widen = f"iceberg.{ns}.widen"
+    nan = f"iceberg.{ns}.nan"
+    kinds = f"iceberg.{ns}.kinds"
+    skew = f"iceberg.{ns}.skew"
+
+    trino(f"CREATE SCHEMA iceberg.{ns}")
+    try:
+        trino(f"CREATE TABLE {wide} ({WIDE_COLUMNS}) WITH (format_version = 2)")
+        for part in range(FILES):
+            trino(f"INSERT INTO {wide} " + WIDE_ROWS.format(part=part, off=part * ROWS_PER_FILE))
+        trino(f"CREATE TABLE {dim} (item_sk bigint, label varchar) WITH (format_version = 2)")
+        trino(f"INSERT INTO {dim} SELECT x, CAST(x % 3 AS varchar) FROM UNNEST(sequence(1, 1000)) u(x)")
+        trino(f"CREATE TABLE {fact} (k bigint, item_sk bigint, qty integer) WITH (format_version = 2)")
+        for part in range(10):
+            trino(f"INSERT INTO {fact} SELECT {part} * 10000 + x, x % 1000 + 1, x % 20 "
+                  f"FROM UNNEST(sequence(1, 10000)) u(x)")
+        # An integer column widened to bigint: the first file's bounds stay 4 bytes.
+        trino(f"CREATE TABLE {widen} (v integer, tag varchar) WITH (format_version = 2)")
+        trino(f"INSERT INTO {widen} SELECT x, 'first' FROM UNNEST(sequence(1, 1000)) u(x)")
+        trino(f"ALTER TABLE {widen} ALTER COLUMN v SET DATA TYPE bigint")
+        trino(f"INSERT INTO {widen} SELECT x + 1000, 'second' FROM UNNEST(sequence(1, 1000)) u(x)")
+        # A double column whose second file has no finite bounds at all.
+        trino(f"CREATE TABLE {nan} (id bigint, ratio double) WITH (format_version = 2)")
+        trino(f"INSERT INTO {nan} SELECT x, x / 10.0 FROM UNNEST(sequence(1, 1000)) u(x)")
+        trino(f"INSERT INTO {nan} SELECT x + 1000, nan() "
+              f"FROM UNNEST(sequence(1, 1000)) u(x)")
+        # The types the wide table leaves out: a 2-byte integer, a time, a
+        # timestamp with time zone, and a decimal that runs negative.
+        trino(f"CREATE TABLE {kinds} (s smallint, t time(6), "
+              "ts timestamp(6) with time zone, d decimal(10,2)) WITH (format_version = 2)")
+        trino(f"INSERT INTO {kinds} SELECT CAST(x % 100 AS smallint), "
+              "TIME '00:00:00' + x * INTERVAL '1' SECOND, "
+              "TIMESTAMP '2023-01-01 00:00:00 UTC' + x * INTERVAL '1' SECOND, "
+              f"CAST(x - 500 AS decimal(10,2)) FROM UNNEST(sequence(1, 1000)) u(x)")
+        # A skewed column: four values hold 80% of the rows, the rest spread
+        # over 10..1009 — the shape only recorded statistics know.
+        trino(f"CREATE TABLE {skew} (id bigint, v integer) WITH (format_version = 2)")
+        trino(f"INSERT INTO {skew} SELECT x, CASE WHEN x % 5 = 0 THEN 10 + (x % 1000) "
+              f"ELSE 1 + (x % 4) END FROM UNNEST(sequence(1, 10000)) u(x)")
+        sql("postgres", f"CREATE ROLE {role} LOGIN")
+        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE); "
+                        f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            catalog_requests, object_requests = [], []
+            offline = Event()
+            catalog = CATALOG
+            with (visible.monitor(catalog, catalog_requests, offline) as catalog_proxy,
+                  visible.monitor(S3, object_requests, offline) as storage_proxy):
+                storage = storage_proxy
+                catalog_path = re.sub(r"^http://[^/]+", "", catalog).rstrip("/")
+                sql(name, f"""
+                    CREATE EXTENSION lakehouse;
+                    CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
+                    CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
+                        (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
+                        (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                    CREATE FOREIGN TABLE wide (k bigint, d date, n integer, amt numeric(10,2),
+                        ratio double precision, label varchar, flag boolean, ts timestamp,
+                        fixed integer, seven bigint) SERVER s OPTIONS (table '{ns}.wide');
+                    CREATE FOREIGN TABLE kinds (s smallint, t time, ts timestamptz,
+                        d numeric(10,2)) SERVER s OPTIONS (table '{ns}.kinds');
+                    CREATE FOREIGN TABLE skew (id bigint, v integer)
+                        SERVER s OPTIONS (table '{ns}.skew');
+                    CREATE FOREIGN TABLE dim (item_sk bigint, label varchar)
+                        SERVER s OPTIONS (table '{ns}.dim');
+                    CREATE FOREIGN TABLE fact (k bigint, item_sk bigint, qty integer)
+                        SERVER s OPTIONS (table '{ns}.fact');
+                    CREATE FOREIGN TABLE widen (v bigint, tag varchar)
+                        SERVER s OPTIONS (table '{ns}.widen');
+                    CREATE FOREIGN TABLE nan (id bigint, ratio double precision)
+                        SERVER s OPTIONS (table '{ns}.nan');
+                    CREATE SERVER p FOREIGN DATA WRAPPER lh OPTIONS
+                        (endpoint '{catalog_proxy}{catalog_path}', warehouse 'smoke',
+                         s3_endpoint '{storage}');
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER p OPTIONS
+                        (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                    CREATE FOREIGN TABLE pwide (k bigint, d date, n integer)
+                        SERVER p OPTIONS (table '{ns}.wide');
+                    CREATE FOREIGN TABLE pdim (item_sk bigint, label varchar)
+                        SERVER p OPTIONS (table '{ns}.dim');
+                    CREATE SERVER dead FOREIGN DATA WRAPPER lh OPTIONS
+                        (endpoint 'http://localhost:1/catalog', warehouse 'smoke',
+                         s3_endpoint '{S3}');
+                    CREATE USER MAPPING FOR CURRENT_USER SERVER dead OPTIONS
+                        (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                    CREATE FOREIGN TABLE dead_wide (k bigint, d date)
+                        SERVER dead OPTIONS (table '{ns}.wide');
+                    CREATE USER MAPPING FOR {role} SERVER s OPTIONS
+                        (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                    GRANT USAGE ON SCHEMA public TO {role};
+                    GRANT USAGE ON SCHEMA lakehouse TO {role};
+                    GRANT USAGE ON FOREIGN SERVER s TO {role};
+                    GRANT SELECT (k, d, n) ON wide TO {role};
+                """)
+                receipt = {"case": "fdw-dynamic-stats"}
+
+                # Recorded, never analyzed: core's 1,000-row default, no selectivity.
+                day = "SELECT k FROM wide WHERE d = DATE '2023-01-05'"
+                assert scan_rows(name, RECORDED, day) == 1000
+                assert scan_rows(name, RECORDED, "SELECT k FROM wide") == 1000
+
+                # Dynamic, never analyzed: the snapshot's own numbers.
+                within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS, 0.02, "rows")
+                within(scan_rows(name, DYNAMIC, day), ROWS / FILES, 0.02, "day equality")
+                within(scan_rows(name, DYNAMIC,
+                                 "SELECT k FROM wide WHERE d <= DATE '2023-01-10'"),
+                       ROWS / 2, 0.20, "date range")
+                within(scan_rows(name, DYNAMIC, "SELECT k FROM wide WHERE amt IS NULL"),
+                       ROWS / 10, 0.02, "null fraction")
+                within(scan_rows(name, DYNAMIC,
+                                 "SELECT k FROM wide WHERE fixed = 7"), ROWS, 0.02, "single value")
+                assert scan_rows(name, DYNAMIC, "SELECT k FROM wide WHERE fixed = 8") <= 1
+                within(scan_rows(name, DYNAMIC, "SELECT k FROM wide WHERE n = 5"),
+                       ROWS / 100, 0.02, "dense integer equality")
+                assert scan_rows(name, DYNAMIC, "SELECT k FROM wide WHERE k = 12345") <= 2
+                within(scan_rows(name, DYNAMIC,
+                                 "SELECT k FROM wide WHERE amt BETWEEN 100 AND 200"),
+                       1800, 0.60, "decimal range")
+                within(scan_rows(name, DYNAMIC,
+                                 "SELECT k FROM wide WHERE ts < TIMESTAMP '2023-01-01 00:30:00'"),
+                       1799 * FILES, 0.10, "timestamp range")
+                # Nothing recorded and nothing in the metrics: core's default.
+                for label, query in (("text equality", "SELECT k FROM wide WHERE label = '1'"),
+                                     ("boolean equality", "SELECT k FROM wide WHERE flag")):
+                    within(scan_rows(name, DYNAMIC, query), 500, 0.02, label)
+                receipt["dynamic_day_rows"] = scan_rows(name, DYNAMIC, day)
+                receipt["dynamic_null_rows"] = scan_rows(
+                    name, DYNAMIC, "SELECT k FROM wide WHERE amt IS NULL")
+
+                # Joins on a dense key: all of the fact rows match, none are left out.
+                semi = "SELECT count(*) FROM fact f WHERE EXISTS "
+                anti = "SELECT count(*) FROM fact f WHERE NOT EXISTS "
+                inner = "SELECT count(*) FROM fact f JOIN dim ON dim.item_sk = f.item_sk"
+                exists = "(SELECT 1 FROM dim WHERE dim.item_sk = f.item_sk)"
+                # Recorded: the default estimates cost the join at a few hundred
+                # rows (a unique-ified inner, no semi-join node).
+                recorded_join = join_node(name, RECORDED, semi + exists, "Hash")
+                dynamic_semi = join_node(name, DYNAMIC, semi + exists, "Semi")
+                dynamic_anti = join_node(name, DYNAMIC, anti + exists, "Anti")
+                dynamic_inner = join_node(name, DYNAMIC, inner, "Hash")
+                assert 0 < recorded_join[1] <= 1000, recorded_join
+                assert "Hash" in dynamic_semi[0] and dynamic_semi[1] == 100000, dynamic_semi
+                assert "Hash" in dynamic_anti[0] and dynamic_anti[1] <= 1, dynamic_anti
+                assert dynamic_inner[1] == 100000, dynamic_inner
+                results = [sql(name, prefix + q) for q in (semi + exists, anti + exists, inner)
+                           for prefix in (DYNAMIC,)]
+                assert results == ["100000", "0", "100000"], results
+                # A sparse key: its range is seven times its number of values,
+                # so the distinct count is capped at the values, and a
+                # self-join estimates every row matching once.
+                sparse = join_node(name, DYNAMIC, "SELECT count(*) FROM wide a "
+                                   "JOIN wide b ON a.seven = b.seven", "Hash")
+                within(sparse[1], ROWS, 0.02, "sparse key distinct count capped at the values")
+                receipt["sparse_self_join"] = list(sparse)
+                receipt["recorded_semi_join"] = list(recorded_join)
+                receipt["dynamic_joins"] = [list(dynamic_semi), list(dynamic_anti),
+                                            list(dynamic_inner)]
+
+                # What the provider sees, per attribute.
+                stats = view(name, "wide")
+                assert set(stats) == {"k", "d", "n", "amt", "ratio", "label", "flag", "ts",
+                                      "fixed", "seven"}
+                assert (stats["k"]["type_code"], stats["k"]["lower"], stats["k"]["upper"]) == \
+                    ("2", "1", str(ROWS))
+                assert (stats["d"]["type_code"], stats["d"]["lower"], stats["d"]["upper"]) == \
+                    ("5", "2023-01-01", "2023-01-20")
+                assert (stats["n"]["type_code"], stats["n"]["lower"], stats["n"]["upper"]) == \
+                    ("1", "0", "99")
+                assert (stats["amt"]["type_code"], stats["amt"]["lower"], stats["amt"]["upper"],
+                        stats["amt"]["null_count"]) == ("11", "1.00", "4999.00", "10000")
+                assert (stats["ratio"]["lower"], stats["ratio"]["upper"]) == ("0.0002", "1")
+                assert (stats["ts"]["lower"], stats["ts"]["upper"]) == \
+                    ("2023-01-01 00:00:01", "2023-01-01 01:23:20")
+                assert (stats["fixed"]["lower"], stats["fixed"]["upper"]) == ("7", "7")
+                assert (stats["seven"]["type_code"], stats["seven"]["lower"],
+                        stats["seven"]["upper"]) == ("2", "7", str(7 * ROWS))
+                # String and boolean bounds are not decoded.
+                assert stats["label"]["files_with_bounds"] == "0" and stats["label"]["lower"] == ""
+                assert stats["flag"]["type_code"] == "12" and stats["flag"]["lower"] == ""
+                for column in stats.values():
+                    assert (column["files"], column["files_with_counts"],
+                            column["files_with_null_counts"], column["record_count"]) == \
+                        (str(FILES), str(FILES), str(FILES), str(ROWS)), column
+                # The role may enter the schema; EXECUTE on the view is what it lacks.
+                sql(name, f"SET ROLE {role}; SELECT * FROM lakehouse.column_stats_view('wide')",
+                    error="42501")
+                sql(name, "RESET ROLE")
+                receipt["wide_bounds"] = {key: (value["lower"], value["upper"])
+                                          for key, value in stats.items()}
+
+                # A 4-byte bound written before the column was widened.
+                widened = view(name, "widen")["v"]
+                assert (widened["lower"], widened["upper"], widened["files_with_bounds"]) == \
+                    ("1", "2000", "2"), widened
+                assert scan_rows(name, DYNAMIC, "SELECT tag FROM widen WHERE v = 1") <= 2
+                within(scan_rows(name, DYNAMIC, "SELECT tag FROM widen WHERE v BETWEEN 1 AND 200"),
+                       200, 0.02, "widened range")
+
+                # Partial coverage: the bounds of a column are exact only when
+                # every file reports both; with one all-NaN file they decline.
+                partial = view(name, "nan")["ratio"]
+                assert partial["files"] == "2" and partial["files_with_bounds"] != "2", partial
+                assert partial["lower"] == "" and partial["upper"] == "", partial
+                within(scan_rows(name, DYNAMIC, "SELECT id FROM nan WHERE ratio = 0.5"),
+                       10, 0.02, "declined bounds fall back to the default")
+
+                # smallint, time, timestamptz and a decimal running negative: the
+                # bounds decode through each type's own output function, and the
+                # time zone's spelling of a timestamptz is left to the session.
+                kstats = view(name, "kinds")
+                assert (kstats["s"]["type_code"] in ("1", "2"), kstats["s"]["lower"],
+                        kstats["s"]["upper"]) == (True, "0", "99"), kstats["s"]
+                assert (kstats["t"]["type_code"], kstats["t"]["lower"], kstats["t"]["upper"]) == \
+                    ("6", "00:00:01", "00:16:40"), kstats["t"]
+                assert kstats["ts"]["type_code"] == "8" and kstats["ts"]["lower"] and \
+                    kstats["ts"]["upper"], kstats["ts"]
+                assert (kstats["d"]["type_code"], kstats["d"]["lower"], kstats["d"]["upper"]) == \
+                    ("11", "-499.00", "500.00"), kstats["d"]
+                within(scan_rows(name, DYNAMIC, "SELECT t FROM kinds WHERE s = 5"),
+                       10, 0.05, "smallint equality")
+                within(scan_rows(name, DYNAMIC,
+                                 "SELECT t FROM kinds WHERE t < TIME '00:08:20'"),
+                       499, 0.10, "time range")
+                within(scan_rows(name, DYNAMIC, "SELECT t FROM kinds WHERE d < 0"),
+                       499, 0.10, "negative decimal range")
+                receipt["kinds_bounds"] = {key: (value["lower"], value["upper"])
+                                           for key, value in kstats.items()}
+
+                # The request ledger: recorded makes none while planning, dynamic
+                # fetches a table once per plan however often it is referenced.
+                catalog_requests.clear()
+                object_requests.clear()
+                plan(name, RECORDED, "SELECT p.k FROM pwide p JOIN pdim ON pdim.item_sk = p.n")
+                recorded_requests = len(catalog_requests)
+                catalog_requests.clear()
+                object_requests.clear()
+                plan(name, DYNAMIC, "SELECT p.k FROM pwide p JOIN pdim ON pdim.item_sk = p.n")
+                two_tables = (len(catalog_requests), len(object_requests))
+                catalog_requests.clear()
+                object_requests.clear()
+                plan(name, DYNAMIC, "SELECT p.k FROM pwide p JOIN pwide q ON q.k = p.k + 1")
+                one_table_twice = (len(catalog_requests), len(object_requests))
+                catalog_requests.clear()
+                object_requests.clear()
+                plan(name, DYNAMIC, "SELECT k FROM pwide")
+                one_table = (len(catalog_requests), len(object_requests))
+                assert recorded_requests == 0, recorded_requests
+                # One fetch is two catalog requests (configuration, load-table)
+                # and one metadata, one manifest list and twenty manifests.
+                assert one_table == (2, 22), one_table
+                assert one_table_twice == one_table, (one_table, one_table_twice)
+                assert two_tables == (4, 25), two_tables
+                receipt["plan_requests"] = {"recorded_two_tables": recorded_requests,
+                                            "dynamic_one_table": one_table,
+                                            "dynamic_one_table_twice": one_table_twice,
+                                            "dynamic_two_tables": two_tables}
+
+                # A dead origin fails open: the plan is the recorded one's.
+                assert scan_rows(name, DYNAMIC,
+                                 "SELECT k FROM dead_wide WHERE d = DATE '2023-01-05'") == 1000
+                assert scan_rows(name, DYNAMIC, "SELECT k FROM dead_wide") == 1000
+
+                # A planning error inside the cycle leaves the memo behind nowhere.
+                with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
+                    run(DYNAMIC + "EXPLAIN SELECT k FROM wide WHERE 1/0 = k", "22012")
+                    left = run("SELECT count(*) FROM pg_backend_memory_contexts "
+                               "WHERE name = 'lakehouse dynamic statistics' OR "
+                               "name = 'lakehouse statistics options'")
+                    assert left == ["0"], left
+                    # ... and the next statement of the same session is served again.
+                    rows = run(DYNAMIC + "EXPLAIN SELECT k FROM wide WHERE d = DATE '2023-01-05'")
+                    assert re.search(r"rows=5000\b", "\n".join(rows)), rows
+
+                # Statistics only for what the role may read: one column granted.
+                granted = sql(name, f"SET ROLE {role}; " + DYNAMIC +
+                              "EXPLAIN SELECT k FROM wide WHERE k = 12345")
+                assert re.search(r"rows=1 width", granted), granted
+                sql(name, f"SET ROLE {role}; EXPLAIN SELECT amt FROM wide", error="42501")
+                sql(name, "RESET ROLE")
+
+                # Recorded statistics stand in for what the metrics cannot supply.
+                sql(name, "ANALYZE wide")
+                label_rows = scan_rows(name, DYNAMIC, "SELECT k FROM wide WHERE label = '1'")
+                within(label_rows, ROWS / 4, 0.10, "recorded most common values under dynamic")
+                within(scan_rows(name, DYNAMIC, "SELECT k FROM wide WHERE amt IS NULL"),
+                       ROWS / 10, 0.02, "exact null fraction with recorded statistics")
+                receipt["dynamic_with_recorded_label_rows"] = label_rows
+
+                # Beside recorded most common values the recorded histogram
+                # stands: a range over the non-common values keeps its shape.
+                # (A histogram synthesized over the whole range beside the
+                # common values estimated this range at half the truth.)
+                sql(name, "ANALYZE skew")
+                within(scan_rows(name, DYNAMIC, "SELECT id FROM skew WHERE v >= 500"),
+                       1020, 0.25, "recorded histogram beside recorded most common values")
+                within(scan_rows(name, DYNAMIC, "SELECT id FROM skew WHERE v = 2"),
+                       2000, 0.05, "recorded most common value under dynamic")
+                receipt["skew_range_rows"] = {
+                    "recorded": scan_rows(name, RECORDED, "SELECT id FROM skew WHERE v >= 500"),
+                    "dynamic": scan_rows(name, DYNAMIC, "SELECT id FROM skew WHERE v >= 500")}
+
+                # The backend's memo (module 06d). A plan's first look at a table
+                # reads metadata and the manifests; while the catalog answers the
+                # same pointer, the next plan costs the two catalog requests and
+                # reads nothing. One backend throughout: the memo is the backend's.
+                with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
+                    run(DYNAMIC)
+
+                    def ledger(plan_sql, expected, note):
+                        before = (len(catalog_requests), len(object_requests))
+                        run(plan_sql)
+                        got = (len(catalog_requests) - before[0],
+                               len(object_requests) - before[1])
+                        assert got == expected, (
+                            f"{note}: {got[0]} catalog and {got[1]} object "
+                            f"requests, expected {expected[0]} and {expected[1]}")
+
+                    one_table = "EXPLAIN SELECT p.k FROM pwide p"
+                    two_tables = one_table + " JOIN pdim ON pdim.item_sk = p.n"
+                    ledger(one_table, (2, 22), "a plan's first look reads the table")
+                    ledger(one_table, (2, 0), "the memo serves an unchanged pointer")
+                    ledger(two_tables, (4, 3), "two tables, one new to this backend")
+                    ledger(two_tables, (4, 0), "two tables served")
+                    receipt["memo_requests"] = {"first": [2, 22], "hit": [2, 0]}
+
+                    # The snapshot the table is at now, twenty files in.
+                    pinned = trino(f'SELECT snapshot_id FROM iceberg.{ns}."wide$history" '
+                                   'ORDER BY made_current_at DESC LIMIT 1').strip()
+
+                    # A commit moves the pointer: read again, then served.
+                    trino(f"INSERT INTO {wide} " + WIDE_ROWS.format(part=FILES, off=FILES * ROWS_PER_FILE))
+                    ledger(one_table, (2, 23), "a commit moves the pointer")
+                    ledger(one_table, (2, 0), "the memo serves the new pointer")
+                    receipt["memo_requests"].update(after_commit=[2, 23], hit_again=[2, 0])
+
+                    # A memo that keeps nothing: every plan reads.
+                    run("SET lakehouse.stats_memo_tables = 0")
+                    ledger(one_table, (2, 23), "a memo of zero tables keeps nothing")
+                    ledger(one_table, (2, 23), "and reads on every plan")
+                    run("SET lakehouse.stats_memo_tables = 64")
+
+                    # A pinned snapshot is its own entry: the table's snapshot_id
+                    # option selects that snapshot's statistics, the twenty files
+                    # it had, whatever the table is at now.
+                    run(f"CREATE FOREIGN TABLE pwide_at (k bigint, d date, n integer) "
+                        f"SERVER p OPTIONS (table '{ns}.wide', snapshot_id '{pinned}')")
+                    ledger("EXPLAIN SELECT k FROM pwide_at", (2, 22),
+                           "a pinned snapshot's first look reads its inventory")
+                    ledger("EXPLAIN SELECT k FROM pwide_at", (2, 0),
+                           "the memo serves the pinned snapshot too")
+                    text = "\n".join(run("EXPLAIN SELECT k FROM pwide_at"))
+                    match = re.search(r"Foreign Scan on \w+ [^\n]*rows=(\d+)", text)
+                    assert match, text
+                    assert int(match.group(1)) == ROWS, ("a pinned snapshot's rows", match.group(1), ROWS)
+                    receipt["memo_requests"].update(pinned=[2, 22], pinned_hit=[2, 0])
+                    receipt["pinned_rows"] = int(match.group(1))
+
+                    # The setting follows its transaction like any other: a SET
+                    # LOCAL that is rolled back has emptied the memo for a moment
+                    # and leaves the capacity as the session had it.
+                    run("BEGIN; SET LOCAL lakehouse.stats_memo_tables = 0; ROLLBACK")
+                    ledger(one_table, (2, 23), "a rolled-back SET leaves the memo empty")
+                    ledger(one_table, (2, 0), "and its capacity restored")
+                    receipt["memo_requests"].update(rollback=[2, 23], rollback_hit=[2, 0])
+
+                # The metadata moved with that commit; the recording did not.
+                assert scan_rows(name, RECORDED, "SELECT k FROM wide") == ROWS
+                within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS + ROWS_PER_FILE, 0.001,
+                       "rows after a commit")
+                receipt["rows_after_commit"] = {
+                    "recorded": scan_rows(name, RECORDED, "SELECT k FROM wide"),
+                    "dynamic": scan_rows(name, DYNAMIC, "SELECT k FROM wide")}
+
+            print(json.dumps(receipt), flush=True)
+        finally:
+            sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
+            sql("postgres", f"DROP ROLE {role}")
+    finally:
+        for table in (skew, kinds, widen, nan, fact, dim, wide):
+            trino(f"DROP TABLE IF EXISTS {table}")
+        trino(f"DROP SCHEMA iceberg.{ns}")
+
+
+if __name__ == "__main__":
+    main()

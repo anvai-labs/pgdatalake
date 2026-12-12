@@ -1,0 +1,377 @@
+{
+  "query": "scripts/perf/tpcds/queries99/query45.sql",
+  "dataset": "same SF1 pins as run/pins.json in explain-and-runtime.zip",
+  "scope": "one thread, signed loopback, Iceberg REST and S3, alternating arm order, cache disabled, AUTO windows, PG work_mem=64MB, join-key pruning disabled",
+  "hosts": {
+    "fork": {
+      "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-12.1.0, 64-bit",
+      "module_sha256": "a9e450c734433e4d08e93ac3640de53e29fdc10221fb1b41b28f22c8dfea654e",
+      "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+      "cap_seconds": 30,
+      "samples": [
+        {
+          "pair": 1,
+          "agg_pullup": false,
+          "elapsed_seconds": 5.373926339903846,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1,
+          "semi_joins": 0,
+          "rescan_calls": 245
+        },
+        {
+          "pair": 1,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.04771719314157963,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0,
+          "semi_joins": 1,
+          "rescan_calls": 0
+        },
+        {
+          "pair": 2,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.04845232889056206,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0,
+          "semi_joins": 1,
+          "rescan_calls": 0
+        },
+        {
+          "pair": 2,
+          "agg_pullup": false,
+          "elapsed_seconds": 5.9913046970032156,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1,
+          "semi_joins": 0,
+          "rescan_calls": 245
+        },
+        {
+          "pair": 3,
+          "agg_pullup": false,
+          "elapsed_seconds": 12.307929617119953,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1,
+          "semi_joins": 0,
+          "rescan_calls": 245
+        },
+        {
+          "pair": 3,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.18155324179679155,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0,
+          "semi_joins": 1,
+          "rescan_calls": 0
+        },
+        {
+          "pair": 4,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.1687442900147289,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0,
+          "semi_joins": 1,
+          "rescan_calls": 0
+        },
+        {
+          "pair": 4,
+          "agg_pullup": false,
+          "elapsed_seconds": 13.210764542920515,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1,
+          "semi_joins": 0,
+          "rescan_calls": 245
+        },
+        {
+          "pair": 5,
+          "agg_pullup": false,
+          "elapsed_seconds": 9.213566027814522,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1,
+          "semi_joins": 0,
+          "rescan_calls": 245
+        },
+        {
+          "pair": 5,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.04768457100726664,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0,
+          "semi_joins": 1,
+          "rescan_calls": 0
+        }
+      ]
+    },
+    "stock": {
+      "postgres": "PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 14.2.0-4ubuntu2~24.04.1) 14.2.0, 64-bit",
+      "module_sha256": "46baeca219ba35f9f201216e712649250cf5fabb23b2ffde86dc95a2e9df4e17",
+      "source_sha256": "e45cdaacda26c20d00c7a002d6b6657055aaca1ed905304e121891d496c45170",
+      "cap_seconds": 30,
+      "samples": [
+        {
+          "pair": 1,
+          "agg_pullup": false,
+          "elapsed_seconds": 4.91693232790567,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1
+        },
+        {
+          "pair": 1,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.04422203009016812,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0
+        },
+        {
+          "pair": 2,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.049567864974960685,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0
+        },
+        {
+          "pair": 2,
+          "agg_pullup": false,
+          "elapsed_seconds": 5.0349250650033355,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1
+        },
+        {
+          "pair": 3,
+          "agg_pullup": false,
+          "elapsed_seconds": 4.878138448111713,
+          "object": {
+            "head": 246,
+            "range": 3936,
+            "whole": 4,
+            "bytes": 21032541
+          },
+          "operators": {
+            "Limit": 1,
+            "Unique": 1,
+            "Sort": 1,
+            "Foreign Scan": 2,
+            "Aggregate": 1
+          },
+          "subplans": 1
+        },
+        {
+          "pair": 3,
+          "agg_pullup": true,
+          "elapsed_seconds": 0.046897401101887226,
+          "object": {
+            "head": 2,
+            "range": 32,
+            "whole": 4,
+            "bytes": 323285
+          },
+          "operators": {
+            "Limit": 1,
+            "Aggregate": 1,
+            "Result": 2,
+            "Unique": 1,
+            "Sort": 1,
+            "Hash Join": 1,
+            "Foreign Scan": 2,
+            "Hash": 1
+          },
+          "subplans": 0
+        }
+      ]
+    }
+  },
+  "sql_sha256": "6a631cd4b3355678dbfad1f5ddccd491e5af2eb5a400e9e3ab2ed80c4085e07e",
+  "result": {
+    "rows": 1,
+    "typed_multiset_sha256": "d6ed7ec06a771399c7873bf0e75e590b8d194d909168b464418ad18defb0fa9c"
+  },
+  "source_commit": "8f16f10535f"
+}

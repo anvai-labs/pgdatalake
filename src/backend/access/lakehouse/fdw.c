@@ -27,6 +27,10 @@
 #include "nodes/primnodes.h"
 #include "foreign/foreign.h"
 #include "optimizer/planmain.h"
+#include "lakehouse_fdw.h"
+#include "optimizer/tlist.h"
+#include "nodes/makefuncs.h"
+#include "utils/fmgroids.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
@@ -42,6 +46,7 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "utils/syscache.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_foreign_data_wrapper.h"
 #include "catalog/pg_foreign_server.h"
@@ -67,18 +72,7 @@
  */
 
 /* shared task-claim counter for parallel scans (slice 17) */
-typedef struct LakehouseShared
-{
-	pg_atomic_uint64 next_task;
 
-	/*
-	 * The LEADER's pinned snapshot id, written before workers launch
-	 * (13-review #7 stable-task-mapping contract): workers plan THIS
-	 * snapshot, so a concurrent commit can never make task index N mean
-	 * different files in different processes. 0 = not pinned (serial).
-	 */
-	uint64		snapshot_id;
-} LakehouseShared;
 
 /*
  * Option homes (13-review #6, doc 09 authority model): each option has
@@ -106,12 +100,26 @@ static const LakehouseOptSpec lakehouse_opt_specs[] = {
 	{"endpoint", LOPT_SERVER},
 	{"warehouse", LOPT_SERVER},
 	{"s3_endpoint", LOPT_SERVER},
+	{"expected_table_uuid", LOPT_SERVER},
+	{"storage_root", LOPT_SERVER},
+	{"catalog_prefix", LOPT_SERVER},
+	{"s3_region", LOPT_SERVER},
 	{"token", LOPT_MAPPING},
 	{"s3_access_key", LOPT_MAPPING},
 	{"s3_secret_key", LOPT_MAPPING},
 	{"table", LOPT_TABLE},
 	{"snapshot_id", LOPT_TABLE},
+	{"writable", LOPT_TABLE},
 };
+
+bool
+lakehouse_IsBoundServerOption(const char *name)
+{
+	return strcmp(name, "expected_table_uuid") == 0 ||
+		strcmp(name, "storage_root") == 0 ||
+		strcmp(name, "catalog_prefix") == 0 ||
+		strcmp(name, "s3_region") == 0;
+}
 
 static const LakehouseOptSpec *
 find_lakehouse_option(const char *name)
@@ -160,73 +168,18 @@ reject_misplaced_option(const char *defname, const char *object_kind,
 			 0));
 }
 
-/* per-executor-node state */
-typedef struct LakehouseExecState
+
+#ifdef LAKEHOUSE_STOCK_FDW
+void
+_PG_init(void)
 {
-	LakehouseOptions opts;
-	char	   *predicate_json; /* translated quals (slice 15) */
-	char	   *rte_selector;	/* time travel pin from fdw_private (slice 19) */
-	bool		parallel;		/* running as a parallel worker (slice 17) */
-	ScanSession *session;
-	RowsHandle *rows;
-	uint64		current_task;
-	uint64		task_count;
-	char	   *projection_csv; /* visible attribute names, comma-joined */
-
-	/*
-	 * THIS node's parallel coordination (13-review #7): per-executor-node,
-	 * never a process global — two scans in one query (self-join) must not
-	 * claim from or clear each other's queues.
-	 */
-	LakehouseShared *shared;
-	int			natts;
-	FmgrInfo   *in_funcs;		/* per visible attribute */
-	Oid		   *typioparams;
-	int		   *slot_index;		/* attribute slot per projection column */
-
-	/*
-	 * M3-R1 typed batch cursor: one arrow batch at a time, Datums built
-	 * directly (batch_fill.c); the per-row renderer is gone from this path.
-	 * rows_next is no longer called here.
-	 */
-	PgDatalakeRowBatch batch;
-	bool		batch_valid;
-	uint64		batch_cursor;
-	LakehouseBatchMap *maps;	/* per visible attribute */
-	Datum	   *row_values;		/* reused per row */
-	bool	   *row_nulls;
-} LakehouseExecState;
-
-static void lakehouse_GetForeignRelSize(PlannerInfo *root,
-										RelOptInfo *baserel,
-										Oid foreigntableid);
-static void lakehouse_GetForeignPaths(PlannerInfo *root,
-									  RelOptInfo *baserel,
-									  Oid foreigntableid);
-static ForeignScan *lakehouse_GetForeignPlan(PlannerInfo *root,
-											 RelOptInfo *baserel,
-											 Oid foreigntableid,
-											 ForeignPath *best_path,
-											 List *tlist,
-											 List *scan_clauses,
-											 Plan *outer_plan);
-static void lakehouse_BeginForeignScan(ForeignScanState *node, int eflags);
-static TupleTableSlot *lakehouse_IterateForeignScan(ForeignScanState *node);
-static void lakehouse_ReScanForeignScan(ForeignScanState *node);
-static void lakehouse_EndForeignScan(ForeignScanState *node);
-static Size lakehouse_EstimateDSMForeignScan(ForeignScanState *node,
-											 ParallelContext *pcxt);
-static void lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
-											   ParallelContext *pcxt,
-											   void *coordinate);
-static void lakehouse_InitializeWorkerForeignScan(ForeignScanState *node,
-												  shm_toc *toc,
-												  void *coordinate);
-static void lakehouse_ShutdownForeignScan(ForeignScanState *node);
-static bool lakehouse_IsForeignScanParallelSafe(PlannerInfo *root,
-												RelOptInfo *baserel, RangeTblEntry *rte);
-static void lakehouse_ExplainForeignScan(ForeignScanState *node,
-										 ExplainState *es);
+	lakehouse_fdw_plan_guc_init();
+	lakehouse_analyze_guc_init();
+	lakehouse_fdw_install_planner_hook();
+	lakehouse_stats_provider_init();
+	lakehouse_join_guard_init();
+}
+#endif
 
 PG_FUNCTION_INFO_V1(lakehouse_fdw_handler);
 
@@ -286,10 +239,30 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 					 errdetail("Option \"%s\" belongs on %s.",
 							   def->defname,
 							   option_home_name(spec->homes))));
+
+		/*
+		 * The one option whose VALUE this wrapper constrains: writable is a
+		 * Boolean (module 05b). ExtractOptions refuses a bad value on use
+		 * too.
+		 */
+		if (catalog == ForeignTableRelationId &&
+			strcmp(def->defname, "writable") == 0)
+		{
+			bool		writable;
+
+			if (def->arg == NULL || !IsA(def->arg, String) ||
+				!parse_bool(strVal(def->arg), &writable))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("option \"writable\" requires a Boolean value")));
+		}
 	}
 
 	PG_RETURN_VOID();
 }
+
+static List *lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt,
+										   Oid serverOid);
 
 Datum
 lakehouse_fdw_handler(PG_FUNCTION_ARGS)
@@ -299,6 +272,14 @@ lakehouse_fdw_handler(PG_FUNCTION_ARGS)
 	routine->GetForeignRelSize = lakehouse_GetForeignRelSize;
 	routine->GetForeignPaths = lakehouse_GetForeignPaths;
 	routine->GetForeignPlan = lakehouse_GetForeignPlan;
+
+	/*
+	 * Execution-time COUNT successor (spec 16): descriptor-only one-row upper
+	 * path; the count is resolved in Begin against the CURRENT snapshot with
+	 * delete eligibility re-proved per execution, and the ordinary aggregate
+	 * is the fallback. No count is embedded in plans.
+	 */
+	routine->GetForeignUpperPaths = lakehouse_GetForeignUpperPaths;
 	routine->BeginForeignScan = lakehouse_BeginForeignScan;
 	routine->IterateForeignScan = lakehouse_IterateForeignScan;
 	routine->ReScanForeignScan = lakehouse_ReScanForeignScan;
@@ -311,14 +292,304 @@ lakehouse_fdw_handler(PG_FUNCTION_ARGS)
 	routine->ShutdownForeignScan = lakehouse_ShutdownForeignScan;
 
 	/*
-	 * Our reader is process-local (no shared connections), so every
-	 * foreign-table scan is parallel safe (slice 17, doc 06 §3). Without
-	 * this hook the planner disables parallel paths for foreign tables
-	 * entirely (allpaths.c set_rel_size).
+	 * ANALYZE support (spec 19 §6.5): metadata relsize + reservoir row
+	 * sampling so pg_statistic carries real NDV (family E residual).
 	 */
+	routine->AnalyzeForeignTable = lakehouse_AnalyzeForeignTable;
+
+	/* External Iceberg namespace discovery (spec 22 Slice 2). */
+	routine->ImportForeignSchema = lakehouse_ImportForeignSchema;
+
+	/*
+	 * Direct append, opt-in per table (module 05b): INSERT and COPY FROM
+	 * stage rows for one append snapshot per table per transaction at
+	 * PRE_COMMIT (fdw_modify.c). UPDATE, DELETE, TRUNCATE and both
+	 * direct-modify callbacks stay NULL, so core refuses them with 0A000 as
+	 * before the band.
+	 */
+	routine->ExecForeignInsert = lakehouse_ExecForeignInsert;
+	routine->ExecForeignBatchInsert = lakehouse_ExecForeignBatchInsert;
+	routine->GetForeignModifyBatchSize = lakehouse_GetForeignModifyBatchSize;
+	routine->BeginForeignModify = lakehouse_BeginForeignModify;
+	routine->EndForeignModify = lakehouse_EndForeignModify;
+	routine->BeginForeignInsert = lakehouse_BeginForeignInsert;
+	routine->EndForeignInsert = lakehouse_EndForeignInsert;
+	routine->IsForeignRelUpdatable = lakehouse_IsForeignRelUpdatable;
+
+	/* The FDW owns admission to parallel foreign scan paths. */
 	routine->IsForeignScanParallelSafe = lakehouse_IsForeignScanParallelSafe;
 
 	PG_RETURN_POINTER(routine);
+}
+
+/*
+ * True when `name` was already reserved by an earlier table of this import
+ * (emitted CREATEs run after ImportForeignSchema returns, so pg_class does
+ * not know them yet).
+ */
+static bool
+lakehouse_import_reserved(List *reserved, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, reserved)
+	{
+		char	   *r = (char *) lfirst(lc);
+
+		if (strcmp(r, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * lakehouse_ImportForeignSchema:
+ *		Discover tables in an external Iceberg REST namespace and emit
+ *		CREATE FOREIGN TABLE statements (spec 22 Slice 2; spec 03 §3).
+ *
+ * Transport identity (endpoint/warehouse) comes from the SERVER and the
+ * bearer token from the invoking user's USER MAPPING, exactly like the scan
+ * path.  `catalog_prefix` is deliberately NOT consumed here: on the scan
+ * path it is a bound-read option (paired with expected_table_uuid), so an
+ * import that honored it alone would create tables every later read
+ * rejects.  The catalog prefix is resolved from GET /v1/config, as the
+ * reader does.
+ */
+static List *
+lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
+{
+	ForeignServer *server = GetForeignServer(serverOid);
+	UserMapping *mapping;
+	const char *endpoint = "";
+	const char *warehouse = "";
+	const char *token = "";
+	ListCell   *lc;
+	char		errbuf[512] = {0};
+	int			err_kind = 0;
+	char	   *volatile raw;
+	List	   *commands = NIL;
+	List	   *reserved = NIL;
+	char	   *rec_saveptr = NULL;
+	char	   *rec;
+	StringInfoData filter;
+	bool		first_filter = true;
+	Oid			nspOid;
+
+	foreach(lc, server->options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, "endpoint") == 0)
+			endpoint = defGetString(def);
+		else if (strcmp(def->defname, "warehouse") == 0)
+			warehouse = defGetString(def);
+	}
+
+	if (endpoint[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+				 errmsg("lakehouse_fdw: server \"%s\" has no \"endpoint\" option",
+						server->servername)));
+
+	mapping = GetUserMapping(GetUserId(), serverOid);
+	foreach(lc, mapping->options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, "token") == 0)
+			token = defGetString(def);
+	}
+
+	/*
+	 * LIMIT TO / EXCEPT are pushed down as a JSON filter (safe for table
+	 * names containing commas) so the core never pays one load_table per
+	 * namespace table.
+	 */
+	initStringInfo(&filter);
+	if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO ||
+		stmt->list_type == FDW_IMPORT_SCHEMA_EXCEPT)
+	{
+		const char *key = (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO)
+			? "include" : "exclude";
+
+		appendStringInfo(&filter, "{\"%s\": [", key);
+		foreach(lc, stmt->table_list)
+		{
+			RangeVar   *rv = lfirst_node(RangeVar, lc);
+
+			if (!first_filter)
+				appendStringInfoChar(&filter, ',');
+			escape_json(&filter, rv->relname);
+			first_filter = false;
+		}
+		appendStringInfoString(&filter, "]}");
+	}
+
+	/*
+	 * Resolve the local schema before the FFI allocation: an ERROR here must
+	 * not leak the Rust-owned listing.
+	 */
+	nspOid = get_namespace_oid(stmt->local_schema, false);
+
+	raw = pg_datalake_list_namespace_tables(endpoint, warehouse, token,
+											stmt->remote_schema,
+											filter.data, errbuf,
+											sizeof(errbuf), &err_kind);
+	pfree(filter.data);
+	if (raw == NULL)
+	{
+		switch (err_kind)
+		{
+			case PG_DATALAKE_IMPORT_ERR_NOT_FOUND:
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_SCHEMA_NOT_FOUND),
+						 errmsg("lakehouse_fdw: could not import schema \"%s\": %s",
+								stmt->remote_schema,
+								errbuf[0] ? errbuf : "unknown error")));
+				break;
+			case PG_DATALAKE_IMPORT_ERR_DENIED:
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						 errmsg("lakehouse_fdw: could not import schema \"%s\": %s",
+								stmt->remote_schema,
+								errbuf[0] ? errbuf : "unknown error")));
+				break;
+			default:
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+						 errmsg("lakehouse_fdw: could not import schema \"%s\": %s",
+								stmt->remote_schema,
+								errbuf[0] ? errbuf : "unknown error")));
+				break;
+		}
+	}
+
+	PG_TRY();
+	{
+		char	   *buf = pstrdup(raw);
+
+		pg_datalake_import_result_free(raw);
+		raw = NULL;
+
+		for (rec = strtok_r(buf, "\x1e", &rec_saveptr);
+			 rec != NULL;
+			 rec = strtok_r(NULL, "\x1e", &rec_saveptr))
+		{
+			char	   *fld_saveptr = NULL;
+			char	   *tbl_name = strtok_r(rec, "\x1f", &fld_saveptr);
+			StringInfoData cmd;
+			bool		first_col = true;
+			char	   *col_name;
+			StringInfoData fq_table;
+			char	   *local_name;
+
+			if (tbl_name == NULL || tbl_name[0] == '\0')
+				continue;
+
+			/*
+			 * The scan path splits OPTIONS (table) at the LAST '.', so a
+			 * remote name containing '.' could never be resolved back to this
+			 * table.  Refuse rather than import a dangling definition.
+			 */
+			if (strchr(tbl_name, '.') != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_TABLE_NOT_FOUND),
+						 errmsg("lakehouse_fdw: cannot import table \"%s\"",
+								tbl_name),
+						 errdetail("Remote table names containing \".\" cannot be represented in the foreign table's \"table\" option.")));
+
+			/*
+			 * spec 03 §3: name collisions resolved with _N + NOTICE.  The
+			 * emitted CREATEs run later, so also reserve names against the
+			 * rest of this import (remote t and t_1 both landing on t_1).
+			 *
+			 * Under LIMIT TO, core re-filters the emitted CREATE against the
+			 * requested (unrenamed) name, so a renamed table would be
+			 * silently dropped by IsImportableForeignTable.  Fail clearly
+			 * instead; the user can drop or rename the local relation.
+			 */
+			local_name = tbl_name;
+			if ((OidIsValid(get_relname_relid(tbl_name, nspOid)) ||
+				 lakehouse_import_reserved(reserved, tbl_name)))
+			{
+				if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO)
+					ereport(ERROR,
+							(errcode(ERRCODE_DUPLICATE_TABLE),
+							 errmsg("lakehouse_fdw: cannot import \"%s\" into schema \"%s\"",
+									tbl_name, stmt->local_schema),
+							 errdetail("A relation named \"%s\" already exists, and LIMIT TO cannot rename it.",
+									   tbl_name)));
+				int			suffix = 1;
+
+				/*
+				 * Under EXCEPT, core re-filters the emitted CREATE against
+				 * the excluded names, so a rename must never land on one.
+				 */
+				for (;;)
+				{
+					char		sfx[32];
+					int			max_base;
+
+					snprintf(sfx, sizeof(sfx), "_%d", suffix);
+					max_base = (NAMEDATALEN - 1) - (int) strlen(sfx);
+					local_name = psprintf("%.*s%s", max_base, tbl_name, sfx);
+					if (!OidIsValid(get_relname_relid(local_name, nspOid)) &&
+						!lakehouse_import_reserved(reserved, local_name) &&
+						!(stmt->list_type == FDW_IMPORT_SCHEMA_EXCEPT &&
+						  !IsImportableForeignTable(local_name, stmt)))
+						break;
+					pfree(local_name);
+					suffix++;
+				}
+				ereport(NOTICE,
+						(errmsg("lakehouse_fdw: relation \"%s\" already exists in schema \"%s\", importing \"%s\" as \"%s\"",
+								tbl_name, stmt->local_schema, tbl_name,
+								local_name)));
+			}
+			reserved = lappend(reserved, local_name);
+
+			initStringInfo(&cmd);
+			appendStringInfo(&cmd, "CREATE FOREIGN TABLE %s.%s (",
+							 quote_identifier(stmt->local_schema),
+							 quote_identifier(local_name));
+
+			while ((col_name = strtok_r(NULL, "\x1f", &fld_saveptr)) != NULL)
+			{
+				char	   *col_type = strtok_r(NULL, "\x1f", &fld_saveptr);
+				char	   *col_req = strtok_r(NULL, "\x1f", &fld_saveptr);
+
+				if (col_type == NULL)
+					break;
+				if (!first_col)
+					appendStringInfoString(&cmd, ", ");
+				first_col = false;
+				appendStringInfo(&cmd, "%s %s%s",
+								 quote_identifier(col_name),
+								 col_type,
+								 (col_req && col_req[0] == '1') ? " NOT NULL" : "");
+			}
+
+			initStringInfo(&fq_table);
+			appendStringInfo(&fq_table, "%s.%s", stmt->remote_schema, tbl_name);
+
+			appendStringInfo(&cmd, ") SERVER %s OPTIONS (table %s);",
+							 quote_identifier(server->servername),
+							 quote_literal_cstr(fq_table.data));
+			pfree(fq_table.data);
+
+			commands = lappend(commands, cmd.data);
+		}
+		pfree(buf);
+	}
+	PG_CATCH();
+	{
+		if (raw != NULL)
+			pg_datalake_import_result_free(raw);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return commands;
 }
 
 /*
@@ -334,8 +605,8 @@ lakehouse_fdw_handler(PG_FUNCTION_ARGS)
  * option; the table name is the rest (doc 03 §3: last namespace
  * level == Postgres schema).
  */
-static void
-ExtractOptions(Oid foreigntableid, LakehouseOptions *opts)
+void
+ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 {
 	ForeignServer *server;
 	ForeignTable *table;
@@ -358,6 +629,14 @@ ExtractOptions(Oid foreigntableid, LakehouseOptions *opts)
 			opts->warehouse = defGetString(def);
 		else if (strcmp(def->defname, "s3_endpoint") == 0)
 			opts->s3_endpoint = defGetString(def);
+		else if (strcmp(def->defname, "expected_table_uuid") == 0)
+			opts->read_binding.expected_table_uuid = defGetString(def);
+		else if (strcmp(def->defname, "storage_root") == 0)
+			opts->read_binding.storage_root = defGetString(def);
+		else if (strcmp(def->defname, "catalog_prefix") == 0)
+			opts->read_binding.catalog_prefix = defGetString(def);
+		else if (strcmp(def->defname, "s3_region") == 0)
+			opts->read_binding.s3_region = defGetString(def);
 		else
 			reject_misplaced_option(def->defname, "servers", LOPT_SERVER);
 	}
@@ -371,13 +650,22 @@ ExtractOptions(Oid foreigntableid, LakehouseOptions *opts)
 			table_opt = defGetString(def);
 		else if (strcmp(def->defname, "snapshot_id") == 0)
 			opts->snapshot_id = defGetString(def);
+		else if (strcmp(def->defname, "writable") == 0)
+		{
+			/* the opt-in for direct appends (module 05b) */
+			if (!parse_bool(defGetString(def), &opts->writable))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("option \"writable\" requires a Boolean value")));
+		}
 		else
 			reject_misplaced_option(def->defname, "foreign tables",
 									LOPT_TABLE);
 	}
 
-	/* credentials: the user mapping for the effective (invoking) user */
-	um = GetUserMapping(GetUserId(), server->serverid);
+	/* Core supplies the view owner where its privileges apply. */
+	um = GetUserMapping(OidIsValid(checkAsUser) ? checkAsUser : GetUserId(),
+						server->serverid);
 	foreach(lc, um->options)
 	{
 		DefElem    *def = (DefElem *) lfirst(lc);
@@ -414,41 +702,115 @@ ExtractOptions(Oid foreigntableid, LakehouseOptions *opts)
 	}
 }
 
-ScanSession *
-lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
+/*
+ * Does this table's definition bind it to a published base or scope its
+ * reads? Planning never contacts the origin of such an attachment.
+ */
+bool
+lakehouse_OptionsBindOrigin(const LakehouseOptions *opts)
+{
+	return opts->read_binding.expected_table_uuid != NULL ||
+		opts->read_binding.storage_root != NULL ||
+		opts->read_binding.catalog_prefix != NULL ||
+		opts->read_binding.s3_region != NULL;
+}
+
+/*
+ * Selector priority (slice 19): the query-level FOR ... AS OF pin wins
+ * over the table's snapshot_id option (a default), which falls back to
+ * the current snapshot (the empty string).
+ */
+char *
+lakehouse_SelectorJson(const LakehouseOptions *opts, const char *rte_selector)
+{
+	if (rte_selector != NULL && rte_selector[0] != '\0')
+		return lakehouse_BuildSelectorJson(rte_selector);
+	if (opts->snapshot_id != NULL)
+		return psprintf("{\"kind\":\"id\",\"value\":" INT64_FORMAT "}",
+						pg_strtoint64(opts->snapshot_id));
+	return pstrdup("");
+}
+
+static ScanSession *
+open_scan_session(LakehouseOptions *opts, const char *rte_selector,
+				  bool (*read_interrupt) (void), bool optional_estimate)
 {
 	char		errbuf[1024];
 	ScanSession *session;
 	char	   *sel_json;
+	PgDatalakeReadStatus status;
+	const PgDatalakeReadBinding *binding = NULL;
 
-	/*
-	 * Selector priority (slice 19): the query-level FOR ... AS OF pin wins
-	 * over the table's snapshot_id option (a default), which falls back to
-	 * the current snapshot.
-	 */
-	if (rte_selector != NULL && rte_selector[0] != '\0')
-		sel_json = lakehouse_BuildSelectorJson(rte_selector);
-	else if (opts->snapshot_id != NULL)
-		sel_json = psprintf("{\"kind\":\"id\",\"value\":" INT64_FORMAT "}",
-							pg_strtoint64(opts->snapshot_id));
-	else
-		sel_json = "";
+	if (lakehouse_OptionsBindOrigin(opts))
+		binding = &opts->read_binding;
+
+	/* Planning never contacts the origin of a scoped attachment. */
+	if (optional_estimate && binding != NULL)
+		return NULL;
+	lakehouse_origin_stats_prepare();
+
+	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
 	errbuf[0] = '\0';
-	session = pg_datalake_scan_new(opts->endpoint,
-								   opts->warehouse,
-								   opts->token ? opts->token : "",
-								   opts->namespace,
-								   opts->table,
-								   opts->s3_endpoint,
-								   opts->s3_access_key,
-								   opts->s3_secret_key,
-								   opts->predicate_json ? opts->predicate_json : "",
-								   sel_json,
-								   errbuf,
-								   sizeof(errbuf));
+	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,
+													   opts->warehouse,
+													   opts->token ? opts->token : "",
+													   opts->namespace,
+													   opts->table,
+													   opts->s3_endpoint,
+													   opts->s3_access_key,
+													   opts->s3_secret_key,
+													   opts->predicate_json ? opts->predicate_json : "",
+													   sel_json,
+													   binding,
+													   read_interrupt,
+													   &status,
+													   errbuf,
+													   sizeof(errbuf));
 	if (session == NULL)
 	{
+		/* A cancelled read returned without a native handle to release. */
+		if (read_interrupt != NULL)
+			CHECK_FOR_INTERRUPTS();
+		/* An unfiltered estimate can need a codec the real scan prunes. */
+		if (optional_estimate && status == ReadUnsupported)
+		{
+			ereport(DEBUG1,
+					(errmsg("lakehouse: optional estimate unavailable for unsupported Iceberg input")));
+			return NULL;
+		}
+		if (binding != NULL)
+		{
+			int			sqlstate = ERRCODE_CONNECTION_EXCEPTION;
+
+			switch (status)
+			{
+				case ReadDenied:
+					sqlstate = ERRCODE_INSUFFICIENT_PRIVILEGE;
+					break;
+				case ReadChangedBinding:
+					sqlstate = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE;
+					break;
+				case ReadPinUnavailable:
+					sqlstate = ERRCODE_INVALID_PARAMETER_VALUE;
+					break;
+				case ReadCatalogNotFound:
+					sqlstate = ERRCODE_UNDEFINED_TABLE;
+					break;
+				case ReadUnsupported:
+					sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED;
+					break;
+				default:
+					break;
+			}
+			ereport(ERROR,
+					(errcode(sqlstate),
+					 errmsg("lakehouse: could not resolve bound scan: %s", errbuf)));
+		}
+		if (status == ReadUnsupported)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: could not plan scan: %s", errbuf)));
 		if (sel_json[0] != '\0')
 			ereport(ERROR,
 					(errcode(ERRCODE_CONNECTION_EXCEPTION),
@@ -459,6 +821,25 @@ lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
 				 errmsg("lakehouse: could not plan scan: %s", errbuf)));
 	}
 	return session;
+}
+
+ScanSession *
+lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
+{
+	return open_scan_session(opts, rte_selector, NULL, false);
+}
+
+ScanSession *
+lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
+							   bool (*read_interrupt) (void))
+{
+	return open_scan_session(opts, rte_selector, read_interrupt, false);
+}
+
+ScanSession *
+lakehouse_TryOpenEstimateSession(LakehouseOptions *opts, const char *rte_selector)
+{
+	return open_scan_session(opts, rte_selector, lakehouse_read_interrupted, true);
 }
 
 /*
@@ -493,915 +874,4 @@ lakehouse_BuildSelectorJson(const char *sel)
 	else
 		elog(ERROR, "unrecognized lakehouse snapshot selector \"%s\"", sel);
 	return buf.data;
-}
-
-static void
-lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
-							Oid foreigntableid)
-{
-	LakehouseOptions opts;
-	ScanSession *session;
-	RangeTblEntry *rte;
-	uint64		task_count;
-	double		total_rows = 0;
-
-	ExtractOptions(foreigntableid, &opts);
-	/* query-level time travel pin (slice 19) */
-	rte = root->simple_rte_array[baserel->relid];
-	session = lakehouse_OpenSession(&opts, rte->lakehouse_snapshot);
-	task_count = pg_datalake_scan_task_count(session);
-	for (uint64 i = 0; i < task_count; i++)
-		total_rows += (double) pg_datalake_scan_task_rows(session, i);
-	pg_datalake_scan_free(session);
-
-	/* estimates; actual rows are known only after execution */
-	baserel->rows = clamp_row_est(total_rows);
-	baserel->pages = (BlockNumber) clamp_row_est(total_rows / 200.0 + 10.0);
-}
-
-static void
-lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
-						  Oid foreigntableid)
-{
-	ForeignPath *path;
-
-	/*
-	 * One simple scan path; no pushdown yet (quals evaluated locally by the
-	 * executor — doc 06 §4 pushdown lands as its own slice).
-	 */
-	path = create_foreignscan_path(root, baserel, NULL,
-								   baserel->rows, 0,
-								   0.0,
-								   10.0 * baserel->pages +
-								   10.0 * baserel->rows * cpu_operator_cost,
-								   NIL, NULL, NULL, NIL, NIL);
-	add_path(baserel, &path->path);
-
-	/*
-	 * Partial path for parallel scans (slice 17, doc 06 §3): tasks are
-	 * claimed atomically from THIS node's shared queue, and every worker
-	 * plans the leader's PINNED snapshot (13-review #7), so the task mapping
-	 * is stable. Gated on consider_parallel per the path invariant
-	 * (PostgreSQL asserts partial paths only on parallel-safe rels —
-	 * 13-review #7).
-	 */
-	if (!baserel->consider_parallel)
-		return;
-	{
-		ForeignPath *partial;
-
-		partial = create_foreignscan_path(root, baserel, NULL,
-										  baserel->rows, 0,
-										  0.0,
-										  (10.0 * baserel->pages +
-										   10.0 * baserel->rows * cpu_operator_cost) / 2.0,
-										  NIL, NULL, NULL, NIL, NIL);
-		partial->path.parallel_workers = 2;
-		/* parallel_aware: workers get the DSM hook and claim tasks atomically */
-		partial->path.parallel_aware = true;
-		add_partial_path(baserel, &partial->path);
-	}
-}
-
-/*
- * 13-review #4: pushdown eligibility is decided by OPERATOR IDENTITY,
- * not spelling. get_opname() alone accepts a user operator that merely
- * shares the name "=" / "<" but has different semantics — the pushed
- * byte-order pruning then eliminates files whose rows the operator
- * WOULD have matched, and local rechecks cannot recover them. Require
- * the operator to live in pg_catalog.
- */
-static bool
-operator_is_builtin(Oid opno)
-{
-	HeapTuple	tp;
-	Form_pg_operator opform;
-	bool		ok;
-
-	tp = SearchSysCache1(OPEROID, ObjectIdGetDatum(opno));
-	if (!HeapTupleIsValid(tp))
-		return false;
-	opform = (Form_pg_operator) GETSTRUCT(tp);
-	ok = opform->oprnamespace == PG_CATALOG_NAMESPACE;
-	ReleaseSysCache(tp);
-	return ok;
-}
-
-/*
- * Non-deterministic collations (case/accent-insensitive) make PG's text
- * equality broader than byte equality — pushing `name = 'APPLE'` as a
- * byte-eq prunes files that DO contain matches under the collation
- * (live-verified: ground truth 1 row, returned 0). Deterministic
- * collations define equality as byte equality, so eq pushdown is safe.
- */
-static bool
-collation_is_deterministic(Oid collid)
-{
-	HeapTuple	tp;
-	Form_pg_collation collform;
-	bool		det;
-
-	if (collid == InvalidOid || collid == DEFAULT_COLLATION_OID)
-		return true;			/* implicit / deterministic database default */
-	tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(collid));
-	if (!HeapTupleIsValid(tp))
-		return false;
-	collform = (Form_pg_collation) GETSTRUCT(tp);
-	det = collform->collisdeterministic;
-	ReleaseSysCache(tp);
-	return det;
-}
-
-/*
- * Ordering (lt/le/gt/ge) pushdown compares byte order on the Rust side
- * (spec-wise deterministic for Iceberg strings). Only the collations
- * DEFINED as byte order (C) may push — a locale-ordered column
- * (en-US-x-icu) has rows where 'apple' < 'B' holds locally while every
- * byte comparison says otherwise (live-verified: ground truth 2 rows,
- * returned 0).
- */
-static bool
-collation_is_byte_ordered(Oid collid)
-{
-	return collid == C_COLLATION_OID || collid == InvalidOid;
-}
-
-/*
- * JSON string encoding with a growable buffer (13-review #4): escape
- * quotes, backslashes AND the control characters a JSON parser rejects
- * (raw 0x00-0x1F in a value string previously failed the Rust
- * serde decode outright). Used for field names and text values alike.
- */
-static void
-append_json_string(StringInfo buf, const char *s)
-{
-	const unsigned char *p;
-
-	appendStringInfoCharMacro(buf, '"');
-	for (p = (const unsigned char *) s; *p; p++)
-	{
-		switch (*p)
-		{
-			case '"':
-				appendStringInfoString(buf, "\\\"");
-				break;
-			case '\\':
-				appendStringInfoString(buf, "\\\\");
-				break;
-			case '\b':
-				appendStringInfoString(buf, "\\b");
-				break;
-			case '\f':
-				appendStringInfoString(buf, "\\f");
-				break;
-			case '\n':
-				appendStringInfoString(buf, "\\n");
-				break;
-			case '\r':
-				appendStringInfoString(buf, "\\r");
-				break;
-			case '\t':
-				appendStringInfoString(buf, "\\t");
-				break;
-			default:
-				if (*p < 0x20)
-					appendStringInfo(buf, "\\u%04x", *p);
-				else
-					appendStringInfoCharMacro(buf, *p);
-		}
-	}
-	appendStringInfoCharMacro(buf, '"');
-}
-
-/*
- * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
- * Rust side understands (slice 15). Returns NULL for anything we cannot
- * translate — those quals stay local (executor-evaluated, correct but
- * not pruning). Numeric semantics: int/date/timestamp constants pass as
- * their binary width (micros for timestamps — matches the parquet stats
- * bounds, doc 05 §4); float passes through. 13-review #4: text types
- * push only under the collation rules above; ALL other types (whose
- * output functions are arbitrary user code and whose semantics the
- * byte-order pruner cannot model) stay local — pushdown eligibility
- * must not call user-defined output functions.
- */
-static char *
-TranslateQual(Expr *expr, TupleDesc tupdesc)
-{
-	OpExpr	   *op;
-	Var		   *var = NULL;
-	Const	   *con = NULL;
-	Oid			opno;
-	const char *opname;
-	const char *json_op = NULL;
-	char	   *attname;
-	char	   *value_buf = NULL;
-	Node	   *a1;
-	Node	   *a2;
-
-	if (!IsA(expr, OpExpr))
-		return NULL;
-	op = (OpExpr *) expr;
-	if (list_length(op->args) != 2)
-		return NULL;
-
-	opno = op->opno;
-	opname = get_opname(opno);
-	if (opname == NULL)
-		return NULL;
-
-	/*
-	 * spelling alone is not semantics (13-review #4): same-named user
-	 * operators must stay local
-	 */
-	if (!operator_is_builtin(opno))
-		return NULL;
-	if (strcmp(opname, "=") == 0)
-		json_op = "eq";
-	else if (strcmp(opname, "<") == 0)
-		json_op = "lt";
-	else if (strcmp(opname, "<=") == 0)
-		json_op = "le";
-	else if (strcmp(opname, ">") == 0)
-		json_op = "gt";
-	else if (strcmp(opname, ">=") == 0)
-		json_op = "ge";
-	else
-		return NULL;
-
-	a1 = (Node *) linitial(op->args);
-	a2 = (Node *) lsecond(op->args);
-	if (IsA(a1, Var) && IsA(a2, Const))
-	{
-		var = (Var *) a1;
-		con = (Const *) a2;
-	}
-	else if (IsA(a2, Var) && IsA(a1, Const))
-	{
-		/* flipped comparison: invert the operator */
-		var = (Var *) a2;
-		con = (Const *) a1;
-		if (strcmp(opname, "<") == 0)
-			json_op = "gt";
-		else if (strcmp(opname, "<=") == 0)
-			json_op = "ge";
-		else if (strcmp(opname, ">") == 0)
-			json_op = "lt";
-		else if (strcmp(opname, ">=") == 0)
-			json_op = "le";
-	}
-	else
-		return NULL;
-
-	if (con->constisnull)
-		return NULL;			/* NULL comparison: keep local */
-	if (var->varattno <= 0 || var->varattno > tupdesc->natts)
-		return NULL;
-	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, var->varattno - 1);
-
-		if (attr->attisdropped)
-			return NULL;
-		attname = pstrdup(NameStr(attr->attname));
-	}
-
-	{
-		Oid			typid = exprType((Node *) con);
-
-		switch (typid)
-		{
-			case INT2OID:
-				value_buf = psprintf("%lld",
-									 (long long) DatumGetInt16(con->constvalue));
-				break;
-			case INT4OID:
-				value_buf = psprintf("%lld",
-									 (long long) DatumGetInt32(con->constvalue));
-				break;
-			case DATEOID:
-
-				/*
-				 * PG date = days since 2000-01-01; Iceberg = days since
-				 * 1970-01-01. Pushing the raw datum compared every date
-				 * predicate against bounds 10957 days off.
-				 */
-				value_buf = psprintf("%lld",
-									 (long long) DatumGetInt32(con->constvalue) +
-									 (POSTGRES_EPOCH_JDATE -
-									  UNIX_EPOCH_JDATE));
-				break;
-			case INT8OID:
-				value_buf = psprintf("%lld",
-									 (long long) DatumGetInt64(con->constvalue));
-				break;
-			case TIMESTAMPOID:
-			case TIMESTAMPTZOID:
-				/* PG micros since 2000 -> Iceberg micros since 1970 */
-				value_buf = psprintf("%lld",
-									 (long long) (DatumGetInt64(con->constvalue) +
-												  946684800000000LL));
-				break;
-			case FLOAT4OID:
-			case FLOAT8OID:
-				{
-					char	   *out = DatumGetCString(typid == FLOAT4OID
-													  ? DirectFunctionCall1(float4out, con->constvalue)
-													  : DirectFunctionCall1(float8out, con->constvalue));
-
-					/*
-					 * out funcs give shortest round-trip decimal (%g loses
-					 * digits and mis-pruned near-bound files); NaN/Infinity
-					 * are not JSON numbers -> no pushdown (the local filter
-					 * still applies)
-					 */
-					if (strstr(out, "NaN") || strstr(out, "Inf"))
-						return NULL;
-					value_buf = out;
-					break;
-				}
-			case TEXTOID:
-			case VARCHAROID:
-			case NAMEOID:
-
-				/*
-				 * bpchar is deliberately absent: PG's bpchar equality ignores
-				 * trailing blanks, byte equality does not.
-				 */
-				{
-					Oid			outfn;
-					bool		isvarlen;
-					const char *raw;
-					bool		ordering;
-					bool		coll_ok;
-					StringInfoData buf;
-
-					ordering = strcmp(json_op, "eq") != 0;
-					if (ordering)
-						coll_ok = collation_is_byte_ordered(var->varcollid);
-					else
-						coll_ok = collation_is_deterministic(var->varcollid);
-					if (!coll_ok)
-						return NULL;	/* stay local: collation semantics are
-										 * not byte semantics */
-
-					getTypeOutputInfo(typid, &outfn, &isvarlen);
-					raw = OidOutputFunctionCall(outfn, con->constvalue);
-					initStringInfo(&buf);
-					append_json_string(&buf, raw);
-					value_buf = buf.data;
-					break;
-				}
-			default:
-
-				/*
-				 * 13-review #4: unknown / user-defined types stay local —
-				 * their output functions are arbitrary code, and the
-				 * byte-order pruner cannot model their comparison semantics
-				 */
-				return NULL;
-		}
-	}
-
-	{
-		StringInfoData buf;
-
-		initStringInfo(&buf);
-		append_json_string(&buf, attname);
-		return psprintf("{\"op\":\"%s\",\"field\":%s,\"value\":%s}",
-						json_op, buf.data, value_buf);
-	}
-}
-
-static ForeignScan *
-lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
-						 Oid foreigntableid, ForeignPath *best_path,
-						 List *tlist, List *scan_clauses, Plan *outer_plan)
-{
-	TupleDesc	tupdesc;
-	ListCell   *lc;
-	StringInfoData pred;
-	List	   *local_quals = NIL;
-	char	   *pred_json = NULL;
-	bool		first_pred = true;
-	Relation	tmpl_rel;
-
-	/*
-	 * Translate Var-op-Const quals into the ScanPredicate JSON (slice 15):
-	 * translated clauses are dropped from the local list — the Rust side
-	 * prunes whole FILES conservatively (bounds/partitions), while any
-	 * remaining clause is evaluated per-row by the executor. Row-level
-	 * correctness holds because pruning is strictly conservative.
-	 */
-	tmpl_rel = table_open(foreigntableid, AccessShareLock);
-	tupdesc = CreateTupleDescCopy(RelationGetDescr(tmpl_rel));
-	table_close(tmpl_rel, AccessShareLock);
-
-	/* unwrap RestrictInfos first: TranslateQual wants plain Exprs */
-	scan_clauses = extract_actual_clauses(scan_clauses, false);
-	initStringInfo(&pred);
-	foreach(lc, scan_clauses)
-	{
-		Expr	   *expr = (Expr *) lfirst(lc);
-		char	   *clause = TranslateQual(expr, tupdesc);
-
-		if (clause != NULL)
-		{
-			if (!first_pred)
-				appendStringInfoChar(&pred, ',');
-			appendStringInfoString(&pred, clause);
-			first_pred = false;
-		}
-		else
-			local_quals = lappend(local_quals, expr);
-	}
-	pfree(tupdesc);
-
-	if (!first_pred)
-		pred_json = psprintf("{\"and\":[%s]}", pred.data);
-
-	/*
-	 * ALL actual clauses stay in qpqual for exact per-row evaluation:
-	 * bounds/partition pruning is conservative (file-level), so pushed quals
-	 * must ALSO be enforced locally for exact results (doc 06 s4).
-	 */
-	{
-		char	   *pred_private = pred_json ? pstrdup(pred_json) : pstrdup("");
-		RangeTblEntry *rte = root->simple_rte_array[baserel->relid];
-		char	   *sel_private;
-
-		/*
-		 * slice 19: the query-level time travel pin rides in fdw_private
-		 * (plan -> executor) as the second element; empty string = none.
-		 */
-		sel_private = rte->lakehouse_snapshot
-			? pstrdup(rte->lakehouse_snapshot)
-			: pstrdup("");
-
-		/*
-		 * qpqual = ALL clauses: pruning is file-level conservative, the
-		 * executor enforces the exact per-row filter on top (doc 06 s4)
-		 */
-		return make_foreignscan(tlist, scan_clauses, baserel->relid,
-								NIL, list_make2(makeString(pred_private),
-												makeString(sel_private)),
-								NIL, NIL, outer_plan);
-	}
-}
-
-static void
-lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
-{
-	Relation	rel = node->ss.ss_currentRelation;
-	LakehouseOptions opts;
-	LakehouseExecState *state;
-	TupleDesc	tupdesc = RelationGetDescr(rel);
-	StringInfoData proj;
-	bool		first_col = true;
-
-	ExtractOptions(RelationGetRelid(rel), &opts);
-
-	state = (LakehouseExecState *) palloc0(sizeof(LakehouseExecState));
-	state->natts = tupdesc->natts;
-	state->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
-	state->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
-	state->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
-	state->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
-	state->row_values = (Datum *) palloc(tupdesc->natts * sizeof(Datum));
-	state->row_nulls = (bool *) palloc(tupdesc->natts * sizeof(bool));
-	state->batch_valid = false;
-
-	/*
-	 * projection: visible attribute names, in attribute order — a counted
-	 * JSON ARRAY, not comma-separated: column names may contain commas
-	 * (13-review #8b)
-	 */
-	initStringInfo(&proj);
-	appendStringInfoChar(&proj, '[');
-	for (int i = 0; i < tupdesc->natts; i++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-
-		if (attr->attisdropped)
-		{
-			state->slot_index[i] = -1;
-			continue;
-		}
-		if (!first_col)
-			appendStringInfoChar(&proj, ',');
-		escape_json(&proj, NameStr(attr->attname)); /* emits its own quotes */
-		first_col = false;
-		getTypeInputInfo(attr->atttypid,
-						 &state->in_funcs[i].fn_oid,
-						 &state->typioparams[i]);
-		fmgr_info(state->in_funcs[i].fn_oid, &state->in_funcs[i]);
-	}
-	appendStringInfoChar(&proj, ']');
-
-	/* renumber projection columns (dropped slots don't occupy positions) */
-	{
-		int			proj_col = 0;
-
-		for (int i = 0; i < tupdesc->natts; i++)
-			if (state->slot_index[i] >= 0)
-				state->slot_index[i] = proj_col++;
-	}
-	state->projection_csv = proj.data;
-
-	/*
-	 * slice 15/19: translated-quals JSON + time travel selector ride in
-	 * fdw_private (plan -> executor) as makeString elements.
-	 */
-	state->parallel = IsParallelWorker();
-	if (node->ss.ps.plan != NULL)
-	{
-		ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
-
-		if (fscan->fdw_private != NIL)
-		{
-			char	   *pred_private = strVal(linitial(fscan->fdw_private));
-
-			state->predicate_json = pred_private[0] != '\0'
-				? pstrdup(pred_private)
-				: NULL;
-			if (list_length(fscan->fdw_private) >= 2)
-			{
-				char	   *sel_private = strVal(lsecond(fscan->fdw_private));
-
-				state->rte_selector = sel_private[0] != '\0'
-					? pstrdup(sel_private)
-					: NULL;
-			}
-		}
-	}
-	state->opts = opts;
-	state->opts.endpoint = opts.endpoint ? pstrdup(opts.endpoint) : NULL;
-	state->opts.warehouse = opts.warehouse ? pstrdup(opts.warehouse) : NULL;
-	state->opts.token = opts.token ? pstrdup(opts.token) : NULL;
-	state->opts.namespace = pstrdup(opts.namespace);
-	state->opts.table = pstrdup(opts.table);
-	state->opts.s3_endpoint = opts.s3_endpoint ? pstrdup(opts.s3_endpoint) : NULL;
-	state->opts.s3_access_key = opts.s3_access_key ? pstrdup(opts.s3_access_key) : NULL;
-	state->opts.s3_secret_key = opts.s3_secret_key ? pstrdup(opts.s3_secret_key) : NULL;
-
-	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
-	if (state->predicate_json != NULL)
-		state->opts.predicate_json = state->predicate_json;
-	state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
-	state->task_count = pg_datalake_scan_task_count(state->session);
-	state->rows = NULL;
-	state->current_task = 0;
-
-	node->fdw_state = state;
-}
-
-static TupleTableSlot *
-lakehouse_IterateForeignScan(ForeignScanState *node)
-{
-	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
-	TupleDesc	tupdesc = node->ss.ss_currentRelation->rd_att;
-
-	for (;;)
-	{
-		if (state->rows == NULL)
-		{
-			char		errbuf[1024];
-			const char *file;
-
-			if (state->shared != NULL)
-			{
-				/* parallel: atomically claim the next task (slice 17) */
-				uint64		claimed =
-					pg_atomic_fetch_add_u64(&state->shared->next_task,
-											1);
-
-				if (claimed >= state->task_count)
-					return ExecClearTuple(slot);
-				state->current_task = claimed;
-			}
-			else if (state->current_task >= state->task_count)
-				return ExecClearTuple(slot);
-
-			errbuf[0] = '\0';
-			file = pg_datalake_scan_task_file(state->session,
-											  state->current_task);
-			state->rows = pg_datalake_rows_open(state->session,
-												state->current_task,
-												state->projection_csv,
-												errbuf,
-												sizeof(errbuf));
-			if (state->rows == NULL)
-				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
-						 errmsg("lakehouse: could not open task %llu (%s): %s",
-								(unsigned long long) state->current_task,
-								file, errbuf)));
-		}
-
-		/*
-		 * M3-R1: batch cursor — one pg_datalake_rows_batch_next call per
-		 * arrow batch; rows are served from the materialized typed views with
-		 * Datums built directly (batch_fill.c). The explicit ROW/EOF/ERROR
-		 * tri-state carries over: EOF advances the task, ERROR aborts the
-		 * statement (13-review #8 — a caught panic is never mistaken for
-		 * EOF).
-		 */
-		{
-			char		next_err[1024];
-			int			nst;
-
-			if (!state->batch_valid || state->batch_cursor >= state->batch.live_count)
-			{
-				next_err[0] = '\0';
-				nst = pg_datalake_rows_batch_next(state->rows, &state->batch,
-												  next_err, sizeof(next_err));
-				if (nst == 2)
-					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
-							 errmsg("lakehouse: row read failed in task %llu: %s",
-									(unsigned long long) state->current_task,
-									next_err[0] != '\0' ? next_err : "unknown error")));
-				if (nst == 1)
-				{
-					/* task exhausted: advance to the next one */
-					pg_datalake_rows_close(state->rows);
-					state->rows = NULL;
-					state->batch_valid = false;
-					state->current_task++;
-					continue;
-				}
-				state->batch_valid = true;
-				state->batch_cursor = 0;
-				/* per-batch fast/fallback decision for every attribute */
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = state->slot_index[i];
-
-					if (pcol < 0)
-						continue;
-					lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-											   &state->batch.cols[pcol],
-											   state->batch.rows,
-											   &state->in_funcs[i],
-											   state->typioparams[i],
-											   &state->maps[i]);
-				}
-			}
-
-			{
-				uint32		r = state->batch.live_idx[state->batch_cursor];
-				HeapTuple	tuple;
-
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = state->slot_index[i];
-
-					if (pcol < 0)
-					{
-						state->row_values[i] = PointerGetDatum(NULL);
-						state->row_nulls[i] = true;
-						continue;
-					}
-					{
-						const PgDatalakeBatchColumn *col =
-							&state->batch.cols[pcol];
-
-						if (col->nulls[r])
-						{
-							state->row_values[i] = PointerGetDatum(NULL);
-							state->row_nulls[i] = true;
-							continue;
-						}
-						if (state->maps[i].target != LAKE_FAST_NONE)
-						{
-							state->row_values[i] =
-								lakehouse_batch_col_datum(&state->maps[i], col, r,
-														  TupleDescAttr(tupdesc, i)->attname.data);
-							state->row_nulls[i] = false;
-						}
-						else
-						{
-							char		cell_err[1024];
-							const char *text;
-
-							cell_err[0] = '\0';
-							text = pg_datalake_rows_batch_cell_text(state->rows,
-																	pcol, r,
-																	cell_err,
-																	sizeof(cell_err));
-
-							if (text == NULL)
-								ereport(ERROR,
-										(errcode(ERRCODE_DATA_EXCEPTION),
-										 errmsg("lakehouse: row read failed in task %llu: %s",
-												(unsigned long long) state->current_task,
-												cell_err[0] != '\0' ? cell_err : "unknown error")));
-							state->row_values[i] =
-								InputFunctionCall(&state->in_funcs[i], text,
-												  state->typioparams[i],
-												  TupleDescAttr(tupdesc, i)->atttypmod);
-							state->row_nulls[i] = false;
-						}
-					}
-				}
-				state->batch_cursor++;
-				tuple = heap_form_tuple(tupdesc, state->row_values, state->row_nulls);
-				return ExecStoreHeapTuple(tuple, slot, false);
-			}
-		}
-
-	}
-}
-
-/*
- * EXPLAIN visibility (00-goals #3, doc 01 §4): show what the scan will
- * actually do — catalog endpoint, table identity, task count, rows.
- */
-static void
-lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
-{
-	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-	uint64		rows = 0;
-
-	if (state == NULL)
-		return;
-	for (uint64 i = 0; i < state->task_count; i++)
-		rows += (uint64) pg_datalake_scan_task_rows(state->session, i);
-
-	ExplainPropertyText("Lakehouse table", state->opts.namespace[0]
-						? psprintf("%s.%s", state->opts.namespace,
-								   state->opts.table)
-						: state->opts.table, es);
-	ExplainPropertyText("Lakehouse endpoint", state->opts.endpoint, es);
-	{
-		uint64		before =
-			pg_datalake_scan_files_before_pruning(state->session);
-		uint64		after = pg_datalake_scan_files_after_pruning(state->session);
-
-		ExplainPropertyInteger("Iceberg files examined", NULL,
-							   (int64) before, es);
-		if (after < before)
-			ExplainPropertyInteger("Iceberg files pruned", NULL,
-								   (int64) (before - after), es);
-	}
-	ExplainPropertyInteger("Iceberg scan tasks", NULL,
-						   (int64) state->task_count, es);
-	ExplainPropertyInteger("Iceberg rows (parquet metadata)", NULL,
-						   (int64) rows, es);
-	ExplainPropertyText("Projection", state->projection_csv[0]
-						? state->projection_csv : "(all columns)", es);
-	ExplainPropertyText("Pushdown", "projection only; quals evaluated locally (M1)",
-						es);
-}
-
-static void
-lakehouse_ReScanForeignScan(ForeignScanState *node)
-{
-	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-
-	/*
-	 * Rewind only: the planned session is REUSED. Merge/NestLoop join inner
-	 * rescans call this many times per statement — a full re-plan here (the
-	 * original implementation) costs a catalog round-trip + manifest fetch
-	 * PER RESCAN and made join-shaped TPC-DS queries take minutes (caught by
-	 * the M1 gate, slice 23). Within one statement the remote snapshot cannot
-	 * move underneath us in any visible way: the scan is pinned to the plan's
-	 * snapshot at open time.
-	 */
-	if (state->rows != NULL)
-	{
-		pg_datalake_rows_close(state->rows);
-		state->rows = NULL;
-	}
-	state->batch_valid = false;
-	if (state->session == NULL)
-	{
-		state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
-		state->task_count = pg_datalake_scan_task_count(state->session);
-	}
-	state->current_task = 0;
-}
-
-static bool
-lakehouse_IsForeignScanParallelSafe(PlannerInfo *root, RelOptInfo *baserel,
-									RangeTblEntry *rte)
-{
-	/* process-local reads over object storage: always safe (doc 06 §3) */
-	return true;
-}
-
-static Size
-lakehouse_EstimateDSMForeignScan(ForeignScanState *node, ParallelContext *pcxt)
-{
-	return sizeof(LakehouseShared);
-}
-
-/*
- * Re-open THIS node's session pinned to the leader's concrete snapshot
- * (13-review #7): every process must plan the SAME immutable snapshot,
- * or task index N can mean different files under a concurrent commit.
- * Cheap when ids already match (no commit raced us).
- */
-static void
-lakehouse_repin_session(LakehouseExecState *state, uint64 snapshot_id)
-{
-	char		sel[64];
-
-	Assert(state != NULL);
-	if (state->session != NULL &&
-		(uint64) pg_datalake_scan_snapshot_id(state->session) == snapshot_id)
-		return;
-	snprintf(sel, sizeof(sel), "{\"kind\":\"id\",\"value\":%llu}",
-			 (unsigned long long) snapshot_id);
-	if (state->session != NULL)
-	{
-		pg_datalake_scan_free(state->session);
-		state->session = NULL;
-	}
-	state->rte_selector = pstrdup(sel);
-	state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
-	state->task_count = pg_datalake_scan_task_count(state->session);
-	state->rows = NULL;
-	state->current_task = 0;
-}
-
-static void
-lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
-								   ParallelContext *pcxt, void *coordinate)
-{
-	LakehouseShared *shared = (LakehouseShared *) coordinate;
-
-	pg_atomic_init_u64(&shared->next_task, 0);
-
-	/*
-	 * Begin (per-execution pin — the plancache-fresh boundary) ran before
-	 * this hook everywhere: children initialize before the Gather parent. The
-	 * leader's session therefore holds the just-resolved snapshot; record it
-	 * for the workers, who re-pin in their own Initialize hook (13-review
-	 * #7).
-	 */
-	{
-		LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-
-		shared->snapshot_id = (state != NULL && state->session != NULL)
-			? (uint64) pg_datalake_scan_snapshot_id(state->session)
-			: 0;
-		if (state != NULL)
-		{
-			state->shared = shared;
-			/* ids already match by construction on the leader */
-		}
-	}
-}
-
-static void
-lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
-									  void *coordinate)
-{
-	LakehouseShared *shared = (LakehouseShared *) coordinate;
-	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-
-	/*
-	 * Begin already ran here (children init before the Gather parent in
-	 * workers too), so fdw_state carries this node's real state: attach the
-	 * node's queue and re-pin the session to the leader's snapshot. (An early
-	 * state is only a defensive fallback.)
-	 */
-	if (state == NULL)
-	{
-		state = (LakehouseExecState *) palloc0(sizeof(LakehouseExecState));
-		node->fdw_state = state;
-	}
-	state->shared = shared;
-	if (shared->snapshot_id != 0)
-		lakehouse_repin_session(state, shared->snapshot_id);
-}
-
-static void
-lakehouse_ShutdownForeignScan(ForeignScanState *node)
-{
-	/* clear THIS node's coordination only (13-review #7) */
-	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-
-	if (state != NULL)
-		state->shared = NULL;
-}
-
-static void
-lakehouse_EndForeignScan(ForeignScanState *node)
-{
-	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
-
-	if (state == NULL)
-		return;
-	if (state->rows != NULL)
-	{
-		pg_datalake_rows_close(state->rows);
-		state->rows = NULL;
-	}
-	if (state->session != NULL)
-	{
-		pg_datalake_scan_free(state->session);
-		state->session = NULL;
-	}
 }

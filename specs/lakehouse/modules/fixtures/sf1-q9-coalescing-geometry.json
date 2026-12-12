@@ -1,0 +1,378 @@
+[
+  {
+    "table": "reason",
+    "table_uuid": "01a20b45-6240-716e-ad36-7177ce2a5e11",
+    "snapshot_id": "6225549278108064641",
+    "version": 1,
+    "projections": [
+      [
+        "r_reason_sk"
+      ]
+    ],
+    "collection": {
+      "environment": "ds3-emulation",
+      "pyarrow_version": "26.0.1",
+      "pyiceberg_version": "0.12.0",
+      "q9_sql_sha256": "a2f1578c173f268f28d9ec33fce1e2bcfd79b4e1641c8d129151691072f02c0d",
+      "source": "signed reads of manifests at the selected snapshot and Parquet footers",
+      "file_id": "first 16 hex characters of the SHA-256 of the object URI"
+    },
+    "files": [
+      {
+        "file_id": "4e905830535c349e",
+        "file_bytes": 1994,
+        "records": 35,
+        "groups": [
+          {
+            "rows": 35,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "r_reason_sk",
+                "range_start": 4,
+                "range_end_exclusive": 190,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 910
+      }
+    ]
+  },
+  {
+    "table": "store_sales",
+    "table_uuid": "01a20b45-63f8-7509-b601-909afa2b48b1",
+    "snapshot_id": "7550140865775105066",
+    "version": 1,
+    "projections": [
+      [
+        "ss_quantity"
+      ],
+      [
+        "ss_quantity",
+        "ss_ext_list_price"
+      ],
+      [
+        "ss_quantity",
+        "ss_net_profit"
+      ]
+    ],
+    "collection": {
+      "environment": "ds3-emulation",
+      "pyarrow_version": "26.0.1",
+      "pyiceberg_version": "0.12.0",
+      "q9_sql_sha256": "a2f1578c173f268f28d9ec33fce1e2bcfd79b4e1641c8d129151691072f02c0d",
+      "source": "signed reads of manifests at the selected snapshot and Parquet footers",
+      "file_id": "first 16 hex characters of the SHA-256 of the object URI"
+    },
+    "files": [
+      {
+        "file_id": "00511f7ede314582",
+        "file_bytes": 16682950,
+        "records": 422804,
+        "groups": [
+          {
+            "rows": 422804,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2670845,
+                "range_end_exclusive": 3064622,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 8959703,
+                "range_end_exclusive": 10640123,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 15095944,
+                "range_end_exclusive": 16675616,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 16675616
+      },
+      {
+        "file_id": "0b4dafe33fb6e480",
+        "file_bytes": 15024330,
+        "records": 376832,
+        "groups": [
+          {
+            "rows": 376832,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2392807,
+                "range_end_exclusive": 2743615,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 8052558,
+                "range_end_exclusive": 9573728,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 13588231,
+                "range_end_exclusive": 15016997,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 15016997
+      },
+      {
+        "file_id": "4f9ef78fbcf36d2f",
+        "file_bytes": 14434041,
+        "records": 360448,
+        "groups": [
+          {
+            "rows": 360448,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2302895,
+                "range_end_exclusive": 2638566,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 7734705,
+                "range_end_exclusive": 9197964,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 13053507,
+                "range_end_exclusive": 14426708,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 14426708
+      },
+      {
+        "file_id": "525b6ba3eb6b58a6",
+        "file_bytes": 14432988,
+        "records": 360448,
+        "groups": [
+          {
+            "rows": 360448,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2296531,
+                "range_end_exclusive": 2632199,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 7728854,
+                "range_end_exclusive": 9192476,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 13052657,
+                "range_end_exclusive": 14425655,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 14425655
+      },
+      {
+        "file_id": "55bc8f8bb2eae422",
+        "file_bytes": 15052245,
+        "records": 376832,
+        "groups": [
+          {
+            "rows": 376832,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2397106,
+                "range_end_exclusive": 2747921,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 8066461,
+                "range_end_exclusive": 9588547,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 13616223,
+                "range_end_exclusive": 15044912,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 15044912
+      },
+      {
+        "file_id": "a0ea173e508fb2db",
+        "file_bytes": 15059093,
+        "records": 376832,
+        "groups": [
+          {
+            "rows": 376832,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2399742,
+                "range_end_exclusive": 2750265,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 8072607,
+                "range_end_exclusive": 9593622,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 13622159,
+                "range_end_exclusive": 15051760,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 15051760
+      },
+      {
+        "file_id": "cffedd506fe1f587",
+        "file_bytes": 9834960,
+        "records": 237568,
+        "groups": [
+          {
+            "rows": 237568,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 1526361,
+                "range_end_exclusive": 1747706,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 5234489,
+                "range_end_exclusive": 6245002,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 8885023,
+                "range_end_exclusive": 9827641,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 9827641
+      },
+      {
+        "file_id": "f2b712b941028392",
+        "file_bytes": 14730180,
+        "records": 368640,
+        "groups": [
+          {
+            "rows": 368640,
+            "legacy_index_pages": "unknown",
+            "columns": [
+              {
+                "name": "ss_quantity",
+                "range_start": 2347622,
+                "range_end_exclusive": 2691170,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_ext_list_price",
+                "range_start": 7893302,
+                "range_end_exclusive": 9385596,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              },
+              {
+                "name": "ss_net_profit",
+                "range_start": 13322579,
+                "range_end_exclusive": 14722847,
+                "offset_index": false,
+                "column_index": false,
+                "legacy_index_page": null
+              }
+            ]
+          }
+        ],
+        "data_end_exclusive": 14722847
+      }
+    ]
+  }
+]

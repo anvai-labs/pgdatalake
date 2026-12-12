@@ -1,0 +1,237 @@
+/*
+ * lakehouse_tableam.h — shared surface of the lakehouse TableAM write
+ * machinery and the publisher worker (specs/lakehouse/15-staged-writes-
+ * and-caching.md §3/§4). tableam.c owns the AM callbacks + sessions;
+ * publisher.c rides the write-state machinery via these exports.
+ */
+#ifndef LAKEHOUSE_TABLEAM_H
+#define LAKEHOUSE_TABLEAM_H
+
+#include "postgres.h"
+#include "nodes/primnodes.h"
+#include "port/atomics.h"
+#include "utils/relcache.h"
+#include "utils/uuid.h"
+#include "lakehouse.h"
+#include "lakehouse_rowcodec.h"
+
+typedef struct LakehouseTombFile
+{
+	char	   *path;			/* base-snapshot file URI (mcxt-owned) */
+	uint64	   *rows;			/* 0-based row indexes, sorted ascending */
+	SubTransactionId *row_subids;	/* owning subxact per tombstone */
+	int			nrows;
+	int			rows_cap;
+	int64		record_count;	/* identity of the DELETED manifest entry */
+	int64		file_size_in_bytes;
+} LakehouseTombFile;
+
+/* publisher worker knobs (GUCs defined + registered in tableam.c _PG_init) */
+extern int	lakehouse_publish_max_lag;
+extern bool lakehouse_publisher_enabled;
+extern char *lakehouse_publish_database;
+
+/* publisher scope: true only for a lakehouse relation WITH (auto_publish = on) */
+extern bool lakehouse_publisher_scoped(Oid relid);
+
+/*
+ * LakehouseWriteEntry — per-transaction per-relation write state.
+ *
+ * ⚠️ HASH-KEY ALIASING (do not re-break — this cost us a multi-day debug):
+ *
+ * dynahash does NOT store the key beside the user struct. The hash element
+ * layout is [header][key][data], and hash_search returns a pointer to the
+ * KEY (ELEMENTKEY), cast to the entry type — the ENTIRE struct overlays the
+ * stored key bytes. Consequence: any member of this struct that lands at
+ * offset 0 (within keysize = sizeof(Oid) bytes) IS the stored key; writing
+ * it from init code silently REWRITES the key, and every later hash_search
+ * with the same key MISSES.
+ *
+ * That exact bug shipped here: `int write_mode` sat first, and its !found
+ * init (`entry->write_mode = ...`) trampled the key, so HASH_ENTER minted
+ * a DUPLICATE ENTRY PER ROW (probe showed found=0 three times, hash
+ * growing 1→2→3, same relid, same table). A 3-row staged INSERT captured
+ * three single-row delta segments instead of one 3-row segment, and COW
+ * mode silently opened one remote write session per row instead of one
+ * per transaction. It survived every other hypothesis (xact-callback
+ * registration, seq-search iteration, teardown) because nothing was
+ * "losing" the entry — the table was full of keys that no longer matched.
+ *
+ * RULES for this struct (and any other HASH_ELEM entry struct here):
+ * 1. The hash key field comes FIRST and is owned by dynahash — hash_search
+ *    copies it in; init code must never write it (re-writing the same
+ *    value is harmless but forbidden by convention; a different value
+ *    corrupts the table).
+ * 2. Adding a member is safe only if the key stays first. NEVER reorder
+ *    without re-checking that no member aliases [0, keysize).
+ * 3. Debugging symptom to recognize instantly: HASH_ENTER reports
+ *    found=false repeatedly for an identical key on the same HTAB, and
+ *    hash_get_num_entries climbs with duplicates. That is key aliasing,
+ *    not a teardown/registration/iteration bug.
+ */
+typedef struct LakehouseWriteEntry
+{
+	/*
+	 * HASH KEY — MUST be first (see the block comment above for why, and
+	 * for the aliasing failure mode). Written by hash_search itself; init
+	 * code must not touch it.
+	 */
+	Oid			relid;
+
+	/*
+	 * The relation's name as it was in the statement that created this entry,
+	 * whichever statement that was: a write, a TRUNCATE,
+	 * lakehouse.create_remote, or a publish (lakehouse.publish_staged,
+	 * lakehouse.publish_table or the publisher). The truncate guard's message
+	 * names the relation with it, since a number tells a user nothing. The
+	 * guard raises its message at PRE_COMMIT and keeps this name instead of
+	 * looking it up in pg_class there, so that naming the relation reads no
+	 * catalog: a lookup that missed the cache would take a fresh catalog
+	 * snapshot, under REPEATABLE READ a later one than the transaction's own.
+	 * Set when the entry is created (dynahash does not zero HASH_ENTER
+	 * memory) and never refreshed, so a rename inside the transaction shows
+	 * in the message as the earlier name.
+	 */
+	char	   *relname;
+	int			write_mode;		/* resolved: reloption wins over GUC (R2) */
+	WriteSession *ws;			/* FFI write session; NULL until 1st insert */
+	MemoryContext mcxt;			/* all entry allocations live here */
+	/* own-writes overlay: staged tuples, copied datum-wise into mcxt */
+	Datum	   *staged_values;
+	bool	   *staged_isnull;
+	SubTransactionId *staged_subids;	/* owning subxact per staged row */
+	int			staged_rows;
+	int			natts;
+	TupleDesc	tupdesc;
+	/* identity, resolved at first insert */
+	LakehouseOptions opts;
+	bool		have_identity;
+	bool		bound_capture;
+	pg_uuid_t	binding_id;
+	CommandId	checked_layout_cid;
+
+	/*
+	 * COW tombstones (slice 28): linear scan over AFFECTED FILES (small:
+	 * files one statement touches), sorted rows + bsearch within a file
+	 */
+	LakehouseTombFile **tomb_files;
+	int			n_tomb_files;
+	int			tomb_cap;
+
+	/*
+	 * cow TRUNCATE intent (spec 22 follow-up Slice 3), staged by
+	 * lakehouse_relation_set_new_filelocator and committed as an overwrite
+	 * snapshot at PRE_COMMIT.  Set only on a fresh entry (dynahash does not
+	 * zero HASH_ENTER memory).
+	 */
+	bool		truncate_pending;
+	SubTransactionId truncate_subid;	/* subxact that staged the intent */
+	int64		truncate_base;	/* staged: published base the overwrite must
+								 * delete and re-point (0 = none) */
+
+	/*
+	 * input-function plumbing for the PRE-COMMIT rewrite pass (reads a base
+	 * file, re-encodes surviving rows exactly like staged ones)
+	 */
+	FmgrInfo   *in_funcs;
+	Oid		   *typioparams;
+	bool		have_in_funcs;
+} LakehouseWriteEntry;
+
+/* tableam.c — write-state machinery used by the publisher */
+static inline int
+lakehouse_commit_errcode(LakehouseWriteEntry *entry)
+{
+	switch (pg_datalake_write_last_commit_failure(entry->ws))
+	{
+		case PgDatalakeCommitFailure_Conflict:
+			return ERRCODE_T_R_SERIALIZATION_FAILURE;
+		case PgDatalakeCommitFailure_Unknown:
+			return ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN;
+		default:
+			return ERRCODE_CONNECTION_EXCEPTION;
+	}
+}
+
+extern Oid	lakehouse_am_oid(void);
+extern void install_lakehouse_count_exec(void);
+struct RowsHandle;
+extern void lakehouse_telemetry_managed_file_open(struct RowsHandle *rows);
+extern void install_lakehouse_telemetry(void);
+extern MemoryContext lakehouse_executor_context(void);
+extern void install_lakehouse_scan_stats(void);
+extern void lakehouse_scan_stats_record(Oid relid, const char *endpoint,
+										const char *ns_table,
+										int64 snapshot_id, int64 row_count,
+										int files_total, int files_pruned,
+										int scan_tasks, int64 total_bytes,
+										bool has_deletes);
+struct ScanSession;
+extern void lakehouse_column_stats_record(Oid relid, const char *ns_table,
+										  int64 snapshot_id, int64 rows,
+										  struct ScanSession *session,
+										  Relation rel);
+extern void lakehouse_telemetry_guc_init(void);
+extern void lakehouse_cte_stats_hook_init(void);
+extern void lakehouse_q4_pivot_guc_init(void);
+extern void lakehouse_join_guard_init(void);
+extern void lakehouse_cte_stats_hook_begin(List *entries,
+										   MemoryContext plan_ctx);
+extern void lakehouse_cte_stats_hook_end(void);
+extern void lakehouse_check_capture_read(Oid relid);
+extern bool lakehouse_rel_is_capture_bound(Oid relid);
+extern int64 lakehouse_managed_cut_count(Oid relid);
+extern LakehouseWriteEntry *lakehouse_find_write_entry(Oid relid);
+extern bool lakehouse_has_unpublished_staged_rows(Relation rel);
+extern bool lakehouse_ddl_layout_is_fixed(Relation rel);
+extern bool lakehouse_has_pending_v3_tombstone(Relation rel);
+extern bool lakehouse_ddl_running_alter_table(void);
+extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
+extern LakehouseWriteEntry *get_write_entry(Relation rel);
+
+extern Oid	get_managed_tables_relid(void);
+
+/*
+ * The relation's published-base pointer (managed_tables.base_snapshot_id,
+ * extension 1.38): the snapshot a staged read pins; 0 when NULL. *present
+ * is false when the installed SQL has no such column or the relation has
+ * no attach row: the ledger's own record decides then.
+ */
+extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
+
+/*
+ * One statement on an extension table as its owner, under a fresh snapshot;
+ * connects SPI of its own (nested is fine) and leaves no result behind.
+ * Returns SPI_execute's status.
+ */
+extern int	lakehouse_internal_exec(const char *table, const char *sql,
+									bool read_only);
+extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
+extern void register_publisher_worker(void);
+extern Oid	capture_table_owner(const char *name, bool missing_ok);
+extern void install_lakehouse_managed_scan(void);
+extern Oid	lakehouse_am_oid_if_exists(void);
+extern void install_lakehouse_managed_ddl(void);
+extern int	lakehouse_rel_write_mode(Relation rel);
+extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
+extern TableScanDesc lakehouse_begin_managed_worker_scan(Relation rel,
+														 Snapshot snapshot,
+														 const char *pred_json,
+														 List *projection_attrs,
+														 const char *plan_json,
+														 pg_atomic_uint32 *claim_next);
+extern char *lakehouse_export_scan_plan(TableScanDesc scan, bool *has_session,
+										char *errbuf, size_t errlen);
+extern bool lakehouse_scan_parallel_capable(TableScanDesc scan);
+extern bool lakehouse_table_needs_serial_read(Oid relid);
+extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim_next);
+extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
+														 Snapshot snapshot,
+														 const char *pred_json,
+														 List *projection_attrs, bool cut_candidate);
+extern bool lakehouse_managed_scan_explain_stats(TableScanDesc scan,
+												 uint64 *tasks_out,
+												 uint64 *files_examined_out,
+												 uint64 *files_pruned_out, int *projected_out);
+
+#endif							/* LAKEHOUSE_TABLEAM_H */

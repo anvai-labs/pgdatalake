@@ -1,22 +1,26 @@
 # 06 — Parquet Execution: Scans, Pushdown, Parallelism
 
+The [physical batch and owned-stream contract](modules/02d-embedded-published-reader.md) governs consumers of a pinned published scan. It distinguishes a filtered physical batch, a visible result and terminal EOF.
+
 ## 1. Scan planning pipeline
 
 ```
 SQL query
-  → planner: iceberg_scan_plan(rel, quals, targetlist, sortclauses)
-      1. resolve snapshot (statement snapshot pinning, doc 07)
-      2. Iceberg Expression from quals (only pushdown-safe node classes)
-      3. partition pruning: prune manifests by partition stats
-      4. metrics pruning: per-column min/max/null-count/NDV in manifest entries
-      5. row-group pruning: Parquet footer statistics per task
-      6. task emission: list of ScanTask {data_file, delete_files[], residual}
-  → executor: N parallel workers each take K tasks (K = scan_tasks_per_worker)
-      worker: open files → arrow RecordBatches → TupleTableSlot (virtual, then
-      minimal materialization only where PG demands it)
-      residual expressions evaluated by Postgres (rest of quals re-checked
-      generically — never trust pushdown alone)
+  → FDW planner: use local statistics, project columns and translate safe quals
+  → FDW executor: authorize and resolve one statement snapshot (doc 07)
+      prune manifests and files using partition bounds and metrics
+      emit ScanTask entries with data files, delete files and residual quals
+      walk the task list and prune row groups using Parquet footer statistics
+      decode projected Arrow batches and fill PostgreSQL slots
+      evaluate residual quals in PostgreSQL
 ```
+
+For the proposed runtime join-bound path, the extension admits a legal join
+and exposes the complete build on execution demand. The Anvai Lake kernel
+derives the bound, prunes the probe, and schedules reads for surviving groups.
+The same contract applies to an FDW pin, the published arm of a certified
+managed cut, or an embedded scan. PostgreSQL retains the exact join, visibility
+checks and residuals. [Kernel and host responsibilities](modules/02d-embedded-published-reader.md#physical-tile-selection)
 
 **Never trust, always re-check**: any predicate handed to the core (metrics/
 row-group pruning) is re-evaluated on returned rows.
@@ -31,12 +35,16 @@ types, and collations whose semantics the byte-order pruner can model:
 - **Operator identity, not spelling**: only pg_catalog operators push
   (`OPEROID` → `oprnamespace`); a user operator that shares the name
   `=`/`<` has different semantics and stays local.
-- **Type allowlist**: int2/int4/int8 (exact binary), date (+10957 days),
-  timestamp/timestamptz (+946684800000000 µs epoch), float4/float8
-  (shortest round-trip out; NaN/Inf stay local), text/varchar/name.
-  Everything else stays local — pushdown eligibility must not call
-  arbitrary user-defined output functions. bpchar is excluded (its
-  trailing-blank-insensitive equality is not byte equality).
+- **Literal types.** The SQL translator currently admits `int2`, `int4`,
+  `int8`, `text`, `varchar` and `name` where the operator and collation
+  qualify. Date and timestamp comparisons remain local until the contract
+  conveys units and rounding. Floating predicates remain with the host.
+  Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
+  different rounding and ordering rules. The shared Rust predicate path
+  therefore retains floating partitions, files, row groups and rows even
+  if a caller passes comparison JSON directly. This includes an integer
+  JSON literal applied to a floating column. Floating data can still be
+  projected normally.
 - **Collation rules**: ordering (`< <= > >=`) pushes only under
   byte-ordered collations (C); equality (`=`) pushes only under
   deterministic collations. Otherwise the qual stays local — locale
@@ -53,22 +61,21 @@ types, and collations whose semantics the byte-order pruner can model:
   the scan; all now equal ground truth, while deterministic-eq and
   C-ordered pushdowns still prune correctly.
 
-## 2. What pushes down (v1)
+## 2. Admitted reader operations
 
-| Pushdown | Mechanism | Applies to |
-|---|---|---|
-| Projection (column selection) | Parquet column readers only materialize needed columns | both kinds |
-| Equality/range on partition columns | manifest partition-value filtering | both |
-| Min/max/null-count on any column with metrics | manifest entry statistics | both |
-| `IS NULL`/`IS NOT NULL` | null-count statistics | both |
-| Row-group stats | footer min/max per chunk | both |
-| LIMIT without ORDER BY | task-count short-circuit | both |
-| LIMIT with matching sort order | Iceberg SortOrder-aware short-circuit (v2) | both |
-| Aggregates min/max/count on metrics (`lakehouse.metadata_only`) | GUC-gated metadata-only plans answering from statistics (v2) | both |
-| Joins → co-partitioned hash join (partition column equality) | distribution hint (v3) | both |
+| Operation | Current boundary |
+|---|---|
+| Projection | Parquet decodes admitted physical columns. Include any columns needed for residual checks and applicable deletes. |
+| Identity-partition equality | Prove the schema source ID and partition member through the active spec. Decline floating fields. |
+| File and row-group pruning | Use supported exact comparisons and conservative bounds. Keep candidates when type, statistics or delete ordinals are uncertain. |
+| Join-key bounds | Use complete integer build keys for qualified execution paths and preserve the original join and its residuals. [Join-bound contract](modules/02c-parquet-range-delivery.md#r5-prune-with-a-complete-join-key-bound) |
+| Metadata `COUNT(*)` | Qualified paths prove the visible count from the selected pin and applicable overlay, or fall back to ordinary visible rows. [Managed visibility](modules/03-managed-visibility.md) |
+| Correlated existence | PostgreSQL can rewrite qualified `COUNT(*) > 0` shapes to SQL `EXISTS` and choose the execution plan. [Count-existence contract](19-query-shape-taxonomy-and-cost-model.md#count-existence-planning-and-telemetry) |
 
-Not pushed down: text search, JSONB ops (unless variant — fast-follow), function
-calls, volatile quals. Residual evaluation remains in Postgres in all cases.
+Generic metadata `MIN`/`MAX`, null-count filters, sort-order-based `LIMIT`,
+and co-partitioned execution remain proposed capabilities. Ordinary
+executor `LIMIT` can stop future pulls. The host still evaluates the
+original predicates on retained rows.
 
 ## 3. Deletes strategy (UPDATE/DELETE/MERGE)
 
@@ -182,6 +189,26 @@ consumers.)*
   precision < 6 rounding, numeric widths, float4 double-rounding edge)
   falls back to `pg_datalake_rows_batch_cell_text` + `InputFunctionCall`
   — byte-identical text to the old renderer. Never a misread.
+- The timestamp fast path is `timestamp_in`'s rule on the file's value
+  (#186): the epoch shift with its overflow check, `IS_VALID_TIMESTAMP`
+  (the not-finite sentinels, a value that shifts onto one, and anything
+  outside PostgreSQL's range are refused with `22008`, as the text path
+  refuses them), then `AdjustTimestampForTypmod`'s rounding ON THE
+  POSTGRESQL-EPOCH value — away from zero, so an exact half second before
+  2000 rounds down and one after 2000 rounds up; the rounding cannot leave
+  the range for a value a file can hold. Rounding the file's 1970-epoch
+  value once disagreed by one
+  unit on every exact half of 1970..2000, and a value that shifted onto
+  `DT_NOBEGIN` once read back as `-infinity`. `batch-pull-check.c` pins the
+  two pure steps; `timestamp-fast-path-check.py` reads lower-precision
+  columns over files written at full precision, against PostgreSQL's own
+  cast.
+- The date fast path is `date_in`'s range (`IS_VALID_DATE`) in the file's
+  epoch (#204): its upper bound was once the Datum's `INT32_MAX`, 2,451,699
+  days past the last valid date (5874897-12-31), so a file value for a later
+  date passed where the text path errors; the lower bound is checked before
+  the epoch shift, so the shift cannot overflow. `batch-pull-check.c` pins
+  it.
 - **Row identity law:** `live_idx` is batch-LOCAL (a buffer index); the
   tombstone/TID identity is `start_abs + live_idx[k]` (position deletes
   are file-scoped, doc 07). Conflating the two silently retargeted
@@ -217,26 +244,47 @@ consumers.)*
 
 ## 5. Parallelism & EXPLAIN
 
-- `Parallel Safe` AM scans: leader plans, workers claim tasks from a shared queue
-  in the parallel DSM segment (task = data file + delete set; unit granularity
+One PostgreSQL backend drives the scan cursor. Stock and fork FDWs can
+overlap Parquet file opens within an authorized tile. The fork TableAM uses
+the same limit and opener for a managed cut's selected base. Local overlay
+rows stay with the backend that owns the statement snapshot.
+[File-open limits and observability](modules/02d-embedded-published-reader.md#setting-scope-and-capacity-across-connections)
 
+One backend resolves the FDW snapshot
+and reuses its task list for the statement. A ref-movement test appends
+after the catalog response has been captured for a table with an existing
+snapshot and one awaiting its first snapshot. Each scan keeps the exact
+original result with one catalog LOAD, even when the planner is configured
+to favor workers.
 
-*(13-review #7 amendment, 2026-11-20 — per-node queues + pinned-snapshot
-workers.)* Parallel coordination is per-executor-node — never a process
-global (two scans in one query claimed from or cleared one another's
-queue). The stable-task-mapping contract: the LEADER's Begin resolves the
-concrete snapshot (per-execution — the plancache-fresh boundary; named
-refs and "current" resolve once, here) and InitializeDSM records it;
-each worker, whose own Begin may have resolved a different current
-snapshot under a concurrent commit, RE-PINS its session to the leader's
-id when they differ. Every process plans the same immutable snapshot, so
-task index N means the same file everywhere. The partial path is created
-only when `consider_parallel` holds (path invariant). Live acceptance:
-serial == parallel(2 workers) == leader-participation-off multisets
-(self-join, two distinct foreign scans, serial×parallel mix, correlated
-rescan), each row exactly once; the pre-fix leader-off run duplicated
-rows 4× (workers never received the shared queue — Begin runs before the
-DSM hooks in workers too), caught and fixed by this matrix.  `scan_tasks_per_worker` merges small files).
+FDW parallel paths are restored (2026-12-05, spec 22 follow-up Slice 2) on
+the terms they were gated on: the leader publishes its authorized task list
+and an explicit no-snapshot result in per-node DSM state before workers open
+data. Qualification holds — exact serial/parallel multiplicities with leader
+participation both on and off, including ref movement, two foreign scans in
+one statement, and rescan. The work description is the exported plan, bounded
+by the manifest inventory and sized by `EstimateDSMForeignScan`; worker
+storage access uses each process's own `USER MAPPING` credentials, because the
+export carries none; and every task is opened by exactly one process through
+the shared task counter. The serial foreign path is parallel-unsafe, so a
+worker never loads a foreign table on its own: one snapshot per foreign scan
+per statement. To keep small dimension tables (below
+`min_parallel_table_scan_size`) from starving `Parallel Hash Join` on larger
+fact scans, both the FDW and managed `CustomScan` still offer a 1-worker
+`parallel_aware` partial path when `max_parallel_workers_per_gather > 0` and
+`rel_parallel_workers != 0`, dividing `rows` by `lakehouse_parallel_divisor`
+for exact hash-table sizing while keeping `total_cost` undivided so standalone
+scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
+forces a plan that was already executed or is asked to stop early to run
+without parallelism. On the managed face an `ExecutorRun` hook applies the
+same lever — a statement that holds a plain managed scan, or a managed table
+with state only the leader can see (staged rows, tombstones, a truncate
+intent) or a non-base read shape at execution time (staged mode, a bound
+cut), runs without parallelism for that execution; inside a parallel-aware
+parent the leader is merely one participant, so no "workers idle, leader
+serial" fallback exists. See the
+[reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
+
 - Skew handling: repartition pass re-enqueues tasks when a worker finishes 80% of
   its claimed set (v2).
 - EXPLAIN (ANALYZE on scans):
@@ -260,3 +308,12 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 
 `CREATE INDEX` on a USING lakehouse FORMAT iceberg table → ERROR with hint listing the above.
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
+
+## Superseded
+
+On 2026-12-04, the admitted reader operations replaced the original v1
+pushdown table. The old table listed temporal and floating literals as
+eligible and included generic null-count filters, metadata aggregates,
+sort-aware LIMIT and co-partitioned joins. The current contract keeps
+temporal conversion and floating comparisons with the SQL host and lists
+the metadata optimizations with implemented eligibility checks.

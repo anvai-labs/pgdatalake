@@ -1,0 +1,16 @@
+fdw.c
+fdw_plan.c
+fdw_stats.c
+fdw_exec.c
+join_bound.c
+reader_admission.c
+batch_fill.c
+lakehouse_sql.c
+fdw_analyze.c
+agg_pullup.c
+count_exists.c
+reader_quals.c
+reader_scope.c
+lakehouse_rowcodec.c
+fdw_modify.c
+fdw_join_guard.c

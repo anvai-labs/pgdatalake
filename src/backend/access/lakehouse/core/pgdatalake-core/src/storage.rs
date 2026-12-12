@@ -4,38 +4,97 @@
 //! ADLS/GCS land in M3). Blocking surface: the C glue is synchronous, so a
 //! shared single-thread tokio runtime lives behind these calls.
 
-use std::sync::OnceLock;
+use std::{future::Future, sync::OnceLock, time::Duration};
 
 use object_store::{ObjectStore, PutPayload};
 
 use crate::catalog::metadata::TableMetadata;
+use crate::parquet::{GroupReadPolicy, ReadWindowGrowth};
+use crate::read_profile::{measure, Timer};
+
+mod request_meter;
+mod transport;
+pub(crate) use request_meter::{begin_request_capture, end_request_capture};
+pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
+pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
+use transport::{ReadTransport, ScopedS3Connector};
 
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum StorageError {
     NotFound(String),
+    ReadDenied(String),
     Http(String),
     Decode(String),
     Config(String),
+    ReadInterrupted,
     /// REST catalog 409 CommitFailedException-equivalent: a concurrent
     /// writer won, or the object already exists. Distinct so callers react
     /// by TYPE, never by searching error strings for "409" (13-review #6).
     Conflict(String),
+    CommitStateUnknown(String),
+    /// Spec 15 §4.3.2: the table carries certified publications (a snapshot
+    /// stamped by the bound transport on `main`); a legacy publish here would
+    /// stop every certified read of the table at the last certified pin
+    /// below it. A permanent refusal, never a transport failure.
+    CertifiedTarget(String),
+    /// The provider refused a conditional read (HTTP 412): the object is not
+    /// the one `If-Match` named. Distinct for the same reason as `Conflict`.
+    Precondition(String),
 }
 
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StorageError::NotFound(m) => write!(f, "object not found: {m}"),
+            StorageError::ReadDenied(m) => write!(f, "storage read denied: {m}"),
             StorageError::Http(m) => write!(f, "storage IO error: {m}"),
             StorageError::Decode(m) => write!(f, "storage decode error: {m}"),
             StorageError::Config(m) => write!(f, "storage config error: {m}"),
+            StorageError::ReadInterrupted => write!(f, "storage read interrupted"),
             StorageError::Conflict(m) => write!(f, "storage conflict: {m}"),
+            StorageError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
+            StorageError::CertifiedTarget(m) => {
+                write!(f, "the table carries certified publications: {m}")
+            }
+            StorageError::Precondition(m) => write!(f, "storage precondition failed: {m}"),
         }
     }
 }
 
 impl std::error::Error for StorageError {}
+
+impl From<object_store::Error> for StorageError {
+    fn from(error: object_store::Error) -> Self {
+        match error {
+            object_store::Error::NotFound { path, source } => {
+                Self::NotFound(format!("{path}: {source}"))
+            }
+            object_store::Error::Precondition { path, source } => {
+                Self::Precondition(format!("{path}: {source}"))
+            }
+            error => Self::Http(error.to_string()),
+        }
+    }
+}
+
+impl StorageError {
+    fn from_provider_read(error: object_store::Error) -> Self {
+        // Provider error bodies and request URLs can contain credentials.
+        match error {
+            object_store::Error::PermissionDenied { .. } => {
+                Self::ReadDenied("object provider denied access".into())
+            }
+            object_store::Error::Unauthenticated { .. } => {
+                Self::ReadDenied("object provider rejected authentication".into())
+            }
+            object_store::Error::Precondition { .. } => {
+                Self::Precondition("object is not the one the condition named".into())
+            }
+            other => other.into(),
+        }
+    }
+}
 
 /// A parsed table/file location.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,11 +150,16 @@ pub fn parse_location(loc: &str) -> Result<Location, StorageError> {
 /// S3 connection options, assembled from the effective catalog config
 /// (defaults overlaid by overrides; doc 03 §2 merge order) plus client-side
 /// credentials that the Postgres layer supplies from secure settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct S3Options {
     pub endpoint: Option<String>,
     pub region: Option<String>,
+    /// Credentials never travel in an exported plan: an export crosses a
+    /// shared-memory boundary, so these are left out on serialization and the
+    /// importing process supplies its own (`set_s3_credentials`).
+    #[serde(skip_serializing, default)]
     pub access_key_id: Option<String>,
+    #[serde(skip_serializing, default)]
     pub secret_access_key: Option<String>,
     pub path_style: bool,
 }
@@ -170,46 +234,325 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// An open handle to one object-store location.
-pub struct StorageIo {
-    /// Cache namespace (spec 15 §6.2): endpoint+bucket for S3-family
-    /// stores, local-root for file stores — paths are only unique within
-    /// a warehouse, so every cached key is scoped by this.
-    pub scope_id: String,
-    store: Box<dyn ObjectStore>,
+// A newly opened network client must re-establish access with the provider.
+static NEXT_REMOTE_CACHE_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Observe interruption on the calling thread without unwinding through Rust.
+pub(crate) type ReadInterruptProbe = extern "C" fn() -> bool;
+
+/// Per-open cooperative cancellation for blocking native readers.
+#[derive(Clone, Default, Debug)]
+pub struct ReadCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ReadCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        if self.is_cancelled() {
+            Err(StorageError::ReadInterrupted)
+        } else {
+            Ok(())
+        }
+    }
 }
+
+#[derive(Clone)]
+pub(crate) enum ReadInterrupt {
+    Probe(ReadInterruptProbe),
+    Token(ReadCancellation),
+}
+
+impl ReadInterrupt {
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        if self.interrupted() {
+            Err(StorageError::ReadInterrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn interrupted(&self) -> bool {
+        match self {
+            Self::Probe(f) => f(),
+            Self::Token(token) => token.is_cancelled(),
+        }
+    }
+}
+
+pub(crate) async fn wait_for_read<T>(
+    probe: Option<&ReadInterrupt>,
+    request: impl Future<Output = T>,
+) -> Result<T, StorageError> {
+    let Some(interrupted) = probe else {
+        return Ok(request.await);
+    };
+    if interrupted.interrupted() {
+        return Err(StorageError::ReadInterrupted);
+    }
+    // Poll on the caller's thread. Dropping the future ends the local
+    // wait without moving PostgreSQL state onto a transport thread.
+    let interrupt = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if interrupted.interrupted() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = interrupt => Err(StorageError::ReadInterrupted),
+        result = request => Ok(result),
+    }
+}
+
+/// What the response to a ranged GET carries about the whole object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMetadata {
+    /// The object's full length, as the response's `Content-Range` names it.
+    pub size: u64,
+    /// The object's `ETag`, when the store sent one.
+    pub e_tag: Option<String>,
+}
+
+/// What the provider answered to a one-byte conditional GET (spec 23 §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Validation {
+    /// 304: the object is the one the `ETag` named.
+    NotModified,
+    /// 206: it is another object now. The response names its `ETag` and
+    /// its full length.
+    Changed(ObjectMetadata),
+}
+
+/// An open handle to one object-store location.
+///
+/// Cheap to CLONE (the store is behind an Arc): P0b's `RangedReader` owns
+/// a clone because parquet's `ChunkReader` consumers require 'static.
+#[derive(Clone)]
+pub struct StorageIo {
+    /// Storage cache identity. Clones share an open handle's identity.
+    pub(crate) scope_id: std::sync::Arc<str>,
+    store: std::sync::Arc<dyn ObjectStore>,
+    read_interrupt: Option<ReadInterrupt>,
+    pub(crate) read_coalescing: bool,
+    pub(crate) continued_file: bool,
+    pub(crate) group_read_policy: GroupReadPolicy,
+    pub(crate) parallel_small_ranges: bool,
+    pub(crate) range_prefetch_concurrency: usize,
+    pub(crate) read_window_growth: ReadWindowGrowth,
+    /// The length the manifest declares for the object this handle opens,
+    /// when the scan trusts it (spec 23 §5). A Parquet footer is then read
+    /// without a HEAD, and a response to a footer range must name it.
+    declared_len: Option<u64>,
+    /// The principal an unbound S3 handle was opened for (spec 23 §6): what
+    /// the metadata store's entries are keyed by. A bound read's handles
+    /// carry none: its objects are admitted by the read's root and never
+    /// reach the store. Neither do local and `http` handles.
+    authority: Option<crate::reuse::store::Authority>,
+}
+
+/// Process-local storage-operation counters for serial diagnostics.
+/// Completed HEADs, whole-object reads and range reads are counted
+/// separately. Bounded streams count logical opens and consumed bytes,
+/// including partial bodies. REST catalog calls bypass these counters.
+/// An independent recorder observes wire attempts.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginCounters {
+    pub head_gets: u64,
+    pub whole_gets: u64,
+    pub whole_bytes: u64,
+    pub range_gets: u64,
+    pub range_bytes: u64,
+    pub stream_gets: u64,
+    pub stream_bytes: u64,
+}
+
+// Resetting the SQL diagnostic moves its baseline. Concurrent instrumentation
+// can still difference the monotonic counters over an executor call.
+#[derive(Default)]
+struct OriginMeter {
+    total: OriginCounters,
+    reset_at: OriginCounters,
+}
+static ORIGIN: std::sync::LazyLock<std::sync::Mutex<OriginMeter>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
+    // The tests of one process run in parallel, so a test that needs an
+    // exact count captures what its own thread records.
+    #[cfg(test)]
+    ORIGIN_CAPTURE.with(|capture| {
+        if let Some(counters) = capture.borrow_mut().as_mut() {
+            f(counters);
+        }
+    });
+    f(&mut ORIGIN.lock().unwrap().total);
+}
+
+pub(crate) fn origin_lifetime() -> OriginCounters {
+    ORIGIN.lock().unwrap().total
+}
+
+/// Snapshot logical origin operations since the diagnostic reset.
+pub fn origin_snapshot() -> OriginCounters {
+    let meter = ORIGIN.lock().unwrap();
+    let (total, base) = (&meter.total, &meter.reset_at);
+    OriginCounters {
+        head_gets: total.head_gets - base.head_gets,
+        whole_gets: total.whole_gets - base.whole_gets,
+        range_gets: total.range_gets - base.range_gets,
+        stream_gets: total.stream_gets - base.stream_gets,
+        whole_bytes: total.whole_bytes - base.whole_bytes,
+        range_bytes: total.range_bytes - base.range_bytes,
+        stream_bytes: total.stream_bytes - base.stream_bytes,
+    }
+}
+
+pub fn origin_reset() {
+    let mut meter = ORIGIN.lock().unwrap();
+    meter.reset_at = meter.total;
+}
+
+#[cfg(test)]
+thread_local! {
+    static REMOTE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// What this thread's origin capture holds (tests only). The process's
+// counters are every test's at once.
+#[cfg(test)]
+thread_local! {
+    static ORIGIN_CAPTURE: std::cell::RefCell<Option<OriginCounters>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Count this thread's origin operations until the matching
+/// `end_origin_capture`.
+#[cfg(test)]
+pub(crate) fn begin_origin_capture() {
+    ORIGIN_CAPTURE.with(|capture| *capture.borrow_mut() = Some(OriginCounters::default()));
+}
+
+/// Stop the capture started by `begin_origin_capture` and return its counters.
+#[cfg(test)]
+pub(crate) fn end_origin_capture() -> OriginCounters {
+    ORIGIN_CAPTURE.with(|capture| {
+        capture
+            .borrow_mut()
+            .take()
+            .expect("end_origin_capture without a begin_origin_capture")
+    })
+}
+
+/// How many storage handles a remote location has opened on this thread.
+#[cfg(test)]
+pub(crate) fn test_remote_opens() -> u64 {
+    REMOTE_OPENS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn count_remote_open() {
+    REMOTE_OPENS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn count_remote_open() {}
 
 impl StorageIo {
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
+        Self::open_inner(loc, s3, false, None, false, None)
+    }
+
+    pub(crate) fn open_bound_s3(loc: &Location, s3: &S3Options) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, None, transport::enabled(), None)
+    }
+
+    pub(crate) fn open_bound_s3_metered(
+        loc: &Location,
+        s3: &S3Options,
+        meter: &S3RequestMeter,
+    ) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, None, transport::enabled(), Some(meter))
+    }
+
+    pub(crate) fn open_bound_s3_with_credentials(
+        loc: &Location,
+        s3: &S3Options,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+    ) -> Result<Self, StorageError> {
+        Self::open_bound(loc, s3, credentials, false, None)
+    }
+
+    fn open_bound(
+        loc: &Location,
+        s3: &S3Options,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+        reuse_transport: bool,
+        meter: Option<&S3RequestMeter>,
+    ) -> Result<Self, StorageError> {
+        if !matches!(loc, Location::S3 { .. }) || s3.endpoint.is_none() || s3.region.is_none() {
+            return Err(StorageError::Config(
+                "bound S3 access requires explicit transport".into(),
+            ));
+        }
+        Self::open_inner(loc, Some(s3), true, credentials, reuse_transport, meter)
+    }
+
+    fn open_inner(
+        loc: &Location,
+        s3: Option<&S3Options>,
+        scoped: bool,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+        reuse_transport: bool,
+        meter: Option<&S3RequestMeter>,
+    ) -> Result<Self, StorageError> {
         let store: Box<dyn ObjectStore> = match loc {
             Location::Local { root } => open_local_store(root, local_stores_allowed())?,
             Location::S3 { bucket, .. } => {
                 let opts = s3.ok_or_else(|| {
                     StorageError::Config("s3 location requires S3Options".to_string())
                 })?;
-                // 13-review #6: ambient cloud credential fallback is
-                // removed — no static keys means a loud config error
-                // (pointing at the user mapping), never an IMDS probe.
-                let (Some(ak), Some(sk)) = (&opts.access_key_id, &opts.secret_access_key) else {
+                let mut b = object_store::aws::AmazonS3Builder::new()
+                    .with_bucket_name(bucket)
+                    .with_allow_http(s3_allow_http(opts.endpoint.as_deref()));
+                if let Some(credentials) = credentials {
+                    b = b.with_credentials(credentials);
+                } else if let (Some(ak), Some(sk)) = (&opts.access_key_id, &opts.secret_access_key)
+                {
+                    b = b.with_access_key_id(ak).with_secret_access_key(sk);
+                } else {
                     return Err(StorageError::Config(
                         "static S3 credentials missing: set s3_access_key/s3_secret_key \
                          on the user mapping (ambient cloud-credential fallback is disabled)"
                             .into(),
                     ));
-                };
-                let mut b = object_store::aws::AmazonS3Builder::new()
-                    .with_bucket_name(bucket)
-                    .with_allow_http(s3_allow_http(opts.endpoint.as_deref()))
-                    .with_access_key_id(ak)
-                    .with_secret_access_key(sk);
+                }
                 if let Some(ep) = &opts.endpoint {
                     b = b.with_endpoint(ep);
                 }
                 if let Some(r) = &opts.region {
                     b = b.with_region(r);
                 }
-                if let (Some(k), Some(sec)) = (&opts.access_key_id, &opts.secret_access_key) {
-                    b = b.with_access_key_id(k).with_secret_access_key(sec);
+                if scoped {
+                    b = b.with_virtual_hosted_style_request(false);
+                }
+                let pooled = opts
+                    .endpoint
+                    .as_deref()
+                    .filter(|_| reuse_transport)
+                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
+                if let Some(connector) = pooled {
+                    b = b.with_http_connector(connector);
+                } else if scoped {
+                    b = b.with_http_connector(ScopedS3Connector(meter.cloned()));
                 }
                 Box::new(b.build().map_err(|e| StorageError::Config(e.to_string()))?)
             }
@@ -227,17 +570,131 @@ impl StorageIo {
         // bucket), or relative to the prefix for Local (which is why the
         // local store is opened rooted). No re-prefixing happens here.
         //
-        // cache namespace: endpoint+bucket (S3), the local root, or the
-        // http URL — the only globally-unique identity of a store
+        if matches!(loc, Location::S3 { .. }) {
+            count_remote_open();
+        }
         let scope_id = match loc {
             Location::Local { root } => format!("local:{root}"),
-            Location::S3 { bucket, .. } => format!(
-                "s3:{}:{bucket}",
-                s3.and_then(|o| o.endpoint.as_deref()).unwrap_or("aws")
-            ),
-            Location::Http { url } => format!("http:{url}"),
+            Location::S3 { .. } | Location::Http { .. } => {
+                use std::sync::atomic::Ordering::Relaxed;
+
+                let scope = NEXT_REMOTE_CACHE_SCOPE
+                    .try_update(Relaxed, Relaxed, |value| value.checked_add(1))
+                    .map_err(|_| StorageError::Config("remote cache scope exhausted".into()))?;
+                format!("remote:{scope}")
+            }
         };
-        Ok(Self { scope_id, store })
+        // Only an unbound S3 handle has a principal to keep entries under:
+        // the endpoint, region and keys it was opened with, and its bucket.
+        let authority = match (loc, scoped) {
+            (Location::S3 { bucket, .. }, false) => {
+                s3.map(|s3| crate::reuse::store::Authority::s3(bucket, s3))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            scope_id: scope_id.into(),
+            store: std::sync::Arc::from(store),
+            read_interrupt: None,
+            group_read_policy: GroupReadPolicy::default(),
+            read_coalescing: false,
+            continued_file: false,
+            parallel_small_ranges: false,
+            range_prefetch_concurrency: 1,
+            read_window_growth: ReadWindowGrowth::Off,
+            declared_len: None,
+            authority,
+        })
+    }
+
+    /// The principal this handle was opened for, when it is one the metadata
+    /// store keeps entries under (spec 23 §6).
+    pub(crate) fn reuse_authority(&self) -> Option<&crate::reuse::store::Authority> {
+        self.authority.as_ref()
+    }
+
+    /// Set the Parquet read-window policy for scans opened with this handle.
+    #[must_use]
+    pub(crate) fn with_read_window_growth(mut self, growth: ReadWindowGrowth) -> Self {
+        self.read_window_growth = growth;
+        self
+    }
+
+    /// Trust the manifest's `file_size_in_bytes` for the object this handle
+    /// opens (spec 23 §5): the Parquet opener sends no HEAD and holds the
+    /// store to this length.
+    #[must_use]
+    pub(crate) fn with_declared_len(mut self, len: u64) -> Self {
+        self.declared_len = Some(len);
+        self
+    }
+
+    pub(crate) fn declared_len(&self) -> Option<u64> {
+        self.declared_len
+    }
+
+    /// A plain handle over a test-supplied store, with the cache identity
+    /// `scope`: for stores a test observes directly.
+    #[cfg(test)]
+    pub(crate) fn test_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
+        Self {
+            scope_id: scope.into(),
+            store: std::sync::Arc::from(store),
+            read_interrupt: None,
+            group_read_policy: GroupReadPolicy::default(),
+            read_coalescing: false,
+            continued_file: false,
+            parallel_small_ranges: false,
+            range_prefetch_concurrency: 1,
+            read_window_growth: ReadWindowGrowth::Off,
+            declared_len: None,
+            authority: None,
+        }
+    }
+
+    /// Give a test handle the principal an unbound handle opened with
+    /// `bucket` and `s3` would carry.
+    #[cfg(test)]
+    pub(crate) fn test_with_authority(mut self, bucket: &str, s3: &S3Options) -> Self {
+        self.authority = Some(crate::reuse::store::Authority::s3(bucket, s3));
+        self
+    }
+
+    pub(crate) fn with_read_interrupt(mut self, probe: Option<ReadInterruptProbe>) -> Self {
+        if let Some(probe) = probe {
+            self.read_interrupt = Some(ReadInterrupt::Probe(probe));
+        }
+        self
+    }
+
+    pub(crate) fn with_cancellation(mut self, token: ReadCancellation) -> Self {
+        self.read_interrupt = Some(ReadInterrupt::Token(token));
+        self
+    }
+
+    pub(crate) fn read_interrupt(&self) -> Option<&ReadInterrupt> {
+        self.read_interrupt.as_ref()
+    }
+
+    pub(crate) fn native_cancellation(&self) -> Option<&ReadCancellation> {
+        match &self.read_interrupt {
+            Some(ReadInterrupt::Token(token)) => Some(token),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        request: impl Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, StorageError> {
+        runtime().block_on(wait_for_read(self.read_interrupt.as_ref(), request))?
+    }
+
+    fn read_object<T>(
+        &self,
+        request: impl Future<Output = Result<T, object_store::Error>>,
+    ) -> Result<T, StorageError> {
+        self.read(async { request.await.map_err(StorageError::from_provider_read) })
     }
 
     fn full_path(key: &str) -> object_store::path::Path {
@@ -246,19 +703,108 @@ impl StorageIo {
 
     /// GET one object as bytes; 404s map to `StorageError::NotFound`.
     pub fn get_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
+        self.get_bytes_with_meta(key, None).map(|(bytes, _)| bytes)
+    }
+
+    /// `get_bytes`, also returning what the response carries about the
+    /// object: its `ETag`, when the store sent one. Same request and
+    /// accounting. With `if_match` the read is bound to that validator: a
+    /// 412 is `StorageError::Precondition` and counts nothing.
+    pub(crate) fn get_bytes_with_meta(
+        &self,
+        key: &str,
+        if_match: Option<&str>,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        use object_store::GetOptions;
         let path = Self::full_path(key);
-        match runtime().block_on(self.store.get(&path)) {
-            Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
-                    .map_err(|e| StorageError::Http(e.to_string()))?;
-                Ok(bytes.to_vec())
-            }
-            Err(object_store::Error::NotFound { path, source }) => {
-                Err(StorageError::NotFound(format!("{path}: {source}")))
-            }
-            Err(e) => Err(StorageError::Http(e.to_string())),
-        }
+        let opts = GetOptions {
+            if_match: if_match.map(str::to_string),
+            ..Default::default()
+        };
+        let response = measure(
+            |p| &mut p.whole_headers_ns,
+            || self.read_object(self.store.get_opts(&path, opts)),
+        )?;
+        let meta = ObjectMetadata {
+            size: response.meta.size,
+            e_tag: response.meta.e_tag.clone(),
+        };
+        let bytes = measure(
+            |p| &mut p.whole_body_ns,
+            || self.read_object(response.bytes()),
+        )?;
+        origin_record(|o| {
+            o.whole_gets += 1;
+            o.whole_bytes += bytes.len() as u64;
+        });
+        Ok((bytes.to_vec(), meta))
+    }
+
+    /// The one-byte conditional GET of a stored object (spec 23 §6, spec 21
+    /// §6.1): `GET` with `Range: bytes=0-0` and `If-None-Match: <etag>`,
+    /// under this handle's credentials. A 304 is `NotModified`; a 206 whose
+    /// `Content-Range` is `bytes 0-0/<length>` is `Changed`. A 401, 403 and
+    /// 404 are the refusals of any read; anything else, a full body to the
+    /// ranged request included, is `Http` (or another provider error):
+    /// never an answer stored bytes may be served on. A probe answered 304
+    /// or 206 counts as a ranged read of its body's length; no other probe
+    /// counts.
+    pub(crate) fn validate(&self, key: &str, e_tag: &str) -> Result<Validation, StorageError> {
+        use object_store::{GetOptions, GetRange};
+        let path = Self::full_path(key);
+        let opts = GetOptions {
+            range: Some(GetRange::Bounded(0..1)),
+            if_none_match: Some(e_tag.to_string()),
+            ..Default::default()
+        };
+        let request = async {
+            let response = {
+                let _timer = Timer::new(|p| &mut p.range_headers_ns);
+                match self.store.get_opts(&path, opts).await {
+                    Err(object_store::Error::NotModified { .. }) => {
+                        origin_record(|o| o.range_gets += 1);
+                        return Ok(Validation::NotModified);
+                    }
+                    other => other.map_err(StorageError::from_provider_read)?,
+                }
+            };
+            let meta = ObjectMetadata {
+                size: response.meta.size,
+                e_tag: response.meta.e_tag.clone(),
+            };
+            let bytes = {
+                let _timer = Timer::new(|p| &mut p.range_body_ns);
+                collect_range_body(response).await?
+            };
+            origin_record(|o| {
+                o.range_gets += 1;
+                o.range_bytes += bytes.len() as u64;
+            });
+            Ok(Validation::Changed(meta))
+        };
+        self.read(request)
+    }
+
+    /// Object length via HEAD (P0b): the parquet `ChunkReader` needs the
+    /// file size to seek the footer. One stat per open — cheap, and NOT
+    /// cached (a stat is metadata, not the immutable-bytes the §6.2 law
+    /// is about). Not sent by a Parquet open that carries a declared
+    /// length (`with_declared_len`, spec 23 §5).
+    pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
+        self.read(self.stat_len_async(key))
+    }
+
+    pub(crate) async fn stat_len_async(&self, key: &str) -> Result<u64, StorageError> {
+        use object_store::ObjectStoreExt;
+        let path = Self::full_path(key);
+        let _timer = Timer::new(|p| &mut p.head_ns);
+        let meta = self
+            .store
+            .head(&path)
+            .await
+            .map_err(StorageError::from_provider_read)?;
+        origin_record(|o| o.head_gets += 1);
+        Ok(meta.size)
     }
 
     /// Ranged GET of `[offset, offset+len)` bytes (slice P0, spec 15
@@ -267,28 +813,192 @@ impl StorageIo {
     /// equal `&get_bytes(key)[offset..offset+len]` (tested). Out-of-range
     /// is an Http error from `object_store`, surfaced as-is.
     pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
+        self.read(self.get_range_async(key, offset, len))
+    }
+
+    pub(crate) async fn get_range_async(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.get_range_with_meta_async(key, offset, len)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// `get_range_async`, also returning what the response's metadata
+    /// carries about the whole object: its full length and its `ETag` (spec
+    /// 23 §5). Same request, accounting and body validation. A `file://`
+    /// store answers from the file it opened: the length it stat'ed on that
+    /// handle and an `ETag` built from inode, mtime and length.
+    pub fn get_range_with_meta(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.read(self.get_range_with_meta_async(key, offset, len))
+    }
+
+    pub(crate) async fn get_range_with_meta_async(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
         let opts = GetOptions {
-            range: Some(GetRange::Bounded({
-                let o = offset as usize;
-                let l = len as usize;
-                o..o.saturating_add(l)
-            })),
+            range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             ..Default::default()
         };
-        match runtime().block_on(self.store.get_opts(&path, opts)) {
-            Ok(res) => {
-                let bytes = runtime()
-                    .block_on(res.bytes())
-                    .map_err(|e| StorageError::Http(e.to_string()))?;
-                Ok(bytes.to_vec())
-            }
-            Err(object_store::Error::NotFound { path, source }) => {
-                Err(StorageError::NotFound(format!("{path}: {source}")))
-            }
-            Err(e) => Err(StorageError::Http(e.to_string())),
+        let response = {
+            let _timer = Timer::new(|p| &mut p.range_headers_ns);
+            self.store
+                .get_opts(&path, opts)
+                .await
+                .map_err(StorageError::from_provider_read)?
+        };
+        let meta = ObjectMetadata {
+            size: response.meta.size,
+            e_tag: response.meta.e_tag.clone(),
+        };
+        let bytes = {
+            let _timer = Timer::new(|p| &mut p.range_body_ns);
+            collect_range_body(response).await?
+        };
+        origin_record(|o| {
+            o.range_gets += 1;
+            o.range_bytes += bytes.len() as u64;
+        });
+        Ok((bytes, meta))
+    }
+
+    /// Hash a complete object without retaining its contents or using the scan cache.
+    pub(crate) fn sha256_bounded(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        deadline: std::time::Duration,
+    ) -> Result<[u8; 32], StorageError> {
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        self.stream_bounded(key, max_bytes, deadline, |chunk| hasher.update(chunk))?;
+        let mut digest = [0; 32];
+        digest.copy_from_slice(hasher.finish().as_ref());
+        Ok(digest)
+    }
+
+    /// Read the complete body for the manifest decoder, using the same range
+    /// and deadline as reconciliation.
+    pub(crate) fn get_bytes_bounded(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<u8>, StorageError> {
+        let mut bytes = Vec::new();
+        self.stream_bounded(key, max_bytes, deadline, |chunk| {
+            bytes.extend_from_slice(chunk);
+        })?;
+        Ok(bytes)
+    }
+
+    fn stream_bounded(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        deadline: std::time::Duration,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Result<(), StorageError> {
+        use object_store::{GetOptions, GetRange};
+        let Some(probe_end) = max_bytes.checked_add(1).filter(|_| max_bytes > 0) else {
+            return Err(StorageError::Config(
+                "invalid object read byte limit".into(),
+            ));
+        };
+        if deadline.is_zero() {
+            return Err(StorageError::Config("invalid object read deadline".into()));
         }
+        let path = Self::full_path(key);
+        let options = GetOptions {
+            range: Some(GetRange::Bounded(0..probe_end)),
+            ..Default::default()
+        };
+        origin_record(|o| o.stream_gets += 1);
+        self.read(async {
+            tokio::time::timeout(deadline, async {
+                let result = {
+                    let _profile = Timer::new(|p| &mut p.stream_headers_ns);
+                    self.store
+                        .get_opts(&path, options)
+                        .await
+                        .map_err(|error| match error {
+                            object_store::Error::NotFound { .. } => {
+                                StorageError::NotFound("scoped object is unavailable".into())
+                            }
+                            _ => StorageError::Http("could not read scoped object".into()),
+                        })?
+                };
+                let _profile = Timer::new(|p| &mut p.stream_body_ns);
+                let expected = result.meta.size;
+                if expected > max_bytes {
+                    return Err(StorageError::Config(
+                        "scoped object exceeds the byte limit".into(),
+                    ));
+                }
+                if result.range != (0..expected) {
+                    return Err(StorageError::Decode(
+                        "scoped object response is incomplete".into(),
+                    ));
+                }
+                let mut stream = result.into_stream();
+                let mut remaining = expected;
+                while let Some(chunk) =
+                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                {
+                    let chunk = chunk
+                        .map_err(|_| StorageError::Http("could not stream scoped object".into()))?;
+                    remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                        StorageError::Decode("scoped object exceeds its reported size".into())
+                    })?;
+                    origin_record(|o| o.stream_bytes += chunk.len() as u64);
+                    consume(&chunk);
+                }
+                if remaining != 0 {
+                    return Err(StorageError::Decode(
+                        "scoped object response is truncated".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| StorageError::Http("scoped object read deadline exceeded".into()))?
+        })
+    }
+
+    /// Atomically create an object. A key collision never replaces existing
+    /// bytes, including when storage retries a write whose reply was lost.
+    pub(crate) fn put_bytes_new(&self, key: &str, data: Vec<u8>) -> Result<(), StorageError> {
+        use object_store::{PutMode, PutOptions};
+        let path = Self::full_path(key);
+        let options = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        runtime()
+            .block_on(
+                self.store
+                    .put_opts(&path, PutPayload::from_bytes(data.into()), options),
+            )
+            .map_err(|error| match error {
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. } => {
+                    StorageError::Conflict("immutable object key already exists".into())
+                }
+                other => StorageError::Http(other.to_string()),
+            })?;
+        Ok(())
     }
 
     /// PUT one object (used by later write-path slices; exposed now so the
@@ -296,11 +1006,48 @@ impl StorageIo {
     #[allow(dead_code)]
     pub fn put_bytes(&self, key: &str, data: Vec<u8>) -> Result<(), StorageError> {
         let path = Self::full_path(key);
-        runtime()
-            .block_on(self.store.put(&path, PutPayload::from_bytes(data.into())))
-            .map_err(|e| StorageError::Http(e.to_string()))?;
+        {
+            use object_store::ObjectStoreExt;
+            runtime()
+                .block_on(self.store.put(&path, PutPayload::from_bytes(data.into())))
+                .map_err(|e| StorageError::Http(e.to_string()))?;
+        }
         Ok(())
     }
+}
+
+/// Validate the delivered body before it can become a cache entry.
+async fn collect_range_body(result: object_store::GetResult) -> Result<Vec<u8>, StorageError> {
+    if matches!(&result.payload, object_store::GetResultPayload::File(..)) {
+        // A `file://` store: the SDK's direct file read detects truncation.
+        // Its stream can repeatedly yield empty chunks if the file shrinks
+        // after opening. No provider request was made; the metadata the
+        // caller read off this result is the file's stat on the open handle.
+        return Ok(result
+            .bytes()
+            .await
+            .map_err(StorageError::from_provider_read)?
+            .to_vec());
+    }
+
+    // The SDK validates Content-Range and handles EOF clipping. Its bytes()
+    // uses the resulting range as a size hint without enforcing body length.
+    let mut remaining = result.range.end - result.range.start;
+    let mut stream = result.into_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        let chunk = chunk.map_err(StorageError::from_provider_read)?;
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| StorageError::Decode("object body exceeds its declared range".into()))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    if remaining != 0 {
+        return Err(StorageError::Decode(
+            "object body ends before its declared range".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Convenience: fetch + parse a metadata.json in one call. Gzip is decoded
@@ -314,9 +1061,49 @@ pub fn fetch_metadata(
     // content (fixtures, HadoopTables reuse names; a new commit keeps
     // its own name but the catalog can serve any metadata-location).
     // Manifests/manifest-lists/DV puffins are content-unique and cached.
-    let bytes = io.get_bytes(metadata_location_key)?;
+    // The scan path reads it through `reuse::validate::read_pointer_target`
+    // instead, which with `lakehouse.reuse_metadata` off is this same
+    // uncached GET, and with `validate` asks the provider before serving
+    // bytes it holds (spec 23 §6). The write path reads it here.
+    parse_metadata(io.get_bytes(metadata_location_key)?)
+}
+
+/// Parse the bytes of a metadata.json, gzip or not.
+pub(crate) fn parse_metadata(bytes: Vec<u8>) -> Result<TableMetadata, StorageError> {
     let bytes = maybe_gunzip(bytes)?;
     serde_json::from_slice(&bytes).map_err(|e| StorageError::Decode(e.to_string()))
+}
+
+/// Read one complete metadata object, including an expansion cap for gzip.
+pub(crate) fn fetch_metadata_bytes_bounded(
+    io: &StorageIo,
+    key: &str,
+    max_bytes: usize,
+    deadline: std::time::Duration,
+) -> Result<Vec<u8>, StorageError> {
+    use std::io::Read;
+
+    let probe_limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|limit| limit.checked_add(1))
+        .ok_or_else(|| StorageError::Config("invalid scoped metadata byte limit".into()))?;
+    let bytes = io.get_bytes_bounded(key, probe_limit - 1, deadline)?;
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut expanded = Vec::new();
+        flate2::read::MultiGzDecoder::new(&bytes[..])
+            .take(probe_limit)
+            .read_to_end(&mut expanded)
+            .map_err(|_| StorageError::Decode("invalid gzip scoped metadata".into()))?;
+        if expanded.len() > max_bytes {
+            return Err(StorageError::Config(
+                "scoped metadata expansion exceeds its size limit".into(),
+            ));
+        }
+        expanded
+    } else {
+        bytes
+    };
+    Ok(bytes)
 }
 
 /// Gzip magic 0x1f 0x8b; plain JSON passes through untouched.
@@ -337,8 +1124,83 @@ fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>, StorageError> {
 }
 
 #[cfg(test)]
+#[path = "storage/conditional_tests.rs"]
+mod conditional_tests;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_scope_encoding_is_injective() {
+        // round-5 M1: '|' in a component must not collapse distinct
+        // (endpoint, bucket) pairs onto one scope. Backslash-first
+        // escaping keeps the transform injective and reversible.
+        let esc = |c: &str| -> String { c.replace('\\', "\\\\").replace('|', "\\|") };
+        let a = format!("remote:{}|{}", esc("aws|x"), esc("y"));
+        let b = format!("remote:{}|{}", esc("aws"), esc("x|y"));
+        assert_ne!(a, b);
+        let round = esc("aws|x");
+        assert_eq!(round, "aws\\|x");
+        assert_eq!(round.replace("\\|", "|"), "aws|x");
+    }
+
     use super::*;
+
+    /// Step-1 attribution: the origin counters count provider requests at
+    /// their origin — HEAD, whole-object GETs, ranged GETs and bounded
+    /// streams — independent of the block cache (hits must not hide
+    /// origin traffic, misses must not double it).
+    #[test]
+    fn origin_counters_count_provider_requests_by_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let store = open_local_store(&root, true).expect("opted-in local store");
+        let io = StorageIo {
+            scope_id: std::sync::Arc::from("test-origin".to_string()),
+            store: store.into(),
+            read_interrupt: None,
+            group_read_policy: GroupReadPolicy::default(),
+            read_coalescing: false,
+            continued_file: false,
+            parallel_small_ranges: false,
+            range_prefetch_concurrency: 1,
+            read_window_growth: ReadWindowGrowth::Off,
+            declared_len: None,
+            authority: None,
+        };
+        std::fs::write(dir.path().join("o.bin"), b"0123456789abcdef").unwrap();
+
+        // The counters are process-global and the test harness runs tests
+        // in parallel, so sibling tests may interleave increments between
+        // our calls. Attribution asserts MONOTONIC deltas: each of our
+        // calls contributes at least its own count.
+        origin_reset();
+        let before = origin_snapshot();
+
+        io.stat_len("o.bin").expect("head");
+        let s = origin_snapshot();
+        assert!(s.head_gets > before.head_gets);
+
+        io.get_bytes("o.bin").expect("whole get");
+        let s = origin_snapshot();
+        assert!(s.whole_gets > before.whole_gets);
+        assert!(s.whole_bytes >= before.whole_bytes + 16);
+
+        io.get_range("o.bin", 4, 8).expect("range get");
+        let s = origin_snapshot();
+        assert!(s.range_gets > before.range_gets);
+        assert!(s.range_bytes >= before.range_bytes + 8);
+
+        io.get_bytes_bounded("o.bin", 64, std::time::Duration::from_secs(5))
+            .expect("bounded stream");
+        let s = origin_snapshot();
+        assert!(s.stream_gets > before.stream_gets);
+        assert!(s.stream_bytes >= before.stream_bytes + 16);
+
+        // a failed origin call must not count our missing key
+        assert!(io.get_bytes("missing.bin").is_err());
+        let s = origin_snapshot();
+        assert!(s.whole_gets > before.whole_gets);
+    }
 
     /// 13-review #6: file:// object stores are refused unless explicitly
     /// opted in — and the opt-in API is cfg(test) only, so the shipped
@@ -384,6 +1246,154 @@ mod tests {
             path_style: true,
         };
         StorageIo::open(&loc, Some(&with_keys)).expect("static keys open");
+    }
+
+    #[test]
+    fn unscoped_reads_keep_the_default_transport_policy() {
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", false, None).is_none());
+        assert!(ReadTransport::for_endpoint("http://127.0.0.1:9000", true, None).is_some());
+    }
+
+    #[test]
+    fn scoped_handle_observes_capture_started_after_open() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let s3 = S3Options {
+            endpoint: Some(format!("http://{}", server.server_addr())),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("fixture".into()),
+            secret_access_key: Some("fixture-secret".into()),
+            path_style: true,
+        };
+        let responder = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let request = server
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap()
+                    .expect("one signed GET");
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert_eq!(request.url(), "/fixture/table/data");
+                let mut response = tiny_http::Response::from_string("data");
+                response.add_header(
+                    tiny_http::Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT")
+                        .unwrap(),
+                );
+                request.respond(response).unwrap();
+            }
+        });
+        let location = Location::S3 {
+            bucket: "fixture".into(),
+            key: "table".into(),
+        };
+        for pooled in [false, true] {
+            assert!(end_request_capture().is_none());
+            let io = StorageIo::open_bound(&location, &s3, None, pooled, None).unwrap();
+            assert_eq!(io.get_bytes("table/data").unwrap(), b"data");
+            assert!(begin_request_capture());
+            assert!(!begin_request_capture());
+            assert_eq!(io.get_bytes("table/data").unwrap(), b"data");
+            let metrics = end_request_capture().unwrap();
+            assert_eq!(metrics.whole_get.http_2xx, 1);
+            assert_eq!(metrics.whole_get.attempts(), 1);
+        }
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn pooled_s3_reads_resign_on_the_reused_connection() {
+        use futures_util::TryStreamExt;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let responder = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            for (access_id, status, path, body) in [
+                ("first", 200, "/fixture/t/data.parquet", "data"),
+                ("first", 403, "/fixture/t/data.parquet", "data"),
+                ("rotated", 403, "/fixture/t/data.parquet", "data"),
+                ("rotated", 200, "/fixture/t/data.parquet", "data"),
+                (
+                    "rotated",
+                    200,
+                    "/fixture?list-type=2",
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                ),
+            ] {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .expect("fixture receive")
+                    .expect("one request per reopened handle");
+                let authorization = request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv("Authorization"))
+                    .expect("each request is signed");
+                assert!(authorization
+                    .value
+                    .as_str()
+                    .contains(&format!("Credential={access_id}/")));
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                assert_eq!(request.url(), path);
+                peers.push(*request.remote_addr().expect("TCP peer"));
+                let mut reply = tiny_http::Response::from_string(body).with_status_code(status);
+                for (name, value) in [
+                    ("ETag", "\"file\""),
+                    ("Last-Modified", "Sat, 21 Nov 2026 00:00:00 GMT"),
+                ] {
+                    reply.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
+                }
+                request.respond(reply).unwrap();
+            }
+            peers
+        });
+        let location = Location::S3 {
+            bucket: "fixture".into(),
+            key: "t".into(),
+        };
+        let mut scopes = std::collections::HashSet::new();
+        let mut meters = Vec::new();
+        for (access_id, allowed, list) in [
+            ("first", true, false),
+            ("first", false, false),
+            ("rotated", false, false),
+            ("rotated", true, true),
+        ] {
+            let s3 = S3Options {
+                endpoint: Some(endpoint.clone()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some(access_id.into()),
+                secret_access_key: Some(format!("fixture-{access_id}")),
+                path_style: true,
+            };
+            let meter = S3RequestMeter::default();
+            let io = StorageIo::open_bound(&location, &s3, None, true, Some(&meter)).unwrap();
+            assert!(scopes.insert(io.scope_id.clone()));
+            let result = io.get_bytes("t/data.parquet");
+            if allowed {
+                assert_eq!(result.unwrap(), b"data");
+            } else {
+                assert!(matches!(result, Err(StorageError::ReadDenied(_))));
+            }
+            if list {
+                let items = runtime()
+                    .block_on(io.store.list(None).try_collect::<Vec<_>>())
+                    .unwrap();
+                assert_eq!(items, [] as [object_store::ObjectMeta; 0]);
+            }
+            meters.push((meter, allowed, list));
+        }
+        for (meter, allowed, list) in meters {
+            let metrics = meter.snapshot();
+            let get = metrics.whole_get;
+            assert_eq!(get.attempts(), 1);
+            assert_eq!(get.http_2xx, u64::from(allowed));
+            assert_eq!(get.http_4xx, u64::from(!allowed));
+            assert_eq!(metrics.list.http_2xx, u64::from(list));
+        }
+        let peers = responder.join().unwrap();
+        assert!(
+            peers.windows(2).all(|pair| pair[0] == pair[1]),
+            "peers={peers:?}"
+        );
     }
 
     /// 13-review #6: plain HTTP is allowed ONLY for explicitly configured
@@ -478,6 +1488,142 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scoped_metadata_caps_both_object_bytes_and_gzip_expansion() {
+        use std::io::Write;
+
+        test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let location = parse_location(&format!("file://{}", dir.path().display())).unwrap();
+        let io = StorageIo::open(&location, None).unwrap();
+        let metadata = format!(
+            r#"{{"format-version":2,"table-uuid":"9c12d441-03fe-11ed-8122-d358e75d12eb",
+                 "location":"s3://warehouse/events","padding":"{}"}}"#,
+            "x".repeat(4096)
+        );
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        writer.write_all(metadata.as_bytes()).unwrap();
+        let compressed = writer.finish().unwrap();
+        assert!(compressed.len() < 256);
+        io.put_bytes("expanded.json", compressed).unwrap();
+        io.put_bytes("oversized.json", metadata.into_bytes())
+            .unwrap();
+
+        let deadline = std::time::Duration::from_secs(2);
+        for (key, diagnostic) in [
+            ("expanded.json", "expansion exceeds"),
+            ("oversized.json", "byte limit"),
+        ] {
+            let error = fetch_metadata_bytes_bounded(&io, key, 256, deadline).unwrap_err();
+            assert!(matches!(error, StorageError::Config(reason) if reason.contains(diagnostic)));
+        }
+    }
+
+    #[test]
+    fn create_only_put_keeps_original_object() {
+        test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let location = Location::Local {
+            root: dir.path().display().to_string(),
+        };
+        let io = StorageIo::open(&location, None).unwrap();
+        io.put_bytes_new("metadata/manifest.avro", b"original".to_vec())
+            .unwrap();
+        assert!(matches!(
+            io.put_bytes_new("metadata/manifest.avro", b"replacement".to_vec()),
+            Err(StorageError::Conflict(_))
+        ));
+        assert_eq!(io.get_bytes("metadata/manifest.avro").unwrap(), b"original");
+    }
+
+    #[test]
+    fn bounded_digest_reads_the_exact_object() {
+        test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let location = Location::Local {
+            root: dir.path().display().to_string(),
+        };
+        let io = StorageIo::open(&location, None).unwrap();
+        let bytes = vec![0x7a; 32 * 1024];
+        io.put_bytes("manifest.avro", bytes.clone()).unwrap();
+        let budget = std::time::Duration::from_secs(2);
+        assert_eq!(
+            io.sha256_bounded("manifest.avro", 32768, budget).unwrap(),
+            crate::catalog::publication::sha256(&bytes)
+        );
+        assert!(matches!(
+            io.sha256_bounded("manifest.avro", 32767, budget),
+            Err(StorageError::Config(_))
+        ));
+        assert!(matches!(
+            io.sha256_bounded("missing.avro", 32768, budget),
+            Err(StorageError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn bounded_digest_reads_one_s3_range_and_enforces_its_deadline() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let (release, held) = std::sync::mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            let receive = || {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                let range = request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Range"))
+                    .unwrap();
+                assert_eq!(range.value.as_str(), "bytes=0-64");
+                request
+            };
+            let mut response =
+                tiny_http::Response::from_string("full object").with_status_code(206);
+            for (name, value) in [
+                ("Content-Range", "bytes 0-10/11"),
+                ("ETag", "\"abc\""),
+                ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
+            ] {
+                response.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
+            }
+            receive().respond(response).unwrap();
+            let request = receive();
+            held.recv_timeout(std::time::Duration::from_secs(4))
+                .unwrap();
+            drop(request);
+        });
+        let io = StorageIo::open(
+            &Location::S3 {
+                bucket: "fixture".into(),
+                key: "t".into(),
+            },
+            Some(&S3Options {
+                endpoint: Some(endpoint),
+                region: Some("us-east-1".into()),
+                access_key_id: Some("test".into()),
+                secret_access_key: Some("test".into()),
+                path_style: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            io.sha256_bounded("manifest.avro", 64, std::time::Duration::from_secs(3))
+                .unwrap(),
+            crate::catalog::publication::sha256(b"full object")
+        );
+        let started = std::time::Instant::now();
+        let result = io.sha256_bounded("manifest.avro", 64, std::time::Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        responder.join().unwrap();
+        assert!(matches!(result, Err(StorageError::Http(message)) if message.contains("deadline")));
+        eprintln!("manifest-list S3 fixture: 1 ranged GET per lookup, stalled read {elapsed:?}, budget 500 ms");
+    }
+
     /// A missing object is a `NotFound`, distinct from transport errors
     /// (doc 03 §5 failure semantics; callers surface per-kind errors).
     #[test]
@@ -487,5 +1633,24 @@ mod tests {
         let io = StorageIo::open(&loc, None).expect("open store");
         let err = io.get_bytes("nope/missing.json").unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)), "{err}");
+    }
+
+    /// An exported plan crosses shared memory, so `S3Options` carries no
+    /// credentials when serialized: the importing process supplies its own.
+    #[test]
+    fn s3_options_export_carries_no_credentials() {
+        let s3 = S3Options {
+            endpoint: Some("http://s3:9000".into()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("AKIA-EXPORT-MUST-NOT-CARRY".into()),
+            secret_access_key: Some("SECRET-EXPORT-MUST-NOT-CARRY".into()),
+            path_style: true,
+        };
+        let json = serde_json::to_string(&s3).unwrap();
+        assert!(!json.contains("EXPORT-MUST-NOT-CARRY"), "{json}");
+        let back: S3Options = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.endpoint.as_deref(), Some("http://s3:9000"));
+        assert_eq!(back.access_key_id, None);
+        assert_eq!(back.secret_access_key, None);
     }
 }

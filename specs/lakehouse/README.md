@@ -1,14 +1,28 @@
 # PostgreSQL Lakehouse (`pgdatalake`) — Fork Design Specs
 
+For work on reusable Iceberg execution start at the [embedded reader contract and dependency order](modules/02d-embedded-published-reader.md). The released PostgreSQL reader provides the recovery baseline. Python and native Rust adapters are proposed consumers.
+
+The [foundation audit and delivery schedule](20-foundation-audit.md) records the current implementation, release evidence and dependencies.
+
+**Reader performance and planner policy.** The q35 aggregate rewrite runs in
+the PostgreSQL extension. The bounded range policy runs in the shared Rust
+reader used by the FDW and available to embedded hosts. The implementation
+dependency order covers baseline qualification, deterministic rewrites,
+telemetry-based plan selection, and downstream host gates.
+[Reader and planner dependencies](modules/README.md#reader-performance-and-planner-dependencies)
+
 This directory contains the design specifications for making this PostgreSQL fork
 (`anvai-labs/pgdatalake`, tracking `postgres/postgres` master) a **native lakehouse**:
 query and manage open table-format tables (external tables that already live in a
 catalog, and internal managed tables whose on-disk format *is* the table format).
-**Apache Iceberg is the first and initially only FORMAT**, implemented on the
-format-generic `pgdatalake-core` Rust core; Delta, Parquet/Avro files and engine
-integrations (DataFusion, Polars) are future FORMAT layers by design — hence the
-generic `lakehouse` SQL surface chosen up front (2026-11-19; see
-01-architecture.md, RULES.md §4).
+**Apache Iceberg is the supported table format.** The v2/v3 reader reads **Avro
+manifest lists and manifests** and **Parquet data files**. ORC row data is unsupported
+and outside the current roadmap. Avro data files and other row-data readers are **TBD**. The kernel also reads Parquet
+delete files and Puffin deletion vectors within their supported profiles.
+Delta tables and standalone file sources remain future work. Other execution
+engines can consume the published reader through an adapter. [File-format support by role](modules/02f-file-reader-dispatch.md#current-read-support)
+
+See the [two public packages and managed publication diagrams](17-anvai-lake-product.md#two-packages-one-shared-reader) for the implemented surfaces, live evidence and remaining gates. The SQL below illustrates the design goals.
 
 ## Goal
 
@@ -38,6 +52,9 @@ later formats inherit them.
 
 ## Reading order
 
+For implementation, start with the [Anvai Lake module index](modules/README.md)
+and [shared contracts](modules/00-integration-contracts.md).
+
 | Doc | Contents |
 |---|---|
 | [00-goals.md](00-goals.md) | Goals, non-goals, product principles |
@@ -52,19 +69,32 @@ later formats inherit them.
 | [09-security.md](09-security.md) | Credentials, auth per cloud, RBAC mapping |
 | [10-testing.md](10-testing.md) | Test strategy: MinIO/Azurite/fake-gcs, regression suites |
 | [11-related-work.md](11-related-work.md) | Prior art: pg_lake, pg_duckdb, Aurora, PXF, DuckDB Iceberg |
-| [12-roadmap.md](12-roadmap.md) | Phased milestones M0–M5 with acceptance criteria |
-| [13-implementation-review.md](13-implementation-review.md) | FDW and managed Iceberg release blockers, verified findings, and implementation acceptance tests |
+| [12-roadmap.md](12-roadmap.md) | Phased milestones M0–M5 with acceptance criteria (live status in [PROGRESS.md](PROGRESS.md)) |
+| [13-implementation-review.md](13-implementation-review.md) | Original review baseline (archived; current gates in 16 and modules/08a) |
+| [14-v3-conformance.md](14-v3-conformance.md) | Iceberg v3 policy: single authority for DV/variant slices and migrations |
+| [15-staged-writes-and-caching.md](15-staged-writes-and-caching.md) | Staged-delta/WAL/caching design (implemented; modules own per-slice status) |
+| [16-release-reassessment-and-scale.md](16-release-reassessment-and-scale.md) | Release-gate decision and reassessment history |
+| [17-anvai-lake-product.md](17-anvai-lake-product.md) | Product packaging, adoption, and publication latency |
+| [18-anvai-lake-dml.md](18-anvai-lake-dml.md) | DML UX, delete formats, MVCC, and cross-engine visibility gates (authoritative MVCC semantics; 07 defers here) |
+| [19-query-shape-taxonomy-and-cost-model.md](19-query-shape-taxonomy-and-cost-model.md) | Query-shape evidence, deterministic rewrite registry, and prerequisites for a telemetry-backed selector |
+| [21-cache-performance-plan.md](21-cache-performance-plan.md) | Reader attribution, per-handle authorization, and performance measurement controls |
+| [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md) | Managed Cut (TableAM) vs FDW shapes, ecosystem best-practices alignment, and parity roadmap |
+| [23-reader-reuse.md](23-reader-reuse.md) | Reader request reuse: measured request baseline, statement scope, manifest-length open and validated cross-statement reuse |
+| [PROGRESS.md](PROGRESS.md) | **Live** progress tracker: dependency order, evidence, milestone status |
+| [Core release contracts](modules/06a-release-contract.md) | Self-hosting, versioned artifacts and downstream compatibility |
+| [Cloud profiles](modules/09-cloud-profiles.md) | AWS, Azure and Google Cloud data-plane contracts and independent qualification |
 | [RULES.md](RULES.md) | Fork discipline: branching, upstream sync, patch rules, code style |
-| [HANDOFF.md](HANDOFF.md) | State snapshot for the next working session |
+| [Internals & troubleshooting](../../src/backend/access/lakehouse/README.md) | **Engineer entry point**: source-file map, both read paths end to end, snapshot rules, SPI safety, fixture runbooks, debugging playbook |
+| [HANDOFF.md](HANDOFF.md) / [HANDOFF-TAKEOVER.md](HANDOFF-TAKEOVER.md) | Archived session-state logs (2026-11-19 / 2026-11-21); content in git history |
 
 ## Status
 
-- 2026-11-19: fork created (private repo `anvai-labs/pgdatalake`), specs drafted at
+- 2026-11-19: fork created (`anvai-labs/pgdatalake`, now public), specs drafted at
   PostgreSQL master `61f6021b110` (PG 20 dev, `CATALOG_VERSION_NO 202611121`).
 - 2026-11-19: **naming generalized** — core `pgdatalake-core`, SQL surface
   `lakehouse` (`USING lakehouse FORMAT iceberg`); specs renamed from
   `specs/iceberg/` to `specs/lakehouse/` before M1 starts, to avoid a sweeping
   rename later. Upstream baseline: `make check` 243/243 green on master.
-- M0 in progress: meson `-Ddatalake` feature, `pgdatalake-core` Rust workspace,
+- Historical M0 plan: meson `-Ddatalake` feature, `pgdatalake-core` Rust workspace,
   `lakehouse` extension with `lakehouse.version()`, docker fixtures, CI.
   Start at [12-roadmap.md](12-roadmap.md) M0.

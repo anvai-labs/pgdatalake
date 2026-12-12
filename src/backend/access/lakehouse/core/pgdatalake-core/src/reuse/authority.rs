@@ -1,0 +1,46 @@
+//! How a planned read opens the objects it reads (spec 23 §4).
+
+use crate::read_binding::S3ReadRoot;
+use crate::scan::{open_read_object, open_read_object_through};
+use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
+
+#[derive(Clone)]
+pub(crate) enum ReadAuthority {
+    /// Every object opens a handle of its own, so the provider decides on
+    /// each: the behavior before reuse.
+    PerOpen,
+    /// The objects of one bucket are read through clones of a handle the
+    /// provider already admitted. A key or range not yet read through that
+    /// handle is still a cache miss and still reaches the provider (R1).
+    Shared { handle: StorageIo, bucket: String },
+    /// A bound scan's one handle (spec 23 §4): every object of the scan is
+    /// read through a clone, after the scan's root and admission checked the
+    /// open. The handle carries no interrupt; each open attaches its own.
+    Scan { handle: StorageIo },
+}
+
+impl ReadAuthority {
+    /// Open `uri` for reading. Returns the handle and the key to read from it.
+    pub(crate) fn open(
+        &self,
+        uri: &str,
+        s3: Option<&S3Options>,
+        root: Option<&S3ReadRoot>,
+    ) -> Result<(StorageIo, String), StorageError> {
+        match self {
+            Self::PerOpen => open_read_object(uri, s3, root),
+            Self::Scan { handle } => open_read_object_through(uri, s3, root, Some(handle)),
+            Self::Shared { handle, bucket } => match root {
+                // A bound read is never planned under this authority; its
+                // own sharing is the scan's handle.
+                Some(_) => open_read_object(uri, s3, root),
+                None => match parse_location(uri)? {
+                    Location::S3 { bucket: seen, key } if seen == *bucket => {
+                        Ok((handle.clone(), key))
+                    }
+                    _ => open_read_object(uri, s3, None),
+                },
+            },
+        }
+    }
+}
