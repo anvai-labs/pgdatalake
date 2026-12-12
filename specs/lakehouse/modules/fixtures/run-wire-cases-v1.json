@@ -1,4 +1,5 @@
 [
+  {"name": "object metadata kind", "target": "both", "before": "\"kind\": \"sha256\"", "after": "\"kind\": {\"sha256\":null}", "accept": false},
   {"name": "valid pin null", "target": "both", "before": "\"9007199254740993\"", "after": "null", "accept": true},
   {"name": "valid pin \"-9223372036854775808\"", "target": "both", "before": "\"9007199254740993\"", "after": "\"-9223372036854775808\"", "accept": true},
   {"name": "valid pin \"9223372036854775807\"", "target": "both", "before": "\"9007199254740993\"", "after": "\"9223372036854775807\"", "accept": true},

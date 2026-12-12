@@ -89,17 +89,31 @@ impl TryFrom<String> for ResolutionSource {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum MetadataIdentity {
     Sha256(String),
     ManifestListSha256(String),
     ProviderRevision(String),
+}
+
+impl<'de> Deserialize<'de> for MetadataIdentity {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        // An enum discriminator can also accept a unit object. The wire requires a string.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Identity {
+            kind: String,
+            value: String,
+        }
+        let Identity { kind, value } = object(de)?;
+        match kind.as_str() {
+            "sha256" => Ok(Self::Sha256(value)),
+            "manifest_list_sha256" => Ok(Self::ManifestListSha256(value)),
+            "provider_revision" => Ok(Self::ProviderRevision(value)),
+            _ => Err(de::Error::custom("invalid metadata identity kind")),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

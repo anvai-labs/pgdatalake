@@ -58,7 +58,7 @@ def wire_integer(token):
 
 
 def decode_json(raw):
-    if isinstance(raw, bytes):
+    if isinstance(raw, (bytes, bytearray)):
         raw = raw.decode("utf-8")
     return json.loads(raw, object_pairs_hook=unique_object, parse_int=wire_integer)
 
@@ -137,6 +137,8 @@ def checked_direct_open(record, alias, current_grant, observe):
 def select_once(path, installation, run_id, intent_bytes, resolve, *, load_release=None):
     """SQLite example of the host-owned create-once and recovery contract."""
     key = (installation, run_id)
+    if isinstance(intent_bytes, bytearray):
+        intent_bytes = bytes(intent_bytes)
     request = decode_request(intent_bytes)
     intent_sha256 = sha256(intent_bytes).hexdigest()
 
@@ -149,20 +151,23 @@ def select_once(path, installation, run_id, intent_bytes, resolve, *, load_relea
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS run_inputs (
             installation TEXT NOT NULL, run_id TEXT NOT NULL, record TEXT NOT NULL,
-            PRIMARY KEY (installation, run_id))""")
-        query = "SELECT record FROM run_inputs WHERE installation=? AND run_id=?"
+            record_sha256 TEXT NOT NULL, PRIMARY KEY (installation, run_id))""")
+        query = "SELECT record, record_sha256 FROM run_inputs WHERE installation=? AND run_id=?"
         stored = db.execute(query, key).fetchone()
         if stored is None:
-            candidate = resolve()
-            validate_record(candidate)
+            encoded = json.dumps(resolve(), allow_nan=False)
+            candidate = decode_record(encoded)
             check_request(candidate)
             if candidate["selection"]["kind"] == "release":
                 require(load_release is not None, "release authority required")
                 verify_release(candidate, load_release(candidate["selection"].copy()))
-            db.execute("""INSERT INTO run_inputs VALUES (?, ?, ?)
+            db.execute("""INSERT INTO run_inputs VALUES (?, ?, ?, ?)
                           ON CONFLICT(installation, run_id) DO NOTHING""",
-                       (*key, json.dumps(candidate, allow_nan=False)))
+                       (*key, encoded, sha256(encoded.encode("utf-8")).hexdigest()))
             stored = db.execute(query, key).fetchone()
+        require(stored is not None and isinstance(stored[0], str)
+                and sha256(stored[0].encode("utf-8")).hexdigest() == stored[1],
+                "stored assignment digest mismatch")
         return check_request(decode_record(stored[0]))
 
 

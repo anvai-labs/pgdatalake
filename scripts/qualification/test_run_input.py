@@ -134,8 +134,9 @@ class RunInputTests(unittest.TestCase):
         for name, decoder in (("run-request-v1.json", decode_request), ("run-input-v1.json", decode_record)):
             source = (FIXTURES / name).read_text(encoding="utf-8")
             for encoding in ("utf-16", "utf-32"):
-                with self.subTest(name=name, encoding=encoding), self.assertRaises(ValueError):
-                    decoder(source.encode(encoding))
+                for buffer in (bytes, bytearray):
+                    with self.subTest(name=name, encoding=encoding, buffer=buffer), self.assertRaises(ValueError):
+                        decoder(buffer(source.encode(encoding)))
 
     def test_open_requires_independent_direct_grant_before_observation(self):
         record = example()
@@ -246,6 +247,13 @@ class RunInputTests(unittest.TestCase):
                 select_once(*args, lambda: record, load_release=lambda _: manifest | {"revision": "r8"})
             self.assertEqual(select_once(*args, lambda: record, load_release=lambda _: manifest), record)
             self.assertEqual(select_once(*args, Mock(side_effect=AssertionError("reselected alias"))), record)
+            altered = deepcopy(record)
+            altered["inputs"]["orders"]["snapshot_id"] = "9"
+            validate_record(altered)
+            with sqlite3.connect(args[0]) as db:
+                db.execute("UPDATE run_inputs SET record=?", (json.dumps(altered),))
+            with self.assertRaisesRegex(ValueError, "assignment digest"):
+                select_once(*args, Mock(side_effect=AssertionError("replaced damaged winner")))
 
 
 if __name__ == "__main__":
