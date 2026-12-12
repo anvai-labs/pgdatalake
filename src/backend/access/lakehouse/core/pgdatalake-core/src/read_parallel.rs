@@ -325,6 +325,7 @@ async fn load_footer(
         io.declared_len(),
         Some(MAX_FOOTER_BYTES as u64),
         FooterFetch::Direct,
+        io.continued_file && io.read_window_growth != crate::parquet::ReadWindowGrowth::Off,
     )
     .await?;
     Ok(footer.map(|footer| PreparedFooter {
@@ -346,6 +347,13 @@ pub(crate) enum FooterFetch<'a> {
     Cached(&'a crate::cache::BlockCache),
 }
 
+/// Speculative suffix tail size for single-GET Parquet footer reads on
+/// continued multi-file scans of large objects.
+pub(crate) const FOOTER_PREFETCH_BYTES: u64 = 16 * 1024;
+/// Minimum declared file length before issuing a speculative suffix tail read
+/// so small objects do not over-fetch data pages alongside their footer.
+pub(crate) const FOOTER_PREFETCH_MIN_FILE_LEN: u64 = 128 * 1024;
+
 /// Read the Parquet footer of `key`.
 ///
 /// The object's length is the manifest's `declared_len` (spec 23 §5) or,
@@ -353,6 +361,12 @@ pub(crate) enum FooterFetch<'a> {
 /// and every response the store gives must name that length: a different
 /// object size is an error that names the manifest, and no HEAD follows. A
 /// range the cache served made no request, so there is nothing to check.
+///
+/// When `prefetch_tail` is true and `declared_len` is at least
+/// `FOOTER_PREFETCH_MIN_FILE_LEN`, the initial range fetches
+/// `FOOTER_PREFETCH_BYTES` from the end of the file so ordinary footers land in
+/// one GET; oversized metadata fetches only the missing prefix with zero
+/// duplicate bytes.
 ///
 /// `Ok(None)` leaves the footer to the demanding open: the object carries
 /// no footer this reader opens, or the metadata exceeds `max_metadata_len`.
@@ -362,6 +376,7 @@ pub(crate) async fn read_footer(
     declared_len: Option<u64>,
     max_metadata_len: Option<u64>,
     fetch: FooterFetch<'_>,
+    prefetch_tail: bool,
 ) -> Result<Option<ParquetFooter>, StorageError> {
     let range = move |start: u64, len: u64| async move {
         match fetch {
@@ -376,7 +391,13 @@ pub(crate) async fn read_footer(
             }
         }
     };
-    let tail_len = FOOTER_SIZE as u64;
+    let use_prefetch =
+        prefetch_tail && declared_len.is_some_and(|len| len >= FOOTER_PREFETCH_MIN_FILE_LEN);
+    let tail_len = if use_prefetch {
+        FOOTER_PREFETCH_BYTES
+    } else {
+        FOOTER_SIZE as u64
+    };
     let (file_len, tail) = if let Some(len) = declared_len {
         let tail_offset = len.checked_sub(tail_len).ok_or_else(|| {
             StorageError::Decode(format!(
@@ -395,7 +416,8 @@ pub(crate) async fn read_footer(
         (file_len, footer_range(tail, tail_len)?)
     };
     let tail_offset = file_len - tail_len;
-    let Ok(header) = FooterTail::try_from(tail.as_slice()) else {
+    let header_bytes = &tail[tail.len() - FOOTER_SIZE..];
+    let Ok(header) = FooterTail::try_from(header_bytes) else {
         return Ok(None);
     };
     let metadata_len = header.metadata_length();
@@ -405,16 +427,23 @@ pub(crate) async fn read_footer(
     {
         return Ok(None);
     }
-    let Some(offset) = tail_offset.checked_sub(metadata_len as u64) else {
+    let Some(footer_offset) = (file_len - FOOTER_SIZE as u64).checked_sub(metadata_len as u64)
+    else {
         return Ok(None);
     };
-    let (metadata, object) = range(offset, metadata_len as u64).await?;
-    let metadata = footer_range(
-        confirm_len(metadata, object, declared_len, key)?,
-        metadata_len as u64,
-    )?;
-    let mut footer = Vec::with_capacity(metadata_len + FOOTER_SIZE);
-    footer.extend_from_slice(&metadata);
+    let footer_total = metadata_len + FOOTER_SIZE;
+    if footer_total <= tail.len() {
+        let start = tail.len() - footer_total;
+        return Ok(Some(ParquetFooter {
+            file_len,
+            bytes: Bytes::copy_from_slice(&tail[start..]),
+        }));
+    }
+    let missing_len = tail_offset - footer_offset;
+    let (prefix, object) = range(footer_offset, missing_len).await?;
+    let prefix = footer_range(confirm_len(prefix, object, declared_len, key)?, missing_len)?;
+    let mut footer = Vec::with_capacity(footer_total);
+    footer.extend_from_slice(&prefix);
     footer.extend_from_slice(&tail);
     Ok(Some(ParquetFooter {
         file_len,
@@ -622,6 +651,7 @@ mod tests {
                     Some(file.len),
                     None,
                     fetch,
+                    false,
                 ))
                 .unwrap()
                 .expect("a Parquet footer");
@@ -641,6 +671,7 @@ mod tests {
                 None,
                 None,
                 FooterFetch::Direct,
+                false,
             ))
             .unwrap()
             .unwrap();
@@ -661,6 +692,7 @@ mod tests {
                     Some(declared),
                     None,
                     FooterFetch::Direct,
+                    false,
                 ))
                 .err()
                 .expect("a wrong declared length is refused");
@@ -750,6 +782,7 @@ mod tests {
             Some(len),
             None,
             FooterFetch::Direct,
+            false,
         ));
         let error = result.err().expect("a second length is refused");
         assert!(
@@ -776,9 +809,122 @@ mod tests {
                 Some(file.len),
                 Some(16),
                 FooterFetch::Direct,
+                false,
             ))
             .unwrap();
         assert!(footer.is_none());
         assert_eq!(file.heads.load(Ordering::Relaxed), 0);
+    }
+
+    /// Gap 2a: speculative suffix tail reads land ordinary footers of large
+    /// objects (>= 128 KiB) in ONE range GET, fall back to a non-overlapping
+    /// prefix GET when metadata exceeds the 16 KiB tail, and keep small
+    /// objects (< 128 KiB) on the exact 2-GET footer path.
+    #[test]
+    fn suffix_prefetch_reads_large_footer_in_one_get_and_splits_oversized_metadata() {
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        // 1. Large object (>= 128 KiB) with ordinary (< 16 KiB) footer: 1 GET.
+        let rows = 32_768usize;
+        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let large_bytes = writer.into_inner().unwrap();
+        assert!(large_bytes.len() as u64 >= FOOTER_PREFETCH_MIN_FILE_LEN);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("large.parquet"), &large_bytes).unwrap();
+        let heads = Arc::new(AtomicU64::new(0));
+        let store = HeadCounting(
+            LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            heads.clone(),
+        );
+        let io = StorageIo::test_handle(Box::new(store), "test-suffix")
+            .with_declared_len(large_bytes.len() as u64);
+        let cache = Box::leak(Box::new(BlockCache::new(1 << 20)));
+        let footer = io
+            .read(read_footer(
+                &io,
+                "large.parquet",
+                Some(large_bytes.len() as u64),
+                None,
+                FooterFetch::Cached(cache),
+                true,
+            ))
+            .unwrap()
+            .expect("single-GET suffix footer");
+        assert_eq!(rows_of(&footer), rows as i64);
+        // Exactly ONE cache miss (1 GET) and ZERO HEADs.
+        assert_eq!(cache.counters(), (0, 1));
+        assert_eq!(heads.load(Ordering::Relaxed), 0);
+
+        // 2. Small object (< 128 KiB): stays on exact 2-GET footer path even
+        //    when prefetch_tail is true (no data-page over-read).
+        let small = local_parquet(64);
+        assert!(small.len < FOOTER_PREFETCH_MIN_FILE_LEN);
+        let small_cache = Box::leak(Box::new(BlockCache::new(1 << 20)));
+        let small_io = small.io.clone().with_declared_len(small.len);
+        let small_footer = small_io
+            .read(read_footer(
+                &small_io,
+                "data.parquet",
+                Some(small.len),
+                None,
+                FooterFetch::Cached(small_cache),
+                true,
+            ))
+            .unwrap()
+            .expect("small object footer");
+        assert_eq!(rows_of(&small_footer), 64);
+        assert_eq!(small_cache.counters(), (0, 2));
+
+        // 3. Large object whose Thrift metadata exceeds FOOTER_PREFETCH_BYTES
+        //    (many columns): fetches exact non-overlapping prefix + tail (2 GETs).
+        let ncols = 250usize;
+        let col_vals = Arc::new(Int64Array::from_iter_values(0..128_i64)) as ArrayRef;
+        let wide_cols: Vec<(String, ArrayRef)> = (0..ncols)
+            .map(|i| (format!("wide_column_name_{i:04}"), col_vals.clone()))
+            .collect();
+        let wide_batch = RecordBatch::try_from_iter(wide_cols).unwrap();
+        let wide_props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let mut wide_writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), wide_batch.schema(), Some(wide_props))
+                .unwrap();
+        wide_writer.write(&wide_batch).unwrap();
+        let wide_bytes = wide_writer.into_inner().unwrap();
+        let wide_len = wide_bytes.len() as u64;
+        let wide_tail =
+            FooterTail::try_from(&wide_bytes[wide_bytes.len() - FOOTER_SIZE..]).unwrap();
+        assert!(wide_len >= FOOTER_PREFETCH_MIN_FILE_LEN);
+        assert!(wide_tail.metadata_length() as u64 + FOOTER_SIZE as u64 > FOOTER_PREFETCH_BYTES);
+
+        std::fs::write(dir.path().join("wide.parquet"), &wide_bytes).unwrap();
+        let wide_io = io.clone().with_declared_len(wide_len);
+        let wide_cache = Box::leak(Box::new(BlockCache::new(1 << 20)));
+        let wide_footer = wide_io
+            .read(read_footer(
+                &wide_io,
+                "wide.parquet",
+                Some(wide_len),
+                None,
+                FooterFetch::Cached(wide_cache),
+                true,
+            ))
+            .unwrap()
+            .expect("oversized metadata footer");
+        assert_eq!(rows_of(&wide_footer), 128);
+        assert_eq!(wide_cache.counters(), (0, 2));
+        assert_eq!(
+            wide_footer.bytes.len(),
+            wide_tail.metadata_length() + FOOTER_SIZE
+        );
     }
 }
