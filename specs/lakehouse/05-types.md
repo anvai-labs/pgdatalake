@@ -13,7 +13,7 @@ rejected at DDL with a suggestion.
 | `long` | `bigint` | `bigint` | |
 | `float` | `real` | `real` | IEEE754 both sides; NaN payloads not preserved |
 | `double` | `double precision` | `double precision` | |
-| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S) |
+| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S). On read, an Arrow `Decimal128` column with `scale >= 0` whose non-null values all fit in `int64` is delivered as `BatchKind::Decimal64` (unscaled `int64` plus the scale). It becomes a `numeric` through `int64_div_fast_to_numeric` when the column is an unconstrained `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the column's scale and every value of the batch below `10^P` in absolute value. A value outside `int64`, a declared precision above 18, another scale, or a value the precision excludes goes through `numeric_in` instead, which keeps rounding and the `22003` error identical to the text path |
 | `date` | `date` | `date` | days-from-epoch both sides |
 | `time` | `time without time zone` | `time` | micros-from-midnight |
 | `timestamp` | `timestamp without time zone` | `timestamp` | |

@@ -200,9 +200,11 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	state->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
 	state->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
 	state->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
+	state->proj_attnos = (int *) palloc0(tupdesc->natts * sizeof(int));
 	state->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
-	state->row_values = (Datum *) palloc(tupdesc->natts * sizeof(Datum));
-	state->row_nulls = (bool *) palloc(tupdesc->natts * sizeof(bool));
+	state->row_cxt = AllocSetContextCreate(node->ss.ps.state->es_query_cxt,
+										   "lakehouse scan row",
+										   ALLOCSET_SMALL_SIZES);
 	state->batch_valid = false;
 
 	/*
@@ -232,6 +234,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 		if (proj_col > 0)
 			appendStringInfoChar(&proj, ',');
 		escape_json(&proj, NameStr(attr->attname));
+		state->proj_attnos[proj_col] = i;
 		state->slot_index[i] = proj_col++;
 		getTypeInputInfo(attr->atttypid,
 						 &state->in_funcs[i].fn_oid,
@@ -628,70 +631,66 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 
 			{
 				uint32		r = state->batch.live_idx[state->batch_cursor];
-				HeapTuple	tuple;
+				MemoryContext oldcxt;
+				int			p;
 				instr_time	slot_start = lakehouse_slot_profile_start();
 
-				for (int i = 0; i < tupdesc->natts; i++)
+				ExecClearTuple(slot);
+				MemoryContextReset(state->row_cxt);
+				oldcxt = MemoryContextSwitchTo(state->row_cxt);
+				memset(slot->tts_isnull, true, tupdesc->natts * sizeof(bool));
+
+				for (p = 0; p < state->projected_fields; p++)
 				{
+					int			i = state->proj_attnos[p];
 					int			pcol = state->slot_index[i];
+					const PgDatalakeBatchColumn *col = &state->batch.cols[pcol];
 
-					if (pcol < 0)
-					{
-						state->row_values[i] = PointerGetDatum(NULL);
-						state->row_nulls[i] = true;
+					if (col->nulls[r])
 						continue;
-					}
+					if (state->maps[i].target != LAKE_FAST_NONE)
 					{
-						const PgDatalakeBatchColumn *col =
-							&state->batch.cols[pcol];
+						slot->tts_values[i] =
+							lakehouse_batch_col_datum(&state->maps[i], col, r,
+													  TupleDescAttr(tupdesc, i)->attname.data);
+						slot->tts_isnull[i] = false;
+					}
+					else
+					{
+						char		cell_err[1024];
+						const char *text;
 
-						if (col->nulls[r])
+						cell_err[0] = '\0';
+						text = pg_datalake_rows_batch_cell_text(state->rows,
+																pcol, r,
+																cell_err,
+																sizeof(cell_err));
+
+						if (text == NULL)
 						{
-							state->row_values[i] = PointerGetDatum(NULL);
-							state->row_nulls[i] = true;
-							continue;
+							MemoryContextSwitchTo(oldcxt);
+							ereport(ERROR,
+									(errcode(ERRCODE_DATA_EXCEPTION),
+									 errmsg("lakehouse: row read failed in task %llu: %s",
+											(unsigned long long) state->current_task,
+											cell_err[0] != '\0' ? cell_err : "unknown error")));
 						}
-						if (state->maps[i].target != LAKE_FAST_NONE)
-						{
-							state->row_values[i] =
-								lakehouse_batch_col_datum(&state->maps[i], col, r,
-														  TupleDescAttr(tupdesc, i)->attname.data);
-							state->row_nulls[i] = false;
-						}
-						else
-						{
-							char		cell_err[1024];
-							const char *text;
-
-							cell_err[0] = '\0';
-							text = pg_datalake_rows_batch_cell_text(state->rows,
-																	pcol, r,
-																	cell_err,
-																	sizeof(cell_err));
-
-							if (text == NULL)
-								ereport(ERROR,
-										(errcode(ERRCODE_DATA_EXCEPTION),
-										 errmsg("lakehouse: row read failed in task %llu: %s",
-												(unsigned long long) state->current_task,
-												cell_err[0] != '\0' ? cell_err : "unknown error")));
-							/* PG19 input functions take writable strings. */
-							state->row_values[i] =
-								InputFunctionCall(&state->in_funcs[i],
+						/* PG19 input functions take writable strings. */
+						slot->tts_values[i] =
+							InputFunctionCall(&state->in_funcs[i],
 #if PG_VERSION_NUM < 200000
-												  pstrdup(text),
+											  pstrdup(text),
 #else
-												  text,
+											  text,
 #endif
-												  state->typioparams[i],
-												  TupleDescAttr(tupdesc, i)->atttypmod);
-							state->row_nulls[i] = false;
-						}
+											  state->typioparams[i],
+											  TupleDescAttr(tupdesc, i)->atttypmod);
+						slot->tts_isnull[i] = false;
 					}
 				}
+				MemoryContextSwitchTo(oldcxt);
 				state->batch_cursor++;
-				tuple = heap_form_tuple(tupdesc, state->row_values, state->row_nulls);
-				ExecStoreHeapTuple(tuple, slot, false);
+				ExecStoreVirtualTuple(slot);
 				lakehouse_slot_profile_record(&state->slot_profile, slot_start);
 				return slot;
 			}

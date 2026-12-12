@@ -13,6 +13,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
+#include "utils/numeric.h"
 #include "datatype/timestamp.h"
 #include "varatt.h"
 
@@ -222,6 +223,78 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 				map->target = LAKE_FAST_BYTEA;
 			break;
 
+		case 9:					/* Decimal64 (i64 * 10^-decimal_scale) */
+			if (attr->atttypid == NUMERICOID &&
+				col->decimal_scale >= 0 &&
+				col->decimal_scale <= NUMERIC_MAX_DISPLAY_SCALE)
+			{
+				if (attr->atttypmod == -1)
+				{
+					map->target = LAKE_FAST_DECIMAL64;
+					map->decimal_scale = col->decimal_scale;
+				}
+				else if (attr->atttypmod >= VARHDRSZ)
+				{
+					int32		tmp = attr->atttypmod - VARHDRSZ;
+					int32		prec = (tmp >> 16) & 0xffff;
+					int32		scale = (int16) (tmp & 0xffff);
+
+					/*
+					 * Exact scale match + precision <= 18: pre-check that
+					 * every non-null value has |v| < 10^prec; any overflow or
+					 * scale mismatch falls back to numeric_in so rounding and
+					 * SQLSTATE 22003 messages stay byte-identical.
+					 */
+					if (scale == col->decimal_scale && prec >= 1 && prec <= 18)
+					{
+						static const int64 pow10_limit[19] = {
+							INT64CONST(1),
+							INT64CONST(10),
+							INT64CONST(100),
+							INT64CONST(1000),
+							INT64CONST(10000),
+							INT64CONST(100000),
+							INT64CONST(1000000),
+							INT64CONST(10000000),
+							INT64CONST(100000000),
+							INT64CONST(1000000000),
+							INT64CONST(10000000000),
+							INT64CONST(100000000000),
+							INT64CONST(1000000000000),
+							INT64CONST(10000000000000),
+							INT64CONST(100000000000000),
+							INT64CONST(1000000000000000),
+							INT64CONST(10000000000000000),
+							INT64CONST(100000000000000000),
+							INT64CONST(1000000000000000000)
+						};
+						const int64 *v = (const int64 *) col->values;
+						int64		limit = pow10_limit[prec];
+						bool		ok = true;
+						uint64		i;
+
+						for (i = 0; i < nrows; i++)
+						{
+							if (!col->nulls[i] && (v[i] <= -limit || v[i] >= limit))
+							{
+								ok = false;
+								break;
+							}
+						}
+						if (ok)
+						{
+							map->target = LAKE_FAST_DECIMAL64;
+							map->decimal_scale = scale;
+						}
+					}
+				}
+				if (map->target == LAKE_FAST_DECIMAL64)
+					elog(DEBUG1,
+						 "lakehouse batch_fill: decimal64 fast path for %s (scale=%d)",
+						 NameStr(attr->attname), map->decimal_scale);
+			}
+			break;
+
 		default:				/* Rendered + unknown kinds: fallback */
 			break;
 	}
@@ -248,6 +321,10 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 
 		case LAKE_FAST_FLOAT8:
 			return Float8GetDatum(((const double *) col->values)[r]);
+
+		case LAKE_FAST_DECIMAL64:
+			return NumericGetDatum(int64_div_fast_to_numeric(((const int64 *) col->values)[r],
+															 map->decimal_scale));
 
 		case LAKE_FAST_TIMESTAMP:
 			{

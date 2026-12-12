@@ -13,10 +13,35 @@ The default-off four-slot reader reached the local 1,000-request gate on
 SF10 guarded q9. The first bounded continuation finishes a projected chunk
 when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
 further requests against the 64 KiB prototype, with the same bytes on
-both the full q9 and short LIMIT control. Independent phase measurements
-point to PostgreSQL row materialization for full-coverage scans. R4 owns
-that experiment. On selective joins like q35, a complete date-key bound
-removes most scan and slot work before byte scheduling. R5 owns that path.
+both the full q9 and short LIMIT control. Independent phase measurements point to PostgreSQL row materialization for
+full-coverage scans. R4 owns that work (landed 2026-12-12, Gap 2c): the typed
+batch ABI adds `BatchKind::Decimal64 = 9`, an `int64` unscaled value per row
+with the column's `decimal_scale >= 0`, delivered when every non-null value of
+the batch fits in `int64`. The scan turns such a column into a `numeric`
+through `int64_div_fast_to_numeric` when the attribute is an unconstrained
+`numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the
+column's scale and every value of the batch below `10^P` in absolute value;
+anything else (a value outside `int64`, a declared precision above 18, another
+scale, a value the precision excludes) is rendered and goes through
+`numeric_in`, so rounding and the `22003` error stay those of the text path.
+For unscoped reads an Arrow `Date64` hint yields raw milliseconds in both
+row and batch decoding, including equality-delete matching. A hint on a
+physical INT64 remains insufficient to bind an Iceberg date by field ID.
+
+The reader hoists Arrow array downcasts out of per-row loops, and the scan
+fills its slot with `ExecStoreVirtualTuple` over the compact projected-column
+list (`proj_attnos`) in a per-row `row_cxt` arena instead of forming a heap
+tuple across all table attributes. Datums live until the executor's next
+fetch, as they did before. Two things a virtual slot changes for a lakehouse
+foreign table: reading a transaction system column (`xmin`, `cmin`, `xmax`,
+`cmax`) now fails with `0A000`, `ctid` resolves to the invalid tid
+`(4294967295,0)` and `tableoid` still resolves — matching `file_fdw` for all
+of them — where the heap slot returned meaningless transaction-ID values; and
+`pg_column_size` reports the in-memory datum (a 4-byte header), not the short
+header a stored tuple would use, three bytes more per packable (short-able,
+≤127-byte) varlena value. On selective joins like q35, a
+complete date-key bound removes most scan and slot work before byte scheduling.
+R5 owns that path.
 Sequence production batch-consumer changes after [E1](02d-embedded-published-reader.md#work-packages-and-integration-order) so both changes preserve empty selections and interrupts. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
 
 ```mermaid
