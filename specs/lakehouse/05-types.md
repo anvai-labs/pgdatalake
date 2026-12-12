@@ -174,12 +174,14 @@ JSON number or a numeric string for the numeric types (an integer spelled
 as a float is not carried). An equality delete
 keyed on the column meets the default in every row of such a file, as it
 meets a stored value; a stored NULL in a file that carries the column reads
-NULL. A file that spells a DROPPED column under the column's name (a column
-dropped and added again under a new ID) lends no statistics to a predicate
-on the column: row-group pruning resolves a column only through the field
-the read resolved, so a predicate on the column prunes nothing by values no
-row reads. A required column stays the schema-drift error even with a
-default. A
+NULL. In a file that carries field IDs, row-group pruning resolves a
+column only through the field that carries the column's field ID, as the
+read does: a file that spells a DROPPED column under the column's name (a
+column dropped and added again under a new ID) lends no statistics to a
+predicate on the column, which prunes by no values the rows do not read,
+while a field under the column's own ID still prunes for it, projected or
+not. A file without field IDs is pruned by name, as before. A required
+column stays the schema-drift error even with a default. A
 default of a type this reader does not carry (date,
 time, timestamp, decimal, binary, uuid), or a value not of the field's
 type — one the column cannot hold, as an int default beyond 32 bits or a
@@ -195,6 +197,7 @@ row 8). Pins:
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
 `a_name_the_schema_does_not_carry_is_served_by_name`,
 `a_defaulted_column_added_after_a_file_reads_the_default`,
+`the_column_map_names_what_a_file_lacking_a_column_reads`,
 `an_initial_default_becomes_the_value_of_the_rows_that_predate_it`), the CI
 fixtures
 [`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),

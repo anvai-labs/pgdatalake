@@ -427,47 +427,12 @@ impl PreparedReadPlan {
             Ok((io, key))
         };
 
-        // Schema evolution on the unscoped path (spec 05 §4): a file written
-        // before an optional column was added lacks it, and its rows read
-        // NULL for it. A scoped read carries the same schema when its
-        // admission found the table evolved by adding fields (module 06b):
-        // then `absent` names the IDs a file may lack, and only those read
-        // NULL, or its initial default when the schema names one this
-        // reader carries. A required column reads nothing where a file
-        // lacks it, and a defaulted column reads its default only when the
-        // reader carries that value; either is the schema-drift error.
+        // Schema evolution on the unscoped path, and on a scoped read whose
+        // admission found absent fields (spec 05 §4): the table's schema,
+        // column by column -- what a file lacking the column reads for it.
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if self.reads_column_schema() {
-            schema_columns = self
-                .schema
-                .fields
-                .iter()
-                .map(|field| {
-                    // what a file that lacks the column reads for it: NULL of
-                    // the reader's type when the schema lets it be NULL
-                    // (optional, a type the reader has), the schema's
-                    // initial default when it has one this reader can
-                    // carry, else nothing — a refusal
-                    let absent = if field.required {
-                        None
-                    } else if let Some(default) = &field.initial_default {
-                        materialize_default(&field.r#type, default)
-                            .zip(crate::writer::arrow_type(&field.r#type).ok())
-                            .map(|(value, ty)| Absence::Default(ty, value))
-                    } else {
-                        crate::writer::arrow_type(&field.r#type)
-                            .ok()
-                            .map(Absence::Null)
-                    };
-                    (
-                        field.name.clone(),
-                        SchemaColumn {
-                            id: field.id,
-                            absent,
-                        },
-                    )
-                })
-                .collect();
+            schema_columns = column_schema_map(&self.schema);
             Some(&schema_columns)
         } else {
             None
@@ -496,6 +461,38 @@ impl PreparedReadPlan {
             }
         }
     }
+}
+
+/// The table's schema as a read needs it per column (spec 05 §4): the
+/// column's field ID, and what a file that lacks the column reads for it --
+/// nothing for a required column; the schema's initial default when it has
+/// one this reader carries; else NULL of the reader's type when the reader
+/// has the type. Nothing is the schema-drift error ([`logical_field_index`]).
+fn column_schema_map(schema: &Schema) -> BTreeMap<String, SchemaColumn> {
+    schema
+        .fields
+        .iter()
+        .map(|field| {
+            let absent = if field.required {
+                None
+            } else if let Some(default) = &field.initial_default {
+                materialize_default(&field.r#type, default)
+                    .zip(crate::writer::arrow_type(&field.r#type).ok())
+                    .map(|(value, ty)| Absence::Default(ty, value))
+            } else {
+                crate::writer::arrow_type(&field.r#type)
+                    .ok()
+                    .map(Absence::Null)
+            };
+            (
+                field.name.clone(),
+                SchemaColumn {
+                    id: field.id,
+                    absent,
+                },
+            )
+        })
+        .collect()
 }
 
 /// The value an Iceberg `initial-default` names for a field of type `ty`
@@ -732,6 +729,50 @@ mod v3_position_tests {
                 "{ty:?} as {spelling}"
             );
         }
+    }
+
+    /// Spec 05 §4: the column map gives a required column nothing (the
+    /// schema-drift error where a file lacks it, whatever its default), an
+    /// optional column without a default NULL of the reader's type, and a
+    /// column with a carried default that default -- and a column whose
+    /// default this reader does not carry nothing.
+    #[test]
+    fn the_column_map_names_what_a_file_lacking_a_column_reads() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true},
+                {"id": 2, "name": "note", "type": "string", "required": false},
+                {"id": 3, "name": "grade", "type": "long", "required": false,
+                 "initial-default": 7},
+                {"id": 4, "name": "stamp", "type": "timestamp", "required": false,
+                 "initial-default": "2024-01-01T00:00:00"},
+                {"id": 5, "name": "flag", "type": "boolean", "required": true,
+                 "initial-default": true}
+            ]
+        }))
+        .unwrap();
+        let map = column_schema_map(&schema);
+        assert_eq!(map["id"].absent, None);
+        assert_eq!(map["note"].id, 2);
+        assert_eq!(
+            map["note"].absent,
+            Some(Absence::Null(arrow::datatypes::DataType::Utf8))
+        );
+        assert_eq!(
+            map["grade"].absent,
+            Some(Absence::Default(
+                arrow::datatypes::DataType::Int64,
+                CellValue::Int64(7)
+            ))
+        );
+        assert_eq!(
+            map["stamp"].absent, None,
+            "a default this reader does not carry"
+        );
+        assert_eq!(
+            map["flag"].absent, None,
+            "a required column, whatever its default"
+        );
     }
 
     /// Module 06b: the absent fields the admission named survive the export

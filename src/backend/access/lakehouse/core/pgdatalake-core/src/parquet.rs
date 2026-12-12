@@ -2261,6 +2261,23 @@ fn logical_parquet_names<'a>(
     Ok(names)
 }
 
+/// The Iceberg field ID of each root field of a Parquet schema, in file
+/// order: `None` where the field carries none (an ID starts at 1: anything
+/// else is no ID).
+fn root_field_ids(parquet: &parquet::schema::types::SchemaDescriptor) -> Vec<Option<i64>> {
+    parquet
+        .root_schema()
+        .get_fields()
+        .iter()
+        .map(|field| {
+            let info = field.get_basic_info();
+            info.has_id()
+                .then(|| i64::from(info.id()))
+                .filter(|id| *id > 0)
+        })
+        .collect()
+}
+
 /// Resolve a column of the table's schema against a file this read
 /// addresses by NAME (the unscoped path). `Ok(Some(i))` is the Arrow field
 /// that carries it. `Ok(None)` means the file provably predates the column
@@ -2293,16 +2310,8 @@ fn logical_field_index(
         .map(|(index, _)| index)
         .collect();
     let fields = parquet.root_schema().get_fields();
-    // an Iceberg field ID starts at 1: anything else is no ID
-    let file_ids: Option<Vec<i64>> = fields
-        .iter()
-        .map(|field| {
-            let info = field.get_basic_info();
-            info.has_id()
-                .then(|| i64::from(info.id()))
-                .filter(|id| *id > 0)
-        })
-        .collect();
+    // an ID-bearing file: every root field carries an Iceberg field ID
+    let file_ids: Option<Vec<i64>> = root_field_ids(parquet).into_iter().collect();
     let by_name_alone = by_name
         .first()
         .copied()
@@ -2898,22 +2907,28 @@ impl ParquetRows {
                     }
                 } else if let Some(columns) = columns {
                     // a field that merely spells a column's name is not that
-                    // column: the read resolved the column to another field
-                    // or to its absence (a dropped column of that name is
-                    // spelled here under another field ID), and the field's
-                    // statistics must not stand in for the column's -- a
-                    // predicate on the column would prune by values no row
-                    // reads (spec 05 §4: a column is its field ID)
-                    for (index, name) in names.iter_mut().enumerate() {
-                        if name.is_empty() || !columns.contains_key(*name) {
-                            continue;
-                        }
-                        let resolved = read_names
-                            .iter()
-                            .position(|n| n == *name)
-                            .map(|p| read_field_indices[p]);
-                        if resolved != Some(index) {
-                            *name = "";
+                    // column: in a file that carries field IDs a field IS
+                    // its ID (spec 05 §4), and a dropped column of that name
+                    // is spelled here under another ID -- its statistics
+                    // must not stand in for the column's, or a predicate on
+                    // the column prunes by values no row reads. A field under
+                    // the column's own ID keeps its name, projected or not:
+                    // its statistics are the statistics of the values those
+                    // rows read: the read resolves the column to that
+                    // field and to no other ([`logical_field_index`]). A
+                    // file without field IDs is pruned by name, as it
+                    // always was -- there the read resolves by name too.
+                    let field_ids = root_field_ids(md.file_metadata().schema_descr());
+                    if field_ids.iter().all(Option::is_some) {
+                        for (index, name) in names.iter_mut().enumerate() {
+                            if name.is_empty() {
+                                continue;
+                            }
+                            if let Some(column) = columns.get(*name) {
+                                if field_ids[index] != Some(column.id) {
+                                    *name = "";
+                                }
+                            }
                         }
                     }
                 }
@@ -4830,6 +4845,72 @@ mod tests {
             }
             assert!(!rows.next().unwrap(), "exhausted under {predicate:?}");
         }
+
+        // a predicate on a column the file carries under its own ID still
+        // prunes by the file's statistics, projected or not: the blanking
+        // spares a field that IS the column (round 3: the first form of the
+        // fix disabled pruning for every predicate-only column)
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("prunable.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let predicate =
+            crate::scan::ScanPredicate::PruningOnly(Box::new(crate::scan::ScanPredicate::Gt {
+                field: "grade".into(),
+                value: serde_json::json!(10),
+            }));
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "prunable.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.row_groups_pruned, 1,
+            "the column's own statistics prune"
+        );
+        assert!(!rows.next().unwrap(), "every row was pruned");
+
+        // a file without field IDs is pruned by name, as it always was:
+        // there is no ID to hold the field to, and the read resolves the
+        // column by name too
+        let plain = |name: &str| arrow::datatypes::Field::new(name, DataType::Int64, true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![plain("id"), plain("grade")])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("no_ids.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "no_ids.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert_eq!(rows.row_groups_pruned, 1, "pruned by name: no IDs here");
+        assert!(!rows.next().unwrap(), "every row was pruned");
 
         // an equality delete keyed on the column meets the default
         let remaining = |key: CellValue| {
