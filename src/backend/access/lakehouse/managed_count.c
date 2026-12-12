@@ -35,6 +35,8 @@
 #include "postgres.h"
 
 #include "access/table.h"
+#include "catalog/pg_aggregate.h"
+#include "catalog/pg_type_d.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type.h"
@@ -476,9 +478,13 @@ q4_collect_setops_walker(Node *node, List **out)
 	*out = lappend(*out, node);
 	{
 		SetOperationStmt *s = (SetOperationStmt *) node;
+		bool		left;
+		bool		right;
 
-		return q4_collect_setops_walker(s->larg, out) &&
-			q4_collect_setops_walker(s->rarg, out);
+		/* both sides: a short-circuit left one leaf unextended */
+		left = q4_collect_setops_walker(s->larg, out);
+		right = q4_collect_setops_walker(s->rarg, out);
+		return left && right;
 	}
 }
 
@@ -509,10 +515,14 @@ q4_setop_leaves_walker(Node *node, Query *scope, Q4PivotCtx *ctx)
 
 		if (rte->rtekind != RTE_SUBQUERY || rte->subquery == NULL)
 			return false;
-		ctx->leaf_rtes = lappend(ctx->leaf_rtes, rte);
+
+		/*
+		 * A nested set operation (A UNION ALL (B UNION ALL C)) is not a leaf;
+		 * the fold handles flat trees only.
+		 */
 		if (rte->subquery->setOperations != NULL)
-			return q4_setop_leaves_walker(rte->subquery->setOperations,
-										  rte->subquery, ctx);
+			return false;
+		ctx->leaf_rtes = lappend(ctx->leaf_rtes, rte);
 		if (rte->subquery->commandType != CMD_SELECT)
 			return false;
 		ctx->leaves = lappend(ctx->leaves, rte->subquery);
@@ -523,7 +533,12 @@ q4_setop_leaves_walker(Node *node, Query *scope, Q4PivotCtx *ctx)
 
 /*
  * Try to interpret `qual` as a discriminator condition of one of the
- * references: Var(ref) op rhs with a Var/Param/SubLink-free rhs.
+ * references.  Only `column = value` qualifies, with the column on the left,
+ * the pg_catalog equality of the column's own type, and a right operand
+ * already of that type: the leaf-side FILTER reuses this operator on the
+ * branch's own column, so another operator, the other operand order or an
+ * implicit cast would compare something else.  The right operand may not
+ * reference a column, a parameter, a subquery or a volatile function.
  * Returns the matched reference and fills a Q4DiscCond, or NULL.
  */
 static Q4RefInfo *
@@ -532,11 +547,12 @@ q4_match_disc_qual(Node *qual, Q4PivotCtx *ctx, Q4DiscCond **out_cond)
 	OpExpr	   *op;
 	Node	   *a,
 			   *b;
-	Var		   *var = NULL;
-	Node	   *rhs = NULL;
+	Var		   *var;
+	Node	   *rhs;
 	Q4RefInfo  *ri = NULL;
 	ListCell   *lc;
 	Q4DiscCond *cond;
+	TypeCacheEntry *typcache;
 
 	*out_cond = NULL;
 	if (!IsA(qual, OpExpr) || list_length(((OpExpr *) qual)->args) != 2)
@@ -544,21 +560,19 @@ q4_match_disc_qual(Node *qual, Q4PivotCtx *ctx, Q4DiscCond **out_cond)
 	op = (OpExpr *) qual;
 	a = linitial(op->args);
 	b = lsecond(op->args);
-	while (a != NULL && IsA(a, RelabelType))
-		a = (Node *) ((RelabelType *) a)->arg;
-	while (b != NULL && IsA(b, RelabelType))
-		b = (Node *) ((RelabelType *) b)->arg;
-	if (IsA(a, Var) && !IsA(b, Var))
-	{
-		var = (Var *) a;
-		rhs = b;
-	}
-	else if (IsA(b, Var) && !IsA(a, Var))
-	{
-		var = (Var *) b;
-		rhs = a;
-	}
-	else
+	if (!IsA(a, Var) || IsA(b, Var))
+		return NULL;
+	var = (Var *) a;
+	rhs = b;
+	if (var->varlevelsup != 0 || var->varattno <= 0)
+		return NULL;
+
+	typcache = lookup_type_cache(var->vartype, TYPECACHE_BTREE_OPFAMILY);
+	if (!OidIsValid(typcache->btree_opf) ||
+		get_op_opfamily_strategy(op->opno, typcache->btree_opf) != BTEqualStrategyNumber ||
+		!op_strict(op->opno))
+		return NULL;
+	if (IsA(rhs, Const) && ((Const *) rhs)->constisnull)
 		return NULL;
 
 	foreach(lc, ctx->refs)
@@ -608,26 +622,23 @@ q4_conds_equal(List *c1, List *c2)
 		Q4DiscCond *b = (Q4DiscCond *) lfirst(lc2);
 
 		if (a->attno != b->attno || a->opno != b->opno ||
-			!equal(a->rhs, b->rhs))
+			a->inputcollid != b->inputcollid || !equal(a->rhs, b->rhs))
 			return false;
 	}
 	return true;
 }
 
-/* validation state for one reference's remaining quals */
-typedef struct Q4QualCheck
+typedef struct Q4NullWalk
 {
 	Index		rtindex;
-	List	   *disc_attnos;	/* AttrNumber list */
-	List	   *agg_attnos;		/* AttrNumber list */
-	bool		agg_seen;
-	bool		ok;
-} Q4QualCheck;
+	List	   *agg_attnos;
+	bool		found;
+} Q4NullWalk;
 
 static bool
-q4_has_special_walker(Node *node, void *context)
+q4_agg_read_walker(Node *node, void *context)
 {
-	Q4QualCheck *c = (Q4QualCheck *) context;
+	Q4NullWalk *w = (Q4NullWalk *) context;
 
 	if (node == NULL)
 		return false;
@@ -635,157 +646,287 @@ q4_has_special_walker(Node *node, void *context)
 	{
 		Var		   *v = (Var *) node;
 
-		return v->varno == c->rtindex &&
-			(list_member_int(c->disc_attnos, v->varattno) ||
-			 list_member_int(c->agg_attnos, v->varattno));
-	}
-	return expression_tree_walker(node, q4_has_special_walker, context);
-}
-
-static bool
-q4_check_walker(Node *node, void *context)
-{
-	Q4QualCheck *c = (Q4QualCheck *) context;
-
-	/*
-	 * Walker-convention NULL handling: expression_tree_walker passes NULL
-	 * children (e.g. CASE without an outer expression) and a FALSE return
-	 * continues to the siblings — TRUE would silently abort the whole
-	 * traversal, hiding every Var after the NULL (the round-9 ds3 decline).
-	 */
-	if (node == NULL)
-		return false;
-	if (!c->ok)
-		return true;			/* stop on first violation */
-	if (IsA(node, Var))
-	{
-		Var		   *v = (Var *) node;
-
-		if (v->varno == c->rtindex)
+		if (v->varno == w->rtindex && v->varlevelsup == 0 &&
+			list_member_int(w->agg_attnos, v->varattno))
 		{
-			/* whole-row reference: the folded CTE row changes shape */
-			if (v->varattno == InvalidAttrNumber)
-			{
-				c->ok = false;
-				return true;
-			}
-			if (list_member_int(c->disc_attnos, v->varattno))
-			{
-				/* discriminator read outside its removal qual */
-				c->ok = false;
-				return true;
-			}
-			if (list_member_int(c->agg_attnos, v->varattno))
-				c->agg_seen = true;
-		}
-		return false;
-	}
-	if (IsA(node, Const) || IsA(node, RelabelType) ||
-		IsA(node, CaseExpr) || IsA(node, CaseWhen))
-		return expression_tree_walker(node, q4_check_walker, context);
-	if (IsA(node, OpExpr) || IsA(node, ScalarArrayOpExpr))
-	{
-		/*
-		 * NULL from a redirected agg column must propagate and kill the row:
-		 * every operator feeding on it has to be strict (the CASE ratios are
-		 * consumed by strict comparisons — the allowed form).
-		 */
-		if (expression_tree_walker(node, q4_has_special_walker, c))
-		{
-			Oid			opfuncid = ((OpExpr *) node)->opfuncid;
-
-			if (IsA(node, ScalarArrayOpExpr))
-			{
-				ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) node;
-
-				if (saop->opfuncid == 0)
-					saop->opfuncid = get_opcode(saop->opno);
-				opfuncid = saop->opfuncid;
-			}
-			else
-			{
-				set_opfuncid((OpExpr *) node);
-				opfuncid = ((OpExpr *) node)->opfuncid;
-			}
-			if (!func_strict(opfuncid))
-			{
-				c->ok = false;
-				return true;
-			}
-		}
-		return expression_tree_walker(node, q4_check_walker, context);
-	}
-	if (IsA(node, BoolExpr))
-	{
-		if (((BoolExpr *) node)->boolop != AND_EXPR &&
-			expression_tree_walker(node, q4_has_special_walker, c))
-		{
-			/* OR/NOT can absorb a NULL (TRUE OR NULL = TRUE) */
-			c->ok = false;
+			w->found = true;
 			return true;
 		}
-		return expression_tree_walker(node, q4_check_walker, context);
+		return false;
 	}
+	return expression_tree_walker(node, q4_agg_read_walker, context);
+}
 
-	/*
-	 * anything else (Coalesce, NullTest, FuncExpr, ...) is declined when it
-	 * can touch a special Var — it may absorb NULLs
-	 */
-	if (expression_tree_walker(node, q4_has_special_walker, c))
+/*
+ * The fold turns a (group, key) with no row of its own into a row whose
+ * clone columns are NULL.  Such a row must not reach the output, where the
+ * original had none: for every reference, the remaining conjuncts must be
+ * unable to be all TRUE once that reference's aggregate columns are NULL.
+ *
+ * q4_truth() computes a sound over-approximation of the set of possible
+ * outcomes of `node` as a bitmask over {Q4_N (NULL), Q4_T (TRUE), Q4_F (FALSE)}
+ * (any non-NULL non-boolean datum is represented by Q4_NONNULL = Q4_T | Q4_F),
+ * under the assumptions that (a) `c->rtindex`'s aggregate columns are NULL and
+ * (b) every other top-level conjunct in `c->guards` is TRUE.  When a conjunct
+ * `self` yields a mask without Q4_T (`(mask & Q4_T) == 0`), no row with NULL
+ * clones for `c->rtindex` can satisfy all top-level conjuncts simultaneously.
+ */
+typedef struct Q4Truth
+{
+	Index		rtindex;		/* the reference whose clones are NULL */
+	List	   *agg_attnos;		/* AttrNumber list */
+	List	   *guards;			/* Node *: the top-level conjuncts */
+	Node	   *self;			/* the conjunct being evaluated */
+} Q4Truth;
+
+#define Q4_N		(1 << 0)
+#define Q4_T		(1 << 1)
+#define Q4_F		(1 << 2)
+#define Q4_NONNULL	(Q4_T | Q4_F)
+#define Q4_ANY		(Q4_N | Q4_T | Q4_F)
+
+static int	q4_truth(Node *node, Q4Truth *c);
+
+/* Is `node` equal to one of the other top-level conjuncts? */
+static bool
+q4_is_guard(Node *node, Q4Truth *c)
+{
+	ListCell   *lc;
+
+	foreach(lc, c->guards)
 	{
-		c->ok = false;
-		return true;
+		Node	   *g = (Node *) lfirst(lc);
+
+		if (g != c->self && equal(node, g))
+			return true;
 	}
 	return false;
 }
 
-/*
- * Root requirement: a remaining qual touching a redirected column must
- * be an AND-tree whose leaves are strict comparisons. A CASE at the root
- * could return TRUE without consuming the NULL, emitting rows the
- * original shape never had.
- */
-static bool
-q4_qual_root_ok(Node *node)
+/* A strict operator or function: certainly NULL if any arg is certainly NULL. */
+static int
+q4_truth_strict(Oid funcid, List *args, Node *node, Q4Truth *c)
 {
-	if (node == NULL)
-		return false;
-	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR)
-	{
-		ListCell   *lc;
+	ListCell   *lc;
 
-		foreach(lc, ((BoolExpr *) node)->args)
+	if (func_strict(funcid))
+	{
+		foreach(lc, args)
 		{
-			if (!q4_qual_root_ok((Node *) lfirst(lc)))
-				return false;
+			if (q4_truth((Node *) lfirst(lc), c) == Q4_N)
+				return Q4_N;
 		}
-		return true;
 	}
-	return IsA(node, OpExpr) || IsA(node, ScalarArrayOpExpr);
+	return q4_is_guard(node, c) ? Q4_T : Q4_ANY;
 }
 
-/* does this leaf expression read the discriminator source Var? */
+static int
+q4_truth(Node *node, Q4Truth *c)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return Q4_N;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if (v->varno == c->rtindex && v->varlevelsup == 0 &&
+			list_member_int(c->agg_attnos, v->varattno))
+			return Q4_N;
+		return q4_is_guard(node, c) ? Q4_T : Q4_ANY;
+	}
+	if (IsA(node, Const))
+	{
+		Const	   *k = (Const *) node;
+
+		if (k->constisnull)
+			return Q4_N;
+		if (k->consttype == BOOLOID)
+			return DatumGetBool(k->constvalue) ? Q4_T : Q4_F;
+		return Q4_NONNULL;
+	}
+	if (IsA(node, RelabelType))
+		return q4_truth((Node *) ((RelabelType *) node)->arg, c);
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+
+		set_opfuncid(op);
+		return q4_truth_strict(op->opfuncid, op->args, node, c);
+	}
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *fn = (FuncExpr *) node;
+
+		return q4_truth_strict(fn->funcid, fn->args, node, c);
+	}
+	if (IsA(node, BoolExpr))
+	{
+		BoolExpr   *bo = (BoolExpr *) node;
+
+		if (bo->boolop == NOT_EXPR)
+		{
+			int			a = q4_truth((Node *) linitial(bo->args), c);
+			int			out = (a & Q4_N);
+
+			if (a & Q4_T)
+				out |= Q4_F;
+			if (a & Q4_F)
+				out |= Q4_T;
+			return out;
+		}
+		if (bo->boolop == AND_EXPR)
+		{
+			int			acc = Q4_T;
+
+			foreach(lc, bo->args)
+			{
+				int			a = q4_truth((Node *) lfirst(lc), c);
+				int			next = 0;
+
+				if ((acc & Q4_F) || (a & Q4_F))
+					next |= Q4_F;
+				if (((acc & Q4_N) && (a & (Q4_T | Q4_N))) ||
+					((a & Q4_N) && (acc & (Q4_T | Q4_N))))
+					next |= Q4_N;
+				if ((acc & Q4_T) && (a & Q4_T))
+					next |= Q4_T;
+				acc = next;
+			}
+			return acc;
+		}
+		if (bo->boolop == OR_EXPR)
+		{
+			int			acc = Q4_F;
+
+			foreach(lc, bo->args)
+			{
+				int			a = q4_truth((Node *) lfirst(lc), c);
+				int			next = 0;
+
+				if ((acc & Q4_T) || (a & Q4_T))
+					next |= Q4_T;
+				if (((acc & Q4_N) && (a & (Q4_F | Q4_N))) ||
+					((a & Q4_N) && (acc & (Q4_F | Q4_N))))
+					next |= Q4_N;
+				if ((acc & Q4_F) && (a & Q4_F))
+					next |= Q4_F;
+				acc = next;
+			}
+			return acc;
+		}
+		return Q4_ANY;
+	}
+	if (IsA(node, CaseExpr))
+	{
+		CaseExpr   *ce = (CaseExpr *) node;
+		int			res = 0;
+		bool		fall = true;
+
+		/* simple CASE uses CaseTestExpr inside WHEN; keep conservative */
+		if (ce->arg != NULL)
+			return q4_is_guard(node, c) ? Q4_T : Q4_ANY;
+		foreach(lc, ce->args)
+		{
+			CaseWhen   *cw = lfirst_node(CaseWhen, lc);
+			int			cond = q4_truth((Node *) cw->expr, c);
+
+			if (cond & Q4_T)
+				res |= q4_truth((Node *) cw->result, c);
+			if (!(cond & (Q4_F | Q4_N)))
+			{
+				fall = false;
+				break;
+			}
+		}
+		if (fall)
+			res |= q4_truth((Node *) ce->defresult, c);
+		return res ? res : Q4_ANY;
+	}
+	/* Coalesce, NullTest, SubLink, ScalarArrayOpExpr, ... */
+	return q4_is_guard(node, c) ? Q4_T : Q4_ANY;
+}
+
+/* Does `node` read this reference's aggregate columns? */
+static bool
+q4_ref_reads_agg(Node *node, Q4Truth *c)
+{
+	Q4NullWalk	w;
+
+	w.rtindex = c->rtindex;
+	w.agg_attnos = c->agg_attnos;
+	w.found = false;
+	(void) q4_agg_read_walker(node, &w);
+	return w.found;
+}
+
+/*
+ * Resolve an RTE_GROUP Var to its underlying base expression for comparison
+ * against other leaf targetList outputs.
+ */
+static Node *
+q4_unwrap_group_var(Query *leaf, Node *node)
+{
+	if (node != NULL && IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if (v->varlevelsup == 0 && v->varno > 0 &&
+			v->varno <= list_length(leaf->rtable))
+		{
+			RangeTblEntry *rte = rt_fetch(v->varno, leaf->rtable);
+
+			if (rte->rtekind == RTE_GROUP && v->varattno > 0 &&
+				v->varattno <= list_length(rte->groupexprs))
+				return (Node *) list_nth(rte->groupexprs, v->varattno - 1);
+		}
+	}
+	return node;
+}
+
+typedef struct Q4LeafReadCtx
+{
+	Query	   *leaf;
+	Var		   *dv;				/* resolved base Var */
+	Var		   *orig;			/* raw RTE_GROUP Var (may equal dv) */
+} Q4LeafReadCtx;
+
+/* does this leaf expression read the discriminator source Var (raw or unwrapped)? */
 static bool
 q4_leaf_reads_var_walker(Node *node, void *context)
 {
-	Var		   *dv = (Var *) context;
+	Q4LeafReadCtx *rc = (Q4LeafReadCtx *) context;
 
 	if (node == NULL)
 		return false;
 	if (IsA(node, Var))
 	{
 		Var		   *v = (Var *) node;
+		Node	   *u = q4_unwrap_group_var(rc->leaf, node);
 
-		return v->varno == dv->varno && v->varattno == dv->varattno &&
-			v->vartype == dv->vartype;
+		if (v->varno == rc->orig->varno && v->varattno == rc->orig->varattno &&
+			v->vartype == rc->orig->vartype)
+			return true;
+		if (u != node)
+			return q4_leaf_reads_var_walker(u, context);
+		if (v->varno == rc->dv->varno && v->varattno == rc->dv->varattno &&
+			v->vartype == rc->dv->vartype)
+			return true;
+		return false;
 	}
 	return expression_tree_walker(node, q4_leaf_reads_var_walker, context);
 }
 
 static bool
-q4_leaf_reads_var(Node *node, Var *dv)
+q4_leaf_reads_var(Query *leaf, Node *node, Var *orig, Var *dv)
 {
-	return q4_leaf_reads_var_walker(node, (void *) dv);
+	Q4LeafReadCtx rc;
+
+	rc.leaf = leaf;
+	rc.dv = dv;
+	rc.orig = orig;
+	return q4_leaf_reads_var_walker(node, &rc);
 }
 
 /* remap Var(ref, agg_resno) -> Var(ref, FILTERed clone attno) */
@@ -801,6 +942,8 @@ q4_remap_mutator(Node *node, void *context)
 		Var		   *v = (Var *) node;
 		ListCell   *lc;
 
+		if (v->varlevelsup != 0)
+			return (Node *) copyObject(v);
 		foreach(lc, ctx->refs)
 		{
 			Q4RefInfo  *ri = (Q4RefInfo *) lfirst(lc);
@@ -861,17 +1004,90 @@ q4_reads_agg_walker(Node *node, void *context)
  * must be a clean (non-DISTINCT, non-FILTER, non-ordered, non-star)
  * Aggref over non-volatile args. Returns the list of agg TargetEntrys.
  */
+/*
+ * An aggregate returns NULL on an empty FILTER subset only when it is an
+ * ordinary aggregate with no init value and either no final function or a
+ * strict one: SUM, AVG, MIN and MAX pass; COUNT(*) and COUNT(col) have
+ * agginitval = '0' and would turn an empty subset into 0.
+ */
+static bool
+q4_agg_null_on_empty(Oid aggfnoid)
+{
+	HeapTuple	tp;
+	Form_pg_aggregate agg;
+	Datum		initval;
+	bool		isNull = false;
+	bool		ok;
+
+	/*
+	 * Built-in SUM and AVG return NULL on an empty subset even when their
+	 * internal state uses a non-NULL initval or a non-strict finalfunc (e.g.
+	 * sum(numeric) -> numeric_sum, sum(bigint) -> numeric_poly_sum).
+	 */
+	switch (aggfnoid)
+	{
+		case F_SUM_INT2:
+		case F_SUM_INT4:
+		case F_SUM_INT8:
+		case F_SUM_FLOAT4:
+		case F_SUM_FLOAT8:
+		case F_SUM_NUMERIC:
+		case F_SUM_MONEY:
+		case F_SUM_INTERVAL:
+		case F_AVG_INT2:
+		case F_AVG_INT4:
+		case F_AVG_INT8:
+		case F_AVG_FLOAT4:
+		case F_AVG_FLOAT8:
+		case F_AVG_NUMERIC:
+		case F_AVG_INTERVAL:
+			return true;
+		default:
+			break;
+	}
+
+	tp = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(aggfnoid));
+	if (!HeapTupleIsValid(tp))
+		return false;
+	agg = (Form_pg_aggregate) GETSTRUCT(tp);
+	initval = SysCacheGetAttr(AGGFNOID, tp, Anum_pg_aggregate_agginitval,
+							  &isNull);
+	(void) initval;
+	ok = isNull && agg->aggkind == AGGKIND_NORMAL &&
+		(!OidIsValid(agg->aggfinalfn) || func_strict(agg->aggfinalfn));
+	ReleaseSysCache(tp);
+	return ok;
+}
+
+/*
+ * Validate one UNION-ALL leaf without mutating it.
+ *   - Plain grouped SELECT with no grouping sets, window functions, SRFs,
+ *     DISTINCT, SubLinks, HAVING, LIMIT/OFFSET, ORDER BY, nested set-ops
+ *     or CTEs, and no volatile functions in WHERE, targetList or groupexprs.
+ *   - Every GROUP BY column is a non-junk output column (clones append after
+ *     the last target entry, so resjunk GROUP BY items would shift resnos).
+ *   - Every non-junk output column is one of:
+ *       (1) a clean Aggref (normal, non-DISTINCT, non-FILTER, non-ordered,
+ *           non-star, NULL on empty subset);
+ *       (2) a discriminator column (plain Var or Const); or
+ *       (3) a GROUP BY column.
+ *     Requiring every non-agg, non-disc output to be a GROUP BY column keeps
+ *     both coarsening (no broken functional dependency on a dropped column)
+ *     and branch merging (no branch-varying constant, derived aggregate or
+ *     un-grouped expression) sound.
+ */
 static bool
 q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 {
 	List	   *aggs = NIL;
 	List	   *disc_attnos = NIL;
+	List	   *group_resnos = NIL;
 	ListCell   *lc;
 	ListCell   *lc2;
 
 	if (leaf->commandType != CMD_SELECT ||
-		leaf->groupClause == NIL || !leaf->hasAggs ||
-		leaf->hasWindowFuncs || leaf->hasDistinctOn ||
+		leaf->groupClause == NIL || leaf->groupingSets != NIL || !leaf->hasAggs ||
+		leaf->hasWindowFuncs || leaf->hasTargetSRFs || leaf->hasDistinctOn ||
 		leaf->distinctClause != NIL ||
 		leaf->hasSubLinks || leaf->hasModifyingCTE ||
 		leaf->havingQual != NULL ||
@@ -880,7 +1096,32 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		leaf->cteList != NIL)
 		return false;
 
-	/* the distinct discriminator attnos across all fold keys */
+	foreach(lc, leaf->groupClause)
+	{
+		SortGroupClause *gc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *te = get_sortgroupclause_tle(gc, leaf->targetList);
+
+		if (te == NULL || te->resjunk)
+			return false;
+		group_resnos = lappend_int(group_resnos, te->resno);
+	}
+
+	if ((leaf->jointree->quals != NULL &&
+		 contain_volatile_functions(leaf->jointree->quals)) ||
+		contain_volatile_functions((Node *) leaf->targetList))
+		return false;
+	if (leaf->hasGroupRTE)
+	{
+		foreach(lc, leaf->rtable)
+		{
+			RangeTblEntry *r = lfirst_node(RangeTblEntry, lc);
+
+			if (r->rtekind == RTE_GROUP &&
+				contain_volatile_functions((Node *) r->groupexprs))
+				return false;
+		}
+	}
+
 	foreach(lc, ctx->keys)
 	{
 		foreach(lc2, (List *) lfirst(lc))
@@ -897,14 +1138,14 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		TargetEntry *te = lfirst_node(TargetEntry, lc);
 
 		if (te->resjunk)
-			continue;
+			return false;
 		if (IsA(te->expr, Aggref))
 		{
 			Aggref	   *agg = (Aggref *) te->expr;
 
 			if (agg->aggdistinct != NIL || agg->aggfilter != NULL ||
 				agg->aggorder != NIL || agg->aggdirectargs != NIL ||
-				agg->aggstar ||
+				agg->aggstar || !q4_agg_null_on_empty(agg->aggfnoid) ||
 				contain_volatile_functions((Node *) agg->args))
 				return false;
 			aggs = lappend(aggs, te);
@@ -912,10 +1153,14 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		}
 		if (list_member_int(disc_attnos, te->resno))
 		{
-			/* discriminator output: simple Var or Const only */
 			if (!IsA(te->expr, Var) && !IsA(te->expr, Const))
 				return false;
+			continue;
 		}
+		if (!list_member_int(group_resnos, te->resno))
+			return false;
+		if (contain_agg_clause((Node *) te->expr))
+			return false;
 	}
 
 	*agg_entries_out = aggs;
@@ -924,16 +1169,22 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 
 /*
  * Build one key's leaf-side FILTER condition from THIS leaf's own
- * discriminator expressions. In this fork grouped outputs are GROUP Vars
- * over the query's RTE_GROUP, and flatten_group_exprs explicitly does not
- * descend into Aggref args or aggfilter — so the condition must use the
- * underlying base expression from groupexprs, never the GROUP Var itself.
+ * discriminator expressions, evaluating branch-constant discriminator checks
+ * (e.g. 's' = 'c') via eval_const_expressions:
+ *   - sets *key_dead = true if any branch-constant check folds to FALSE/NULL
+ *     (the key can never match any row in this branch);
+ *   - returns the remaining non-constant conjuncts in *nonconst_out (used as
+ *     both Aggref.aggfilter and the leaf WHERE disjunction pushdown).
  */
 static Node *
-q4_build_leaf_cond(Query *leaf, List *conds)
+q4_build_leaf_cond(Query *leaf, List *conds, bool *key_dead, Node **nonconst_out)
 {
 	Node	   *cond = NULL;
+	Node	   *nonconst = NULL;
 	ListCell   *lc;
+
+	*key_dead = false;
+	*nonconst_out = NULL;
 
 	foreach(lc, conds)
 	{
@@ -941,6 +1192,7 @@ q4_build_leaf_cond(Query *leaf, List *conds)
 		TargetEntry *te = list_nth(leaf->targetList, cnd->attno - 1);
 		Node	   *lhs = (Node *) te->expr;
 		OpExpr	   *o = makeNode(OpExpr);
+		bool		lhs_is_const = IsA(lhs, Const);
 
 		if (IsA(lhs, Var))
 		{
@@ -954,7 +1206,11 @@ q4_build_leaf_cond(Query *leaf, List *conds)
 				lhs = copyObject((Node *) list_nth(rte->groupexprs,
 												   v->varattno - 1));
 			}
+			else
+				lhs = copyObject(lhs);
 		}
+		else
+			lhs = copyObject(lhs);
 
 		o->opno = cnd->opno;
 		o->opfuncid = cnd->opfuncid;
@@ -963,9 +1219,37 @@ q4_build_leaf_cond(Query *leaf, List *conds)
 		o->inputcollid = cnd->inputcollid;
 		o->location = -1;
 		o->args = list_make2(lhs, copyObject(cnd->rhs));
+
+		if (lhs_is_const)
+		{
+			Node	   *folded = eval_const_expressions(NULL, (Node *) o);
+
+			if (IsA(folded, Const))
+			{
+				Const	   *fc = (Const *) folded;
+
+				if (fc->constisnull || !DatumGetBool(fc->constvalue))
+				{
+					*key_dead = true;
+					*nonconst_out = NULL;
+					return NULL;
+				}
+				/* Statically TRUE for this branch: no runtime FILTER needed. */
+				continue;
+			}
+		}
+
 		cond = cond == NULL ? (Node *) o
 			: (Node *) make_andclause(list_make2(cond, o));
+		if (!lhs_is_const)
+		{
+			Node	   *nc = (Node *) copyObject(o);
+
+			nonconst = nonconst == NULL ? nc
+				: (Node *) make_andclause(list_make2(nonconst, nc));
+		}
 	}
+	*nonconst_out = nonconst;
 	return cond;
 }
 
@@ -1029,6 +1313,12 @@ q4_leaf_coarsening_ok(Query *leaf, Q4PivotCtx *ctx)
 		}
 	}
 
+	if (keep_exprs == 0)
+	{
+		elog(DEBUG1, "q4-pivot: declined: coarsening would leave GROUP BY empty");
+		return false;
+	}
+
 	if (leaf->hasGroupRTE)
 	{
 		RangeTblEntry *grte = NULL;
@@ -1068,14 +1358,15 @@ q4_leaf_coarsening_ok(Query *leaf, Q4PivotCtx *ctx)
 typedef struct Q4BannedCtx
 {
 	List	   *refs;			/* List of Q4RefInfo* */
-	List	   *banned_attnos;	/* union of disc + agg resnos (whole-row
-								 * checked separately) */
+	List	   *banned_attnos;	/* union of disc + agg resnos */
+	List	   *disc_attnos;	/* discriminator resnos (banned at depth 0
+								 * too) */
 	int			depth;
 	bool		ok;
-	bool		skip_depth0;	/* true when sweeping locations that ARE
-								 * remapped at depth 0 (remaining quals and
-								 * targetList): only their SubLink interiors
-								 * and whole-row uses are suspect */
+	bool		skip_depth0;	/* true in remapped depth-0 positions
+								 * (remaining quals and targetList): agg reads
+								 * are remapped, disc reads and deeper reads
+								 * are banned */
 } Q4BannedCtx;
 
 static void q4_sweep_fromlist(Node *node, Q4BannedCtx *c);
@@ -1093,18 +1384,15 @@ q4_banned_var(Var *v, Q4BannedCtx *c)
 
 		if (ri->rtindex != v->varno)
 			continue;
-		/* whole-row reference: the folded CTE row is a different shape */
+		/* whole-row ref to the CTE sees the widened/neutralized row */
 		if (v->varattno == InvalidAttrNumber)
 			return true;
-
-		/*
-		 * depth-0 agg/disc reads in remaining quals and targetList are
-		 * remapped — only flag them in locations the remap never touches.
-		 */
-		if (c->skip_depth0 && c->depth == 0)
-			return false;
-		if (list_member_int(c->banned_attnos, v->varattno))
+		/* inside a subselect nothing is remapped: any ref column is banned */
+		if (c->depth > 0)
 			return true;
+		if (c->skip_depth0)
+			return list_member_int(c->disc_attnos, v->varattno);
+		return list_member_int(c->banned_attnos, v->varattno);
 	}
 	return false;
 }
@@ -1114,7 +1402,9 @@ q4_banned_walker(Node *node, void *context)
 {
 	Q4BannedCtx *c = (Q4BannedCtx *) context;
 
-	if (node == NULL || !c->ok)
+	if (node == NULL)
+		return false;
+	if (!c->ok)
 		return true;
 	if (IsA(node, Var))
 	{
@@ -1127,59 +1417,51 @@ q4_banned_walker(Node *node, void *context)
 	}
 	if (IsA(node, Query))
 	{
-		/*
-		 * A subselect Query: refs' columns reappear one level up. Only
-		 * descend into its expressions (its own rtable/ctes are a different
-		 * world; a same-indexed rel there is not ours).
-		 */
 		Query	   *q = (Query *) node;
 
 		c->depth++;
-		(void) expression_tree_walker((Node *) q->targetList,
-									  q4_banned_walker, c);
-		if (c->ok && q->havingQual != NULL)
-			(void) expression_tree_walker(q->havingQual,
-										  q4_banned_walker, c);
-		if (c->ok && q->jointree != NULL)
-		{
-			(void) expression_tree_walker(q->jointree->quals,
-										  q4_banned_walker, c);
-			/* outer refs are visible to ON quals inside subqueries too */
-			if (c->ok && q->jointree->fromlist != NIL)
-				q4_sweep_fromlist((Node *) q->jointree->fromlist, c);
-		}
+		(void) query_tree_walker(q, q4_banned_walker, c, 0);
 		c->depth--;
-		return true;
+		return !c->ok;
 	}
 	if (IsA(node, SubLink))
 	{
 		SubLink    *sl = (SubLink *) node;
 
-		(void) expression_tree_walker(sl->testexpr, q4_banned_walker, c);
+		(void) q4_banned_walker(sl->testexpr, c);
 		if (c->ok && IsA(sl->subselect, Query))
 			(void) q4_banned_walker(sl->subselect, c);
-		return true;
+		return !c->ok;
 	}
 	return expression_tree_walker(node, q4_banned_walker, context);
 }
 
 /*
  * Walk the fromlist for JoinExpr ON quals (depth 0) — RangeTblRef leaves
- * carry no expressions; JoinExpr/FromExpr carry the ON quals we must
- * sweep.
+ * carry no expressions; JoinExpr/FromExpr carry the ON quals we must sweep.
  */
 static void
 q4_sweep_fromlist(Node *node, Q4BannedCtx *c)
 {
 	if (node == NULL || !c->ok)
 		return;
-	if (IsA(node, RangeTblRef))
+	if (IsA(node, List))
+	{
+		ListCell   *lc;
+
+		foreach(lc, (List *) node)
+		{
+			q4_sweep_fromlist((Node *) lfirst(lc), c);
+			if (!c->ok)
+				return;
+		}
 		return;
+	}
 	if (IsA(node, JoinExpr))
 	{
 		JoinExpr   *j = (JoinExpr *) node;
 
-		(void) expression_tree_walker(j->quals, q4_banned_walker, c);
+		(void) q4_banned_walker(j->quals, c);
 		q4_sweep_fromlist(j->larg, c);
 		q4_sweep_fromlist(j->rarg, c);
 		return;
@@ -1189,10 +1471,256 @@ q4_sweep_fromlist(Node *node, Q4BannedCtx *c)
 		FromExpr   *f = (FromExpr *) node;
 		ListCell   *lc;
 
-		(void) expression_tree_walker(f->quals, q4_banned_walker, c);
+		(void) q4_banned_walker(f->quals, c);
 		foreach(lc, f->fromlist)
 			q4_sweep_fromlist((Node *) lfirst(lc), c);
 	}
+}
+
+/*
+ * Collect the non-discriminator GROUP BY targetlist resnos of a leaf (after
+ * GROUP BY coarsening, every remaining groupClause item belongs to G).
+ */
+static List *
+q4_leaf_group_resnos(Query *leaf)
+{
+	List	   *resnos = NIL;
+	ListCell   *lc;
+
+	foreach(lc, leaf->groupClause)
+	{
+		SortGroupClause *gc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *te = get_sortgroupclause_tle(gc, leaf->targetList);
+
+		if (te != NULL && !te->resjunk)
+			resnos = lappend_int(resnos, te->resno);
+	}
+	return resnos;
+}
+
+/*
+ * Can every group column be merged without changing a value the outer query
+ * can see?  The merged CTE emits one representative per group where the
+ * branches emitted one row each: equal values that differ in representation
+ * (numeric scale 1.0 vs 1.00, float -0 vs +0, non-deterministic collations)
+ * must not be collapsed into one representative.
+ */
+static bool
+q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos)
+{
+	ListCell   *lc;
+
+	foreach(lc, group_resnos)
+	{
+		int			resno = lfirst_int(lc);
+		Oid			coltype;
+		Oid			colcoll;
+		TypeCacheEntry *typcache;
+
+		if (resno < 1 || resno > list_length(cte->ctecoltypes))
+			return false;
+		coltype = list_nth_oid(cte->ctecoltypes, resno - 1);
+		colcoll = list_nth_oid(cte->ctecolcollations, resno - 1);
+		if (!(coltype == INT2OID || coltype == INT4OID || coltype == INT8OID ||
+			  coltype == BOOLOID || coltype == DATEOID || coltype == TIMEOID ||
+			  coltype == TIMESTAMPOID || coltype == TIMESTAMPTZOID ||
+			  coltype == TEXTOID || coltype == VARCHAROID ||
+			  coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID ||
+			  get_typtype(coltype) == TYPTYPE_ENUM))
+			return false;
+		if (OidIsValid(colcoll) && !get_collation_isdeterministic(colcoll))
+			return false;
+		typcache = lookup_type_cache(coltype,
+									 TYPECACHE_LT_OPR | TYPECACHE_EQ_OPR);
+		if (!OidIsValid(typcache->lt_opr) || !OidIsValid(typcache->eq_opr))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Wrap a mutually-exclusive UNION ALL CTE query `cq` in one GROUP BY G query
+ * (B5-A1).  Every base column is either in G (emitted as the GROUP Var) or is
+ * a discriminator / original aggregate column (never read by the outer query,
+ * emitted as NULL Const); every appended clone column is merged with
+ * any_value() (F_ANY_VALUE = 6291) because each key is alive in at most one
+ * branch, so each group has at most one non-NULL value per clone.
+ */
+static Query *
+q4_wrap_merged_cte(Query *cq, CommonTableExpr *cte, List *group_resnos,
+				   int base_natts, List *new_names)
+{
+	Query	   *merged;
+	RangeTblEntry *sub_rte;
+	RangeTblEntry *grp_rte;
+	RangeTblRef *rtr;
+	List	   *all_colnames = NIL;
+	List	   *grp_colnames = NIL;
+	List	   *grp_exprs = NIL;
+	List	   *grp_clauses = NIL;
+	List	   *tlist = NIL;
+	int			total_natts = list_length(cte->ctecoltypes);
+	int			gpos = 0;
+	int			attno;
+	ListCell   *lc;
+
+	if (group_resnos == NIL || total_natts <= base_natts)
+		return NULL;
+	if (!q4_group_columns_mergeable(cte, group_resnos))
+		return NULL;
+
+	foreach(lc, group_resnos)
+	{
+		int			resno = lfirst_int(lc);
+		Oid			coltype;
+		Oid			sortop = InvalidOid;
+		Oid			eqop = InvalidOid;
+		bool		hashable = false;
+		SortGroupClause *gc;
+
+		if (resno < 1 || resno > base_natts)
+			return NULL;
+		coltype = list_nth_oid(cte->ctecoltypes, resno - 1);
+		get_sort_group_operators(coltype, true, true, false,
+								 &sortop, &eqop, NULL, &hashable);
+
+		gpos++;
+		gc = makeNode(SortGroupClause);
+		gc->tleSortGroupRef = gpos;
+		gc->eqop = eqop;
+		gc->sortop = sortop;
+		gc->nulls_first = false;
+		gc->hashable = hashable;
+		grp_clauses = lappend(grp_clauses, gc);
+	}
+
+	/* Build column name list for the UNION ALL subquery RTE. */
+	for (attno = 1; attno <= total_natts; attno++)
+	{
+		const char *nm = NULL;
+
+		if (attno <= list_length(cq->targetList))
+			nm = ((TargetEntry *) list_nth(cq->targetList, attno - 1))->resname;
+		if (nm == NULL && attno > base_natts &&
+			attno - base_natts <= list_length(new_names))
+			nm = strVal(list_nth(new_names, attno - base_natts - 1));
+		all_colnames = lappend(all_colnames,
+							   makeString(pstrdup(nm ? nm : "col")));
+	}
+
+	/* Build RTE_GROUP groupexprs (Vars over sub_rte = rti 1). */
+	foreach(lc, group_resnos)
+	{
+		int			resno = lfirst_int(lc);
+		Oid			coltype = list_nth_oid(cte->ctecoltypes, resno - 1);
+		int32		coltypmod = list_nth_int(cte->ctecoltypmods, resno - 1);
+		Oid			colcoll = list_nth_oid(cte->ctecolcollations, resno - 1);
+		const char *nm = strVal(list_nth(all_colnames, resno - 1));
+
+		grp_exprs = lappend(grp_exprs,
+							makeVar(1, (AttrNumber) resno,
+									coltype, coltypmod, colcoll, 0));
+		grp_colnames = lappend(grp_colnames, makeString(pstrdup(nm)));
+	}
+
+	sub_rte = makeNode(RangeTblEntry);
+	sub_rte->rtekind = RTE_SUBQUERY;
+	sub_rte->subquery = cq;
+	sub_rte->alias = makeAlias("lh_q4_u", NIL);
+	sub_rte->eref = makeAlias("lh_q4_u", all_colnames);
+	sub_rte->coltypes = copyObject(cte->ctecoltypes);
+	sub_rte->coltypmods = copyObject(cte->ctecoltypmods);
+	sub_rte->colcollations = copyObject(cte->ctecolcollations);
+	sub_rte->inFromCl = true;
+
+	grp_rte = makeNode(RangeTblEntry);
+	grp_rte->rtekind = RTE_GROUP;
+	grp_rte->alias = makeAlias("*GROUP*", NIL);
+	grp_rte->eref = makeAlias("*GROUP*", grp_colnames);
+	grp_rte->groupexprs = grp_exprs;
+	grp_rte->inFromCl = false;
+
+	/*
+	 * Build outer merged targetList preserving exact 1..total_natts
+	 * positions.
+	 */
+	for (attno = 1; attno <= total_natts; attno++)
+	{
+		Oid			coltype = list_nth_oid(cte->ctecoltypes, attno - 1);
+		int32		coltypmod = list_nth_int(cte->ctecoltypmods, attno - 1);
+		Oid			colcoll = list_nth_oid(cte->ctecolcollations, attno - 1);
+		const char *nm = strVal(list_nth(all_colnames, attno - 1));
+		TargetEntry *te;
+
+		if (list_member_int(group_resnos, attno))
+		{
+			int			idx = 0;
+			int			found_gpos = 0;
+
+			foreach(lc, group_resnos)
+			{
+				idx++;
+				if (lfirst_int(lc) == attno)
+				{
+					found_gpos = idx;
+					break;
+				}
+			}
+			{
+				Var		   *gv = makeVar(2, (AttrNumber) found_gpos,
+										 coltype, coltypmod, colcoll, 0);
+
+				te = makeTargetEntry((Expr *) gv, attno, pstrdup(nm), false);
+				te->ressortgroupref = (Index) found_gpos;
+			}
+		}
+		else if (attno > base_natts)
+		{
+			Aggref	   *ag = makeNode(Aggref);
+			Var		   *argvar = makeVar(1, (AttrNumber) attno,
+										 coltype, -1, colcoll, 0);
+
+			ag->aggfnoid = F_ANY_VALUE;
+			ag->aggtype = coltype;
+			ag->aggcollid = colcoll;
+			ag->inputcollid = colcoll;
+			ag->aggtranstype = InvalidOid;	/* planner resolves (prepagg.c) */
+			ag->aggargtypes = list_make1_oid(coltype);
+			ag->args = list_make1(makeTargetEntry((Expr *) argvar, 1, NULL,
+												  false));
+			ag->aggkind = AGGKIND_NORMAL;
+			ag->aggsplit = AGGSPLIT_SIMPLE;
+			ag->agglevelsup = 0;
+			ag->location = -1;
+			te = makeTargetEntry((Expr *) ag, attno, pstrdup(nm), false);
+		}
+		else
+		{
+			/*
+			 * Every non-group base column is a discriminator or original agg
+			 * column (enforced by q4_leaf_validate) and is never read by the
+			 * outer query (Step 7.5 + remap).
+			 */
+			Const	   *nc = makeNullConst(coltype, coltypmod, colcoll);
+
+			te = makeTargetEntry((Expr *) nc, attno, pstrdup(nm), false);
+		}
+		tlist = lappend(tlist, te);
+	}
+
+	rtr = makeNode(RangeTblRef);
+	rtr->rtindex = 1;
+
+	merged = makeNode(Query);
+	merged->commandType = CMD_SELECT;
+	merged->querySource = QSRC_ORIGINAL;
+	merged->hasAggs = true;
+	merged->hasGroupRTE = true;
+	merged->rtable = list_make2(sub_rte, grp_rte);
+	merged->jointree = makeFromExpr(list_make1(rtr), NULL);
+	merged->targetList = tlist;
+	merged->groupClause = grp_clauses;
+	return merged;
 }
 
 static bool
@@ -1215,6 +1743,15 @@ q4_pivot_apply(Query *parse)
 		parse->jointree->quals == NULL ||
 		parse->jointree->fromlist == NIL ||
 		parse->distinctClause != NIL ||
+		parse->hasDistinctOn ||
+		parse->groupClause != NIL ||
+		parse->groupingSets != NIL ||
+		parse->hasGroupRTE ||
+		parse->hasWindowFuncs ||
+		parse->windowClause != NIL ||
+		parse->hasTargetSRFs ||
+		parse->hasModifyingCTE ||
+		parse->havingQual != NULL ||
 		IsInParallelMode())
 	{
 		elog(DEBUG1, "q4-pivot: declined: outer query shape not supported");
@@ -1263,6 +1800,32 @@ q4_pivot_apply(Query *parse)
 			ctx.leaves = list_make1(cq);
 	}
 	leaves = ctx.leaves;
+
+	/*
+	 * A set-operation parent carries nothing of its own: a limit, an order or
+	 * a filter there would see the coarsened groups instead of the rows.
+	 */
+	{
+		Query	   *cq = (Query *) best_cte->ctequery;
+
+		if (cq->setOperations != NULL &&
+			!(cq->commandType == CMD_SELECT &&
+			  cq->utilityStmt == NULL && cq->returningList == NIL &&
+			  cq->limitCount == NULL && cq->limitOffset == NULL &&
+			  cq->sortClause == NIL && cq->distinctClause == NIL &&
+			  !cq->hasDistinctOn && cq->havingQual == NULL &&
+			  !cq->hasWindowFuncs && cq->windowClause == NIL &&
+			  !cq->hasAggs && !cq->hasTargetSRFs && !cq->hasSubLinks &&
+			  !cq->hasModifyingCTE &&
+			  cq->groupClause == NIL && cq->groupingSets == NIL &&
+			  cq->cteList == NIL && cq->jointree != NULL &&
+			  cq->jointree->quals == NULL &&
+			  cq->jointree->fromlist == NIL))
+		{
+			elog(DEBUG1, "q4-pivot: declined: set-operation parent query carries extra clauses");
+			return false;
+		}
+	}
 
 	/*
 	 * Aggregate output resnos (tlist positions are identical across UNION ALL
@@ -1367,6 +1930,27 @@ q4_pivot_apply(Query *parse)
 		}
 	}
 
+	/*
+	 * 4b. The fold changes which rows the outer query evaluates and when:
+	 * decline volatile functions in outer expressions and any LATERAL RTE.
+	 */
+	if (contain_volatile_functions((Node *) parse->jointree->quals) ||
+		contain_volatile_functions((Node *) parse->targetList))
+	{
+		elog(DEBUG1, "q4-pivot: declined: volatile function in outer query");
+		return false;
+	}
+	foreach(lc, parse->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->lateral)
+		{
+			elog(DEBUG1, "q4-pivot: declined: LATERAL reference in outer query");
+			return false;
+		}
+	}
+
 	/* 5. deduplicate fold keys */
 	foreach(lc, ctx.refs)
 	{
@@ -1446,14 +2030,22 @@ q4_pivot_apply(Query *parse)
 				{
 					TargetEntry *a = lfirst_node(TargetEntry, lc3);
 					TargetEntry *b = lfirst_node(TargetEntry, lc4);
+					Aggref	   *aa = (Aggref *) a->expr;
 					Aggref	   *ba = (Aggref *) b->expr;
 					Oid			resolved;
 
+					if (a->resno != b->resno)
+					{
+						elog(DEBUG1, "q4-pivot: declined: agg resno differs across branches");
+						return false;
+					}
 					Assert(a->resno >= 1 &&
 						   a->resno <= list_length(ctx.cte->ctecoltypes));
 					resolved = list_nth_oid(ctx.cte->ctecoltypes,
 											a->resno - 1);
-					if (!can_coerce_type(1, &ba->aggtype, &resolved,
+					if (!can_coerce_type(1, &aa->aggtype, &resolved,
+										 COERCION_IMPLICIT) ||
+						!can_coerce_type(1, &ba->aggtype, &resolved,
 										 COERCION_IMPLICIT))
 					{
 						elog(DEBUG1, "q4-pivot: declined: branch agg type not coercible to resolved CTE type");
@@ -1471,64 +2063,53 @@ q4_pivot_apply(Query *parse)
 	 */
 
 	/*
-	 * 7. validate remaining quals per reference: strict comparison
-	 * consumption of redirected columns, no discriminator reads, and at least
-	 * one redirected-column use per reference.
+	 * 7. For every reference, prove via q4_truth() that some remaining
+	 * conjunct reading its aggregate columns cannot evaluate to TRUE when
+	 * those aggregate columns are NULL (taking the other top-level conjuncts
+	 * as TRUE).
 	 */
 	foreach(lc, ctx.refs)
 	{
 		Q4RefInfo  *ri = (Q4RefInfo *) lfirst(lc);
-		Q4QualCheck check;
+		Q4Truth		truth;
+		bool		reads = false;
+		bool		safe = false;
 		ListCell   *lc3;
 
-		check.rtindex = ri->rtindex;
-		check.disc_attnos = NIL;
-		check.agg_attnos = ctx.agg_resnos;
-		check.agg_seen = false;
-		check.ok = true;
-		foreach(lc3, ctx.keys)
-		{
-			foreach(lc2, (List *) lfirst(lc3))
-			{
-				Q4DiscCond *cnd = (Q4DiscCond *) lfirst(lc2);
-
-				if (!list_member_int(check.disc_attnos, cnd->attno))
-					check.disc_attnos = lappend_int(check.disc_attnos,
-													cnd->attno);
-			}
-		}
+		truth.rtindex = ri->rtindex;
+		truth.agg_attnos = ctx.agg_resnos;
+		truth.guards = remaining;
 		foreach(lc3, remaining)
 		{
 			Node	   *qual = (Node *) lfirst(lc3);
 
-			if (!expression_tree_walker(qual, q4_has_special_walker, &check))
-				continue;		/* qual does not touch this ref's columns */
-			if (!q4_qual_root_ok(qual))
-			{
-				elog(DEBUG1, "q4-pivot: declined: qual root not a strict comparison");
-				return false;
-			}
-			q4_check_walker(qual, &check);
-			if (!check.ok)
-			{
-				elog(DEBUG1, "q4-pivot: declined: non-strict or NULL-absorbing use of redirected column");
-				return false;
-			}
+			truth.self = qual;
+			if (!q4_ref_reads_agg(qual, &truth))
+				continue;
+			reads = true;
+			if ((q4_truth(qual, &truth) & Q4_T) == 0)
+				safe = true;
 		}
-		if (!check.agg_seen)
+		if (!reads)
 		{
 			elog(DEBUG1, "q4-pivot: declined: reference %d never consumes its aggregate column",
 				 ri->rtindex);
 			return false;
 		}
-		ri->agg_in_quals = check.agg_seen;
+		if (!safe)
+		{
+			elog(DEBUG1, "q4-pivot: declined: NULL clone of reference %d can reach output",
+				 ri->rtindex);
+			return false;
+		}
+		ri->agg_in_quals = true;
 	}
 
 	/*
-	 * 7.5. sweep expression locations the validator/remap do not cover:
-	 * HAVING, JoinExpr ON quals, and SubLink subselect interiors. Also
-	 * decline whole-row references to our CTE (its row shape changes).
-	 * Pre-mutation: any hit declines the whole rewrite.
+	 * 7.5. Sweep locations the remap does not cover: join ON clauses (any
+	 * agg/disc/whole-row read banned), remaining quals and targetList (disc
+	 * reads, whole-row reads, and any read inside a subselect at depth > 0
+	 * banned).  Root nodes are visited alongside their children.
 	 */
 	{
 		Q4BannedCtx sweep;
@@ -1536,6 +2117,7 @@ q4_pivot_apply(Query *parse)
 
 		sweep.refs = ctx.refs;
 		sweep.banned_attnos = NIL;
+		sweep.disc_attnos = NIL;
 		sweep.depth = 0;
 		sweep.ok = true;
 		sweep.skip_depth0 = false;
@@ -1545,11 +2127,12 @@ q4_pivot_apply(Query *parse)
 			{
 				Q4DiscCond *cnd = (Q4DiscCond *) lfirst(lc2);
 
-				if (!list_member_int(sweep.banned_attnos, cnd->attno))
-					sweep.banned_attnos = lappend_int(sweep.banned_attnos,
-													  cnd->attno);
+				if (!list_member_int(sweep.disc_attnos, cnd->attno))
+					sweep.disc_attnos = lappend_int(sweep.disc_attnos,
+													cnd->attno);
 			}
 		}
+		sweep.banned_attnos = list_copy(sweep.disc_attnos);
 		foreach(lc3, ctx.agg_resnos)
 		{
 			if (!list_member_int(sweep.banned_attnos, lfirst_int(lc3)))
@@ -1557,50 +2140,44 @@ q4_pivot_apply(Query *parse)
 												  lfirst_int(lc3));
 		}
 
-		if (parse->havingQual != NULL)
-			(void) expression_tree_walker(parse->havingQual,
-										  q4_banned_walker, &sweep);
-		if (sweep.ok && parse->jointree->fromlist != NIL)
-			q4_sweep_fromlist((Node *) parse->jointree->fromlist, &sweep);
-		if (sweep.ok)
+		q4_sweep_fromlist((Node *) parse->jointree->fromlist, &sweep);
+
+		sweep.skip_depth0 = true;
+		foreach(lc3, remaining)
 		{
-			/*
-			 * Remaining quals and targetList ARE remapped at depth 0 —
-			 * sweep them only for unremapped uses: SubLink subselect
-			 * interiors and whole-row references.
-			 */
-			sweep.skip_depth0 = true;
-			foreach(lc3, remaining)
-			{
-				Node	   *qual = (Node *) lfirst(lc3);
+			if (!sweep.ok)
+				break;
+			(void) q4_banned_walker((Node *) lfirst(lc3), &sweep);
+		}
+		foreach(lc3, parse->targetList)
+		{
+			TargetEntry *te = lfirst_node(TargetEntry, lc3);
 
-				(void) expression_tree_walker(qual, q4_banned_walker, &sweep);
-				if (!sweep.ok)
-					break;
-			}
-			if (sweep.ok)
-			{
-				foreach(lc3, parse->targetList)
-				{
-					TargetEntry *te = lfirst_node(TargetEntry, lc3);
-
-					(void) expression_tree_walker((Node *) te->expr,
-												  q4_banned_walker, &sweep);
-					if (!sweep.ok)
-						break;
-				}
-			}
+			if (!sweep.ok)
+				break;
+			(void) q4_banned_walker((Node *) te->expr, &sweep);
 		}
 		if (!sweep.ok)
 		{
-			elog(DEBUG1, "q4-pivot: declined: ref column in HAVING / join ON / SubLink subselect / whole-row use");
+			elog(DEBUG1, "q4-pivot: declined: ref column in join ON / subselect / whole-row / discriminator read");
 			return false;
 		}
 	}
 
-	/* 8. leaf-side validation of discriminator source columns */
+	/*
+	 * 8. Leaf-side validation of discriminator source columns: - Every
+	 * branch's discriminator source expression must match the CTE column type
+	 * (and collation) exactly, so the leaf-side FILTER never invokes a
+	 * promoted CTE operator on an un-coerced branch datum. - Every Var
+	 * discriminator must unwrap to a plain base Var and never be re-read in
+	 * any other leaf targetList output. - Every Var discriminator (which
+	 * leaves GROUP BY) must be constrained by EVERY outer reference
+	 * (asymmetric references would collapse unconstrained rows into one
+	 * group).
+	 */
 	{
 		List	   *disc_attnos = NIL;
+		List	   *var_disc_attnos = NIL;
 
 		foreach(lc, ctx.keys)
 		{
@@ -1623,8 +2200,11 @@ q4_pivot_apply(Query *parse)
 				AttrNumber	attno = (AttrNumber) lfirst_int(lc3);
 				TargetEntry *te;
 				Node	   *src;
+				Oid			cte_type;
+				Oid			cte_coll;
 
-				if (attno < 1 || attno > list_length(leaf->targetList))
+				if (attno < 1 || attno > list_length(leaf->targetList) ||
+					attno > list_length(ctx.cte->ctecoltypes))
 				{
 					elog(DEBUG1, "q4-pivot: declined: discriminator attno out of range");
 					return false;
@@ -1635,43 +2215,81 @@ q4_pivot_apply(Query *parse)
 					elog(DEBUG1, "q4-pivot: declined: discriminator column is not a base column");
 					return false;
 				}
+				cte_type = list_nth_oid(ctx.cte->ctecoltypes, attno - 1);
+				cte_coll = list_nth_oid(ctx.cte->ctecolcollations, attno - 1);
 				src = (Node *) te->expr;
+				if (exprType(src) != cte_type || exprCollation(src) != cte_coll)
+				{
+					elog(DEBUG1, "q4-pivot: declined: discriminator branch type/collation mismatch");
+					return false;
+				}
 				if (IsA(src, Const))
 					continue;	/* constant column: no coarsening hazard */
-
-				/*
-				 * Var source: after the GROUP BY coarsening no other leaf
-				 * expression or qual may read this Var (its value would no
-				 * longer be constant within a group).
-				 */
 				if (!IsA(src, Var))
 				{
 					elog(DEBUG1, "q4-pivot: declined: discriminator column is not a base column");
 					return false;
 				}
-				else
+				if (!list_member_int(var_disc_attnos, attno))
+					var_disc_attnos = lappend_int(var_disc_attnos, attno);
 				{
-					Var		   *dv = (Var *) src;
+					Var		   *orig_v = (Var *) src;
+					Node	   *base_src = q4_unwrap_group_var(leaf, src);
+					Var		   *dv;
 					ListCell   *lc4;
 
+					if (!IsA(base_src, Var) ||
+						exprType(base_src) != cte_type ||
+						exprCollation(base_src) != cte_coll)
+					{
+						elog(DEBUG1, "q4-pivot: declined: discriminator group expr is not a matching Var");
+						return false;
+					}
+					dv = (Var *) base_src;
 					foreach(lc4, leaf->targetList)
 					{
 						TargetEntry *te2 = lfirst_node(TargetEntry, lc4);
 
 						if (te2->resno == attno)
 							continue;
-						if (q4_leaf_reads_var((Node *) te2->expr, dv))
+						if (q4_leaf_reads_var(leaf, (Node *) te2->expr,
+											  orig_v, dv))
 						{
 							elog(DEBUG1, "q4-pivot: declined: discriminator Var re-read in leaf output");
 							return false;
 						}
 					}
-					if (leaf->jointree->quals != NULL &&
-						q4_leaf_reads_var(leaf->jointree->quals, dv))
+				}
+			}
+		}
+
+		/* every Var discriminator must be constrained on every reference */
+		foreach(lc, var_disc_attnos)
+		{
+			AttrNumber	attno = (AttrNumber) lfirst_int(lc);
+			ListCell   *lc3;
+
+			foreach(lc3, ctx.refs)
+			{
+				Q4RefInfo  *ri = (Q4RefInfo *) lfirst(lc3);
+				bool		has_cond = false;
+				ListCell   *lc4;
+
+				foreach(lc4, ri->conds)
+				{
+					Q4DiscCond *cnd = (Q4DiscCond *) lfirst(lc4);
+
+					if (cnd->attno == attno)
 					{
-						elog(DEBUG1, "q4-pivot: declined: discriminator Var re-read in leaf quals");
-						return false;
+						has_cond = true;
+						break;
 					}
+				}
+				if (!has_cond)
+				{
+					elog(DEBUG1, "q4-pivot: declined: reference %d omits Var discriminator attno %d",
+						 ri->rtindex, attno);
+					return false;
 				}
 			}
 		}
@@ -1679,342 +2297,435 @@ q4_pivot_apply(Query *parse)
 
 	/*
 	 * 9/10. MUTATE the leaves: neutralize disc outputs, coarsen GROUP BY,
-	 * append FILTERed agg clones per key. The FILTER conditions are built PER
-	 * LEAF from that branch's own discriminator expressions — a const
-	 * discriminator like q4's sale_type differs per branch ('s'/'c'/'w'), and
-	 * sharing the first leaf's condition would contaminate every other
-	 * branch's clone columns.
+	 * push live non-constant discriminator disjunctions into leaf WHERE (Fix
+	 * B5-C), and append branch-specific FILTERed agg clones (emitting NULL
+	 * Const for keys whose branch-constant discriminator is statically FALSE
+	 * in this leaf). Track per-key live branch counts to determine whether
+	 * branches are mutually exclusive for Fix B5-A1 merging.
 	 */
-	ctx.new_types = NIL;
-	ctx.new_typmods = NIL;
-	ctx.new_colls = NIL;
-	ctx.new_names = NIL;
-	leafno = 0;
-	foreach(lc, leaves)
 	{
-		Query	   *leaf = lfirst_node(Query, lc);
-		List	   *disc_attnos = NIL;
-		List	   *leaf_conds = NIL;	/* per-key FILTER conds */
-		ListCell   *lc3;
-		ListCell   *lc4;
+		int			nkeys = list_length(ctx.keys);
+		int		   *key_live_branches = (int *) palloc0(sizeof(int) * Max(nkeys, 1));
+		bool		branches_mutually_exclusive = true;
+		List	   *group_resnos = NIL;
+		bool		same_group_resnos = true;
+		bool		merged_branches = false;
 
-		foreach(lc3, ctx.keys)
+		ctx.new_types = NIL;
+		ctx.new_typmods = NIL;
+		ctx.new_colls = NIL;
+		ctx.new_names = NIL;
+		leafno = 0;
+		foreach(lc, leaves)
 		{
-			foreach(lc2, (List *) lfirst(lc3))
+			Query	   *leaf = lfirst_node(Query, lc);
+			List	   *disc_attnos = NIL;
+			List	   *leaf_conds = NIL;	/* per-key FILTER conds (or NULL) */
+			bool	   *leaf_dead = (bool *) palloc0(sizeof(bool) * Max(nkeys, 1));
+			List	   *push_disjuncts = NIL;
+			bool		all_live_have_nonconst = true;
+			int			live_key_count = 0;
+			int			kidx = 0;
+			ListCell   *lc3;
+			ListCell   *lc4;
+
+			foreach(lc3, ctx.keys)
 			{
-				Q4DiscCond *cnd = (Q4DiscCond *) lfirst(lc2);
-
-				if (!list_member_int(disc_attnos, cnd->attno))
-					disc_attnos = lappend_int(disc_attnos, cnd->attno);
-			}
-		}
-
-		/*
-		 * Build this leaf's per-key FILTER conditions FIRST: they read
-		 * groupexprs, which the GROUP BY coarsening below truncates.
-		 */
-		foreach(lc4, ctx.keys)
-			leaf_conds = lappend(leaf_conds,
-								 q4_build_leaf_cond(leaf,
-													(List *) lfirst(lc4)));
-
-		/*
-		 * Drop the discriminator GROUP BY items, keeping the fork's RTE_GROUP
-		 * machinery consistent: groupexprs mirror the GROUP BY traversal, and
-		 * GROUP Vars address them by position — so the discriminator
-		 * expressions may only be removed when they form a trailing suffix of
-		 * groupexprs (q4: d_year is the last GROUP BY item).
-		 */
-		{
-			List	   *kept = NIL;
-			int			nexprs = 0; /* groupexprs positions seen */
-			int			keep_exprs = -1;
-			ListCell   *lc6;
-
-			foreach(lc6, leaf->groupClause)
-			{
-				SortGroupClause *gc = lfirst_node(SortGroupClause, lc6);
-				bool		is_disc = false;
-				ListCell   *lc5;
-
-				foreach(lc5, leaf->targetList)
+				foreach(lc2, (List *) lfirst(lc3))
 				{
-					TargetEntry *te = lfirst_node(TargetEntry, lc5);
+					Q4DiscCond *cnd = (Q4DiscCond *) lfirst(lc2);
 
-					if (te->ressortgroupref == gc->tleSortGroupRef &&
-						list_member_int(disc_attnos, te->resno))
-					{
-						is_disc = true;
-						break;
-					}
+					if (!list_member_int(disc_attnos, cnd->attno))
+						disc_attnos = lappend_int(disc_attnos, cnd->attno);
 				}
-				if (get_sortgroupclause_tle(gc, leaf->targetList) != NULL)
-					nexprs++;
-				if (is_disc)
-				{
-					if (keep_exprs < 0)
-						keep_exprs = nexprs - 1;
-				}
-				else if (keep_exprs >= 0)
-				{
-					/* pre-checked in q4_leaf_coarsening_ok; unreachable */
-					elog(ERROR, "q4-pivot: internal: non-trailing discriminator group expr");
-				}
-				if (!is_disc)
-					kept = lappend(kept, gc);
-			}
-			leaf->groupClause = kept;
-
-			/* keep RTE_GROUP.groupexprs in sync with the shorter GROUP BY */
-			if (leaf->hasGroupRTE)
-			{
-				RangeTblEntry *grte = NULL;
-				ListCell   *lc5;
-
-				foreach(lc5, leaf->rtable)
-				{
-					RangeTblEntry *r = lfirst_node(RangeTblEntry, lc5);
-
-					if (r->rtekind == RTE_GROUP)
-					{
-						grte = r;
-						break;
-					}
-				}
-				if (grte == NULL)
-				{
-					/* pre-checked in q4_leaf_coarsening_ok; unreachable */
-					elog(ERROR, "q4-pivot: internal: hasGroupRTE without GROUP RTE");
-				}
-				if (keep_exprs >= 0)
-					grte->groupexprs = list_truncate(grte->groupexprs,
-													 keep_exprs);
-			}
-		}
-
-		foreach(lc3, leaf->targetList)
-		{
-			TargetEntry *te = lfirst_node(TargetEntry, lc3);
-
-			if (te->resjunk || !list_member_int(disc_attnos, te->resno))
-				continue;
-			if (IsA(te->expr, Var))
-			{
-				Var		   *v = (Var *) te->expr;
-
-				te->expr = (Expr *) makeNullConst(v->vartype, v->vartypmod,
-												  v->varcollid);
-				te->ressortgroupref = 0;
-			}
-			/* Const discriminator outputs (e.g. q4's sale_type) stay */
-		}
-
-		/* append FILTERed agg clones: one per (key, agg) */
-		{
-			int			k;
-			List	   *this_leaf_aggs = (List *) list_nth(ctx.leaf_aggs,
-														   leafno);
-
-			for (k = 0; k < list_length(ctx.keys); k++)
-			{
-				Node	   *cond_k = (Node *) list_nth(leaf_conds, k);
-				ListCell   *lc5;
-				int			j = 0;
-
-				/*
-				 * Clone THIS branch's own aggregates: resno positions are
-				 * identical across branches, but branch-native types differ
-				 * (numeric vs double precision money) and a foreign branch's
-				 * Aggref carries Vars over the wrong base relation.
-				 */
-				foreach(lc5, this_leaf_aggs)
-				{
-					TargetEntry *agg_te = lfirst_node(TargetEntry, lc5);
-					Aggref	   *na = (Aggref *) copyObject(agg_te->expr);
-					TargetEntry *new_te;
-					char	   *nm = psprintf("lh_q4sum_%d_%d", k, j);
-
-					na->aggfilter = (Expr *) cond_k;
-					new_te = makeTargetEntry((Expr *) na,
-											 list_length(leaf->targetList) + 1,
-											 nm, false);
-					leaf->targetList = lappend(leaf->targetList, new_te);
-					if (lc == list_head(leaves))
-					{
-						/*
-						 * Column metadata comes from the UNION's resolved
-						 * output type (ctecoltypes at the original agg
-						 * position) — branches with a different native agg
-						 * type (numeric vs double precision money columns)
-						 * are coerced by the set-op machinery, exactly as for
-						 * the original column.
-						 */
-						Assert(agg_te->resno >= 1 &&
-							   agg_te->resno <= list_length(ctx.cte->ctecoltypes));
-						ctx.new_types = lappend_oid(ctx.new_types,
-													list_nth_oid(ctx.cte->ctecoltypes,
-																 agg_te->resno - 1));
-						ctx.new_typmods = lappend_int(ctx.new_typmods,
-													  list_nth_int(ctx.cte->ctecoltypmods,
-																   agg_te->resno - 1));
-						ctx.new_colls = lappend_oid(ctx.new_colls,
-													list_nth_oid(ctx.cte->ctecolcollations,
-																 agg_te->resno - 1));
-						ctx.new_names = lappend(ctx.new_names,
-												makeString(pstrdup(nm)));
-					}
-					j++;
-				}
-			}
-		}
-		leafno++;
-	}
-
-	/* 11. CTE output metadata + reference RTE column lists */
-	{
-		Query	   *cq = (Query *) ctx.cte->ctequery;
-
-		/*
-		 * UNION-ALL branch planning projects per the SetOperationStmts' own
-		 * colTypes lists — extend every node in the tree or the appended
-		 * columns would be silently dropped by the Append projection.
-		 */
-		if (cq->setOperations != NULL)
-		{
-			List	   *setops = NIL;
-			Node	   *node;
-
-			(void) q4_collect_setops_walker(cq->setOperations, &setops);
-			foreach(lc, setops)
-			{
-				SetOperationStmt *s = lfirst_node(SetOperationStmt, lc);
-
-				s->colTypes = list_concat(s->colTypes, ctx.new_types);
-				s->colTypmods = list_concat(s->colTypmods, ctx.new_typmods);
-				s->colCollations = list_concat(s->colCollations,
-											   ctx.new_colls);
 			}
 
 			/*
-			 * A simple UNION ALL gets flattened into an appendrel by
-			 * flatten_simple_union_all, which clears setOperations: the CTE's
-			 * output then IS this query's targetlist (parse analysis built it
-			 * as Vars over the leftmost leaf). Extend it with matching Vars
-			 * or the appended columns vanish from the CTE's physical output.
+			 * Build this leaf's per-key FILTER conditions FIRST: they read
+			 * groupexprs, which the GROUP BY coarsening below truncates.
 			 */
-			node = ((SetOperationStmt *) cq->setOperations)->larg;
-			while (node != NULL && IsA(node, SetOperationStmt))
-				node = ((SetOperationStmt *) node)->larg;
-			if (node == NULL || !IsA(node, RangeTblRef))
+			foreach(lc4, ctx.keys)
 			{
-				/* the leaf walk already required RangeTblRef leaves */
-				elog(ERROR, "q4-pivot: internal: no leftmost leaf for output extension");
+				bool		dead = false;
+				Node	   *nc = NULL;
+				Node	   *fc = q4_build_leaf_cond(leaf, (List *) lfirst(lc4),
+													&dead, &nc);
+
+				leaf_dead[kidx] = dead;
+				leaf_conds = lappend(leaf_conds, fc);
+				if (!dead)
+				{
+					live_key_count++;
+					key_live_branches[kidx]++;
+					if (nc == NULL)
+						all_live_have_nonconst = false;
+					else
+					{
+						bool		dup = false;
+
+						foreach(lc3, push_disjuncts)
+						{
+							if (equal(lfirst(lc3), nc))
+							{
+								dup = true;
+								break;
+							}
+						}
+						if (!dup)
+							push_disjuncts = lappend(push_disjuncts, nc);
+					}
+				}
+				kidx++;
 			}
+
+			/*
+			 * Fix B5-C: push disjunction of live non-constant discriminator
+			 * conditions (e.g. d_year = 1999 OR d_year = 1999 + 1) into this
+			 * leaf's top-level WHERE.  Sound because every outer agg read is
+			 * remapped to a FILTER clone, every agg has agginitval IS NULL,
+			 * havingQual/groupingSets are empty, and all-NULL-clone groups
+			 * are strictly rejected by the outer WHERE.
+			 */
+			if (live_key_count > 0 && all_live_have_nonconst &&
+				push_disjuncts != NIL)
 			{
-				int			leftmost_rti = ((RangeTblRef *) node)->rtindex;
-				int			resno = list_length(cq->targetList);
-				int			attno = ctx.base_natts + 1; /* first appended attno */
-				int			newidx = 0;
+				Node	   *push_qual = (list_length(push_disjuncts) == 1)
+					? (Node *) copyObject(linitial(push_disjuncts))
+					: (Node *) make_orclause(copyObject(push_disjuncts));
+
+				leaf->jointree->quals = leaf->jointree->quals == NULL
+					? push_qual
+					: (Node *) make_andclause(list_make2(leaf->jointree->quals,
+														 push_qual));
+			}
+
+			/*
+			 * Drop the discriminator GROUP BY items, keeping the fork's
+			 * RTE_GROUP machinery consistent: groupexprs mirror the GROUP BY
+			 * traversal, and GROUP Vars address them by position — so the
+			 * discriminator expressions may only be removed when they form a
+			 * trailing suffix of groupexprs (q4: d_year is the last GROUP BY
+			 * item).
+			 */
+			{
+				List	   *kept = NIL;
+				int			nexprs = 0; /* groupexprs positions seen */
+				int			keep_exprs = -1;
+				ListCell   *lc6;
+
+				foreach(lc6, leaf->groupClause)
+				{
+					SortGroupClause *gc = lfirst_node(SortGroupClause, lc6);
+					bool		is_disc = false;
+					ListCell   *lc5;
+
+					foreach(lc5, leaf->targetList)
+					{
+						TargetEntry *te = lfirst_node(TargetEntry, lc5);
+
+						if (te->ressortgroupref == gc->tleSortGroupRef &&
+							list_member_int(disc_attnos, te->resno))
+						{
+							is_disc = true;
+							break;
+						}
+					}
+					if (get_sortgroupclause_tle(gc, leaf->targetList) != NULL)
+						nexprs++;
+					if (is_disc)
+					{
+						if (keep_exprs < 0)
+							keep_exprs = nexprs - 1;
+					}
+					else if (keep_exprs >= 0)
+					{
+						/* pre-checked in q4_leaf_coarsening_ok; unreachable */
+						elog(ERROR, "q4-pivot: internal: non-trailing discriminator group expr");
+					}
+					if (!is_disc)
+						kept = lappend(kept, gc);
+				}
+				leaf->groupClause = kept;
+
+				/* keep RTE_GROUP.groupexprs in sync with the shorter GROUP BY */
+				if (leaf->hasGroupRTE)
+				{
+					RangeTblEntry *grte = NULL;
+					ListCell   *lc5;
+
+					foreach(lc5, leaf->rtable)
+					{
+						RangeTblEntry *r = lfirst_node(RangeTblEntry, lc5);
+
+						if (r->rtekind == RTE_GROUP)
+						{
+							grte = r;
+							break;
+						}
+					}
+					if (grte == NULL)
+					{
+						/* pre-checked in q4_leaf_coarsening_ok; unreachable */
+						elog(ERROR, "q4-pivot: internal: hasGroupRTE without GROUP RTE");
+					}
+					if (keep_exprs >= 0)
+						grte->groupexprs = list_truncate(grte->groupexprs,
+														 keep_exprs);
+				}
+			}
+
+			/* Record non-discriminator GROUP BY positions G across branches. */
+			{
+				List	   *leaf_g = q4_leaf_group_resnos(leaf);
+
+				if (leafno == 0)
+					group_resnos = leaf_g;
+				else if (!equal(group_resnos, leaf_g))
+					same_group_resnos = false;
+			}
+
+			foreach(lc3, leaf->targetList)
+			{
+				TargetEntry *te = lfirst_node(TargetEntry, lc3);
+
+				if (te->resjunk || !list_member_int(disc_attnos, te->resno))
+					continue;
+				if (IsA(te->expr, Var))
+				{
+					Var		   *v = (Var *) te->expr;
+
+					te->expr = (Expr *) makeNullConst(v->vartype, v->vartypmod,
+													  v->varcollid);
+					te->ressortgroupref = 0;
+				}
+				/* Const discriminator outputs (e.g. q4's sale_type) stay */
+			}
+
+			/*
+			 * append branch-specific FILTERed agg clones (NULL Const when
+			 * dead)
+			 */
+			{
+				int			k;
+				List	   *this_leaf_aggs = (List *) list_nth(ctx.leaf_aggs,
+															   leafno);
+
+				for (k = 0; k < nkeys; k++)
+				{
+					Node	   *cond_k = (Node *) list_nth(leaf_conds, k);
+					ListCell   *lc5;
+					int			j = 0;
+
+					foreach(lc5, this_leaf_aggs)
+					{
+						TargetEntry *agg_te = lfirst_node(TargetEntry, lc5);
+						TargetEntry *new_te;
+						char	   *nm = psprintf("lh_q4sum_%d_%d", k, j);
+						Oid			res_type = list_nth_oid(ctx.cte->ctecoltypes,
+															agg_te->resno - 1);
+						int32		res_typmod = list_nth_int(ctx.cte->ctecoltypmods,
+															  agg_te->resno - 1);
+						Oid			res_coll = list_nth_oid(ctx.cte->ctecolcollations,
+															agg_te->resno - 1);
+
+						if (leaf_dead[k])
+						{
+							Const	   *nc = makeNullConst(res_type,
+														   res_typmod,
+														   res_coll);
+
+							new_te = makeTargetEntry((Expr *) nc,
+													 list_length(leaf->targetList) + 1,
+													 nm, false);
+						}
+						else
+						{
+							Aggref	   *na = (Aggref *) copyObject(agg_te->expr);
+
+							na->aggfilter = (Expr *) copyObject(cond_k);
+							new_te = makeTargetEntry((Expr *) na,
+													 list_length(leaf->targetList) + 1,
+													 nm, false);
+						}
+						leaf->targetList = lappend(leaf->targetList, new_te);
+						if (lc == list_head(leaves))
+						{
+							Assert(agg_te->resno >= 1 &&
+								   agg_te->resno <= list_length(ctx.cte->ctecoltypes));
+							ctx.new_types = lappend_oid(ctx.new_types, res_type);
+							ctx.new_typmods = lappend_int(ctx.new_typmods, res_typmod);
+							ctx.new_colls = lappend_oid(ctx.new_colls, res_coll);
+							ctx.new_names = lappend(ctx.new_names,
+													makeString(pstrdup(nm)));
+						}
+						j++;
+					}
+				}
+			}
+			leafno++;
+		}
+
+		for (int k = 0; k < nkeys; k++)
+		{
+			if (key_live_branches[k] > 1)
+			{
+				branches_mutually_exclusive = false;
+				break;
+			}
+		}
+
+		/* 11. CTE output metadata + reference RTE column lists */
+		{
+			Query	   *cq = (Query *) ctx.cte->ctequery;
+
+			if (cq->setOperations != NULL)
+			{
+				List	   *setops = NIL;
+				Node	   *node;
+
+				(void) q4_collect_setops_walker(cq->setOperations, &setops);
+				foreach(lc, setops)
+				{
+					SetOperationStmt *s = lfirst_node(SetOperationStmt, lc);
+
+					s->colTypes = list_concat(s->colTypes, ctx.new_types);
+					s->colTypmods = list_concat(s->colTypmods, ctx.new_typmods);
+					s->colCollations = list_concat(s->colCollations,
+												   ctx.new_colls);
+				}
+
+				node = ((SetOperationStmt *) cq->setOperations)->larg;
+				while (node != NULL && IsA(node, SetOperationStmt))
+					node = ((SetOperationStmt *) node)->larg;
+				if (node == NULL || !IsA(node, RangeTblRef))
+					elog(ERROR, "q4-pivot: internal: no leftmost leaf for output extension");
+				{
+					int			leftmost_rti = ((RangeTblRef *) node)->rtindex;
+					int			resno = list_length(cq->targetList);
+					int			attno = ctx.base_natts + 1;
+					int			newidx = 0;
+					ListCell   *lc3;
+
+					foreach(lc3, ctx.new_names)
+					{
+						Var		   *v = makeVar(leftmost_rti,
+												(AttrNumber) attno,
+												list_nth_oid(ctx.new_types,
+															 newidx),
+												(AttrNumber) list_nth_int(ctx.new_typmods,
+																		  newidx),
+												list_nth_oid(ctx.new_colls,
+															 newidx),
+												0);
+						TargetEntry *te = makeTargetEntry((Expr *) v,
+														  ++resno,
+														  strVal(lfirst(lc3)),
+														  false);
+
+						cq->targetList = lappend(cq->targetList, te);
+						attno++;
+						newidx++;
+					}
+				}
+			}
+
+			ctx.cte->ctecoltypes = list_concat(ctx.cte->ctecoltypes,
+											   ctx.new_types);
+			ctx.cte->ctecoltypmods = list_concat(ctx.cte->ctecoltypmods,
+												 ctx.new_typmods);
+			ctx.cte->ctecolcollations = list_concat(ctx.cte->ctecolcollations,
+													ctx.new_colls);
+			if (ctx.cte->aliascolnames != NIL)
+				ctx.cte->aliascolnames = list_concat(ctx.cte->aliascolnames,
+													 ctx.new_names);
+
+			foreach(lc, ctx.leaf_rtes)
+			{
+				RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 				ListCell   *lc3;
 
+				rte->coltypes = list_concat(rte->coltypes, ctx.new_types);
+				rte->coltypmods = list_concat(rte->coltypmods, ctx.new_typmods);
+				rte->colcollations = list_concat(rte->colcollations,
+												 ctx.new_colls);
 				foreach(lc3, ctx.new_names)
 				{
-					Var		   *v = makeVar(leftmost_rti,
-											(AttrNumber) attno,
-											list_nth_oid(ctx.new_types,
-														 newidx),
-											(AttrNumber) list_nth_int(ctx.new_typmods,
-																	  newidx),
-											list_nth_oid(ctx.new_colls,
-														 newidx),
-											0);
-					TargetEntry *te = makeTargetEntry((Expr *) v,
-													  ++resno,
-													  strVal(lfirst(lc3)),
-													  false);
+					String	   *s = lfirst_node(String, lc3);
 
-					cq->targetList = lappend(cq->targetList, te);
-					attno++;
-					newidx++;
+					rte->eref->colnames = lappend(rte->eref->colnames,
+												  makeString(pstrdup(strVal(s))));
+				}
+			}
+			foreach(lc, ctx.refs)
+			{
+				Q4RefInfo  *ri = (Q4RefInfo *) lfirst(lc);
+				RangeTblEntry *rte = rt_fetch(ri->rtindex, parse->rtable);
+				ListCell   *lc3;
+
+				rte->coltypes = list_concat(rte->coltypes, ctx.new_types);
+				rte->coltypmods = list_concat(rte->coltypmods, ctx.new_typmods);
+				rte->colcollations = list_concat(rte->colcollations,
+												 ctx.new_colls);
+				foreach(lc3, ctx.new_names)
+				{
+					String	   *s = lfirst_node(String, lc3);
+
+					rte->eref->colnames = lappend(rte->eref->colnames,
+												  makeString(pstrdup(strVal(s))));
+				}
+			}
+
+			/*
+			 * Fix B5-A1: merge mutually-exclusive UNION ALL branches into one
+			 * GROUP BY G query via any_value().
+			 */
+			if (list_length(leaves) >= 2 && cq->setOperations != NULL &&
+				branches_mutually_exclusive && same_group_resnos &&
+				group_resnos != NIL)
+			{
+				Query	   *wrapped = q4_wrap_merged_cte(cq, ctx.cte,
+														 group_resnos,
+														 ctx.base_natts,
+														 ctx.new_names);
+
+				if (wrapped != NULL)
+				{
+					ctx.cte->ctequery = (Node *) wrapped;
+					merged_branches = true;
 				}
 			}
 		}
 
-		ctx.cte->ctecoltypes = list_concat(ctx.cte->ctecoltypes,
-										   ctx.new_types);
-		ctx.cte->ctecoltypmods = list_concat(ctx.cte->ctecoltypmods,
-											 ctx.new_typmods);
-		ctx.cte->ctecolcollations = list_concat(ctx.cte->ctecolcollations,
-												ctx.new_colls);
-		if (ctx.cte->aliascolnames != NIL)
-			ctx.cte->aliascolnames = list_concat(ctx.cte->aliascolnames,
-												 ctx.new_names);
-
 		/*
-		 * UNION-ALL branch subquery RTEs and the outer CTE references carry
-		 * their own column metadata in this fork — extend all of them.
+		 * 12. outer query: drop discriminator quals and remap aggregate
+		 * reads.
 		 */
-		foreach(lc, ctx.leaf_rtes)
 		{
-			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+			List	   *remapped = NIL;
 			ListCell   *lc3;
 
-			rte->coltypes = list_concat(rte->coltypes, ctx.new_types);
-			rte->coltypmods = list_concat(rte->coltypmods, ctx.new_typmods);
-			rte->colcollations = list_concat(rte->colcollations,
-											 ctx.new_colls);
-			foreach(lc3, ctx.new_names)
+			foreach(lc3, remaining)
 			{
-				String	   *s = lfirst_node(String, lc3);
+				Node	   *qual = (Node *) lfirst(lc3);
 
-				rte->eref->colnames = lappend(rte->eref->colnames,
-											  makeString(pstrdup(strVal(s))));
+				remapped = lappend(remapped,
+								   q4_remap_mutator(qual, &ctx));
 			}
-		}
-		foreach(lc, ctx.refs)
-		{
-			Q4RefInfo  *ri = (Q4RefInfo *) lfirst(lc);
-			RangeTblEntry *rte = rt_fetch(ri->rtindex, parse->rtable);
-			ListCell   *lc3;
 
-			rte->coltypes = list_concat(rte->coltypes, ctx.new_types);
-			rte->coltypmods = list_concat(rte->coltypmods, ctx.new_typmods);
-			rte->colcollations = list_concat(rte->colcollations,
-											 ctx.new_colls);
-			foreach(lc3, ctx.new_names)
+			foreach(lc3, parse->targetList)
 			{
-				String	   *s = lfirst_node(String, lc3);
+				TargetEntry *te = lfirst_node(TargetEntry, lc3);
 
-				rte->eref->colnames = lappend(rte->eref->colnames,
-											  makeString(pstrdup(strVal(s))));
+				te->expr = (Expr *) q4_remap_mutator((Node *) te->expr, &ctx);
 			}
+
+			parse->jointree->quals = q4_rebuild_and(remapped);
 		}
+
+		elog(DEBUG1, "q4-pivot: folded %d references into %d keys over CTE %s%s",
+			 list_length(ctx.refs), list_length(ctx.keys), ctx.ctename,
+			 merged_branches ? " (merged)" : "");
 	}
-
-	/* 12. outer query: drop discriminator quals, remap agg reads */
-	{
-		List	   *remapped = NIL;
-		ListCell   *lc3;
-
-		foreach(lc3, remaining)
-		{
-			Node	   *qual = (Node *) lfirst(lc3);
-
-			remapped = lappend(remapped,
-							   q4_remap_mutator(qual, &ctx));
-		}
-		parse->jointree->quals = q4_rebuild_and(remapped);
-
-		foreach(lc3, parse->targetList)
-		{
-			TargetEntry *te = lfirst_node(TargetEntry, lc3);
-
-			te->expr = (Expr *) q4_remap_mutator((Node *) te->expr, &ctx);
-		}
-	}
-
-	elog(DEBUG1, "q4-pivot: folded %d references into %d keys over CTE %s",
-		 list_length(ctx.refs), list_length(ctx.keys), ctx.ctename);
 	return true;
 }
 

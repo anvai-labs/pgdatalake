@@ -194,10 +194,12 @@ network). TPC-DS SF1, 3 samples per query, one pinned snapshot set:
 
 ### 1.2 Findings
 
-1. **q4 DNF is fixed** by the q4-pivot fold (PR #102, merged): 6-way
-   CTE self-join collapses to per-key FILTERed aggregate clones over a
-   coarsened GROUP BY. >900s DNF → completes at both cache
-   temperatures.
+1. **q4 DNF is fixed** by the q4-pivot fold (PR #102) plus the SF10 B5
+   follow-ups (`cte_stats_hook` group-key NDV in PR #279 and branch-specific
+   clones / `any_value` branch merge / `aggfilter` disjunction pushdown /
+   validator soundness hardening): PR #102 resolved SF1 DNF (`>900s → 529.8s`),
+   while SF10 exposed 6-way self-joins with `ndv = 200` (`1.32e23` est rows)
+   fixed by B5.
 2. **EXPLAIN cache counters are backend-wide deltas**. Sibling scans'
    intervals can overlap, so their cache hits, misses and fetched bytes
    cannot be added as per-scan I/O. PR #106 keeps the values with an

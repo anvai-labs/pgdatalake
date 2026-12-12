@@ -260,8 +260,530 @@ def main():
         assert out_on3.strip() == "1|10|200", f"CASE-only fold wrong: {out_on3!r}"
         assert out_on3.strip() == out_off3.strip(), "CASE-only A/B mismatch"
 
-        print("q4-pivot-check: ok (oracle A/B equal, fold engaged, "
-              "declines preserved, mixed types, r8 regressions, CASE-only)")
+        # B5-A1 + B5-C: mutually-exclusive UNION ALL branches merge via
+        # any_value() and push live non-constant discriminator disjunctions into
+        # every leaf scan (the outer self-join stays intact).
+        assert "(merged)" in err_on3, f"expected (merged) receipt: {err_on3!r}"
+        plan_merged = sql(name, "SET lakehouse.q4_pivot = on; EXPLAIN (COSTS OFF, VERBOSE) " + case_only)
+        assert "any_value(" in plan_merged, (
+            "expected B5-A1 any_value() branch merge in plan", plan_merged)
+        assert "Filter: (sales_a.yr = 2001)" in plan_merged or "Filter: (yr = 2001)" in plan_merged, (
+            "expected B5-C discriminator pushdown into sales_a leaf scan", plan_merged)
+        assert "Filter: (sales_b.yr = 2002)" in plan_merged or "Filter: (yr = 2002)" in plan_merged, (
+            "expected B5-C discriminator pushdown into sales_b leaf scan", plan_merged)
+
+        # NULL join-key safety under merged CTE (GROUP BY groups NULLs, while
+        # outer self-join `=` rejects NULLs).
+        sql(name, "INSERT INTO sales_a VALUES (NULL, 2001, 50); "
+                  "INSERT INTO sales_b VALUES (NULL, 2002, 500);")
+        out_null_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + case_only)
+        out_null_on, _ = psql_both(name, "SET lakehouse.q4_pivot = on;\n" + case_only)
+        assert out_null_on.strip() == out_null_off.strip() == "1|10|200", (out_null_on, out_null_off)
+        sql(name, "DELETE FROM sales_a WHERE cust IS NULL; DELETE FROM sales_b WHERE cust IS NULL;")
+
+        # Soundness fix 1: COUNT(col) returns 0 on empty FILTER (agginitval != NULL)
+        # and MUST be declined.
+        count_col_q = """
+            WITH yt AS (
+                SELECT cust, yr, count(amt) cnt, 'a'::text st FROM sales_a GROUP BY cust, yr
+                UNION ALL
+                SELECT cust, yr, count(amt) cnt, 'b'::text st FROM sales_b GROUP BY cust, yr)
+            SELECT t1.cust, t1.cnt, t2.cnt FROM yt t1, yt t2
+            WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+              AND t1.yr = 2001 AND t2.yr = 2002 AND t1.cnt >= 0 AND t2.cnt >= 0
+            ORDER BY t1.cust;
+        """
+        c_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + count_col_q)
+        c_on, c_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                      "SET lakehouse.q4_pivot = on;\n" + count_col_q)
+        assert "q4-pivot: folded" not in c_err, f"COUNT(col) must decline: {c_err!r}"
+        assert c_on.strip() == c_off.strip(), (c_on, c_off)
+
+        # Soundness fix 2: CASE ... ELSE 0.0 WITHOUT top-level strict guard on
+        # the WHEN ref MUST decline, whereas WITH top-level > 0 guard (q11
+        # shape) folds safely and matches off.
+        bad_else0 = """
+            WITH yt AS (
+                SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                UNION ALL
+                SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+            SELECT t1.cust FROM yt t1, yt t2
+            WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+              AND t1.yr = 2001 AND t2.yr = 2002
+              AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE 0.0 END >= 0
+            ORDER BY t1.cust;
+        """
+        b_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + bad_else0)
+        b_on, b_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                      "SET lakehouse.q4_pivot = on;\n" + bad_else0)
+        assert "q4-pivot: folded" not in b_err, f"unguarded ELSE 0.0 must decline: {b_err!r}"
+        assert b_on.strip() == b_off.strip(), (b_on, b_off)
+
+        q11_else0 = """
+            WITH yt AS (
+                SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                UNION ALL
+                SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+            SELECT t1.cust FROM yt t1, yt t2
+            WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+              AND t1.yr = 2001 AND t2.yr = 2002
+              AND t1.ytotal > 0
+              AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE 0.0 END > 0
+            ORDER BY t1.cust;
+        """
+        g_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q11_else0)
+        g_on, g_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                      "SET lakehouse.q4_pivot = on;\n" + q11_else0)
+        assert "q4-pivot: folded 2 references into 2 keys" in g_err, f"guarded q11 ELSE 0.0 must fold: {g_err!r}"
+        assert g_on.strip() == g_off.strip() == "1", (g_on, g_off)
+
+        # J subset G duplicate-customer_id preservation: two distinct (cid, cname)
+        # tuples share cid='C1'.  Fix B5-A1 merges branches cleanly into 1 row per
+        # (cid, cname) while keeping the outer self-join intact.
+        sql(name, """
+            CREATE TABLE dup_a (cid text, cname text, yr int, amt numeric);
+            CREATE TABLE dup_b (cid text, cname text, yr int, amt numeric);
+            INSERT INTO dup_a VALUES ('C1', 'Alice', 2001, 10), ('C2', 'Carol', 2001, 20), ('C2', 'Carol', 2002, 40);
+            INSERT INTO dup_b VALUES ('C1', 'Bob', 2002, 200), ('C2', 'Carol', 2002, 100);
+        """)
+        dup_q = """
+            WITH yt AS (
+                SELECT cid, cname, yr, sum(amt) ytotal, 'a'::text st FROM dup_a GROUP BY cid, cname, yr
+                UNION ALL
+                SELECT cid, cname, yr, sum(amt) ytotal, 'b'::text st FROM dup_b GROUP BY cid, cname, yr)
+            SELECT t1.cid, t1.cname, t2.cname, t1.ytotal, t2.ytotal
+            FROM yt t1, yt t2
+            WHERE t1.cid = t2.cid AND t1.st = 'a' AND t2.st = 'b'
+              AND t1.yr = 2001 AND t2.yr = 2002
+              AND t1.ytotal > 0 AND t2.ytotal > 0
+            ORDER BY t1.cid, t1.cname, t2.cname;
+        """
+        d_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + dup_q)
+        d_on, d_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                      "SET lakehouse.q4_pivot = on;\n" + dup_q)
+        assert "(merged)" in d_err, f"J subset G must merge branches cleanly: {d_err!r}"
+        assert d_on.strip() == d_off.strip(), (d_on, d_off)
+        assert "C1|Alice|Bob|10|200" in d_on, d_on
+
+        # q74 shape: MAX(...) with pre-existing WHERE yr IN (2001, 2002) in leaves.
+        q74 = """
+            WITH yt AS (
+                SELECT cust, yr, max(amt) ytotal, 'a'::text st FROM sales_a WHERE yr IN (2001, 2002) GROUP BY cust, yr
+                UNION ALL
+                SELECT cust, yr, max(amt) ytotal, 'b'::text st FROM sales_b WHERE yr IN (2001, 2002) GROUP BY cust, yr)
+            SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+            WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+              AND t1.yr = 2001 AND t2.yr = 2002
+              AND t1.ytotal > 0
+              AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE NULL END > 0
+            ORDER BY t1.cust;
+        """
+        q74_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q74)
+        q74_on, q74_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                          "SET lakehouse.q4_pivot = on;\n" + q74)
+        assert "q4-pivot: folded 2 references into 2 keys" in q74_err, q74_err
+        assert q74_on.strip() == q74_off.strip() == "1|10|200", (q74_on, q74_off)
+
+        # ---- Round-1 review hardening pins: every adversarial shape must
+        # match gate=off bit-for-bit with zero crashes or planner errors.
+        sql(name, """
+            CREATE TABLE multi_a (cust int, yr int, a1 float8, a2 float8);
+            CREATE TABLE multi_b (cust int, yr int, a1 float8, a2 float8);
+            INSERT INTO multi_a VALUES (1, 2001, 10, NULL), (2, 2001, 20, 5);
+            INSERT INTO multi_b VALUES (1, 2002, 100, NULL), (2, 2002, 200, 50);
+
+            CREATE TABLE num_a (cust numeric, yr int, amt float8);
+            CREATE TABLE num_b (cust numeric, yr int, amt float8);
+            INSERT INTO num_a VALUES (1.0, 2001, 10);
+            INSERT INTO num_b VALUES (1.00, 2002, 200);
+
+            CREATE TABLE flt_a (cust float8, yr int, amt float8);
+            CREATE TABLE flt_b (cust float8, yr int, amt float8);
+            INSERT INTO flt_a VALUES ('-0.0'::float8, 2001, 10);
+            INSERT INTO flt_b VALUES ('0.0'::float8, 2002, 200);
+
+            CREATE TABLE tz_a (cust timetz, yr int, amt float8);
+            CREATE TABLE tz_b (cust timetz, yr int, amt float8);
+            INSERT INTO tz_a VALUES ('12:00:00+00'::timetz, 2001, 10);
+            INSERT INTO tz_b VALUES ('13:00:00+01'::timetz, 2002, 200);
+
+            CREATE TABLE bp_a (cust char(2), yr int, amt float8);
+            CREATE TABLE bp_b (cust char(4), yr int, amt float8);
+            INSERT INTO bp_a VALUES ('a', 2001, 10);
+            INSERT INTO bp_b VALUES ('a', 2002, 200);
+
+            CREATE TABLE xid_a (cust xid, yr int, amt float8);
+            CREATE TABLE xid_b (cust xid, yr int, amt float8);
+            INSERT INTO xid_a VALUES ('100'::xid, 2001, 10);
+            INSERT INTO xid_b VALUES ('100'::xid, 2002, 200);
+
+            CREATE TABLE promo_a (cust int, yr int, amt float8);
+            CREATE TABLE promo_b (cust int, yr numeric, amt float8);
+            INSERT INTO promo_a VALUES (1, 2001, 10);
+            INSERT INTO promo_b VALUES (1, 2002, 200);
+
+            CREATE TABLE junk_a (cust int, extra int, yr int, amt float8);
+            CREATE TABLE junk_b (cust int, extra int, yr int, amt float8);
+            INSERT INTO junk_a VALUES (1, 1, 2001, 5), (1, 2, 2001, 7);
+            INSERT INTO junk_b VALUES (1, 1, 2002, 100), (1, 2, 2002, 200);
+
+            CREATE TABLE pk_c (cust int PRIMARY KEY, cname text);
+            INSERT INTO pk_c VALUES (1, 'Alice');
+
+            CREATE FUNCTION q4p_sfunc(int, float8) RETURNS int
+                LANGUAGE sql IMMUTABLE AS 'SELECT COALESCE($1, 0) + 1';
+            CREATE FUNCTION q4p_ffunc(int) RETURNS int
+                LANGUAGE sql IMMUTABLE AS 'SELECT COALESCE($1, 0)';
+            CREATE AGGREGATE q4p_cnt(float8) (
+                sfunc = q4p_sfunc, stype = int, finalfunc = q4p_ffunc
+            );
+        """)
+
+        # Multi-agg with only a1 guarded while a2 is NULL: folds AND keeps cust=1
+        multi_q = """
+            WITH yt AS (
+                SELECT cust, yr, sum(a1) a1, sum(a2) a2, 'a'::text st FROM multi_a GROUP BY cust, yr
+                UNION ALL
+                SELECT cust, yr, sum(a1) a1, sum(a2) a2, 'b'::text st FROM multi_b GROUP BY cust, yr)
+            SELECT t1.cust, t1.a1, t1.a2, t2.a1, t2.a2 FROM yt t1, yt t2
+            WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+              AND t1.yr = 2001 AND t2.yr = 2002
+              AND t1.a1 > 0 AND t2.a1 > 0
+            ORDER BY t1.cust;
+        """
+        m_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + multi_q)
+        m_on, m_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                      "SET lakehouse.q4_pivot = on;\n" + multi_q)
+        assert "q4-pivot: folded 2 references into 2 keys" in m_err, m_err
+        assert m_on.strip() == m_off.strip() == "1|10||100|\n2|20|5|200|50", (m_on, m_off)
+
+        # Must-decline adversarial shapes (exact A/B parity + no fold)
+        must_decline = {
+            "CASE ELSE 0.0 reachable for t2 (t1 guarded by >=0, WHEN checks >0)": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal >= 0
+                  AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE 0.0 END >= 0
+                ORDER BY t1.cust;
+            """,
+            "multi-WHEN CASE short-circuit": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0
+                  AND CASE WHEN t2.ytotal > 0 THEN t2.ytotal
+                           WHEN t1.ytotal > 0 THEN 1.0 ELSE NULL END > 0
+                ORDER BY t1.cust;
+            """,
+            "ScalarArrayOpExpr = ALL(empty array)": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0
+                  AND t2.ytotal = ALL(ARRAY[]::float8[])
+                ORDER BY t1.cust;
+            """,
+            "SELECT discriminator column": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.yr, t1.st, t2.st, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002
+                  AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "non-group derived output and branch constant": """
+                WITH yt AS (
+                    SELECT cust, cust * 10 AS c10, 'store'::text AS lbl, yr, sum(amt) ytotal, 'a'::text st
+                    FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, cust * 10 AS c10, 'web'::text AS lbl, yr, sum(amt) ytotal, 'b'::text st
+                    FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.c10, t1.lbl, t2.lbl, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "PK-dependent non-GROUP-BY output": """
+                WITH yt AS (
+                    SELECT c.cust, c.cname, a.yr, sum(a.amt) ytotal, 'a'::text st
+                    FROM pk_c c JOIN sales_a a ON c.cust = a.cust GROUP BY c.cust, a.yr
+                    UNION ALL
+                    SELECT c.cust, c.cname, b.yr, sum(b.amt) ytotal, 'b'::text st
+                    FROM pk_c c JOIN sales_b b ON c.cust = b.cust GROUP BY c.cust, b.yr)
+                SELECT t1.cust, t1.cname, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "derived aggregate sum(amt)*2": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, sum(amt) * 2 AS dbl, 'a'::text st
+                    FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, sum(amt) * 2 AS dbl, 'b'::text st
+                    FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t1.dbl, t2.ytotal, t2.dbl FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "non-strict finalfunc custom aggregate": """
+                WITH yt AS (
+                    SELECT cust, yr, q4p_cnt(amt) cnt, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, q4p_cnt(amt) cnt, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.cnt, t2.cnt FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.cnt >= 0 AND t2.cnt >= 0
+                ORDER BY t1.cust;
+            """,
+            "non-equality discriminator >=": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr >= 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0
+                ORDER BY t1.cust, t1.ytotal;
+            """,
+            "reversed cross-type discriminator": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND 2001::int8 = t1.yr AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "asymmetric Var discriminator": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t1.ytotal > 0 AND t2.ytotal > 0
+                ORDER BY t1.cust, t2.ytotal;
+            """,
+            "cross-branch discriminator type promotion": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM promo_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM promo_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "resjunk GROUP BY column": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM junk_a GROUP BY cust, extra, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM junk_b GROUP BY cust, extra, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0
+                ORDER BY t1.ytotal, t2.ytotal;
+            """,
+            "root EXISTS SubLink reading t1.ytotal": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0
+                  AND EXISTS (SELECT 1 FROM sales_a s WHERE s.amt <= t1.ytotal);
+            """,
+            "whole-row SELECT targetList": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1, t2 FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "LATERAL outer reference": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, lat.x FROM yt t1, yt t2, LATERAL (SELECT t2.ytotal + 1 AS x) lat
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "parent UNION ALL with LIMIT": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr
+                    LIMIT 1)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "SRF in leaf targetList": """
+                WITH yt AS (
+                    SELECT cust, yr, generate_series(1, 2) s, sum(amt) ytotal, 'a'::text st
+                    FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, generate_series(1, 2) s, sum(amt) ytotal, 'b'::text st
+                    FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.s, t2.s, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0
+                ORDER BY t1.s, t2.s;
+            """,
+            "volatile function in outer WHERE": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0
+                  AND random() >= 0;
+            """,
+            "volatile function in leaf WHERE": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a WHERE random() >= 0 GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr)
+                SELECT t1.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+        }
+        for label, q in must_decline.items():
+            o_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q)
+            o_on, o_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                          "SET lakehouse.q4_pivot = on;\n" + q)
+            assert "q4-pivot: folded" not in o_err, f"{label}: must decline ({o_err!r})"
+            assert o_on.strip() == o_off.strip(), f"{label}: A/B mismatch ({o_on!r} vs {o_off!r})"
+
+        # Right-nested UNION ALL tree `A UNION ALL (B UNION ALL C)`:
+        # q4_collect_setops_walker must extend BOTH sides without short-circuiting.
+        right_union_q = """
+            WITH yt AS (
+                SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
+                UNION ALL (
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM sales_b GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'c'::text st FROM sales_b GROUP BY cust, yr
+                ))
+            SELECT t1.cust, t1.ytotal, t2.ytotal, t3.ytotal FROM yt t1, yt t2, yt t3
+            WHERE t1.cust = t2.cust AND t1.cust = t3.cust
+              AND t1.st = 'a' AND t2.st = 'b' AND t3.st = 'c'
+              AND t1.yr = 2001 AND t2.yr = 2002 AND t3.yr = 2002
+              AND t1.ytotal > 0 AND t2.ytotal > 0 AND t3.ytotal > 0
+            ORDER BY t1.cust;
+        """
+        ru_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + right_union_q)
+        ru_on, ru_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                        "SET lakehouse.q4_pivot = on;\n" + right_union_q)
+        assert "q4-pivot: folded 3 references into 3 keys" in ru_err and "(merged)" in ru_err, ru_err
+        assert ru_on.strip() == ru_off.strip() == "1|10|200|200", (ru_on, ru_off)
+
+        # Non-mergeable group-key types (equal values with distinct observable
+        # representations or non-sortable hash-only xid): fold may run, MUST NOT
+        # merge into one representative, and MUST preserve exact representation.
+        no_merge_cases = {
+            "numeric scale 1.0 vs 1.00": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM num_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM num_b GROUP BY cust, yr)
+                SELECT t1.cust::text, t2.cust::text, scale(t1.cust), scale(t2.cust), t1.ytotal, t2.ytotal
+                FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "float8 -0.0 vs +0.0": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM flt_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM flt_b GROUP BY cust, yr)
+                SELECT t1.cust::text, t2.cust::text, t1.ytotal, t2.ytotal
+                FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "timetz zone representation": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM tz_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM tz_b GROUP BY cust, yr)
+                SELECT t1.cust::text, t2.cust::text, t1.ytotal, t2.ytotal
+                FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "bpchar trailing space length": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM bp_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM bp_b GROUP BY cust, yr)
+                SELECT octet_length(t1.cust), octet_length(t2.cust), t1.ytotal, t2.ytotal
+                FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+            "xid hash-only non-sortable": """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM xid_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM xid_b GROUP BY cust, yr)
+                SELECT t1.cust::text, t1.ytotal, t2.ytotal
+                FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """,
+        }
+        for label, q in no_merge_cases.items():
+            o_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q)
+            o_on, o_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                          "SET lakehouse.q4_pivot = on;\n" + q)
+            assert "(merged)" not in o_err, f"{label}: must NOT merge ({o_err!r})"
+            assert o_on.strip() == o_off.strip(), f"{label}: A/B mismatch ({o_on!r} vs {o_off!r})"
+
+        # Non-deterministic ICU collation (when Postgres is built with ICU):
+        # must NOT collapse 'alice' and 'ALICE' into one representative.
+        has_icu = sql(name, "SELECT count(*) FROM pg_collation WHERE collprovider = 'i';").strip()
+        if int(has_icu) > 0:
+            sql(name, """
+                CREATE COLLATION ci_test (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+                CREATE TABLE icu_a (cust text COLLATE ci_test, yr int, amt float8);
+                CREATE TABLE icu_b (cust text COLLATE ci_test, yr int, amt float8);
+                INSERT INTO icu_a VALUES ('alice', 2001, 10);
+                INSERT INTO icu_b VALUES ('ALICE', 2002, 200);
+            """)
+            icu_q = """
+                WITH yt AS (
+                    SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM icu_a GROUP BY cust, yr
+                    UNION ALL
+                    SELECT cust, yr, sum(amt) ytotal, 'b'::text st FROM icu_b GROUP BY cust, yr)
+                SELECT t1.cust, t2.cust, t1.ytotal, t2.ytotal FROM yt t1, yt t2
+                WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
+                  AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
+            """
+            i_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + icu_q)
+            i_on, i_err = psql_both(name, "SET client_min_messages = debug1;\n"
+                                          "SET lakehouse.q4_pivot = on;\n" + icu_q)
+            assert "(merged)" not in i_err, f"ICU non-deterministic collation must NOT merge: {i_err!r}"
+            assert i_on.strip() == i_off.strip() == "alice|ALICE|10|200", (i_on, i_off)
+
+        print("q4-pivot-check: ok (oracle A/B equal, fold engaged, declines preserved, "
+              "mixed types, r8 regressions, CASE-only, B5-A1/C + soundness + hardening)")
     finally:
         sql("postgres", f"DROP DATABASE {name}")
 
