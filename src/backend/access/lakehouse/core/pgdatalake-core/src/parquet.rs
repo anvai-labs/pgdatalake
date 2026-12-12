@@ -3876,7 +3876,11 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             .downcast_ref::<BooleanArray>()
             .map_or(CellValue::Null, |a| CellValue::Bool(a.value(row))),
         DT::Int32 => down(col).map_or(CellValue::Null, |v| CellValue::Int64(i64::from(v))),
-        DT::Int64 | DT::Date64 => col
+        DT::Date64 => col
+            .as_any()
+            .downcast_ref::<arrow::array::Date64Array>()
+            .map_or(CellValue::Null, |a| CellValue::Int64(a.value(row))),
+        DT::Int64 => col
             .as_any()
             .downcast_ref::<Int64Array>()
             .map_or(CellValue::Null, |a| CellValue::Int64(a.value(row))),
@@ -4366,6 +4370,29 @@ mod tests {
             ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
         assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
+        // An unscoped Arrow hint exposes raw milliseconds on both APIs.
+        let open = || ParquetRows::open(&io, "hint.parquet", &["old_date"]).unwrap();
+        let mut row = open();
+        assert!(row.next().unwrap());
+        assert_eq!(row.value(0), CellValue::Int64(86_400_000));
+        let mut batches = open();
+        let batch = batches.next_batch().unwrap().unwrap();
+        assert_eq!(batch.cols[0].kind, BatchKind::Int64);
+        assert_eq!(batch.cols[0].i64s, [86_400_000]);
+        assert_eq!(batch.cols[0].nulls, [0]);
+
+        // Equality deletes use the row decoder even for batch consumers.
+        let mut deletes = RowDeletes::default();
+        deletes.equality.push(EqDeleteMatch {
+            columns: vec!["old_date".into()],
+            values: vec![CellValue::Int64(86_400_000)],
+            sequence_number: 1,
+        });
+        let mut filtered =
+            ParquetRows::open_with_deletes(&io, "hint.parquet", &["old_date"], deletes, None)
+                .unwrap();
+        assert!(filtered.next_batch().unwrap().is_none());
+
         let Err(error) = ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding)
         else {
             panic!("an Arrow Date64 hint reinterpreted an unannotated Parquet INT64");

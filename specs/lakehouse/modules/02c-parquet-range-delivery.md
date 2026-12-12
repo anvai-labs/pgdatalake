@@ -24,6 +24,10 @@ column's scale and every value of the batch below `10^P` in absolute value;
 anything else (a value outside `int64`, a declared precision above 18, another
 scale, a value the precision excludes) is rendered and goes through
 `numeric_in`, so rounding and the `22003` error stay those of the text path.
+For unscoped reads an Arrow `Date64` hint yields raw milliseconds in both
+row and batch decoding, including equality-delete matching. A hint on a
+physical INT64 remains insufficient to bind an Iceberg date by field ID.
+
 The reader hoists Arrow array downcasts out of per-row loops, and the scan
 fills its slot with `ExecStoreVirtualTuple` over the compact projected-column
 list (`proj_attnos`) in a per-row `row_cxt` arena instead of forming a heap

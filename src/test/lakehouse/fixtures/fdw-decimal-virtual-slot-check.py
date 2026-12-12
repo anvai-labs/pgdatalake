@@ -285,6 +285,14 @@ def exercise(db, directory):
         #    hash and compare the fast-path encodings (hash_numeric reads the
         #    base-10000 digits), which is where they must equal numeric_in's.
         serial = "SET max_parallel_workers_per_gather = 0; "
+        # Heap materialization packs both short varlenas (3 and 12 bytes)
+        # and invents a heap xmin. Check the direct scan before any copying
+        # operator can choose its own representation.
+        direct = sql(db, serial + "SELECT pg_column_size(price7), pg_column_size(label), "
+                     "ctid, tableoid::regclass FROM dec_typed WHERE id = 1")
+        assert direct == "6|15|(4294967295,0)|dec_typed", direct
+        sql(db, serial + "SELECT xmin FROM dec_typed LIMIT 1", error="0A000")
+
         hash_only = serial + "SET enable_mergejoin = off; SET enable_nestloop = off; "
         live = [i for i in range(len(p7)) if p7[i] is not None]   # a NULL key never matches
         want_labels = sum(len(labels[i]) for i in live if labels[i] is not None)
