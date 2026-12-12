@@ -156,6 +156,9 @@ proof of split ownership and physical delete positions.
 
 ## Decision gates
 
+See the [local SQL controls](08h-published-join-controls.md) for a first
+comparison on skewed Parquet and the remaining evidence gaps.
+
 1. Compare serial, alternating and weighted execution on the same pinned
    skewed Parquet. Fix total budgets and parallel worker count across the
    parallel arms. Cross eligible routes with cold and warm state, dimension
