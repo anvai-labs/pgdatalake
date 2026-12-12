@@ -1,6 +1,9 @@
 //! Bounded byte cache for immutable Iceberg objects (spec 15 §6.2).
 //! Network entries belong to one open storage handle and its clones. A
-//! new handle establishes access with the provider. Eviction is capacity-based.
+//! new handle establishes access with the provider. Eviction is capacity-based,
+//! and a remote handle's entries are dropped when its last clone goes: nothing
+//! can read them again, so they take no memory past the handle (2026-12-12).
+//! A local profile's entries are keyed by its configured root and stay.
 
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use std::collections::HashMap;
@@ -283,6 +286,40 @@ impl BlockCache {
         let inner = self.inner.lock().unwrap();
         inner.fetched
     }
+
+    /// Remove every entry kept under the storage handle `scope`. The hit,
+    /// miss and fetched counters stay as they are: a closed handle's bytes
+    /// are unreachable, so dropping them is no read. Returns the entry
+    /// count and the bytes released.
+    pub(crate) fn forget_scope(&self, scope: &str) -> (usize, u64) {
+        let mut inner = self.inner.lock().unwrap();
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        inner.map.retain(|key, entry| {
+            if key.storage.as_ref() == scope {
+                removed += 1;
+                freed += entry.bytes.len() as u64;
+                false
+            } else {
+                true
+            }
+        });
+        inner.used = inner.used.saturating_sub(freed);
+        (removed, freed)
+    }
+
+    /// The entry count and the bytes kept under the storage handle `scope`.
+    #[cfg(test)]
+    pub(crate) fn scoped_entries(&self, scope: &str) -> (usize, u64) {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .map
+            .iter()
+            .filter(|(key, _)| key.storage.as_ref() == scope)
+            .fold((0, 0), |(count, bytes), (_, entry)| {
+                (count + 1, bytes + entry.bytes.len() as u64)
+            })
+    }
 }
 
 use std::sync::OnceLock;
@@ -301,6 +338,12 @@ pub fn global_init(max_bytes: u64) {
 /// tooling).
 pub fn global() -> &'static BlockCache {
     GLOBAL.get_or_init(|| BlockCache::new(256 * 1024 * 1024))
+}
+
+/// Drop every entry the storage handle `scope` filled in the global cache.
+/// Runs when the last clone of a remote handle goes.
+pub(crate) fn forget_scope(scope: &str) -> (usize, u64) {
+    global().forget_scope(scope)
 }
 
 /// Whole-object GET through the global cache. Iceberg metadata.json /
@@ -341,6 +384,81 @@ mod tests {
 
     /// Byte-identity: cached ranged reads return EXACTLY the same bytes
     /// as slicing `get_bytes` — the whole point of the cache.
+    /// A remote handle's entries go with the handle (spec 15 §6.2): the
+    /// last clone's drop removes what the handle filled and nothing else.
+    /// A clone keeps them, and a local handle's entries, keyed by root,
+    /// outlive the handle.
+    #[test]
+    fn a_dropped_remote_handle_takes_its_entries_and_leaves_the_rest() {
+        let (dir, plain) = fixture();
+        let local_scope = plain.scope_id.to_string();
+        let cache = global();
+        let one = StorageIo::test_remote_handle(
+            Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            "remote:test-drop-one",
+        );
+        let two = StorageIo::test_remote_handle(
+            Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            "remote:test-drop-two",
+        );
+        // filled under each handle's own identity, as its reads would, with
+        // sizes that tell the three handles apart
+        cache.fill(
+            BlockCache::scoped_key(&one, "", "data/blob.bin", Some((0, 400))),
+            &vec![7u8; 400],
+        );
+        cache.fill(
+            BlockCache::scoped_key(&two, "", "data/blob.bin", Some((0, 500))),
+            &vec![7u8; 500],
+        );
+        cache.fill(
+            BlockCache::scoped_key(&plain, "", "data/blob.bin", Some((0, 300))),
+            &vec![7u8; 300],
+        );
+        assert_eq!(cache.scoped_entries("remote:test-drop-one"), (1, 400));
+        assert_eq!(cache.scoped_entries("remote:test-drop-two"), (1, 500));
+        assert_eq!(cache.scoped_entries(&local_scope), (1, 300));
+
+        let clone = one.clone();
+        drop(one);
+        assert_eq!(cache.scoped_entries("remote:test-drop-one"), (1, 400));
+        drop(clone);
+        assert_eq!(cache.scoped_entries("remote:test-drop-one"), (0, 0));
+        assert_eq!(cache.scoped_entries("remote:test-drop-two"), (1, 500));
+
+        drop(two);
+        assert_eq!(cache.scoped_entries("remote:test-drop-two"), (0, 0));
+        let local = cache.scoped_entries(&local_scope);
+        drop(plain);
+        assert_eq!(cache.scoped_entries(&local_scope), local);
+    }
+
+    /// Forgetting a scope is no read: the hit, miss and fetched counters
+    /// stay, and the capacity is given back.
+    #[test]
+    fn forgetting_a_scope_changes_no_counter_and_frees_its_bytes() {
+        let cache = BlockCache::new(1 << 20);
+        let (_dir, io) = fixture();
+        let bytes = vec![7u8; 1000];
+        cache.fill(
+            BlockCache::scoped_key(&io, "", "a", Some((0, 1000))),
+            &bytes,
+        );
+        cache.fill(
+            BlockCache::scoped_key(&io, "", "b", Some((0, 1000))),
+            &bytes,
+        );
+        cache.fill(BlockCache::scoped_key(&io, "", "c", None), &bytes);
+        assert_eq!((cache.stats().3, cache.stats().4), (3, 3000));
+        let counters = cache.counters();
+        let fetched = cache.fetched_bytes();
+        assert_eq!(cache.forget_scope(&io.scope_id), (3, 3000));
+        assert_eq!(cache.counters(), counters);
+        assert_eq!(cache.fetched_bytes(), fetched);
+        assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
+        assert_eq!(cache.forget_scope(&io.scope_id), (0, 0));
+    }
+
     #[test]
     fn cached_range_is_byte_identical() {
         let (_dir, io) = fixture();

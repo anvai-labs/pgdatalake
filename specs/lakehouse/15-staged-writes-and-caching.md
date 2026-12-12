@@ -813,6 +813,20 @@ Measure live request counts, resident memory and exact result digests before
 enabling wider reuse. Treat cache files as table data and restrict their
 directory to the service identity.
 
+**Closed handles (2026-12-12).** A remote handle's entries are dropped when
+the last clone of the handle goes. Until then they stayed until capacity
+evicted them, although no later statement could read them: in the matrix
+record's baseline bound cells every statement at SF1 left 17.8 MB resident,
+none of it read again, and the resident set grew by that much with each of
+the cell's six attempts; at SF10 it stood at the cap from the second
+statement on ([matrix record](modules/fixtures/q35-request-geometry-matrix.json),
+the baseline cells' `cache.used_bytes_after`). The hit, miss and fetched counters
+do not change when they are dropped: nothing is read. A local profile's
+entries, keyed by its configured root, are shared by every handle opened on
+it and stay. The cache-counters fixture holds the second of two identical
+statements to the resident set the first left
+([receipt](modules/fixtures/cache-closed-handle.json)).
+
 ### 6.3 Layer 2: metadata cache
 
 Catalog metadata.json, manifest lists and manifests use the immutable

@@ -76,6 +76,11 @@ def main():
             assert b["fetched"] > a["fetched"], (a, b)
             assert c["fetched"] > b["fetched"], (b, c)
             assert c["misses"] > b["misses"], (b, c)
+            # A closed handle's entries go with it (spec 15 §6.2, 2026-12-12):
+            # the second statement leaves exactly what the first left resident.
+            # Before, each statement added its own unreachable entries to them.
+            assert a["used"] <= b["used"], (a, b)
+            assert (b["used"], b["entries"]) == (c["used"], c["entries"]), (b, c)
 
             counters = "SELECT hits, misses, fetched_bytes FROM lakehouse.cache_stats()"
             # COUNT uses a separate first-demand scan path. The GUC must

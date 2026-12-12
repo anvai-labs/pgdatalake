@@ -48,7 +48,9 @@ pub(crate) fn open(
     let store = PinnedFile { file, meta };
     let scope = super::new_cache_scope("local-open")?;
     Ok((
-        StorageIo::from_store(Box::new(store), &scope, None),
+        // A pinned local file keeps the old behaviour: no guard, so its
+        // entries stay for eviction (the purge is for remote handles).
+        StorageIo::from_store(Box::new(store), &scope, None, None),
         relative.into(),
     ))
 }
