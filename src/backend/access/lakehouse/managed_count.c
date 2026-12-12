@@ -534,8 +534,7 @@ q4_setop_leaves_walker(Node *node, Query *scope, Q4PivotCtx *ctx)
 /*
  * Try to interpret `qual` as a discriminator condition of one of the
  * references.  Only `column = value` qualifies, with the column on the left,
- * the pg_catalog equality of the column's own type, and a right operand
- * already of that type: the leaf-side FILTER reuses this operator on the
+ * the grouping equality or exact bigint = integer comparison: the leaf-side FILTER reuses this operator on the
  * branch's own column, so another operator, the other operand order or an
  * implicit cast would compare something else.  The right operand may not
  * reference a column, a parameter, a subquery or a volatile function.
@@ -567,9 +566,20 @@ q4_match_disc_qual(Node *qual, Q4PivotCtx *ctx, Q4DiscCond **out_cond)
 	if (var->varlevelsup != 0 || var->varattno <= 0)
 		return NULL;
 
-	typcache = lookup_type_cache(var->vartype, TYPECACHE_BTREE_OPFAMILY);
-	if (!OidIsValid(typcache->btree_opf) ||
-		get_op_opfamily_strategy(op->opno, typcache->btree_opf) != BTEqualStrategyNumber ||
+	typcache = lookup_type_cache(var->vartype, TYPECACHE_EQ_OPR);
+	/* Cross-type or differently collated equality can match two groups. */
+	if (var->vartype == INT8OID && exprType(rhs) == INT4OID)
+	{
+		/* Bigint year versus integer literal is exact over both domains. */
+		if (get_opcode(op->opno) != F_INT84EQ)
+			return NULL;
+	}
+	else if (exprType(rhs) != var->vartype || op->opno != typcache->eq_opr)
+		return NULL;
+	if (op->inputcollid != var->varcollid ||
+		(type_is_collatable(var->vartype) &&
+		 (!OidIsValid(var->varcollid) ||
+		  !get_collation_isdeterministic(var->varcollid))) ||
 		!op_strict(op->opno))
 		return NULL;
 	if (IsA(rhs, Const) && ((Const *) rhs)->constisnull)
@@ -999,31 +1009,12 @@ q4_reads_agg_walker(Node *node, void *context)
 }
 
 /*
- * Validate one UNION-ALL leaf without mutating it. The discriminator
- * output columns must be simple Vars or Consts; every aggregate output
- * must be a clean (non-DISTINCT, non-FILTER, non-ordered, non-star)
- * Aggref over non-volatile args. Returns the list of agg TargetEntrys.
- */
-/*
- * An aggregate returns NULL on an empty FILTER subset only when it is an
- * ordinary aggregate with no init value and either no final function or a
- * strict one: SUM, AVG, MIN and MAX pass; COUNT(*) and COUNT(col) have
- * agginitval = '0' and would turn an empty subset into 0.
+ * Only audited built-ins with a NULL result on empty input. Volatility
+ * of an aggregate's transition function is invisible on the Aggref.
  */
 static bool
 q4_agg_null_on_empty(Oid aggfnoid)
 {
-	HeapTuple	tp;
-	Form_pg_aggregate agg;
-	Datum		initval;
-	bool		isNull = false;
-	bool		ok;
-
-	/*
-	 * Built-in SUM and AVG return NULL on an empty subset even when their
-	 * internal state uses a non-NULL initval or a non-strict finalfunc (e.g.
-	 * sum(numeric) -> numeric_sum, sum(bigint) -> numeric_poly_sum).
-	 */
 	switch (aggfnoid)
 	{
 		case F_SUM_INT2:
@@ -1041,23 +1032,35 @@ q4_agg_null_on_empty(Oid aggfnoid)
 		case F_AVG_FLOAT8:
 		case F_AVG_NUMERIC:
 		case F_AVG_INTERVAL:
+		case F_MIN_INT2:
+		case F_MIN_INT4:
+		case F_MIN_INT8:
+		case F_MIN_FLOAT4:
+		case F_MIN_FLOAT8:
+		case F_MIN_NUMERIC:
+		case F_MIN_DATE:
+		case F_MIN_TIME:
+		case F_MIN_TIMESTAMP:
+		case F_MIN_TIMESTAMPTZ:
+		case F_MIN_TEXT:
+		case F_MAX_INT2:
+		case F_MAX_INT4:
+		case F_MAX_INT8:
+		case F_MAX_FLOAT4:
+		case F_MAX_FLOAT8:
+		case F_MAX_NUMERIC:
+		case F_MAX_DATE:
+		case F_MAX_TIME:
+		case F_MAX_TIMESTAMP:
+		case F_MAX_TIMESTAMPTZ:
+		case F_MAX_TEXT:
 			return true;
 		default:
-			break;
+			return false;
 	}
-
-	tp = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(aggfnoid));
-	if (!HeapTupleIsValid(tp))
-		return false;
-	agg = (Form_pg_aggregate) GETSTRUCT(tp);
-	initval = SysCacheGetAttr(AGGFNOID, tp, Anum_pg_aggregate_agginitval,
-							  &isNull);
-	(void) initval;
-	ok = isNull && agg->aggkind == AGGKIND_NORMAL &&
-		(!OidIsValid(agg->aggfinalfn) || func_strict(agg->aggfinalfn));
-	ReleaseSysCache(tp);
-	return ok;
 }
+
+static bool q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos);
 
 /*
  * Validate one UNION-ALL leaf without mutating it.
@@ -1101,25 +1104,36 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 		SortGroupClause *gc = lfirst_node(SortGroupClause, lc);
 		TargetEntry *te = get_sortgroupclause_tle(gc, leaf->targetList);
 
-		if (te == NULL || te->resjunk)
+		Oid			typid;
+		int			idx;
+
+		if (te == NULL || te->resjunk || te->resno < 1 ||
+			te->resno > list_length(ctx->cte->ctecoltypes))
+			return false;
+		idx = te->resno - 1;
+		typid = exprType((Node *) te->expr);
+		/* A UNION coercion can collapse distinct groups before any_value. */
+		if (typid != list_nth_oid(ctx->cte->ctecoltypes, idx) ||
+			exprTypmod((Node *) te->expr) != list_nth_int(ctx->cte->ctecoltypmods, idx) ||
+			exprCollation((Node *) te->expr) != list_nth_oid(ctx->cte->ctecolcollations, idx) ||
+			gc->eqop != lookup_type_cache(typid, TYPECACHE_EQ_OPR)->eq_opr)
 			return false;
 		group_resnos = lappend_int(group_resnos, te->resno);
 	}
 
-	if ((leaf->jointree->quals != NULL &&
-		 contain_volatile_functions(leaf->jointree->quals)) ||
-		contain_volatile_functions((Node *) leaf->targetList))
+	/* Coarsening a single leaf also picks one representative per key. */
+	if (!q4_group_columns_mergeable(ctx->cte, group_resnos) ||
+		contain_volatile_functions((Node *) leaf))
 		return false;
-	if (leaf->hasGroupRTE)
+	foreach(lc, leaf->rtable)
 	{
-		foreach(lc, leaf->rtable)
-		{
-			RangeTblEntry *r = lfirst_node(RangeTblEntry, lc);
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-			if (r->rtekind == RTE_GROUP &&
-				contain_volatile_functions((Node *) r->groupexprs))
-				return false;
-		}
+		/* The wrapper adds a query level. Do not move outer CTE references. */
+		if (rte->lateral ||
+			(rte->rtekind != RTE_RELATION && rte->rtekind != RTE_JOIN &&
+			 rte->rtekind != RTE_GROUP))
+			return false;
 	}
 
 	foreach(lc, ctx->keys)
@@ -1528,7 +1542,8 @@ q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos)
 			  coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID ||
 			  get_typtype(coltype) == TYPTYPE_ENUM))
 			return false;
-		if (OidIsValid(colcoll) && !get_collation_isdeterministic(colcoll))
+		if (type_is_collatable(coltype) &&
+			(!OidIsValid(colcoll) || !get_collation_isdeterministic(colcoll)))
 			return false;
 		typcache = lookup_type_cache(coltype,
 									 TYPECACHE_LT_OPR | TYPECACHE_EQ_OPR);
@@ -1934,8 +1949,7 @@ q4_pivot_apply(Query *parse)
 	 * 4b. The fold changes which rows the outer query evaluates and when:
 	 * decline volatile functions in outer expressions and any LATERAL RTE.
 	 */
-	if (contain_volatile_functions((Node *) parse->jointree->quals) ||
-		contain_volatile_functions((Node *) parse->targetList))
+	if (contain_volatile_functions((Node *) parse))
 	{
 		elog(DEBUG1, "q4-pivot: declined: volatile function in outer query");
 		return false;
@@ -1944,9 +1958,9 @@ q4_pivot_apply(Query *parse)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-		if (rte->lateral)
+		if (rte->lateral || rte->rtekind == RTE_JOIN)
 		{
-			elog(DEBUG1, "q4-pivot: declined: LATERAL reference in outer query");
+			elog(DEBUG1, "q4-pivot: declined: LATERAL or join alias in outer query");
 			return false;
 		}
 	}
@@ -2560,6 +2574,21 @@ q4_pivot_apply(Query *parse)
 						}
 						j++;
 					}
+				}
+
+				/*
+				 * All live reads now have clones. Leaving the original
+				 * unfiltered aggregate could overflow across groups that were
+				 * individually in range before coarsening.
+				 */
+				foreach(lc3, this_leaf_aggs)
+				{
+					TargetEntry *te = lfirst_node(TargetEntry, lc3);
+					Node	   *old = (Node *) te->expr;
+
+					te->expr = (Expr *) makeNullConst(exprType(old),
+													  exprTypmod(old),
+													  exprCollation(old));
 				}
 			}
 			leafno++;

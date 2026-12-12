@@ -70,6 +70,100 @@ ORDER BY t1.cust;
 ORACLE = "1|10|200"
 
 
+def check_grouping_boundaries(db):
+    """Compare the full result and observable side effects with the stock plan."""
+    sql(db, """
+        CREATE TABLE pivot_input (k int, d int, v int);
+        INSERT INTO pivot_input VALUES (1,3,30),(1,1,10),(1,2,20);
+        CREATE TABLE pivot_scale (k numeric, d int, v int);
+        INSERT INTO pivot_scale VALUES (1.0,1,10),(1.00,2,20);
+        CREATE TABLE pivot_large (k int, d int, v float8);
+        INSERT INTO pivot_large VALUES (1,1,1e308),(1,2,1e308);
+        CREATE TABLE pivot_local (k timestamp, d int, v int);
+        INSERT INTO pivot_local VALUES ('2024-03-10 02:30',1,10),
+                                       ('2024-03-10 03:30',1,15);
+        CREATE TABLE pivot_zone (k timestamptz, d int, v int);
+        INSERT INTO pivot_zone VALUES ('2024-03-10 03:30-05',2,20);
+        CREATE TABLE pivot_dst (k int, d timestamp, v int);
+        INSERT INTO pivot_dst SELECT 1, k, v FROM pivot_local;
+        INSERT INTO pivot_dst VALUES (1, '2024-03-11 03:30',20);
+        CREATE TABLE pivot_c (k text COLLATE "C", d int, v int);
+        CREATE TABLE pivot_posix (k text COLLATE "POSIX", d int, v int);
+        INSERT INTO pivot_c VALUES ('a',1,10);
+        INSERT INTO pivot_posix VALUES ('a',2,20);
+        CREATE TABLE pivot_join (x int);
+        INSERT INTO pivot_join VALUES (1),(2);
+        CREATE SEQUENCE pivot_ctr;
+        CREATE FUNCTION pivot_step(int, int) RETURNS int LANGUAGE plpgsql VOLATILE AS
+        $$ BEGIN PERFORM nextval('pivot_ctr'); RETURN coalesce($1,0)+$2; END $$;
+        CREATE AGGREGATE pivot_sum(int) (sfunc=pivot_step, stype=int);
+    """)
+    def single(source, agg="sum", predicate="a.d=1 AND b.d=2"):
+        return f"""
+            WITH t AS (SELECT k,d,{agg}(v) s FROM {source} GROUP BY k,d)
+            SELECT a.k::text,b.k::text,a.s,b.s FROM t a,t b
+            WHERE a.k=b.k AND {predicate} AND a.s>0 AND b.s>0;
+        """
+
+    def union(left, right, prefix="", join="a.k=b.k"):
+        return f"""
+            WITH {prefix} t AS (
+                SELECT k,d,sum(v) s,'a'::text st FROM {left} GROUP BY k,d
+                UNION ALL
+                SELECT k,d,sum(v) s,'b'::text st FROM {right} GROUP BY k,d)
+            SELECT a.s,b.s FROM t a,t b WHERE {join}
+              AND a.st='a' AND b.st='b' AND a.d=1 AND b.d=2 AND a.s>0 AND b.s>0;
+        """
+
+    cases = {
+        "prior CTE": union("prior", "pivot_input",
+                           "prior AS MATERIALIZED (SELECT * FROM pivot_input),"),
+        "lossy union key": union("pivot_local", "pivot_zone"),
+        "indeterminate collation": union("pivot_c", "pivot_posix",
+                                         join='a.k COLLATE "C"=b.k'),
+        "cross-type discriminator": single("pivot_dst", predicate="""
+            a.d=timestamptz '2024-03-10 03:30-05' AND
+            b.d=timestamptz '2024-03-11 03:30-05'"""),
+        "numeric scale": single("pivot_scale"),
+        "volatile join": single("pivot_input JOIN pivot_join "
+                                "ON k=x AND nextval('pivot_ctr')<3"),
+        "lateral input": single("pivot_input CROSS JOIN LATERAL "
+                                "(SELECT nextval('pivot_ctr')+k) x"),
+        "aggregate transition": single("pivot_input", "pivot_sum"),
+        "unused sum overflow": single("pivot_large"),
+    }
+    if int(sql(db, "SELECT count(*) FROM pg_collation WHERE collprovider='i'")):
+        sql(db, """
+            CREATE TABLE pivot_disc (k int, d text COLLATE "C", v int);
+            INSERT INTO pivot_disc VALUES (1,'A',10),(1,'a',15),(1,'b',20);
+        """)
+        cases["different discriminator collation"] = single(
+            "pivot_disc", predicate="a.d='a' COLLATE ci_test AND b.d='b' COLLATE ci_test")
+
+    failures = []
+    for label, query in cases.items():
+        def run(mode):
+            return psql_both(db, f"""
+                SET client_min_messages=debug1;
+                SET TIME ZONE 'America/Chicago';
+                SET lakehouse.q4_pivot={mode};
+                ALTER SEQUENCE pivot_ctr RESTART WITH 1;
+                {query}
+                SELECT last_value,is_called FROM pivot_ctr;
+            """)
+        expected, _ = run("off")
+        try:
+            actual, trace = run("on")
+        except RuntimeError as exc:
+            failures.append((label, str(exc)[-250:]))
+            continue
+        if sorted(expected.splitlines()) != sorted(actual.splitlines()):
+            failures.append((label, expected, actual))
+        if ("q4-pivot: folded" in trace) != (label == "unused sum overflow"):
+            failures.append((label, "unexpected fold decision"))
+    assert not failures, failures
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the q4-pivot fixture requires Python assertions")
@@ -782,6 +876,7 @@ def main():
             assert "(merged)" not in i_err, f"ICU non-deterministic collation must NOT merge: {i_err!r}"
             assert i_on.strip() == i_off.strip() == "alice|ALICE|10|200", (i_on, i_off)
 
+        check_grouping_boundaries(name)
         print("q4-pivot-check: ok (oracle A/B equal, fold engaged, declines preserved, "
               "mixed types, r8 regressions, CASE-only, B5-A1/C + soundness + hardening)")
     finally:
