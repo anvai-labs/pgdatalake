@@ -134,11 +134,11 @@ SHOW lakehouse.reuse_max_bytes;
 -- the digest-matched flag matrix and the signed SF1/SF10 controls.
 SHOW lakehouse.read_window_growth;
 
--- Within-scan bounded range-window prefetch concurrency (default-off = 1,
+-- Within-scan bounded range-window prefetch concurrency (default = 4,
 -- PGC_USERSET, bounded to 1..=16).
 SHOW lakehouse.range_prefetch_concurrency;
 BEGIN;
-SET LOCAL lakehouse.range_prefetch_concurrency = 4;
+SET LOCAL lakehouse.range_prefetch_concurrency = 1;
 SHOW lakehouse.range_prefetch_concurrency;
 ROLLBACK;
 SHOW lakehouse.range_prefetch_concurrency;

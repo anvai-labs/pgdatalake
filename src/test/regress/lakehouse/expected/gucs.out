@@ -359,27 +359,27 @@ SHOW lakehouse.read_window_growth;
  budgeted
 (1 row)
 
--- Within-scan bounded range-window prefetch concurrency (default-off = 1,
+-- Within-scan bounded range-window prefetch concurrency (default = 4,
 -- PGC_USERSET, bounded to 1..=16).
-SHOW lakehouse.range_prefetch_concurrency;
- lakehouse.range_prefetch_concurrency 
---------------------------------------
- 1
-(1 row)
-
-BEGIN;
-SET LOCAL lakehouse.range_prefetch_concurrency = 4;
 SHOW lakehouse.range_prefetch_concurrency;
  lakehouse.range_prefetch_concurrency 
 --------------------------------------
  4
 (1 row)
 
-ROLLBACK;
+BEGIN;
+SET LOCAL lakehouse.range_prefetch_concurrency = 1;
 SHOW lakehouse.range_prefetch_concurrency;
  lakehouse.range_prefetch_concurrency 
 --------------------------------------
  1
+(1 row)
+
+ROLLBACK;
+SHOW lakehouse.range_prefetch_concurrency;
+ lakehouse.range_prefetch_concurrency 
+--------------------------------------
+ 4
 (1 row)
 
 SET lakehouse.range_prefetch_concurrency = 0;
@@ -390,6 +390,6 @@ RESET lakehouse.range_prefetch_concurrency;
 SHOW lakehouse.range_prefetch_concurrency;
  lakehouse.range_prefetch_concurrency 
 --------------------------------------
- 1
+ 4
 (1 row)
 

@@ -9483,6 +9483,108 @@ mod pos_delete_applicability_tests {
             fixture.ranges()
         );
     }
+
+    /// Gap 2b: on a continued 3-column single-RG file (`io.continued_file = true`),
+    /// `range_prefetch_concurrency = 4` overlaps all 3 non-adjacent projected
+    /// column-chunk GETs in ONE concurrent HTTP wave right from Batch 0.
+    #[test]
+    fn continued_file_fill_window_overlaps_all_three_columns_in_one_wave() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let rows_n = 16_384usize;
+        let col = |base: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows_n as i64).map(|i| base + i),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("c0", col(0)),
+            ("gap0", col(100_000)),
+            ("c1", col(200_000)),
+            ("gap1", col(300_000)),
+            ("c2", col(400_000)),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(16 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+        let file_len = data.len() as u64;
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_declared_len(file_len)
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.continued_file = true;
+        io.range_prefetch_concurrency = 4;
+
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["c0", "c1", "c2"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        let after_footer = fixture.ranges().len();
+        assert_eq!(after_footer, 1, "expected 1 suffix footer GET");
+
+        // Hold the first data-chunk GET and observe all 3 column GETs arrive
+        // concurrently in the same wave before releasing.
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range_and_complete(held.clone());
+        let overlap = std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < after_footer + 3)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let in_flight = fixture.ranges().len() - after_footer;
+                let _ = release.send(());
+                in_flight
+            });
+            let mut total = 0usize;
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &idx in &view.live_idx {
+                    let r = (view.start_abs + u64::from(idx)) as i64;
+                    assert_eq!(view.cols[0].i64s[idx as usize], r);
+                    assert_eq!(view.cols[1].i64s[idx as usize], 200_000 + r);
+                    assert_eq!(view.cols[2].i64s[idx as usize], 400_000 + r);
+                }
+                total += view.live_idx.len();
+            }
+            assert_eq!(total, rows_n);
+            observer.join().unwrap()
+        });
+        assert_eq!(
+            overlap, 3,
+            "expected all 3 column chunks overlapped in one wave, observed {overlap}"
+        );
+        assert_eq!(
+            fixture.ranges().len(),
+            4,
+            "expected 4 total GETs (1 footer + 3 overlapped chunks), got {:?}",
+            fixture.ranges()
+        );
+    }
 }
 
 #[cfg(test)]
