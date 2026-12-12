@@ -2040,19 +2040,12 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 
 	lakehouse_agg_pullup(parse);
 
-	if (lakehouse_q4_pivot_enabled && q4_pivot_apply(parse))
-		ereport(DEBUG1,
-				(errmsg("lakehouse count_exec: q4-pivot fold applied")));
-
 	/*
-	 * family-C/E planning input (spec 19 §6.5): synthesize statistics for
-	 * multiply-referenced CTE discriminator columns so the 6-way self-join
-	 * shapes cost Hash Joins, not Nested Loop chains (q4 DNF root cause —
-	 * CTE-output columns carry no pg_statistic). The collector walks the
-	 * parse's own equality literals; entries live in a dedicated context that
-	 * dies with this planning cycle. Gated by lakehouse.cte_stats_hook —
-	 * off skips collect/begin so a failed planning cycle never consults stale
-	 * entries (round-7 should-fix 1).
+	 * family-C/E planning input (spec 19 §6.5): collect CTE discriminator
+	 * equality literals and CTE self-join keys BEFORE q4_pivot_apply deletes
+	 * discriminator quals, so both folded and unfolded paths retain complete
+	 * CTE statistics hints.  Entries live in a dedicated context popped and
+	 * deleted in PG_FINALLY so planning errors never leak stale frames.
 	 */
 	if (lakehouse_cte_stats_hook)
 	{
@@ -2070,17 +2063,30 @@ lakehouse_count_exec_planner(Query *parse, const char *query_string,
 	}
 
 	{
-		PlannedStmt *result;
+		PlannedStmt *volatile result = NULL;
 
-		if (prev_planner_hook != NULL)
-			result = prev_planner_hook(parse, query_string,
-									   cursorOptions, boundParams, es);
-		else
-			result = standard_planner(parse, query_string,
-									  cursorOptions, boundParams, es);
-		lakehouse_cte_stats_hook_end();
-		if (entries_ctx != NULL)
-			MemoryContextDelete(entries_ctx);
+		PG_TRY();
+		{
+			if (lakehouse_q4_pivot_enabled && q4_pivot_apply(parse))
+				ereport(DEBUG1,
+						(errmsg("lakehouse count_exec: q4-pivot fold applied")));
+
+			if (prev_planner_hook != NULL)
+				result = prev_planner_hook(parse, query_string,
+										   cursorOptions, boundParams, es);
+			else
+				result = standard_planner(parse, query_string,
+										  cursorOptions, boundParams, es);
+		}
+		PG_FINALLY();
+		{
+			if (entries_ctx != NULL)
+			{
+				lakehouse_cte_stats_hook_end();
+				MemoryContextDelete(entries_ctx);
+			}
+		}
+		PG_END_TRY();
 		return result;
 	}
 }

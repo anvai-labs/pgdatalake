@@ -13,6 +13,7 @@ typedef struct CteColNdv
 	char	   *colname;
 	AttrNumber	attnum;
 	int			ndv;			/* distinct equality literals observed (>= 2) */
+	bool		is_join_key;	/* true if self-joined across CTE refs (=) */
 } CteColNdv;
 
 extern void lakehouse_cte_stats_hook_init(void);
