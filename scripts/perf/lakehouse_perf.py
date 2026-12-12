@@ -9,11 +9,10 @@ write path is not yet at the M4 bulk-load gate; when it is, the
 generator flips to pgdatalake INSERTs and this driver does not change.
 
 Protocol (matches the M1 gate + §5.1/§5.2 records): per query — 1
-warmup run, then 3 measured runs, median reported. The warmup fills no
-cache that a later statement reads from a remote store: the block
-cache's network keys include the open storage handle (spec 15 §6.2),
-and each statement opens new handles. The local test profile keys by
-root and does share entries across statements.
+warmup run, then 3 measured runs, median reported. Remote block-cache
+entries are keyed by open handle (spec 15 §6.2). Later statements open
+new handles. Local fixtures can reuse blocks by root. Unbound reads can
+also reuse metadata after validation (spec 15 §6.3).
 Runs against a RELEASE build; wall-clock on a debug build is not
 comparable to any recorded number.
 
@@ -480,7 +479,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=1200,
                     help="per-run statement timeout (s)")
     ap.add_argument("--no-warmup", dest="warmup", action="store_false",
-                    help="skip the unrecorded warmup run")
+                    help="skip the warmup run")
     # scan-suite knobs
     ap.add_argument("--force-regen", action="store_true",
                     help="regenerate the scan fixture even if one exists "

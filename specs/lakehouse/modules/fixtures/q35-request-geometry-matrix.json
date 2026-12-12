@@ -4,9 +4,9 @@
   "workload": "shipped_tpcds_q35 with lakehouse.agg_pullup on and lakehouse.stats_source held at recorded, except in the two cells that set it to dynamic",
   "protocol": {
     "runner": "experiments.py: one backend per runner invocation, so a cell's warmup and samples share one backend; `backends` under each pass lists its invocations and a reading says whether the cell shared its baseline's. One warmup and five recorded attempts per cell (one recorded attempt where the entry says n = 1), the shipped query text, the result digest checked against the reference on every attempt",
-    "settings": "each cell pins lakehouse.stats_source = recorded, lakehouse.agg_pullup = on and max_parallel_workers_per_gather = 0 (the cells that vary the last two say so), takes every other setting from the server and then sets its own; `effective` is what current_setting reported for each, and `server_defaults` what it reported before the cell set anything (passes B and D; pass A's runner did not record it)",
+    "settings": "each cell pins lakehouse.stats_source = recorded, lakehouse.agg_pullup = on and max_parallel_workers_per_gather = 0 (the cells that vary statistics source or worker count say so), takes every other setting from the server and then sets its own; `effective` is what current_setting reported for each, and `server_defaults` what it reported before the cell set anything (passes B and D; pass A's runner did not record it)",
     "ledgers": "per attempt: lakehouse.origin_stats() since its reset before the attempt, and the block cache's hits, misses and fetched bytes from just before the attempt to just after it (lakehouse.cache_stats()); used_bytes_after is the cache's resident bytes after the attempt",
-    "latency": "elapsed of the query and the client's row fetch; median, min and max of the five",
+    "latency": "elapsed of the query and the client's row fetch; median, min and max of five samples except for the two single-sample SF10 growth-off cells",
     "load": "the host's one-minute, five-minute and fifteen-minute load average before and after each cell; `gate` under each pass says what preceded its cells"
   },
   "paths": {
@@ -16,7 +16,7 @@
   "evidence": {
     "class": "Local runtime (RULES section 10): PostgreSQL and the extension on the host each pass names under `where`, with the catalog and object store its topology names",
     "request_counts": "the server's own ledgers per attempt: logical operations, not a wire capture",
-    "latency": "local runtime, medians of five attempts after a warmup; not a provider claim, and not comparable between hosts or between passes. Each cell records the load average before and after it; `gate` under each pass says what preceded its cells"
+    "latency": "local runtime, medians of five attempts after a warmup except for two single-sample SF10 growth-off cells; not a provider claim, and not comparable between hosts or between passes. Each cell records the load average before and after it; `gate` under each pass says what preceded its cells"
   },
   "passes": {
     "A": {

@@ -98,9 +98,9 @@ LEDGER_STATES = """
              ELSE 'not granted' END
 """
 # The block cache's own counters (spec 15 §6.2): hits, misses and the bytes
-# fetched on misses. Its entries belong to one storage handle, and every
-# statement opens new handles, so a later statement is never served by an
-# earlier one's entries. Each attempt's record carries the counters' change
+# fetched on misses. Remote blocks belong to one open handle. The local
+# fixture keys by root. Unbound validated metadata reuse has a separate
+# lifetime (spec 15 §6.3). Each attempt's record carries the counters' change
 # from just before it to just after its other ledgers, which shows whether
 # the attempt was served.
 CACHE_STATE = """
@@ -111,7 +111,7 @@ CACHE_STATE = """
              ELSE 'not granted' END
 """
 CACHE_STATS = "SELECT hits, misses, fetched_bytes FROM lakehouse.cache_stats()"
-WARMUP_TAKEN = "one unrecorded attempt before each arm's or query's samples"
+WARMUP_TAKEN = "one warmup requested per arm or query, recorded separately if run, excluded from summaries"
 SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uuid",
                   "storage_root", "s3_endpoint", "s3_region"}
 
@@ -460,7 +460,7 @@ class PairedSet:
 
 def collect_paired_samples(cur, query, expected, samples, warmup, record, pair):
     """Collect the samples of a paired qualification set: each arm's plan,
-    then `warmup` unrecorded attempts and `samples` recorded ones per arm,
+    then the separate warmup if requested and `samples` timed attempts per arm,
     alternately and in one backend, then each arm's analyzed plan. The caller
     holds the preflight transaction. Whatever stops the pair leaves the
     record at FAIL without a summary."""
@@ -490,9 +490,12 @@ def collect_paired_samples(cur, query, expected, samples, warmup, record, pair):
                 arm["warmup"] = sample
             else:
                 arm["samples"].append(sample)
+            # Even a mismatched result or a rolled-back timeout consumed I/O.
+            # Preserve the primary failure when the transaction is unusable.
+            if "cleanup_error" not in sample and not cur.connection.closed:
+                pair.end(cur, mode, sample)
             if sample["status"] != "PASS":
                 return stop(pair.sample_failed(record, mode, index, sample))
-            pair.end(cur, mode, sample)
             reason = pair.check(record, mode, index, sample)
             if reason is not None:
                 return stop(reason)
@@ -748,7 +751,7 @@ def write_receipt(connect, args, query_names, database_error, output):
                 if args.warmup:
                     before = cache_snapshot(cur) if capture_cache else None
                     record["warmup"] = attempt(cur, queries[name], oracle["queries"][name])
-                    if capture_cache and not conn.closed:
+                    if capture_cache and not conn.closed and "cleanup_error" not in record["warmup"]:
                         record["warmup"]["cache"] = cache_delta(cur, before)
                     if conn.closed:
                         break
@@ -757,9 +760,9 @@ def write_receipt(connect, args, query_names, database_error, output):
                 for _ in range(args.samples):
                     before = cache_snapshot(cur) if capture_cache else None
                     sample = attempt(cur, queries[name], oracle["queries"][name])
-                    if capture_cache and not conn.closed:
-                        sample["cache"] = cache_delta(cur, before)
                     record["samples"].append(sample)
+                    if capture_cache and not conn.closed and "cleanup_error" not in sample:
+                        sample["cache"] = cache_delta(cur, before)
                     if sample["status"] != "PASS":
                         break
                 record["summary"] = summarize_samples(record["samples"])

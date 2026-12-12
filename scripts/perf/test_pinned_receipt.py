@@ -249,6 +249,7 @@ class PinnedReceiptTest(unittest.TestCase):
 
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
+            connection = SimpleNamespace(closed=False)
             def __init__(self, same_plan=False, late_mismatch=False, missing_join=None,
                          initplan=None, cartesian=None, quoted=False, scalar_threshold=False):
                 self.same_plan = same_plan
@@ -409,6 +410,7 @@ class ReuseCursor:
     attempt of an arm reads from its ledgers."""
 
     def __init__(self, effective=None, plans=None, origin=None, requests=None, pid=42, cache=None):
+        self.connection = SimpleNamespace(closed=False)
         self.effective, self.plans = effective or {}, plans or {}
         self.origin = origin or (lambda arm, number: ORIGIN[arm])
         self.requests = requests or (lambda arm, number: REQUESTS)
@@ -715,6 +717,38 @@ class ReusePairReceiptTest(unittest.TestCase):
                 (["lakehouse.reuse_metadata", "lakehouse.reuse_scope", "lakehouse.skip_file_head"],))])
         self.assertIn("does not expose the reader reuse settings", json.loads(output.getvalue())["validation_error"])
 
+    def test_failed_attempt_records_available_counters_before_stopping(self):
+        for warmup, status, closed, cleanup in (
+            (True, "RESULT_MISMATCH", False, False),
+            (False, "TIMEOUT", False, False),
+            (False, "ERROR", True, False),
+            (True, "CLEANUP_ERROR", False, True),
+        ):
+            with self.subTest(status=status):
+                cur = ReuseCursor()
+                sample = {"status": status, "elapsed_seconds": 1}
+                if cleanup:
+                    sample["cleanup_error"] = {"sqlstate": "XX000"}
+
+                def fail(*args):
+                    cur.connection.closed = closed
+                    return sample
+
+                record = {}
+                with patch("pinned_receipt.attempt", side_effect=fail):
+                    collect_reuse_samples(cur, "SELECT 1", {}, 1, warmup, record,
+                                          capture_origin=True, capture_requests=True, capture_cache=True)
+                self.assertEqual(record["status"], "FAIL")
+                self.assertIn(status, record["failure"])
+                self.assertNotIn("summary", record["arms"]["off"])
+                if closed or cleanup:
+                    self.assertEqual(cur.cache_reads, 1)
+                    self.assertNotIn("cache", sample)
+                else:
+                    self.assertEqual(sample["cache"], {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+                    self.assertIn("origin", sample)
+                    self.assertIn("requests", sample)
+
     def test_each_attempt_carries_the_block_cache_counters_when_captured(self):
         sample = {"status": "PASS", "elapsed_seconds": 1}
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
@@ -788,6 +822,28 @@ class ReusePairReceiptTest(unittest.TestCase):
                              {"hits": 10, "misses": 2, "fetched_bytes": 1000})
             self.assertEqual(record["arms"]["off"]["warmup"]["cache"],
                              {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+
+    def test_plain_sample_survives_a_failed_final_counter_read(self):
+        class CounterError(Exception):
+            pgcode = "57014"
+
+        args = SimpleNamespace(source_sha="0"*40, package_sha256="0"*64, configuration="fixture",
+                               warmup=False, fixture_schema="fixture", workload="custom_exploratory",
+                               timeout=1, samples=1, oracle="unused", queries="unused")
+        oracle = {"tables": {}, "queries": {"query1": {"row_count": 1, "sha256": "0"*64}}}
+        conn = MagicMock()
+        conn.closed = False
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed",),
+                                    (0, 0, 0), CounterError()]
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        output = StringIO()
+        with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query1": "SELECT 1"})),
+              patch("pinned_receipt.preflight"), patch("pinned_receipt.attempt", return_value=sample)):
+            self.assertFalse(write_receipt(lambda: conn, args, ("query1",), CounterError, output))
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["database_error"]["sqlstate"], "57014")
+        self.assertEqual(receipt["queries"]["query1"]["samples"], [sample])
 
     def test_plain_canaries_carry_the_block_cache_counters_when_exposed(self):
         args = SimpleNamespace(source_sha="0" * 40, package_sha256="0" * 64,

@@ -109,20 +109,21 @@ row materialization. Digest calculation is outside the timer. A mismatch,
 timeout or other failed attempt stays in the receipt and prevents a passing
 timing summary for that canary. The runner reports median after five matched
 samples and nearest-rank p95/p99 after 100 matched samples. With `--no-warmup`
-no unrecorded attempt runs; the receipt's `warmup` field says which.
+skip the warmup. The top-level `warmup` describes the request. Each query or arm records an actual warmup separately from timed samples when it runs.
 
-A warmup does not fill a cache that a later statement can read from a remote
-store. The block cache's network keys include the open storage handle (spec 15
-§6.2, decision D3), and every statement opens new handles to a remote store,
-so a second statement fetches what the first fetched. The local test profile
-keys its entries by the configured root instead, and there a later statement
-can be served by an earlier one's entries. What a warm attempt can show is
-the origin's own warmth and the plan caches. Where the server exposes
+Remote block-cache entries are keyed by open storage handle (spec 15
+§6.2). Later statements open new handles. The local test profile can
+share entries by root. Unbound reads with `reuse_metadata=validate` can
+reuse validated metadata across statements (spec 15 §6.3). A warmup alone
+cannot identify which cache served a query. Where the server exposes
 `lakehouse.cache_stats()` to the benchmark role, each attempt's record carries
 the block cache's `hits`, `misses` and `fetched_bytes` from just before it to
 just after its other ledgers, and the receipt names under `block_cache` what
 the server exposed (`exposed`, `not granted` or `absent`); no attempt carries
-a `cache` object unless that state is `exposed`. Provider request counts,
+a `cache` object unless that state is `exposed`. A failed attempt still
+reports available counters after a successful rollback. If the connection
+closed or savepoint cleanup failed, omit the delta and retain the failure.
+Provider request counts,
 CPU/RSS and proof of the cited artifact identity come from the surrounding
 test deployment.
 
@@ -349,11 +350,10 @@ ended, a running scan being itself a load).
   ranges (496 against 498). On one host, the bound SF1 statement went from 263
   requests in pass A to 115 in pass B.
 
-No default change follows from this record. Range prefetch at 4 passed the
-four rules on the SF10 statements of pass A and was made the default by #282
-between the two passes; it failed them on that pass's bound SF1 cell, the one
-cell above that went the other way; and no other setting passes them on every
-cell where it was read.
+Keep the prefetch default of 4 from #282. Pass A's unbound SF10 timing
+ranges for 1 and 4 overlap, and the bound SF1 median favored 1. Pass D
+measured the shipped default on dataserver3. Treat each timing as evidence
+for that host and query shape.
 
 ## Scan microbench (fast, no full TPC-DS fixture needed)
 
