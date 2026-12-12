@@ -336,10 +336,28 @@ pub(crate) enum Validation {
 ///
 /// Cheap to CLONE (the store is behind an Arc): P0b's `RangedReader` owns
 /// a clone because parquet's `ChunkReader` consumers require 'static.
+/// Removes a remote handle's block-cache entries when the last clone of the
+/// handle goes (spec 15 section 6.2): the entries are keyed by the handle,
+/// and nothing reads through it again. Local handles, keyed by their
+/// configured root and shared by every handle opened on it, carry none.
+struct ScopeGuard(std::sync::Arc<str>);
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        crate::cache::forget_scope(&self.0);
+    }
+}
+
 #[derive(Clone)]
 pub struct StorageIo {
     /// Storage cache identity. Clones share an open handle's identity.
     pub(crate) scope_id: std::sync::Arc<str>,
+    /// Present for a remote handle: its last clone drops its cache entries.
+    /// Nothing reads the field on purpose. It is what keeps the guard alive
+    /// to the last clone; the guard's `Drop` is the work. Allowed dead code
+    /// for that reason (RULES §4).
+    #[allow(dead_code)]
+    scope_guard: Option<std::sync::Arc<ScopeGuard>>,
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
@@ -592,8 +610,14 @@ impl StorageIo {
             }
             _ => None,
         };
+        let scope_id: std::sync::Arc<str> = scope_id.into();
+        let scope_guard = match loc {
+            Location::Local { .. } => None,
+            _ => Some(std::sync::Arc::new(ScopeGuard(scope_id.clone()))),
+        };
         Ok(Self {
-            scope_id: scope_id.into(),
+            scope_id,
+            scope_guard,
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
@@ -639,6 +663,7 @@ impl StorageIo {
     pub(crate) fn test_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
         Self {
             scope_id: scope.into(),
+            scope_guard: None,
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
@@ -650,6 +675,15 @@ impl StorageIo {
             declared_len: None,
             authority: None,
         }
+    }
+
+    /// `test_handle` with what a remote handle carries: its last clone drops
+    /// the entries it filled under `scope`.
+    #[cfg(test)]
+    pub(crate) fn test_remote_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
+        let mut handle = Self::test_handle(store, scope);
+        handle.scope_guard = Some(std::sync::Arc::new(ScopeGuard(handle.scope_id.clone())));
+        handle
     }
 
     /// Give a test handle the principal an unbound handle opened with
@@ -1156,6 +1190,7 @@ mod tests {
         let store = open_local_store(&root, true).expect("opted-in local store");
         let io = StorageIo {
             scope_id: std::sync::Arc::from("test-origin".to_string()),
+            scope_guard: None,
             store: store.into(),
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
