@@ -24,21 +24,21 @@ S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
 def explain(db, query, hook, extra=""):
     raw = sql(db, f"{extra} SET lakehouse.cte_stats_hook = {hook}; EXPLAIN (FORMAT JSON) {query}")
     root = json.loads(raw)[0]["Plan"]
-    pending = [root]
+    pending = [(root, False)]
     cte_scan_rows = []
     joins = []
     max_join_rows = 0
     nl_over_cte = False
     while pending:
-        node = pending.pop()
-        if node.get("Parent Relationship") in ("SubPlan", "InitPlan"):
-            continue
+        node, in_subplan = pending.pop()
+        subplan = in_subplan or node.get("Parent Relationship") in ("SubPlan", "InitPlan")
         node_type = node["Node Type"]
-        if node_type == "CTE Scan":
+        if not subplan and node_type == "CTE Scan":
             cte_scan_rows.append(node["Plan Rows"])
         if "Join Type" in node:
-            joins.append(node_type)
-            max_join_rows = max(max_join_rows, node["Plan Rows"])
+            if not subplan:
+                joins.append(node_type)
+                max_join_rows = max(max_join_rows, node["Plan Rows"])
             if node_type == "Nested Loop":
                 sub = list(node.get("Plans", []))
                 while sub:
@@ -46,7 +46,7 @@ def explain(db, query, hook, extra=""):
                     if sn["Node Type"] == "CTE Scan":
                         nl_over_cte = True
                     sub.extend(sn.get("Plans", []))
-        pending.extend(reversed(node.get("Plans", [])))
+        pending.extend((ch, subplan) for ch in reversed(node.get("Plans", [])))
     return {
         "cte_scan_rows": cte_scan_rows,
         "join_nodes": joins,
@@ -216,8 +216,9 @@ def main():
 
             # Gap 4a (B5-B) Tier 2: un-analyzed Iceberg foreign tables under
             # dynamic stats (sf10_fresh shape).  text column c_id has unknown
-            # stadistinct = 0; Tier 2 synthesizes ndv = Min(cte_tuples / B,
-            # max_base_tuples) for recorded CTE equi-join keys ONLY.
+            # stadistinct = 0; Tier 2 synthesizes cte_tuples / nbranches
+            # (capped by max_base_tuples when any branch resolves a base rel)
+            # for recorded CTE equi-join keys ONLY.
             cust_tbl = f"iceberg.{ns}.cust_fresh"
             sales_tbl = f"iceberg.{ns}.sales_fresh"
             trino(f"CREATE TABLE {cust_tbl} (c_sk bigint, c_id varchar, c_flag varchar) WITH (format_version = 2)")

@@ -315,9 +315,11 @@ cte_branch_group_key_stats(PlannerInfo *subroot, AttrNumber attnum,
 
 			if (base_rte != NULL && base_rel != NULL &&
 				base_rte->rtekind == RTE_RELATION &&
-				!base_rte->inh && !base_rte->security_barrier)
+				!base_rte->inh && !base_rte->security_barrier &&
+				base_rte->securityQuals == NIL)
 			{
 				volatile bool isdefault = true;
+				volatile bool acl_ok = false;
 				volatile double nd = 0.0;
 
 				if (base_rel->tuples > *max_base_tuples)
@@ -328,12 +330,16 @@ cte_branch_group_key_stats(PlannerInfo *subroot, AttrNumber attnum,
 				{
 					VariableStatData bvd;
 					bool		def_local = true;
+					bool		acl_local = false;
 					double		nd_local = 0.0;
 
 					examine_variable(subroot, (Node *) bv, 0, &bvd);
-					nd_local = get_variable_numdistinct(&bvd, &def_local);
+					acl_local = bvd.acl_ok;
+					if (acl_local)
+						nd_local = get_variable_numdistinct(&bvd, &def_local);
 					ReleaseVariableStats(bvd);
 					isdefault = def_local;
+					acl_ok = acl_local;
 					nd = nd_local;
 				}
 				PG_FINALLY();
@@ -342,7 +348,7 @@ cte_branch_group_key_stats(PlannerInfo *subroot, AttrNumber attnum,
 				}
 				PG_END_TRY();
 
-				if (!isdefault && nd > 0.0)
+				if (acl_ok && !isdefault && nd > 0.0)
 				{
 					*have_known = true;
 					if (nd > *known_max_ndv)
@@ -511,10 +517,20 @@ cte_group_key_ndv(PlannerInfo *root, RangeTblEntry *rte, AttrNumber attnum,
 										  &have_known, &known_max_ndv,
 										  &max_base_tuples, &dummy_branches))
 			nbranches = 1;
-		else if (!cte_branch_group_key_stats(subroot, attnum,
-											 &have_known, &known_max_ndv,
-											 &max_base_tuples))
-			return false;
+		else
+		{
+			/*
+			 * Reset accumulators in case a partial appendrel walk failed
+			 * midway before falling back to single-branch inspection.
+			 */
+			have_known = false;
+			known_max_ndv = 0.0;
+			max_base_tuples = 0.0;
+			if (!cte_branch_group_key_stats(subroot, attnum,
+											&have_known, &known_max_ndv,
+											&max_base_tuples))
+				return false;
+		}
 	}
 	else
 	{

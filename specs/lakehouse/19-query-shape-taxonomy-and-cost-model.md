@@ -774,15 +774,18 @@ relsize slice grounds the cost model in Iceberg metadata:
   literal entry matches a CTE column, it inspects the CTE's `subroot` (and
   all appendrel children of a flattened `UNION ALL` of grouped subqueries):
   - *Tier 1 (known base-column NDV):* resolves the underlying base column
-    past `rte->inh` and takes the maximum known `stadistinct` across branches
-    (clamped to CTE tuples), recovering exact `pg_statistic` NDV on analyzed
-    tables and dynamic integer/date NDV without inflating low-cardinality
+    past `rte->inh` (declining RLS-bearing `securityQuals` and ungranted
+    `!acl_ok` columns) and takes the maximum known `stadistinct` across
+    branches (clamped to CTE tuples), recovering the base column's
+    `pg_statistic` or dynamic integer/date NDV when branches share a common
+    key domain (the `q4`/`q11`/`q74` shape) without inflating low-cardinality
     group keys.
   - *Tier 2 (un-analyzed join-key fallback):* when every branch's base column
     has unknown `stadistinct` (e.g., an un-analyzed `text` join key such as
     `customer.c_customer_id` under `dynamic` stats on `sf10_fresh`) and the
     column is a recorded CTE self-join key, synthesizes
-    `Min(cte_tuples / nbranches, max_base_tuples)`. Non-join columns decline
+    `cte_tuples / nbranches`, capped by `max_base_tuples` whenever any branch
+    resolves a base relation (`max_base_tuples > 0`). Non-join columns decline
     Tier 2. Pinned in `q4-cte-stats-check.py`.
 
 Canonical data law (2026-11-26): ONE Iceberg dataset copy lives in the
