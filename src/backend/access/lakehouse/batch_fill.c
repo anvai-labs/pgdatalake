@@ -288,6 +288,10 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 						}
 					}
 				}
+				if (map->target == LAKE_FAST_DECIMAL64)
+					elog(DEBUG1,
+						 "lakehouse batch_fill: decimal64 fast path for %s (scale=%d)",
+						 NameStr(attr->attname), map->decimal_scale);
 			}
 			break;
 

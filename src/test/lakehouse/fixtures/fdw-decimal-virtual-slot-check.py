@@ -4,9 +4,12 @@
 Exercises an in-process Iceberg Parquet table with:
   * numeric(7,2) (TPC-DS ss_sales_price shape: 0.00, -0.01, 123.45, -99999.99, NULL)
   * numeric(18,4) (the widest declared precision the fast path admits: P <= 18)
-  * numeric(19,5) and numeric(38,10) (declared P > 18: always numeric_in, even
-    where every value fits in int64)
+  * numeric(19,2), numeric(19,5) and numeric(38,10) (declared P > 18: always
+    numeric_in, even where scale matches and every value fits in int64)
   * unconstrained numeric
+  * C-side DEBUG1 fast-path engagement pins distinguishing admit
+    (numeric(7,2), numeric(18,4), unconstrained numeric) from decline
+    (numeric(19,2), numeric(10,3), numeric(38,10))
   * scale mismatch (Parquet scale 2 -> PG numeric(10,3) fallback)
   * typmod overflow (Parquet decimal(7,2) value -99999.99 -> PG numeric(5,2)):
     numeric_in's SQLSTATE 22003 and message
@@ -45,6 +48,17 @@ def error_text(db, statement):
     result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True, text=True,
                             timeout=35, env=dict(os.environ, PGAPPNAME="decimal_check"))
     assert result.returncode, result.stdout
+    return result.stderr
+
+
+def debug_stderr(db, statement):
+    """Run a statement at DEBUG1 (serial so leader emits receipts) and return stderr."""
+    import subprocess
+    stmt = "SET max_parallel_workers_per_gather = 0; SET client_min_messages = debug1; " + statement
+    result = subprocess.run(PSQL + ["-d", db], input=stmt, capture_output=True, text=True,
+                            timeout=35, env=dict(os.environ, PGAPPNAME="decimal_check"))
+    if result.returncode:
+        raise RuntimeError(result.stderr)
     return result.stderr
 
 
@@ -194,6 +208,9 @@ def exercise(db, directory):
             CREATE FOREIGN TABLE dec_p19 (
                 id int, price7 numeric(19,5)
             ) SERVER catalog OPTIONS (table '{db}.dec');
+            CREATE FOREIGN TABLE dec_p19_same (
+                id int, price7 numeric(19,2)
+            ) SERVER catalog OPTIONS (table '{db}.dec');
             CREATE FOREIGN TABLE dec_p38 (
                 id int, price7 numeric(38,10)
             ) SERVER catalog OPTIONS (table '{db}.dec');
@@ -236,10 +253,25 @@ def exercise(db, directory):
         assert rescaled == "-0.010", rescaled
 
         # 3b. A declared precision above 18 always takes numeric_in, and reads
-        #     exactly (the value -99999.99 fits in int64 but P > 18 declines).
+        #     exactly (the value -99999.99 fits in int64 but P > 18 declines,
+        #     including when scale matches).
         assert sql(db, "SELECT price7::text FROM dec_p19 WHERE id IN (1, 3) ORDER BY id"
                        ).splitlines() == ["0.00000", "-99999.99000"]
+        assert sql(db, "SELECT price7::text FROM dec_p19_same WHERE id IN (1, 3) ORDER BY id"
+                       ).splitlines() == ["0.00", "-99999.99"]
         assert sql(db, "SELECT price7::text FROM dec_p38 WHERE id = 3") == "-99999.9900000000"
+
+        # 3c. Pin C-side LAKE_FAST_DECIMAL64 engagement (admit vs decline):
+        #     an always-decline mutation in batch_fill.c must fail here.
+        admit_typed = debug_stderr(db, "SELECT sum(price7), sum(amt18) FROM dec_typed")
+        assert "decimal64 fast path for price7 (scale=2)" in admit_typed, admit_typed
+        assert "decimal64 fast path for amt18 (scale=4)" in admit_typed, admit_typed
+        admit_uncon = debug_stderr(db, "SELECT sum(price7) FROM dec_unconstrained")
+        assert "decimal64 fast path for price7 (scale=2)" in admit_uncon, admit_uncon
+        for tbl, col in [("dec_typed", "big38"), ("dec_p19_same", "price7"),
+                         ("dec_rescaled", "price7")]:
+            decl = debug_stderr(db, f"SELECT sum({col}) FROM {tbl}")
+            assert "decimal64 fast path" not in decl, (tbl, col, decl)
 
         # 4. Typmod overflow fallback emits numeric_in's SQLSTATE and message.
         sql(db, "SELECT price7 FROM dec_overflow WHERE id = 3", error="22003")

@@ -29,11 +29,13 @@ fills its slot with `ExecStoreVirtualTuple` over the compact projected-column
 list (`proj_attnos`) in a per-row `row_cxt` arena instead of forming a heap
 tuple across all table attributes. Datums live until the executor's next
 fetch, as they did before. Two things a virtual slot changes for a lakehouse
-foreign table: reading a system column (`xmin`, `cmin`, ...) now fails with
-`0A000`, as it does for `file_fdw`, where the heap slot returned meaningless
-values; and `pg_column_size` reports the in-memory datum (a 4-byte header),
-not the short header a stored tuple would use, three bytes more per varlena
-value. On selective joins like q35, a
+foreign table: reading a transaction system column (`xmin`, `cmin`, `xmax`,
+`cmax`) now fails with `0A000`, `ctid` resolves to the invalid tid
+`(4294967295,0)` and `tableoid` still resolves — matching `file_fdw` for all
+of them — where the heap slot returned meaningless transaction-ID values; and
+`pg_column_size` reports the in-memory datum (a 4-byte header), not the short
+header a stored tuple would use, three bytes more per packable (short-able,
+≤127-byte) varlena value. On selective joins like q35, a
 complete date-key bound removes most scan and slot work before byte scheduling.
 R5 owns that path.
 Sequence production batch-consumer changes after [E1](02d-embedded-published-reader.md#work-packages-and-integration-order) so both changes preserve empty selections and interrupts. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
