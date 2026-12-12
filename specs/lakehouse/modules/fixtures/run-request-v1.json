@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "selection": {"kind": "exact"},
+  "inputs": {
+    "orders": {
+      "resolved_by": "static_metadata",
+      "authority": "warehouse-a", "profile": "local-v1",
+      "binding_id": "orders-a", "generation": 7,
+      "table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c", "ref": "main",
+      "snapshot_id": "9007199254740993", "field_ids": [7],
+      "metadata_identity": {"kind": "sha256", "value": "d2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ea"}
+    }
+  }
+}

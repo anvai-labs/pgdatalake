@@ -16,6 +16,38 @@ class ContractVectors(unittest.TestCase):
         if cls.vectors["version"] != 1:
             raise ValueError("expected contract version 1")
 
+    def test_catalog_to_embedded_reader_handoff(self):
+        catalog = json.loads(FIXTURE.with_name("catalog-contract-v1.json").read_text())
+        reader = json.loads(FIXTURE.with_name("embedded-reader-v1.json").read_text())
+        definitions = catalog["definitions"]
+        published = definitions["published"]
+        indexed = definitions["indexed"]
+        self.assertEqual(indexed["locator"], published["locator"])
+        self.assertNotEqual(indexed["source"]["authority"], published["source"]["authority"])
+        self.assertEqual(indexed["schema"]["completeness"], "partial")
+        self.assertEqual(published["schema"]["completeness"], "complete")
+        self.assertEqual(published["iceberg"]["table_uuid"], reader["table"]["table_uuid"])
+        for key in ("table_uuid", "ref", "snapshot_id"):
+            self.assertEqual(catalog["binding"][key], reader["table"][key])
+        for key in ("schema_id", "format_version"):
+            self.assertEqual(published["iceberg"][key], reader["table"][key])
+
+        fields = published["schema"]["fields"]
+        self.assertEqual(len(fields), len(reader["schema"]))
+        for field, expected in zip(fields, reader["schema"]):
+            self.assertEqual(field["source_field_id"], str(expected["id"]))
+            self.assertEqual(field["name"], expected["name"])
+            self.assertEqual(field["source_type"], {"dialect": "iceberg", "expression": expected["type"]})
+            self.assertEqual(field["nullability"], "required" if expected["required"] else "optional")
+        cases = {case["id"]: case for case in catalog["cases"]}
+        self.assertEqual(len(cases), len(catalog["cases"]))
+        opened = cases["direct-open-without-discovery"]["expect"]
+        projected = next(c for c in reader["cases"] if c["id"] == "renamed-projection-and-deletes")
+        self.assertEqual(catalog["binding"]["field_ids"], projected["projection"])
+        self.assertEqual(opened["snapshot_id"], reader["table"]["snapshot_id"])
+        self.assertEqual(opened["schema_id"], reader["table"]["schema_id"])
+        self.assertCountEqual(opened["rows_unordered"], projected["expected"]["rows_unordered"])
+
     def test_managed_overlay(self):
         vector = self.vectors["managed_overlay"]
         for case in vector["cases"]:

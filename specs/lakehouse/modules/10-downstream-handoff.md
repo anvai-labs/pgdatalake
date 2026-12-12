@@ -4,6 +4,8 @@ The first independently usable boundary is a stock reader on PostgreSQL 19. Core
 
 ## Who implements each side
 
+For a marketplace catalog or embedded job, the operator can replay the public run-selection fixtures, then qualify the tenant grant and exact rows on its live profile. The adoption gate identifies which public artifacts and independent operator observations to retain. [Run-input implementation and promotion](01d-run-input-foundation.md#implementation-order-and-promotion)
+
 | Seam and state | Core producer and durable state | Operator consumer and independent work | Exchange and joint exit test |
 |---|---|---|---|
 | **Build selection** — source smoke available | Packaging 06 produces the stock module. Qualification 08 runs the exact-row smoke and emits a v1 receipt. Preserve source SHA, module digest and test run. | Release engineering supplies the expected source, independently obtained module digest, platform, profile and required checks. Develop candidate selection against the public cases below. | A matching receipt schedules a disposable hosted test. A wrong digest or missing check leaves the current route untouched. Full artifact provenance, control/SQL payloads and install compatibility belong to the [release manifest](06a-release-contract.md). |

@@ -21,6 +21,7 @@ on:
     branches: ['**']
     paths:
       - 'src/backend/access/lakehouse/**'
+      - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'
       - 'scripts/perf/**'
       - 'src/test/lakehouse/**'
       - 'src/test/regress/lakehouse/**'
@@ -66,6 +67,7 @@ jobs:
             # test/audit AND the backend build, which links the staticlib)
             rust:
               - 'src/backend/access/lakehouse/core/**'
+              - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'
             # Native sources, tests, and build wiring. Use positive patterns:
             # paths-filter's default "some" treats a negation as an OR branch.
             native:

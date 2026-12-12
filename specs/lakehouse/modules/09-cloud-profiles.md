@@ -1,5 +1,7 @@
 # Cloud catalog and object storage profiles
 
+The [catalog integration matrix](09b-catalog-integration-profiles.md) identifies the actual inventory API, runtime table authority, credential mode and discriminating test for each proposed provider.
+
 **Owner** Module 01 maintains catalog and object adapters. Module 08 verifies per-operation support; deployment teams qualify compute independently. A profile ID names a versioned combination of cloud, region, endpoint/authority, catalog implementation/version, auth flow, object API, format/delete features, and operation. Qualify reads, conditional object creation, catalog commits, recovery lookup, reader capacity and writer failover independently. A tenant can bring a different catalog hosted on the same cloud. Default each untested cell to **NOT RUN**.
 
 ## Data plane the core must provide

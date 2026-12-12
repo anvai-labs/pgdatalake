@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Catalog table definition v1.0",
+  "description": "An observation returned by describe within the caller's metadata grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_major", "contract_minor", "source", "locator", "kind", "representation", "schema"],
+  "properties": {
+    "contract_major": {"const": 1},
+    "contract_minor": {"const": 0},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "authority", "api", "observed_at"],
+      "properties": {
+        "profile": {"$ref": "#/$defs/text"},
+        "authority": {"$ref": "#/$defs/text"},
+        "api": {"$ref": "#/$defs/text"},
+        "observed_at": {"type": "string", "format": "date-time"},
+        "source_recorded_at": {"type": "string", "format": "date-time"},
+        "revision": {"$ref": "#/$defs/text"}
+      }
+    },
+    "locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["catalog", "namespace", "name"],
+      "properties": {
+        "catalog": {"$ref": "#/$defs/components"},
+        "namespace": {"$ref": "#/$defs/components"},
+        "name": {"$ref": "#/$defs/text"}
+      }
+    },
+    "native_object_id": {"$ref": "#/$defs/text"},
+    "kind": {"enum": ["table", "view", "materialized_view", "unknown"]},
+    "native_format": {"$ref": "#/$defs/text"},
+    "representation": {"enum": ["iceberg", "iceberg_projection", "provider_native", "unknown"]},
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["completeness", "fields"],
+      "properties": {
+        "completeness": {"enum": ["complete", "partial", "unavailable"]},
+        "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"completeness": {"const": "unavailable"}}},
+          "then": {"properties": {"fields": {"maxItems": 0}}}
+        },
+        {
+          "if": {"properties": {"completeness": {"const": "complete"}}},
+          "then": {"properties": {"fields": {"items": {"required": ["source_type"]}}}}
+        }
+      ]
+    },
+    "partitioning": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expression"],
+        "properties": {
+          "expression": {"$ref": "#/$defs/text"},
+          "name": {"$ref": "#/$defs/text"},
+          "source_field_ids": {"$ref": "#/$defs/components"}
+        }
+      }
+    },
+    "iceberg": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "table_uuid": {"type": "string", "format": "uuid"},
+        "format_version": {"type": "integer", "minimum": 1},
+        "schema_id": {"type": "integer", "minimum": 0},
+        "partition_spec_id": {"type": "integer", "minimum": 0}
+      }
+    }
+  },
+  "if": {"required": ["iceberg"]},
+  "then": {"properties": {"representation": {"enum": ["iceberg", "iceberg_projection"]}}},
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "components": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "nullability"],
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "source_field_id": {"$ref": "#/$defs/text"},
+        "source_type": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dialect", "expression"],
+          "properties": {
+            "dialect": {"$ref": "#/$defs/text"},
+            "expression": {"$ref": "#/$defs/text"}
+          }
+        },
+        "nullability": {"enum": ["required", "optional", "unknown"]}
+      }
+    }
+  }
+}

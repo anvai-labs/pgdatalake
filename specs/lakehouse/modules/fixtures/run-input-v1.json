@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "installation": "tenant-a",
+  "run_id": "nightly-17",
+  "intent_sha256": "afd8a95db72a56224b1d15be0a85722ee44f4d1a3fa0483747743eb78c81e478",
+  "selection": {"kind": "exact"},
+  "inputs": {
+    "orders": {
+      "resolved_by": "static_metadata",
+      "authority": "warehouse-a", "profile": "local-v1",
+      "binding_id": "orders-a", "generation": 7,
+      "table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c", "ref": "main",
+      "snapshot_id": "9007199254740993", "schema_id": 2, "field_ids": [7],
+      "metadata_identity": {"kind": "sha256", "value": "d2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ea"}
+    }
+  }
+}
