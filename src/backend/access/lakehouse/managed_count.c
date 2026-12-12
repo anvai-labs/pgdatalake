@@ -2061,8 +2061,7 @@ static bool
 q4_pivot_apply(Query *parse)
 {
 	Q4PivotCtx	ctx;
-	CommonTableExpr *best_cte = NULL;
-	int			best_refs = 0;
+	CommonTableExpr *cte;
 	List	   *leaves = NIL;
 	List	   *flat_quals = NIL;
 	List	   *remaining = NIL;
@@ -2072,7 +2071,9 @@ q4_pivot_apply(Query *parse)
 	int			leafno;
 
 	if (parse->commandType != CMD_SELECT ||
-		parse->cteList == NIL ||
+		list_length(parse->cteList) != 1 ||
+		(parse->limitCount && !q4_simple_operand(parse->limitCount)) ||
+		(parse->limitOffset && !q4_simple_operand(parse->limitOffset)) ||
 		parse->jointree == NULL ||
 		parse->jointree->quals == NULL ||
 		parse->jointree->fromlist == NIL ||
@@ -2094,34 +2095,25 @@ q4_pivot_apply(Query *parse)
 
 	memset(&ctx, 0, sizeof(ctx));
 
-	/* 1. pick the most-referenced non-recursive CTE with a Query body */
-	foreach(lc, parse->cteList)
-	{
-		CommonTableExpr *c = (CommonTableExpr *) lfirst(lc);
-
-		if (c->cterefcount < 2 || c->cterecursive ||
-			c->ctematerialized != CTEMaterializeDefault)
-			continue;
-		if (!IsA(c->ctequery, Query) || c->aliascolnames != NIL)
-			continue;
-		if (c->cterefcount > best_refs)
-		{
-			best_refs = c->cterefcount;
-			best_cte = c;
-		}
-	}
-	if (best_cte == NULL)
+	/*
+	 * 1. All input must pass the same leaf checks. A second CTE could expose
+	 * expressions whose evaluation changes with the new join plan.
+	 */
+	cte = linitial_node(CommonTableExpr, parse->cteList);
+	if (cte->cterefcount < 2 || cte->cterecursive ||
+		cte->ctematerialized != CTEMaterializeDefault ||
+		!IsA(cte->ctequery, Query) || cte->aliascolnames != NIL)
 	{
 		elog(DEBUG1, "q4-pivot: declined: no multiply-referenced CTE candidate");
 		return false;
 	}
-	ctx.cte = best_cte;
-	ctx.ctename = best_cte->ctename;
-	ctx.base_natts = list_length(best_cte->ctecoltypes);
+	ctx.cte = cte;
+	ctx.ctename = cte->ctename;
+	ctx.base_natts = list_length(cte->ctecoltypes);
 
 	/* 2. leaves: a UNION-ALL tree of grouped SELECTs (or a single one) */
 	{
-		Query	   *cq = (Query *) best_cte->ctequery;
+		Query	   *cq = (Query *) cte->ctequery;
 
 		if (cq->setOperations != NULL)
 		{
@@ -2141,7 +2133,7 @@ q4_pivot_apply(Query *parse)
 	 * a filter there would see the coarsened groups instead of the rows.
 	 */
 	{
-		Query	   *cq = (Query *) best_cte->ctequery;
+		Query	   *cq = (Query *) cte->ctequery;
 
 		if (cq->setOperations != NULL &&
 			!(cq->commandType == CMD_SELECT &&
@@ -2204,7 +2196,7 @@ q4_pivot_apply(Query *parse)
 		}
 		i++;
 	}
-	if (list_length(ctx.refs) != best_cte->cterefcount || list_length(ctx.refs) < 2)
+	if (list_length(ctx.refs) != cte->cterefcount || list_length(ctx.refs) < 2)
 	{
 		elog(DEBUG1, "q4-pivot: declined: reference count mismatch");
 		return false;
@@ -2294,7 +2286,8 @@ q4_pivot_apply(Query *parse)
 	{
 		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-		if (rte->lateral || rte->rtekind != RTE_CTE)
+		if (rte->lateral || rte->rtekind != RTE_CTE || rte->ctelevelsup != 0 ||
+			rte->self_reference || strcmp(rte->ctename, ctx.ctename) != 0)
 		{
 			elog(DEBUG1, "q4-pivot: declined: unsupported outer source");
 			return false;

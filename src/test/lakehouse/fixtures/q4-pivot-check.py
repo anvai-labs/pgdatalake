@@ -112,15 +112,23 @@ def check_grouping_boundaries(db):
         CREATE OPERATOR === (PROCEDURE=pivot_tag_eq,LEFTARG=pivot_tag,RIGHTARG=pivot_tag);
         CREATE OPERATOR CLASS pivot_tag_ops DEFAULT FOR TYPE pivot_tag USING btree AS
           OPERATOR 3 ===, FUNCTION 1 pivot_tag_cmp(pivot_tag,pivot_tag);
-        CREATE TYPE pivot_key AS ENUM ('one');
+        CREATE TYPE pivot_key AS ENUM ('one','sequence');
         CREATE TABLE pivot_enum (k pivot_key, d int, v int);
         INSERT INTO pivot_enum VALUES ('one',1,10),('one',2,20);
         CREATE FUNCTION pivot_json(pivot_key) RETURNS json VOLATILE LANGUAGE plpgsql AS
         $$ BEGIN RETURN (nextval('pivot_ctr') < 3)::int::text::json; END $$;
         CREATE CAST (pivot_key AS json) WITH FUNCTION pivot_json(pivot_key);
         CREATE FUNCTION pivot_string(pivot_key) RETURNS text VOLATILE LANGUAGE plpgsql AS
-        $$ BEGIN RETURN (nextval('pivot_ctr') < 3)::int::text; END $$;
+        $$ BEGIN
+          IF $1='sequence' THEN RETURN nextval('pivot_ctr')::text; END IF;
+          RETURN (nextval('pivot_ctr') < 3)::int::text;
+        END $$;
         CREATE CAST (pivot_key AS text) WITH FUNCTION pivot_string(pivot_key);
+        CREATE TABLE pivot_flags (k int,flag pivot_key);
+        INSERT INTO pivot_flags SELECT k,'sequence' FROM generate_series(1,40) k;
+        CREATE TABLE pivot_sales (k int,d int,v int,txt text);
+        INSERT INTO pivot_sales VALUES (1,1,10,'1'),(1,2,20,'1'),(2,1,11,'2'),(2,2,21,'2'),
+                                       (3,1,12,'3'),(3,2,22,'3'),(4,1,13,'4');
         CREATE TABLE pivot_hidden AS SELECT *, 'one'::pivot_key AS tag FROM pivot_input;
         CREATE TABLE pivot_parent (k int PRIMARY KEY,d int,v int);
         CREATE TABLE pivot_child () INHERITS (pivot_parent);
@@ -243,6 +251,14 @@ def check_grouping_boundaries(db):
               AND CASE WHEN a.s>0 THEN b.s/a.s ELSE NULL END > 0.33333333333333333333
             ORDER BY a.k;
         """,
+        "sibling CTE with a hidden cast": """
+            WITH t AS (SELECT k,txt,d,sum(v) s FROM pivot_sales GROUP BY k,txt,d),
+                 u AS (SELECT ''::text || flag AS ff FROM pivot_flags WHERE k=1)
+            SELECT a.k,b.k FROM t a,t b,u
+            WHERE a.d=1 AND b.d=2 AND a.s>0 AND b.s>0 AND a.k=b.k AND u.ff=a.txt
+            ORDER BY a.k;
+        """,
+        "computed row limit": single("pivot_input").replace(";", " LIMIT 1+1;"),
         "array element comparator": """
             WITH t AS (SELECT k,d,sum(v) s,'{A}'::pivot_tag[] AS tag FROM pivot_sparse GROUP BY k,d)
             SELECT a.k,a.s,b.s FROM t a,t b
