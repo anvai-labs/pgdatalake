@@ -103,6 +103,15 @@ def check_grouping_boundaries(db):
         CREATE TABLE pivot_sparse (k int, d int, v int);
         INSERT INTO pivot_sparse VALUES (1,1,10),(1,2,20),(2,2,30);
         CREATE SEQUENCE pivot_ctr;
+        CREATE TYPE pivot_tag AS ENUM ('A','B');
+        CREATE FUNCTION pivot_tag_eq(pivot_tag,pivot_tag) RETURNS boolean
+          VOLATILE STRICT LANGUAGE plpgsql AS
+        $$ BEGIN PERFORM nextval('pivot_ctr'); RETURN $1::text = $2::text; END $$;
+        CREATE FUNCTION pivot_tag_cmp(pivot_tag,pivot_tag) RETURNS integer
+          IMMUTABLE STRICT LANGUAGE SQL AS 'SELECT bttextcmp($1::text,$2::text)';
+        CREATE OPERATOR === (PROCEDURE=pivot_tag_eq,LEFTARG=pivot_tag,RIGHTARG=pivot_tag);
+        CREATE OPERATOR CLASS pivot_tag_ops DEFAULT FOR TYPE pivot_tag USING btree AS
+          OPERATOR 3 ===, FUNCTION 1 pivot_tag_cmp(pivot_tag,pivot_tag);
         CREATE TYPE pivot_key AS ENUM ('one');
         CREATE TABLE pivot_enum (k pivot_key, d int, v int);
         INSERT INTO pivot_enum VALUES ('one',1,10),('one',2,20);
@@ -233,6 +242,12 @@ def check_grouping_boundaries(db):
             SELECT a.k FROM t a,t b WHERE a.k=b.k AND a.d=1 AND b.d=2 AND a.s>0
               AND CASE WHEN a.s>0 THEN b.s/a.s ELSE NULL END > 0.33333333333333333333
             ORDER BY a.k;
+        """,
+        "array element comparator": """
+            WITH t AS (SELECT k,d,sum(v) s,'{A}'::pivot_tag[] AS tag FROM pivot_sparse GROUP BY k,d)
+            SELECT a.k,a.s,b.s FROM t a,t b
+            WHERE a.k=b.k AND a.tag='{A}'::pivot_tag[] AND b.tag='{A}'::pivot_tag[]
+              AND a.d=1 AND b.d=2 AND a.s>0 AND b.s>0 ORDER BY a.k;
         """,
         "SQL JSON dispatch": single("pivot_hidden WHERE (json_array(tag)->>0)||''='1'"),
         "polymorphic concatenation": single("pivot_hidden WHERE (''::text || tag)||''='1'"),

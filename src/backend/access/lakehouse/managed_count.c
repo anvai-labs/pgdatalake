@@ -426,6 +426,29 @@ typedef struct Q4PivotCtx
 								 * branch) */
 } Q4PivotCtx;
 
+/*
+ * Use the same scalar key types even for a constant channel tag. A
+ * built-in comparison on a container (e.g. array_eq) can dispatch to
+ * user code for its elements, which check_functions_in_node cannot see.
+ */
+static bool
+q4_key_type(Oid coltype)
+{
+	return coltype == INT2OID || coltype == INT4OID || coltype == INT8OID ||
+		coltype == BOOLOID || coltype == DATEOID || coltype == TIMEOID ||
+		coltype == TIMESTAMPOID || coltype == TIMESTAMPTZOID ||
+		coltype == TEXTOID || coltype == VARCHAROID ||
+		coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID;
+}
+
+/* Aggregate comparisons additionally need numeric and floating inputs. */
+static bool
+q4_comparison_type(Oid type)
+{
+	return q4_key_type(type) || type == NUMERICOID ||
+		type == FLOAT4OID || type == FLOAT8OID;
+}
+
 static bool
 q4_external_function(Oid funcid, void *context)
 {
@@ -493,6 +516,8 @@ q4_comparison(Node *node)
 		return false;
 	op = (OpExpr *) node;
 	if (op->opresulttype != BOOLOID || list_length(op->args) != 2 ||
+		!q4_comparison_type(exprType(linitial(op->args))) ||
+		!q4_comparison_type(exprType(lsecond(op->args))) ||
 		!op_strict(op->opno))
 		return false;
 	typ = lookup_type_cache(exprType(linitial(op->args)), TYPECACHE_BTREE_OPFAMILY);
@@ -693,7 +718,8 @@ q4_match_disc_qual(Node *qual, Q4PivotCtx *ctx, Q4DiscCond **out_cond)
 		return NULL;
 	var = (Var *) a;
 	rhs = b;
-	if (var->varlevelsup != 0 || var->varattno <= 0)
+	if (var->varlevelsup != 0 || var->varattno <= 0 ||
+		!q4_key_type(var->vartype))
 		return NULL;
 
 	typcache = lookup_type_cache(var->vartype, TYPECACHE_EQ_OPR);
@@ -1833,11 +1859,7 @@ q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos)
 			return false;
 		coltype = list_nth_oid(cte->ctecoltypes, resno - 1);
 		colcoll = list_nth_oid(cte->ctecolcollations, resno - 1);
-		if (!(coltype == INT2OID || coltype == INT4OID || coltype == INT8OID ||
-			  coltype == BOOLOID || coltype == DATEOID || coltype == TIMEOID ||
-			  coltype == TIMESTAMPOID || coltype == TIMESTAMPTZOID ||
-			  coltype == TEXTOID || coltype == VARCHAROID ||
-			  coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID))
+		if (!q4_key_type(coltype))
 			return false;
 		if (type_is_collatable(coltype) &&
 			(!OidIsValid(colcoll) || !get_collation_isdeterministic(colcoll)))
