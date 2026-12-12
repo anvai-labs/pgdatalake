@@ -75,6 +75,11 @@ def check_grouping_boundaries(db):
     sql(db, """
         CREATE TABLE pivot_input (k int, d int, v int);
         INSERT INTO pivot_input VALUES (1,3,30),(1,1,10),(1,2,20);
+        CREATE TABLE pivot_ties (k int,d int,v numeric);
+        INSERT INTO pivot_ties SELECT x,1,3 FROM generate_series(1,3) x;
+        INSERT INTO pivot_ties SELECT x,2,1.0 FROM generate_series(1,3) x;
+        INSERT INTO pivot_ties SELECT x,2,1.0000000000000000000000000000 FROM generate_series(1,3) x;
+        INSERT INTO pivot_ties SELECT x,3,1.0 FROM generate_series(1,3) x;
         CREATE TABLE pivot_scale (k numeric, d int, v int);
         INSERT INTO pivot_scale VALUES (1.0,1,10),(1.00,2,20);
         CREATE TABLE pivot_large (k int, d int, v float8);
@@ -166,6 +171,13 @@ def check_grouping_boundaries(db):
             CREATE TABLE pivot_disc (k int, d text COLLATE "C", v int);
             INSERT INTO pivot_disc VALUES (1,'A',10),(1,'a',15),(1,'b',20);
         """)
+        sql(db, "CREATE TABLE pivot_words (k int,d int,v text COLLATE ci_test); "
+                "INSERT INTO pivot_words VALUES (1,1,'A'),(1,1,'a'),(1,2,'B')")
+        cases["tied text maximum"] = """
+            WITH t AS (SELECT k,d,max(v) s FROM pivot_words GROUP BY k,d)
+            SELECT a.s,b.s FROM t a,t b WHERE a.k=b.k AND a.d=1 AND b.d=2
+              AND a.s>'' AND b.s>'';
+        """
         cases["different discriminator collation"] = single(
             "pivot_disc", predicate="a.d='a' COLLATE ci_test AND b.d='b' COLLATE ci_test")
 
@@ -200,6 +212,13 @@ def check_grouping_boundaries(db):
                        UNION ALL SELECT k,d,sum(v) FROM pivot_float GROUP BY k,d)
             SELECT a.k,a.s,b.s FROM t a,t b WHERE a.k=b.k AND a.d=1 AND b.d=2
               AND a.s>0 AND b.s>0 ORDER BY a.k;
+        """,
+        "tied numeric minimum": """
+            SET enable_hashagg=off;
+            WITH t AS (SELECT k,d,min(v) s FROM pivot_ties GROUP BY k,d)
+            SELECT a.k FROM t a,t b WHERE a.k=b.k AND a.d=1 AND b.d=2 AND a.s>0
+              AND CASE WHEN a.s>0 THEN b.s/a.s ELSE NULL END > 0.33333333333333333333
+            ORDER BY a.k;
         """,
         "enum group": single("pivot_enum"),
         "indirect cast": single(
@@ -568,6 +587,17 @@ def main():
         q74_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q74)
         q74_on, q74_err = psql_both(name, "SET client_min_messages = debug1;\n"
                                           "SET lakehouse.q4_pivot = on;\n" + q74)
+        # Float extrema can distinguish signed zero on a tie. Preserve
+        # ordinary evaluation and also exercise a fixed-scale positive case.
+        assert "q4-pivot: folded" not in q74_err, q74_err
+        assert q74_on.strip() == q74_off.strip() == "1|10|200", (q74_on, q74_off)
+        for src in ("sales_a", "sales_b"):
+            sql(name, f"CREATE TABLE fixed_{src} AS "
+                      f"SELECT cust, yr, amt::numeric(12,0) AS amt FROM {src}")
+        fixed_max = q74.replace("FROM sales_", "FROM fixed_sales_")
+        q74_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off; " + fixed_max)
+        q74_on, q74_err = psql_both(name, "SET client_min_messages = debug1; "
+                                          "SET lakehouse.q4_pivot = on; " + fixed_max)
         assert "q4-pivot: folded 2 references into 2 keys" in q74_err, q74_err
         assert q74_on.strip() == q74_off.strip() == "1|10|200", (q74_on, q74_off)
 

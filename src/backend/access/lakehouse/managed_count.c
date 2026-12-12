@@ -1140,10 +1140,26 @@ q4_reads_agg_walker(Node *node, void *context)
  * of an aggregate's transition function is invisible on the Aggref.
  */
 static bool
-q4_agg_null_on_empty(Oid aggfnoid)
+q4_agg_null_on_empty(Aggref *agg)
 {
-	switch (aggfnoid)
+	switch (agg->aggfnoid)
 	{
+		case F_MIN_NUMERIC:
+		case F_MAX_NUMERIC:
+			{
+				TargetEntry *arg;
+
+				/*
+				 * Tied extrema must have one representation. Unconstrained
+				 * numeric scales can change the precision of a later
+				 * division. Floating signed zero and text collation ties also
+				 * decline.
+				 */
+				if (list_length(agg->args) != 1)
+					return false;
+				arg = linitial_node(TargetEntry, agg->args);
+				return IsA(arg->expr, Var) && exprTypmod((Node *) arg->expr) >= VARHDRSZ;
+			}
 		case F_SUM_INT2:
 		case F_SUM_INT4:
 		case F_SUM_INT8:
@@ -1162,25 +1178,17 @@ q4_agg_null_on_empty(Oid aggfnoid)
 		case F_MIN_INT2:
 		case F_MIN_INT4:
 		case F_MIN_INT8:
-		case F_MIN_FLOAT4:
-		case F_MIN_FLOAT8:
-		case F_MIN_NUMERIC:
 		case F_MIN_DATE:
 		case F_MIN_TIME:
 		case F_MIN_TIMESTAMP:
 		case F_MIN_TIMESTAMPTZ:
-		case F_MIN_TEXT:
 		case F_MAX_INT2:
 		case F_MAX_INT4:
 		case F_MAX_INT8:
-		case F_MAX_FLOAT4:
-		case F_MAX_FLOAT8:
-		case F_MAX_NUMERIC:
 		case F_MAX_DATE:
 		case F_MAX_TIME:
 		case F_MAX_TIMESTAMP:
 		case F_MAX_TIMESTAMPTZ:
-		case F_MAX_TEXT:
 			return true;
 		default:
 			return false;
@@ -1363,7 +1371,7 @@ q4_leaf_validate(Query *leaf, Q4PivotCtx *ctx, List **agg_entries_out)
 
 			if (agg->aggdistinct != NIL || agg->aggfilter != NULL ||
 				agg->aggorder != NIL || agg->aggdirectargs != NIL ||
-				agg->aggstar || !q4_agg_null_on_empty(agg->aggfnoid) ||
+				agg->aggstar || !q4_agg_null_on_empty(agg) ||
 				list_length(agg->args) != 1 ||
 				!q4_measure((Node *) linitial_node(TargetEntry, agg->args)->expr) ||
 				contain_volatile_functions((Node *) agg->args))
