@@ -162,36 +162,56 @@ fn touching_pairs(
     footer_start: u64,
     ordinary: &mut WindowBudget,
 ) -> Vec<TouchingPair> {
-    let mut pairs = Vec::new();
+    let mut runs = Vec::new();
     let mut remaining = ordinary.slots as u64 * ordinary.bytes_per_slot;
-    let mut chunks = chunks.iter().peekable();
-    while let Some(left) = chunks.next() {
-        let Some(unpaired) = ordinary.slots.checked_sub(2) else {
-            break;
-        };
-        let reserve = unpaired as u64 * UNPAIRED_WINDOW_MIN;
-        let available = remaining.saturating_sub(reserve).min(PAIRED_PREFETCH_CAP);
-        if let Some(right) = chunks.next_if(|right| {
-            left.start >= 4
-                && left.end == right.start
-                && right.end <= footer_start
-                && right.end - left.start <= available
-        }) {
-            let range = left.start..right.end;
+    let mut unpaired = ordinary.slots;
+    let mut i = 0;
+    while i < chunks.len() {
+        let first = &chunks[i];
+        if first.start < 4 || first.end > footer_start || unpaired < 2 {
+            i += 1;
+            continue;
+        }
+        // Extend a contiguous run of >= 2 touching projected chunks while the
+        // run fits inside PAIRED_PREFETCH_CAP and leaves UNPAIRED_WINDOW_MIN
+        // per remaining ordinary slot.
+        let mut run_end = first.end;
+        let mut count = 1usize;
+        while i + count < chunks.len() && count < unpaired {
+            let next = &chunks[i + count];
+            if next.start != run_end || next.end > footer_start {
+                break;
+            }
+            let next_len = next.end - first.start;
+            let next_unpaired = unpaired - (count + 1);
+            let reserve = next_unpaired as u64 * UNPAIRED_WINDOW_MIN;
+            let available = remaining.saturating_sub(reserve).min(PAIRED_PREFETCH_CAP);
+            if next_len > available {
+                break;
+            }
+            run_end = next.end;
+            count += 1;
+        }
+        if count >= 2 {
+            let range = first.start..run_end;
             remaining -= range.end - range.start;
-            ordinary.slots = unpaired;
-            pairs.push(TouchingPair {
+            unpaired -= count;
+            runs.push(TouchingPair {
                 range,
                 bytes: Mutex::new(None),
             });
+            i += count;
+        } else {
+            i += 1;
         }
     }
+    ordinary.slots = unpaired;
     if ordinary.slots != 0 {
         ordinary.bytes_per_slot = ordinary
             .bytes_per_slot
             .min(remaining / ordinary.slots as u64);
     }
-    pairs
+    runs
 }
 
 #[derive(Default)]
@@ -852,24 +872,29 @@ impl RangedReader {
         window: &mut ReadWindow,
         body: Range<u64>,
         chunk_end: u64,
-        window_cap: u64,
+        budget: WindowBudget,
     ) -> Result<Option<Bytes>, StorageError> {
         let window_end = window.end();
         if body.start < window.start || body.start >= window_end || body.end <= window_end {
             return Ok(None);
         }
+        let window_cap = budget.bytes_per_slot;
         // On first demand, spend the larger tail only when this read can
-        // finish the projected chunk within one retained window.
+        // finish the projected chunk within one retained window, unless
+        // fill_on_continued_miss has already admitted full-slot refills.
         let can_finish = chunk_end.saturating_sub(body.end) <= PARQUET_FINISH_TAIL
             && chunk_end - body.start <= window_cap;
-        let budget = if window.bytes.len() as u64 <= PARQUET_READ_AHEAD && !can_finish {
+        let probe_cap = if !budget.fill_on_continued_miss
+            && window.bytes.len() as u64 <= PARQUET_READ_AHEAD
+            && !can_finish
+        {
             PARQUET_GROWTH_PROBE
         } else {
             window_cap
         };
         let fetch_end = body
             .end
-            .saturating_add(budget)
+            .saturating_add(probe_cap)
             .min(body.start.saturating_add(window_cap))
             .min(chunk_end);
         if fetch_end <= body.end {
@@ -1250,7 +1275,7 @@ impl ChunkReader for RangedReader {
         let last = windows.slot(key, budget.map_or(0, |b| b.slots));
         if let (Some(chunk_end), Some(window), Some(budget)) = (key, last.as_mut(), budget) {
             if let Some(grown) = self
-                .grow_window(window, start..end, chunk_end, budget.bytes_per_slot)
+                .grow_window(window, start..end, chunk_end, budget)
                 .map_err(external)?
             {
                 windows.advance_cursor(chunk_end, end);
@@ -1260,6 +1285,26 @@ impl ChunkReader for RangedReader {
         let overlap = last
             .as_ref()
             .and_then(|window| window.intersection(start..end));
+        if overlap.is_none() {
+            if let (Some(chunk_end), Some(budget)) =
+                (key, budget.filter(|b| b.fill_on_continued_miss))
+            {
+                let fetch_end = start.saturating_add(budget.bytes_per_slot).min(chunk_end);
+                if fetch_end > end {
+                    *last = None;
+                    let bytes = Bytes::from(
+                        self.fetch(start..fetch_end, ParquetRangePath::Window)
+                            .map_err(external)?
+                            .into_boxed_slice(),
+                    );
+                    let result = Bytes::copy_from_slice(&bytes[..length]);
+                    *windows.slot(Some(chunk_end), budget.slots) =
+                        Some(ReadWindow { start, bytes });
+                    windows.advance_cursor(chunk_end, end);
+                    return Ok(result);
+                }
+            }
+        }
         if let Some(chunk_end) = tracked_chunk.filter(|_| self.io.range_prefetch_concurrency > 1) {
             windows.advance_cursor(chunk_end, end);
         }
@@ -2554,6 +2599,7 @@ impl ParquetRows {
                 Some(file_len),
                 None,
                 FooterFetch::Cached(cache),
+                io.continued_file && io.read_window_growth != ReadWindowGrowth::Off,
             ))?
             .ok_or_else(|| {
                 StorageError::Decode(format!(
@@ -2676,13 +2722,15 @@ impl ParquetRows {
                 .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
                 .count();
             WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
-                // In a wide unfiltered single group, each selected
-                // chunk is consumed in order. Once a second physical
-                // batch is requested, fill an existing slot in one
-                // request instead of repeating header and body probes.
-                budget.fill_on_continued_miss = budget.slots > PARQUET_WINDOW_SLOTS
+                // In an unfiltered (or pruning-only) single row group, each
+                // selected chunk is consumed in order. Once continuation is
+                // observed (batch 1+ of file 1, or at open on a later file),
+                // fill an existing slot in one request instead of repeating
+                // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
+                // (1..=4 leaves) and wide (5..=64 leaves) projections.
+                budget.fill_on_continued_miss = budget.slots >= 1
                     && builder.metadata().num_row_groups() == 1
-                    && predicate.is_none()
+                    && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
                     && deletes.positions.is_empty()
                     && deletes.equality.is_empty()
                     && deletes.deletion_vector.is_none();
@@ -2724,7 +2772,13 @@ impl ParquetRows {
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
         let _ = ranged.ahead.chunk_groups.set(chunk_groups);
         let _ = ranged.ahead.projected_chunks.set(chunks);
-        if let Some(budget) = budget.filter(|_| io.read_window_growth == ReadWindowGrowth::On) {
+        let promote_at_open = io.read_window_growth == ReadWindowGrowth::On
+            || (io.continued_file
+                && matches!(
+                    io.read_window_growth,
+                    ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
+                ));
+        if let Some(budget) = budget.filter(|_| promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
         let coalescing_projection =
@@ -2831,10 +2885,11 @@ impl ParquetRows {
                 }))
             };
             let deferred_budget = budget.filter(|_| {
-                matches!(
-                    io.read_window_growth,
-                    ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
-                )
+                !promote_at_open
+                    && matches!(
+                        io.read_window_growth,
+                        ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
+                    )
             });
             let mut auto = if deferred_budget.is_some() {
                 AutoWindowGrowth::AwaitFirstBatch
@@ -8311,13 +8366,16 @@ mod pos_delete_applicability_tests {
             let (start, len) = group.column(index).byte_range();
             start as usize..(start + len) as usize
         };
-        let pair = |left, right| {
-            let (left, right) = (chunk(left), chunk(right));
-            assert_eq!(left.end, right.start);
-            left.start..right.end
+        let span = |first, last| {
+            let (first, last) = (chunk(first), chunk(last));
+            first.start..last.end
         };
-        let pairs = [pair(0, 1), pair(3, 4), pair(5, 6)];
+        for idx in [0, 3, 4, 5] {
+            assert_eq!(chunk(idx).end, chunk(idx + 1).start);
+        }
+        let pairs = [span(0, 1), span(3, 6)];
         assert!((1_048_577..=2_097_152).contains(&pairs[0].len()));
+        assert!(pairs[1].len() <= PAIRED_PREFETCH_CAP as usize);
         let hidden = chunk(2);
         let file_len = payload.len() as u64;
         let fixture = RangeFixture::new(payload);
@@ -9215,6 +9273,214 @@ mod pos_delete_applicability_tests {
             expected_live
                 .iter()
                 .fold(0i64, |acc, &v| acc.wrapping_add(v))
+        );
+    }
+
+    /// Gap 2a (q3 shape): narrow (1..=4 column) single-RG projections preserve
+    /// exact file-1 Batch-0 LIMIT-1 wire parity under `Budgeted`, then promote
+    /// at open on continued files (`io.continued_file = true`) with
+    /// `fill_on_continued_miss` so each projected column chunk lands in 1 GET
+    /// (<= 3 data GETs for 3 non-adjacent columns, vs ~18-20 before), including
+    /// when a `PruningOnly` join predicate is present.
+    #[test]
+    fn continued_narrow_scan_promotes_at_open_and_preserves_first_file_limit_one() {
+        use crate::scan::ScanPredicate;
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        let rows_n = 16_384usize;
+        let col = |base: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows_n as i64).map(|i| base + i),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("c0", col(0)),
+            ("gap0", col(100_000)),
+            ("c1", col(200_000)),
+            ("gap1", col(300_000)),
+            ("c2", col(400_000)),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(16 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+        let file_len = data.len() as u64;
+        assert!(file_len >= crate::read_parallel::FOOTER_PREFETCH_MIN_FILE_LEN);
+
+        let projection = ["c0", "c1", "c2"];
+
+        // File 1 Batch-0 wire parity: Off vs Budgeted (io.continued_file = false).
+        let off_fix = RangeFixture::new(data.clone());
+        let off_cache = Box::leak(Box::new(BlockCache::new(0)));
+        let off_io = off_fix.io.clone().with_declared_len(file_len);
+        let mut off_rows = ParquetRows::open_internal(
+            &off_io,
+            "data",
+            &projection,
+            RowDeletes::default(),
+            None,
+            off_cache,
+            None,
+        )
+        .unwrap();
+        assert_eq!(off_rows.next_batch().unwrap().unwrap().live_idx.len(), 1024);
+        let off_first_pull = off_fix.ranges();
+
+        let bud_fix = RangeFixture::new(data.clone());
+        let bud_cache = Box::leak(Box::new(BlockCache::new(0)));
+        let bud_io = bud_fix
+            .io
+            .clone()
+            .with_declared_len(file_len)
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        let mut bud_rows = ParquetRows::open_internal(
+            &bud_io,
+            "data",
+            &projection,
+            RowDeletes::default(),
+            None,
+            bud_cache,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bud_rows.next_batch().unwrap().unwrap().live_idx.len(), 1024);
+        assert_eq!(
+            bud_fix.ranges(),
+            off_first_pull,
+            "file 1 Batch 0 must keep exact wire parity with Off"
+        );
+
+        // File 2 (io.continued_file = true): 1 suffix footer GET + 3 column GETs = 4 total,
+        // both without predicate and with a PruningOnly join hint.
+        let join_hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
+            field: "c0".into(),
+            value: serde_json::json!(0),
+        }));
+        for pred in [None, Some(&join_hint)] {
+            let cont_fix = RangeFixture::new(data.clone());
+            let cont_cache = Box::leak(Box::new(BlockCache::new(0)));
+            let mut cont_io = cont_fix
+                .io
+                .clone()
+                .with_declared_len(file_len)
+                .with_read_window_growth(ReadWindowGrowth::Budgeted);
+            cont_io.continued_file = true;
+            let mut rows = ParquetRows::open_internal(
+                &cont_io,
+                "data",
+                &projection,
+                RowDeletes::default(),
+                pred,
+                cont_cache,
+                None,
+            )
+            .unwrap();
+            let mut total = 0usize;
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &idx in &view.live_idx {
+                    let r = (view.start_abs + u64::from(idx)) as i64;
+                    assert_eq!(view.cols[0].i64s[idx as usize], r);
+                    assert_eq!(view.cols[1].i64s[idx as usize], 200_000 + r);
+                    assert_eq!(view.cols[2].i64s[idx as usize], 400_000 + r);
+                }
+                total += view.live_idx.len();
+            }
+            assert_eq!(total, rows_n);
+            let total_gets = cont_fix.ranges().len();
+            assert!(
+                total_gets <= 4,
+                "expected <= 4 GETs (1 footer + 3 chunks) on continued 3-col file, got {total_gets}: {:?}",
+                cont_fix.ranges()
+            );
+        }
+    }
+
+    /// Gap 2a (inventory shape): four adjacent projected columns totaling
+    /// <= 2 MiB on a continued single-RG file collapse into ONE touching-run
+    /// data GET (+ 1 suffix footer GET = 2 GETs total for the entire file).
+    #[test]
+    fn continued_four_adjacent_columns_merge_into_one_touching_run() {
+        use arrow::array::{ArrayRef, Int32Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        let rows_n = 16_384usize;
+        let col = |base: i32| -> ArrayRef {
+            Arc::new(Int32Array::from_iter_values(
+                (0..rows_n as i32).map(|i| base + i),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("inv_date_sk", col(1_000_000)),
+            ("inv_item_sk", col(2_000_000)),
+            ("inv_warehouse_sk", col(3_000_000)),
+            ("inv_quantity_on_hand", col(0)),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(16 * 1024)
+            .set_max_row_group_row_count(Some(rows_n))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+        let file_len = data.len() as u64;
+        assert!(file_len >= crate::read_parallel::FOOTER_PREFETCH_MIN_FILE_LEN);
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut io = fixture
+            .io
+            .clone()
+            .with_declared_len(file_len)
+            .with_read_window_growth(ReadWindowGrowth::Budgeted);
+        io.read_coalescing = true;
+        io.continued_file = true;
+
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &[
+                "inv_date_sk",
+                "inv_item_sk",
+                "inv_warehouse_sk",
+                "inv_quantity_on_hand",
+            ],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        let mut total = 0usize;
+        while let Some(view) = rows.next_batch().unwrap() {
+            for &idx in &view.live_idx {
+                let r = (view.start_abs + u64::from(idx)) as i64;
+                assert_eq!(view.cols[0].i64s[idx as usize], 1_000_000 + r);
+                assert_eq!(view.cols[3].i64s[idx as usize], r);
+            }
+            total += view.live_idx.len();
+        }
+        assert_eq!(total, rows_n);
+        assert_eq!(
+            fixture.ranges().len(),
+            2,
+            "expected exactly 2 GETs (1 suffix footer + 1 touching run), got {:?}",
+            fixture.ranges()
         );
     }
 }

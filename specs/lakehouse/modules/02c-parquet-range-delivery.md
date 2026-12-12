@@ -303,13 +303,21 @@ creates a fresh admission state. This does not authorize data reads on
 speculative footer lookahead.
 
 The PostgreSQL defaults are `lakehouse.read_window_growth=budgeted` and
-`lakehouse.read_coalescing=on`. In a later requested file they can schedule
-disjoint pairs of touching projected chunks from one delete-free row group
-without a reader predicate. Each pair fits before the validated footer and
-spans at most 2 MiB. Charge its exact length to the existing per-file
-budget and reserve at least 256 KiB per unpaired ordinary slot. Six leaves
-still admit at most 3 MiB of retained window payload. The reader retains
-exact-sized allocations. Transient response buffers and decode memory
+`lakehouse.read_coalescing=on`. On any later requested file (`continued_file`,
+after an earlier file delivered live rows to EOF), the reader also promotes its
+`WindowBudget` immediately at open (eliminating the cold Batch-0 ramp-up while
+keeping file 1's `LIMIT 1` prefix unchanged) and, when `skip_file_head`
+provides a declared length `>= 128 KiB`, reads the last `16 KiB` in one
+speculative suffix GET (fetching only the missing non-overlapping prefix if
+metadata exceeds 16 KiB). On single-group scans without deletes or row-level
+reader predicates (`PruningOnly` join bounds remain eligible), both narrow
+(`1..=4` leaves) and wide (`5..=64` leaves) projections enable full-slot
+`fill_on_continued_miss` refills, and a later requested file can merge
+contiguous runs of two or more touching projected chunks (up to 2 MiB per run)
+before the validated footer. Charge each run's exact length to the existing
+4 MiB per-file budget and reserve at least 256 KiB per unpaired ordinary slot.
+Six leaves still admit at most 3 MiB of retained window payload. The reader
+retains exact-sized allocations. Transient response buffers and decode memory
 have separate lifetimes and resource requirements.
 
 A decoder demand in an admitted pair triggers one signed fetch. Header

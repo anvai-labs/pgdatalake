@@ -257,6 +257,19 @@ pub enum ScanPredicate {
     },
 }
 
+impl ScanPredicate {
+    /// True when this predicate restricts physical file/row-group coverage only
+    /// and compiles to no row-level filter inside the Parquet decoder.
+    #[must_use]
+    pub fn is_pruning_only(&self) -> bool {
+        match self {
+            Self::PruningOnly(_) => true,
+            Self::And(parts) => !parts.is_empty() && parts.iter().all(Self::is_pruning_only),
+            _ => false,
+        }
+    }
+}
+
 /// Apply identity predicates to a partition tuple keyed by spec field names.
 /// Scoped reads bind those names to Avro field IDs before reaching this step.
 /// The spec source ID also has to match the predicate's schema column ID.
