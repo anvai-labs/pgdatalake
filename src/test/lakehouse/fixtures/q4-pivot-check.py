@@ -138,6 +138,18 @@ def check_grouping_boundaries(db):
         $$ BEGIN PERFORM nextval('pivot_ctr'); RETURN btint4cmp($1,$2); END $$;
         CREATE OPERATOR CLASS pivot_sort_ops FOR TYPE int USING btree AS
           OPERATOR 1 @<, OPERATOR 3 =, FUNCTION 1 pivot_cmp(int,int);
+        CREATE TABLE pivot_ci (k varchar COLLATE "C",d int,v int);
+        INSERT INTO pivot_ci VALUES ('APPLE',1,10),('apple',2,20);
+        CREATE FUNCTION pivot_ci_cmp(varchar,varchar) RETURNS int IMMUTABLE STRICT
+          LANGUAGE SQL AS 'SELECT bttextcmp(lower($1),lower($2))';
+        CREATE FUNCTION pivot_ci_eq(varchar,varchar) RETURNS boolean IMMUTABLE STRICT
+          LANGUAGE SQL AS 'SELECT pivot_ci_cmp($1,$2)=0';
+        CREATE FUNCTION pivot_ci_lt(varchar,varchar) RETURNS boolean IMMUTABLE STRICT
+          LANGUAGE SQL AS 'SELECT pivot_ci_cmp($1,$2)<0';
+        CREATE OPERATOR === (PROCEDURE=pivot_ci_eq,LEFTARG=varchar,RIGHTARG=varchar);
+        CREATE OPERATOR <<< (PROCEDURE=pivot_ci_lt,LEFTARG=varchar,RIGHTARG=varchar);
+        CREATE OPERATOR CLASS pivot_ci_ops DEFAULT FOR TYPE varchar USING btree AS
+          OPERATOR 1 <<<, OPERATOR 3 ===, FUNCTION 1 pivot_ci_cmp(varchar,varchar);
         CREATE TABLE pivot_flags (k int,flag pivot_key);
         INSERT INTO pivot_flags SELECT k,'sequence' FROM generate_series(1,40) k;
         CREATE TABLE pivot_sales (k int,d int,v int,txt text);
@@ -272,6 +284,15 @@ def check_grouping_boundaries(db):
             WHERE a.d=1 AND b.d=2 AND a.s>0 AND b.s>0 AND a.k=b.k AND u.ff=a.txt
             ORDER BY a.k;
         """,
+        "custom default varchar equality": single("pivot_ci").replace("a.k=b.k AND", ""),
+        "custom varchar branch merge": """
+            WITH t AS (
+                SELECT k,sum(v) s,'x'::text AS tag FROM pivot_ci WHERE d=1 GROUP BY k
+                UNION ALL SELECT k,sum(v) s,'y'::text FROM pivot_ci WHERE d=2 GROUP BY k)
+            SELECT a.k,b.k,a.s,b.s FROM t a,t b
+            WHERE a.tag='x' AND b.tag='y' AND a.s>0 AND b.s>0;
+        """,
+        "redirected sort": single("pivot_input").replace(";", " ORDER BY a.s;"),
         "virtual year before join": single("pivot_gen JOIN pivot_dim ON k=id"),
         "custom sort comparator": single("pivot_sort").replace(
             ";", " ORDER BY a.k USING @< LIMIT 5;"),
@@ -324,6 +345,10 @@ def check_grouping_boundaries(db):
         except RuntimeError as exc:
             failures.append((label, str(exc)[-250:]))
             continue
+        reasons = {"custom sort comparator": "custom ORDER BY operator",
+                   "redirected sort": "ORDER BY over redirected aggregate"}
+        if label in reasons and "q4-pivot: declined: " + reasons[label] not in trace:
+            failures.append((label, "missing decline reason"))
         if sorted(expected.splitlines()) != sorted(actual.splitlines()):
             failures.append((label, expected, actual))
         if ("q4-pivot: folded" in trace) != (label == "unused sum overflow"):

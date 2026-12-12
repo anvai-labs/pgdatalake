@@ -434,11 +434,31 @@ typedef struct Q4PivotCtx
 static bool
 q4_key_type(Oid coltype)
 {
-	return coltype == INT2OID || coltype == INT4OID || coltype == INT8OID ||
-		coltype == BOOLOID || coltype == DATEOID || coltype == TIMEOID ||
-		coltype == TIMESTAMPOID || coltype == TIMESTAMPTZOID ||
-		coltype == TEXTOID || coltype == VARCHAROID ||
-		coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID;
+	TypeCacheEntry *typ;
+
+	if (!(coltype == INT2OID || coltype == INT4OID || coltype == INT8OID ||
+		  coltype == BOOLOID || coltype == DATEOID || coltype == TIMEOID ||
+		  coltype == TIMESTAMPOID || coltype == TIMESTAMPTZOID ||
+		  coltype == TEXTOID || coltype == VARCHAROID ||
+		  coltype == NAMEOID || coltype == UUIDOID || coltype == BYTEAOID))
+		return false;
+
+	/*
+	 * In particular varchar normally inherits text_ops, but a user can supply
+	 * a default varchar opclass with a different notion of equality. Test the
+	 * resolved families and support procedures, not just the type.
+	 */
+	typ = lookup_type_cache(coltype, TYPECACHE_BTREE_OPFAMILY |
+							TYPECACHE_HASH_OPFAMILY | TYPECACHE_CMP_PROC |
+							TYPECACHE_HASH_PROC | TYPECACHE_EQ_OPR |
+							TYPECACHE_LT_OPR | TYPECACHE_GT_OPR);
+	return OidIsValid(typ->btree_opf) && typ->btree_opf < FirstUnpinnedObjectId &&
+		typ->hash_opf < FirstUnpinnedObjectId &&
+		OidIsValid(typ->cmp_proc) && typ->cmp_proc < FirstUnpinnedObjectId &&
+		typ->hash_proc < FirstUnpinnedObjectId &&
+		OidIsValid(typ->eq_opr) && typ->eq_opr < FirstUnpinnedObjectId &&
+		OidIsValid(typ->lt_opr) && typ->lt_opr < FirstUnpinnedObjectId &&
+		OidIsValid(typ->gt_opr) && typ->gt_opr < FirstUnpinnedObjectId;
 }
 
 /* Aggregate comparisons additionally need numeric and floating inputs. */
@@ -1869,7 +1889,6 @@ q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos)
 		int			resno = lfirst_int(lc);
 		Oid			coltype;
 		Oid			colcoll;
-		TypeCacheEntry *typcache;
 
 		if (resno < 1 || resno > list_length(cte->ctecoltypes))
 			return false;
@@ -1879,10 +1898,6 @@ q4_group_columns_mergeable(CommonTableExpr *cte, List *group_resnos)
 			return false;
 		if (type_is_collatable(coltype) &&
 			(!OidIsValid(colcoll) || !get_collation_isdeterministic(colcoll)))
-			return false;
-		typcache = lookup_type_cache(coltype,
-									 TYPECACHE_LT_OPR | TYPECACHE_EQ_OPR);
-		if (!OidIsValid(typcache->lt_opr) || !OidIsValid(typcache->eq_opr))
 			return false;
 	}
 	return true;
@@ -2231,14 +2246,24 @@ q4_pivot_apply(Query *parse)
 		TypeCacheEntry *typ;
 
 		/* A custom USING operator may invoke an unseen comparison function. */
-		if (!q4_key_type(coltype) ||
-			q4_reads_agg_walker((Node *) te->expr, &ctx))
+		if (q4_reads_agg_walker((Node *) te->expr, &ctx))
+		{
+			elog(DEBUG1, "q4-pivot: declined: ORDER BY over redirected aggregate");
 			return false;
+		}
+		if (!q4_key_type(coltype))
+		{
+			elog(DEBUG1, "q4-pivot: declined: unsupported ORDER BY type");
+			return false;
+		}
 		typ = lookup_type_cache(coltype,
 								TYPECACHE_LT_OPR | TYPECACHE_GT_OPR | TYPECACHE_EQ_OPR);
 		if (gc->eqop != typ->eq_opr ||
 			(gc->sortop != typ->lt_opr && gc->sortop != typ->gt_opr))
+		{
+			elog(DEBUG1, "q4-pivot: declined: custom ORDER BY operator");
 			return false;
+		}
 	}
 
 	/*
