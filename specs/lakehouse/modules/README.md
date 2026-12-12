@@ -40,6 +40,8 @@ discoverability): [BI reuse](02a-bi-reuse.md) (02),
 
 ## Delivery order and dependencies
 
+Start with [catalog selection and restartable embedded reads](01e-catalog-run-design.md) for the proposed order from discovery and single-host replay through authenticated releases, shared assignments and worker recovery.
+
 ### Reader performance and planner dependencies
 
 The PostgreSQL extension owns SQL equivalence and plan selection. The shared

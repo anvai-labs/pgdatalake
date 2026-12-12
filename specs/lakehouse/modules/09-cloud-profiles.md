@@ -16,6 +16,8 @@ Keep the catalog token, object credential, PG role and provisioning identity dis
 
 ## Catalog expansion after Lakekeeper
 
+Qualify [shared assignment storage](01e-catalog-run-design.md#first-shared-implementation) separately from catalog reads. A successful table GET provides no evidence for conditional creation.
+
 The [read-only BI marketplace brief](09a-bi-marketplace.md) defines separate
 catalog compatibility, compute placement, and listing approval gates for
 Databricks and Snowflake.

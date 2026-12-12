@@ -11,6 +11,8 @@ the kernel traverses the authorized snapshot.
 
 ## Implementation
 
+The proposed [selection boundary](01e-catalog-run-design.md#contracts-and-ownership) separates inventory, publisher identity and assignment recovery from scoped table access.
+
 1. Resolve catalog configuration, scoped credentials and table binding. Validate the table UUID and ref at the execution boundary. Return a supported profile, metadata identity and concrete snapshot or explicit empty state. Support exact ID and ref selectors. Implement timestamp selectors with historical current-snapshot transitions and an explicit failure when history is insufficient.
 2. Support scoped HEAD, full reads and bounded ranges under deadline and byte budgets. Authorize each delegated location and enforce configured origin and storage scope. Reuse clients within that scope. Cache immutable bytes by authority, canonical object identity/version and range. Expose misses and fetched bytes independently of decoded bytes.
 3. Classify commit outcomes and provide operation lookup to the publisher. A verified successful result includes the UUID/ref and committed snapshot. A CAS rejection means the caller can replan against a fresh verified base. A failed connection after the commit may have been accepted yields unknown. Reconcile the exact operation marker on the intended table/ref or report insufficient evidence.
