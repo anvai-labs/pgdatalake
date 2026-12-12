@@ -1164,6 +1164,75 @@ repeat statements collapses toward 0, `validate_gets` = distinct
 objects, p50 approaching the pre-#100 warm numbers; gate off
 reproduces today's numbers exactly.
 
+### 6.5 Slice plan for Parquet data bytes (2026-12-12; design, nothing implemented)
+
+**Why now, measured.** Every receipt of 2026-12-10 and 2026-12-11 shows a warm
+statement fetching what the first one fetched. On the shipped q35 at SF10 the
+bound statement issues 2,016 range GETs and 22 whole-object GETs for
+189.3 MB in every attempt, warmup and fifth sample
+alike ([planner-pair receipts](modules/fixtures/q35-pullup-host.json): 35.7 s on the LAN
+host, 72.1 s on dataserver3); the unbound statement 1,014 and 15 for 94.9 MB
+([matrix record](modules/fixtures/q35-request-geometry-matrix.json)). The
+block cache keeps entries under one storage handle (spec 15 section 6.2), and
+each statement opens new handles, so nothing crosses a statement. That is
+the authorization boundary decision D3 keeps, and this slice does not move
+it: it re-decides access with the provider, per file, before serving a byte.
+
+**The ceiling on this statement, to be measured and not claimed.** One probe
+per data file per handle replaces the ranges: 113 probes for the bound statement (its
+five scans own five handles) and 57 for the unbound one, and the bytes fall to the
+probes' and to whatever ranges were not stored. The time left is decode plus
+probe latency.
+
+**What exists and is reused.** `StorageIo::validate(key, e_tag)` sends the
+one-byte conditional GET and tells 304 from a changed object; the per-backend
+store of section 6 (`reuse/store.rs`) keys an entry by the storage authority
+(a digest of endpoint, region and keys), bucket and key, caps it, and counts
+`validate_gets`, `validated_reuses`, `invalidated_discards` and
+`auth_failures` in `lakehouse.request_stats()`; `reuse/validate.rs` runs the
+flow of section 6.2.1 for metadata objects behind
+`lakehouse.reuse_metadata = validate`. The data path reaches the provider
+through `BlockCache::get_range` under the handle (`cache.rs`), called by the
+Parquet reader's `RangedReader`.
+
+**Steps, in order, the gate off throughout.**
+
+1. **A range index.** A store entry grows from one whole object to a set of
+   byte ranges under one strong validator: the object's `ETag`, its length
+   and the cached ranges. Behind a new setting, `lakehouse.reuse_data`
+   (`off`, the default, or `validate`), with its own byte cap; I4 binds.
+2. **One probe per file per handle.** A handle's first range read of a data
+   file with a stored entry is the probe of section 6.1, signed with the
+   handle's credentials (R3). A 304 serves the stored ranges to this handle,
+   kept under it in the block cache as the metadata validator does; a 206 or
+   a full 200 fetches again and replaces the entry; 401, 403 and 404 fail
+   closed and drop it (the table in [spec 23](23-reader-reuse.md) section 6
+   and module 06b's "Conditional ranges for a future cache"). With the
+   manifest-length open there is no HEAD, so the probe is the one request a
+   file costs a warm statement.
+3. **Generation safety.** A later range miss in the same statement carries
+   `If-Match` with the validated tag; a 412 is an error, never a refresh
+   (section 6.2). 304, 403 and 412 stay distinguishable.
+4. **Filling.** Only from a completed authorized fetch; concurrent misses
+   for one range may complete separate requests, are each counted, and are
+   stored once.
+5. **Scope.** Parquet data files of unbound S3 locations read through a
+   static-key user mapping, as the metadata validator began. Bound reads do
+   not use the store until their own receipts exist; encrypted objects and a
+   catalog-issued credential path are excluded until theirs do.
+6. **Qualification.** The four ordered tests of section 6.3, each a fixture
+   in CI, and the provider receipt of module 06b extended to a ranged
+   conditional GET.
+7. **Acceptance.** As section 6.4 says: with valid credentials a warm repeat
+   brings `range_gets` toward 0 and `validate_gets` to the distinct files;
+   with the gate off, every request sequence is exactly what it was.
+
+**Not this slice.** The `root` mode, a disk or cross-backend cache, and any
+caching of credentials. The statement-scope sharing of two bound scans of one
+pinned table comes first, if it is taken: the two compose, a statement's
+first scan filling what its second is then served within the statement
+without a probe.
+
 ## 7. Integration order and open decisions
 
 Merged #106 supplies required-column projection, completed-operation
