@@ -12,6 +12,7 @@
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "common/int.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -162,6 +163,74 @@ cte_pivot_external_function(Oid funcid, void *context)
 	return funcid >= FirstGenbkiObjectId;
 }
 
+/* Prove a literal sum without invoking the planner's expression evaluator. */
+static bool
+cte_pivot_disc_literal(Node *node)
+{
+	OpExpr	   *op;
+	Const	   *lhs;
+	Const	   *rhs;
+	int32		sum;
+
+	if (IsA(node, Const))
+		return !((Const *) node)->constisnull;
+	if (!IsA(node, OpExpr))
+		return false;
+	op = (OpExpr *) node;
+	if (op->opno >= FirstGenbkiObjectId || get_opcode(op->opno) != F_INT4PL ||
+		list_length(op->args) != 2 || !IsA(linitial(op->args), Const) ||
+		!IsA(lsecond(op->args), Const))
+		return false;
+	lhs = linitial_node(Const, op->args);
+	rhs = lsecond_node(Const, op->args);
+	return lhs->consttype == INT4OID && rhs->consttype == INT4OID &&
+		!lhs->constisnull && !rhs->constisnull &&
+		!pg_add_s32_overflow(DatumGetInt32(lhs->constvalue),
+							 DatumGetInt32(rhs->constvalue), &sum);
+}
+
+/*
+ * A bigint IN list can contain int8(int4 + int4) before simplification.
+ * Check the entire subtree here so the general call guard need not accept
+ * casts of arbitrary expressions. Leave the actual predicate untouched.
+ */
+static bool
+cte_pivot_integer_list(ScalarArrayOpExpr *op)
+{
+	ArrayExpr  *array;
+	Oid			type;
+	ListCell   *lc;
+
+	if (!op->useOr || op->opno >= FirstGenbkiObjectId ||
+		list_length(op->args) != 2 || !IsA(linitial(op->args), Var) ||
+		!IsA(lsecond(op->args), ArrayExpr))
+		return false;
+	type = linitial_node(Var, op->args)->vartype;
+	array = lsecond_node(ArrayExpr, op->args);
+	if (array->multidims || array->element_typeid != type ||
+		!((type == INT4OID && get_opcode(op->opno) == F_INT4EQ) ||
+		  (type == INT8OID && get_opcode(op->opno) == F_INT8EQ)))
+		return false;
+	foreach(lc, array->elements)
+	{
+		Node	   *elem = lfirst(lc);
+
+		if (IsA(elem, FuncExpr))
+		{
+			FuncExpr   *cast = (FuncExpr *) elem;
+
+			if (type != INT8OID || cast->funcid != F_INT8_INT4 ||
+				cast->funcformat != COERCE_IMPLICIT_CAST ||
+				list_length(cast->args) != 1)
+				return false;
+			elem = linitial(cast->args);
+		}
+		if (!cte_pivot_disc_literal(elem))
+			return false;
+	}
+	return true;
+}
+
 /*
  * Volatility on the raw parse tree misses omitted default arguments.
  * Only move fully supplied built-ins. Avoid expanding user functions or
@@ -179,6 +248,9 @@ cte_pivot_unsafe_call(Node *node, void *context)
 		IsA(node, MinMaxExpr) || IsA(node, XmlExpr) ||
 		check_functions_in_node(node, cte_pivot_external_function, context))
 		return true;
+	if (IsA(node, ScalarArrayOpExpr) &&
+		cte_pivot_integer_list((ScalarArrayOpExpr *) node))
+		return false;
 	if (IsA(node, FuncExpr))
 	{
 		FuncExpr   *f = (FuncExpr *) node;
@@ -274,30 +346,6 @@ cte_pivot_safe_operand(Node *node, CtePivotCtx *ctx)
 		linitial_node(Var, ratio->args)->varno != lsecond_node(Var, ratio->args)->varno &&
 		cte_pivot_reads_agg_walker(linitial(ratio->args), ctx) &&
 		cte_pivot_reads_agg_walker(lsecond(ratio->args), ctx);
-}
-
-/* Only literals and the benchmark's exact integer year addition move. */
-static bool
-cte_pivot_disc_literal(Node *node)
-{
-	OpExpr	   *op;
-	ListCell   *lc;
-
-	if (IsA(node, Const))
-		return !((Const *) node)->constisnull;
-	if (!IsA(node, OpExpr))
-		return false;
-	op = (OpExpr *) node;
-	if (get_opcode(op->opno) != F_INT4PL || list_length(op->args) != 2)
-		return false;
-	foreach(lc, op->args)
-	{
-		Node	   *arg = lfirst(lc);
-
-		if (!IsA(arg, Const) || ((Const *) arg)->constisnull)
-			return false;
-	}
-	return true;
 }
 
 /* flatten an AND-only quals tree into a list of conjunct nodes */
@@ -1038,22 +1086,7 @@ cte_pivot_leaf_predicate(Node *node)
 		}
 	}
 	if (IsA(node, ScalarArrayOpExpr))
-	{
-		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) node;
-		ArrayExpr  *array;
-
-		/* q74's year IN (2001, 2002), before constant folding. */
-		if (!op->useOr || get_opcode(op->opno) != F_INT4EQ ||
-			!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), ArrayExpr))
-			return false;
-		array = lsecond_node(ArrayExpr, op->args);
-		foreach(lc, array->elements)
-		{
-			if (!IsA(lfirst(lc), Const))
-				return false;
-		}
-		return true;
-	}
+		return cte_pivot_integer_list((ScalarArrayOpExpr *) node);
 	return false;
 }
 

@@ -9,6 +9,10 @@
 
 ## Reader and planner performance
 
+2026-12-13 UTC · [Integer membership in grouped CTEs](modules/fixtures/cte-integer-membership-20261213.md).
+The shipped query78 folds on the fork and opted-in PG19 FDW. Synthetic
+ordered results agree with DuckDB. SF10 timing remains open.
+
 2026-12-13 UTC · [Lakehouse scan budget](06-execution.md#lakehouse-scan-budget--2026-12-13) and [worker launch matrix](modules/fixtures/scan-parallelism-20261213.md) on the fork and stock extension.
 
 The dynamic planner statistics provider landed (module 06d). Under
