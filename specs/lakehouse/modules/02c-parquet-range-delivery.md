@@ -560,8 +560,11 @@ deletes need a separate same-cut identity and multiplicity comparison.
    partition. Exercise duplicates, NULLs, empty partitions, out-of-order
    completion, early close, unknown statistics and changed parameters.
    Compare the result bag against an exhaustive scan. Every surviving task
-   appears once per scan and an incomplete domain retains the ordinary
-   coverage. When a file-level predicate reaches the Parquet cursor, use its
+   appears once per scan. Choose ordinary coverage when the host lacks a
+   complete producer. Once the host commits to the [partitioned build
+   protocol](02d-embedded-published-reader.md#physical-tile-selection), missing
+   or repeated completions and late producer failures abort preparation.
+   When a file-level predicate reaches the Parquet cursor, use its
    original-position contract for position deletes and deletion vectors. Any
    host path exposing tuple identities still needs its own admission and tests.
 2. **Deliver a real build dependency.** Start with one backend on the stock
