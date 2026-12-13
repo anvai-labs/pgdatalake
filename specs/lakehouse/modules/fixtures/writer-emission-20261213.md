@@ -194,3 +194,12 @@ a legacy list inheritance fallback of 77 instead of 11, and the second
 rewrite's spurious live entry. All three controls now pass. The 529
 workspace tests passed with one manual ignore. The fork version and
 inventory regressions and local direct-write suite passed on this change.
+
+### Restored sibling · 2026-12-13 UTC
+
+The local fork probe modeled a legacy two-file ADDED manifest after
+deleting and restoring the first path. Before the fix, removing the
+second file silently changed the scan from keys 1 and 2 to no keys and
+inventory from two files to zero. Normalizing the file sequence at the
+ADDED to EXISTING transition left just key 1 and one live file. The
+fixture checks both SQL and inventory before and after the delete.

@@ -1072,6 +1072,55 @@ def encoded_rows(c, stock):
     c.report(case="b15-latin1", sizes=sizes)
 
 
+def cow_restored_sibling(c):
+    # Model an old writer whose manifest stored file ordinals. The first
+    # entry restores a previously deleted path, the second is its sibling.
+    from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro
+
+    c.sql("CREATE TABLE restored(score bigint,label text) USING lakehouse WITH(write_mode=cow); "
+          f"SELECT lakehouse.attach_table('restored','{c.db}.restored','fdwcat'); "
+          "CREATE FOREIGN TABLE restored_append(score bigint,label text) SERVER fdwcat "
+          f"OPTIONS (table '{c.db}.restored', writable 'true')")
+    c.sql("INSERT INTO restored VALUES (1,'a')")
+    c.sql("DELETE FROM restored WHERE score=1")
+    c.sql("SET lakehouse.direct_stage_max_size=0; BEGIN; "
+          "INSERT INTO restored_append VALUES (1,'a'); SAVEPOINT b; "
+          "INSERT INTO restored_append VALUES (2,'b'); RELEASE b; COMMIT")
+
+    def key(uri):
+        return "/" + uri.split("://", 1)[1]
+
+    objects = c.origin["objects"]
+    listing = json.loads(c.origin["state"]["restored"]["metadata"])["snapshots"][-1]["manifest-list"]
+    manifests = avro_records(objects[key(listing)])
+    removed, added = manifests
+    [old] = avro_records(objects[key(removed["manifest_path"])])
+    entries = avro_records(objects[key(added["manifest_path"])])
+    entries[0]["data_file"]["file_path"] = old["data_file"]["file_path"]
+    for ordinal, entry in enumerate(entries):
+        entry["file_sequence_number"] = ordinal
+        entry["data_file"] = {field: entry["data_file"][field] for field in
+                              ("content", "file_path", "file_format", "partition",
+                               "record_count", "file_size_in_bytes", "equality_ids")}
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "restored.avro"
+        write_avro(path, MANIFEST_SCHEMA, {"format-version": "2"}, entries)
+        objects[key(added["manifest_path"])] = path.read_bytes()
+        added["manifest_length"] = path.stat().st_size
+        for manifest in manifests:
+            manifest.pop("partitions", None)
+            manifest.pop("key_metadata", None)
+        path = Path(tmp) / "list.avro"
+        write_avro(path, MANIFEST_LIST_SCHEMA, {"format-version": "2"}, manifests)
+        objects[key(listing)] = path.read_bytes()
+    scan = "SELECT array_agg(score ORDER BY score) FROM restored"
+    count = "SELECT count(*) FROM lakehouse.data_files('restored')"
+    assert c.sql(scan) == "{1,2}" and c.sql(count) == "2"
+    c.sql("DELETE FROM restored WHERE score=2")
+    assert c.sql(scan) == "{1}" and c.sql(count) == "1"
+    c.report(case="cow-restored-sibling")
+
+
 def cow_repeat(c):
     # Force two files in one manifest. Removing the last live file from
     # that manifest must not bring the previously removed one back.
@@ -1126,6 +1175,7 @@ def b16_policy_rollback(c, stock):
 def exercise(db, directory, stock, latin=False):
     ns_uuid = {"cow_repeat": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4()}
+    ns_uuid["restored"] = uuid4()
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
@@ -1133,7 +1183,7 @@ def exercise(db, directory, stock, latin=False):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
+        rows = {"restored": 0, "cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
                 "events_wide": 0}[name]
         if rows:
             materialize(d, locations[name], uid, 1, rows)
@@ -1206,6 +1256,7 @@ def exercise(db, directory, stock, latin=False):
         b16_policy_rollback(c, stock)
         if not stock:
             cow_repeat(c)
+            cow_restored_sibling(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 

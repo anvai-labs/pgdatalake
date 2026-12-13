@@ -151,3 +151,12 @@ The legacy mask guard in [08](08-file-inventory.md) runs before replacement.
 Two deletes against different files of one original manifest must leave
 only the surviving rows, including rows already carried by the first
 overwrite. Never edit the old snapshot in place.
+
+### Restored files in a touched manifest · 2026-12-13
+
+When an ADDED entry becomes EXISTING or DELETED, use the adding
+manifest's sequence as the file sequence whenever present, including
+when the legacy entry carries an explicit ordinal. This is the same
+ordering rule used to recognize a restore during a scan. Keep the data
+sequence independent. Otherwise a rewrite of a sibling could make a
+restored path appear older than its original deletion.

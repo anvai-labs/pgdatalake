@@ -678,7 +678,10 @@ fn write_snapshot_impl(
             for e in &mut entries {
                 if e.status == Status::Added {
                     e.sequence_number = e.sequence_number.or(mle.sequence_number);
-                    e.file_sequence_number = e.file_sequence_number.or(mle.sequence_number);
+                    // As in the scan planner, the adding manifest proves
+                    // when this path was added. Legacy file ordinals would
+                    // otherwise hide a restored sibling on the next scan.
+                    e.file_sequence_number = mle.sequence_number.or(e.file_sequence_number);
                 }
             }
             let deleted_count =
