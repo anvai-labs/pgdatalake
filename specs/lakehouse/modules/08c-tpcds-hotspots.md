@@ -461,15 +461,27 @@ LIMIT, cancellation and rescans. Retain ordinary paths when uncertain.
 The [local controls](fixtures/sf10-gap/README.md#local-runtime-controls)
 exercise both independent and dependent inputs.
 
-*Subquery visibility fix:* `fdw_join_guard.c` previously inspected only bare
-`RELOPT_BASEREL` / `RELOPT_JOINREL` lakehouse scans, so grouped `RTE_SUBQUERY`
-nodes (`this_year`/`last_year` `GroupAggregate` in `q15`, inlined `cs`
-`GroupAggregate` in `q82`, and `q68`) hid their underlying `store_sales` /
-`catalog_sales` scans from the guard. `rel_lakehouse_info` now descends into
-`RTE_SUBQUERY` `subroot`s (depth-capped, declining subqueries with volatile
-functions and skipping `RTE_CTE` since `CteScan` already materializes), so
-Rule 1 and Rule 2 apply uniformly to unmaterialized lakehouse subqueries on
-both fork and stock PG19 (`fdw-nestloop-guard-check.py`).
+*Subquery and append visibility fix:* `fdw_join_guard.c` inspected only bare
+`RELOPT_BASEREL` / `RELOPT_JOINREL` lakehouse scans. Grouped subqueries (the
+`this_year`/`last_year` and inlined `cs` shapes of `q15` and `q82`, and
+`q68`) and flattened `UNION ALL` append parents hid the lakehouse scans below
+them: a parent pulled up by `pull_up_simple_union_all` keeps
+`rtekind = RTE_SUBQUERY` without a subroot, and its members belong to no
+joinrel. A structural pass now follows `RTE_SUBQUERY` subroots and the
+current root's append child links, depth-capped and skipping `RTE_CTE` since
+`CteScan` materializes. Expression walks run only once a lakehouse input is
+in the join; they cover the inner side's subqueries, append members and
+restrictions retained by the parent planner, and the join clauses, and a
+volatile function in any of them declines the guard. Each relation's summary
+is computed once per planner invocation, so a database without lakehouse
+tables pays for no walk. Rule 2 fires on either side's estimated
+`rows > 100` or on the largest lakehouse row estimate behind a subquery or
+append member; a bare input keeps the threshold on its estimated rows. Rule 1
+and Rule 2 therefore apply to unmaterialized lakehouse subqueries and append
+parents on both fork and stock PG19 (`fdw-nestloop-guard-check.py`, cases
+`4b`–`4n`). The repeated inner loops are demonstrated on that fixture; that
+the SF10 `q15` and `q82` statements rescan an inner the same way remains a
+hypothesis pending the instrumented plans this section asks for.
 
 ### P2 · qualify the shipped path across hosts
 

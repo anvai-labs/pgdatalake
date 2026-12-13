@@ -286,19 +286,24 @@ and parallel inner/semi hash joins over `int2`/`int4`/`int8`/`date` keys
 (scoped and unscoped published scans, up to eight AND-composed bounds per
 probe scan).
 `lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
-`join_path_setup_hook` to inspect both bare lakehouse scans and
-`RTE_SUBQUERY` subroots (declining subqueries with volatile functions in
-their parse tree, `init_plans`, or `SubPlan`s, preserving parameterized
-index lookups on non-lakehouse inner tables, and leaving `RTE_CTE` to
-`cte_stats_hook` since `CteScan` already materializes). It clears
-`PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner inputs whenever
+`join_path_setup_hook` to inspect bare lakehouse scans, `RTE_SUBQUERY`
+subroots, and flattened `UNION ALL` append parents (their members are reached
+through the current root's append child links; `RTE_CTE` is left to
+`cte_stats_hook` since `CteScan` already materializes). Expressions are
+walked only once a lakehouse input is in the join: a volatile function in the
+inner side's subqueries, append members or retained restrictions, or in the
+join clauses, declines the guard; each relation's summary is computed once per
+planner invocation, so a join without a lakehouse input pays for no walk.
+Parameterized index lookups on non-lakehouse inner tables are preserved. It
+clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner inputs whenever
 `Hash Join` or `Materialize` is available, and clears `PGS_NESTLOOP_ANY` on
 both orientations of hashable equijoins involving a lakehouse relation when
-`Hash Join` is available and either side (or its underlying lakehouse
-relation inside an `RTE_SUBQUERY`) has `rows > 100`, preventing remote
-Parquet rescan storms, repeated inner `GroupAggregate` loops
-(`q15`/`q82`/`q68`), and quadratic `Materialize` loops when correlated
-multi-key joins underestimate one side.
+`Hash Join` is available and either side has estimated `rows > 100`, or a
+lakehouse relation behind a subquery or append member on either side has more
+than 100 rows (a bare input keeps the threshold on its estimated rows). This
+prevents remote Parquet rescan storms, repeated inner `GroupAggregate` loops
+(the `q15`/`q82`/`q68` shapes), and quadratic `Materialize` loops when
+correlated multi-key joins underestimate one side.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs

@@ -28,7 +28,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
-from publication_fixture import sql_recorded as sql  # noqa: E402
+from publication_fixture import PSQL, sql_recorded as sql  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 revocable_origins = import_module("fdw-parallel-check").revocable_origins
@@ -38,6 +38,23 @@ def plan_nodes(node):
     yield node
     for child in node.get("Plans", ()):
         yield from plan_nodes(child)
+
+
+def psql_err(db, statement):
+    """psql's stderr for a statement (for DEBUG receipt counts)."""
+    import subprocess
+    result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True,
+                            text=True, timeout=35, env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    return result.stderr
+
+
+def node_loops(plan, node_type, relation=None):
+    """The Actual Loops of every node of `node_type`, optionally on `relation`."""
+    return [n["Actual Loops"] for n in plan_nodes(plan)
+            if n["Node Type"] == node_type
+            and (relation is None or n.get("Relation Name") == relation)]
 
 
 def exercise(db, directory):
@@ -377,6 +394,143 @@ def exercise(db, directory):
             "guard must preserve parameterized B-tree index lookup on local inner", idx_plan)
         assert sql(db, serial + "SET lakehouse.nestloop_guard = on; " + idx_q) == "499|499"
 
+        # ---- 4i..4n. Review findings on the first version of the subquery
+        # extension: flattened append parents, volatile append members and
+        # retained clauses, and the thresholds that must not widen.
+
+        def ab_plan(query, extra=""):
+            """EXPLAIN (ANALYZE) plans and results with the guard off and on."""
+            pre = "SET lakehouse.nestloop_guard = %s; " + extra
+            off = json.loads(sql(db, serial + (pre % "off") + ex_an + query))[0]["Plan"]
+            on = json.loads(sql(db, serial + (pre % "on") + ex_an + query))[0]["Plan"]
+            return off, on
+
+        sql(db, "CREATE SEQUENCE nlg_guard_seq;")
+
+        # 4i. A flattened UNION ALL over the remote dimension (pull_up_simple_union_all
+        #     leaves an append parent without a subroot) is rescanned per outer row
+        #     without the guard: 15 Append and Foreign Scan loops for 15 outer rows.
+        union_eq = """
+            SELECT count(*), sum(d.tot)
+            FROM (SELECT fa.dim_sk FROM fact_a fa
+                  JOIN fact_b fb ON fa.k1=fb.k1 AND fa.k2=fb.k2 AND fa.k3=fb.k3
+                  WHERE fa.k1<=15 OFFSET 0) o
+            LEFT JOIN (SELECT score, 1 AS tot FROM dim
+                       UNION ALL SELECT score, 1 AS tot FROM dim) d
+              ON o.dim_sk = d.score;
+        """
+        off, on = ab_plan(union_eq)
+        assert min(node_loops(off, "Append")) == 15, ("guard off rescans the flattened UNION ALL", off)
+        assert min(node_loops(off, "Foreign Scan", "dim")) == 15, off
+        assert node_loops(on, "Append") == [1] and node_loops(on, "Foreign Scan", "dim") == [1, 1], (
+            "flattened UNION ALL equality: each member must run once with the guard", on)
+        assert on["Actual Rows"] == off["Actual Rows"] == 1 and \
+            on["Plans"][0]["Actual Rows"] == off["Plans"][0]["Actual Rows"] == 30, (on, off)
+        got_union = sql(db, serial + "SET lakehouse.nestloop_guard = on; " + union_eq)
+        assert got_union == "30|30" and \
+            got_union == sql(db, serial + "SET lakehouse.nestloop_guard = off; " + union_eq), got_union
+
+        # 4j. The same with an inequality (no hash clause): Materialize wraps the
+        #     append parent, so each member runs once.
+        union_neq = union_eq.replace("ON o.dim_sk = d.score;", "ON o.dim_sk < d.score;")
+        off, on = ab_plan(union_neq)
+        assert min(node_loops(off, "Append")) == 15, ("guard off rescans the flattened UNION ALL", off)
+        assert node_loops(on, "Append") == [1] and node_loops(on, "Foreign Scan", "dim") == [1, 1], (
+            "flattened UNION ALL inequality: each member must run once with the guard", on)
+        assert sql(db, serial + "SET lakehouse.nestloop_guard = on; " + union_neq) == \
+            sql(db, serial + "SET lakehouse.nestloop_guard = off; " + union_neq)
+
+        # 4k. Grouped UNION ALL members (each a subquery of the append parent)
+        #     are likewise executed once.
+        union_grp = union_eq.replace("SELECT score, 1 AS tot FROM dim\n                       UNION ALL",
+                                    "SELECT score, count(*) AS tot FROM dim GROUP BY score\n                       UNION ALL")
+        off, on = ab_plan(union_grp)
+        assert min(node_loops(off, "Append")) == 15, ("guard off rescans the grouped UNION ALL", off)
+        assert node_loops(on, "Append") == [1], ("grouped UNION ALL members must run once with the guard", on)
+        assert min(node_loops(on, "Foreign Scan", "dim")) == 1, on
+        assert sql(db, serial + "SET lakehouse.nestloop_guard = on; " + union_grp) == \
+            sql(db, serial + "SET lakehouse.nestloop_guard = off; " + union_grp)
+
+        # 4l. Volatile functions inside a purely LOCAL flattened UNION ALL keep
+        #     their evaluation count when the other side holds the lakehouse
+        #     table: the guard must decline (nextval runs once per rescan).
+        vol_union_q = """
+            SELECT count(*), sum(d.tot)
+            FROM (SELECT fa.dim_sk FROM fact_a fa
+                  JOIN fact_b fb USING (k1,k2,k3)
+                  JOIN dim x ON fa.dim_sk=x.score
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT i AS score, nextval('nlg_guard_seq') AS tot FROM generate_series(1,5) i
+                       UNION ALL SELECT i AS score, nextval('nlg_guard_seq') AS tot FROM generate_series(1,5) i) d
+              ON o.dim_sk=d.score;
+        """
+        no_merge = "SET enable_mergejoin = off; "
+        outs = {}
+        for mode in ("off", "on"):
+            outs[mode] = sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = %s; "
+                             "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; " % mode
+                             + vol_union_q + "SELECT last_value FROM nlg_guard_seq;")
+        assert outs["off"] == "10|255\n50", outs["off"]
+        assert outs["on"] == outs["off"], ("volatile local append must keep its evaluation count", outs)
+        off, on = ab_plan(vol_union_q, no_merge)
+        assert node_loops(on, "Append") == node_loops(off, "Append") == [5], (on, off)
+
+        # 4m. A volatile function retained on this level: in the join clause
+        #     (plain, and as a correlated SubPlan).
+        vol_on = """
+            SELECT count(*), count(s.score), sum(s.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (SELECT d.score FROM dim d WHERE d.score<5 GROUP BY d.score OFFSET 0) s
+              ON o.dim_sk=s.score AND nextval('nlg_guard_seq')<s.score+3;
+            SELECT last_value FROM nlg_guard_seq;
+        """
+        vol_subplan = vol_on.replace(
+            "nextval('nlg_guard_seq')<s.score+3",
+            "(SELECT nextval('nlg_guard_seq')+s.score-s.score)<s.score+3")
+        for label, q in (("subquery scan filter", vol_on), ("correlated SubPlan", vol_subplan)):
+            outs = {}
+            for mode in ("off", "on"):
+                outs[mode] = sql(db, serial + no_merge + "SET lakehouse.nestloop_guard = %s; "
+                                 "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; " % mode + q)
+            assert outs["off"] == "5|1|1\n22", (label, outs["off"])
+            assert outs["on"] == outs["off"], ("retained volatile filter must keep its evaluation count", label, outs)
+
+        # A volatile function that stays a clause of the join (it references
+        # both sides) leaves the plan unchanged: without the check the guard
+        # would wrap the inner in Materialize.
+        vol_join = """
+            SELECT count(*), count(s.score)
+            FROM (VALUES (1)) o(k)
+            LEFT JOIN (SELECT d.score FROM dim d WHERE d.score<5 GROUP BY d.score OFFSET 0) s
+              ON nextval('nlg_guard_seq')<1000 AND o.k=s.score;
+        """
+        outs, plans = {}, {}
+        for mode in ("off", "on"):
+            pre = serial + no_merge + "SET lakehouse.nestloop_guard = %s; " % mode
+            outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                             + vol_join + "SELECT last_value FROM nlg_guard_seq;")
+            plans[mode] = sql(db, pre + "EXPLAIN (COSTS OFF) " + vol_join)
+        assert outs["off"] == "1|1\n1", outs["off"]
+        assert outs["on"] == outs["off"], ("volatile join clause must keep its evaluation count", outs)
+        assert plans["on"] == plans["off"] and "Materialize" not in plans["on"], (
+            "a volatile join clause must leave the plan unchanged", plans["off"], plans["on"])
+
+        # 4n. The guard changes nothing where it has no business: a local
+        #     append with local inputs, and a bare remote scan below the
+        #     threshold on its estimated rows (a selective 5-row filter).
+        local_append = """
+            SELECT count(*) FROM (SELECT g AS k FROM generate_series(1,50) g OFFSET 0) a
+            JOIN (SELECT g AS k FROM generate_series(1,50) g
+                  UNION ALL SELECT g AS k FROM generate_series(1,50) g) b ON a.k=b.k;
+        """
+        bare_scan = "SELECT count(*) FROM dim d JOIN (VALUES (1),(2)) z(k) ON z.k=d.score WHERE d.score<5"
+        for label, q in (("local append", local_append), ("bare selective scan", bare_scan)):
+            plans = {mode: sql(db, serial + "SET lakehouse.nestloop_guard = %s; " % mode
+                               + "EXPLAIN (COSTS OFF) " + q) for mode in ("off", "on")}
+            assert plans["on"] == plans["off"], ("the guard must leave this plan unchanged", label, plans["off"], plans["on"])
+        assert "Nested Loop" in sql(db, serial + "SET lakehouse.nestloop_guard = on; EXPLAIN (COSTS OFF) " + bare_scan)
+
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
         if not stock:
@@ -403,6 +557,28 @@ def exercise(db, directory):
                            "CREATE TABLE h2 AS SELECT g FROM generate_series(1, 200) g; "
                            "ANALYZE h1; ANALYZE h2;")
                 assert sql(noext, "SELECT count(*) FROM h1 JOIN h2 ON h1.g = h2.g") == "200"
+
+                # A join of many local grouped subqueries must not walk
+                # #expressions at all: no lakehouse input, so no volatility
+                # scan is needed.  The guard reports each scan at DEBUG2.
+                sql(noext, "CREATE TABLE local_h AS SELECT g AS id, g AS v "
+                           "FROM generate_series(1, 1000) g; ANALYZE local_h;")
+                expr = "+".join(f"sum(v+{i})" for i in range(24))
+                inputs = [f"(SELECT id, {expr} AS m FROM local_h GROUP BY id OFFSET 0) t{i}"
+                          for i in range(8)]
+                many = ("SELECT " + "+".join(f"t{i}.m" for i in range(8))
+                        + " FROM " + inputs[0]
+                        + "".join(" JOIN " + q + " USING(id)" for q in inputs[1:]))
+                plans = {}
+                for mode in ("off", "on"):
+                    trace = psql_err(noext, "SET client_min_messages = debug2; "
+                                    "SET lakehouse.nestloop_guard = %s; " % mode
+                                    + "EXPLAIN (COSTS OFF) " + many)
+                    scans = trace.count("nestloop_guard: volatility scan")
+                    assert scans == 0, ("a join without a lakehouse input must not walk expressions", mode, scans, trace[-400:])
+                    plans[mode] = sql(noext, "SET lakehouse.nestloop_guard = %s; " % mode
+                                      + "EXPLAIN (COSTS OFF) " + many)
+                assert plans["on"] == plans["off"], "local join plans must not depend on the guard"
             finally:
                 sql("postgres", f"DROP DATABASE IF EXISTS {noext} WITH (FORCE)")
 
