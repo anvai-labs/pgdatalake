@@ -165,7 +165,40 @@ pg_lakehouse_server_origin_stats_reset(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/* Independent of the original cache_stats and origin_stats row types. */
+static void
+append_delivery(StringInfo json, const DeliveryCounters *stats,
+				const DeliveryCounters *base)
+{
+	appendStringInfoString(json, "{\"version\": 1");
+#define APPEND_DELIVERY(field) \
+	appendStringInfo(json, ", \"" #field "\": " UINT64_FORMAT, stats->field - base->field);
+	LAKEHOUSE_DELIVERY_FIELDS(APPEND_DELIVERY);
+#undef APPEND_DELIVERY
+	appendStringInfoChar(json, '}');
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_cache_delivery_stats);
+
+Datum
+pg_lakehouse_cache_delivery_stats(PG_FUNCTION_ARGS)
+{
+	DeliveryCounters stats;
+	const DeliveryCounters zero = {0};
+	StringInfoData json;
+
+	if (PG_GETARG_BOOL(0))
+		lakehouse_server_delivery_snapshot(&stats);
+	else
+		pg_datalake_core_delivery_lifetime(&stats);
+	initStringInfo(&json);
+	append_delivery(&json, &stats, &zero);
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
+}
+
 #ifndef LAKEHOUSE_STOCK_FDW
+static DeliveryCounters request_delivery_base;
+
 PG_FUNCTION_INFO_V1(pg_lakehouse_read_profile);
 
 Datum
@@ -225,6 +258,7 @@ Datum
 pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 {
 	PgDatalakeRequestStats stats;
+	DeliveryCounters delivery;
 	StringInfoData json;
 
 	pg_datalake_core_request_stats(&stats);
@@ -244,8 +278,12 @@ pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 					 stats.validated_reuses);
 	appendStringInfo(&json, ", \"invalidated_discards\": " UINT64_FORMAT,
 					 stats.invalidated_discards);
-	appendStringInfo(&json, ", \"auth_failures\": " UINT64_FORMAT "}",
+	appendStringInfo(&json, ", \"auth_failures\": " UINT64_FORMAT,
 					 stats.auth_failures);
+	pg_datalake_core_delivery_lifetime(&delivery);
+	appendStringInfoString(&json, ", \"delivery_v1\": ");
+	append_delivery(&json, &delivery, &request_delivery_base);
+	appendStringInfoChar(&json, '}');
 
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
 										CStringGetDatum(json.data)));
@@ -257,6 +295,7 @@ Datum
 pg_lakehouse_request_stats_reset(PG_FUNCTION_ARGS)
 {
 	pg_datalake_core_request_stats_reset();
+	pg_datalake_core_delivery_lifetime(&request_delivery_base);
 	PG_RETURN_VOID();
 }
 #endif

@@ -400,6 +400,42 @@ pub struct OriginCounters {
     pub range_bytes: u64,
     pub stream_gets: u64,
     pub stream_bytes: u64,
+    /// Local range deliveries do not incur provider request cost.
+    pub delivery: DeliveryCounters,
+}
+
+/// Observations at the requesting reader, never at the cache owner.
+/// Count each complete range once, even on a disk-to-memory promotion.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryCounters {
+    pub handle_hits: u64,
+    pub handle_bytes: u64,
+    pub memory_hits: u64,
+    pub memory_bytes: u64,
+    pub disk_hits: u64,
+    pub disk_bytes: u64,
+    pub validation_probes: u64,
+    pub validated_objects: u64,
+}
+
+impl DeliveryCounters {
+    fn since(self, base: Self) -> Self {
+        Self {
+            handle_hits: self.handle_hits - base.handle_hits,
+            handle_bytes: self.handle_bytes - base.handle_bytes,
+            memory_hits: self.memory_hits - base.memory_hits,
+            memory_bytes: self.memory_bytes - base.memory_bytes,
+            disk_hits: self.disk_hits - base.disk_hits,
+            disk_bytes: self.disk_bytes - base.disk_bytes,
+            validation_probes: self.validation_probes - base.validation_probes,
+            validated_objects: self.validated_objects - base.validated_objects,
+        }
+    }
+}
+
+pub(crate) fn delivery_record(f: impl Fn(&mut DeliveryCounters)) {
+    origin_record(|counters| f(&mut counters.delivery));
 }
 
 // Resetting the SQL diagnostic moves its baseline. Concurrent instrumentation
@@ -440,6 +476,7 @@ pub fn origin_snapshot() -> OriginCounters {
         whole_bytes: total.whole_bytes - base.whole_bytes,
         range_bytes: total.range_bytes - base.range_bytes,
         stream_bytes: total.stream_bytes - base.stream_bytes,
+        delivery: total.delivery.since(base.delivery),
     }
 }
 

@@ -472,3 +472,42 @@ fn identical_block_coordinates_do_not_alias_across_hierarchies() {
         }
     }
 }
+
+#[test]
+fn delivery_counts_only_served_ranges_and_separates_validation() {
+    use crate::storage::{begin_origin_capture, end_origin_capture};
+    let origin = source();
+    begin_origin_capture();
+    let payload = open(&origin, "a", 42).get_range(KEY, 0, 16).unwrap();
+    let cold = end_origin_capture();
+    assert_eq!(cold.range_bytes, 16);
+    assert_eq!(cold.delivery, crate::storage::DeliveryCounters::default());
+
+    begin_origin_capture();
+    let warm = open(&origin, "a", 42);
+    assert_eq!(warm.get_range(KEY, 4, 8).unwrap(), payload[4..12]);
+    assert_eq!(warm.get_range(KEY, 0, 16).unwrap(), payload);
+    warm.get_range(KEY, 20, 3).unwrap();
+    let sample = end_origin_capture();
+    assert_eq!((sample.range_gets, sample.range_bytes), (2, 4));
+    assert_eq!(sample.delivery.validation_probes, 1);
+    assert_eq!(sample.delivery.validated_objects, 1);
+    assert_eq!(sample.delivery.memory_hits, 2);
+    assert_eq!(sample.delivery.memory_bytes, 24);
+    assert_eq!(sample.delivery.disk_hits, 0);
+}
+
+#[test]
+fn disk_promotion_attributes_only_the_first_read_to_disk() {
+    if !spill::can_write(&tempfile::tempfile().unwrap(), 1800) {
+        return;
+    }
+    let cache = ReaderCache::new(4096, 16384);
+    let tag = Arc::from("\"12345678901234567890123456789012\"");
+    for i in 0..2 {
+        cache.publish([i; 32], 8192, &tag, 12, &[i; 1800]);
+    }
+    let read = || cache.lookup_tier(&[0; 32], 8192, &tag, 14, 5).unwrap();
+    assert_eq!(read(), (Tier::Disk, vec![0; 5]));
+    assert_eq!(read(), (Tier::Memory, vec![0; 5]));
+}

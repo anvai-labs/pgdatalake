@@ -875,6 +875,28 @@ byte ledger. Target a warm median within 10% of the comparable unbound arm.
 Meeting that time target alone cannot demonstrate a cache hit. Retain the
 current default until denial, replacement and provider evidence pass.
 
+### Range delivery accounting (2026-12-13)
+
+W5 first instruments the common reader. Charge one hit and the returned
+range length at the requester when a handle block or a complete retained
+range satisfies a read. Handle counts exclude whole-object metadata.
+Memory and disk cover private and instance reuse. The serving owner tags
+the original tier before promotion. A promoted range counts once as disk,
+and a subsequent resident read counts as memory. Truncated or unrecognized
+tier replies miss. Older owners can decline the tagged operation and the
+reader falls back to the authorized origin. No cache keys or grants change.
+
+These are range deliveries, including read-ahead and overlapping requests.
+They cannot measure unique object coverage or downstream tuple consumption.
+Publication, copying and promotion add no delivery. `validation_probes` counts
+logical retained-data checks attempted and `validated_objects` counts their
+successes, including separate opens of the same object. The origin ledger
+still includes completed probe traffic. Wire retries and denials need a
+provider trace. Read the [SQL counters](02-sql-surface.md#parquet-range-delivery-2026-12-13)
+in a quiescent window. A [local fixture](modules/fixtures/cache-delivery-v1.json)
+checks workers and independent connections. The per-object q35 qualification
+above remains a separate gate before W1. No change to bound read eligibility.
+
 ## 7. Original exclusions, superseded for private spill on 2026-12-13
 
 Data-byte reuse across statements (spec 21 Slice D; the store and validator in

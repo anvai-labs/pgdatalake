@@ -1,6 +1,6 @@
 //! Local transport for a single PostgreSQL-owned cache. One bounded request
 //! per connection. The private socket name is supplied by the server only.
-use super::{Id, ReaderCache};
+use super::{Id, ReaderCache, Tier};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -49,6 +49,9 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 enum Operation {
     Candidate,
     Lookup,
+    // Old owners reject this operation as a miss. Never infer a tier
+    // from a payload returned by the untagged protocol.
+    LookupTier,
     Publish,
 }
 
@@ -98,10 +101,10 @@ impl Client {
         tag: &str,
         start: u64,
         size: u64,
-    ) -> Option<Vec<u8>> {
-        let bytes = self.exchange(
+    ) -> Option<(Tier, Vec<u8>)> {
+        let mut bytes = self.exchange(
             &Request {
-                op: Operation::Lookup,
+                op: Operation::LookupTier,
                 id,
                 length,
                 tag: tag.to_owned(),
@@ -110,7 +113,12 @@ impl Client {
             },
             &[],
         )?;
-        (bytes.len() as u64 == size).then_some(bytes)
+        let tier = match bytes.pop()? {
+            1 => Tier::Memory,
+            2 => Tier::Disk,
+            _ => return None,
+        };
+        (bytes.len() as u64 == size).then_some((tier, bytes))
     }
 
     pub(super) fn publish(&self, id: Id, length: u64, tag: &str, start: u64, data: &[u8]) {
@@ -187,6 +195,7 @@ pub(crate) mod local {
             Operation::Candidate => 48,
             Operation::Publish => 0,
             Operation::Lookup => request.size,
+            Operation::LookupTier => request.size + 1,
         };
         if u64::from(size) > limit {
             return Err(io::ErrorKind::InvalidData.into());
@@ -226,6 +235,17 @@ pub(crate) mod local {
                 .candidate(&id)
                 .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
             Operation::Lookup => cache.lookup(&id, length, &tag, start, size),
+            Operation::LookupTier => {
+                if let Some((tier, data)) = cache.lookup_tier(&id, length, &tag, start, size) {
+                    stream.write_all(&((data.len() as u32) + 1).to_be_bytes())?;
+                    stream.write_all(&data)?;
+                    return stream.write_all(&[match tier {
+                        super::Tier::Memory => 1,
+                        super::Tier::Disk => 2,
+                    }]);
+                }
+                None
+            }
             Operation::Publish => {
                 let mut bytes = vec![0; size as usize];
                 stream.read_exact(&mut bytes)?;

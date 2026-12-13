@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Cache accounting
+
+2026-12-13 UTC · [Range delivery v1](modules/fixtures/cache-delivery-v1.json)
+records local fork and stock FDW worker, connection and bypass checks
+against a loopback provider. The fork also checks managed reads following
+FDW fills. [W5](23-reader-reuse.md#range-delivery-accounting-2026-12-13)
+still needs the per-object q35 profile before scoped reuse qualification.
+
 ## SF10 performance qualification
 
 2026-12-13 UTC · The [report](modules/08c-tpcds-hotspots.md#rebaseline-reports--2026-12-13)

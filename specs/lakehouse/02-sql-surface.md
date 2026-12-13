@@ -251,6 +251,25 @@ tables. `FOR …` clause was sketched as ~15 lines of grammar plus a
 `ParseNamespaceItem` field. The TableAM (managed tables) path will consume
 the same RTE field once M2 lands; external-table semantics above are final.
 
+## Parquet range delivery (2026-12-13)
+
+Extension 1.46 and stock 1.4-fdw add the operator diagnostic
+`lakehouse.cache_delivery_stats(server_wide boolean DEFAULT false) RETURNS jsonb`.
+Grant EXECUTE explicitly. The default returns the current backend's lifetime
+totals. True reads the shared totals since statistics segment initialization,
+including workers that have flushed at scan boundaries. Subtract snapshots
+on an isolated server after the workers finish. Concurrent activity and late
+flushes can enter that window. Restart after a binary upgrade to avoid mixing
+backends on different shared statistics versions, then update the extension.
+
+The object has `version = 1`, `handle_hits`, `handle_bytes`, `memory_hits`,
+`memory_bytes`, `disk_hits`, `disk_bytes`, `validation_probes` and
+`validated_objects`. Counters are monotonic within their lifetime. The fork
+also exposes backend deltas under `lakehouse.request_stats()->'delivery_v1'`.
+Only that view follows `request_stats_reset()`. The existing `cache_stats()`
+and `origin_stats()` composites retain their columns and reset semantics.
+See [delivery accounting](23-reader-reuse.md#range-delivery-accounting-2026-12-13).
+
 ## Reader execution telemetry
 
 Extension 1.28 captures foreign and managed reader executions into the

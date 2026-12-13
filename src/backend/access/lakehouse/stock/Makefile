@@ -3,7 +3,7 @@
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
 DATA = lakehouse--1.0-fdw.sql
-DATA_built = lakehouse--1.0-fdw--1.1-fdw.sql lakehouse--1.1-fdw--1.2-fdw.sql lakehouse--1.2-fdw--1.3-fdw.sql
+DATA_built = lakehouse--1.0-fdw--1.1-fdw.sql lakehouse--1.1-fdw--1.2-fdw.sql lakehouse--1.2-fdw--1.3-fdw.sql lakehouse--1.3-fdw--1.4-fdw.sql
 # The fork's Meson target consumes the same source manifest.
 shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
@@ -33,6 +33,9 @@ lakehouse--1.1-fdw--1.2-fdw.sql: $(lake_dir)/lakehouse--1.43--1.44.sql
 	cp $< $@
 
 lakehouse--1.2-fdw--1.3-fdw.sql: $(lake_dir)/lakehouse--1.44--1.45.sql
+	cp $< $@
+
+lakehouse--1.3-fdw--1.4-fdw.sql: $(lake_dir)/lakehouse--1.45--1.46.sql
 	cp $< $@
 
 vpath %.c $(lake_dir)

@@ -3377,6 +3377,19 @@ impl From<crate::storage::OriginCounters> for PgDatalakeOriginStats {
     }
 }
 
+/// Range deliveries since process start, independent of SQL resets.
+///
+/// # Safety
+/// `out` must be NULL or a valid writable output.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_core_delivery_lifetime(
+    out: *mut crate::storage::DeliveryCounters,
+) {
+    if let Some(out) = out.as_mut() {
+        *out = crate::storage::origin_lifetime().delivery;
+    }
+}
+
 /// Backend-wide logical origin operations since process start, unaffected by diagnostic resets.
 ///
 /// # Safety

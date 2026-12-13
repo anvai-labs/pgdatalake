@@ -1,6 +1,6 @@
 //! Host-neutral ownership and policy. Neither a session nor a cache entry
 //! carries authority to serve bytes to the next open.
-use super::{cold, locked, Id, Index, Pool};
+use super::{cold, locked, Id, Index, Pool, Tier};
 use std::sync::Arc;
 
 /// One budget per host. Clone this handle into independent reader threads.
@@ -39,6 +39,7 @@ impl ReaderCache {
         result
     }
 
+    // Compatibility for the original owner protocol, which returns only the payload.
     pub(super) fn lookup(
         &self,
         id: &Id,
@@ -47,6 +48,18 @@ impl ReaderCache {
         start: u64,
         size: u64,
     ) -> Option<Vec<u8>> {
+        self.lookup_tier(id, len, tag, start, size)
+            .map(|(_, bytes)| bytes)
+    }
+
+    pub(super) fn lookup_tier(
+        &self,
+        id: &Id,
+        len: u64,
+        tag: &str,
+        start: u64,
+        size: u64,
+    ) -> Option<(Tier, Vec<u8>)> {
         if size == 0 || start.checked_add(size)? > len {
             return None;
         }
@@ -56,7 +69,7 @@ impl ReaderCache {
                 return None;
             }
             if let Some(hit) = index.lookup(id, tag, start, size) {
-                return Some(hit);
+                return Some((Tier::Memory, hit));
             }
         }
         let disk = index.disk.clone();
@@ -72,7 +85,7 @@ impl ReaderCache {
         // Release the disk lock before promotion. A partial or corrupt read
         // never enters the resident tier. Existing cold coverage stays valid.
         self.publish(*id, len, &Arc::from(tag), start, &data);
-        Some(data)
+        Some((Tier::Disk, data))
     }
 
     pub(super) fn publish(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {

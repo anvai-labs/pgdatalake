@@ -19,6 +19,11 @@ import parallel_window_probe as fixture
 QUERY = "SELECT count(*) AS n, sum(score), count(DISTINCT label) AS labels FROM "
 
 
+def delivery(cur, server):
+    cur.execute("SELECT lakehouse.cache_delivery_stats(%s)", (server,))
+    return cur.fetchone()[0]
+
+
 def configure(cur, shared):
     cur.execute("SELECT lakehouse.version()")
     cur.execute("SET lakehouse.stats_source=recorded; SET max_parallel_workers_per_gather=0")
@@ -100,6 +105,7 @@ def identity_control(cur, traffic, size, files, denied, objects, route, precondi
     def read(table, warm):
         cur.execute("SHOW lakehouse.instance_cache")
         policy = cur.fetchone()[0]
+        before = delivery(cur, False)
         traffic.clear()
         cur.execute(QUERY + table)
         assert tuple(map(int, cur.fetchone())) == (size, size * (size - 1) // 2, 3)
@@ -117,6 +123,11 @@ def identity_control(cur, traffic, size, files, denied, objects, route, precondi
             flush=True,
         )
         assert data == [1] * files if warm else data and min(data) > 1, (table, warm, data)
+        after = delivery(cur, False)
+        served = sum(after[k] - before[k] for k in ("memory_bytes", "disk_bytes"))
+        assert (served > 0) == warm, (table, before, after)
+        for field in ("validated_objects", "validation_probes"):
+            assert after[field] - before[field] == (files if warm else 0), (table, before, after)
         assert len({p for p, part, _ in traffic if part and p.endswith(".parquet")}) == files
 
     before = owners()
@@ -201,21 +212,37 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
         cur.execute(f"""CREATE TABLE managed (score bigint,label text) USING lakehouse WITH (write_mode='cow');
                         SELECT lakehouse.attach_table('managed','{db}.events','catalog')""")
 
-    def record(step, warm):
+    # Compare like projections and scan geometry. A post-race read has
+    # no single isolated reference transfer.
+    cold_bytes = {}
+
+    def record(step, warm, parallel, delta, server=None):
         data = [(path,n) for path, part, n in traffic if part and path.endswith(".parquet")]
         probes = sum(n == 1 for _, n in data)
         total = sum(n for _, n in data)
-        print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total)), flush=True)
+        print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total, delivery=delta)), flush=True)
         assert len(set(p for p, _ in data)) == files
-        if warm and "--pressure-no-disk" in sys.argv:
-            assert total > files
-        elif warm:
-            assert len(data) == probes == total == files
+        served = delta["memory_bytes"] + delta["disk_bytes"]
+        # Even a cold scan can serve overlapping requests from earlier
+        # reads in that same scan. Count logical delivery on both sides.
+        demand = total - probes + served + delta["handle_bytes"]
+        assert delta["validation_probes"] == delta["validated_objects"] == probes, (step, delta)
+        if server is not None:
+            assert (server["range_gets"], server["range_bytes"]) == (len(data), total), server
+        if warm:
+            if "--pressure-no-disk" in sys.argv:
+                assert total > files and delta["disk_bytes"] == 0
+            else:
+                assert len(data) == probes == total == files and served > 0
+            if parallel in cold_bytes:
+                assert demand == cold_bytes[parallel], (step, delta, total)
         else:
             assert probes == 0 and total > files
-        return data[0][0]
+            cold_bytes[parallel] = demand
+        return data[0][0], delta
 
     def run(cursor, step, table="events", warm=True, parallel=False):
+        before = delivery(cursor, True)
         traffic.clear()
         if parallel:
             cursor.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
@@ -228,7 +255,9 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
         assert tuple(map(int,cursor.fetchone())) == expected
         if parallel:
             cursor.execute("DROP TABLE answer")
-        return record(step, warm)
+        after = delivery(cursor, True)
+        delta = {k: after[k] - before[k] for k in after if k != "version"}
+        return record(step, warm, parallel, delta)
 
     if "--no-owner" in sys.argv:
         cur.execute("SET max_parallel_workers_per_gather=0")
@@ -252,17 +281,40 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             list(group.map(fill,range(4)))
         data=[n for p,part,n in traffic if part and p.endswith(".parquet")]
         print(json.dumps(dict(step="cold_race", clients=4, requests=len(data),data_bytes=sum(data))))
-        path = run(cur, "workers_after_race", parallel=True)
+        path, _ = run(cur, "workers_after_race", parallel=True)
     else:
-        path = run(cur, "workers_fill", warm=False, parallel=True)
+        path, _ = run(cur, "workers_fill", warm=False, parallel=True)
     run(cur, "new_workers", parallel=True)
     with closing(psycopg2.connect(dbname=db)) as other:
         other.autocommit = True
         with other.cursor() as second:
             configure(second, True)
-            run(second, "second_connection")
             if "--managed" in sys.argv:
+                second.execute("SELECT lakehouse.request_stats_reset()")
+            _, serial = run(second, "second_connection")
+            if "--managed" in sys.argv:
+                second.execute("SELECT lakehouse.request_stats()->'delivery_v1'")
+                stats = second.fetchone()[0]
+                assert stats == dict(serial, version=1), (stats, serial)
+                before_reset = delivery(second, False)
+                second.execute("SELECT lakehouse.request_stats_reset()")
+                second.execute("SELECT lakehouse.request_stats()->'delivery_v1'")
+                assert all(v == 0 for k, v in second.fetchone()[0].items() if k != "version")
+                assert delivery(second, False) == before_reset
                 run(second, "managed_from_fdw", "managed")
+                # Exercise the real sweep adapter, including a fresh connection.
+                from tpcds_sweep import Arm
+                arm = Arm("probe|lakehouse.stats_source=recorded|max_parallel_workers_per_gather=0")
+                try:
+                    arm.open(f"dbname={db}")
+                    arm.reset()
+                    traffic.clear()
+                    arm.cur.execute(QUERY + "events")
+                    assert tuple(map(int, arm.cur.fetchone())) == expected
+                    _, server, _, delta = arm.ledgers()
+                    record("sweep", True, False, delta, server)
+                finally:
+                    arm.close()
             denied.add(path)
             try:
                 second.execute(QUERY + "events")

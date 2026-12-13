@@ -70,6 +70,12 @@ extern void lakehouse_origin_stats_prepare(void);
 extern void lakehouse_origin_stats_flush(void);
 extern void lakehouse_server_origin_stats_snapshot(PgDatalakeOriginStats *out);
 extern void lakehouse_server_origin_stats_reset(void);
+extern void lakehouse_server_delivery_snapshot(DeliveryCounters *out);
+
+/* Keep the DSM delta, SQL output and request-reset baseline in agreement. */
+#define LAKEHOUSE_DELIVERY_FIELDS(F) \
+	F(handle_hits) F(handle_bytes) F(memory_hits) F(memory_bytes) \
+	F(disk_hits) F(disk_bytes) F(validation_probes) F(validated_objects)
 extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 task,
 												const char *projection, LakehouseFileOpen *cursor,
 												char *errbuf, size_t errlen);
