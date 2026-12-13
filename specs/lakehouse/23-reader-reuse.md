@@ -1039,3 +1039,50 @@ it. On the two-scan statement they remove 287 of 462, 62%: the 112 HEADs
 by the manifest-length open, and the second scan's walk of seven requests,
 112 footer ranges and 56 data ranges by the scope. The time saved is the
 emulated latency of the requests removed and is not a provider claim.
+
+## Cache lifetime, denial and reclamation checks
+
+The remote handle is the reuse boundary for the current in-memory
+`BlockCache`. The invariant in [spec 21 §2](21-cache-performance-plan.md)
+applies to every new handle, including one opening an object another
+handle holds. Independently opened remote handles do not share these
+`BlockCache` entries, even when their credentials match.
+Neither a cached plan nor an object name conveys storage access.
+
+The core tests pin two properties.
+
+- `reopened_remote_cache_requires_storage_authorization` uses a loopback
+  HTTP provider. A new handle receives 403 for the whole object and for a
+  range. It owns zero bytes. The original handle's clone still hits both
+  entries without another GET. Its last drop releases both. This test
+  exercises distinct handles. It makes no claim about revocation during
+  an existing handle's lifetime.
+- `released_scope_reuses_its_full_budget_without_evicting_a_live_neighbor`
+  fills an eight-byte cache with two scopes using the same object key.
+  The surviving scope is oldest. Closing the last clone of the other
+  scope releases exactly four bytes. A new scope can use all four and
+  the older neighbor still hits. A copied result outlives the entry and
+  is outside the cache's resident payload counter.
+
+### Design constraints for a future file tier
+
+These are proposed qualification criteria. They change no current setting.
+
+1. Keep one admission and accounting path for FDW, managed tables and
+   embedded callers. A serving process partitions an operator budget
+   among independent cache owners. Per-request hints can only reduce it.
+2. Invalidate lookup visibility first. Discard a stale pending fill. An
+   entry held by a reader remains charged until its last pin is released.
+   Debit disk occupancy only after confirmed removal. A failed unlink
+   cannot create a free slot or block unrelated memory admissions.
+3. Check available bytes and inodes on the actual cache filesystem before
+   staging a fill. Count outstanding writes against both quota and
+   headroom. Under pressure skip file admission and keep valid hits.
+   Recovery must permit reuse of the same capacity. Restart cold until
+   owner, grant, generation and orphan accounting have been verified.
+4. Keep access decisions separate from eviction scores. A denied request
+   must never warm data. Any future sharing of immutable ranges requires
+   an explicit trust domain, independent provider decisions under I1,
+   tenant-specific visibility checks and a new qualification gate. Changing
+   a manifest, schema, delete set or row policy invalidates derived
+   results even when source bytes are unchanged.

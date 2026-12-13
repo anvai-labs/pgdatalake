@@ -677,12 +677,60 @@ mod tests {
         responder.join().unwrap();
         assert_eq!(cache.counters(), (2, 4));
         assert_eq!(cache.fetched_bytes(), 7);
+        // A denied handle cannot admit bytes or displace either immutable
+        // entry. An authorized clone can still hit without another GET.
+        assert_eq!(cache.scoped_entries(&reopened.scope_id), (0, 0));
+        assert_eq!(cache.scoped_entries(&authorized.scope_id), (2, 7));
+        assert_eq!(cache.get_bytes(&same_handle, "", key).unwrap(), b"rows");
+        assert_eq!(
+            cache.get_range(&same_handle, "", key, 0, 3).unwrap(),
+            b"row"
+        );
+        drop(reopened);
         drop(authorized);
         assert_eq!((cache.stats().3, cache.stats().4), (2, 7));
         drop(same_handle);
         assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
-        assert_eq!(cache.counters(), (2, 4));
+        assert_eq!(cache.counters(), (4, 4));
         assert_eq!(cache.fetched_bytes(), 7);
+    }
+
+    /// Fill both halves of the cache with the same key in different
+    /// scopes. The oldest entry is the survivor. A leak in release
+    /// accounting would evict it when the replacement fills the gap.
+    #[test]
+    fn released_scope_reuses_its_full_budget_without_evicting_a_live_neighbor() {
+        let (dir, _) = fixture();
+        let remote = |name| {
+            StorageIo::test_remote_handle(
+                Box::new(
+                    object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+                ),
+                name,
+            )
+        };
+        let cache = BlockCache::new(8);
+        let live = remote("remote:live");
+        let old = remote("remote:old");
+        let last_reader = old.clone();
+        let key = "manifest";
+        cache.keep_bytes(&live, key, b"live", true);
+        cache.keep_bytes(&old, key, b"past", true);
+        let copied = cache.held_bytes(&old, key).unwrap();
+        drop(old);
+        assert_eq!((cache.stats().3, cache.stats().4), (2, 8));
+        drop(last_reader);
+        assert_eq!((cache.stats().3, cache.stats().4), (1, 4));
+        assert_eq!(copied, b"past");
+        let replacement = remote("remote:replacement");
+        assert!(cache.held_bytes(&replacement, key).is_none());
+        cache.keep_bytes(&replacement, key, b"next", true);
+        assert_eq!(cache.held_bytes(&live, key).unwrap(), b"live");
+        assert_eq!(cache.held_bytes(&replacement, key).unwrap(), b"next");
+        assert_eq!((cache.stats().3, cache.stats().4), (2, 8));
+        drop(replacement);
+        drop(live);
+        assert_eq!((cache.stats().3, cache.stats().4), (0, 0));
     }
 
     #[test]
