@@ -69,7 +69,8 @@ merges and linear history on `lakehouse-dev`. A target-branch rule cannot
 reserve merge commits for sync sources alone. The independent review in
 §5 applies even with zero required GitHub approvals.
 
-**CI validity.** Require `sentinel` and all three `datalake-ci` jobs on
+**CI validity.** First run `export GH_REPO=anvai-labs/pgdatalake` in
+the verification shell so all `gh` commands here target the fork. Require `sentinel` and all three `datalake-ci` jobs on
 the current PR head for both branches (doc 10 §1a). Verify the PR run,
 including the actual build for syncs, with `gh run list --workflow datalake-ci`. Upstream's
 `CI for PostgreSQL` and push smoke tests cannot certify the integration.

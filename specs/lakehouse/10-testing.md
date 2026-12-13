@@ -71,10 +71,16 @@ when necessary. The scheduled drift report never advances the baseline.
 - Sanitizer nightlies exist because the M3-R1 incident (silent tombstone
   corruption) was caught by live verification, not by tooling — the class of
   defect that must never rely on luck again.
-- Under RULES §1a, verify the PR run with `gh run list --workflow datalake-ci`
-  and confirm the separate `docs-sentinel` job named `sentinel` on the same
-  head with `gh pr checks --required`. Upstream "CI for PostgreSQL" runs
-  are no-ops here.
+- Under RULES §1a, select the fork explicitly. With both remotes present,
+  the CLI can select upstream PostgreSQL. From the checked-out PR branch,
+  check the PR run and the separate required `sentinel` on the same head.
+  Upstream "CI for PostgreSQL" runs are no-ops here.
+
+  ```sh
+  export GH_REPO=anvai-labs/pgdatalake
+  gh run list --workflow datalake-ci --event pull_request --commit "$(git rev-parse HEAD)"
+  gh pr checks --required
+  ```
 
 ## 2. Conformance suite (the acceptance bar)
 
