@@ -778,3 +778,50 @@ separate proof can preserve locator validation through pruning. Test a
 published delete vector, a local tombstone and a missing or ambiguous
 target before expanding eligibility. See the
 [managed cut controls](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10).
+
+### Operator and data type admission
+
+The host translates a bound scan restriction. The reader binds typed
+conditions, once per scan, to the selected schema. Each physical evidence
+source then answers whether a match is still possible. Use exhaustive Rust
+enum matches for the admitted operations. The PostgreSQL JSON boundary
+validates the literal shape before entering that domain. Coverage never
+substitutes for a host recheck.
+
+| Host expression | Permitted evidence and fallback |
+| --- | --- |
+| Signed int32/int64 equality and ordered comparisons | Exact integer bounds. Reverse the comparison when a trusted literal is on the left. Never convert through floating point. |
+| Positive BETWEEN | Two inclusive comparisons on the same field. PostgreSQL already lowers this form. Reject casts and unbound endpoints. |
+| Positive IN and integer = ANY | At most 64 non-null literals per list. Sort and deduplicate once. Search for the first candidate at or above the lower bound and compare it to the upper bound. A sparse hole can disqualify a group. Do not expand a cross product of independent sets. |
+| AND | All admitted constraints must remain possible. The reader permits up to 64 terms. A host can submit a separately proven necessary conjunct. |
+| OR, NOT, not-equal, NOT IN, NOT BETWEEN | Keep local. Future union or complement rules require complete branch coverage, SQL null behavior and three-valued truth tests. |
+| IS NULL, IS NOT NULL, IS DISTINCT FROM | Keep local until exact counts, missing columns, defaults, nested definition levels and delete coverage are proven. |
+| Boolean, date, time, timestamp, timestamp with zone, nanoseconds, decimal | Keep outside the new integer path. Separate codecs must prove epoch, units, timezone semantics, scale and precision without rounding. |
+| Float32 and float64 | Keep local until NaN, infinity, signed zero and host comparison semantics agree. |
+| String, binary, fixed, UUID, SQL enum, LIKE and prefix | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |
+| Struct, list, map, variant, unknown, user functions and subqueries | Keep local. No flattened ordinal, SQL function or unbound input can supply a proof. |
+
+### Optional acceleration contract
+
+The manifest and Parquet footer remain the inventory. Auxiliary sections
+are independently optional. Missing statistics, missing Bloom filters and
+missing page indexes are normal inputs. Parse only supported versions at
+validated offsets with bounded lengths. Unknown or unusable optional
+evidence means keep the candidate. An authorization failure, changed
+identity, cancellation, failed storage read or required integrity failure
+is terminal. Do not retry those failures as weaker reads.
+
+Use file and row-group bounds first. A [Parquet Bloom filter](https://parquet.apache.org/docs/file-format/bloomfilter/)
+can exclude equality or positive membership only when every possible key
+is definitely absent under the verified physical encoding. A positive
+probe retains the candidate. Cost the additional reads against projected
+data reads. Never issue one speculative GET per group. A
+[page index](https://parquet.apache.org/docs/file-format/pageindex/)
+requires consistent column and offset indexes, compatible ordering and
+a validated row mapping across projected columns and deletes. Without that
+proof read whole surviving groups. Dictionary-only exclusion needs proof
+that all pages use that dictionary. An auxiliary feature may be disabled
+independently without changing results.
+
+The [predicate design and evidence matrix](02g-predicate-evidence.md)
+defines admission, data structures, extension points and verification.

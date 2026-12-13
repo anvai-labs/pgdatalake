@@ -4,8 +4,7 @@ use crate::published_reader::{IntegerComparison as Op, IntegerPredicate};
 fn bound(comparison: Op, value: i64) -> IntegerPredicate {
     IntegerPredicate {
         field_id: 17,
-        comparison,
-        value,
+        test: crate::published_reader::IntegerCondition::Compare(comparison, value),
     }
 }
 
@@ -241,19 +240,43 @@ fn integer_filter_binding_declines_unsafe_coverage() {
         ]}))
         .unwrap();
     let term = bound(Op::Eq, i64::from(i32::MAX));
-    assert!(bind(&schema, &[term]).is_some());
+    assert!(bind(&schema, std::slice::from_ref(&term)).is_some());
     assert!(bind(&schema, &[bound(Op::Gt, i64::from(i32::MAX) + 1)]).is_none());
     assert!(bind(
         &schema,
         &[IntegerPredicate {
             field_id: 11,
-            ..term
+            ..term.clone()
         }]
     )
     .is_none());
-    assert!(bind(&schema, &[term; 65]).is_none());
+    assert!(bind(&schema, &vec![term.clone(); 65]).is_none());
     schema.fields[1].name = "amount".into();
-    assert!(bind(&schema, &[term]).is_none());
+    assert!(bind(&schema, std::slice::from_ref(&term)).is_none());
     schema.fields[1].id = 17;
-    assert!(bind(&schema, &[term]).is_none());
+    assert!(bind(&schema, std::slice::from_ref(&term)).is_none());
+}
+
+#[test]
+fn sparse_integer_membership_is_not_a_min_max_envelope() {
+    use crate::published_reader::{IntegerCondition, IntegerSet};
+    let term = |test| IntegerPredicate { field_id: 17, test };
+    let list = |values| term(IntegerCondition::In(IntegerSet::try_from(values).unwrap()));
+    assert!(IntegerSet::try_from(Vec::new()).is_err());
+    assert!(IntegerSet::try_from(vec![1; 65]).is_err());
+    for metrics in [false, true] {
+        let (empty, first, later, _, _) = scan(&[list(vec![23, 19, 13, 9, 13])], metrics);
+        assert_eq!(empty, Vec::<i64>::new());
+        assert_eq!((first.total == 0, later.total == 0), (metrics, metrics));
+        let (matches, ..) = scan(&[list(vec![11, 9, 23, 11])], metrics);
+        assert_eq!(matches, vec![11, 12]);
+        assert_eq!(
+            scan(&[term(IntegerCondition::Between(12, 20))], metrics).0,
+            vec![11, 12, 20, 21, 22]
+        );
+        assert_eq!(
+            scan(&[term(IntegerCondition::Between(13, 19))], metrics).0,
+            Vec::<i64>::new()
+        );
+    }
 }

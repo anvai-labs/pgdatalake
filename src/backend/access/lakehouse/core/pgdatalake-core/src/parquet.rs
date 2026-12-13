@@ -28,6 +28,7 @@ use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
 mod group_ranges;
+mod membership;
 mod row_positions;
 pub(crate) use group_ranges::{GroupReadPolicy, GROUP_PREFETCH_OFF};
 
@@ -1861,7 +1862,7 @@ impl RowFilterSet {
         use crate::scan::ScanPredicate as P;
 
         match pred {
-            P::PruningOnly(_) => {}
+            P::PruningOnly(_) | P::IntegerIn { .. } => {}
             P::And(v) => {
                 for sub in v {
                     self.compile_into(sub, projection);
@@ -1979,28 +1980,18 @@ fn rg_json_val(v: &serde_json::Value) -> Option<RgVal> {
     })
 }
 
-/// Leaf conjunct vs one row group's statistics (three-valued).
-fn rg_leaf_truth(
+fn rg_bounds(
     field: &str,
-    op: &str,
-    value: &serde_json::Value,
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
-) -> RgTruth {
+) -> Option<(RgVal, RgVal)> {
     use parquet::file::statistics::Statistics;
     // An empty name marks an unavailable field in the pruning map.
-    let Some(idx) = names.iter().position(|n| !n.is_empty() && *n == field) else {
-        return RgTruth::Unknown;
-    };
+    let idx = names.iter().position(|n| !n.is_empty() && *n == field)?;
     if idx >= rg.columns().len() {
-        return RgTruth::Unknown;
+        return None;
     }
-    let Some(st) = rg.column(idx).statistics() else {
-        return RgTruth::Unknown;
-    };
-    let Some(v) = rg_json_val(value) else {
-        return RgTruth::Unknown;
-    };
+    let st = rg.column(idx).statistics()?;
     // parquet 60: min/max are Option (absent stats = Unknown); pruning
     // only on EXACT bounds (writer-emitted, not stale/truncated)
     macro_rules! exact_bounds {
@@ -2012,11 +2003,11 @@ fn rg_leaf_truth(
                 $t.max_is_exact(),
             ) {
                 (Some(a), Some(b), true, true) => (a, b),
-                _ => return RgTruth::Unknown,
+                _ => return None,
             }
         };
     }
-    let (min, max) = match st {
+    Some(match st {
         Statistics::Boolean(t) => {
             let (a, b) = exact_bounds!(t);
             (RgVal::B(*a), RgVal::B(*b))
@@ -2039,8 +2030,21 @@ fn rg_leaf_truth(
         }
         // Finite float statistics cannot exclude NaN matches under host ordering.
         Statistics::Float(_) | Statistics::Double(_) | Statistics::Int96(_) => {
-            return RgTruth::Unknown;
+            return None;
         }
+    })
+}
+
+/// Leaf conjunct vs one row group's statistics (three-valued).
+fn rg_leaf_truth(
+    field: &str,
+    op: &str,
+    value: &serde_json::Value,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> RgTruth {
+    let (Some(v), Some((min, max))) = (rg_json_val(value), rg_bounds(field, rg, names)) else {
+        return RgTruth::Unknown;
     };
     match rg_interval_satisfies(op, &v, &min, &max) {
         Some(true) => RgTruth::Match,
@@ -2069,6 +2073,16 @@ fn rg_pred_truth(
                 }
             }
             t
+        }
+        P::IntegerIn { field, keys } => {
+            let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, names) else {
+                return RgTruth::Unknown;
+            };
+            if keys.overlaps(lo, hi) {
+                RgTruth::Match
+            } else {
+                RgTruth::NoMatch
+            }
         }
         P::Eq { field, value } => rg_leaf_truth(field, "eq", value, rg, names),
         P::Lt { field, value } => rg_leaf_truth(field, "lt", value, rg, names),
@@ -3011,6 +3025,7 @@ impl ParquetRows {
                         _ => keep.push(rg_idx),
                     }
                 }
+                membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
                 single_selected_group = match keep.as_slice() {
                     [index] => Some(*index),
                     _ => None,

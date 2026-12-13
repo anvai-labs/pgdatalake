@@ -40,6 +40,20 @@ fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
         invalid[key] = value;
         assert!(bind(json!({"and": [equality, invalid]})).is_none());
     }
+    let membership = |keys: serde_json::Value| {
+        bind(json!({"and":[{"field":"grp","type":"int","op":"in","value":keys}]}))
+    };
+    assert!(membership(json!([30, 10, 10])).is_some());
+    for invalid in [
+        json!([]),
+        json!([null, 10]),
+        json!([20.5]),
+        json!(["10"]),
+        json!([i64::MAX]),
+        json!(vec![1; 65]),
+    ] {
+        assert!(membership(invalid).is_none());
+    }
     assert!(bind(json!({"and": []})).is_none());
     assert!(bind_integer_pruning(&schema, "{").is_none());
 }

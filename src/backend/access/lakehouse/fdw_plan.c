@@ -7,6 +7,10 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/stratnum.h"
+#include "access/transam.h"
+#include "catalog/pg_opfamily_d.h"
+#include "utils/array.h"
 #include "catalog/pg_collation_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
@@ -995,6 +999,67 @@ append_json_string(StringInfo buf, const char *s)
 }
 
 /*
+ * IN is normally planned as Var = ANY (constant array). Restrict this
+ * path to the built-in integer B-tree equality operator for the actual
+ * operand pair. The executor retains the original SQL expression.
+ */
+static char *
+translate_integer_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bound_relid)
+{
+	Var		   *var;
+	Const	   *con;
+	Form_pg_attribute attr;
+	Oid			elem;
+	ArrayType  *array;
+	Datum	   *items;
+	int			n;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	StringInfoData out;
+
+	if (!op->useOr || list_length(op->args) != 2 ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Const) ||
+		op->opno >= FirstNormalObjectId)
+		return NULL;
+	var = linitial_node(Var, op->args);
+	con = lsecond_node(Const, op->args);
+	if (var->varlevelsup != 0 || var->varattno <= 0 || var->varattno > tupdesc->natts ||
+		(bound_relid && (Index) var->varno != bound_relid) ||
+		(var->vartype != INT4OID && var->vartype != INT8OID) ||
+		con->constisnull || (con->consttype != INT2ARRAYOID &&
+							 con->consttype != INT4ARRAYOID && con->consttype != INT8ARRAYOID))
+		return NULL;
+	attr = TupleDescAttr(tupdesc, var->varattno - 1);
+	elem = get_element_type(con->consttype);
+	if (attr->attisdropped || attr->atttypid != var->vartype ||
+		op->opno != get_opfamily_member(INTEGER_BTREE_FAM_OID, var->vartype, elem, BTEqualStrategyNumber))
+		return NULL;
+
+	array = DatumGetArrayTypeP(con->constvalue);
+	if (ARR_NDIM(array) != 1 || ARR_DIMS(array)[0] < 1 || ARR_DIMS(array)[0] > 64 ||
+		ARR_ELEMTYPE(array) != elem || ARR_HASNULL(array))
+		return NULL;
+	get_typlenbyvalalign(elem, &typlen, &typbyval, &typalign);
+	deconstruct_array(array, elem, typlen, typbyval, typalign, &items, NULL, &n);
+	initStringInfo(&out);
+	appendStringInfoString(&out, "{\"op\":\"in\",\"field\":");
+	append_json_string(&out, NameStr(attr->attname));
+	appendStringInfo(&out, ",\"type\":\"%s\",\"value\":[", var->vartype == INT8OID ? "long" : "int");
+	for (int i = 0; i < n; i++)
+	{
+		int64		value = elem == INT8OID ? DatumGetInt64(items[i]) :
+			elem == INT4OID ? DatumGetInt32(items[i]) : DatumGetInt16(items[i]);
+
+		if (var->vartype == INT4OID && (value < PG_INT32_MIN || value > PG_INT32_MAX))
+			return NULL;
+		appendStringInfo(&out, "%s" INT64_FORMAT, i ? "," : "", value);
+	}
+	appendStringInfoString(&out, "]}");
+	return out.data;
+}
+
+/*
  * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
@@ -1019,6 +1084,8 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	Node	   *a1;
 	Node	   *a2;
 
+	if (IsA(expr, ScalarArrayOpExpr))
+		return translate_integer_membership((ScalarArrayOpExpr *) expr, tupdesc, bound_relid);
 	if (!IsA(expr, OpExpr))
 		return NULL;
 	op = (OpExpr *) expr;

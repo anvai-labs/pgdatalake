@@ -1,0 +1,192 @@
+# Predicate pushdown and optional evidence
+
+Companion to the [published reader](02d-embedded-published-reader.md#integer-comparison-pruning-for-published-scans)
+and [managed cut](03-managed-visibility.md). This document separates
+implemented operations from proposals. A supported physical encoding by
+itself never qualifies a logical type.
+
+## Correctness contract
+
+For a fixed admitted snapshot and projection, let V be its visible rows
+after deletes and let P be the original host expression. The scan must
+deliver every occurrence of every row in V for which P is SQL TRUE. It
+may deliver other visible rows. Retain multiplicity and physical positions.
+Only a proof that a region contains no such occurrence may remove it.
+A plan predicate is necessary at the scan, before any aggregation, outer
+join, limit or security barrier. Never infer it from output values.
+
+```mermaid
+flowchart TD
+  Host["Host binds a legal input filter and keeps its residual"] --> Admission["Authorize, pin, check schema and deletes"]
+  Admission --> Compile["Bind typed conditions by field ID once"]
+  Compile --> Inventory["Partition and file evidence"]
+  Inventory --> Groups["Required footer and group statistics"]
+  Groups --> Optional["Eligible, affordable auxiliary evidence"]
+  Optional --> Decode["Decode candidates with original row positions"]
+  Decode --> Visible["Apply deletes and deliver verified batches"]
+  Visible --> Exact["Host evaluates exact expression"]
+  Compile -- unsupported --> Full["Ordinary admitted coverage"]
+  Full --> Decode
+  Optional -- absent or unusable --> Decode
+  Admission -- refused --> Stop["Fail the attempt"]
+  Decode -- grant loss or storage failure --> Stop
+```
+
+## Responsibilities and data structures
+
+| Boundary | Representation and cost | Responsibility |
+| --- | --- | --- |
+| Host adapter | PostgreSQL typed nodes or native bound expressions | Prove legality, operator identity, literal width and null semantics. Never parse SQL text in the reader. |
+| Bound input | Closed Rust enums for comparison, interval and finite membership, plus Iceberg field IDs | Exhaustive pattern matching makes a new operation a compile-time decision. Validate once. Use JSON only at the existing PostgreSQL boundary. |
+| Scan conjunction | Bounded vector of required conditions | Traverse iteratively in the native adapter. No expansion into combinations of list members. Stop on the first exclusion. |
+| Small finite set | Sorted unique signed integers, 1 to 64 input elements | Sort once in O(k log k). Intersect an interval with a lower-bound search in O(log k). A hash table accelerates equality but needs a scan for ranges. A tree allocates nodes for an immutable small list. |
+| Field binding | Host ordinal checked against its Arrow schema, then stable field ID resolved against the selected schema | Preserve transport order. Name-only lookup cannot establish identity. Reject ambiguous, missing or unprojected IDs. |
+| Physical planning | Existing ordered task vector, group ordinals and selected row spans | Compact only where locator identity permits it. Map retained spans back to original absolute positions before interpreting delete masks. |
+| Advisory evidence | Distinct evaluators for partitions, file bounds, group bounds and optional sections | Answer impossible, possible or unknown. Only impossible eliminates work. Keep evidence in its own units and physical encoding. |
+| I/O policy | Existing authorized range reader and per-attempt measurements | Bound memory and requests. Storage errors stop execution. No per-host cache, credentials or alternate storage path in the evaluator. |
+
+The host adapters depend on the small scan contract. Physical readers have
+no dependency on the host planner. A codec handles one physical encoding.
+A new evidence source must pass the same conservative contract. No dynamic
+plugin registry or runtime dispatch per row is needed.
+
+## Evidence matrix
+
+| Statistic or structure | Safe negative proof | Required fallback |
+| --- | --- | --- |
+| Identity partition | Equality or admitted membership misses a typed value bound by spec and source ID | Unknown tuple, evolution ambiguity or unsupported transform retains the file |
+| Manifest lower and upper bounds | Disjoint signed interval or no set member in range | Unreadable, inverted or incompatible bounds retain the file. A single valid endpoint can suffice |
+| Exact group min and max | Same exclusion rule after mapping physical leaves to logical fields | Missing, inexact, repeated, unprojected or incompatible leaves keep the group |
+| Null and value counts | Future IS NULL when exact null count is zero, IS NOT NULL when all logical rows are null | Missing counts, nested values and absent-column defaults need a separate proof |
+| Distinct count, histograms, sampled summaries, HLL | Cost estimates only | Never exclude a candidate from an estimate |
+| Optional split-block Bloom | Equality or positive IN with every key definitely absent | Any possible hit, unsupported hash or physical representation, unavailable or over-budget block retains coverage |
+| Optional column and offset indexes | Future page exclusion with a matching row interval for every projected leaf | Missing half, malformed offsets, unknown row boundaries or incompatible deletes keep whole groups |
+| Dictionary and encoding statistics | Future negative membership when all non-null data pages use the complete dictionary | Any fallback or unknown encoding keeps the group |
+| Delete vectors, equality and position deletes | Required visibility evidence | Missing or inconsistent required evidence is an error, never an optimization miss |
+
+The [operator and type matrix](02d-embedded-published-reader.md#operator-and-data-type-admission)
+is part of this contract. Every future type needs a logical comparator,
+wire codec, physical statistics decoder and an independent host oracle.
+Review integer extrema, NULL, duplicate values, signed zero, NaN, overflow,
+timezone boundaries, non-byte collations and truncated strings where applicable.
+
+## Admission economics and audit
+
+Evaluate evidence already obtained before issuing a speculative range.
+A negative Bloom probe can save bytes but lose requests. Count the probe,
+footer, retries and all data reads in the same arm. Combine nearby eligible
+ranges only within one authorized immutable object and within the reader's
+limits. Decline an optional probe when no qualified budget exists.
+A Bloom miss cannot prove inequality, NOT IN or a range is empty.
+See [Parquet Bloom filters](https://parquet.apache.org/docs/file-format/bloomfilter/)
+and [page indexes](https://parquet.apache.org/docs/file-format/pageindex/).
+
+Qualify one capability at a time. Record the host, build, dataset pin,
+projection IDs, operation and literal count, evidence present, units
+examined and skipped, whole and ranged requests, bytes and result oracle.
+Keep raw literals, credentials and object paths out of service metrics.
+A declined hint, missing evidence, no overlap, changed binding and denied
+grant are different outcomes. The signed fixtures measure requests and
+bytes. Production per-reason counters remain a separate observability task.
+
+### Acceptance gates
+
+1. Compare pruned and ordinary scans under the same pin, grant, projection
+   and host residual. Assert the exact ordered multiset including duplicates.
+   Exercise unknown fields, stale schemas even on empty results, unsupported
+   expressions, sparse lists, bound extrema and absent metrics.
+2. Test selective, broad and impossible controls. Compare physical reads
+   separately from row counts. A low result count cannot prove reduced I/O.
+3. Run each eligible PostgreSQL path, an embedded signed fixture and a
+   native recorded run. Validate authorization before acquisition and during
+   delivery. An affected branch needs tests in the same change.
+4. Before activating an optional index, compare present and absent sections,
+   malformed metadata, a possible match, a true absence and a storage error.
+   Record amplification on broad scans. A format capability alone cannot
+   qualify a reader default.
+
+## Format audit and marginal value, 2026-12-13
+
+The release baseline is [Apache Parquet format 2.14.0](https://parquet.apache.org/blog/2026/09/11/2.14.0/).
+Use the [tagged Thrift contract](https://github.com/apache/parquet-format/blob/apache-parquet-format-2.14.0/src/main/thrift/parquet.thrift)
+and the [feature timeline](https://parquet.apache.org/docs/file-format/versions/).
+The footer version does not identify the format release or prove feature
+availability. Check every column chunk. The
+[implementation matrix](https://parquet.apache.org/docs/file-format/implementationstatus/)
+is useful for picking test writers. The pinned Rust parquet crate is 60.1.0.
+Check its actual reader methods and generated files, including each
+optional field, before claiming a capability. ALP is a preview encoding in
+this release. Never skip a required decoder because a feature is new.
+
+| Structure | Reader decision and next qualification |
+| --- | --- |
+| Column order, new bounds vs legacy signed bounds | Require a comparator for the logical type and actual order. Parquet allows conservative endpoint truncation. Current group pruning takes the stricter exact endpoint path. Do not infer an observed min or max for aggregates from a covering interval. |
+| Null, NaN and size statistics | Missing counts mean unknown. The newer floating-point order, NaN counts, infinities and signed zero require explicit SQL semantics. Treat definition and repetition histograms as sizing input. Never turn physical values into logical row counts without proof. |
+| Sort declarations and page boundaries | Sorted interval probes can binary-search a validated monotone column index. Unordered pages need a mask. Use the offset index to intersect row intervals across projected columns. An ordered column does not prove the same page boundaries on every column. |
+| Dictionary, data page v1/v2, encoding list | Check page encoding statistics and decoder support before considering a dictionary absence proof. Presence of a dictionary page alone is insufficient. Writers can switch to plain encoding. See [encodings](https://parquet.apache.org/docs/file-format/data-pages/encodings/). |
+| Integrity and required metadata | Keys, required descriptors, authenticated sections and applicable integrity failures are hard gates. A page checksum has limited scope. Never use optional evidence as a substitute for object identity or authentication. See [checksumming](https://parquet.apache.org/docs/file-format/data-pages/checksumming/). |
+| Geography, geometry, variant and nested data | Bounding boxes require compatible coordinates, antimeridian semantics and a residual geometry check. Nested predicates need definition/repetition semantics. Keep these outside the signed domain. See [logical types](https://parquet.apache.org/docs/file-format/types/logicaltypes/). |
+| Cross-file and vector indexes | Intersect immutable [Iceberg metadata](https://iceberg.apache.org/spec/) with the exact table snapshot, then run exact or ANN search only on surviving files. A merely sorted mixed file still needs a row mask. Measure recall and filtered top-k completeness separately. See [filtered lakehouse vector search](https://arxiv.org/abs/2608.05441). |
+
+### Operator-specific order
+
+1. Establish visibility and map required output, filter and delete fields.
+   Use compatible identity partitions and file metrics before opening a file.
+   Then use the required footer and already available group statistics.
+2. For equality and short positive IN lists on scattered values, a compact
+   negative Bloom proof may be valuable. For ranges and clustered keys,
+   prefer ordered page bounds when a qualified page reader exists. For null
+   tests prefer exact counts. A dictionary is attractive only when already
+   resident, cheap to decode and complete. Never require a missing section.
+3. Order optional work by expected avoided requests times marginal request
+   cost, plus avoided bytes, decompression and decode time, minus auxiliary
+   requests, bytes, CPU, memory pressure and critical-path delay. Compare
+   alternatives in the same units. Keep request and elapsed-time objectives
+   separate when no reliable conversion exists. Recompute on survivors.
+   A feature with a negative estimated gain should be skipped. This is the
+   target cost model. The initial implementation uses the bounded rule below.
+4. Coalesce compatible surviving ranges and defer wide output columns when
+   the host can preserve physical row identities. Read every surviving group
+   when finer evidence is unavailable. Keep the complete host recheck.
+   [DataFusion pruning](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/)
+   and [filter pushdown](https://datafusion.apache.org/blog/2025/03/21/parquet-pushdown/)
+   describe complementary mechanisms. Benchmark them separately.
+
+### Implemented optional Bloom strategy
+
+For a flat signed integer column, take at most the first equality or finite
+membership conjunct. Check Arrow and Parquet physical width. Hash the little
+endian physical value. A promoted int32 still uses four bytes. Only consider
+2 to 1,024 surviving groups with adjacent positive offset/length pairs.
+Require one span no larger than 64 KiB and at most one quarter of that
+column's compressed payload. These are conservative engineering limits,
+not measured optima. No offset-only header chase. Read once through the
+same authorized cache. Unsupported, noncanonical or truncated encodings
+retain the group. A denied or failed read fails the scan. A structurally
+valid but dishonest filter cannot be detected by probing it. Trust in the
+writer and immutable data is a prerequisite for using statistics.
+
+Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
+in `src/backend/access/lakehouse/core`. Measured fixture counters below
+are for the four-group data object, including its footer and optional
+probe, excluding the separate metadata and delete objects.
+
+| Probe | Ranged GETs | Bytes | Candidates in tested object |
+| --- | ---: | ---: | ---: |
+| IN with filters absent | 10 | 66,543 | 8,192 |
+| IN with packed filters | 5 | 18,420 | 2,048 |
+| IN with scattered filters, skipped | 10 | 66,571 | 8,192 |
+| IN with malformed headers | 11 | 67,659 | 8,192 |
+| Absent equality inside bounds | 3 | 2,007 | 0 |
+| Equality present in every group | 11 | 67,659 | 8,192 |
+| Broad interval, no probe | 10 | 66,571 | 8,192 |
+
+The positive and fallback IN cases each contain one exact match. The common
+key costs one extra GET. The measured span costs 1,088 bytes, so a scan
+must avoid more than one equivalent data request to reduce total requests.
+These measurements do not establish a latency or provider price result.
+A separate SF1 audit of store_sales pin 675993968650022677 found 11 files
+and 253 column chunks. All had statistics and dictionary pages. None had
+Bloom offsets, column indexes or offset indexes. Prioritize file layout
+and statistics on that workload. Page skipping and adaptive probe costing
+remain gated on independent comparisons.

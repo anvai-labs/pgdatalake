@@ -6,6 +6,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, TableMetadata};
+use crate::published_reader::{IntegerCondition, IntegerPredicate, IntegerSet};
 use crate::scan::ScanPredicate;
 
 mod ancestry;
@@ -87,10 +88,16 @@ pub(crate) fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPr
         {
             return None;
         }
-        predicates.push(crate::published_reader::IntegerPredicate {
+        let test = match clause.get("op")?.as_str()? {
+            "in" => IntegerCondition::In(IntegerSet::from_json(clause.get("value")?)?),
+            _ => IntegerCondition::Compare(
+                serde_json::from_value(clause.get("op")?.clone()).ok()?,
+                clause.get("value")?.as_i64()?,
+            ),
+        };
+        predicates.push(IntegerPredicate {
             field_id: field.id,
-            comparison: serde_json::from_value(clause.get("op")?.clone()).ok()?,
-            value: clause.get("value")?.as_i64()?,
+            test,
         });
     }
     crate::published_reader::pruning::bind(schema, &predicates)

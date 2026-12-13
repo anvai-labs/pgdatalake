@@ -704,6 +704,21 @@ def check_cut_pruning(db, role, template, requests, pin):
     assert narrow["Lakehouse Cut Projection Candidate Columns"] == 1, narrow
     assert narrow["Lakehouse Cut Projected Columns Applied"] == 0, narrow
     assert sql(db, role + last_column.format("managed")) == sql(db, last_column.format("after_delete"))
+    # Positive IN can exclude a hole inside a wide envelope. A NULL list
+    # and NOT IN stay local, including when SQL produces UNKNOWN.
+    for clause, expected in [
+        ("grp IN (20, 20, 30)", ["3", "3", "4", "5", "6", "7"]),
+        ("grp IN (20, NULL)", ["3", "5"]),
+        ("grp NOT IN (20, NULL)", []),
+    ]:
+        select = "SELECT id FROM {} WHERE " + clause + " ORDER BY id"
+        for source in ("managed", "after_delete"):
+            statement = select.format(source)
+            assert sql(db, (role if source == "managed" else "") + statement).splitlines() == expected
+        if "NULL" not in clause:
+            applied = candidate(sql(db, role + explain + select.format("managed")))
+            assert applied["Lakehouse Cut Pruning Applied"], applied
+
     partial = "SELECT id FROM managed WHERE 20::smallint = grp AND id % 2 = 1 ORDER BY id"
     assert sql(db, role + partial).splitlines() == ["3", "5"]
     assert candidate(sql(db, role + explain + partial))["Lakehouse Cut Pruning Applied"]

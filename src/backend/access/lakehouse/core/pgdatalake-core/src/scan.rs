@@ -241,6 +241,11 @@ pub enum ScanPredicate {
     /// Restrict physical coverage only. The host retains the exact join.
     PruningOnly(Box<ScanPredicate>),
     And(Vec<ScanPredicate>),
+    /// Membership is coverage only. The host checks the original list.
+    IntegerIn {
+        field: String,
+        keys: crate::published_reader::IntegerSet,
+    },
     Eq {
         field: String,
         value: serde_json::Value,
@@ -269,7 +274,7 @@ impl ScanPredicate {
     #[must_use]
     pub fn is_pruning_only(&self) -> bool {
         match self {
-            Self::PruningOnly(_) => true,
+            Self::PruningOnly(_) | Self::IntegerIn { .. } => true,
             Self::And(parts) => !parts.is_empty() && parts.iter().all(Self::is_pruning_only),
             _ => false,
         }
@@ -322,6 +327,26 @@ fn partition_matches(
                     || actual == expected;
             }
             member == value
+        }
+        ScanPredicate::IntegerIn { field, keys } => {
+            let Some(sf) = schema.fields.iter().find(|f| &f.name == field) else {
+                return true;
+            };
+            let Some(pf) = spec
+                .fields
+                .iter()
+                .find(|f| f.source_id == sf.id && f.transform == "identity")
+            else {
+                return true;
+            };
+            let Some(n) = obj.get(&pf.name).and_then(serde_json::Value::as_i64) else {
+                return true;
+            };
+            match sf.r#type {
+                IcebergType::Long => keys.overlaps(n, n),
+                IcebergType::Int if i32::try_from(n).is_ok() => keys.overlaps(n, n),
+                _ => true,
+            }
         }
         ScanPredicate::PruningOnly(inner) => partition_matches(spec, schema, partition, inner),
         ScanPredicate::And(preds) => preds
@@ -395,7 +420,8 @@ pub(crate) fn bounds_keep(
         ScanPredicate::And(preds) => {
             return preds.iter().all(|p| bounds_keep(data_file, schema, p))
         }
-        ScanPredicate::Eq { field, .. }
+        ScanPredicate::IntegerIn { field, .. }
+        | ScanPredicate::Eq { field, .. }
         | ScanPredicate::Lt { field, .. }
         | ScanPredicate::Le { field, .. }
         | ScanPredicate::Gt { field, .. }
@@ -428,6 +454,22 @@ pub(crate) fn bounds_keep(
         .is_some_and(|hi| cmp_bound(lower.as_ref(), hi) == Some(CmpOrd::Greater))
     {
         return true;
+    }
+    if let ScanPredicate::IntegerIn { keys, .. } = pred {
+        if !matches!(f.r#type, IT::Int | IT::Long) {
+            return true;
+        }
+        let lo = if let Some(BoundVal::Int(n)) = lower {
+            n
+        } else {
+            i64::MIN
+        };
+        let hi = if let Some(BoundVal::Int(n)) = upper {
+            n
+        } else {
+            i64::MAX
+        };
+        return keys.overlaps(lo, hi);
     }
     let (ScanPredicate::Eq { value, .. }
     | ScanPredicate::Lt { value, .. }
@@ -466,7 +508,9 @@ pub(crate) fn bounds_keep(
             None => true,
             Some(ref b) => cmp_bound(Some(b), &value) != Some(std::cmp::Ordering::Less),
         },
-        ScanPredicate::And(_) | ScanPredicate::PruningOnly(_) => unreachable!("handled above"),
+        ScanPredicate::IntegerIn { .. } | ScanPredicate::And(_) | ScanPredicate::PruningOnly(_) => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -501,6 +545,11 @@ pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, Strin
             .ok_or_else(|| format!("predicate missing value: {v}"))
     };
     match op {
+        "in" => Ok(ScanPredicate::IntegerIn {
+            field: field()?,
+            keys: crate::published_reader::IntegerSet::from_json(&value()?)
+                .ok_or("expected a bounded integer list")?,
+        }),
         "eq" => Ok(ScanPredicate::Eq {
             field: field()?,
             value: value()?,

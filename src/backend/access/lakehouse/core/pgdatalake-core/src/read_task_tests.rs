@@ -30,6 +30,7 @@ use std::{
 use tiny_http::{Header, Method, Response, Server};
 
 mod integer_filter;
+mod optional_bloom;
 mod partitioned_join;
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
@@ -449,6 +450,7 @@ enum ProviderResponse {
     Available,
     DenyCatalog,
     DenyRange(&'static str),
+    DenyOffset(&'static str, usize),
     RetryRange(&'static str),
     Held {
         object: &'static str,
@@ -564,7 +566,8 @@ impl SignedFixture {
                     continue;
                 }
                 if range.is_some()
-                    && matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+                    && (matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+                        || matches!(provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
                 {
                     request.respond(Response::empty(403)).unwrap();
                     continue;
