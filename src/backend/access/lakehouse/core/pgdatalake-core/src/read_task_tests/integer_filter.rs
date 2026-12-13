@@ -9,7 +9,17 @@ fn bound(comparison: Op, value: i64) -> IntegerPredicate {
     }
 }
 
-fn scan(hints: &[IntegerPredicate], metrics: bool) -> (Vec<i64>, usize, usize, u64, u64) {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DataRequests {
+    total: usize,
+    ranges: usize,
+    response_bytes: usize,
+}
+
+fn scan(
+    hints: &[IntegerPredicate],
+    metrics: bool,
+) -> (Vec<i64>, DataRequests, DataRequests, u64, u64) {
     let mut objects = fixture_objects(Some(7));
     if metrics {
         let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
@@ -23,8 +33,13 @@ fn scan(hints: &[IntegerPredicate], metrics: bool) -> (Vec<i64>, usize, usize, u
                 .upper_bounds
                 .insert(17, hi.to_le_bytes().to_vec());
         }
-        objects.insert("data.avro", build_manifest_bytes_entries(&entries).unwrap());
+        let bytes = build_manifest_bytes_entries(&entries).unwrap();
+        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+        list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
+        objects.insert("data.avro", bytes);
+        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     }
+    let lengths = [objects[FIRST].len(), objects[LATER].len()];
     let fixture = SignedFixture::new(objects, ProviderResponse::Available);
     let plan = fixture
         .published_table()
@@ -44,9 +59,26 @@ fn scan(hints: &[IntegerPredicate], metrics: bool) -> (Vec<i64>, usize, usize, u
         rows.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
     }
     let groups = stream.row_group_stats();
-    let first = object_requests(&fixture, 0, FIRST).len();
-    let later = object_requests(&fixture, 0, LATER).len();
-    println!("metrics={metrics} hints={hints:?} data requests [{first}, {later}] groups {groups:?} rows {rows:?}");
+    let count = |name, length| {
+        let mut data = DataRequests::default();
+        for request in object_requests(&fixture, 0, name) {
+            data.total += 1;
+            if request.method == Method::Get {
+                data.response_bytes += if let Some((start, end)) = request.range {
+                    data.ranges += 1;
+                    end - start + 1
+                } else {
+                    length
+                };
+            }
+        }
+        data
+    };
+    let first = count(FIRST, lengths[0]);
+    let later = count(LATER, lengths[1]);
+    println!(
+        "metrics={metrics} hints={hints:?} [{first:?}, {later:?}] groups {groups:?} rows {rows:?}"
+    );
     (rows, first, later, groups.considered, groups.pruned)
 }
 
@@ -56,8 +88,11 @@ fn integer_filter_skips_files_or_groups_and_preserves_host_residual() {
         let (all, first, later, _, _) = scan(&[], metrics);
         let (rows, kept_first, kept_later, considered, pruned) =
             scan(&[bound(Op::Gt, 20)], metrics);
-        assert!(kept_first < first && kept_later == later);
-        assert_eq!(kept_first == 0, metrics);
+        assert_eq!(kept_later, later);
+        assert!(kept_first.total < first.total);
+        assert!(kept_first.ranges < first.ranges);
+        assert!(kept_first.response_bytes < first.response_bytes);
+        assert_eq!(kept_first.total == 0, metrics);
         assert_eq!((considered, pruned), if metrics { (1, 0) } else { (2, 1) });
         assert!(rows.contains(&20)); // Mixed group is intentionally a superset.
         let residual =

@@ -30,6 +30,7 @@ fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
         ("field", json!("absent")),
         ("type", json!("long")),
         ("op", json!("unknown")),
+        ("op", json!({"gt": null})),
         ("value", json!("3")),
         ("value", json!(3.5)),
         ("value", json!(null)),

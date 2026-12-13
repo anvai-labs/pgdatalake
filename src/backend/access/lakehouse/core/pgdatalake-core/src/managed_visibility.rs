@@ -79,7 +79,7 @@ pub(crate) fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPr
     for clause in clauses {
         let field = fields.get(clause.get("field")?.as_str()?)?;
         if clause.get("and").is_some()
-            || clause.get("value")?.as_i64().is_none()
+            || !clause.get("op")?.is_string()
             || !matches!(
                 (clause.get("type")?.as_str()?, &field.r#type),
                 ("int", IcebergType::Int) | ("long", IcebergType::Long)

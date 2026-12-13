@@ -726,7 +726,7 @@ empty result is possible only after the usual binding and grant checks.
    only signed Iceberg int and long columns and in-range integer constants.
    Supported comparisons are equality and the four ordered comparisons.
    Unknown IDs, missing transport fields, ambiguous names, mismatched types
-   or an empty conjunction leave the original scan intact. Never extract a
+   or a conjunction outside 1 to 64 terms leave the original scan intact. Never extract a
    disjunct, volatile expression, cast or nullable comparison under NOT.
 3. Narrow only the data-file inventory using conservative Iceberg bounds.
    Preserve task order, delete identity and sequence. Then issue tiles. At
@@ -741,8 +741,9 @@ The PostgreSQL FDW already sends scan predicates to the common bounds
 evaluator. Managed scans bind strict integer hints from PostgreSQL against
 the enrolled schema and retain SQL quals over the visible cut, including
 staged rows. The published and recorded Rust routes accept field IDs.
-All use the same pruning-only predicate for coverage where the host owns
-the exact recheck. A managed cut must stay with its PostgreSQL snapshot.
+Managed cut and published hints are pruning-only. An ordinary FDW predicate
+can also compile a row filter. PostgreSQL retains its SQL quals in both
+cases. A managed cut must stay with its PostgreSQL snapshot.
 
 Compare identical pins, projections and host residuals with hints off and on.
 Require equal ordered surviving values with deletes, renamed fields, broad
@@ -759,7 +760,8 @@ field, an equality delete and a group containing 20, 21 and 22. For values
 above 20, the host must discard 20. In the two-file fixture the unfiltered
 reader made seven data requests. Parquet group pruning alone reduced that
 to five. With file bounds the first file stayed unopened and three requests
-remained. These are fixture counts. The regression asserts coverage and
+remained. These range GETs returned 2,250, 2,128 and 1,076 data bytes respectively.
+These are fixture counts. The regression asserts coverage and
 results so independent improvements to range coalescing remain possible.
 
 PostgreSQL retains its own eligibility gates. In particular, a certified
