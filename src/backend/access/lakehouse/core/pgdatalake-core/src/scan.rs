@@ -989,6 +989,7 @@ pub(crate) fn plan_snapshot(
     // distinguish a live, pruned file from a dangling manifest reference.
     let mut ordinary_targets = BTreeSet::new();
     let mut pruned_targets = Vec::new();
+    let mut needs_legacy_inventory = false;
     // A COW tombstone identifies a data file by path. Delete entries may
     // share a path, even when one Puffin blob is removed and another lives.
     let is_data = |file: &DataFile| {
@@ -1041,6 +1042,10 @@ pub(crate) fn plan_snapshot(
             if !scoped_v3 && e.data_file.file_format.eq_ignore_ascii_case("puffin") {
                 if let Some(target) = &e.data_file.referenced_data_file {
                     ordinary_targets.insert(target.clone());
+                } else {
+                    // A legacy vector names its target only inside the
+                    // object. Keep all data tasks until delete admission.
+                    needs_legacy_inventory = true;
                 }
             }
             live.push((mle, spec, can_prune_by_partition, e));
@@ -1082,6 +1087,7 @@ pub(crate) fn plan_snapshot(
         // A data predicate is never a proof about a delete descriptor.
         let is_delete = !is_data(&e.data_file);
         let selected = is_delete
+            || needs_legacy_inventory
             || predicate.is_none_or(|pred| {
                 file_may_match(
                     &e.data_file,
@@ -1562,6 +1568,7 @@ fn load_manifest_deletion_vectors(
     }
     // Historical local fixtures predate range descriptors. Only an
     // unambiguous, descriptor-free single-vector container can use this path.
+    let mut legacy_targets = BTreeSet::new();
     for (path, task) in legacy {
         let delete_sequence = task.sequence_number;
         if sizes.contains_key(path) {
@@ -1588,24 +1595,23 @@ fn load_manifest_deletion_vectors(
                 "legacy Puffin record count differs from decoded positions".into(),
             ));
         }
-        let Some((sequence, rows)) = selected_target(&dv.referenced_data_file, task)? else {
-            continue;
-        };
+        if referenced.contains(dv.referenced_data_file.as_str())
+            || !legacy_targets.insert(dv.referenced_data_file.clone())
+        {
+            return Err(StorageError::Decode(
+                "duplicate legacy deletion vector".into(),
+            ));
+        }
+        let (sequence, rows) =
+            selected_target(&dv.referenced_data_file, task)?.ok_or_else(|| {
+                StorageError::Decode("legacy deletion vector references no live data file".into())
+            })?;
         if delete_sequence < sequence {
             continue;
         }
         if dv.positions.max().is_some_and(|last| last >= rows) {
             return Err(StorageError::Decode(
                 "deletion vector position exceeds the referenced data file row count".into(),
-            ));
-        }
-        if referenced.contains(dv.referenced_data_file.as_str())
-            || loaded
-                .positions_by_file
-                .contains_key(&dv.referenced_data_file)
-        {
-            return Err(StorageError::Decode(
-                "duplicate legacy deletion vector".into(),
             ));
         }
         loaded
@@ -5111,6 +5117,33 @@ mod dv_fixture_tests {
             "positions 2,4 deleted => ids 3,5 gone"
         );
         let mut older = plan.clone();
+        let mut missing = plan.clone();
+        missing.tasks.clear();
+        assert!(matches!(
+            load_row_deletes(&missing, None, schema),
+            Err(StorageError::Decode(_))
+        ));
+        // Two stale blobs for one live target are ambiguous even though
+        // neither delete would be applied to the newer file.
+        let mut duplicate = plan.clone();
+        duplicate.tasks[0].sequence_number = 10;
+        let mut sibling = duplicate.delete_tasks[0].clone();
+        let path = dir.join("data/second.puffin");
+        std::fs::copy(
+            sibling
+                .entry
+                .data_file
+                .file_path
+                .trim_start_matches("file://"),
+            &path,
+        )
+        .unwrap();
+        sibling.entry.data_file.file_path = path.display().to_string();
+        duplicate.delete_tasks.push(sibling);
+        assert!(matches!(
+            load_row_deletes(&duplicate, None, schema),
+            Err(StorageError::Decode(_))
+        ));
         let mut wrong_size = plan.clone();
         let f = &mut wrong_size.delete_tasks[0].entry.data_file;
         f.file_size_in_bytes += 20;

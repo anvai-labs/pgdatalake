@@ -170,6 +170,14 @@ fn decode_checked_dv(
     payload: &[u8],
     interrupt: Option<&ReadInterrupt>,
 ) -> Result<RoaringTreemap, StorageError> {
+    decode_frame(payload, interrupt, false)
+}
+
+pub(super) fn decode_frame(
+    payload: &[u8],
+    interrupt: Option<&ReadInterrupt>,
+    allow_historical: bool,
+) -> Result<RoaringTreemap, StorageError> {
     interrupt.map_or(Ok(()), ReadInterrupt::check)?;
     if payload.len() < MIN_DV_BLOB_BYTES as usize {
         return Err(decode_error("dv: payload is too short"));
@@ -179,10 +187,15 @@ fn decode_checked_dv(
     if length != body.len() - 4 {
         return Err(decode_error("dv: invalid payload length"));
     }
-    if body[4..8] != DV_MAGIC {
+    let covered = if body[4..8] == DV_MAGIC {
+        &body[4..]
+    } else if allow_historical && &body[4..8] == b"DV1\n" {
+        // The hand-built fixture checksummed only the bitmap data.
+        &body[8..]
+    } else {
         return Err(decode_error("dv: invalid magic"));
-    }
-    if crc32(&body[4..]) != u32::from_be_bytes(crc.try_into().unwrap()) {
+    };
+    if crc32(covered) != u32::from_be_bytes(crc.try_into().unwrap()) {
         return Err(decode_error("dv: CRC mismatch"));
     }
     let bitmap_count = u64::from_le_bytes(body[8..16].try_into().unwrap());

@@ -61,9 +61,16 @@ Verify the actual byte length against the declared file size.
 Treat zero as the historical unknown count. Without a declared range,
 any nonzero count must equal the decoded bitmap cardinality. Reject
 negative counts and mismatches before pruning or checking sequence age.
-The target comes from the blob. Skip a pruned target or one with a newer
-data sequence, check positions against the selected target's row count
-and retain the actual delete sequence for the task-level recheck.
+The target comes from the blob. Retain the full data inventory during
+ordinary file planning if a live vector has no manifest target. The file
+predicate cannot hide missing or duplicate targets. Later group pruning
+and the host residual still apply. Validate the exact payload length,
+magic, checksum and portable bitmap structure before using any positions.
+The historical `DV1\n` frame checksums bitmap data alone. Standard frames
+also include the magic in the checksum and require a footer cardinality.
+Register each target before checking sequence age. Skip a newer target,
+check positions against the applicable file's row count and retain the
+actual delete sequence for the task-level recheck.
 The Trino regression remaps the original v3 Avro schema including
 the referenced file, preserving the selection coordinates. The shared-file
 fixture must retain both occurrences of score 10 for equality and membership
