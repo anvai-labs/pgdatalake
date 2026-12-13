@@ -28,23 +28,23 @@
         "after_first_statement": {
           "hits": 0,
           "misses": 7,
-          "fetched_bytes": 25920,
-          "used_bytes": 25920,
+          "fetched_bytes": 26707,
+          "used_bytes": 26707,
           "entries": 7
         },
         "after_second_statement": {
           "hits": 0,
           "misses": 12,
-          "fetched_bytes": 40296,
-          "used_bytes": 40296,
+          "fetched_bytes": 41878,
+          "used_bytes": 41878,
           "entries": 12
         }
       }
     },
     {
       "role": "with the change",
-      "source_sha": "9204517ac76854126e792df5bcd820269fba3c06",
-      "package_sha256": "f05fe9f56cd031723a767b30685997825e8a3e78f22cf5c75c7e079361ef3f09",
+      "source_sha": "63d57aa95b81bc873e1110c92ca9359cc319e406",
+      "package_sha256": "12f6cb09a5d3f0f6c7df59417707cc85e508076ee402a9239deafb8f2e8dbe4a",
       "extension_version": "1.43",
       "buildtype": "debugoptimized",
       "fixture_assertion": "passes",
@@ -59,14 +59,14 @@
         "after_first_statement": {
           "hits": 0,
           "misses": 7,
-          "fetched_bytes": 26824,
+          "fetched_bytes": 26719,
           "used_bytes": 0,
           "entries": 0
         },
         "after_second_statement": {
           "hits": 0,
           "misses": 12,
-          "fetched_bytes": 42102,
+          "fetched_bytes": 41896,
           "used_bytes": 0,
           "entries": 0
         }
