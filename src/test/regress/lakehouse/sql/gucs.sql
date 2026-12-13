@@ -98,8 +98,8 @@ SHOW lakehouse.skip_file_head;
 RESET lakehouse.skip_file_head;
 SHOW lakehouse.skip_file_head;
 
--- validated cross-statement reuse of metadata (spec 23 §6): off unless the
--- session opts in; "root" is not offered, it would amend invariant I1
+-- validated cross-statement reuse of metadata (spec 23 §6): auto by default;
+-- "root" is not offered, it would amend invariant I1
 SHOW lakehouse.reuse_metadata;
 SET lakehouse.reuse_metadata = 'validate';
 SHOW lakehouse.reuse_metadata;
@@ -107,6 +107,10 @@ SET lakehouse.reuse_metadata = 'root';
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;
 
+SELECT current_setting('lakehouse.join_key_pruning') = 'on'
+   AND current_setting('lakehouse.rowgroup_pruning') = 'on'
+   AND pg_size_bytes(current_setting('lakehouse.cross_execution_cache')) = 67108864
+   AND pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')) = 4294967296 AS smart_defaults;
 -- planner statistics source (module 06d): dynamic by default; the two
 -- sources are the only spellings
 SHOW lakehouse.stats_source;

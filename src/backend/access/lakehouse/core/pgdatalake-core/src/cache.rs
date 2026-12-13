@@ -119,6 +119,12 @@ impl BlockCache {
         }
     }
 
+    fn handle_only(io: &StorageIo) -> bool {
+        io.data_lease
+            .as_ref()
+            .is_none_or(|lease| lease.handle_only())
+    }
+
     /// Ranged GET through the cache: hit = bytes served without I/O,
     /// miss = one ranged GET then cache-fill. Byte-identity with
     /// `StorageIo::get_range` is the contract (tests delete the
@@ -131,15 +137,19 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        if !enabled() || io.data_lease.is_some() {
+        if !enabled() {
             return io.get_range(key, offset, len);
         }
-        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        if let Some(bytes) = self.lookup(&sk) {
+        let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok(bytes);
         }
         let bytes = io.get_range(key, offset, len)?;
-        Ok(self.fill_read(io, sk, bytes))
+        Ok(if Self::handle_only(io) {
+            self.fill_read(io, sk(), bytes)
+        } else {
+            bytes
+        })
     }
 
     pub(crate) async fn get_range_async(
@@ -150,15 +160,19 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        if !enabled() || io.data_lease.is_some() {
+        if !enabled() {
             return io.get_range_async(key, offset, len).await;
         }
-        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        if let Some(bytes) = self.lookup(&sk) {
+        let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok(bytes);
         }
         let bytes = io.get_range_async(key, offset, len).await?;
-        Ok(self.fill_read(io, sk, bytes))
+        Ok(if Self::handle_only(io) {
+            self.fill_read(io, sk(), bytes)
+        } else {
+            bytes
+        })
     }
 
     /// `get_range_async` for a reader that also takes what the store said
@@ -173,18 +187,25 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<(Vec<u8>, Option<ObjectMetadata>), StorageError> {
-        if !enabled() || io.data_lease.is_some() {
+        if !enabled() {
             return io
                 .get_range_with_meta_async(key, offset, len)
                 .await
                 .map(|(bytes, meta)| (bytes, Some(meta)));
         }
-        let sk = Self::scoped_key(io, scope, key, Some((offset, len)));
-        if let Some(bytes) = self.lookup(&sk) {
+        let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
+        if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok((bytes, None));
         }
         let (bytes, meta) = io.get_range_with_meta_async(key, offset, len).await?;
-        Ok((self.fill_read(io, sk, bytes), Some(meta)))
+        Ok((
+            if Self::handle_only(io) {
+                self.fill_read(io, sk(), bytes)
+            } else {
+                bytes
+            },
+            Some(meta),
+        ))
     }
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —

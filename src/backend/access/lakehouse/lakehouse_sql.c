@@ -208,9 +208,9 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
  * client sends, once their exchange completes, whatever the status; a
  * request that got no response is not counted, and a same-origin redirect
  * the client follows is one request. Token-endpoint and commit requests are
- * not counted. The validator of stored metadata (spec 23 §6) counts here
- * too: validate_gets is its one-byte conditional GETs, each counted as it
- * is sent, and each ends in validated_reuses (a 304), invalidated_discards
+ * not counted. Metadata and Parquet probes count in validate_gets when
+ * sent. Each ends in validated_reuses (a matched 206 under automatic
+ * validation or 304 under explicit metadata validation), invalidated_discards
  * (the provider showed the entry changed, gone, replaced after validation
  * or unqualified) or auth_failures (401, 403), unless it had no outcome:
  * the read was interrupted, or the provider failed the probe and the plain

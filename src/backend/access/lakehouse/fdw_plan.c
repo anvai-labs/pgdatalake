@@ -274,12 +274,13 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
-static int	data_cache_kb = 0;
+static int	data_cache_kb = 64 * 1024;
+static int	disk_cache_kb = 4 * 1024 * 1024;
 static int	cache_max_kb = 256 * 1024;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = true;
 static bool lakehouse_skip_file_head = true;
-static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_OFF;
+static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
 static int	scan_parallelism = 4;
@@ -289,6 +290,12 @@ bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
 static double lakehouse_plan_rows_max = 1e12;
+
+static void
+assign_disk_cache(int kb, void *extra)
+{
+	pg_datalake_core_disk_cache_set_kb(kb);
+}
 
 static void
 assign_data_cache(int kb, void *extra)
@@ -396,6 +403,7 @@ lakehouse_fdw_plan_guc_init(void)
 	static const struct config_enum_entry reuse_metadata_options[] = {
 		{"off", PG_DATALAKE_REUSE_METADATA_OFF, false},
 		{"validate", PG_DATALAKE_REUSE_METADATA_VALIDATE, false},
+		{"auto", PG_DATALAKE_REUSE_METADATA_AUTO, false},
 		{NULL, 0, false}
 	};
 
@@ -447,10 +455,15 @@ lakehouse_fdw_plan_guc_init(void)
 							 NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.cross_execution_cache",
 							"Per-backend memory for validated Parquet ranges (0 disables and purges).",
-							"Only for qualified static S3 deployments with strong conditional reads.",
-							&data_cache_kb, 0, 0, 4 * 1024 * 1024,
+							"Requires current body access and a verified S3 validator.",
+							&data_cache_kb, 64 * 1024, 0, 4 * 1024 * 1024,
 							PGC_SUSET, GUC_UNIT_KB,
 							NULL, assign_data_cache, NULL);
+	DefineCustomIntVariable("lakehouse.disk_cache_max_bytes",
+							"Maximum private Parquet spill per backend on Linux (0 disables).",
+							"Allocated only on eviction, subject to disk and inode headroom.",
+							&disk_cache_kb, 4 * 1024 * 1024, 0, 4 * 1024 * 1024,
+							PGC_SUSET, GUC_UNIT_KB, NULL, assign_disk_cache, NULL);
 	DefineCustomIntVariable("lakehouse.cache_max_bytes",
 							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
 							NULL,
@@ -518,10 +531,10 @@ lakehouse_fdw_plan_guc_init(void)
 							NULL, &parquet_whole_group_threshold_bps, 10000, 0, 10000,
 							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
 	DefineCustomEnumVariable("lakehouse.reuse_metadata",
-							 "What a statement reuses of the metadata objects earlier statements fetched: \"off\" fetches every metadata.json, manifest list and manifest whole; \"validate\" asks the provider with a one-byte conditional GET before serving the bytes it holds, and never serves them without the provider's 304 (spec 23 §6).",
-							 NULL,
+							 "Choose automatic S3 metadata validation, explicit conditional validation, or off.",
+							 "Auto checks a one-byte response, object length and ETag. Validate requires qualified conditional GET behavior.",
 							 &lakehouse_reuse_metadata,
-							 PG_DATALAKE_REUSE_METADATA_OFF,
+							 PG_DATALAKE_REUSE_METADATA_AUTO,
 							 reuse_metadata_options,
 							 PGC_USERSET, 0,
 							 NULL, assign_reuse_metadata, NULL);

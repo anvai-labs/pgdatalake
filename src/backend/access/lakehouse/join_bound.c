@@ -11,7 +11,7 @@
  * holds no matching row.  PostgreSQL keeps the exact join; this only skips
  * work that cannot change the result.
  *
- * lakehouse.join_key_pruning (PGC_SUSET, default off) enables it:
+ * lakehouse.join_key_pruning (PGC_SUSET, default on) enables it:
  *
  *	ExecutorStart, in the leader and in every worker, attaches each eligible
  *	hash join: the build scan's tuple source is wrapped to observe its keys,
@@ -77,6 +77,7 @@
 #include "executor/executor.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
+#include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
 #include "utils/date.h"
 #include "utils/fmgroids.h"
@@ -111,6 +112,7 @@ struct LakehouseJoinBuild
 {
 	LakehouseExecState *probe;
 	ExecProcNodeMtd child_next; /* the build scan's own tuple source */
+	int			build_node;		/* plan node ID, stable across DSM export */
 	bool		parallel_hash;	/* the join shares its hash table */
 	bool		sealed;			/* this process saw the build end */
 	bool		stopped;		/* retired for this pass */
@@ -165,9 +167,8 @@ supported_key_type(Oid typid)
 }
 
 static bool
-clause_operator_matches(Oid opno, Oid outer_type, Oid build_type, bool *is_date)
+clause_operator_matches(Oid opno, Oid outer_type, Oid build_type)
 {
-	*is_date = false;
 	if (integer_key_type(outer_type) && integer_key_type(build_type))
 		return opno == get_opfamily_member(INTEGER_BTREE_FAM_OID,
 										   outer_type, build_type,
@@ -178,7 +179,6 @@ clause_operator_matches(Oid opno, Oid outer_type, Oid build_type, bool *is_date)
 
 		if (OidIsValid(tc->eq_opr) && opno == tc->eq_opr)
 		{
-			*is_date = true;
 			return true;
 		}
 	}
@@ -243,8 +243,16 @@ lakehouse_scan(PlanState *node, bool allow_params)
 		fs->ss.ss_currentRelation->rd_rel->relrowsecurity ||
 		OidIsValid(plan->checkAsUser))
 		return NULL;
-	if (!allow_params &&
-		(node->plan->extParam != NULL || node->plan->allParam != NULL))
+
+	/*
+	 * finalize_plan adds the Gather rescan parameter to every parallel scan.
+	 * It is not a query expression.  Allow only that dependency and require
+	 * plain projections and parameter-free predicates below.
+	 */
+	if (!allow_params && node->plan->allParam != NULL &&
+		!(node->plan->parallel_aware &&
+		  bms_membership(node->plan->allParam) == BMS_SINGLETON &&
+		  bms_equal(node->plan->allParam, node->plan->extParam)))
 		return NULL;
 	scan = fs->fdw_state;
 	if (scan == NULL || scan->count_exec || scan->build_hook != NULL)
@@ -299,6 +307,77 @@ hash_key_var(Expr *key)
 }
 
 /*
+ * Pruning must not hide a demanded error or a volatile call. Immutability
+ * alone does not prove safety (integer division can throw).
+ */
+static bool
+skippable_node(PlanState *node)
+{
+	ListCell   *lc;
+
+	if (node->initPlan || node->subPlan)
+		return false;
+	foreach(lc, node->plan->targetlist)
+	{
+		Expr	   *expr = lfirst_node(TargetEntry, lc)->expr;
+
+		if (!IsA(expr, Var) && !IsA(expr, Const))
+			return false;
+	}
+	foreach(lc, node->plan->qual)
+		if (!lakehouse_safe_reader_predicate(lfirst(lc)))
+		return false;
+	return true;
+}
+
+/* A second expression or custom hash operator can execute for every probe. */
+static bool
+native_hash_keys(HashJoin *join, Hash *hash)
+{
+	ListCell   *outer,
+			   *inner,
+			   *op;
+
+	if (list_length(join->hashkeys) != list_length(hash->hashkeys) ||
+		list_length(join->hashkeys) != list_length(join->hashoperators))
+		return false;
+	forthree(outer, join->hashkeys, inner, hash->hashkeys, op, join->hashoperators)
+	{
+		Var		   *left = hash_key_var(lfirst(outer));
+		Var		   *right = hash_key_var(lfirst(inner));
+
+		if (!left || !right ||
+			!clause_operator_matches(lfirst_oid(op), left->vartype, right->vartype))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Only the immediately enclosing serial join can distinguish an empty
+ * probe from a pruned one via preserve_first_slot. Parallel hash joins
+ * complete the sibling build before pulling any probe tuple.
+ */
+static bool
+skippable_hash_step(PlanState *node, bool parallel_hash)
+{
+	HashJoin   *join = (HashJoin *) node->plan;
+	PlanState  *hash = innerPlanState(node);
+	ListCell   *lc;
+
+	if (!hash || !IsA(hash, HashState) ||
+		join->join.plan.parallel_aware != parallel_hash ||
+		(join->join.jointype != JOIN_INNER && join->join.jointype != JOIN_SEMI) ||
+		!skippable_node(node) || !skippable_node(hash) ||
+		!native_hash_keys(join, (Hash *) hash->plan))
+		return false;
+	foreach(lc, join->join.joinqual)
+		if (!lakehouse_safe_reader_predicate(lfirst(lc)))
+		return false;
+	return true;
+}
+
+/*
  * Follow the join's outer key down to the probe scan.  `att` is the key's
  * position in `node`'s output.  Each hash join passed must match
  * `parallel_hash`, pass the column through unchanged from its outer input,
@@ -343,25 +422,18 @@ probe_scan(PlanState *node, AttrNumber att, bool parallel_hash,
 			if (v->varattno > desc->natts ||
 				TupleDescAttr(desc, v->varattno - 1)->attisdropped)
 				return NULL;
-			if (!pure_expressions(node->plan->targetlist) ||
-				!pure_expressions(node->plan->qual) ||
-				!native_probe_columns(fs))
+			if (!skippable_node(node) || !native_probe_columns(fs) ||
+				(!parallel_hash && hops > 0 && node->plan->qual != NIL))
 				return NULL;
 			*probe_att_out = v->varattno;
 			*hops_out = hops;
 			return fs;
 		}
 
-		if (!IsA(node, HashJoinState) || v->varno != OUTER_VAR)
+		if (!IsA(node, HashJoinState) || v->varno != OUTER_VAR ||
+			(!parallel_hash && hops > 0) ||
+			!skippable_hash_step(node, parallel_hash))
 			return NULL;
-		{
-			HashJoin   *ihj = (HashJoin *) node->plan;
-
-			if (ihj->join.plan.parallel_aware != parallel_hash ||
-				(ihj->join.jointype != JOIN_INNER &&
-				 ihj->join.jointype != JOIN_SEMI))
-				return NULL;
-		}
 		hops++;
 		att = v->varattno;
 		node = outerPlanState(node);
@@ -440,14 +512,14 @@ attach_hash_join(HashJoinState *join)
 	MemoryContext oldcxt;
 	bool		parallel_hash;
 	bool		preserve_first = false;
-	int			nkeys;
+	LakehouseJoinBuild binding = {0};
 	ListCell   *lc_probe,
-			   *lc_build,
-			   *lc_op;
+			   *lc_build;
 
 	if (hj->join.jointype != JOIN_INNER && hj->join.jointype != JOIN_SEMI)
 		return;
-	if (hash == NULL || !IsA(hash, HashState))
+	if (hash == NULL || !IsA(hash, HashState) ||
+		!native_hash_keys(hj, (Hash *) hash->plan))
 		return;
 	build_scan = lakehouse_scan(outerPlanState(hash), true);
 	if (build_scan == NULL ||
@@ -459,28 +531,21 @@ attach_hash_join(HashJoinState *join)
 
 	/* Every eligible clause must lead to the same probe scan. */
 	probe = NULL;
-	nkeys = 0;
-	forthree(lc_probe, hj->hashkeys, lc_build, ((Hash *) hash->plan)->hashkeys,
-			 lc_op, hj->hashoperators)
+	forboth(lc_probe, hj->hashkeys, lc_build, ((Hash *) hash->plan)->hashkeys)
 	{
 		Var		   *outer_key = hash_key_var(lfirst(lc_probe));
 		Var		   *build_key = hash_key_var(lfirst(lc_build));
 		ForeignScanState *fs;
 		LakehouseExecState *candidate;
+		LakehouseJoinKey *k;
 		AttrNumber	probe_att = InvalidAttrNumber;
 		int			hops = 0;
-		bool		is_date = false;
 
-		if (outer_key == NULL || build_key == NULL)
-			continue;
+		/* native_hash_keys has already proved the Vars and equality. */
 		if (build_key->varattno > build_desc->natts ||
 			TupleDescAttr(build_desc, build_key->varattno - 1)->attisdropped ||
 			TupleDescAttr(build_desc, build_key->varattno - 1)->atttypid != build_key->vartype)
-			continue;
-		if (!clause_operator_matches(lfirst_oid(lc_op),
-									 outer_key->vartype, build_key->vartype,
-									 &is_date))
-			continue;
+			return;
 		fs = probe_scan(outerPlanState(join), outer_key->varattno,
 						parallel_hash, &probe_att, &hops);
 		if (fs == NULL || fs->ss.ps.plan->parallel_aware != parallel_hash)
@@ -491,17 +556,27 @@ attach_hash_join(HashJoinState *join)
 		probe = candidate;
 		if (!parallel_hash && hops > 0)
 			preserve_first = true;
-		nkeys++;
+		if (probe->n_join_filters + binding.nkeys >= LAKEHOUSE_JOIN_FILTERS_MAX)
+			return;
+		k = &binding.keys[binding.nkeys++];
+		k->probe_att = probe_att;
+		k->probe_column = NameStr(TupleDescAttr(
+												RelationGetDescr(fs->ss.ss_currentRelation),
+												probe_att - 1)->attname);
+		k->build_att = build_key->varattno;
+		k->build_type = build_key->vartype;
+		k->is_date = build_key->vartype == DATEOID;
 	}
-	if (probe == NULL || probe->join_retired ||
-		probe->n_join_filters + nkeys > LAKEHOUSE_JOIN_FILTERS_MAX)
+	if (probe == NULL || probe->join_retired)
 		return;
 
 	oldcxt = MemoryContextSwitchTo(build_scan->ss.ps.state->es_query_cxt);
-	build = palloc0(sizeof(*build));
+	build = palloc(sizeof(*build));
+	*build = binding;
 	probe->join_deps = lappend(probe->join_deps, build);
 	MemoryContextSwitchTo(oldcxt);
 	build->probe = probe;
+	build->build_node = build_scan->ss.ps.plan->plan_node_id;
 	build->parallel_hash = parallel_hash;
 	build->child_next = build_scan->ss.ps.ExecProcNodeReal;
 	if (preserve_first)
@@ -512,41 +587,8 @@ attach_hash_join(HashJoinState *join)
 		for (int i = 0; i < LAKEHOUSE_JOIN_FILTERS_MAX; i++)
 			filter_slot_init(&probe->local_filters[i]);
 
-	forthree(lc_probe, hj->hashkeys, lc_build, ((Hash *) hash->plan)->hashkeys,
-			 lc_op, hj->hashoperators)
-	{
-		Var		   *outer_key = hash_key_var(lfirst(lc_probe));
-		Var		   *build_key = hash_key_var(lfirst(lc_build));
-		ForeignScanState *fs;
-		LakehouseJoinKey *k;
-		AttrNumber	probe_att = InvalidAttrNumber;
-		int			hops = 0;
-		bool		is_date = false;
-
-		if (outer_key == NULL || build_key == NULL)
-			continue;
-		if (build_key->varattno > build_desc->natts ||
-			TupleDescAttr(build_desc, build_key->varattno - 1)->attisdropped ||
-			TupleDescAttr(build_desc, build_key->varattno - 1)->atttypid != build_key->vartype)
-			continue;
-		if (!clause_operator_matches(lfirst_oid(lc_op),
-									 outer_key->vartype, build_key->vartype,
-									 &is_date))
-			continue;
-		fs = probe_scan(outerPlanState(join), outer_key->varattno,
-						parallel_hash, &probe_att, &hops);
-		if (fs == NULL || fs->ss.ps.plan->parallel_aware != parallel_hash)
-			continue;
-		k = &build->keys[build->nkeys++];
-		k->probe_att = probe_att;
-		k->probe_column = NameStr(TupleDescAttr(
-												RelationGetDescr(fs->ss.ss_currentRelation),
-												probe_att - 1)->attname);
-		k->build_att = build_key->varattno;
-		k->build_type = build_key->vartype;
-		k->is_date = is_date;
-		k->slot = probe->n_join_filters++;
-	}
+	for (int i = 0; i < build->nkeys; i++)
+		build->keys[i].slot = probe->n_join_filters++;
 
 	((LakehouseExecState *) build_scan->fdw_state)->build_hook = build;
 	ExecSetExecProcNode(&build_scan->ss.ps, observe_build);
@@ -608,15 +650,14 @@ lakehouse_join_bound_dsm_init(LakehouseExecState *state,
 	 * workers: bank the prior pass's skipped-file count before zeroing DSM.
 	 */
 	if (state->dsm_epoch > 0)
-		state->join_files_skipped +=
-			pg_atomic_read_u64(&shared->join_files_skipped);
+		lakehouse_join_bound_dsm_shutdown(state);
 
 	state->dsm_epoch++;
 	shared->dsm_epoch = state->dsm_epoch;
 	shared->n_join_filters = (uint32) state->n_join_filters;
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
-	pg_atomic_init_u64(&shared->join_bound_active, 0);
+	pg_atomic_init_u64(&shared->join_bound_mask, 0);
 	memset(shared->slot_meta, 0, sizeof(shared->slot_meta));
 	for (int i = 0; i < LAKEHOUSE_JOIN_FILTERS_MAX; i++)
 		filter_slot_init(&shared->join_filters[i]);
@@ -626,6 +667,8 @@ lakehouse_join_bound_dsm_init(LakehouseExecState *state,
 	if (state->join_deps != NIL)
 	{
 		state->join_bound_active = false;
+		state->build_completed = false;
+		state->bound_before_probe = false;
 		state->join_bound_done = false;
 		state->join_retired = false;
 		state->probe_started = false;
@@ -639,6 +682,8 @@ lakehouse_join_bound_dsm_init(LakehouseExecState *state,
 			{
 				LakehouseJoinKey *k = &build->keys[i];
 
+				shared->slot_meta[k->slot].build_node = build->build_node;
+				shared->slot_meta[k->slot].build_att = k->build_att;
 				shared->slot_meta[k->slot].probe_att = k->probe_att;
 				shared->slot_meta[k->slot].build_type = k->build_type;
 				shared->slot_meta[k->slot].is_date = k->is_date;
@@ -671,7 +716,8 @@ lakehouse_join_bound_dsm_worker(LakehouseExecState *state,
 				LakehouseJoinKey *k = &build->keys[i];
 				const LakehouseJoinFilterMeta *m = &shared->slot_meta[k->slot];
 
-				if (m->probe_att != k->probe_att ||
+				if (m->build_node != build->build_node || m->build_att != k->build_att ||
+					m->probe_att != k->probe_att ||
 					m->build_type != k->build_type ||
 					m->is_date != k->is_date)
 				{
@@ -696,12 +742,24 @@ lakehouse_join_bound_dsm_worker(LakehouseExecState *state,
 void
 lakehouse_join_bound_dsm_shutdown(LakehouseExecState *state)
 {
-	if (!IsParallelWorker() && state->shared != NULL)
+	LakehouseShared *shared = state->shared;
+	uint64		active;
+
+	if (IsParallelWorker() || shared == NULL ||
+		state->dsm_accounted == state->dsm_epoch)
+		return;
+	state->dsm_accounted = state->dsm_epoch;
+	state->join_files_skipped += pg_atomic_read_u64(&shared->join_files_skipped);
+	active = pg_atomic_read_u64(&shared->join_bound_mask);
+	if (active != 0)
 	{
-		state->join_files_skipped +=
-			pg_atomic_read_u64(&state->shared->join_files_skipped);
-		if (pg_atomic_read_u64(&state->shared->join_bound_active) != 0)
-			state->join_bound_active = true;
+		/* Each installed key contributes once, even with no leader pull. */
+		state->join_bound_active = true;
+		state->build_completed = true;
+		state->bound_before_probe = true;
+		for (int i = 0; i < state->n_join_filters; i++)
+			if (active & (UINT64CONST(1) << i))
+				state->observed_build_keys += pg_atomic_read_u64(&shared->join_filters[i].keys);
 	}
 }
 
@@ -740,7 +798,13 @@ lakehouse_join_bound_pull(LakehouseExecState *state)
 		bool		shared = build->parallel_hash && state->shared != NULL;
 
 		complete = complete && (build->stopped || build->sealed || shared);
-		if (build->stopped)
+
+		/*
+		 * A cached parallel plan can run serially without DSM after
+		 * max_parallel_workers_per_gather changes. Its sibling can now depend
+		 * on an initial outer peek. Never use a local subset.
+		 */
+		if (build->stopped || (build->parallel_hash && !shared))
 			continue;
 		slots = shared ? state->shared->join_filters : state->local_filters;
 		for (int i = 0; i < build->nkeys; i++)
@@ -766,9 +830,11 @@ lakehouse_join_bound_pull(LakehouseExecState *state)
 										   lo, hi, k->is_date))
 			{
 				state->join_bound_active = true;
-				state->observed_build_keys += keys;
 				if (state->shared != NULL)
-					pg_atomic_write_u64(&state->shared->join_bound_active, 1);
+					pg_atomic_fetch_or_u64(&state->shared->join_bound_mask,
+										   UINT64CONST(1) << k->slot);
+				else
+					state->observed_build_keys += keys;
 			}
 		}
 	}
@@ -842,7 +908,7 @@ lakehouse_join_bound_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.join_key_pruning",
 							 "Use the completed hash build's key range to skip files and row groups of an Iceberg probe scan (serial and parallel joins).",
-							 NULL, &lakehouse_join_key_pruning, false,
+							 NULL, &lakehouse_join_key_pruning, true,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	previous_start = ExecutorStart_hook;
 	ExecutorStart_hook = join_bound_start;

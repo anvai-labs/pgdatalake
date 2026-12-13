@@ -123,6 +123,17 @@ def exact_score_receipt(run, batches):
             "type": str(field.type), "nullable": field.nullable, "rows": rows}
 
 
+def manifest_with_bounds():
+    manifest_schema = deepcopy(MANIFEST_SCHEMA)
+    data_field = next(f for f in manifest_schema["fields"] if f["name"] == "data_file")
+    for name, field_id in (("lower_bounds", 125), ("upper_bounds", 128)):
+        entries = avro_record(name + "_entry", [avro_field("key", field_id + 1, "int"),
+                                                avro_field("value", field_id + 2, "bytes")])
+        data_field["type"]["fields"].append(avro_field(name, field_id,
+            {"type": "array", "logicalType": "map", "items": entries}, optional=True))
+    return manifest_schema
+
+
 def write_avro(path, schema, metadata, records):
     with DataFileWriter(path.open("xb"), DatumWriter(), parse(json.dumps(schema))) as writer:
         for key, value in metadata.items():
@@ -228,13 +239,7 @@ def materialize(vector, root, location=None):
     ]
     manifest_schema = MANIFEST_SCHEMA
     if any("bounds" in file for file in vector["data_files"]):
-        manifest_schema = deepcopy(MANIFEST_SCHEMA)
-        data_field = next(f for f in manifest_schema["fields"] if f["name"] == "data_file")
-        for name, field_id in (("lower_bounds", 125), ("upper_bounds", 128)):
-            entries = avro_record(name + "_entry", [avro_field("key", field_id + 1, "int"),
-                                                    avro_field("value", field_id + 2, "bytes")])
-            data_field["type"]["fields"].append(avro_field(name, field_id,
-                {"type": "array", "logicalType": "map", "items": entries}, optional=True))
+        manifest_schema = manifest_with_bounds()
         for file, entry in zip(vector["data_files"], data_entries):
             entry["data_file"].update(file.get("bounds", {}))
     delete_entries = [

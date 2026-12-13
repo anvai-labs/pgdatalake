@@ -24,7 +24,10 @@ def statement_cache_receipts(name, query):
     would all read zeros. Returns (before, after_scan1, after_scan2)."""
     reads = ("SELECT hits, misses, fetched_bytes, used_bytes, entries "
              "FROM lakehouse.cache_stats()")
-    out = sql(name, f"{reads}; {query}; {reads}; {query}; {reads}")
+    # This assertion measures the handle LRU in isolation. Default
+    # cross-statement origin traffic is checked by origin-stats-check.
+    out = sql(name, "SET lakehouse.cross_execution_cache=0; SET lakehouse.reuse_metadata=off; "
+              f"{reads}; {query}; {reads}; {query}; {reads}")
     results = out.splitlines()
     assert [line for line in results if "|" not in line] == ["2001000", "2001000"], out
     lines = [line for line in results if "|" in line]
@@ -66,12 +69,8 @@ def main():
                     OPTIONS (table '{ns}.events');
             """)
 
-            # Spec 23 §9 turned lakehouse.reuse_scope and lakehouse.skip_file_head
-            # on by default; neither changes what these two statements show, so
-            # this drill has no OFF arm. They are two statements, and a scope
-            # ends with its statement (spec 23 §4): the second scan observes
-            # and fetches again. A file opened at its manifest length (§5)
-            # still fetches its footer and its ranges; only the HEAD goes.
+            # Under the handle-only control, closing a statement frees
+            # all data entries and the next statement must fetch again.
             a, b, c = statement_cache_receipts(name, "SELECT sum(id) FROM events")
             assert b["fetched"] > a["fetched"], (a, b)
             assert c["fetched"] > b["fetched"], (b, c)

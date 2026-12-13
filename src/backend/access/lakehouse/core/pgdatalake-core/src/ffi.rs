@@ -3173,6 +3173,12 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
     }
 }
 
+/// Per-backend limit for private Parquet spill. Zero closes the descriptor.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_disk_cache_set_kb(kb: i32) {
+    crate::reuse::ranges::set_disk_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+}
+
 /// PostgreSQL backend budget for validated Parquet ranges. Zero purges.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
@@ -3294,10 +3300,10 @@ pub struct PgDatalakeRequestStats {
     /// transaction holds open; anything else is a scope that outlived its
     /// statement.
     pub read_scopes: u64,
-    /// One-byte conditional GETs the validator sent for stored metadata
+    /// One-byte probes for retained metadata and Parquet data
     /// (spec 23 §6), counted when each is sent, whatever comes back.
     pub validate_gets: u64,
-    /// Probes answered 304, whose stored bytes were then served.
+    /// Matching 206 responses in automatic mode or 304 in validate mode.
     pub validated_reuses: u64,
     /// Stored entries dropped because the provider showed them changed,
     /// gone, replaced after validation or unqualified.
@@ -3414,6 +3420,7 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
 /// Metadata reuse policy codes (spec 23 §6). `root`, which would serve the
 /// objects a validated metadata names without a request of their own, has
 /// no code: it amends invariant I1 and is not implemented.
+pub const PG_DATALAKE_REUSE_METADATA_AUTO: i32 = 2;
 pub const PG_DATALAKE_REUSE_METADATA_OFF: i32 = 0;
 pub const PG_DATALAKE_REUSE_METADATA_VALIDATE: i32 = 1;
 
@@ -3427,7 +3434,9 @@ pub const PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT: i32 = 64 * 1024 * 1024;
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
-    crate::reuse::store::set_mode(if code == PG_DATALAKE_REUSE_METADATA_VALIDATE {
+    crate::reuse::store::set_mode(if code == PG_DATALAKE_REUSE_METADATA_AUTO {
+        crate::reuse::store::ReuseMetadata::Auto
+    } else if code == PG_DATALAKE_REUSE_METADATA_VALIDATE {
         crate::reuse::store::ReuseMetadata::Validate
     } else {
         crate::reuse::store::ReuseMetadata::Off

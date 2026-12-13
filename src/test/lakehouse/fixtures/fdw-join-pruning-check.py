@@ -53,7 +53,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(__file__))
-from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro  # noqa: E402
+from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, manifest_with_bounds, write_avro  # noqa: E402
 from publication_fixture import sql_recorded as sql  # noqa: E402
 
 UNIX_EPOCH = date(1970, 1, 1)
@@ -149,7 +149,7 @@ def write_iceberg_table(directory: Path, location: str, table_uuid,
             "data_file": data_file,
         })
     manifest = directory / "data.avro"
-    write_avro(manifest, MANIFEST_SCHEMA, {
+    write_avro(manifest, manifest_with_bounds(), {
         "schema": json.dumps(ice_schema), "schema-id": "0", "partition-spec": "[]",
         "partition-spec-id": "0", "format-version": "2", "content": "data",
     }, entries)
@@ -359,23 +359,59 @@ def exercise(db, directory):
         """)
 
         ex = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
-        parallel = (
+        # Scale estimates only, so even small dimensions can drive a real
+        # parallel hash build with the leader sitting out.
+        # sql() uses a fresh connection. Load the module before planning
+        # so stock PostgreSQL also has the dynamic stats hook installed.
+        preload = "DO $$ BEGIN PERFORM lakehouse.version(); END $$; "
+        estimate = preload + "SET lakehouse.stats_source=dynamic; SET lakehouse.plan_rows_scale=128; "
+        parallel = estimate + (
             "SET enable_nestloop = off; SET enable_mergejoin = off; "
             "SET enable_parallel_hash = on; SET max_parallel_workers_per_gather = 2; "
             "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
             "SET min_parallel_table_scan_size = 0; "
         )
-        serial = (
+        serial = estimate + (
             "SET enable_nestloop = off; SET enable_mergejoin = off; "
             "SET max_parallel_workers_per_gather = 0; "
         )
-        off, on = "SET lakehouse.join_key_pruning = off; ", "SET lakehouse.join_key_pruning = on; "
+        assert sql(db, preload + "SHOW lakehouse.join_key_pruning") == "on"
+        off, on = "SET lakehouse.join_key_pruning = off; ", ""
 
         def par_shapes(plan, label):
             nodes = list(iter_plans(plan))
             assert any(n["Node Type"] == "Hash Join" and n.get("Parallel Aware") for n in nodes), (label, plan)
             assert any(n["Node Type"] == "Gather" and n.get("Workers Launched", 0) >= 1
                        for n in nodes), (label, plan)
+
+        # An upper filter must not suppress calls within the lower join.
+        sql(db, "CREATE SEQUENCE marker")
+        volatile = (
+            "SELECT count(*),sum(f.amt) FROM (fact f JOIN dim_item i ON f.item_sk=i.i_item_sk "
+            "AND nextval('marker') + f.amt - f.amt + i.i_cat - i.i_cat <= 6) "
+            "JOIN dim_date d ON f.d_date_sk=d.d_date_sk WHERE i.i_cat=10 AND d.d_month IN (1,2); "
+            "SELECT last_value FROM marker"
+        )
+        for mode in (off, on):
+            assert sql(db, serial + mode + "SET join_collapse_limit=1; "
+                       "ALTER SEQUENCE marker RESTART WITH 1; " + volatile) == "0|\n14"
+            # Immutable arithmetic may still throw on a row outside the range.
+            sql(db, serial + mode + "SELECT sum(f.amt) FROM fact f JOIN dim_date d "
+                "ON f.d_date_sk=d.d_date_sk WHERE d.d_month IN (1,2) "
+                "AND 100000/(f.amt-6001) >= -2147483647", error="22012")
+
+        # Cached Gather plans can execute with the worker limit later
+        # clamped to zero. In that case even the planned parallel join
+        # may peek at the probe before a throwing sibling build.
+        clamped = (
+            "SET join_collapse_limit=1; SET plan_cache_mode=force_generic_plan; "
+            "PREPARE p AS SELECT count(*), sum(f.amt) FROM (fact f JOIN fact2 x ON f.d_date_sk=x.k) "
+            "JOIN dim_date d ON f.item_sk=d.d_date_sk_i8 WHERE d.d_month IN(1,2) "
+            "AND 100000/(x.v-6001)>=-2147483647; EXPLAIN (COSTS OFF) EXECUTE p; "
+            "SET max_parallel_workers_per_gather=0; EXECUTE p;"
+        )
+        for mode in (off, on):
+            assert "Gather" in sql(db, parallel + mode + clamped, error="22012")
 
         # 1. Parallel Hash Join over INT4.  Each dim_date file is read by one
         #    participant and the 450 file is the late producer.
@@ -390,6 +426,7 @@ def exercise(db, directory):
         gets_off = count_data_gets(calls, db, "fact")
         dd = {f"/warehouse/{db}/dim_date/dd-0.parquet": 0.25,
               f"/warehouse/{db}/dim_date/dd-1.parquet": 0.60}
+        delays.update(dd)
         try:
             assert sql(db, parallel + on + q_par) == want_par, "parallel union lost rows"
             par_plan = json.loads(sql(db, parallel + on + ex + q_par))[0]["Plan"]
@@ -413,13 +450,17 @@ def exercise(db, directory):
                                        + on + ex + q_par))[0]["Plan"]
         finally:
             delays.clear()
+        par_shapes(no_lead, "workers only")
         node = scan_node(no_lead, "fact")
+        assert node.get("Iceberg observed join keys") == 2, node
         assert node.get("Iceberg completed join bound") is True, node
         assert node.get("Iceberg files skipped by join", 0) >= 9, node
 
         # 1c. Three participants read one delayed build file each, so each
         #     observes one key.  Only the merged range keeps all nine files.
-        q_union = "SELECT count(*), sum(f.v) FROM fact2 f JOIN dim2 d ON f.k = d.k"
+        # The lower build predicate fixes join orientation, and cannot
+        # itself reject the decoys at k=1300 above the highest build key.
+        q_union = "SELECT count(*), sum(f.v) FROM fact2 f JOIN dim2 d ON f.k = d.k WHERE d.k >= 250"
         want_union = f"90|{fact2_sum}"
         assert sql(db, parallel + off + q_union) == want_union
         delays[f"/warehouse/{db}/dim2/d2-0.parquet"] = 0.05
@@ -464,6 +505,20 @@ def exercise(db, directory):
             assert node.get("Iceberg completed join bound") is True, (label, node)
             assert node.get("Iceberg files skipped by join", 0) >= min_skip, (label, node)
             assert node.get("Iceberg retried empty bound probe") is False, (label, node)
+
+        # Two simultaneous hash clauses from one build. Both ranges apply.
+        multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
+                 "ON f.d_date_sk = d.d_date_sk AND f.sale_date = d.d_date "
+                 "WHERE d.d_month IN (1,2)")
+        for gucs in (serial, parallel):
+            assert sql(db, gucs + off + multi) == sql(db, gucs + multi) == "2|1554003"
+            node = scan_node(json.loads(sql(db, gucs + ex + multi))[0]["Plan"], "fact")
+            assert node.get("Iceberg completed join bound") is True, node
+            assert node.get("Iceberg observed join keys") == 4, node
+        # Turning off static row-group pruning opts out of runtime narrowing too.
+        disabled = "SET lakehouse.rowgroup_pruning = off; "
+        node = scan_node(json.loads(sql(db, parallel + disabled + ex + q_par))[0]["Plan"], "fact")
+        assert "Iceberg completed join bound" not in node, node
 
         # 3. Two-level star join: the upper key reaches fact through one
         #    intermediate hash join, and the two ranges AND on one probe.
@@ -535,13 +590,22 @@ def exercise(db, directory):
             "SELECT m.mo, r.tot FROM (VALUES (1), (2)) m(mo) CROSS JOIN LATERAL ("
             "  SELECT coalesce(sum(f.amt), 0) AS tot FROM fact f "
             "  JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
-            "  WHERE d.d_month = m.mo LIMIT 1) r ORDER BY m.mo"
+            "  WHERE d.d_month = (SELECT m.mo OFFSET 0) LIMIT 1) r ORDER BY m.mo"
         )
         want_rescan = "1|781201\n2|785202"
         for label, gucs in (("serial", serial), ("parallel", parallel)):
+            gucs += "SET enable_material=off; "
             assert sql(db, gucs + off + q_rescan) == want_rescan, label
             assert sql(db, gucs + on + q_rescan) == want_rescan, label
-            node = scan_node(json.loads(sql(db, gucs + on + ex + q_rescan))[0]["Plan"], "fact")
+            plan = json.loads(sql(db, gucs + on + ex + q_rescan))[0]["Plan"]
+            node = scan_node(plan, "fact")
+            if label == "parallel":
+                par_shapes(plan, "rescan")
+                assert node.get("Iceberg completed join bound") is True, node
+                assert node.get("Iceberg files skipped by join") == 22, node
+                assert node.get("Iceberg observed join keys") == 2, node
+                assert any(n["Node Type"] == "Gather" and n["Actual Loops"] == 2
+                           for n in iter_plans(plan)), plan
             assert node.get("Iceberg rescan calls", 0) >= 1, (label, node)
             if label == "serial":
                 # A serial rescan retires pruning for the rest of the scan.

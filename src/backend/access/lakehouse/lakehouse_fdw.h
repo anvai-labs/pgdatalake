@@ -39,6 +39,8 @@ typedef struct LakehouseJoinFilterSlot
 /* Per-slot binding signature verified between leader and every worker. */
 typedef struct LakehouseJoinFilterMeta
 {
+	int			build_node;
+	AttrNumber	build_att;
 	AttrNumber	probe_att;
 	Oid			build_type;
 	bool		is_date;
@@ -74,7 +76,7 @@ typedef struct LakehouseShared
 	uint32		n_join_filters;
 	pg_atomic_uint64 join_disagreed;
 	pg_atomic_uint64 join_files_skipped;
-	pg_atomic_uint64 join_bound_active;
+	pg_atomic_uint64 join_bound_mask;	/* one bit per installed slot */
 	LakehouseJoinFilterMeta slot_meta[LAKEHOUSE_JOIN_FILTERS_MAX];
 	LakehouseJoinFilterSlot join_filters[LAKEHOUSE_JOIN_FILTERS_MAX];
 
@@ -145,6 +147,7 @@ typedef struct LakehouseExecState
 	bool		join_retired;	/* rescanned without fresh DSM: never pruned
 								 * again */
 	uint64		dsm_epoch;		/* leader: monotonic InitializeDSM pass number */
+	uint64		dsm_accounted;	/* counters banked by the leader */
 	uint64		consumed_epoch; /* dsm_epoch last pulled from shared memory */
 	LakehouseJoinFilterSlot local_filters[LAKEHOUSE_JOIN_FILTERS_MAX];
 	uint64		current_task;

@@ -4,7 +4,7 @@ Status: v1 (2026-12-05), implemented in part as of 2026-12-08. Slices 0
 (§2, measure), 1 (§4, statement scope) and 2 (§5, manifest-length open) are
 implemented, and their two settings are on by default since 2026-12-06
 (§9). Slice 3 (§6) has its `validate` mode implemented, behind a GUC that
-defaults to today's behavior; its `root` mode is planned. Slices 1 and 2
+now defaults to `auto` for PostgreSQL. The `root` mode remains planned. Slices 1 and 2
 amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
 spec 15 §6.3, spec 09 and spec 21 §6. Evidence classes follow RULES §10;
 every claim below names where it was observed.
@@ -440,7 +440,7 @@ What this establishes:
 
 ## 6. Slice 3 — cross-statement reuse: `validate` (implemented), `root` (planned)
 
-GUC `lakehouse.reuse_metadata`, enum: `off` (default) or `validate`.
+GUC `lakehouse.reuse_metadata`, enum `auto` (default), `off` or `validate`.
 `lakehouse.reuse_max_bytes`, integer bytes, default 67108864 (64 MB). Both
 `PGC_USERSET`; the first is read at each read of a metadata object, the
 second when it is set. `root` is not offered: it would serve the objects a
@@ -764,7 +764,7 @@ names are then served without requests. This is the mode that cuts request
 count for a repeated single-scan statement. The store and the validator
 above are its base.
 
-## 7. Not in this spec
+## 7. Original exclusions, superseded for private spill on 2026-12-13
 
 Data-byte reuse across statements (spec 21 Slice D; the store and validator in
 §6 are its base), a disk or cross-backend cache, caching catalog credentials
@@ -1064,7 +1064,50 @@ The core tests pin two properties.
   the older neighbor still hits. A copied result outlives the entry and
   is outside the cache's resident payload counter.
 
-### Which cache is warm? (2026-12-13)
+### Automatic policy (2026-12-13)
+
+Supersedes the disabled trial below and the historical defaults in
+§§6 and 9. Preserve the catalog walk, SQL access checks, membership,
+delete planning, exact predicate and provider decision for each object.
+Automatic mode checks an actual one-byte response with the same length
+and S3-style strong validator. For mutable metadata also compare its
+first byte. Reload changed metadata. Immutable data requires If-Match
+on every miss after the first response, even after eviction. The automatic
+path trusts the provider's strong representation identity and never infers
+access from a snapshot, credentials alone or an elapsed timer. The older
+explicit metadata `validate` mode still requires the qualified 304 behavior
+described in §6. The historical smoke's 24-digit synthetic tags exercise
+the ordinary per-handle fallback.
+
+- The automatic host policy is installed on PostgreSQL fork and stock
+  FDW. An imported worker plan has no grant to the leader's entries.
+  Bound reads and delete files retain their existing contracts.
+- The cold tier stores private, checksummed payloads in a lazily opened
+  anonymous temporary file. No daemon, reopen after restart or cross-user
+  path lookup. Only eviction writes it. Per backend retain at most 32,768
+  spans with at most 8 MiB per span. Space remains charged until rotation,
+  purge or close. Rotation drops the previous file and offsets. A checksum
+  failure or I/O error discards the backing file and yields a pinned miss.
+  Unsupported filesystems or insufficient space skip admission.
+- The disk directory is the process temporary directory. Use encrypted
+  storage where required. Separate backend budgets can contend for disk.
+  See [settings](02-sql-surface.md#automatic-read-policy--2026-12-13).
+- Reproduce [these serial controls](modules/fixtures/automatic-reader-20261213.jsonl)
+  with `scripts/perf/parallel_window_probe.py --validated` in a private
+  PostgreSQL cluster with the extension installed. The initial query uses
+  recorded stats, serial execution and the default budgeted read window.
+  For twelve synthetic files, the repeat transferred 12 Parquet bytes
+  and 3 metadata bytes. Two catalog GETs remained. With just 512 KiB
+  validated memory, disabling spill restored 2,887,776 Parquet bytes.
+  The changed-projection control first warms label footers, then reads
+  scores twice. Discarding entire overlapping disk fills left 2,402,768
+  bytes on the final pass. Retaining uncovered extents reduced that pass
+  to twelve bytes. Memory-backed temporary directories fall back to
+  ordinary reads, covered separately with TMPDIR=/dev/shm.
+  Results matched across fork and stock PG19. These are local transfer
+  counts. They do not predict a distributed or SF10 speedup.
+
+### Which cache was warm before automatic reuse? (2026-12-13)
 
 The [same-session probe](modules/fixtures/parallel-window-20261213.md) separates
 object-server warmth, a statement's live handle and a second execution.
@@ -1088,7 +1131,7 @@ use a loopback origin and a serial leader. Workers that import a plan
 keep the existing per-open path.
 [Probe results](modules/fixtures/validated-ranges-20261213.jsonl)
 
-### Design constraints for a future file tier
+### Design constraints for a future shared file tier
 
 These are proposed qualification criteria. They change no current setting.
 

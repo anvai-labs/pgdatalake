@@ -30,7 +30,10 @@ use crate::storage::{StorageError, StorageIo, Validation};
 /// through a handle that carries no storage authority, this is the read of
 /// spec 15 §6.2: the handle's block cache, then a whole-object GET.
 pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    match io.reuse_authority().filter(|_| store::enabled()) {
+    match io
+        .reuse_authority()
+        .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
+    {
         Some(authority) => validated(io, authority, key),
         None => cache::cached_get_bytes(io, key),
     }
@@ -45,7 +48,10 @@ pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
 /// validated earlier in that statement, a statement observing one snapshot
 /// (spec 23 §4).
 pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    match io.reuse_authority().filter(|_| store::enabled()) {
+    match io
+        .reuse_authority()
+        .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
+    {
         Some(authority) => validated(io, authority, key),
         None => io.get_bytes(key),
     }
@@ -94,7 +100,10 @@ fn fetch_and_keep(
     key: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
     let (bytes, meta) = io.get_bytes_with_meta(key, None)?;
-    if let Some(e_tag) = meta.e_tag.filter(|tag| strong(tag)) {
+    if let Some(e_tag) = meta
+        .e_tag
+        .filter(|tag| strong(tag) && (!store::automatic() || store::s3_validator(tag)))
+    {
         store::global().insert(
             authority,
             key,
@@ -117,6 +126,32 @@ fn probe(
     bytes: &[u8],
     e_tag: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
+    if store::automatic() {
+        if !store::s3_validator(e_tag) || bytes.is_empty() {
+            drop_entry(authority, key);
+            return fetch_and_keep(io, authority, key);
+        }
+        store::record(Event::Probe);
+        // No reliance on 304, which can precede a provider's body permission check.
+        match io.get_range_with_meta(key, 0, 1) {
+            Ok((one, meta))
+                if one == bytes[..1]
+                    && meta.size == bytes.len() as u64
+                    && meta.e_tag.as_deref() == Some(e_tag) =>
+            {
+                store::record(Event::Reuse);
+                return Ok((bytes.to_vec(), false));
+            }
+            Ok(_) => {
+                drop_entry(authority, key);
+                store::record(Event::Discard);
+                return fetch_and_keep(io, authority, key);
+            }
+            Err(error) => {
+                return Err(refused(authority, key, &error).unwrap_or(error));
+            }
+        }
+    }
     store::record(Event::Probe);
     match io.validate(key, e_tag) {
         Ok(Validation::NotModified) => {

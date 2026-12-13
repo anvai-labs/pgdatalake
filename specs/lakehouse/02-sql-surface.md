@@ -261,8 +261,8 @@ Administrators can enable `lakehouse.telemetry_plan_rows` (default off) to
 include actual rows, loops and planner estimates for serial joins and foreign
 scans. [Row and loop diagnostics](19-query-shape-taxonomy-and-cost-model.md#join-and-scan-row-estimate-diagnostics)
 A tenant Iceberg archive can persist the same typed features and a UTF-8
-JSON event. The server administrator can separately enable
-`lakehouse.join_key_pruning` (`PGC_SUSET`, default off) on eligible serial
+JSON event. The server automatically applies
+`lakehouse.join_key_pruning` (`PGC_SUSET`, default on) on eligible serial
 and parallel inner/semi hash joins over `int2`/`int4`/`int8`/`date` keys
 (scoped and unscoped published scans, up to eight AND-composed bounds per
 probe scan).
@@ -276,6 +276,33 @@ a lakehouse relation when `Hash Join` is available and either side has
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs
+
+### Automatic read policy · 2026-12-13
+
+Both PostgreSQL packages install the following settings. These are
+per-backend limits. Multiply by concurrent backends for capacity planning.
+Disk space is claimed only as data is evicted from RAM.
+
+| Setting in lakehouse | Default | Effect |
+|---|---|---|
+| rowgroup_pruning | on | Use sound static bounds and enable eligible runtime filters |
+| join_key_pruning | on | Completed-build bounds for eligible inner and semi hash joins |
+| cache_enabled | on | Statement blocks and automatic cross-statement data and metadata |
+| cache_max_bytes | 256 MiB | Existing handle-scoped block LRU |
+| cross_execution_cache | 64 MiB | Independently validated Parquet ranges, zero purges memory and spill |
+| disk_cache_max_bytes | 4 GiB | Maximum Linux backend-private spill, zero closes the file |
+| reuse_metadata | auto | Check one byte, object length and strong tag on eligible S3 reads |
+| reuse_max_bytes | 64 MiB | Metadata objects per backend |
+
+`SET LOCAL lakehouse.join_key_pruning = off` disables runtime filters.
+`SET LOCAL lakehouse.reuse_metadata = off` disables metadata validation.
+For cold data comparisons use zero for `cross_execution_cache`. Resetting
+a purged setting restores its budget and leaves the backend cold.
+[Authorization and eligibility](23-reader-reuse.md#automatic-policy-2026-12-13)
+and [local controls](modules/fixtures/automatic-reader-20261213.jsonl)
+describe which accesses can hit. The host must protect the OS temporary
+volume as table data. Use zero disk capacity where local spill is forbidden.
+
 
 The [writer settings](#writer-options-on-managed-and-foreign-tables) apply on both packages. The larger configuration block below includes proposals.
 

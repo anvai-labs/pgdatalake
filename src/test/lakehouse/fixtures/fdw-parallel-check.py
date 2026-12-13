@@ -16,6 +16,7 @@ own.  Observable contract:
 
 Run with PG* and psql pointing to a disposable fork cluster.
 """
+import hashlib
 import json
 import os
 import re
@@ -72,16 +73,11 @@ def revocable_origins(objects, *, traffic=None):
             data = objects[self.path]
             size = len(data)
             byte_range = self.headers.get("Range")
-            if traffic is not None and self.path.endswith(".parquet"):
-                if self.headers.get("If-None-Match") == '"fixture"' and byte_range == "bytes=0-0":
-                    traffic.append((self.path, True, 0))
-                    self.send_response(304)
-                    self.send_header("ETag", '"fixture"')
-                    self.end_headers()
-                    return
-                if self.headers.get("If-Match", '"fixture"') != '"fixture"':
-                    self.send_error(412)
-                    return
+            tag = ('"' + hashlib.md5(data, usedforsecurity=False).hexdigest() + '"'
+                   if traffic is not None else '"fixture"')
+            if self.headers.get("If-Match", tag) != tag:
+                self.send_error(412)
+                return
             if byte_range:
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
                 if not match or int(match[1]) >= size:
@@ -96,7 +92,7 @@ def revocable_origins(objects, *, traffic=None):
                 self.send_response(200)
             if traffic is not None:
                 traffic.append((self.path, bool(byte_range), len(data)))
-            self.send_header("ETag", '"fixture"')
+            self.send_header("ETag", tag)
             self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()

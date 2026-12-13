@@ -6,6 +6,7 @@ const KEY: &str = "table/data/a1.parquet";
 
 fn source() -> Origin {
     set_capacity(0);
+    set_disk_capacity(0);
     set_capacity(64 * 1024);
     Origin::start(test_origin::table_objects(), METADATA)
 }
@@ -45,7 +46,7 @@ fn repeat_validates_once_and_replacement_cannot_supply_a_miss() {
     assert_eq!(warm.get_range(KEY, 4, 6).unwrap(), body[4..10]);
     let requests = origin.since(mark);
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].is_probe() && requests[0].status == 304);
+    assert!(requests[0].if_match.is_some() && requests[0].status == 206);
 
     set_capacity(0);
     let mut replacement = origin.object(DATA).unwrap();
@@ -71,7 +72,7 @@ fn warm_range_never_outlives_its_authorization() {
         let requests = origin.since(mark);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].status, 206);
-        assert!(!requests[0].is_probe());
+        assert!(requests[0].if_match.is_none());
     }
     store::begin_capture();
     origin.revoke(true);
@@ -91,10 +92,10 @@ fn warm_range_never_outlives_its_authorization() {
         (1, 1, 0)
     );
     origin.revoke(false);
-    for answer in [Answer::Status(403), Answer::Natural, Answer::FullBody] {
+    for answer in [Answer::Status(403), Answer::Status(412), Answer::FullBody] {
         let mark = origin.mark();
         open(&origin, "a", 42).get_range(KEY, 0, 12).unwrap();
-        assert!(!origin.since(mark)[0].is_probe());
+        assert!(origin.since(mark)[0].if_match.is_none());
         origin.script(DATA, answer);
         assert!(open(&origin, "a", 42).get_range(KEY, 0, 12).is_err());
     }
@@ -108,9 +109,9 @@ fn disabled_reads_and_bad_validators_cannot_seed_reuse() {
     set_capacity(64 * 1024);
     for tag in [None, Some("W/\"weak\""), Some("*")] {
         origin.script(DATA, Answer::Tag(tag));
-        assert!(open(&origin, "a", 42).get_range(KEY, 0, 12).is_err());
+        assert!(open(&origin, "a", 42).get_range(KEY, 0, 12).is_ok());
     }
-    assert!(origin.since(0).iter().all(|r| !r.is_probe()));
+    assert!(origin.since(0).iter().all(|r| r.if_match.is_none()));
 }
 
 #[test]
@@ -138,7 +139,7 @@ fn concurrent_demands_share_admission_and_interrupts_cannot_consume_a_hit() {
     assert_eq!(one.unwrap(), expected[..8]);
     assert_eq!(two.unwrap(), expected[8..]);
     assert_eq!(origin.since(mark).len(), 1);
-    assert!(origin.since(mark)[0].is_probe());
+    assert!(origin.since(mark)[0].if_match.is_some());
     assert!(warm.get_range("table/data/sibling.parquet", 0, 8).is_err());
 }
 
@@ -153,7 +154,7 @@ fn capacity_evicts_files_and_refuses_oversize_or_incorrect_ranges() {
     for _ in 0..2 {
         open(&origin, "a", 1).get_range(KEY, 0, 16).unwrap();
     }
-    assert!(origin.since(0).iter().all(|r| !r.is_probe()));
+    assert!(origin.since(0).iter().all(|r| r.if_match.is_none()));
     for answer in [
         Answer::Partial("bytes 1-8/100", vec![1; 8]),
         Answer::Partial("bytes 0-7/100", vec![1; 4]),
@@ -193,4 +194,53 @@ fn overlapping_demands_cover_the_union_and_skip_holes() {
     assert_eq!(warm.get_range(KEY, 0, 32).unwrap(), bytes[..32]);
     assert_eq!(warm.get_range(KEY, 6, 21).unwrap(), bytes[6..27]);
     assert_eq!(origin.since(mark).len(), 1);
+}
+
+#[test]
+fn evicted_bytes_reopen_only_after_body_access_and_reset_discards_disk() {
+    let origin = source();
+    set_capacity(2 * OVERHEAD + 64);
+    set_disk_capacity(1024 * 1024);
+    let bytes = open(&origin, "a", 42).get_range(KEY, 0, 32).unwrap();
+    open(&origin, "a", 43).get_range(KEY, 0, 32).unwrap();
+    let mark = origin.mark();
+    assert_eq!(
+        open(&origin, "a", 42).get_range(KEY, 4, 20).unwrap(),
+        bytes[4..24]
+    );
+    let requests = origin.since(mark);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].status, 206);
+    // Busy, full and memory-backed temporary volumes must keep ordinary
+    // provider reads usable. Exercise both environments in the fixture matrix.
+    let eligible = tempfile::tempfile().is_ok_and(|file| spill::can_write(&file, 32));
+    assert_eq!(requests[0].if_match.is_some(), eligible);
+    origin.revoke(true);
+    assert!(matches!(
+        open(&origin, "a", 42).get_range(KEY, 0, 16),
+        Err(StorageError::ReadDenied(_))
+    ));
+    origin.revoke(false);
+    open(&origin, "a", 44).get_range(KEY, 0, 32).unwrap();
+    set_disk_capacity(0);
+    let mark = origin.mark();
+    open(&origin, "a", 43).get_range(KEY, 0, 8).unwrap();
+    assert!(origin.since(mark)[0].if_match.is_none());
+}
+
+#[test]
+fn automatic_validator_requires_a_quoted_s3_digest() {
+    for tag in [
+        "*",
+        "\"fixture\"",
+        "\"dd123456789012345678901234567890-01\"",
+        "\"dd123456789012345678901234567890-10001\"",
+        "W/\"dd123456789012345678901234567890\"",
+        "\"dd123456789012345678901234567890-0\"",
+    ] {
+        assert!(!store::s3_validator(tag));
+    }
+    assert!(store::s3_validator(
+        "\"dd123456789012345678901234567890-12\""
+    ));
 }

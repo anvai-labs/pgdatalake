@@ -1,0 +1,18 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"step": "cold", "ranges": 29, "validated": 0, "data_bytes": 2887776, "metadata_bytes": 4412, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "warm", "ranges": 12, "validated": 12, "data_bytes": 12, "metadata_bytes": 3, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "bypass", "ranges": 29, "validated": 0, "data_bytes": 2887776, "metadata_bytes": 4412, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "denied", "rejected": true}
+{"step": "purge", "ranges": 29, "validated": 0, "data_bytes": 2887776, "metadata_bytes": 3, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "refill", "ranges": 29, "validated": 0, "data_bytes": 2887776, "metadata_bytes": 3, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "spill", "ranges": 29, "validated": 0, "data_bytes": 2887776, "metadata_bytes": 3, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "disk", "ranges": 12, "validated": 12, "data_bytes": 12, "metadata_bytes": 3, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "disk_off", "ranges": 29, "validated": 0, "data_bytes": 2887776, "metadata_bytes": 3, "other": 5, "result": [480000, 115199760000, 3]}
+{"step": "label", "ranges": 12, "validated": 0, "data_bytes": 196608}
+{"step": "project", "ranges": 24, "validated": 12, "data_bytes": 2883336}
+{"step": "project_repeat", "ranges": 12, "validated": 12, "data_bytes": 12}
+{"step": "one_column_cold", "ranges": 24, "validated": 0, "data_bytes": 3079932}
+{"step": "one_column_repeat", "ranges": 12, "validated": 12, "data_bytes": 12}
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"step": "split_cold", "ranges": 24, "validated": 0, "data_bytes": 3079932}
+{"step": "split_repeat", "ranges": 24, "validated": 0, "data_bytes": 3079932}

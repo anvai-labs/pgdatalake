@@ -820,7 +820,16 @@ Measure live request counts, resident memory and exact result digests before
 enabling wider reuse. Treat cache files as table data and restrict their
 directory to the service identity.
 
-**Qualification amendment (2026-12-13).** D3 still governs the block cache.
+**Automatic policy (2026-12-13).** Supersedes the disabled trial below.
+Keep D3 and the existing handle LRU. On direct S3 only, automatic reuse
+requires a fresh successful one-byte read of each candidate by its new
+handle. The validator and length must match. No usable validator means
+ordinary handle reuse. Files evicted from the validated range budget can
+spill to one private anonymous temporary file. See [spec 23](23-reader-reuse.md#automatic-policy-2026-12-13).
+The earlier trial used a bodyless response that needs separate deployment
+qualification. The new default requires actual data access instead.
+
+**Superseded qualification amendment (2026-12-13).** D3 still governs the block cache.
 [Spec 21 §6.5](21-cache-performance-plan.md#65-proposed-reuse-of-parquet-data-ranges)
 adds an independently budgeted, administrator-only trial for direct S3
 Parquet reads. Retain immutable bytes in backend memory at most until
@@ -862,7 +871,7 @@ plain EXPLAIN free of origin I/O in the serving configuration. Upper
 COUNT delays origin access until the first row is demanded.
 
 Across statements (2026-12-06, [spec 23](23-reader-reuse.md) §6), behind
-`lakehouse.reuse_metadata = validate` (default `off`): a per-backend store
+`lakehouse.reuse_metadata = validate` (originally default `off`, now `auto`): a per-backend store
 keeps a metadata object's bytes with the `ETag` the provider served them
 with, keyed by the storage authority of the handle that fetched them (a
 digest), its bucket and its key, and capped by `lakehouse.reuse_max_bytes`.

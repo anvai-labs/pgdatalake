@@ -1,10 +1,27 @@
-//! Opt-in, backend-local Parquet range reuse (spec 21 §6.5).
+//! Automatic, backend-local Parquet range reuse (spec 21 §6.5).
 //! The pool owns immutable bytes. Only a live, admitted handle owns a pin.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use super::{scope, store};
-use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo, Validation};
+use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
+
+#[path = "spill.rs"]
+mod spill;
+type Cold = Arc<Mutex<spill::Disk>>;
+
+fn cold(store: &Cold) -> std::sync::MutexGuard<'_, spill::Disk> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn set_disk_capacity(bytes: u64) {
+    STORE.with(|pool| {
+        let disk = locked(pool).disk.clone();
+        cold(&disk).resize(bytes);
+    });
+}
 
 type Id = [u8; 32];
 type Pool = Arc<Mutex<Index>>;
@@ -24,12 +41,14 @@ pub(crate) fn set_capacity(bytes: u64) {
         let mut index = locked(pool);
         index.capacity = bytes;
         if bytes == 0 {
+            cold(&index.disk).clear();
             index.disqualified = false;
             index.files.clear();
             index.order.clear();
             index.used = 0;
         } else {
             index.trim(0);
+            index.evicted.clear();
         }
     });
 }
@@ -37,6 +56,7 @@ pub(crate) fn set_capacity(bytes: u64) {
 pub(crate) fn clear() {
     STORE.with(|pool| {
         let mut index = locked(pool);
+        cold(&index.disk).clear();
         index.files.clear();
         index.order.clear();
         index.used = 0;
@@ -71,30 +91,36 @@ impl File {
         }
         None
     }
+}
 
-    /// Disjoint extents missing from an already verified provider response.
-    fn gaps(&self, mut cursor: u64, end: u64) -> Vec<std::ops::Range<u64>> {
-        let first = self
-            .blocks
-            .range(..=cursor)
-            .next_back()
-            .map_or(cursor, |(&k, _)| k);
-        let mut gaps = Vec::new();
-        for (&offset, block) in self.blocks.range(first..end) {
-            if cursor < offset {
-                gaps.push(cursor..offset);
-            }
-            cursor = cursor.max(offset + block.len() as u64);
+/// Disjoint extents missing from an already verified provider response.
+fn uncovered<T>(
+    blocks: &BTreeMap<u64, T>,
+    mut cursor: u64,
+    end: u64,
+    length: impl Fn(&T) -> usize,
+) -> Vec<std::ops::Range<u64>> {
+    let first = blocks
+        .range(..=cursor)
+        .next_back()
+        .map_or(cursor, |(&k, _)| k);
+    let mut gaps = Vec::new();
+    for (&offset, block) in blocks.range(first..end) {
+        if cursor < offset {
+            gaps.push(cursor..offset);
         }
-        if cursor < end {
-            gaps.push(cursor..end);
-        }
-        gaps
+        cursor = cursor.max(offset + length(block) as u64);
     }
+    if cursor < end {
+        gaps.push(cursor..end);
+    }
+    gaps
 }
 
 #[derive(Default)]
 struct Index {
+    disk: Cold,
+    evicted: Vec<(Id, File)>,
     capacity: u64,
     disqualified: bool,
     order: BTreeSet<(u64, Id)>,
@@ -119,7 +145,11 @@ impl Index {
             let Some(&(_, id)) = self.order.first() else {
                 break;
             };
-            self.discard(&id);
+            if let Some(file) = self.files.remove(&id) {
+                self.order.remove(&(file.tick, id));
+                self.used -= file.cost;
+                self.evicted.push((id, file));
+            }
         }
     }
 
@@ -147,7 +177,7 @@ impl Index {
             if file.tag != *tag || file.len != lease.len {
                 return;
             }
-            gaps = file.gaps(offset, end);
+            gaps = uncovered(&file.blocks, offset, end, |block| block.len());
             if gaps.is_empty() {
                 return;
             }
@@ -193,10 +223,11 @@ pub(crate) struct Admissions(Mutex<BTreeMap<Id, Arc<Lease>>>);
 
 pub(crate) struct Lease {
     pool: Pool,
+    disk: Cold,
     id: Id,
     object: Id,
     len: u64,
-    pin: tokio::sync::OnceCell<Result<Arc<str>, StorageError>>,
+    pin: tokio::sync::OnceCell<Result<Option<Arc<str>>, StorageError>>,
 }
 
 /// Called only for a planned unbound S3 data task. Never for delete files,
@@ -257,7 +288,8 @@ pub(crate) fn bind(
     }
     let lease = admissions.entry(id).or_insert_with(|| {
         Arc::new(Lease {
-            pool,
+            disk: locked(&pool).disk.clone(),
+            pool: pool.clone(),
             id,
             object,
             len,
@@ -277,17 +309,13 @@ fn mismatch() -> StorageError {
     )
 }
 
-fn strong(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    (3..=128).contains(&bytes.len())
-        && bytes[0] == b'"'
-        && bytes[bytes.len() - 1] == b'"'
-        && bytes[1..bytes.len() - 1]
-            .iter()
-            .all(|b| (33..=126).contains(b) && *b != b'"')
-}
-
 impl Lease {
+    /// Before the first response, no previous handle may serve a hit.
+    /// After an unsupported validator, the active handle can cache its own bytes.
+    pub(crate) fn handle_only(&self) -> bool {
+        matches!(self.pin.get(), Some(Ok(None)))
+    }
+
     fn check<'a>(&self, response: &'a Reply, size: u64) -> Result<&'a str, StorageError> {
         if response.0.len() as u64 != size || response.1.size != self.len {
             return Err(mismatch());
@@ -296,7 +324,7 @@ impl Lease {
             .1
             .e_tag
             .as_deref()
-            .filter(|tag| strong(tag))
+            .filter(|tag| store::s3_validator(tag))
             .ok_or_else(mismatch)
     }
 
@@ -307,24 +335,22 @@ impl Lease {
         tag: Arc<str>,
     ) -> Result<Arc<str>, StorageError> {
         store::record(store::Event::Probe);
-        match io.validate_async(key, &tag).await {
-            Ok(Validation::NotModified) => {
-                store::record(store::Event::Reuse);
-                Ok(tag)
-            }
-            Ok(Validation::Changed(_)) => {
-                store::record(store::Event::Discard);
-                Err(mismatch())
-            }
-            Err(error) => {
-                match error {
-                    StorageError::ReadDenied(_) => store::record(store::Event::Denial),
-                    StorageError::ReadInterrupted => (),
-                    _ => store::record(store::Event::Discard),
+        let result = io
+            .fetch_range(key, 0, 1, Some(&tag))
+            .await
+            .and_then(|reply| {
+                if self.check(&reply, 1)? != &*tag {
+                    return Err(mismatch());
                 }
-                Err(error)
-            }
+                Ok(tag)
+            });
+        match &result {
+            Ok(_) => store::record(store::Event::Reuse),
+            Err(StorageError::ReadDenied(_)) => store::record(store::Event::Denial),
+            Err(StorageError::ReadInterrupted) => (),
+            Err(_) => store::record(store::Event::Discard),
         }
+        result
     }
 
     pub(crate) async fn read(
@@ -342,10 +368,12 @@ impl Lease {
                 }
                 let mut index = locked(&self.pool);
                 index.discard(&self.id);
+                cold(&self.disk).forget(&self.id);
                 // The transport cannot distinguish malformed answers from other
                 // HTTP failures. Stop admitting new files until an explicit reset.
                 if matches!(error, StorageError::Http(_)) {
                     index.disqualified = true;
+                    cold(&self.disk).clear();
                     index.files.clear();
                     index.order.clear();
                     index.used = 0;
@@ -373,27 +401,45 @@ impl Lease {
                 let candidate = locked(&self.pool)
                     .files
                     .get(&self.id)
-                    .map(|f| (f.len, f.tag.clone()));
+                    .map(|f| (f.len, f.tag.clone()))
+                    .or_else(|| cold(&self.disk).candidate(&self.id));
                 if let Some((len, tag)) = candidate {
                     if len != self.len {
                         return Err(mismatch());
                     }
-                    return self.probe(io, key, tag).await;
+                    return self.probe(io, key, tag).await.map(Some);
                 }
                 let response = io.fetch_range(key, start, size, None).await?;
-                let tag: Arc<str> = Arc::from(self.check(&response, size)?);
+                if response.0.len() as u64 != size || response.1.size != self.len {
+                    return Err(mismatch());
+                }
+                // A non-S3-style validator cannot opt this file into reuse.
+                let tag = response
+                    .1
+                    .e_tag
+                    .as_deref()
+                    .filter(|tag| store::s3_validator(tag))
+                    .map(Arc::from);
                 first = Some(response);
                 Ok(tag)
             })
             .await
             .as_ref()
             .map_err(Clone::clone)?;
+        let Some(pin) = pin else {
+            return match first {
+                Some(reply) => Ok(reply),
+                None => io.fetch_range(key, start, size, None).await,
+            };
+        };
         let response = if let Some(response) = first {
             response
         } else {
             if crate::cache::enabled() {
                 let hit = locked(&self.pool).lookup(&self.id, pin, start, size);
-                if let Some(bytes) = hit {
+                if let Some(bytes) =
+                    hit.or_else(|| cold(&self.disk).lookup(&self.id, pin, start, size))
+                {
                     return Ok((
                         bytes,
                         ObjectMetadata {
@@ -410,7 +456,14 @@ impl Lease {
             response
         };
         if crate::cache::enabled() {
-            locked(&self.pool).insert(self, pin, start, &response.0);
+            let retired = {
+                let mut index = locked(&self.pool);
+                index.insert(self, pin, start, &response.0);
+                std::mem::take(&mut index.evicted)
+            };
+            for (id, file) in retired {
+                cold(&self.disk).spill(id, &file);
+            }
         }
         Ok(response)
     }

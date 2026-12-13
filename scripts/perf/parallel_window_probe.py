@@ -1,4 +1,9 @@
-"""Measure parallel reader demand with a disposable fork and loopback origins."""
+"""Measure reader demand with a disposable instance and loopback origins.
+
+The --validated positive disk control requires a Linux backend with a
+disk-backed temporary directory, >1 GiB free and >1,024 available inodes.
+The Rust tests also check the ordinary-read fallback on unsupported volumes.
+"""
 from collections import Counter
 from contextlib import closing
 from importlib import import_module
@@ -45,15 +50,20 @@ def check_capacity(cur, traffic, size):
 def check_validated(cur, traffic, size, files, denied):
     """Reopen the same files under fresh statement handles, then revoke one."""
     cur.execute("SET max_parallel_workers_per_gather = 0")
-    cur.execute("SET lakehouse.read_window_growth = 'bulk'")
-    cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache'))")
-    assert cur.fetchone() == (0,)
+    cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache')), "
+                "pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')), "
+                "current_setting('lakehouse.reuse_metadata')")
+    assert cur.fetchone() == (64 * 1024**2, 4 * 1024**3, "auto")
     query = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
-    for step in ("off", "cold", "warm", "bypass", "denied", "purge", "refill"):
-        if step in ("cold", "refill"):
-            cur.execute("SET lakehouse.cross_execution_cache='16MB'")
-        if step == "purge":
+    for step in ("cold", "warm", "bypass", "denied", "purge", "refill", "spill", "disk", "disk_off"):
+        if step in ("purge", "spill"):
+            cur.execute("SET lakehouse.cross_execution_cache=0")
+        if step == "refill":
             cur.execute("RESET lakehouse.cross_execution_cache")
+        if step == "spill":
+            cur.execute("SET lakehouse.cross_execution_cache='512kB'")
+        if step == "disk_off":
+            cur.execute("SET lakehouse.disk_cache_max_bytes=0")
         if step in ("bypass", "denied"):
             cur.execute("SET lakehouse.cache_enabled = %s", ("off" if step == "bypass" else "on",))
         if step == "denied":
@@ -74,21 +84,42 @@ def check_validated(cur, traffic, size, files, denied):
         assert result == (size, size * (size - 1) // 2, 3)
         data = [(p, n) for p, part, n in traffic if part and p.endswith(".parquet")]
         denied_path = data[0][0]
-        probes = sum(n == 0 for _, n in data)
+        probes = sum(n == 1 for _, n in data)
         fetched = sum(n for _, n in data)
+        meta = [n for p, _, n in traffic if p.startswith("/warehouse/") and not p.endswith(".parquet")]
         print(json.dumps(dict(step=step, ranges=len(data), validated=probes, data_bytes=fetched,
+                              metadata_bytes=sum(meta),
                               other=len(traffic)-len(data), result=result)), flush=True)
         assert len(set(path for path, _ in data)) == files
-        if step == "off":
+        if step == "cold":
             baseline = fetched
             assert baseline > 0
-        if step == "warm":
-            assert probes == len(data) == files and fetched == 0
+        if step in ("warm", "disk"):
+            assert probes == len(data) == files and fetched == files
+            assert meta == [1, 1, 1]
+        elif step == "disk_off":
+            assert fetched > files and probes < files
         else:
             assert probes == 0 and fetched == baseline
 
+    # A changed projection can overlap an earlier spilled footer.
+    cur.execute("RESET lakehouse.disk_cache_max_bytes")
+    cur.execute("SET lakehouse.read_window_growth='bulk'")
+    cur.execute("SET lakehouse.cross_execution_cache=0")
+    cur.execute("SET lakehouse.cross_execution_cache='512kB'")
+    for step in ("label", "project", "project_repeat"):
+        traffic.clear()
+        label = step == "label"
+        cur.execute("SELECT count(DISTINCT label) FROM events" if label else "SELECT sum(score) FROM events")
+        assert cur.fetchone() == ((3,) if label else (size * (size - 1) // 2,))
+        data = [n for p, part, n in traffic if part and p.endswith(".parquet")]
+        print(json.dumps(dict(step=step, ranges=len(data), validated=data.count(1),
+                              data_bytes=sum(data))), flush=True)
+        if step == "project_repeat":
+            assert len(data) == data.count(1) == files
+
     # A single projected column overlaps the already cached footer.
-    cur.execute("RESET lakehouse.cross_execution_cache")
+    cur.execute("SET lakehouse.cross_execution_cache=0")
     check_projection(cur, traffic, size, files, split_bucket=False)
 
 
@@ -104,11 +135,11 @@ def check_projection(cur, traffic, size, files, split_bucket):
         assert cur.fetchone() == (size * (size - 1) // 2,)
         data = [n for p, part, n in traffic if part and p.endswith(".parquet")]
         print(json.dumps(dict(step=f"{control}_{attempt}", ranges=len(data),
-                              validated=data.count(0), data_bytes=sum(data))), flush=True)
+                              validated=data.count(1), data_bytes=sum(data))), flush=True)
         if not split_bucket and attempt == "repeat":
-            assert len(data) == data.count(0) == files
+            assert len(data) == data.count(1) == files
         else:
-            assert data and all(data)
+            assert data and min(data) > 1
 
 
 def probe(db, directory, capacity, validated, split_bucket=False):
@@ -150,6 +181,9 @@ def probe(db, directory, capacity, validated, split_bucket=False):
             return check_projection(cur, traffic, size, files, split_bucket=True)
         if validated:
             return check_validated(cur, traffic, size, files, denied)
+        # Isolate the per-handle LRU and window controls from automatic reuse.
+        cur.execute("SET lakehouse.cross_execution_cache=0")
+        cur.execute("SET lakehouse.reuse_metadata=off")
         if capacity:
             return check_capacity(cur, traffic, size)
         cur.execute("SET lakehouse.scan_parallelism = 4")

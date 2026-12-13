@@ -1,0 +1,268 @@
+//! Cold Parquet ranges for one backend. Only the range lease decides access.
+//! The descriptor is anonymous and never exported. Rotation drops all offsets.
+use ring::digest::{digest, SHA256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+
+use super::{File as Resident, Id};
+
+// Bound bookkeeping separately from physical bytes, including tiny ranges.
+const MAX_BLOCKS: usize = 32_768;
+const MAX_BLOCK: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Disk {
+    budget: u64,
+    bank: Option<Bank>,
+}
+
+#[derive(Default)]
+struct Bank {
+    spool: Option<File>,
+    tail: u64,
+    entries: BTreeMap<Id, Record>,
+    blocks: usize,
+}
+
+struct Record {
+    tag: Arc<str>,
+    len: u64,
+    spans: BTreeMap<u64, Span>,
+}
+
+struct Span {
+    position: u64,
+    size: usize,
+    hash: ring::digest::Digest,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn headroom(available: u64, inodes: u64, bytes: u64) -> bool {
+    inodes > 1024 && available.saturating_sub(bytes) >= (1 << 30).max(available / 10)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn can_write(file: &File, bytes: u64) -> bool {
+    use rustix::fs::{fstatfs, fstatvfs};
+    // Linux TMPFS_MAGIC and RAMFS_MAGIC. Memory-backed spill would defeat
+    // the resident budget. An unavailable filesystem query declines a fill.
+    if !fstatfs(file).is_ok_and(|s| !matches!(s.f_type, 0x0102_1994 | 0x8584_58f6)) {
+        return false;
+    }
+    fstatvfs(file).is_ok_and(|s| headroom(s.f_bavail.saturating_mul(s.f_frsize), s.f_favail, bytes))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn can_write(_: &File, _: u64) -> bool {
+    false
+}
+
+impl Disk {
+    pub(super) fn resize(&mut self, budget: u64) {
+        if budget != self.budget || budget == 0 {
+            self.clear();
+            self.budget = budget;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.bank = None;
+    }
+
+    pub(super) fn forget(&mut self, id: &Id) {
+        if let Some(bank) = &mut self.bank {
+            // Append-only space stays charged until rotation.
+            bank.entries.remove(id);
+        }
+    }
+
+    pub(super) fn candidate(&self, id: &Id) -> Option<(u64, Arc<str>)> {
+        let record = self.bank.as_ref()?.entries.get(id)?;
+        Some((record.len, record.tag.clone()))
+    }
+
+    pub(super) fn spill(&mut self, id: Id, resident: &Resident) {
+        if self.budget == 0 || !cfg!(target_os = "linux") {
+            return;
+        }
+        let bank = self.bank.get_or_insert_with(Bank::default);
+        let spans = bank.entries.get(&id).map(|entry| &entry.spans);
+        let mut pending = Pending::new(resident, spans);
+        if pending.parts.is_empty() {
+            return;
+        }
+        if bank.tail + pending.size > self.budget || bank.blocks + pending.parts.len() > MAX_BLOCKS
+        {
+            // The old coverage goes away with its file. Recompute every
+            // offset and reservation from the complete incoming ranges.
+            pending = Pending::new(resident, None);
+            if pending.size > self.budget || pending.parts.len() > MAX_BLOCKS {
+                return;
+            }
+            *bank = Bank::default();
+        }
+        if bank.append(id, resident, pending).is_err() {
+            // Partial writes never publish a valid offset.
+            self.clear();
+        }
+    }
+
+    pub(super) fn lookup(&mut self, id: &Id, tag: &str, start: u64, size: u64) -> Option<Vec<u8>> {
+        let bank = self.bank.as_mut()?;
+        let record = bank.entries.get(id)?;
+        if &*record.tag != tag {
+            return None;
+        }
+        if let Ok(bytes) = record.read(bank.spool.as_mut()?, start, start.checked_add(size)?) {
+            bytes
+        } else {
+            self.clear();
+            None
+        }
+    }
+}
+
+struct Pending<'a> {
+    parts: Vec<(u64, &'a [u8])>,
+    size: u64,
+}
+
+impl<'a> Pending<'a> {
+    fn new(file: &'a Resident, spans: Option<&BTreeMap<u64, Span>>) -> Self {
+        let mut parts = Vec::new();
+        let mut size = 0;
+        let empty = BTreeMap::new();
+        for (&base, bytes) in &file.blocks {
+            for gap in super::uncovered(
+                spans.unwrap_or(&empty),
+                base,
+                base + bytes.len() as u64,
+                |span| span.size,
+            ) {
+                let from = usize::try_from(gap.start - base).unwrap();
+                let to = usize::try_from(gap.end - base).unwrap();
+                let mut offset = gap.start;
+                for part in bytes[from..to].chunks(MAX_BLOCK) {
+                    parts.push((offset, part));
+                    offset += part.len() as u64;
+                    size += part.len() as u64;
+                }
+            }
+        }
+        Self { parts, size }
+    }
+}
+
+impl Bank {
+    fn append(&mut self, id: Id, file: &Resident, pending: Pending<'_>) -> std::io::Result<()> {
+        if self.spool.is_none() {
+            self.spool = Some(tempfile::tempfile()?);
+        }
+        let spool = self.spool.as_mut().unwrap();
+        if !can_write(spool, pending.size) {
+            return Ok(());
+        }
+        spool.seek(SeekFrom::Start(self.tail))?;
+        let record = self.entries.entry(id).or_insert_with(|| Record {
+            len: file.len,
+            tag: file.tag.clone(),
+            spans: BTreeMap::new(),
+        });
+        if record.len != file.len || record.tag != file.tag {
+            return Ok(());
+        }
+        for (offset, part) in pending.parts {
+            spool.write_all(part)?;
+            record.spans.insert(
+                offset,
+                Span {
+                    position: self.tail,
+                    size: part.len(),
+                    hash: digest(&SHA256, part),
+                },
+            );
+            self.tail += part.len() as u64;
+            self.blocks += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Record {
+    fn read(
+        &self,
+        spool: &mut File,
+        mut cursor: u64,
+        end: u64,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let Some((&first, _)) = self.spans.range(..=cursor).next_back() else {
+            return Ok(None);
+        };
+        let mut result = Vec::new();
+        for (&start, span) in self.spans.range(first..end) {
+            if start > cursor || start + span.size as u64 <= cursor {
+                return Ok(None);
+            }
+            let mut part = vec![0; span.size];
+            spool.seek(SeekFrom::Start(span.position))?;
+            spool.read_exact(&mut part)?;
+            if digest(&SHA256, &part).as_ref() != span.hash.as_ref() {
+                return Err(std::io::Error::other("cold range checksum mismatch"));
+            }
+            let stop = end.min(start + span.size as u64);
+            result.extend_from_slice(
+                &part[usize::try_from(cursor - start).unwrap()
+                    ..usize::try_from(stop - start).unwrap()],
+            );
+            cursor = stop;
+            if cursor == end {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reserve_space_and_inodes_before_spilling() {
+        assert!(!headroom(1 << 30, 2048, 1));
+        assert!(!headroom(4 << 30, 1, 64));
+        assert!(headroom(4 << 30, 2048, 64));
+    }
+
+    #[test]
+    fn invalid_extent_is_a_miss_and_drops_the_bank() {
+        let id = [5; 32];
+        let mut bank = Bank {
+            spool: Some(tempfile::tempfile().unwrap()),
+            ..Bank::default()
+        };
+        bank.spool.as_mut().unwrap().write_all(b"bad").unwrap();
+        bank.entries.insert(
+            id,
+            Record {
+                tag: Arc::from("t"),
+                len: 3,
+                spans: BTreeMap::from([(
+                    0,
+                    Span {
+                        position: 0,
+                        size: 3,
+                        hash: digest(&SHA256, b"abc"),
+                    },
+                )]),
+            },
+        );
+        let mut disk = Disk {
+            budget: 10,
+            bank: Some(bank),
+        };
+        assert!(disk.lookup(&id, "t", 0, 3).is_none());
+        assert!(disk.candidate(&id).is_none());
+    }
+}

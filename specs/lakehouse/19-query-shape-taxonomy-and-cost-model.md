@@ -108,6 +108,16 @@ file and group counts from the shared Rust plan and batch stream.
 | Variable geometry and policy | The v1 event groups `executor`, `origin`, `shape`, `coverage` and a `scans` array. Each scan carries its plan-node ID, projected field counts by fixed/variable width and nullability, estimated plan width, window policy, opened file sizes from manifests, task counts, groups, and requested/peak granted open concurrency and grant waits. A nullable join-bound record describes build completion, observed keys and whether completion preceded first probe demand. |
 | Retain history on Iceberg | The tenant archive takes the same six ordinary scalar columns plus `reader_event text` (UTF-8 JSON). Long training scans can project those physical Parquet columns. Upgrade both the managed table and its enrolled Iceberg schema. Existing archives can drain historical scalar-only rows. New events stay in the local retention window until the complete archive schema is available. The operator share function refuses the private raw-event archive. |
 
+**Parallel join bounds (2026-12-13).** For an eligible parallel FDW
+probe, `files.join_skipped` and `join_bound.observed_nonnull_keys` include
+all participants. The leader accounts for each DSM epoch once, including
+when it did not pull any rows. Count skipped file claims and non-NULL key
+observations in the installed slots across passes. A build row contributing
+to two slots can count twice. Active and complete flags describe the most
+recent pass. A retry can reopen a previously skipped file, so derive actual
+savings from the matching request controls. Other scan counters retain their
+existing scope. See [module 02d](modules/02d-embedded-published-reader.md#physical-tile-selection).
+
 **Managed row-group coverage.** The optional `coverage.managed_published`
 object records `file_opens`, `row_groups_examined` and `row_groups_pruned`.
 One `tableam_getnextslot` claim of a published file handle counts once. Groups

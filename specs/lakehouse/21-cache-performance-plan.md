@@ -1034,7 +1034,7 @@ gates in §6.
 
 The existing [metadata policy](23-reader-reuse.md) validates whole
 metadata objects with a conditional range read when
-`lakehouse.reuse_metadata = validate`. Its default is off and
+`lakehouse.reuse_metadata = validate`. Its former default was off. Automatic mode now checks body access.
 `lakehouse.reuse_max_bytes` caps that store. It can refetch changed
 metadata. Sections 6.2 through 6.5 govern immutable Parquet data.
 The original design deferred implementation. The 2026-12-13 amendment
@@ -1243,6 +1243,8 @@ footer with bytes validated for a different generation.
    under a new handle.
 
 #### Backend-local qualification of §6.5
+
+Superseded by the automatic policy at the end of this document. The following receipt records the earlier trial.
 
 Amended 2026-12-13. For operator qualification only, `lakehouse.cross_execution_cache` is a
 separate per-backend KiB budget. Zero disables and clears it. The default
@@ -1777,3 +1779,38 @@ per-query byte deltas are in the committed artifact.
   lower): zero-gap adjacency guarantees no *wasted* bytes inside a
   merged range; the residual delta is over-read rounding on un-coalesced
   chunk GETs in the OFF arm.
+
+## 2026-12-13 · Automatic reader policy after #307
+
+Supersedes the disabled trial and the undecided disk tier in §6 for the
+PostgreSQL host. A default cannot presume a particular deployment's
+conditional-304 semantics. Automatic reuse instead requires actual body
+access on every new handle. For unbound S3 with a strong, quoted S3-style
+validator (32 hex digits, optional multipart count), check one byte by
+GET and compare the returned validator and full length. For immutable data
+pin that GET and later misses with If-Match. For a metadata change, fetch
+the complete current object. No usable validator means ordinary reads.
+A failed authorization never returns retained bytes. Manual metadata
+validate retains its existing 304 qualification contract. No extension
+of authority to bound, local or imported worker reads.
+
+    current SQL access -> snapshot + delete plan -> live S3 grant
+                                                       |
+    hot RAM <--- exact coverage <--- validated file ----+
+    cold disk <--- evicted ranges      | missing bytes
+                                        +--> pinned origin
+
+The PostgreSQL defaults enable row-group and eligible completed-build
+pruning, retain statement-scoped blocks (256 MiB), budget 64 MiB for
+validated data and 64 MiB for metadata, and allow up to 4 GiB for cold
+ranges per backend. Budgets are ceilings, never reservations. Disk is
+lazy and private to this process. On Linux check actual free space and
+inodes, refuse memory filesystems and retain free-space headroom.
+Use an anonymous temporary file, integrity checks and a bounded directory
+of extents. Restart cold. No sharing of bytes, access decisions or files
+between workers. Disable disk independently with zero. Zeroing the data
+budget purges both data tiers. Bypass both with cache_enabled off.
+
+Require coverage of selective projections, changed objects, denial,
+revocation, disjoint spans, cold-tier pressure, corruption, exhausted
+space, exact budgets, and a default-versus-disabled SQL comparison.

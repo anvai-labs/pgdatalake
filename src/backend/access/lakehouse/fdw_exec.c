@@ -732,6 +732,7 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		if (state->join_deps != NIL)
 		{
 			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);
+			ExplainPropertyUInteger("Iceberg observed join keys", NULL, state->observed_build_keys, es);
 			ExplainPropertyBool("Iceberg completed join bound", state->join_bound_active, es);
 			ExplainPropertyUInteger("Iceberg files skipped by join", NULL, state->join_files_skipped, es);
 		}

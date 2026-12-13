@@ -120,7 +120,12 @@ def main():
             assert len(default_rows) == 2, defaults
             one, two = [[int(x) for x in line.split("|")] for line in default_rows]
             assert one[0] == two[0] == 0, ("a file open sent a HEAD under the defaults", one, two)
-            assert one[1] >= 1 and two[1] == one[1], ("two scans made two walks", one, two)
+            # Cold metadata uses whole GETs. With the Trino S3 fixture
+            # the next statement validates each metadata object and data file
+            # with one actual byte even though the join reads the table twice.
+            assert one[1] >= 1 and two[1] == 0, ("warm metadata refetched", one, two)
+            assert two[2] == one[1] + 1, ("expected one data file and one metadata walk", one, two)
+            assert two[3] == two[2] < one[3], ("expected one-byte validations", one, two)
             assert one[2] >= 1 and one[3] > 0 and two[2] >= 1 and two[3] > 0, (one, two)
             print(f'{{"case": "reader-reuse-defaults", "head_gets": {two[0]}, '
                   f'"whole_gets_one_scan": {one[1]}, "whole_gets_two_scans": {two[1]}, '

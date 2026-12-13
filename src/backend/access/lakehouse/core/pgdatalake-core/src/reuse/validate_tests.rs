@@ -1249,3 +1249,16 @@ fn only_an_unbound_s3_handle_carries_a_store_authority() {
     .unwrap();
     assert!(local.reuse_authority().is_none());
 }
+
+#[test]
+fn automatic_metadata_removal_is_one_discard_and_no_authorization_failure() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let _mode = store::test_mode(ReuseMetadata::Auto);
+    scope::set_mode(ReuseScope::Off);
+    assert_eq!(scan(&origin).0, 42);
+    origin.remove(&test_origin::object_path(METADATA));
+    store::begin_capture();
+    assert!(matches!(try_scan(&origin), Err(StorageError::NotFound(_))));
+    assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+    assert!(matches!(held(&origin, METADATA), Held::Absent));
+}
