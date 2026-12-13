@@ -1,3 +1,4 @@
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -28,6 +29,7 @@ from pinned_receipt import (
     WARMUP_TAKEN,
 )
 
+import q35_delivery as delivery
 from sweep99 import query_files, summarize
 
 
@@ -875,6 +877,131 @@ class ReusePairReceiptTest(unittest.TestCase):
                     for observed in [canary["warmup"], *canary["samples"]]:
                         self.assertNotIn("cache", observed)
                     self.assertEqual(cur.fetchone.call_count, 2)
+
+
+class Q35DeliveryEvidence(unittest.TestCase):
+    def setUp(self):
+        # The same object is opened independently twice. A partial hit
+        # leaves a conditional origin miss under the first open.
+        self.plan = dict(profile=delivery.PROFILE, run="a"*64, owner="b"*64, configuration="c"*64,
+                         opens=[dict(object="d"*64, generation="e"*64, length=32,
+                                     spans=[[8, 5], [16, 8]], retained=[[8, 5]]),
+                                dict(object="d"*64, generation="e"*64, length=32,
+                                     spans=[[8, 5]], retained=[[8, 5]])])
+        self.sample = dict(profile=delivery.PROFILE, run="a"*64, owner="b"*64, configuration="c"*64,
+                           result=delivery.oracle(), tiers=[["disk", "origin"], ["memory"]],
+                           origin=dict(range_gets=3, range_bytes=10),
+                           delivery_v1=dict(handle_hits=0, handle_bytes=0, memory_hits=1, memory_bytes=5,
+                                            disk_hits=1, disk_bytes=5, validation_probes=2, validated_objects=2))
+
+        def get(handle, start, size):
+            return dict(handle=handle, method="GET", object="d"*64, condition="e"*64, generation="e"*64,
+                        status=206, start=start, size=size, total=32, body_bytes=size)
+
+        self.provider = dict(profile=delivery.PROFILE, run="a"*64, attempts=[get(0, 0, 1), get(0, 16, 8), get(1, 0, 1)])
+        self.capture_demand()
+
+    def capture_demand(self):
+        self.sample["observed"] = [{key: deepcopy(opened[key]) for key in ("object", "generation", "length", "spans")}
+                                   for opened in self.plan["opens"]]
+
+    def test_receipt_requires_the_frozen_plan_and_unambiguous_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = [Path(folder) / key for key in ("plan", "sample", "provider")]
+            for path, data in zip(files, (self.plan, self.sample, self.provider)):
+                path.write_text(json.dumps(data))
+            frozen = hashlib.sha256(files[0].read_bytes()).hexdigest()
+            argv = ["q35_delivery", "--profile", delivery.PROFILE, "--plan-sha256", frozen, *map(str, files)]
+            with patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=StringIO) as output:
+                delivery.main()
+                self.assertEqual(json.loads(output.getvalue())["cache_served_bytes"], 10)
+            for path, content in [(files[0], " " + files[0].read_text()),
+                                  (files[2], '{"attempts":[],' + files[2].read_text()[1:])]:
+                original = path.read_text()
+                path.write_text(content)
+                with patch.object(sys, "argv", argv), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as error:
+                    delivery.main()
+                self.assertEqual(error.exception.code, 2)
+                path.write_text(original)
+
+    def test_two_opens_promotion_and_miss(self):
+        result = delivery.verify(self.plan, self.sample, self.provider)
+        self.assertEqual(result["cache_served_bytes"], 10)
+        self.assertEqual(result["range_bytes"], 10)
+        self.assertEqual(result["demand_bytes"], 18)
+        self.assertEqual(result["probes"], 2)
+        # Reading a range strictly inside the retained block is valid.
+        for opened in self.plan["opens"]:
+            opened["retained"] = [[0, 2], [7, 6]]
+        self.assertEqual(delivery.verify(self.plan, self.sample, self.provider), result)
+
+    def test_reject_a_second_open_dropping_the_same_objects_probe(self):
+        self.plan["opens"][1]["retained"] = []
+        self.sample["tiers"][1] = ["origin"]
+        self.provider["attempts"][2].update(start=8, size=5, body_bytes=5)
+        self.sample["delivery_v1"].update(validation_probes=1, validated_objects=1, memory_hits=0, memory_bytes=0)
+        self.sample["origin"].update(range_bytes=14)
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+    def test_reject_consistent_but_unrepresentable_counters(self):
+        maximum = 2**63 - 1
+        for opened in self.plan["opens"]:
+            opened.update(length=maximum, retained=[[0, 1]], spans=[[0, 1]])
+        for event in self.provider["attempts"]:
+            event.update(total=maximum)
+        self.plan["opens"][0]["spans"].append([1, maximum - 1])
+        self.provider["attempts"][1].update(start=1, size=maximum - 1, body_bytes=maximum - 1)
+        self.sample["delivery_v1"].update(disk_bytes=1, memory_bytes=1)
+        self.sample["origin"].update(range_bytes=maximum+1)
+        self.capture_demand()
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+        for opened in self.plan["opens"]:
+            opened.update(retained=[[0, maximum]], spans=[[0, maximum]]*2)
+        self.provider["attempts"].pop(1)
+        self.sample.update(tiers=[["memory", "memory"]]*2)
+        self.sample["delivery_v1"].update(memory_hits=4, memory_bytes=4*maximum, disk_hits=0, disk_bytes=0)
+        self.sample["origin"].update(range_gets=2, range_bytes=2)
+        self.capture_demand()
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+    def test_reject_wrong_profile_missing_probe_replacement_and_invented_delivery(self):
+        for change in (
+            lambda p, s, w: p.update(profile="statement-local"),
+            lambda p, s, w: s.update(owner="f"*64),
+            lambda p, s, w: s["result"].update(row_count=2),
+            lambda p, s, w: w.update(run="f"*64),
+            lambda p, s, w: w["attempts"].pop(),
+            lambda p, s, w: w["attempts"].reverse(),
+            lambda p, s, w: w["attempts"][0].update(status=403),
+            lambda p, s, w: w["attempts"][0].update(method="HEAD"),
+            lambda p, s, w: w["attempts"][1].update(generation="f"*64),
+            lambda p, s, w: w["attempts"][1].update(condition=None),
+            lambda p, s, w: w["attempts"][1].update(body_bytes=7),
+            lambda p, s, w: w["attempts"][2].update(handle=0),
+            lambda p, s, w: w["attempts"][0].update(size=True),
+            lambda p, s, w: s["observed"][1].update(spans=[[9, 5]]),
+            lambda p, s, w: s["observed"][0].update(object="f"*64),
+            lambda p, s, w: s["tiers"][0].append("memory"),
+            lambda p, s, w: s["tiers"][0].__setitem__(1, "disk"),
+            lambda p, s, w: s["delivery_v1"].update(memory_hits=2, memory_bytes=10),
+            lambda p, s, w: s["origin"].update(range_bytes=8),
+            lambda p, s, w: p["opens"][0].update(length=18),
+            lambda p, s, w: p["opens"][0].update(retained=[[8, 4]]),
+            lambda p, s, w: p["opens"][1].update(retained=[[9, 5]]),
+            lambda p, s, w: p["opens"][1].update(generation="f"*64),
+            lambda p, s, w: w["attempts"].append(w["attempts"][0]),
+            lambda p, s, w: w.update(denials=1),
+            lambda p, s, w: p["opens"][0].update(retained=[[8, 5], [8, 5]]),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                records = deepcopy((self.plan, self.sample, self.provider))
+                change(*records)
+                with self.assertRaises(ValueError):
+                    delivery.verify(*records)
 
 
 if __name__ == "__main__":

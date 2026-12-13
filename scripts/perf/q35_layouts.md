@@ -285,3 +285,57 @@ only. A different reader path or layout needs separate qualification.
 
 These checks do not independently verify traffic. Retain raw receipts
 for comparison with storage logs.
+
+## Reconcile one validated warm sample offline
+
+The optional `q35-validated-ranges-v1` profile checks the **data range**
+portion of one serial, ordered SF10 sample. Keep the original layout
+experiment and its `valid_io` checks unchanged. This profile needs extra
+instrumentation. The aggregate sweep CSV alone cannot supply these records.
+Use the [small synthetic example](test_pinned_receipt.py) in
+`Q35DeliveryEvidence` for field names, units and mutation controls.
+
+1. Before sampling, select the profile and freeze a private plan. Give the
+   run a fresh opaque ID. Identify the owner incarnation and the frozen
+   configuration with SHA-256 digests. Include the build, host, table pins,
+   statistics, effective settings, worker budget and SQL in the configuration
+   identity. Use only lower-case 64-digit hex identifiers. Exclude credentials
+   and grant material. Preserve the plan's file hash outside the run.
+2. Populate `opens` from an independent reference demand capture and prewarm
+   inventory. Each entry is a handle and object pair in open order, including
+   repeated opens of one object. Record the framed scoped object fingerprint,
+   generation fingerprint, byte length, demanded `spans` in order and
+   `retained` coverage at admission. Both lists contain [offset, byte count]
+   pairs. Coalesce retained extents and sort them by offset. The profile
+   assumes stable prewarm coverage, conditional origins for every miss and
+   no extra overlap hits on newly fetched spans. Reject changed demand or
+   coverage and rerun the control.
+3. Collect the observed open-by-open tier trace from the requester in
+   `sample.observed` with object, generation, length and actual ordered
+   spans for each open. Never substitute planned spans. Record a parallel
+   list of tier lists in `sample.tiers`. Use exactly one of memory, disk or origin per span.
+   A disk promotion counts only as disk on that delivery. Record actual SQL
+   hash, result bag digest and row count in `result`. Supply the eight
+   server delivery deltas from `execution.delivery_v1` and the server's
+   range count and byte delta in `origin`. Each delivery field must fit
+   uint64 and each origin field must fit a nonnegative SQL bigint. Isolate the server and require
+   zero handle hits and no unrelated ranges in this profile.
+4. Independently record all data range attempts in order at the provider.
+   Correlate the zero-based open index without reordering attempts. Record
+   method, hashed object, conditional generation and returned generation,
+   status, returned start and size, total object length and actual body
+   bytes. A retained object requires one conditional byte at offset zero
+   on each open. Include failures and retries. Only a clean positive control
+   passes. Keep separate denial and retry evidence and the full metadata
+   ledger for the cost analysis.
+
+```sh
+python3 scripts/perf/q35_delivery.py --profile q35-validated-ranges-v1 \
+  --plan-sha256 "$FROZEN_PLAN_SHA256" plan.json sample.json provider.json
+```
+
+This checks consistency against independent inputs. It cannot attest their
+provenance, detect omitted wire activity in a recorder, or authorize reuse.
+Retain the raw captures. Compare the disabled, cold and warm runs separately
+under [spec 23](../../specs/lakehouse/23-reader-reuse.md#scoped-range-admission).
+A successful offline check alone does not qualify a scoped reader.
