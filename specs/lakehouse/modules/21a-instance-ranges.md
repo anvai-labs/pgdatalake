@@ -218,3 +218,118 @@ underlying table and unwittingly share validation state. The hierarchy
 above adds the catalog path and preserves intentional local aliases.
 [Regression evidence](fixtures/instance-cache/README.md#catalog-and-object-isolation)
 covers both policies and recorded hosts.
+
+## Experiment · backend threads and PostgreSQL workers · 2026-12-13
+
+**Proposed measurement only.** Test whether one backend can share more than
+cached ranges while narrowing the work returned to the SQL executor. The
+current PG owner shares eligible bytes across sessions. Threads share a
+process heap only for that process's lifetime. These are independent decisions.
+
+The [DuckDB scheduler](https://github.com/duckdb/duckdb/blob/main/src/parallel/task_scheduler.cpp)
+runs CPU work on threads. The [pg_duckdb planner](https://github.com/duckdb/pg_duckdb/blob/main/src/pgduckdb_planner.cpp)
+wraps eligible plans in a CustomScan and clears parallel mode on its
+standalone planned statement path. Record actual plans and threads for each
+tested build. A Python DuckDB timing includes a different frontend. It
+cannot establish the gain from changing PostgreSQL scheduling.
+
+    PostgreSQL backend main thread
+      authorize, pin, plan, reserve CPU and bytes, poll interrupts
+             |
+             +-- ordinary plan --> Gather --> PostgreSQL participants
+             |                              one reader CPU lane each
+             |
+             +-- experimental node without Gather
+                    +--> bounded Rust tile workers in this backend
+                    |       shared immutable plan, file metadata, buffers
+                    |       local decode scratch and partial states
+                    +<-- bounded Arrow batches or mergeable states
+             |
+      PostgreSQL checks residuals, finalizes SQL and delivers results
+
+### Factor the comparison
+
+Start with identical pinned published data, projection, predicates, deletes,
+batch size, validation and total memory, scratch and request limits. Keep
+the SQL plan above the scan equivalent for the first comparison. Then
+allow PostgreSQL to choose the best complete plan, including parallel hash
+joins and aggregation. Report both results.
+
+| Arm | CPU placement | Question |
+|---|---|---|
+| Serial | One backend, no CPU helpers | What does one ordinary scan cost? |
+| Process | Current leader plus actual launched PG workers | What do separate heaps, Gather and parallel SQL cost or save? |
+| Thread | One backend, bounded helpers, ordinary slot output | What changes from sharing the plan, compatible storage client, immutable metadata, footer work, range coordination and memory budget alone? |
+| Vector | Serial and threaded scan with proven Arrow filters and projection, then separately partial count | Which additional work is avoided before slot conversion? |
+| Hybrid, later | Split one fixed budget across processes and helpers | Does a mixed allocation beat both pure arms on skew or heavy decode? |
+
+Keep existing FDW projection, eligible row filtering and PostgreSQL
+residual checks in the baseline. Record rows decoded, rows surviving each
+filter, SQL slots emitted and partial states returned. Separate identical
+pushdown from incremental vector work. Use `COUNT(nullable_column)` on mixed
+NULL and non-NULL values and prove the data is read. A simple `COUNT(*)` on
+a delete-free pin can use manifests alone and has no parallel scan twin.
+Keep that as a separate metadata control.
+
+Run each eligible arm with reuse off, the same instance owner cold and warm,
+and a warmed process-local handle where available. Include separate sessions
+and process churn. Do not replace shared retention with a private cache in
+only one timing arm. Match Python DuckDB with embedded Python, and compare
+pg_duckdb with the stock FDW through identical PostgreSQL clients where
+the same snapshot and semantics are supported. Report unsupported cells.
+
+### Safety and admission gates
+
+* Today `lakehouse.scan_parallelism` caps each enclosing lakehouse Gather
+  separately. It leaves unrelated Gathers alone. The default of 4 includes
+  the leader. Zero uses available CPUs less one with a floor of one.
+  On four visible CPUs this allows one leader and at most two additional
+  participants for that Gather. A value of 1 serializes that scan.
+  For the whole-statement serial control set
+  `max_parallel_workers_per_gather = 0` before planning, disable CPU
+  helpers and verify the actual plan and launches. Preserve both serial
+  overrides. Select the experimental single-backend threaded plan through
+  the host planner without relying on either serial override.
+* Proposed admission charges the main backend even if it only drains
+  results. Count workers across all Gathers and helpers against a single
+  query budget and a host-wide limit across concurrent queries. Refuse
+  additional helpers when global admission is unavailable. Record CPUs
+  available, affinity, quotas, planned and observed concurrent participants.
+  Initially allow no extra CPU helpers under Gather. The current
+  `lakehouse.range_prefetch_concurrency` default of 4 controls I/O per open
+  file. Count outstanding requests separately and cap them across the query.
+* The backend main thread alone touches PostgreSQL APIs, memory contexts,
+  signals, RLS, transactions, interrupts and errors. Before enabling threads
+  prove safe signal inheritance, fork boundaries and teardown on supported
+  builds. Helpers operate on owned Rust inputs and return typed failures.
+  Reserve a drain path. On cancellation, error, LIMIT, rescan or grant loss,
+  stop dispatch, unblock queues, retire the old generation and join helpers
+  before freeing state or raising an SQL error. Never unwind across the ABI.
+* Start with whole-file tiles from [02d](02d-embedded-published-reader.md).
+  Preserve absolute delete positions and exact-once coverage. Keep mutable
+  decoders private. Share only within the authorized plan lifetime and charge
+  retained buffers to their last reference. Do not share a credential,
+  cursor or cache lease between grants. Preserve demand-first reads and
+  per-pull revocation checks. Recorded replay and managed overlays require
+  their own proofs before enabling threaded execution.
+* Pruning evidence still requires exact residuals. Only reduce rows after all
+  applicable deletes, security checks and exact filters. Begin with count
+  under proven semantics. Test empty inputs, NULL, errors, overflow, ordering,
+  early stop and cancellation with full queues. Leave unsupported operations
+  in PostgreSQL. No restart that duplicates previously delivered rows.
+
+### Decision evidence
+
+Independently verify row bags or ordered results and SQL types. Include
+many small files, a single large file, hot skew, disjoint ranges, repeated
+joins and short LIMIT scans, at one and multiple concurrent sessions.
+Report planning, first batch, decode, slot conversion, final SQL, throughput,
+p50/p95/p99, CPU, lock waits, peak unique memory, spill, duplicate requests,
+validation, cache IPC bytes and cancellation latency. Hold equivalent
+admission across runs and include saturation and failed cases.
+
+Keep the current default unless the winning shape improves end-to-end
+latency or fully allocated cost at equal resources with acceptable tails
+and zero correctness failures. A faster partial count alone cannot justify
+switching all scans. Keep distributed exchanges behind the independent
+[01k gates](01k-execution-decision.md#decision-gates).
