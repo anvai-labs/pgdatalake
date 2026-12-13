@@ -96,34 +96,37 @@ into `delete_tasks` — they are never planned as data scans. Delete files
 load at scan planning (eager; small relative to data) into
 `LoadedDeletes`, sliced per data file at row-read time:
 
-- **Position deletes**: exact per-file application — absolute row positions
-  keyed by the delete file's `file_path` column; file-scoped (no sequence
-  rule, per spec).
-- **Equality deletes**: applied to data files with a strictly lower
-  sequence number than the delete file (Iceberg v2 applicability).
-  M1 scope: **unpartitioned data files only** — a partitioned data file
-  under an eq-delete snapshot errors loudly (partition-scoped application
-  is a later slice; silently applying across partitions could over-delete).
-- **v3 deletion vectors**: later slice (Puffin DV blobs; read half of the
-  gate matrix) — slices V1/V3 in specs/lakehouse/14-v3-conformance.md.
-  *(2026-11-20 v3 pass: until they land, v3 tables are REJECTED loudly at
-  scan time — scan_table's format-version gate, doc 14 §3 V0 — and a
-  manifest entry with an unknown `content` value (e.g. a DV entry) fails
-  the manifest decode loudly. The read-correctness rule "never misread"
-  applies: unimplemented delete constructs error, they never approximate.)*
+- **Position deletes** use absolute row positions and an exact data URI.
+  The data sequence must be at most the delete sequence. Check any
+  declared target, the partition spec ID and matching partition values.
+  If the manifest declares a single target, every position row must name
+  it. Reject conflicting paths before file pruning, sequence checks or
+  vector supersession can discard a row. An omitted reference permits a
+  position-delete file with multiple data paths.
+  Ignore a position row for a different partition or an older delete.
+  A matching row outside the file's declared row count is an error.
+  Keep the pruned target's sequence, count and bound partition for this
+  check when position rows exist. Do not open the skipped data file or
+  retain its positions. An applicable live vector still supersedes inherited
+  positions for that target, even when the bitmap itself need not be read.
+  Ordinary and scoped v2 reads compare the common values bound by field
+  ID. A missing opaque value provides no evidence of a mismatch.
+- **Equality deletes** use strict data sequence inequality. The supported
+  delete spec is unpartitioned. Scoped reads can apply these global keys
+  to partitioned data. The ordinary path rejects partitioned data with
+  equality deletes.
+- **v3 deletion vectors** use the manifest selection and visibility rules
+  in [v3 conformance](14-v3-conformance.md). An applicable vector already
+  includes inherited position deletes. A contradictory manifest reference
+  is an error. Only the historical ordinary single-vector fallback reads a
+  complete container and it checks the declared object length.
 
-*(13-review #5 amendment, 2026-11-20 — delete-specific pruning and
-manifest inheritance.)* Predicate pruning is content-aware:
-
-- **Data files** prune by partition applicability, then column min/max
-  bounds.
-- **Delete files** prune by **partition applicability only**. A delete
-  file's bounds are over its delete keys, not the surviving rows; applying
-  the data-bounds rule could eliminate a delete task whose deletions are
-  still needed (position deletes carry no key bounds at all). Eliminating
-  a delete task requires a proven delete-specific rule; partition
-  applicability is that rule (a delete file touches only data files in
-  its own partition).
+**Predicate pruning.** Data files can be excluded by partition evidence or
+column bounds. Retain delete descriptors through predicate pruning. The
+data predicate alone cannot prove that a delete is unnecessary. Validate
+named vector targets against the live inventory, including pruned targets,
+before loading blobs for the surviving files. See the
+[reader contract](modules/02g-predicate-evidence.md#apply-only-the-live-deletion-vector).
 
 *(13-review #4 planner amendment, 2026-11-20 — loud metadata errors and
 field-ID partition matching.)*
@@ -144,10 +147,10 @@ field-ID partition matching.)*
   ID) must not compare the new column's values against the old column's
   partition member. Inconclusive cases keep the file.
 
-Manifest-entry decode inherits a **null `snapshot_id`** from the
-enclosing manifest's `added-snapshot-id` Avro container metadata
-(older writers omit the entry-level ID). A null with no container
-metadata to inherit from is a loud decode error, never a silent 0.
+For v2/v3 manifest entries, inherit a **null `snapshot_id`** from the
+manifest list's `added_snapshot_id` for that manifest. Scoped v1 reads
+require explicit IDs. Standalone and legacy v1 reads retain the historical
+container fallback. Missing required inheritance evidence fails decoding.
 Schema list/map models retain **nested field IDs** (`element-id`,
 `key-id`, `value-id`) and requiredness flags — required on the wire;
 their absence fails the parse loudly since columns bind by ID through

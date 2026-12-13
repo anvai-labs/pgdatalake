@@ -332,12 +332,14 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 /// unknown extra fields are ignored. Legacy callers without a manifest list
 /// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
-    parse_manifest_impl(bytes, None, None, None, None).map(|(entries, _)| entries)
+    parse_manifest_impl(bytes, None, None).map(|(entries, _)| entries)
 }
 
-struct ManifestScope<'a> {
+struct ManifestContext<'a> {
     list_entry: &'a ManifestListEntry,
     partition_spec: &'a PartitionSpec,
+    scoped: bool,
+    replacement: bool,
 }
 
 // Check the writer schema before decoding. The ordinary scan maps
@@ -361,12 +363,63 @@ fn check_data_content(
     }
 }
 
+/// Verify evidence already present in the manifest. Physical Avro names and
+/// historical field names may differ. A field ID cannot change its source
+/// or transform within one spec.
+fn check_partition_header(
+    ctx: &ManifestContext<'_>,
+    declared_id: Option<&[u8]>,
+    declared_fields: Option<&[u8]>,
+    v1_layout: bool,
+) -> Result<(), StorageError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct HeaderBinding {
+        source_id: i64,
+        field_id: Option<i64>,
+        transform: String,
+    }
+    let invalid =
+        || StorageError::Decode("manifest partition header conflicts with table or list".into());
+    let spec = ctx.partition_spec;
+    if spec.spec_id != ctx.list_entry.partition_spec_id
+        || declared_id.is_some_and(|id| id != spec.spec_id.to_string().as_bytes())
+    {
+        return Err(invalid());
+    }
+    let Some(bytes) = declared_fields else {
+        return Ok(());
+    };
+    let fields: Vec<HeaderBinding> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if fields.len() != spec.fields.len() {
+        return Err(invalid());
+    }
+    // Older v1 partition headers may lack IDs altogether. Compare those
+    // definitions in spec order, without creating a new binding by name.
+    let untagged = v1_layout && fields.iter().all(|field| field.field_id.is_none());
+    let mut remaining = spec
+        .fields
+        .iter()
+        .map(|f| (f.field_id, f))
+        .collect::<BTreeMap<_, _>>();
+    for (field, ordered) in fields.iter().zip(&spec.fields) {
+        let id = if untagged {
+            ordered.field_id
+        } else {
+            field.field_id.ok_or_else(invalid)?
+        };
+        let expected = remaining.remove(&id).ok_or_else(invalid)?;
+        if field.source_id != expected.source_id || field.transform != expected.transform {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
-    scope: Option<ManifestScope<'_>>,
-    list_snapshot: Option<i64>,
-    replacement: Option<&ManifestListEntry>,
+    context: Option<ManifestContext<'_>>,
 ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -376,13 +429,29 @@ fn parse_manifest_impl(
         table_version,
     )?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
-    if let Some(manifest) = replacement {
-        let spec_id = manifest.partition_spec_id;
-        if version == AvroManifestVersion::V1 && manifest.sequence_number.unwrap_or(0) != 0 {
-            return Err(StorageError::Conflict(
-                "nonzero sequence for v1 manifest".into(),
-            ));
+    // A zero manifest sequence is not evidence of a v1 writer. Check the
+    // header and writer schema before decoding erases absent vs null.
+    let v1_layout = matches!(
+        version,
+        AvroManifestVersion::V1 | AvroManifestVersion::Unspecified
+    ) && matches!(reader.writer_schema(), AvroSchema::Record(top)
+        if !top.fields.iter().any(|field| field.name == "sequence_number"));
+    let v3 = table_version == Some(FormatVersion::V3);
+    let inherited_v1 = version == AvroManifestVersion::V1 || (v3 && v1_layout);
+    if let Some(ctx) = &context {
+        if inherited_v1 && ctx.list_entry.sequence_number.unwrap_or(0) != 0 {
+            let message = "nonzero sequence for v1 manifest".into();
+            if ctx.replacement {
+                return Err(StorageError::Conflict(message));
+            }
+            if v3 {
+                return Err(StorageError::Decode(message));
+            }
         }
+    }
+    if let Some(ctx) = context.as_ref().filter(|ctx| ctx.replacement) {
+        let manifest = ctx.list_entry;
+        let spec_id = manifest.partition_spec_id;
         check_data_content(file_schema, version)?;
         let declared_v2 = version == AvroManifestVersion::V2;
         let data = metadata
@@ -401,21 +470,33 @@ fn parse_manifest_impl(
             ));
         }
     }
-    let v3 = table_version == Some(FormatVersion::V3);
-    let partition_fields = match &scope {
-        Some(scope) if v3 || version != AvroManifestVersion::V1 => {
-            let require_ids = v3 || version == AvroManifestVersion::V2;
-            partition_field_names(file_schema, scope.partition_spec, require_ids)?
+    // An inherited v1 manifest may carry partition IDs. Bind those just as
+    // for newer writers. A bare physical name never proves the transform.
+    let partition_fields = if let Some(ctx) = &context {
+        if !ctx.replacement {
+            check_partition_header(
+                ctx,
+                metadata.get("partition-spec-id").map(Vec::as_slice),
+                metadata.get("partition-spec").map(Vec::as_slice),
+                v1_layout,
+            )?;
         }
-        _ => None,
+        let require_ids = ctx.scoped && (v3 || version == AvroManifestVersion::V2);
+        partition_field_names(file_schema, ctx.partition_spec, require_ids)?
+    } else {
+        None
     };
-    let allow_opaque = table_version == Some(FormatVersion::V2);
-    let added_snapshot = match scope {
-        // V1 manifests require explicit snapshot IDs.
-        Some(_) if version == AvroManifestVersion::V1 => None,
-        Some(scope) => Some(scope.list_entry.added_snapshot_id),
-        None if list_snapshot.is_some() && version != AvroManifestVersion::V1 => list_snapshot,
-        None => metadata
+    // Scoped v3 needs exact tuples to validate deletion-vector references.
+    let allow_opaque = !v3 || context.as_ref().is_some_and(|ctx| !ctx.scoped);
+    let list_sequence = context
+        .as_ref()
+        .and_then(|ctx| ctx.list_entry.sequence_number);
+    let added_snapshot = match context {
+        Some(ctx) if version != AvroManifestVersion::V1 => Some(ctx.list_entry.added_snapshot_id),
+        // Scoped V1 manifests require explicit snapshot IDs. Preserve the
+        // container fallback for standalone and ordinary legacy reads.
+        Some(ctx) if ctx.scoped => None,
+        _ => metadata
             .get("added-snapshot-id")
             .and_then(|b| container_meta_i64(b)),
     };
@@ -425,11 +506,30 @@ fn parse_manifest_impl(
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
-        out.push(manifest_entry_from_value(
-            &v,
-            added_snapshot,
-            partition_mapping,
-        )?);
+        let entry = manifest_entry_from_value(&v, added_snapshot, partition_mapping)?;
+        // A redundant zero is harmless. A contradictory explicit sequence
+        // would make a v1 target appear newer than a live delete.
+        if v3 && inherited_v1 && entry.sequence_number.unwrap_or(0) != 0 {
+            return Err(StorageError::Decode(
+                "nonzero sequence for v1 manifest entry".into(),
+            ));
+        }
+        if v3 && !v1_layout && entry.sequence_number.is_none() {
+            match entry.status {
+                ManifestEntryStatus::Existing => {
+                    return Err(StorageError::Decode(
+                        "existing manifest entry has no data sequence number".into(),
+                    ))
+                }
+                ManifestEntryStatus::Added if list_sequence.is_none() => {
+                    return Err(StorageError::Decode(
+                        "added manifest entry has no data sequence number to inherit".into(),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        out.push(entry);
     }
     Ok((out, partition_fields.is_some()))
 }
@@ -572,7 +672,7 @@ fn normalize_partition(
             return Err(invalid());
         }
         let value = if allow_opaque {
-            v2_partition_pruning_value(value)
+            partition_pruning_value(value)
         } else {
             Some(avro_to_json(value).ok_or_else(invalid)?)
         };
@@ -583,13 +683,13 @@ fn normalize_partition(
     Ok(Some(serde_json::Value::Object(canonical)))
 }
 
-/// V2 can read other user fields when a partition member cannot be compared
+/// Ordinary and scoped v2 reads can keep a file when a member cannot be compared
 /// to the JSON predicate. Omit those members from pruning, including values
 /// such as decimals or NaN that would lose information if coerced to JSON.
-fn v2_partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
+fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
     use apache_avro::types::Value as V;
     match value {
-        V::Union(_, inner) => v2_partition_pruning_value(inner),
+        V::Union(_, inner) => partition_pruning_value(inner),
         V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) => avro_to_json(value),
         _ => None,
     }
@@ -1361,8 +1461,14 @@ mod tests {
             matches!(err, StorageError::Decode(_)),
             "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
         );
+        // Isolate the missing snapshot ID from the v1 sequence check.
+        let v1_list_entry = ManifestListEntry {
+            sequence_number: Some(0),
+            min_sequence_number: Some(0),
+            ..list_entry
+        };
         let err = ManifestReadProfile::new(FormatVersion::V3, true)
-            .entries(&avro_bytes, &list_entry, &partition_spec)
+            .entries(&avro_bytes, &v1_list_entry, &partition_spec)
             .unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))

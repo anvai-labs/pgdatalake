@@ -378,7 +378,7 @@ impl BoundSnapshotPlan {
         max_bytes: usize,
         cancellation: &ReadCancellation,
         growth: crate::parquet::ReadWindowGrowth,
-        join: Option<(i64, crate::published_reader::IntegerBuildRange)>,
+        coverage: Option<crate::published_reader::pruning::Coverage<'_>>,
     ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
     {
         use crate::published_reader::{transport_schema, PublishedReadPlan, VisibleReadError};
@@ -392,9 +392,21 @@ impl BoundSnapshotPlan {
         self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
         let format_version = self.format_version;
         let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
-        let join_stats = join
-            .map(|(field, domain)| plan.restrict_integer_join(field, domain, cancellation))
-            .transpose()?;
+        let join_stats = match coverage {
+            Some(crate::published_reader::pruning::Coverage::Join(field, domain)) => {
+                Some(plan.restrict_integer_join(field, domain, cancellation)?)
+            }
+            Some(crate::published_reader::pruning::Coverage::Filter(terms)) => {
+                if terms.iter().all(|term| field_ids.contains(&term.field_id)) {
+                    if let Some(hint) = crate::published_reader::pruning::bind(plan.schema(), terms)
+                    {
+                        plan.restrict_coverage(hint, cancellation)?;
+                    }
+                }
+                None
+            }
+            None => None,
+        };
         cancellation.check()?;
         Ok(PublishedReadPlan::new(
             plan,

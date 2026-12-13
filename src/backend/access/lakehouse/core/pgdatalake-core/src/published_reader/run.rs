@@ -21,6 +21,42 @@ pub struct RunReadLimits {
     pub cancellation: ReadCancellation,
 }
 
+/// Per-attempt scan options. Coverage is independent of the immutable
+/// assignment and never replaces the host's exact predicate.
+pub struct RunReadOptions {
+    limits: RunReadLimits,
+    hints: Vec<super::IntegerPredicate>,
+    expected_schema: Option<super::SchemaRef>,
+}
+
+impl RunReadOptions {
+    /// Require the verified host projection even when pruning yields no batches.
+    #[must_use]
+    pub fn with_expected_schema(mut self, schema: super::SchemaRef) -> Self {
+        self.expected_schema = Some(schema);
+        self
+    }
+}
+
+impl RunReadLimits {
+    /// Narrow coverage by the host's necessary integer conjuncts. The full
+    /// predicate must be applied even when no usable statistics are present.
+    #[must_use]
+    pub fn with_integer_pruning(self, hints: Vec<super::IntegerPredicate>) -> RunReadOptions {
+        RunReadOptions {
+            limits: self,
+            hints,
+            expected_schema: None,
+        }
+    }
+}
+
+impl From<RunReadLimits> for RunReadOptions {
+    fn from(limits: RunReadLimits) -> Self {
+        limits.with_integer_pruning(Vec::new())
+    }
+}
+
 /// Current access at the enrolled identity and route for the effective caller.
 /// A governed grant requires a separate provider plan.
 pub enum RunAccess {
@@ -69,7 +105,7 @@ impl<'a> RecordedRun<'a> {
 
 pub(super) fn open_recorded<'a>(
     input: &RunInput,
-    limits: RunReadLimits,
+    options: RunReadOptions,
     generation: i64,
     mut authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
     observe: impl FnOnce(
@@ -78,6 +114,11 @@ pub(super) fn open_recorded<'a>(
     ) -> Result<BoundReadObservation, VisibleReadError>,
     list_digest: Option<&str>,
 ) -> Result<RunStream<'a>, VisibleReadError> {
+    let RunReadOptions {
+        limits,
+        hints,
+        expected_schema,
+    } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
         (input.reference.as_str(), input.snapshot_id, input.schema_id)
     else {
@@ -115,16 +156,23 @@ pub(super) fn open_recorded<'a>(
     let plan = observed.plan_recorded(pin, schema_id, list_digest);
     check()?;
     let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
-    let scan = plan?
-        .prepare_visible(
-            &fields,
-            limits.max_outstanding_batches,
-            limits.max_retained_bytes,
-            &io_token,
-            ReadWindowGrowth::Off,
-            None,
-        )?
-        .open_all(io_token)?;
+    let prepared = plan?.prepare_visible(
+        &fields,
+        limits.max_outstanding_batches,
+        limits.max_retained_bytes,
+        &io_token,
+        ReadWindowGrowth::Off,
+        Some(super::pruning::Coverage::Filter(&hints)),
+    )?;
+    if let Some(expected) = expected_schema {
+        check()?;
+        if prepared.schema() != &expected {
+            return Err(VisibleReadError::BindingChanged(
+                "published projection changed".into(),
+            ));
+        }
+    }
+    let scan = prepared.open_all(io_token)?;
     check()?;
     Ok(RunStream {
         stream: Some(scan),

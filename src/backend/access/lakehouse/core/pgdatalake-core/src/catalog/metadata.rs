@@ -299,9 +299,8 @@ pub struct PartitionField {
     pub source_id: i64,
 }
 
-/// A partition spec: an ordered list of partition fields. The ORDER of the
-/// fields defines the layout of `data_file.partition` values in manifests —
-/// pruning resolves positionally against this list (slice 8).
+/// A partition spec is ordered, but a manifest binds its physical fields
+/// to this spec by partition field ID. Positions and names can change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PartitionSpec {

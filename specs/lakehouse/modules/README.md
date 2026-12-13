@@ -25,6 +25,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [physical file readers and planner dependencies](02f-file-reader-dispatch.md) (01/02/03/06/08),
 [Parquet range delivery](02c-parquet-range-delivery.md) (02/08),
 [embedded published reader and host adapters](02d-embedded-published-reader.md) (01/02/03/06/08),
+[predicate evidence and optional indexes](02g-predicate-evidence.md) (02/03/06),
 [execution choices and conformance cases](01k-execution-decision.md) (01/02/06/08),
 [capture binding](03b-managed-capture-binding.md) (03),
 [client receipts](03a-client-receipts.md) (03),

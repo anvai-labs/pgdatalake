@@ -1,5 +1,5 @@
 //! Exact static attachment for immutable, publisher-retained files on Linux.
-use super::run::{open_recorded, RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunStream};
+use super::run::{open_recorded, RecordedRun, RunAccess, RunEnrollment, RunStream};
 use super::VisibleReadError;
 use crate::catalog::run_input::{MetadataIdentity, ResolutionSource};
 use crate::read_binding::{BoundReadObservation, ScopedReadRoot};
@@ -31,7 +31,7 @@ impl LocalRunBinding<'_> {
     pub fn open<'a>(
         &'a self,
         run: RecordedRun<'_>,
-        limits: RunReadLimits,
+        limits: impl Into<super::run::RunReadOptions>,
         mut authorize: impl FnMut(&Self) -> Result<RunAccess, VisibleReadError> + 'a,
     ) -> Result<RunStream<'a>, VisibleReadError> {
         Self::open_with_table(
@@ -56,7 +56,7 @@ impl LocalRunBinding<'_> {
         run: RecordedRun<'_>,
         metadata_uri: &str,
         metadata_sha256: &str,
-        limits: RunReadLimits,
+        limits: impl Into<super::run::RunReadOptions>,
         authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
         acquire: impl FnOnce() -> Result<LocalPublishedTable, VisibleReadError>,
     ) -> Result<RunStream<'a>, VisibleReadError> {
@@ -76,7 +76,7 @@ impl LocalRunBinding<'_> {
         }
         open_recorded(
             input,
-            limits,
+            limits.into(),
             enrollment.generation,
             authorize,
             |token, check_grant| {

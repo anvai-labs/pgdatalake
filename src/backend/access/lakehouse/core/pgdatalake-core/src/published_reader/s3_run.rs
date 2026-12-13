@@ -1,5 +1,5 @@
 //! Direct whole-table reads for native catalogs that resolve an S3 metadata pointer.
-use super::run::{open_recorded, RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunStream};
+use super::run::{open_recorded, RecordedRun, RunAccess, RunEnrollment, RunStream};
 use super::{StorageCredentials, VisibleReadError};
 use crate::catalog::run_input::{MetadataIdentity, ResolutionSource};
 use crate::read_binding::{checked_endpoint, BoundReadObservation, ScopedReadRoot};
@@ -37,7 +37,7 @@ impl S3PublishedTable {
         enrollment: &RunEnrollment<'_>,
         run: RecordedRun<'_>,
         credentials: StorageCredentials,
-        limits: RunReadLimits,
+        limits: impl Into<super::run::RunReadOptions>,
         authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
         resolve_metadata: impl FnOnce() -> Result<String, VisibleReadError>,
     ) -> Result<RunStream<'a>, VisibleReadError> {
@@ -52,7 +52,7 @@ impl S3PublishedTable {
         };
         open_recorded(
             input,
-            limits,
+            limits.into(),
             enrollment.generation,
             authorize,
             |token, check_grant| {

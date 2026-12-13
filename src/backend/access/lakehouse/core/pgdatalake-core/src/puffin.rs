@@ -21,8 +21,8 @@ use serde::Deserialize;
 const MAGIC: &[u8; 4] = b"PFA1";
 const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
 const MAX_FOOTER_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
+pub(crate) const MAX_DV_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MIN_DV_BLOB_BYTES: u64 = 20; // length, magic, bitmap count, CRC
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = flate2::Crc::new();
@@ -72,7 +72,7 @@ impl<'a> PuffinFile<'a> {
             return Err(StorageError::Decode("puffin: bad magic bytes".into()));
         }
         // flags byte 0 bit 0 = compressed footer; others reserved
-        if bytes[bytes.len() - 8] != 0 {
+        if bytes[bytes.len() - 8..bytes.len() - 4] != [0; 4] {
             return Err(StorageError::Decode(
                 "puffin: compressed footers are not supported".into(),
             ));
@@ -130,54 +130,15 @@ impl<'a> PuffinFile<'a> {
     }
 }
 
-/// Decode a `deletion-vector-v1` blob payload into positions:
-/// framing `[data-length: int32 BE][magic "DV1\n"][data][crc: int32 BE]`,
-/// data = `[bitmap-count: int64 LE]{[bitmap-key: int32 LE][roaring portable
-/// bitmap]}*` — key N covers row ids `N * 2^32 .. (N+1) * 2^32`.
+/// Ordinary descriptor-free reads can encounter either standard framing
+/// or the historical DV1 fixture. Both require an exact length and CRC.
 pub fn decode_dv_payload(payload: &[u8]) -> Result<RoaringTreemap, StorageError> {
-    if payload.len() < 8 {
-        return Err(StorageError::Decode("dv: payload too short".into()));
-    }
-    let data_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    // bytes 4..8 are the "DV1\n" magic; data_len covers magic + data (CRC excluded)
-    let end = 8usize
-        .checked_add(data_len)
-        .and_then(|e| e.checked_sub(4)) // subtract magic
-        .ok_or_else(|| StorageError::Decode("dv: length overruns payload".into()))?;
-    if end > payload.len() {
+    if payload.len() as u64 > MAX_DV_BLOB_BYTES {
         return Err(StorageError::Decode(
-            "dv: data length overruns payload".into(),
+            "dv: payload exceeds supported size".into(),
         ));
     }
-    let data = &payload[8..end];
-
-    if data.len() < 8 {
-        return Err(StorageError::Decode("dv: bitmap data too short".into()));
-    }
-    let n_bitmaps = u64::from_le_bytes(data[0..8].try_into().unwrap());
-    let mut pl = &data[8..];
-    let mut out = RoaringTreemap::new();
-    let mut last_key: i64 = -1;
-    for _ in 0..n_bitmaps {
-        if pl.len() < 4 {
-            return Err(StorageError::Decode("dv: truncated bitmap key".into()));
-        }
-        let key = i64::from(u32::from_le_bytes(pl[0..4].try_into().unwrap()));
-        if key <= last_key {
-            return Err(StorageError::Decode("dv: bitmap keys not ascending".into()));
-        }
-        pl = &pl[4..];
-        // gap keys contribute no positions (per the spec's sparse encoding)
-        let bm32 = roaring::bitmap::RoaringBitmap::deserialize_from(pl)
-            .map_err(|e| StorageError::Decode(format!("dv: roaring decode: {e}")))?;
-        let consumed = bm32.serialized_size();
-        for v in &bm32 {
-            out.insert(((key as u64) << 32) | u64::from(v));
-        }
-        pl = &pl[consumed..];
-        last_key = key;
-    }
-    Ok(out)
+    selected::decode_frame(payload, None, true)
 }
 
 /// Decode every `deletion-vector-v1` blob in the container.
@@ -195,9 +156,18 @@ pub fn decode_dv_container(bytes: &[u8]) -> Result<Vec<DeletionVector>, StorageE
             .ok_or_else(|| {
                 StorageError::Decode("dv: blob has no referenced-data-file property".into())
             })?;
-        let positions = decode_dv_payload(pf.blob_payload(i)?)?;
+        let payload = pf.blob_payload(i)?;
+        let positions = decode_dv_payload(payload)?;
+        let cardinality = pf.blob_properties(i).get("cardinality");
+        if (payload[4..8] == DV_MAGIC || cardinality.is_some())
+            && cardinality.and_then(|s| s.parse::<u64>().ok()) != Some(positions.len())
+        {
+            return Err(StorageError::Decode(
+                "dv: footer cardinality differs from decoded positions".into(),
+            ));
+        }
         out.push(DeletionVector {
-            referenced_data_file: referenced.clone(),
+            referenced_data_file: referenced,
             positions,
         });
     }
@@ -246,6 +216,27 @@ mod tests {
         );
         let expected: RoaringTreemap = [2u64, 4u64].into();
         assert_eq!(dvs[0].positions, expected);
+    }
+
+    #[test]
+    fn descriptor_free_dv_checks_each_framing_before_bitmap_decode() {
+        let fixture = fixture_puffin_bytes();
+        let generated =
+            encode_deletion_vector("target", 6, &[2_u64, 4].into_iter().collect()).unwrap();
+        for bytes in [fixture.as_slice(), generated.bytes.as_slice()] {
+            let file = PuffinFile::parse(bytes).unwrap();
+            let payload = file.blob_payload(0).unwrap();
+            assert_eq!(decode_dv_payload(payload).unwrap().len(), 2);
+            for index in [4, payload.len() - 6, payload.len() - 1] {
+                let mut changed = payload.to_vec();
+                changed[index] ^= 1;
+                assert!(decode_dv_payload(&changed).is_err(), "changed byte {index}");
+            }
+            assert!(decode_dv_payload(&payload[..payload.len() - 1]).is_err());
+            let mut extended = payload.to_vec();
+            extended.push(0);
+            assert!(decode_dv_payload(&extended).is_err());
+        }
     }
 
     /// The framed-payload contract: bad magic/lengths fail loudly, never

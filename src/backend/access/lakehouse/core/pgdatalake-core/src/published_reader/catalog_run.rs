@@ -28,7 +28,7 @@ impl CatalogRunBinding<'_> {
         &'a self,
         run: RecordedRun<'_>,
         credentials: StorageCredentials,
-        limits: RunReadLimits,
+        limits: impl Into<super::run::RunReadOptions>,
         mut authorize: impl FnMut(&Self) -> Result<CatalogRunAccess, VisibleReadError> + 'a,
     ) -> Result<CatalogRunStream<'a>, VisibleReadError> {
         let input = run.assigned(&RunEnrollment {
@@ -49,7 +49,7 @@ impl CatalogRunBinding<'_> {
         };
         open_recorded(
             input,
-            limits,
+            limits.into(),
             self.generation,
             move || authorize(self),
             |token, _| {

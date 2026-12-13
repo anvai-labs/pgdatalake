@@ -5,7 +5,9 @@
 
 pub mod catalog_run;
 mod join_build;
+pub(crate) mod pruning;
 pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
+pub use pruning::{IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet};
 #[cfg(target_os = "linux")]
 pub mod local_run;
 pub mod run;
@@ -316,7 +318,7 @@ impl PublishedTable {
             request.max_retained_bytes,
             &token,
             request.read_window_growth,
-            Some((probe_field_id, domain)),
+            Some(pruning::Coverage::Join(probe_field_id, domain)),
         )
     }
 
@@ -328,6 +330,20 @@ impl PublishedTable {
         table: &str,
         credentials: StorageCredentials,
         request: VisibleScanRequest<'_>,
+    ) -> Result<PublishedReadPlan, VisibleReadError> {
+        self.prepare_pruned(namespace, table, credentials, request, &[])
+    }
+
+    /// Prepare one admitted scan with optional conjunctive coverage hints.
+    /// Keep every referenced field in the transport projection. The host
+    /// must recheck the full original predicate on every returned batch.
+    pub fn prepare_pruned(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        request: VisibleScanRequest<'_>,
+        hints: &[IntegerPredicate],
     ) -> Result<PublishedReadPlan, VisibleReadError> {
         require_blocking_thread()?;
         let token = request.cancellation;
@@ -346,7 +362,7 @@ impl PublishedTable {
                 request.max_retained_bytes,
                 &token,
                 request.read_window_growth,
-                None,
+                Some(pruning::Coverage::Filter(hints)),
             )
     }
 }

@@ -297,35 +297,46 @@ impl PreparedReadPlan {
             })?;
         let before = self.plan.tasks.len();
         if let Some(hint) = domain.pruning_predicate(&field.name) {
-            let mut selected = 0;
-            let mut rows: i64 = 0;
-            for index in 0..before {
-                if index % 128 == 0 {
-                    cancellation.check()?;
-                }
-                let file = &self.plan.tasks[index].entry.data_file;
-                if crate::scan::bounds_keep(file, &self.schema, &hint) {
-                    rows = rows.checked_add(file.record_count).ok_or_else(|| {
-                        StorageError::Config("selected file row count overflow".into())
-                    })?;
-                    self.plan.tasks.swap(selected, index);
-                    selected += 1;
-                }
-            }
-            self.plan.tasks.truncate(selected);
-            self.plan.data_files = selected;
-            self.plan.total_rows = rows;
-            self.plan.files_after_pruning -= before - self.plan.data_files;
-            self.predicate = Some(match self.predicate.take() {
-                Some(existing) => ScanPredicate::And(vec![existing, hint]),
-                None => hint,
-            });
+            self.restrict_coverage(hint, cancellation)?;
         }
         Ok(crate::published_reader::JoinPruningStats {
             build_non_null_keys: domain.keys,
             files_considered: before,
             files_selected: self.plan.tasks.len(),
         })
+    }
+
+    /// Apply coverage only to an admitted, private plan before issuing tiles.
+    pub(crate) fn restrict_coverage(
+        &mut self,
+        hint: ScanPredicate,
+        cancellation: &ReadCancellation,
+    ) -> Result<(), StorageError> {
+        let before = self.plan.tasks.len();
+        let mut selected = 0;
+        let mut rows: i64 = 0;
+        for index in 0..before {
+            if index % 128 == 0 {
+                cancellation.check()?;
+            }
+            let file = &self.plan.tasks[index].entry.data_file;
+            if self.plan.may_match(index, &self.schema, &hint) {
+                rows = rows.checked_add(file.record_count).ok_or_else(|| {
+                    StorageError::Config("selected file row count overflow".into())
+                })?;
+                self.plan.tasks.swap(selected, index);
+                selected += 1;
+            }
+        }
+        self.plan.tasks.truncate(selected);
+        self.plan.data_files = selected;
+        self.plan.total_rows = rows;
+        self.plan.files_after_pruning -= before - self.plan.data_files;
+        self.predicate = Some(match self.predicate.take() {
+            Some(existing) => ScanPredicate::And(vec![existing, hint]),
+            None => hint,
+        });
+        Ok(())
     }
 
     pub(crate) fn plan(&self) -> &ScanPlan {

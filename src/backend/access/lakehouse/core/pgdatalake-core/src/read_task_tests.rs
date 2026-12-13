@@ -29,6 +29,8 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, Server};
 
+mod integer_filter;
+mod optional_bloom;
 mod partitioned_join;
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
@@ -307,7 +309,10 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
     objects
 }
 
-fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static str, Vec<u8>> {
+fn partitioned_equality_objects(
+    partitioned_delete: bool,
+    integer_part: bool,
+) -> BTreeMap<&'static str, Vec<u8>> {
     use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
     use arrow::array::Decimal128Array;
 
@@ -329,6 +334,11 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
         objects.insert(
             name,
             parquet(vec![
+                (
+                    "old_prefix",
+                    Some(17),
+                    Arc::new(Int64Array::from(vec![i64::try_from(price).unwrap(); 3])),
+                ),
                 ("old_score", Some(7), Arc::new(Int64Array::from(scores))),
                 ("old_label", Some(11), Arc::new(StringArray::from(labels))),
                 (
@@ -344,7 +354,9 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
         );
     }
     let manifest = |partitioned: bool, content: i32, files: &[(&str, i64, i64, i32)]| {
-        let partition_fields = if partitioned {
+        let partition_fields = if partitioned && integer_part {
+            json!([{"name":"former_prefix","field-id":1000,"type":"long"}])
+        } else if partitioned {
             json!([{"name":"price_part","field-id":1000,"type":{
                 "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
             }}])
@@ -372,7 +384,9 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
             .add_user_metadata("format-version".into(), b"2")
             .unwrap();
         for &(name, sequence, rows, price) in files {
-            let partition = if partitioned {
+            let partition = if partitioned && integer_part {
+                vec![("former_prefix".into(), Value::Long(i64::from(price)))]
+            } else if partitioned {
                 vec![(
                     "price_part".into(),
                     Value::Decimal(Decimal::from(price.to_be_bytes())),
@@ -432,6 +446,11 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
         {"spec-id":0,"fields":[]},
         {"spec-id":1,"fields":[{"source-id":23,"field-id":1000,"name":"price_part","transform":"identity"}]}
     ]);
+    if integer_part {
+        metadata["partition-specs"][1]["fields"] = json!([
+            {"source-id":17,"field-id":1000,"name":"current_prefix","transform":"identity"}
+        ]);
+    }
     metadata["default-spec-id"] = json!(1);
     objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
     objects
@@ -448,6 +467,7 @@ enum ProviderResponse {
     Available,
     DenyCatalog,
     DenyRange(&'static str),
+    DenyOffset(&'static str, usize),
     RetryRange(&'static str),
     Held {
         object: &'static str,
@@ -563,7 +583,8 @@ impl SignedFixture {
                     continue;
                 }
                 if range.is_some()
-                    && matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+                    && (matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+                        || matches!(provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
                 {
                     request.respond(Response::empty(403)).unwrap();
                     continue;
@@ -1425,7 +1446,7 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
 #[test]
 fn scoped_v2_global_equality_deletes_apply_to_partitioned_files() {
     let fixture = SignedFixture::new(
-        partitioned_equality_objects(false),
+        partitioned_equality_objects(false, false),
         ProviderResponse::Available,
     );
     let mut stream = open_partitioned_equality_fixture(&fixture, &[7]).unwrap();
@@ -1446,9 +1467,39 @@ fn scoped_v2_global_equality_deletes_apply_to_partitioned_files() {
 }
 
 #[test]
+fn ordinary_partitioned_equality_delete_cannot_erase_unpartitioned_history() {
+    let mut objects = partitioned_equality_objects(true, false);
+    let original = fixture_objects(Some(7));
+    // Historical unpartitioned data and a newer partition-local delete.
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0] = crate::manifest::parse_manifest_list(&original["list.avro"])
+        .unwrap()
+        .remove(0);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    for name in ["data.avro", FIRST, LATER] {
+        objects.insert(name, original[name].clone());
+    }
+    let md = serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let client = fixture.client();
+    let s3 = crate::storage::S3Options {
+        endpoint: client.endpoint,
+        region: Some("us-east-1".into()),
+        access_key_id: client.access_key_id,
+        secret_access_key: client.secret_access_key,
+        path_style: true,
+    };
+    let err = crate::scan::plan_scan(&md, None, Some(&s3), None).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("equality deletes require an unpartitioned delete spec"));
+    assert_eq!(object_requests(&fixture, 0, DELETE), []);
+}
+
+#[test]
 fn scoped_v2_refuses_partitioned_equality_deletes_with_opaque_values() {
     let fixture = SignedFixture::new(
-        partitioned_equality_objects(true),
+        partitioned_equality_objects(true, false),
         ProviderResponse::Available,
     );
     let Err(VisibleReadError::Unavailable(message)) =

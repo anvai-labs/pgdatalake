@@ -708,3 +708,125 @@ parity after a later rename remains open for that profile.
 A handoff names the slice, base commit, owner, changed interface, failing observation,
 green test/fixture and outstanding gate. Reviewers can replay the synthetic vector
 without provider credentials. Replaying it in a model alone cannot qualify a host.
+
+## Integer comparison pruning for published scans
+
+A trusted host may pass a conjunction of necessary integer comparisons into
+one authorized, pinned scan. For example, a native plan over store_sales
+can supply the Iceberg field ID for ss_quantity, the strict greater-than
+operator and the literal 90. The exact predicate stays in the host plan.
+The reader can return nonmatching rows from a surviving group. A successful
+empty result is possible only after the usual binding and grant checks.
+
+1. Recover the enrolled assignment, immutable metadata identity, schema,
+   storage authority and live direct grant. Check the transport projection.
+   Load delete membership for the complete admitted snapshot. Never use a
+   hint to skip a grant check or make an unadmitted snapshot readable.
+   Recorded workers can supply the enrolled Arrow projection through
+   `RunReadOptions::with_expected_schema`. Compare the entire schema,
+   including order, names, nullability, types and metadata, against the
+   admitted transport schema before opening any data tasks. A mismatch
+   fails the binding even if every group is excluded. The host must still
+   establish the enrollment and the SQL meaning of its restriction.
+2. Resolve each ID against the selected schema and transport fields. Admit
+   only signed Iceberg int and long columns and in-range integer constants.
+   The shared terms cover equality, the four ordered comparisons, inclusive
+   integer intervals and bounded positive membership (1 to 64 input keys).
+   Unknown IDs, missing transport fields, ambiguous names, mismatched types
+   or a conjunction outside 1 to 64 terms leave the original scan intact. Never extract a
+   disjunct, volatile expression, cast or nullable comparison under NOT.
+3. Narrow only the data-file inventory using
+   [ID-bound identity partitions and file bounds](02g-predicate-evidence.md#evidence-matrix).
+   Preserve task order, delete identity and sequence. Then issue tiles. At
+   file open, reuse the existing field-ID mapping and Parquet row-group
+   bounds. Retain files and groups when the available evidence cannot prove
+   exclusion. Keep filtering separate from cache admission and credentials.
+4. Apply deletes and preserve field metadata and retention budgets. Evaluate
+   the original expression in the host. Never retry a failed authorization
+   by dispatching to another reader. Hits and hints grant no visibility.
+
+**2026-12-13 amendment.** The published path formerly evaluated file
+bounds alone after admission. This missed identity partitions when callers
+supplied the same predicate through a recorded assignment. PostgreSQL,
+ProximaDB and embedded callers now share the Rust file decision. A host
+supplies terms through its adapter and retains the exact predicate. Managed scans bind strict integer hints from PostgreSQL against
+the enrolled schema and retain SQL quals over the visible cut, including
+staged rows. The published and recorded Rust routes accept field IDs.
+Managed cut and published hints are pruning-only. An ordinary FDW predicate
+can also compile a row filter. PostgreSQL retains its SQL quals in both
+cases. A managed cut must stay with its PostgreSQL snapshot.
+
+Compare identical pins, projections and host residuals with hints off and on.
+Require equal ordered surviving values with deletes, renamed fields, broad
+predicates, absent metrics and an empty match. Count distinct data objects,
+physical group coverage, range GETs and response bytes separately. A
+clustered positive control must skip actual data. A broad control may save
+nothing. A synthetic layout alone cannot qualify latency on other tables.
+
+### Coverage and host controls
+
+Use `cargo test --locked -p pgdatalake-core --lib -- integer_filter recorded_filter --nocapture`
+in `src/backend/access/lakehouse/core`. The signed fixture includes a renamed
+field, an equality delete and a group containing 20, 21 and 22. For values
+above 20, the host must discard 20. In the two-file fixture the unfiltered
+reader made seven data requests. Parquet group pruning alone reduced that
+to five. With file bounds the first file stayed unopened and three requests
+remained. These range GETs returned 2,250, 2,128 and 1,076 data bytes respectively.
+These are fixture counts. The regression asserts coverage and
+results so independent improvements to range coalescing remain possible.
+
+PostgreSQL retains its own eligibility gates. In particular, a certified
+v3 identity partition cut can narrow coverage. The unpartitioned v3 cut
+needs the full original task inventory to resolve a local tombstone. V2
+also has an overlay contract. Keep both on their current path until a
+separate proof can preserve locator validation through pruning. Test a
+published delete vector, a local tombstone and a missing or ambiguous
+target before expanding eligibility. See the
+[managed cut controls](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10).
+
+### Operator and data type admission
+
+The host translates a bound scan restriction. The reader binds typed
+conditions, once per scan, to the selected schema. Each physical evidence
+source then answers whether a match is still possible. Use exhaustive Rust
+enum matches for the admitted operations. The PostgreSQL JSON boundary
+validates the literal shape before entering that domain. Coverage never
+substitutes for a host recheck.
+
+| Host expression | Permitted evidence and fallback |
+| --- | --- |
+| Signed int32/int64 equality and ordered comparisons | Exact integer bounds. Reverse the comparison when a trusted literal is on the left. Never convert through floating point. |
+| Positive BETWEEN | Two inclusive comparisons on the same field. PostgreSQL already lowers this form. Reject casts and unbound endpoints. |
+| Positive IN and integer = ANY | At most 64 non-null literals per list. Sort and deduplicate once. Search for the first candidate at or above the lower bound and compare it to the upper bound. A sparse hole can disqualify a group. Do not expand a cross product of independent sets. |
+| AND | All admitted constraints must remain possible. The reader permits up to 64 terms. A host can submit a separately proven necessary conjunct. |
+| OR, NOT, not-equal, NOT IN, NOT BETWEEN | Keep local. Future union or complement rules require complete branch coverage, SQL null behavior and three-valued truth tests. |
+| IS NULL, IS NOT NULL, IS DISTINCT FROM | Keep local until exact counts, missing columns, defaults, nested definition levels and delete coverage are proven. |
+| Boolean, date, time, timestamp, timestamp with zone, nanoseconds, decimal | Keep outside the new integer path. Separate codecs must prove epoch, units, timezone semantics, scale and precision without rounding. |
+| Float32 and float64 | Keep local until NaN, infinity, signed zero and host comparison semantics agree. |
+| String, binary, fixed, UUID, SQL enum, LIKE and prefix | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |
+| Struct, list, map, variant, unknown, user functions and subqueries | Keep local. No flattened ordinal, SQL function or unbound input can supply a proof. |
+
+### Optional acceleration contract
+
+The manifest and Parquet footer remain the inventory. Auxiliary sections
+are independently optional. Missing statistics, missing Bloom filters and
+missing page indexes are normal inputs. Parse only supported versions at
+validated offsets with bounded lengths. Unknown or unusable optional
+evidence means keep the candidate. An authorization failure, changed
+identity, cancellation, failed storage read or required integrity failure
+is terminal. Do not retry those failures as weaker reads.
+
+Use file and row-group bounds first. A [Parquet Bloom filter](https://parquet.apache.org/docs/file-format/bloomfilter/)
+can exclude equality or positive membership only when every possible key
+is definitely absent under the verified physical encoding. A positive
+probe retains the candidate. Cost the additional reads against projected
+data reads. Never issue one speculative GET per group. A
+[page index](https://parquet.apache.org/docs/file-format/pageindex/)
+requires consistent column and offset indexes, compatible ordering and
+a validated row mapping across projected columns and deletes. Without that
+proof read whole surviving groups. Dictionary-only exclusion needs proof
+that all pages use that dictionary. An auxiliary feature may be disabled
+independently without changing results.
+
+The [predicate design and evidence matrix](02g-predicate-evidence.md)
+defines admission, data structures, extension points and verification.
