@@ -58,6 +58,9 @@ target or offset and uses the entire object size with a zero record count.
 Only ordinary descriptor-free, single-vector objects can use the older
 decoder. Accept historical data or position-delete content on this path.
 Verify the actual byte length against the declared file size.
+Treat zero as the historical unknown count. Without a declared range,
+any nonzero count must equal the decoded bitmap cardinality. Reject
+negative counts and mismatches before pruning or checking sequence age.
 The target comes from the blob. Skip a pruned target or one with a newer
 data sequence, check positions against the selected target's row count
 and retain the actual delete sequence for the task-level recheck.

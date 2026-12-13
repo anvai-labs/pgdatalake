@@ -1582,6 +1582,12 @@ fn load_manifest_deletion_vectors(
                 "ambiguous legacy Puffin container".into(),
             ));
         };
+        let count = task.entry.data_file.record_count;
+        if count != 0 && u64::try_from(count) != Ok(dv.positions.len()) {
+            return Err(StorageError::Decode(
+                "legacy Puffin record count differs from decoded positions".into(),
+            ));
+        }
         let Some((sequence, rows)) = selected_target(&dv.referenced_data_file, task)? else {
             continue;
         };
@@ -5113,6 +5119,26 @@ mod dv_fixture_tests {
             load_row_deletes(&wrong_size, None, schema),
             Err(StorageError::Decode(_))
         ));
+        let mut counted = plan.clone();
+        let file = &mut counted.delete_tasks[0].entry.data_file;
+        file.content_size_in_bytes = None;
+        file.record_count = 2;
+        assert!(load_row_deletes(&counted, None, schema).is_ok());
+        // Descriptor-free historical files may report zero as unknown.
+        // A nonzero count must agree with the two decoded positions.
+        for count in [-1, 1, 3] {
+            let mut wrong_count = plan.clone();
+            let file = &mut wrong_count.delete_tasks[0].entry.data_file;
+            file.content_size_in_bytes = None;
+            file.record_count = count;
+            assert!(
+                matches!(
+                    load_row_deletes(&wrong_count, None, schema),
+                    Err(StorageError::Decode(_))
+                ),
+                "accepted a legacy vector with record_count {count} for two positions"
+            );
+        }
         older.tasks[0].sequence_number = 1;
         older.delete_tasks[0].sequence_number = 0;
         assert!(load_row_deletes(&older, None, schema)
