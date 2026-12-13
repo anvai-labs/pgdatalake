@@ -958,6 +958,11 @@ pub(crate) fn plan_snapshot(
     // never the data sequence, which a replacement can inherit. Without
     // ordering evidence keep the legacy exclusion for old COW snapshots.
     let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashMap::new);
+    // A COW tombstone identifies a data file by path. Delete entries may
+    // share a path, even when one Puffin blob is removed and another lives.
+    let is_data = |file: &DataFile| {
+        file.content == DataContent::Data && !file.file_format.eq_ignore_ascii_case("puffin")
+    };
     let mut live = Vec::new();
     for mle in &list_entries {
         // 13-review #4: a manifest-list entry naming a partition spec the
@@ -993,7 +998,7 @@ pub(crate) fn plan_snapshot(
         }
         for e in entries {
             if e.status == ManifestEntryStatus::Deleted {
-                if let Some(paths) = &mut legacy_tombstones {
+                if let Some(paths) = legacy_tombstones.as_mut().filter(|_| is_data(&e.data_file)) {
                     let removed = mle.sequence_number.unwrap_or(i64::MAX);
                     let last = paths.entry(e.data_file.file_path).or_insert(removed);
                     *last = (*last).max(removed);
@@ -1011,6 +1016,7 @@ pub(crate) fn plan_snapshot(
     for (mle, spec, can_prune_by_partition, e) in live {
         if let Some(removed) = legacy_tombstones
             .as_ref()
+            .filter(|_| is_data(&e.data_file))
             .and_then(|paths| paths.get(&e.data_file.file_path))
         {
             // Some historical ADDED entries used an ordinal as the
@@ -1038,8 +1044,7 @@ pub(crate) fn plan_snapshot(
         }
         files_before_pruning += 1;
         // A data predicate is never a proof about a delete descriptor.
-        let is_delete = e.data_file.content != DataContent::Data
-            || e.data_file.file_format.eq_ignore_ascii_case("puffin");
+        let is_delete = !is_data(&e.data_file);
         let selected = is_delete
             || predicate.is_none_or(|pred| {
                 file_may_match(
@@ -1380,12 +1385,35 @@ fn load_manifest_deletion_vectors(
     skip_file_head: bool,
 ) -> Result<(), StorageError> {
     let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    let mut legacy = BTreeSet::new();
+    let mut legacy = BTreeMap::new();
     let mut sizes = BTreeMap::new();
     let mut referenced = BTreeSet::new();
     // Ordinary plans retain only selected data tasks. Build this index lazily
     // so scans without Puffin descriptors pay no per-data-file allocation.
     let mut ordinary = None;
+    let mut selected_target = |path: &str| -> Result<Option<(i64, u64)>, StorageError> {
+        if let Some(data_files) = &plan.scoped_v3_data {
+            let target = data_files.get(path).ok_or_else(|| {
+                StorageError::Decode("live deletion vector references no live data file".into())
+            })?;
+            return Ok(target
+                .selected
+                .then_some((target.sequence_number, target.record_count)));
+        }
+        let selected = ordinary.get_or_insert_with(|| {
+            plan.tasks
+                .iter()
+                .map(|t| (t.entry.data_file.file_path.as_str(), t))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let Some(target) = selected.get(path) else {
+            return Ok(None);
+        };
+        let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+            StorageError::Decode("negative deletion vector target row count".into())
+        })?;
+        Ok(Some((target.sequence_number, rows)))
+    };
     for task in &plan.delete_tasks {
         let file = &task.entry.data_file;
         if !file.file_format.eq_ignore_ascii_case("puffin") {
@@ -1394,14 +1422,20 @@ fn load_manifest_deletion_vectors(
         // The historical local writer reported the whole object length
         // and zero rows instead of a target and byte range.
         if plan.scoped_v3_data.is_none()
-            && file.content == DataContent::PositionDeletes
+            && matches!(
+                file.content,
+                DataContent::PositionDeletes | DataContent::Data
+            )
             && file.referenced_data_file.is_none()
             && file.content_offset.is_none()
             && (file.content_size_in_bytes.is_none()
                 || (file.record_count == 0
                     && file.content_size_in_bytes == Some(file.file_size_in_bytes)))
         {
-            if !legacy.insert(file.file_path.as_str()) {
+            if legacy
+                .insert(file.file_path.as_str(), task.sequence_number)
+                .is_some()
+            {
                 return Err(StorageError::Decode(
                     "ambiguous legacy Puffin entries".into(),
                 ));
@@ -1422,28 +1456,8 @@ fn load_manifest_deletion_vectors(
                 "manifest entries disagree on Puffin file size".into(),
             ));
         }
-        let (sequence, rows) = if let Some(data_files) = &plan.scoped_v3_data {
-            let target = data_files.get(descriptor.target).ok_or_else(|| {
-                StorageError::Decode("live deletion vector references no live data file".into())
-            })?;
-            if !target.selected {
-                continue;
-            }
-            (target.sequence_number, target.record_count)
-        } else {
-            let selected = ordinary.get_or_insert_with(|| {
-                plan.tasks
-                    .iter()
-                    .map(|t| (t.entry.data_file.file_path.as_str(), t))
-                    .collect::<BTreeMap<_, _>>()
-            });
-            let Some(target) = selected.get(descriptor.target) else {
-                continue;
-            };
-            let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
-                StorageError::Decode("negative deletion vector target row count".into())
-            })?;
-            (target.sequence_number, rows)
+        let Some((sequence, rows)) = selected_target(descriptor.target)? else {
+            continue;
         };
         if task.sequence_number >= sequence {
             containers.entry(&file.file_path).or_default().push((
@@ -1455,7 +1469,7 @@ fn load_manifest_deletion_vectors(
     }
     // Historical local fixtures predate range descriptors. Only an
     // unambiguous, descriptor-free single-vector container can use this path.
-    for path in legacy {
+    for (path, delete_sequence) in legacy {
         if sizes.contains_key(path) {
             return Err(StorageError::Decode(
                 "mixed legacy and selected Puffin entries".into(),
@@ -1469,6 +1483,17 @@ fn load_manifest_deletion_vectors(
                 "ambiguous legacy Puffin container".into(),
             ));
         };
+        let Some((sequence, rows)) = selected_target(&dv.referenced_data_file)? else {
+            continue;
+        };
+        if delete_sequence < sequence {
+            continue;
+        }
+        if dv.positions.max().is_some_and(|last| last >= rows) {
+            return Err(StorageError::Decode(
+                "deletion vector position exceeds the referenced data file row count".into(),
+            ));
+        }
         if referenced.contains(dv.referenced_data_file.as_str())
             || loaded
                 .positions_by_file
@@ -1482,7 +1507,7 @@ fn load_manifest_deletion_vectors(
             .positions_by_file
             .entry(dv.referenced_data_file.clone())
             .or_default()
-            .entry(i64::MAX)
+            .entry(delete_sequence)
             .or_default()
             .extend(dv.positions.iter());
     }
@@ -2996,6 +3021,67 @@ mod tests {
         assert!(plan.relies_on_legacy_mask);
         assert_eq!(plan.total_rows, 0);
         assert_eq!(plan.data_files, 0);
+    }
+
+    #[test]
+    fn deleted_puffin_entry_keeps_live_sibling_in_the_same_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = AvroSchema::parse_str(
+            r#"{"type":"record","name":"entry","fields":[
+                {"name":"status","type":"int"},{"name":"snapshot_id","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"content","type":"int"},{"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},{"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"},
+                    {"name":"referenced_data_file","type":"string"},
+                    {"name":"content_offset","type":"long"},{"name":"content_size_in_bytes","type":"long"}
+                ]}}
+            ]}"#,
+        ).unwrap();
+        let root = format!("file://{}", dir.path().display());
+        let mut writer = Writer::new(&schema, Vec::new());
+        for (status, target, offset) in [(2, "a", 4), (0, "b", 36)] {
+            let mut entry = Record::new(&schema).unwrap();
+            entry.put("status", Value::Int(status));
+            entry.put("snapshot_id", Value::Long(42));
+            entry.put(
+                "data_file",
+                Value::Record(vec![
+                    ("content".into(), Value::Int(1)),
+                    (
+                        "file_path".into(),
+                        Value::String(format!("{root}/shared.puffin")),
+                    ),
+                    ("file_format".into(), Value::String("PUFFIN".into())),
+                    ("record_count".into(), Value::Long(1)),
+                    ("file_size_in_bytes".into(), Value::Long(512)),
+                    (
+                        "referenced_data_file".into(),
+                        Value::String(format!("{root}/{target}.parquet")),
+                    ),
+                    ("content_offset".into(), Value::Long(offset)),
+                    ("content_size_in_bytes".into(), Value::Long(32)),
+                ]),
+            );
+            writer.append(entry).unwrap();
+        }
+        std::fs::write(dir.path().join("dv.avro"), writer.into_inner().unwrap()).unwrap();
+        build_manifest_list(dir.path(), &[("dv.avro", 0, 1, 1)]).unwrap();
+        let md: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version":3, "table-uuid":"9c12d441-03fe-11ed-8122-d358e75d12eb",
+            "location":root, "schemas":[{"type":"struct","schema-id":0,"fields":[]}],
+            "current-schema-id":0, "current-snapshot-id":42,
+            "snapshots":[{"snapshot-id":42, "timestamp-ms":1_712_345_678_000_i64,
+                "manifest-list":format!("{root}/mn-list.avro"), "summary":{"operation":"delete"}}]
+        }))
+        .unwrap();
+        let plan = plan_scan(&md, None, None, None).unwrap();
+        assert_eq!(plan.delete_tasks.len(), 1);
+        assert_eq!(
+            plan.delete_tasks[0].entry.data_file.content_offset,
+            Some(36)
+        );
+        assert!(!plan.relies_on_legacy_mask);
     }
 
     /// A table with no snapshots (freshly created) plans to zero tasks with
@@ -4818,6 +4904,27 @@ mod dv_fixture_tests {
             vec![1, 2, 4, 6],
             "positions 2,4 deleted => ids 3,5 gone"
         );
+        let mut older = plan.clone();
+        older.tasks[0].sequence_number = 1;
+        older.delete_tasks[0].sequence_number = 0;
+        assert!(load_row_deletes(&older, None, schema)
+            .unwrap()
+            .positions_by_file
+            .is_empty());
+        older.delete_tasks[0].sequence_number = 1;
+        older.delete_tasks[0].entry.data_file.content = DataContent::Data;
+        let live = load_row_deletes(&older, None, schema).unwrap();
+        assert_eq!(live.positions_by_file[&data_path][&1].len(), 2);
+        assert!(live
+            .for_task(&data_path, 2, false)
+            .unwrap()
+            .positions
+            .is_empty());
+        older.tasks[0].entry.data_file.record_count = 4;
+        assert!(matches!(
+            load_row_deletes(&older, None, schema),
+            Err(StorageError::Decode(_))
+        ));
     }
 }
 

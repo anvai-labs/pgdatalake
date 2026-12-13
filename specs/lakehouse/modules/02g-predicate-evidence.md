@@ -43,12 +43,20 @@ the selected data file. Ignore unreferenced siblings, even when an older
 blob names another selected file. A pruned or newer target needs no blob
 read. Scoped admission still checks the complete snapshot inventory.
 Ordinary scans cannot infer scoped eligibility from the presence of a DV.
+Limit the historical copy-on-write path mask to actual data files. An
+Iceberg DELETED entry for one blob leaves an EXISTING sibling live at the
+same object path. Resolve visibility at the manifest entry before opening
+the container.
 
 Partial selectors, conflicting lengths, duplicate targets and ambiguous
 legacy containers fail the scan. The historical ordinary fixture has no
 target or offset and uses the entire object size with a zero record count.
 Only ordinary descriptor-free, single-vector objects can use the older
-decoder. The Trino regression remaps the original v3 Avro schema including
+decoder. Accept historical data or position-delete content on this path.
+The target comes from the blob. Skip a pruned target or one with a newer
+data sequence, check positions against the selected target's row count
+and retain the actual delete sequence for the task-level recheck.
+The Trino regression remaps the original v3 Avro schema including
 the referenced file, preserving the selection coordinates. The shared-file
 fixture must retain both occurrences of score 10 for equality and membership
 with pruning enabled and disabled.
