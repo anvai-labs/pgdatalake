@@ -24,6 +24,7 @@ def exercise(ready, directory):
     from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize, write_parquet
     from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
     from pgdatalake_embedded.glue import GlueTable, scan_glue
+    from validation_origin import revocable_origins
 
     endpoint = ready["endpoint_url"]
     route = urlsplit(endpoint)
@@ -46,6 +47,9 @@ def exercise(ready, directory):
     s3, glue = client("s3"), client("glue")
     s3.create_bucket(Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": REGION})
     vector = json.loads(VECTOR_PATH.read_bytes())
+    # Pad a position-deleted value. Keep the projected scores and the other
+    # file unchanged so the same pin exercises both sides of the threshold.
+    vector["data_files"][0]["rows"][1][0] = "position" * 450
     metadata = materialize(vector, directory, ROOT)
     for obj in directory.rglob("*"):
         if obj.is_file():
@@ -88,6 +92,55 @@ def exercise(ready, directory):
               read_window_growth="bulk")
     assert exact_score_receipt(run, bulk) == receipt
     cases = ["exact_rows", "reopened_with_cache"]
+    # Use the same real Glue lookup and pin with an observable loopback
+    # object endpoint. A value-only check misses an ignored Python option.
+    objects = {f"/{BUCKET}/orders/{p.relative_to(directory).as_posix()}": p.read_bytes()
+               for p in directory.rglob("*") if p.is_file()}
+    large, small = (f"/{BUCKET}/orders/data/{f['id']}" for f in vector["data_files"])
+    assert len(objects[large]) > 2048 >= len(objects[small])
+    traffic, preconditions, interrupt = [], [], {}
+    with revocable_origins(objects, traffic=traffic, preconditions=preconditions,
+                           interrupt=interrupt) as (origin, _, _):
+        default = ReaderCache(memory_bytes=1 << 20)
+        prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
+
+        def observed_read(cache):
+            traffic.clear()
+            out = []
+            route = dict(options, storage_endpoint=origin, reader_cache=cache)
+            scan_glue(host, run, **route, authorize=lambda: 1, on_batch=out.append)
+            assert exact_score_receipt(run, out) == receipt
+            return sorted((p, part, n) for p, part, n in traffic if p in (large, small))
+
+        observed_read(default)
+        observed_read(prefix)
+        for cache, size in ((default, 1), (prefix, 2048), (default, 1)):
+            assert observed_read(cache) == sorted([(large, True, size), (small, True, 1)])
+        interrupt[(large, "bytes=0-2047")] = 1024
+        try:
+            observed_read(prefix)
+        except RuntimeError:
+            assert not interrupt
+            assert [n for p, _, n in traffic if p == large] == [1024], traffic
+        else:
+            raise AssertionError("interrupted validation used a stitched body")
+        # This check requires independently primed bytes after the error.
+        prefix = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
+        observed_read(prefix)
+        objects[large] = objects[large][:-1] + b"X"
+        try:
+            observed_read(prefix)
+        except RuntimeError:
+            assert preconditions == [(large, "bytes=0-2047")], preconditions
+        else:
+            raise AssertionError("warm prefix ignored same-length replacement")
+
+    options["reader_cache"] = ReaderCache(memory_bytes=1 << 20, range_validation_prefix=True)
+    for _ in range(2):
+        reopened = []
+        read(lambda: 1, reopened.append)
+        assert exact_score_receipt(run, reopened) == receipt
+    cases.append("explicit_range_validation_prefix")
     revoked = []
     try:
         read(lambda: None if revoked else 1, revoked.append)

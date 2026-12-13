@@ -309,6 +309,7 @@ Disk space is claimed only as data is evicted from RAM.
 | cache_enabled | on | Statement blocks and automatic cross-statement data and metadata |
 | cache_max_bytes | 256 MiB | Existing handle-scoped block LRU |
 | cross_execution_cache | 64 MiB | Independently validated Parquet ranges, zero purges memory and spill |
+| range_validation_prefix | off | Administrator (SUSET) option to validate retained eligible S3 data objects larger than 2,048 bytes with a 2 KiB prefix. Smaller objects and metadata keep one byte |
 | disk_cache_max_bytes | 4 GiB | Maximum Linux backend-private spill, zero closes the file |
 | reuse_metadata | auto | Check one byte, object length and strong tag on eligible S3 reads |
 | reuse_max_bytes | 64 MiB | Metadata objects per backend |

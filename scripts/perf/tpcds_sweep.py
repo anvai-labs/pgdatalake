@@ -73,6 +73,7 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
             "lakehouse.instance_cache", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
+            "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
             "lakehouse.reuse_scope", "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables")

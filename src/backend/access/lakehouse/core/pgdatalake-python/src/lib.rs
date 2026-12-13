@@ -98,9 +98,13 @@ struct ReaderCache(pgdatalake_core::ReaderCache);
 #[pymethods]
 impl ReaderCache {
     #[new]
-    #[pyo3(signature = (memory_bytes, disk_bytes=0))]
-    fn new(memory_bytes: u64, disk_bytes: u64) -> Self {
-        Self(pgdatalake_core::ReaderCache::new(memory_bytes, disk_bytes))
+    #[pyo3(signature = (memory_bytes, disk_bytes=0, *, range_validation_prefix=false))]
+    fn new(memory_bytes: u64, disk_bytes: u64, range_validation_prefix: bool) -> Self {
+        Self(pgdatalake_core::ReaderCache::new_with_probe(
+            memory_bytes,
+            disk_bytes,
+            pgdatalake_core::ValidationProbe::from_prefix(range_validation_prefix),
+        ))
     }
 }
 

@@ -1214,9 +1214,14 @@ The core tests pin two properties.
 Supersedes the disabled trial below and the historical defaults in
 §§6 and 9. Preserve the catalog walk, SQL access checks, membership,
 delete planning, exact predicate and provider decision for each object.
-Automatic mode checks an actual one-byte response with the same length
-and S3-style strong validator. For mutable metadata also compare its
-first byte. Reload changed metadata. Immutable data requires If-Match
+Automatic mode checks a one-byte response by default, with the same object
+length and S3-style strong validator. With the optional data probe policy
+(`lakehouse.range_validation_prefix` or the equivalent reader owner setting),
+retained eligible S3 data objects **larger than 2,048 bytes** require the
+exact 2,048-byte prefix instead. This is one conditional GET either way.
+Discard its body after validation. Mutable metadata always uses one byte
+and compares it with the retained first byte. Reload changed metadata.
+Immutable data requires If-Match
 on every miss after the first response, even after eviction. The automatic
 path trusts the provider's strong representation identity and never infers
 access from a snapshot, credentials alone or an elapsed timer. The older

@@ -13,7 +13,7 @@
 #![warn(clippy::all)]
 
 pub mod cache;
-pub use reuse::ranges::ReaderCache;
+pub use reuse::ranges::{ReaderCache, ValidationProbe};
 pub mod catalog;
 pub mod ffi;
 pub mod join_estimate;

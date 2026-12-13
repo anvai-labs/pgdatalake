@@ -22,7 +22,7 @@ mod transport;
 pub(crate) use request_meter::{begin_request_capture, end_request_capture};
 pub use request_meter::{RequestOutcomes, S3RequestMeter, S3RequestMetrics};
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
-use transport::{ReadTransport, ScopedS3Connector};
+use transport::{ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
 
 /// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
 #[derive(Clone, Debug)]
@@ -620,9 +620,13 @@ impl StorageIo {
                     .filter(|_| reuse_transport)
                     .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
                 if let Some(connector) = pooled {
-                    b = b.with_http_connector(connector);
+                    b = b.with_http_connector(ProofConnector(connector));
                 } else if scoped {
-                    b = b.with_http_connector(ScopedS3Connector(meter.cloned()));
+                    b = b.with_http_connector(ProofConnector(ScopedS3Connector(meter.cloned())));
+                } else {
+                    b = b.with_http_connector(ProofConnector(
+                        object_store::client::ReqwestConnector::default(),
+                    ));
                 }
                 let s3 = b.build().map_err(|e| StorageError::Config(e.to_string()))?;
                 if !scoped {
@@ -963,13 +967,37 @@ impl StorageIo {
         len: u64,
         if_match: Option<&str>,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.request_range(key, offset, len, if_match, None).await
+    }
+
+    pub(crate) async fn validate_prefix(
+        &self,
+        key: &str,
+        len: u64,
+        tag: &str,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        let proof = (len > 1).then(SingleResponse::default);
+        self.request_range(key, 0, len, Some(tag), proof).await
+    }
+
+    async fn request_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        if_match: Option<&str>,
+        proof: Option<SingleResponse>,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         use object_store::{GetOptions, GetRange};
         let path = Self::full_path(key);
-        let opts = GetOptions {
+        let mut opts = GetOptions {
             range: Some(GetRange::Bounded(offset..offset.saturating_add(len))),
             if_match: if_match.map(str::to_owned),
             ..Default::default()
         };
+        if let Some(permit) = &proof {
+            opts.extensions.insert(permit.clone());
+        }
         let response = {
             let _timer = Timer::new(|p| &mut p.range_headers_ns);
             self.store
@@ -977,6 +1005,12 @@ impl StorageIo {
                 .await
                 .map_err(StorageError::from_provider_read)?
         };
+        // Fail closed if a connector ever stops forwarding the extension.
+        if proof.is_some_and(|permit| !permit.observed()) {
+            return Err(StorageError::Precondition(
+                "missing data validation proof".into(),
+            ));
+        }
         if self.data_lease.is_some() && response.range != (offset..offset.saturating_add(len)) {
             return Err(StorageError::Precondition("unexpected data range".into()));
         }

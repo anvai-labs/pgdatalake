@@ -35,6 +35,7 @@
 #define MAX_CACHE_KB (4 * 1024 * 1024)
 
 static bool instance_cache = true;
+static bool range_validation_prefix;
 static int	instance_memory_kb = DEFAULT_MEMORY_KB;
 static int	instance_disk_kb = DEFAULT_DISK_KB;
 static int	data_cache_kb = DEFAULT_MEMORY_KB;
@@ -48,6 +49,12 @@ static void
 assign_instance_cache(bool enabled, void *extra)
 {
 	pg_datalake_instance_permit(enabled && disk_cache_kb > 0 && data_cache_kb > 0);
+}
+
+static void
+assign_range_validation_prefix(bool enabled, void *extra)
+{
+	pg_datalake_core_data_cache_prefix_probe(enabled);
 }
 
 static void
@@ -89,6 +96,10 @@ lakehouse_instance_cache_guc_init(void)
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
 							&data_cache_kb, DEFAULT_MEMORY_KB, 0, MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
+	DefineCustomBoolVariable("lakehouse.range_validation_prefix",
+							 "Use a 2 KiB conditional range to validate cached Parquet data on larger objects.",
+							 "For connections with high latency on tiny responses. Short objects retain the one-byte probe.",
+							 &range_validation_prefix, false, PGC_SUSET, 0, NULL, assign_range_validation_prefix, NULL);
 	DefineCustomIntVariable("lakehouse.disk_cache_max_bytes",
 							"Maximum private Parquet spill per backend on Linux.",
 							"Zero selects private memory only for this backend.",

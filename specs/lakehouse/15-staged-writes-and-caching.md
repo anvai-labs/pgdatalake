@@ -822,8 +822,10 @@ directory to the service identity.
 
 **Automatic policy (2026-12-13).** Supersedes the disabled trial below.
 Keep D3 and the existing handle LRU. On direct S3 only, automatic reuse
-requires a fresh successful one-byte read of each candidate by its new
-handle. The validator and length must match. No usable validator means
+requires each new handle to read a fresh prefix successfully. Use one
+byte by default and always for metadata. [Module 21a](modules/21a-instance-ranges.md#choosing-the-validation-range)
+allows an explicit 2 KiB prefix on eligible data objects larger than
+2,048 bytes. The validator and length must match. No usable validator means
 ordinary handle reuse. Files evicted from the validated range budget can
 spill to one private anonymous temporary file. See [spec 23](23-reader-reuse.md#automatic-policy-2026-12-13).
 The earlier trial used a bodyless response that needs separate deployment

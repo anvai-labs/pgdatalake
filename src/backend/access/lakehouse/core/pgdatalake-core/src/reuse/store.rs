@@ -332,7 +332,7 @@ pub(crate) fn global() -> &'static Store {
 /// probe and the plain fetch alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// One-byte GETs sent to validate retained metadata or Parquet data.
+    /// GETs sent to validate retained metadata or Parquet data, independent of prefix size.
     pub validate_gets: u64,
     /// Matching 206 responses in automatic mode or 304 in validate mode.
     pub validated_reuses: u64,

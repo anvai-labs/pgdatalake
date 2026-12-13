@@ -3,14 +3,63 @@
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
-use object_store::client::{HttpClient, HttpConnector};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+};
 use object_store::ClientOptions;
 
 use super::request_meter::{metered_client, S3RequestMeter};
+
+/// `object_store` may resume a truncated response with another range and
+/// expose only the first response's metadata. A wide proof needs a single
+/// complete response. `GetOptions` extensions follow retries but are never
+/// sent as headers. Each independent proof gets its own one-use permit.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SingleResponse(Arc<AtomicBool>);
+
+impl SingleResponse {
+    pub(super) fn observed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ProofConnector<C>(pub(super) C);
+
+impl<C: HttpConnector> HttpConnector for ProofConnector<C> {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(ProofService(self.0.connect(options)?)))
+    }
+}
+
+#[derive(Debug)]
+struct ProofService(HttpClient);
+
+#[async_trait::async_trait]
+impl HttpService for ProofService {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let Some(proof) = request.extensions().get::<SingleResponse>().cloned() else {
+            return self.0.execute(request).await;
+        };
+        // A 503 before a body is available may still be retried. Once a
+        // 206 has started, never send a second request to splice a tail.
+        if proof.observed() {
+            return Err(HttpError::new(
+                HttpErrorKind::Decode,
+                std::io::Error::other("interrupted data validation prefix"),
+            ));
+        }
+        let response = self.0.execute(request).await?;
+        if response.status().as_u16() == 206 {
+            proof.0.store(true, Ordering::Relaxed);
+        }
+        Ok(response)
+    }
+}
 
 const IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_ROUTES: usize = 8;
