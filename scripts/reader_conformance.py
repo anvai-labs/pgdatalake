@@ -7,7 +7,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 LAKE = "src/backend/access/lakehouse"
@@ -41,8 +41,44 @@ INPUTS = {
 }
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT)
+def git(*args, data=None):
+    return subprocess.check_output(["git", *args], cwd=ROOT, input=data)
+
+
+def source_zip(commit, paths):
+    """Read committed blobs without export filters, checkout conversions or local timestamps."""
+    entries = []
+    missing = set(paths)
+    tree = git("ls-tree", "-rz", commit, "--", *paths)
+    for entry in tree.split(b"\0")[:-1]:
+        metadata, raw_name = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        name = raw_name.decode()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError(f"expected regular source file: {name}")
+        missing.discard(name)
+        missing.difference_update(str(parent) for parent in Path(name).parents)
+        entries.append((name, mode, oid))
+    if missing:
+        raise ValueError(f"missing candidate inputs: {sorted(missing)}")
+
+    # One Git process per batch. Each header precedes exactly size bytes and a newline.
+    request = b"".join(oid + b"\n" for _, _, oid in entries)
+    blobs = BytesIO(git("cat-file", "--batch", data=request))
+    output = BytesIO()
+    with ZipFile(output, "w") as bundle:
+        for name, mode, oid in entries:
+            header = blobs.readline().split()
+            if len(header) != 3 or header[:2] != [oid, b"blob"]:
+                raise ValueError(f"missing Git blob for {name}")
+            body = blobs.read(int(header[2]))
+            if blobs.read(1) != b"\n":
+                raise ValueError(f"incomplete Git blob for {name}")
+            info = ZipInfo(name)  # Fixed ZIP epoch and stored bytes.
+            info.create_system = 3
+            info.external_attr = int(mode, 8) << 16
+            bundle.writestr(info, body)
+    return output.getvalue()
 
 
 def check_vectors(reader, stock):
@@ -57,7 +93,7 @@ def build(output):
     """Use immutable Git inputs even if the producer has local build outputs."""
     commit = git("rev-parse", "HEAD").decode().strip()
     archives = {
-        key: git("archive", "--format=zip", commit, "--", *paths)
+        key: source_zip(commit, paths)
         for key, paths in INPUTS.items()
     }
     with ZipFile(BytesIO(archives["reader"])) as reader, ZipFile(BytesIO(archives["stock"])) as stock:

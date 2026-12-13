@@ -21,7 +21,8 @@ with `KeyError: 'workspace'`.
 
 Follow the [kit instructions](../../reader-conformance.md). Run
 `python3 scripts/test_reader_conformance.py -v` from a commit containing
-the packaging change. Six tests cover repeatability, missing and changed
+the packaging change. Seven tests cover repeatability across time zones and line-ending settings,
+missing source inputs, missing and changed
 payloads, manifest pin and version, independent archives, stock checker
 inclusion and crate vector drift. A one-byte change to a ZIP must fail
 before creating the destination. Comparing a changed request against

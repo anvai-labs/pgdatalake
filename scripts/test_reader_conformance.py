@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import reader_conformance as kit
@@ -17,12 +19,15 @@ class Distribution(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.output = self.root / "candidate"
-        self.pin = kit.build(self.output)
+        with patch.dict(os.environ, TZ="UTC"):
+            self.pin = kit.build(self.output)
         self.manifest = self.output / "manifest.json"
         self.dest = self.root / "consumer"
 
     def test_repeatable_and_independently_extractable(self):
-        self.assertEqual(self.pin, kit.build(self.root / "second"))
+        with patch.dict(os.environ, TZ="Asia/Kolkata", GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0="core.autocrlf", GIT_CONFIG_VALUE_0="true"):
+            self.assertEqual(self.pin, kit.build(self.root / "second"))
         self.assertEqual(self.pin, hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         (self.output / kit.ARCHIVES["stock"]).unlink()
         kit.unpack(self.output, self.pin, "reader", self.dest)
@@ -56,9 +61,17 @@ class Distribution(unittest.TestCase):
         (self.output / kit.ARCHIVES["stock"]).unlink()
         kit.unpack(self.output, self.pin, "workspace", self.dest)
         lake = self.dest / kit.LAKE
-        self.assertTrue((lake / "core/Cargo.lock").is_file())
+        for path in ("Cargo.toml", "Cargo.lock", "pgdatalake-core/src/lib.rs",
+                     "pgdatalake-python/pyproject.toml"):
+            self.assertTrue((lake / "core" / path).is_file(), path)
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
+
+    def test_missing_input_cannot_create_an_incomplete_candidate(self):
+        with patch.dict(kit.INPUTS, reader=(*kit.INPUTS["reader"], "absent.py")):
+            with self.assertRaisesRegex(ValueError, "absent.py"):
+                kit.build(self.dest)
+        self.assertFalse(self.dest.exists())
 
     def test_reject_crate_vector_drift(self):
         with ZipFile(self.output / kit.ARCHIVES["reader"]) as reader:
@@ -70,8 +83,10 @@ class Distribution(unittest.TestCase):
         self.assertTrue((self.dest / "scripts/check_shared_sources.py").is_file())
         for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json"):
             copy = self.dest / kit.LAKE / "core/pgdatalake-core/tests/fixtures" / name
-            source = kit.ROOT / "specs/lakehouse/modules/fixtures" / name
-            self.assertEqual(copy.read_bytes(), source.read_bytes())
+            source = subprocess.check_output(
+                ["git", "show", f"HEAD:specs/lakehouse/modules/fixtures/{name}"], cwd=kit.ROOT
+            )
+            self.assertEqual(copy.read_bytes(), source)
 
 
 if __name__ == "__main__":

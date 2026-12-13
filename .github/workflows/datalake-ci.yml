@@ -68,6 +68,7 @@ jobs:
             # test/audit AND the backend build, which links the staticlib)
             rust:
               - 'src/backend/access/lakehouse/core/**'
+              - 'scripts/reader_conformance.py'
               - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'
             # Native sources, tests, and build wiring. Use positive patterns:
             # paths-filter's default "some" treats a negation as an OR branch.
@@ -412,6 +413,7 @@ jobs:
           )
           tool=scripts/reader_conformance.py
           pin=$(python3 "$tool" build "$RUNNER_TEMP/candidate")
+          python3 "$tool" unpack "$RUNNER_TEMP/candidate" workspace "$RUNNER_TEMP/io" --sha256 "$pin"
           python3 "$tool" unpack "$RUNNER_TEMP/candidate" stock "$RUNNER_TEMP/source" --sha256 "$pin"
           python3 "$tool" unpack "$RUNNER_TEMP/candidate" reader "$RUNNER_TEMP/kit" --sha256 "$pin"
           stock="$RUNNER_TEMP/source/src/backend/access/lakehouse/stock"
@@ -425,7 +427,7 @@ jobs:
           python -m pip install apache-airflow==3.1.8 --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.1.8/constraints-3.12.txt
           python -m pip install maturin==1.16.0 pyarrow==20.0.0 avro-python3==1.10.2 boto3==1.41.5
           export CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
-          (cd src/backend/access/lakehouse/core && maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels")
+          (cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core" && maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels")
           python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-package-check.py"
           pkg=aws-emulator_1.0.580-1_amd64.deb

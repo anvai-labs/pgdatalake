@@ -12,7 +12,9 @@ writes. None of these archives grants a supported runtime profile or write autho
 ## Prepare one source candidate
 
 Use Linux, Git and Python 3.10 or newer. From the checkout run the following
-with a new output directory. The producer reads committed HEAD only.
+with a new output directory. The producer reads committed HEAD only. It packages raw Git
+blobs with fixed ZIP timestamps. Local time zones and checkout line-ending
+conversion must not change the bytes of a committed wire example.
 
 ```sh
 python3 scripts/reader_conformance.py build candidate
