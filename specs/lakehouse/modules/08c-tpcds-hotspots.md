@@ -387,3 +387,138 @@ latency spec. Use the candidate on `PGPORT` and pass `--scale`,
 `--before-port`, `--before-sha256`, `--after-sha256`, and `--output` to
 the runtime fixture. The fixture reads the retained snapshot IDs and
 table UUIDs from the ranked screen receipts. [Cluster setup](08f-shadow-estimates.md#paired-managed-projection-latency)
+
+## SF10 release sequence
+
+**Amendment · 2026-12-13.** The [103-query audit](fixtures/sf10-gap/README.md)
+uses `2c0981d5262`, before #313 (runtime bounds and validated reuse) and
+#314 (instance ranges). It changes experiment priority. Existing result
+rules above still apply. The 1.90× geometric mean compares 99 completed
+timings, including 31 unequal digests. Neither the 68 matching pairs
+nor a four-thread setting isolates an architectural penalty. No projected
+seconds saved or completion count enters a release target from this screen.
+
+```text
+P0  pinned inputs + typed oracle + current build + complete plans
+     |
+     +-- PostgreSQL paths     P1 inner rescans      P6 CTE/temp controls
+     +-- host -> Reader       P2 bounds x reuse     P5 catalog trace
+     +-- host admission       P4 actual launches -> P3 width and I/O
+     |
+     v
+matched workload, cost and concurrency gates -> 21a thread experiment
+```
+
+### P0 · rebuild the comparison first
+
+1. Retain all 103 outcomes by SQL hash, ordinal, translation, table UUID,
+   schema, snapshot, deletes and engine/package version. Start with q37
+   and q77 (different cardinalities), then the 29 equal-count differences,
+   DuckDB q42/q43/q69 instability and PG dynamic q82 timeout. Check native
+   PG typed results, ties, ordering, NULLs, decimals, float semantics and
+   division before comparing. Require consistency across samples. Keep
+   q9 and q94 as potential regressions to investigate and q3 as a matched
+   control (2.383 s PG vs 1.931 s DuckDB-4 in this run).
+2. Rebaseline the integration candidate with the original SQL and aligned
+   settings. Alternate arms, fix CPU affinity/quota, total memory, scratch,
+   origin, client, warmups and sample count. Separate client wall time,
+   planning, executor, result drain and independent instrumented runs.
+   Save full JSON plans with ANALYZE, BUFFERS, VERBOSE and SETTINGS,
+   actual launches, per-worker loops, spill, cache tier, bytes and request
+   classes. Isolate instance counters from other traffic. Use
+   [08b](08b-io-cost.md) and report failures and insufficient samples.
+3. Test P1 and P2 first on the same baseline. Collect P4, P5 and P6
+   diagnostics in that pass. Hold runtime changes until their failure
+   reproduces. Ship a planner change separately from a Reader change so
+   each can be reverted and qualified independently.
+
+### P1 · cost the repeated inner in PostgreSQL
+
+q15 contributes 183.093 s to the 605.770 s matched PG subset. Its
+separate instrumented execution took 204.664 s. The archived scan records
+cannot assign that difference or the time above scans to an aggregate.
+Check actual inner Aggregate, Sort, Materialize and foreign scan loops
+separately. q82 has a left join. Its recorded 16.513 s result differs
+from DuckDB-4. Diagnose the dynamic timeout independently.
+
+Compare existing [join guards](../../../src/backend/access/lakehouse/fdw_join_guard.c)
+and [estimate diagnostics](08f-shadow-estimates.md) with a legal hash path
+and a costed materialized inner. Check whether a subquery hides the base
+relation from the guard. Use planner switches only to diagnose. Prefer
+correcting estimates or path choice before plan finalization. Reject a
+blanket post-planner wrapper around Aggregate, WindowAgg, Unique or SetOp.
+[materialize_finished_plan](../../../src/backend/optimizer/plan/createplan.c)
+moves InitPlans ahead of finalization. An empty `nestParams` alone cannot
+prove parameter independence or safe evaluation frequency. A large
+materialized inner can still cause a quadratic join or spill.
+
+First reproduce repeated work, then require fewer inner executions and
+lower end-to-end cost on eligible cases. Preserve correlated LATERAL and
+changing parameters, volatile evaluation, outer NULL extension, duplicates,
+LIMIT, cancellation and rescans. Retain ordinary paths when uncertain.
+The [local controls](fixtures/sf10-gap/README.md#local-runtime-controls)
+exercise both independent and dependent inputs.
+
+### P2 · qualify the shipped path across hosts
+
+The [current SQL contract](../02-sql-surface.md#5-gucs) already enables
+[completed build bounds](../../../src/backend/access/lakehouse/join_bound.c)
+for eligible serial and parallel inner/semi hash joins including int4.
+Start with q22 and q40 inventory, then q44, q21 and q61 after result checks.
+The historical 334.4 s estimate includes every fact scan in a query
+listing date_dim. Some may have no applicable predicate.
+
+* Cross `lakehouse.join_key_pruning` off/on with validated data reuse
+  off/on. For off disable `lakehouse.instance_cache` and set
+  `lakehouse.cross_execution_cache=0` in every participant. Keep static
+  pruning, metadata policy and statement cache fixed. Verify effective
+  settings, owner and counters. Test cold and warm, including a fresh
+  session on the same owner. Record eligibility or refusal, bound coverage,
+  files/groups retained, decoded rows, validation traffic and origin bytes.
+  A warm hit can hide a missed pruning opportunity.
+* PostgreSQL owns proof of join semantics, build completion, parallel
+  publication and rescan invalidation. The host passes sound typed bounds
+  against a pinned field. Reader owns conservative file and row-group
+  exclusion and validated range access. Preserve residual SQL and delete
+  positions. Missing, stale or unsupported evidence retains candidates.
+  Test sparse ranges, empty builds, NULLs, changed builds and skew.
+* Replay equal physical inputs through the [Reader kit](reader-conformance.md)
+  per supported host. Python and ProximaDB provide their own evidence or
+  omit it. No PostgreSQL plan nodes cross the package boundary. Validate
+  managed published data and unpublished overlays separately. A passing
+  FDW test confers no new host capability.
+
+### P4 before P3 · observe launches before adding parallelism
+
+q41 planned three groups of three workers. One parallel-aware store_sales
+scan recorded one loop and 28,800,991 rows. `workers` in the sweep stores
+planned counts. Six occupied slots in a pool of eight would still leave
+two. Capture overlapping Gather lifetimes, requested/launched workers,
+other sessions, pool limits and leader participation on q41/q60/q79/q91.
+Reproduce under idle and constrained pools before attributing starvation.
+
+Keep [21a admission](21a-instance-ranges.md#safety-and-admission-gates).
+Default four includes the leader and reserves one available CPU, so four
+visible CPUs allow three participants per Gather. A plan with three
+workers does not establish a four-CPU limit. Vary participant count,
+server file-open credits and per-file prefetch independently, then test
+concurrent statements. Report throughput, tail latency, memory, queue
+time and request cost. Compare embedded with embedded and PostgreSQL with
+PostgreSQL before spending a shared CPU budget on Rust threads.
+
+### P5 and P6 · keep freshness and memory controls local
+
+* **Catalog.** On all 102 comparable PG cases dynamic SQL loads equal
+  dynamic EXPLAIN loads plus recorded SQL loads. The
+  [generic-plan control](fixtures/sf10-gap/README.md#local-fdw-and-loopback-catalog-fixture)
+  separates planning from execution. Trace dynamic statistics lookup
+  (`fdw_stats.c`) and leader open (`fdw_exec.c`) by phase on q65/q70.
+  Preserve execution authorization and ref resolution. Test prepared
+  statement reuse after a commit, mapping change and revocation. Only
+  coalesce a proven duplicate within an equivalent authorized scope.
+* **Memory.** q99 took 30.005 s vs 2.935 s and has two CTE scans. Capture
+  node temp blocks, sort methods, hash batches and peak memory before
+  attributing the gap to spill. Compare session-local 4/16/64 MiB
+  `work_mem` under a fixed host budget with a semantics-preserving plan
+  alternative. Include simultaneous sessions and abort cleanup. A synthetic
+  spill control alone cannot justify a server-wide default change.
