@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{
     borrow_string, return_read_handle, PgDatalakeReadBinding, PgDatalakeReadStatus, ScanSession,
 };
-use crate::catalog::metadata::FormatVersion;
+use crate::catalog::metadata::{FormatVersion, Schema};
 use crate::managed_visibility::{
     ManagedAncestry, ManagedCatalogObservation, ManagedPinCandidate, ManagedReadError,
     ManagedReadScope, ManagedV3PartitionLayout, PinMembership,
@@ -41,8 +41,10 @@ pub struct ManagedReadObservation {
     scope: ManagedReadScope,
     anchor_snapshot_id: i64,
     enrolled_schema_id: i64,
+    enrolled_spec_id: i32,
     v3_layout: Option<ManagedV3PartitionLayout>,
-    v3_anchor_selected: bool,
+    /// Replaced on each cut selection. A proof cannot follow a different pin.
+    base_only_pin: Option<i64>,
     pins: Vec<i64>,
 }
 
@@ -89,7 +91,12 @@ impl ManagedReadObservation {
         Ok(())
     }
 
-    fn plan_exact(self, pin: i64, hint: &str) -> Result<(ScanSession, bool), ReadError> {
+    fn plan_exact(
+        self,
+        pin: i64,
+        hint: &str,
+        descriptor: &str,
+    ) -> Result<(ScanSession, bool), ReadError> {
         if !self.pins.contains(&pin) {
             return Err(ReadError(
                 PgDatalakeReadStatus::ReadPinUnavailable,
@@ -97,14 +104,14 @@ impl ManagedReadObservation {
             ));
         }
 
-        if self.is_v3_anchor() && !self.v3_anchor_selected {
+        if self.is_v3_anchor() && self.base_only_pin != Some(pin) {
             return Err(ReadError::unsupported(
                 "managed v3 requires a selected empty anchor membership",
             ));
         }
         self.check_schema(pin)?;
         // A local v3 tombstone must resolve against the original full task
-        // inventory. V2 also has its own overlay contract. Keep those scans whole.
+        // inventory. V2 needs to validate its inventory before any narrowing.
         let predicate = if !hint.is_empty()
             && self.v3_layout == Some(ManagedV3PartitionLayout::IdentityHistory)
         {
@@ -115,12 +122,45 @@ impl ManagedReadObservation {
         } else {
             None
         };
-        let read = self
+        let metadata = self.observed.metadata();
+        let stable_v2 = !hint.is_empty()
+            && !descriptor.is_empty()
+            && self.base_only_pin == Some(pin)
+            && metadata.format_version == FormatVersion::V2
+            && metadata.default_partition_spec_id == Some(self.enrolled_spec_id)
+            && matches!(metadata.partition_specs.as_slice(), [spec]
+                if spec.spec_id == self.enrolled_spec_id && spec.fields.is_empty());
+        let mut read = self
             .observed
             .plan_snapshot(pin, predicate.as_ref())?
             .prepare_managed()?;
-        Ok((ScanSession::from_read_plan(read), predicate.is_some()))
+        let mut applied = predicate.is_some();
+        if stable_v2 && descriptor_matches(read.schema(), descriptor) {
+            if let Some(filter) =
+                crate::managed_visibility::bind_integer_pruning(read.schema(), hint)
+            {
+                // Require the same full field proof as a projected cut. This
+                // also declines deletes, absent fields and name mappings.
+                if read.enable_full_schema_projection() {
+                    read.restrict_coverage(filter, &crate::storage::ReadCancellation::default())?;
+                    applied = true;
+                }
+            }
+        }
+        Ok((ScanSession::from_read_plan(read), applied))
     }
+}
+
+fn descriptor_matches(schema: &Schema, descriptor: &str) -> bool {
+    let Ok(columns) = serde_json::from_str::<Vec<crate::writer::WriteColumn>>(descriptor) else {
+        return false;
+    };
+    schema.fields.len() == columns.len()
+        && schema.fields.iter().zip(columns).all(|(field, column)| {
+            field.name == column.name
+                && field.r#type == column.ty
+                && column.field_id.is_none_or(|id| id == field.id)
+        })
 }
 
 unsafe fn observe(
@@ -177,8 +217,9 @@ unsafe fn observe(
         scope,
         anchor_snapshot_id: request.anchor_snapshot_id,
         enrolled_schema_id: request.enrolled_schema_id,
+        enrolled_spec_id: request.enrolled_spec_id,
         v3_layout: None,
-        v3_anchor_selected: false,
+        base_only_pin: None,
         pins: Vec::new(),
     };
     owner.pins = owner.certify_ancestry()?.pins().to_vec();
@@ -321,13 +362,44 @@ pub unsafe extern "C" fn pg_datalake_managed_read_plan_exact_filtered(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
+    pg_datalake_managed_read_plan_cut(
+        owner,
+        pin,
+        hint,
+        ptr::null(),
+        applied,
+        status_out,
+        err_buf,
+        err_len,
+    )
+}
+
+/// Plan a selected managed cut. For v2 only, the caller may attest that
+/// skipping nonmatching rows cannot hide a host conversion error by passing
+/// its entire row descriptor. Pass NULL whenever this is not proven.
+///
+/// # Safety
+/// Same ownership and buffer contract as `pg_datalake_managed_read_plan_exact_filtered`.
+/// A non-null descriptor must be NUL-terminated managed row schema JSON.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_managed_read_plan_cut(
+    owner: *mut *mut ManagedReadObservation,
+    pin: i64,
+    hint: *const c_char,
+    descriptor: *const c_char,
+    applied: *mut bool,
+    status_out: *mut PgDatalakeReadStatus,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut ScanSession {
     let result = std::panic::catch_unwind(|| {
         if let Some(output) = applied.as_mut() {
             *output = false;
         }
         let observation = take_owner(owner)
             .ok_or_else(|| ReadError::unsupported("no managed read observation is available"))?;
-        let (session, used) = observation.plan_exact(pin, &borrow_string(hint))?;
+        let (session, used) =
+            observation.plan_exact(pin, &borrow_string(hint), &borrow_string(descriptor))?;
         if let Some(output) = applied.as_mut() {
             *output = used;
         }
@@ -353,17 +425,7 @@ pub unsafe extern "C" fn pg_datalake_managed_read_enable_projection(
         let Some(session) = session.as_mut() else {
             return false;
         };
-        let Ok(columns) =
-            serde_json::from_str::<Vec<crate::writer::WriteColumn>>(&borrow_string(descriptor))
-        else {
-            return false;
-        };
-        let fields = &session.read.schema().fields;
-        fields.len() == columns.len()
-            && fields
-                .iter()
-                .zip(columns)
-                .all(|(field, column)| field.name == column.name && field.r#type == column.ty)
+        descriptor_matches(session.read.schema(), &borrow_string(descriptor))
             && session.read.enable_full_schema_projection()
     }))
     .unwrap_or(false)
@@ -617,7 +679,7 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
         let observed = observation
             .as_mut()
             .ok_or_else(|| ReadError::unsupported("managed read requires an observation handle"))?;
-        observed.v3_anchor_selected = false;
+        observed.base_only_pin = None;
         let candidates = unsafe { input_slice(candidates, candidate_count) }
             .iter()
             .map(|candidate| ManagedPinCandidate {
@@ -651,7 +713,7 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
                     format!("managed read cut selection refused: {error:?}"),
                 )
             })?;
-        observed.v3_anchor_selected = observed.is_v3_anchor();
+        observed.base_only_pin = cut.overlay_segment_ids.is_empty().then_some(cut.pin);
         Ok(cut)
     }));
     match result {

@@ -858,12 +858,27 @@ reports whether the kernel accepted it and how many files were pruned.
 `lakehouse.rowgroup_pruning` must be on when planning the candidate and when
 installing the cut, including for a cached plan.
 
-The host-neutral kernel accepts these hints only for a certified empty v3 cut
-with an admitted identity-partition history. It binds every conjunct to the
+The host-neutral kernel accepts these hints for a certified empty v3 cut
+with an admitted identity-partition history and for the stable v2 case
+below. It binds every conjunct to the
 selected schema before pruning files or row groups. Unusable hints yield the
 full scan. Unknown integer partition values and inverted row-group bounds
 retain coverage. Single-unpartitioned v3 reads need the full inventory to
-resolve local tombstones. V2 reads keep their existing overlay semantics.
+resolve local tombstones.
+
+For v2, installation must select the exact pin with no overlay. Build and
+validate the whole task inventory first. Require a single unpartitioned
+spec matching the enrollment, a stable schema without name mapping, no
+deletes, and an exact ordered host descriptor. Every PostgreSQL attribute
+must pass the v2 conversion test for omitting its values, including attributes
+used by the filter. A potentially failing conversion anywhere keeps all
+files. Only then apply the same late integer coverage filter as the embedded
+reader, before building the scan session, its paths and its counts. Use the
+full-schema footer check on opened files. Missing, inverted, unreadable or
+unrelated bounds cannot exclude a file. SQL rechecks each retained row.
+An old handle, a different selected pin, or a caller that supplies no
+conversion proof keeps the original v2 inventory. The existing filtered ABI
+has no host descriptor and therefore retains its old admission rules.
 The PostgreSQL host owns privileges, MVCC, and the SQL residual. The kernel
 owns physical coverage and the published delete masks. The existing unfiltered
 ABI remains available to callers. [Matched signed I/O receipt](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding)
@@ -1008,14 +1023,23 @@ statement its own transaction, the true RC shape):
   plus the rescan-retained-cut case (same fixture); the two campaigns
   together cover both isolation postures of the release candidate.
 
-## Column projection on a certified filtered cut
+## Column projection on a certified cut
 
-For an eligible filtered managed CustomScan, PostgreSQL collects the base
+For an eligible managed CustomScan, PostgreSQL collects the base
 attributes used by its final target and executor qualifications. This includes
 columns used only for a residual filter or needed by a parent join. The
 executor checks that the current capture binding agrees with the cached
 path before accepting its candidate. Ordinary cut admission, grant checks
 and pin selection still run at execution.
+
+An integer predicate is independent of the ability to read fewer columns.
+When no pruning hint is available, allow projection for a single managed
+relation in a read-only query block, including a set-operation input. A
+residual such as `IS NULL` still runs in PostgreSQL. Keep joins, parameterized
+filters (including one-time filters), sublinks, whole rows, system columns,
+volatile filters and full-width reads on their existing paths. The planner
+flag still gates new paths. An already prepared projection must recheck the
+cut and descriptor each time.
 
 The TableAM delays building the candidate's slot map until the exact pin is
 selected. Narrowing requires a delete-free inventory, no local tombstone or
@@ -1027,8 +1051,8 @@ field's presence and type using the stable binding rules. The same footer
 supplies the projected ranges. A missing or incompatible field raises
 the existing schema error even when the query omits that field. The check
 reuses the existing name lookup for legacy files without field IDs.
-For v2 the host can omit boolean, integer, bigint, real, double precision
-and numeric with matching decimal precision and scale. The descriptor and
+For both v2 and v3 the host can omit boolean, integer, bigint, real, double
+precision and numeric with matching decimal precision and scale. The descriptor and
 footer checks establish the Iceberg type. The host keeps every other
 column in the physical read, even when the query does not mention it.
 This preserves conversion errors such as a smallint overflow, an interior
@@ -1037,9 +1061,10 @@ For example, a scan requesting only the key of a table with a key, a text
 label and a double retains the key and label and omits the double.
 
 The slot map places the values at their original PostgreSQL attribute
-positions and survives a rewind. Cuts with overlays, deletes or descriptors
-that disagree with the pin use the full-width read, as do v2 cuts with a
-name mapping or no attribute the host can safely omit.
+positions and survives a rewind. Both versions use the full-width read if
+the host cannot safely omit any attribute, the cut includes overlays or
+deletes, or the descriptor disagrees with the pin. A v2 name mapping also
+requires a full-width read.
 Whole-row and system-column references continue through the existing planner
 guards.
 
@@ -1052,6 +1077,16 @@ predicate hint. Projection of an admitted cut can still be valid on its own.
 [Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
 
 ## Superseded
+
+2026-12-13. The first managed predicate transfer deliberately kept the full
+v2 inventory. A stable, delete-free, overlay-free v2 cut now qualifies after
+inventory admission and descriptor proof. All other v2 reads retain that
+fallback.
+
+2026-12-13. The first implementation required a usable integer pruning hint
+before it would project a bound cut. An aggregate or a null-only residual
+then read every column even when the executor could prove the same narrow
+descriptor. The independent projection path retains the original proofs.
 
 2026-12-12. Previously a single omitted attribute outside the supported
 v2 types forced a full read. Retaining that attribute in the slot map

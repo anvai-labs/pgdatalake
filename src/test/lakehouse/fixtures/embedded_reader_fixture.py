@@ -355,7 +355,7 @@ def materialize(vector, root, location=None):
     return metadata_path
 
 
-def materialize_v3(root, location, *, partitioned=False):
+def materialize_v3(root, location, *, partitioned=False, side=None):
     """Write the first two pins and return a builder for the fixture's replacement manifest."""
     data_dir, metadata_dir = root / "data", root / "metadata"
     data_dir.mkdir()
@@ -365,8 +365,13 @@ def materialize_v3(root, location, *, partitioned=False):
         return f"{location}/{path.relative_to(root).as_posix()}"
 
     a, b = data_dir / "a.parquet", data_dir / "b.parquet"
-    write_parquet(a, V3_SCHEMA, [(10,), (10 if partitioned else 20,)])
-    write_parquet(b, V3_SCHEMA, [(20,), (20 if partitioned else 30,)], row_group_size=1)
+    fields, suffix = V3_SCHEMA, ()
+    if side is not None:
+        kind, value = side
+        fields = fields + [{"id": 8, "name": "side", "type": kind, "required": False}]
+        suffix = (value,)
+    write_parquet(a, fields, [(10,) + suffix, (10 if partitioned else 20,) + suffix])
+    write_parquet(b, fields, [(20,) + suffix, (20 if partitioned else 30,) + suffix], row_group_size=1)
     partition_spec = V3_PARTITION_SPEC if partitioned else []
     score_by_path = {uri(a): 10, uri(b): 20}
 
@@ -384,7 +389,7 @@ def materialize_v3(root, location, *, partitioned=False):
     ]}).encode()
     puffin.write_bytes(b"PFA1" + blob * 2 + b"PFA1" + footer + pack("<II", len(footer), 0) + b"PFA1")
 
-    schema = {"type": "struct", "schema-id": 0, "fields": V3_SCHEMA}
+    schema = {"type": "struct", "schema-id": 0, "fields": fields}
     manifest_schema = deepcopy(MANIFEST_SCHEMA)
     manifest_schema["fields"][-1]["type"]["fields"].extend([
         avro_field("first_row_id", 142, "long", optional=True),
@@ -470,7 +475,7 @@ def materialize_v3(root, location, *, partitioned=False):
     pointer.write_text(json.dumps({
         "format-version": 3, "table-uuid": V3_PARTITIONED_UUID if partitioned else V3_UUID,
         "location": location,
-        "last-sequence-number": 2, "last-updated-ms": timestamp + 2, "last-column-id": 7,
+        "last-sequence-number": 2, "last-updated-ms": timestamp + 2, "last-column-id": fields[-1]["id"],
         "schemas": [schema], "current-schema-id": 0,
         "partition-specs": [{"spec-id": 0, "fields": partition_spec}],
         "default-spec-id": 0, "last-partition-id": 1001 if partitioned else 999,

@@ -25,7 +25,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(__file__))
-from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, parquet_schema, write_avro  # noqa: E402
+from embedded_reader_fixture import (MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, manifest_with_bounds,
+                                     parquet_schema, write_avro)  # noqa: E402
 from publication_fixture import sql  # noqa: E402
 
 from importlib import import_module
@@ -167,20 +168,22 @@ def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS
     write_snapshot(directory, location, table_uuid, FIELDS, paths, rows_per_file)
 
 
-def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file):
+def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file, *, metrics=None):
     """Write v2 metadata for equal-size files produced by the caller."""
     files = len(paths)
     schema = {"type": "struct", "schema-id": 0, "fields": fields}
     # One manifest listing all files keeps the manifest-list simple.
     manifest = directory / "data.avro"
-    write_avro(manifest, MANIFEST_SCHEMA, {
+    manifest_schema = MANIFEST_SCHEMA if metrics is None else manifest_with_bounds()
+    write_avro(manifest, manifest_schema, {
         "schema": json.dumps(schema), "schema-id": "0", "partition-spec": "[]",
         "partition-spec-id": "0", "format-version": "2", "content": "data",
     }, [{
         "status": 1, "snapshot_id": HEAD,
         "data_file": {"content": 0, "file_path": f"{location}/{path.name}",
                       "file_format": "PARQUET", "record_count": rows_per_file, "partition": {},
-                      "file_size_in_bytes": path.stat().st_size},
+                      "file_size_in_bytes": path.stat().st_size,
+                      **(metrics[path.name] if metrics is not None else {})},
     } for path in paths])
     entry = {
         "manifest_path": f"{location}/{manifest.name}", "manifest_length": manifest.stat().st_size,

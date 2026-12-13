@@ -2433,14 +2433,45 @@ static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
 static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
 /*
- * An omitted attribute is never converted. Keep every v2 attribute whose
+ * An omitted attribute is never converted. Keep every v2 or v3 attribute whose
  * conversion can reject an Iceberg value (even unbounded text rejects NUL,
  * and dates and timestamps have narrower ranges). The descriptor check
  * fixes integer and float widths and decimal precision and scale. Retain
- * the full read if no column can be omitted.
+ * the full read if no column can be omitted. Skipping a file omits every
+ * attribute, including those used in the SELECT or the residual.
  */
 static bool
-lakehouse_v2_prepare_projection(LakehouseTableScanDesc scan, TupleDesc tupdesc)
+lakehouse_cut_can_omit(Oid type)
+{
+	switch (type)
+	{
+		case BOOLOID:
+		case INT4OID:
+		case INT8OID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+lakehouse_v2_can_prune(TupleDesc tupdesc)
+{
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		if (attr->attisdropped || !lakehouse_cut_can_omit(attr->atttypid))
+			return false;
+	}
+	return true;
+}
+
+static bool
+lakehouse_cut_prepare_projection(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
 	bool		narrow = false;
 
@@ -2450,20 +2481,10 @@ lakehouse_v2_prepare_projection(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 		if (attr->attisdropped || bms_is_member(i + 1, scan->projection_bms))
 			continue;
-		switch (attr->atttypid)
-		{
-			case BOOLOID:
-			case INT4OID:
-			case INT8OID:
-			case FLOAT4OID:
-			case FLOAT8OID:
-			case NUMERICOID:
-				narrow = true;
-				break;
-			default:
-				scan->projection_bms = bms_add_member(scan->projection_bms, i + 1);
-				break;
-		}
+		if (lakehouse_cut_can_omit(attr->atttypid))
+			narrow = true;
+		else
+			scan->projection_bms = bms_add_member(scan->projection_bms, i + 1);
 	}
 	return narrow;
 }
@@ -4141,6 +4162,8 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	char	   *namespace_name;
 	char	   *table_name;
 	char	   *schema_json;
+	const char *cut_hint;
+	const char *v2_descriptor = NULL;
 	char	   *dot;
 	int64	   *pins;
 	int64	  **pin_members;
@@ -4959,9 +4982,13 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
 	errbuf[0] = '\0';
-	scan->session = pg_datalake_managed_read_plan_exact_filtered(&scan->read_observation, scan->cut_pin,
-																 lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL,
-																 &scan->cut_pruning_applied, &status, errbuf, sizeof(errbuf));
+	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
+	if (cut_hint && !v3_anchor && !scan->for_count && n_overlay == 0 &&
+		lakehouse_v2_can_prune(tupdesc))
+		v2_descriptor = schema_json;
+	scan->session = pg_datalake_managed_read_plan_cut(&scan->read_observation, scan->cut_pin,
+													  cut_hint, v2_descriptor, &scan->cut_pruning_applied,
+													  &status, errbuf, sizeof(errbuf));
 	if (scan->session == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -4978,7 +5005,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	{
 		/* Overlay rows still require the complete slot map. */
 		if (n_overlay != 0 || scan->v3_has_tombstone ||
-			(!v3_anchor && !lakehouse_v2_prepare_projection(scan, tupdesc)) ||
+			!lakehouse_cut_prepare_projection(scan, tupdesc) ||
 			!pg_datalake_managed_read_enable_projection(scan->session, schema_json))
 		{
 			bms_free(scan->projection_bms);

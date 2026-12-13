@@ -1,4 +1,4 @@
-"""Check v2 cut projection against a private origin and a disposable fork cluster."""
+"""Check managed cut projection against a private origin and a disposable fork cluster."""
 
 import argparse
 from contextlib import ExitStack, contextmanager, closing
@@ -21,21 +21,39 @@ reader = import_module("embedded-reader-fdw-check")
 
 
 @contextmanager
-def fixture(columns):
+def disposable():
     db = "projection_" + uuid4().hex[:12]
     role = db + "_reader"
-    location = f"s3://warehouse/{db}"
-    table_uuid = uuid4()
     with ExitStack() as stack:
+        sql("postgres", f"CREATE ROLE {role}")
+        stack.callback(sql, "postgres", f"DROP ROLE {role}")
+        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        stack.callback(sql, "postgres", f"DROP DATABASE {db}")
+        yield db, role
+
+
+@contextmanager
+def fixture(columns, *, bands=None):
+    with disposable() as (db, role), ExitStack() as stack:
+        location = f"s3://warehouse/{db}"
+        table_uuid = uuid4()
         root = Path(stack.enter_context(TemporaryDirectory()))
         fields, arrays = [], []
         for i, (name, ice, arrow, values) in enumerate(columns, 1):
             fields.append({"id": i, "name": name, "type": ice, "required": False})
             arrays.append(pa.field(name, arrow, metadata={"PARQUET:field_id": str(i)}))
-        data = root / "rows.parquet"
         rows = pa.Table.from_arrays([col[3] for col in columns], schema=pa.schema(arrays))
-        pq.write_table(rows, data, store_schema=False)
-        analyze.write_snapshot(root, location, table_uuid, fields, [data], rows.num_rows)
+        paths, metrics = [], {} if bands else None
+        for offset, evidence in (bands or {0: None}).items():
+            data = root / (f"band-{offset}.parquet" if bands else "rows.parquet")
+            batch = rows
+            if bands:
+                values = pa.array([v + offset for v in columns[0][3]], type=pa.int64())
+                batch = batch.set_column(0, arrays[0], values)
+                metrics[data.name] = evidence
+            pq.write_table(batch, data, store_schema=False)
+            paths.append(data)
+        analyze.write_snapshot(root, location, table_uuid, fields, paths, rows.num_rows, metrics=metrics)
         md = json.loads((root / "metadata.json").read_text())
         objects = {f"/warehouse/{db}/{path.name}": path.read_bytes() for path in root.iterdir()}
         md["snapshots"][0]["manifest-list"] = location + "/metadata/snap.avro"
@@ -43,15 +61,153 @@ def fixture(columns):
         objects[f"/warehouse/{db}/metadata/metadata.json"] = json.dumps(md).encode()
         route = f"/v1/enrolled/namespaces/{db}/tables/events"
         origin, calls = stack.enter_context(guard.origins(objects, route, location + "/metadata/metadata.json"))
-        sql("postgres", f"CREATE ROLE {role}")
-        stack.callback(sql, "postgres", f"DROP ROLE {role}")
-        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-        stack.callback(sql, "postgres", f"DROP DATABASE {db}")
         yield db, role, origin, md, fields, calls
 
 
 ID = ("id", "long", pa.int64(), [1, 1, 2])
 PAD = ("pad", "int", pa.int32(), [7, None, -2])
+EXTRA = ("extra", "long", pa.int64(), [11, 12, 13])
+
+
+@contextmanager
+def enrolled(**options):
+    with fixture([ID, PAD, EXTRA], **options) as (db, role, origin, md, _, calls):
+        sql(db, "CREATE EXTENSION lakehouse")
+        binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
+                   "storage_root": md["location"], "table_uuid": md["table-uuid"]}
+        reader.enroll_managed_reader(db, role, binding, "id bigint, pad integer, extra bigint",
+                                    0, 0, analyze.HEAD)
+        with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
+            run("SET lakehouse.stats_source=recorded")
+            run("SET lakehouse.rowgroup_pruning=on")
+            run(f"SET ROLE {role}")
+            yield db, role, run, calls
+
+
+def scans(run, query, *, execute=True):
+    options = "ANALYZE, COSTS OFF, FORMAT JSON" if execute else "COSTS OFF, FORMAT JSON"
+    plan = json.loads("\n".join(run(f"EXPLAIN ({options}) {query}")))[0]["Plan"]
+
+    def visit(node):
+        if node.get("Relation Name") == "managed":
+            yield node
+        for child in node.get("Plans", []):
+            yield from visit(child)
+
+    found = list(visit(plan))
+    assert found, plan
+    return found
+
+
+def projection_only():
+    with enrolled() as (db, role, run, calls):
+        nulls = "SELECT pad FROM managed WHERE pad IS NULL"
+        for query, answer, widths in (
+            ("SELECT count(*), sum(extra) FROM managed", ["3|36"], [1]),
+            (f"SELECT count(*) FROM ({nulls} INTERSECT ALL {nulls}) s", ["1"], [1, 1]),
+            ("SELECT extra FROM managed WHERE pad IS NULL", ["12"], [2]),
+            ("SELECT extra FROM managed WHERE abs(pad) = 2", ["13"], [2]),
+            ("SELECT id FROM managed ORDER BY id", ["1", "1", "2"], [1]),
+        ):
+            run("SET lakehouse.rowgroup_pruning=off")
+            assert run(query) == answer, query
+            run("SET lakehouse.rowgroup_pruning=on")
+            calls.clear()
+            plan = scans(run, query, execute=False)
+            assert not calls, calls
+            assert [p.get("Lakehouse Cut Projection Candidate Columns") for p in plan] == widths, plan
+            assert run(query) == answer, query
+            plan = scans(run, query)
+            assert [p["Lakehouse Cut Projected Columns Applied"] for p in plan] == widths, plan
+            assert not any(p["Lakehouse Cut Pruning Applied"] for p in plan), plan
+        run("SET plan_cache_mode=force_generic_plan")
+        run("PREPARE by_id(bigint) AS SELECT id FROM managed WHERE id=$1")
+        run("PREPARE allowed(boolean) AS SELECT id FROM managed WHERE $1")
+        for query in ("SELECT * FROM managed", "SELECT m FROM managed m",
+                      "SELECT ctid FROM managed", "SELECT id FROM managed WHERE random() > 0",
+                      "SELECT a.id FROM managed a JOIN managed b ON a.id=b.id",
+                      "EXECUTE by_id(1)", "EXECUTE allowed(true)"):
+            assert all(p["Node Type"] == "Seq Scan" for p in scans(run, query, execute=False)), query
+        assert run("EXECUTE allowed(false)") == []
+        assert sorted(run("EXECUTE allowed(true)")) == ["1", "1", "2"]
+        sql(db, "ALTER TABLE managed ENABLE ROW LEVEL SECURITY; "
+                "CREATE POLICY visible ON managed FOR SELECT USING (id=1)")
+        calls.clear()
+        run("SELECT extra FROM managed", "0A000")
+        assert not any(path.endswith(".parquet") for _, path in calls), calls
+        sql(db, "ALTER TABLE managed DISABLE ROW LEVEL SECURITY")
+        run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        run("DECLARE revoked NO SCROLL CURSOR FOR SELECT extra FROM managed")
+        sql(db, f"SELECT lakehouse.revoke_managed_read(binding_id,'{role}') "
+                "FROM lakehouse.managed_read_grants WHERE NOT revoked")
+        calls.clear()
+        run("FETCH ALL FROM revoked", "55000")
+        assert not any(path.endswith(".parquet") for _, path in calls), calls
+        run("ROLLBACK")
+        print("passed projection without a pruning candidate and refusal checks", flush=True)
+
+
+def bounds(lo, hi, field=1):
+    return {name: [{"key": field, "value": v.to_bytes(8, "little", signed=True)}]
+            for name, v in (("lower_bounds", lo), ("upper_bounds", hi))}
+
+
+def v2_coverage():
+    bands = {i: bounds(i + 1, i + 2) for i in (0, 10, 20)}
+    with enrolled(bands=bands) as (db, role, run, calls):
+        def check(statement, keep, *, applied=True):
+            calls.clear()
+            scan, = scans(run, statement)
+            assert scan["Lakehouse Cut Pruning Applied"] is applied, scan
+            assert scan["Lakehouse Files Examined"] == len(bands), scan
+            assert scan["Lakehouse Files Pruned"] == len(bands) - len(keep), scan
+            actual = {path.rsplit("/", 1)[-1] for method, path in calls
+                      if method == "GET" and path.endswith(".parquet")}
+            assert actual == {f"band-{i}.parquet" for i in keep}, (actual, keep)
+
+        for where, keep, expected in (
+            ("id=11", [10], ["11", "11"]),
+            ("id BETWEEN 2 AND 11", [0, 10], ["2", "11", "11"]),
+            ("id IN (1,22)", [0, 20], ["1", "1", "22"]),
+            ("id > 22", [], []),
+            ("id <= 2 AND pad IS NULL", [0], ["1"]),
+            ("id >= 1", list(bands), ["1", "1", "2", "11", "11", "12", "21", "21", "22"]),
+        ):
+            query = f"SELECT id FROM managed WHERE {where} ORDER BY id"
+            run("SET lakehouse.rowgroup_pruning=off")
+            assert run(query) == expected, where
+            run("SET lakehouse.rowgroup_pruning=on")
+            assert run(query) == expected, where
+            check(query, keep)
+        query = "SELECT extra FROM managed WHERE id=1 ORDER BY extra"
+        run("PREPARE anchor AS " + query)
+        check("EXECUTE anchor", [0])
+        run("SET lakehouse.rowgroup_pruning=off")
+        check("EXECUTE anchor", bands, applied=False)
+        run("SET lakehouse.rowgroup_pruning=on")
+        run("BEGIN")
+        run("DECLARE prior NO SCROLL CURSOR FOR " + query)
+        sql(db, "INSERT INTO managed VALUES (1,NULL,14)")
+        assert run("FETCH ALL FROM prior") == ["11", "12"]
+        run("COMMIT")
+        assert run("EXECUTE anchor") == ["11", "12", "14"]
+        check("EXECUTE anchor", bands, applied=False)
+        run("BEGIN")
+        sql(db, f"GRANT INSERT ON managed TO {role}")
+        run("INSERT INTO managed VALUES (1,NULL,15)")
+        calls.clear()
+        run("EXECUTE anchor", "0A000")
+        assert not any(path.endswith(".parquet") for _, path in calls), calls
+        run("ROLLBACK")
+        assert run("EXECUTE anchor") == ["11", "12", "14"]
+    # Absent, inverted or unrelated metrics cannot exclude these files.
+    uncertain = {0: {}, 10: bounds(100, 1), 20: bounds(0, 0, field=99)}
+    with enrolled(bands=uncertain) as (_, _, run, calls):
+        q = "SELECT id FROM managed WHERE id = 11"
+        assert run(q) == ["11", "11"]
+        scan, = scans(run, q)
+        assert scan["Lakehouse Files Pruned"] == 0, scan
+    print("passed managed v2 bounds, signed reads, cached plans and overlay fallback", flush=True)
 
 
 def domain(pg_type, ice_type, arrow_type, value, failure=None, applied=None, *, pad=True):
@@ -72,12 +228,48 @@ def domain(pg_type, ice_type, arrow_type, value, failure=None, applied=None, *, 
         if failure:
             guard.refused(db, prefix + "SELECT * FROM managed WHERE id > 0", *failure)
             guard.refused(db, prefix + query, *failure)
+            guard.refused(db, prefix + "SELECT id FROM managed", *failure)
+            guard.refused(db, prefix + "SELECT id FROM managed WHERE id > 99", *failure)
         else:
             assert sql(db, prefix + query + " ORDER BY id").splitlines() == ["1", "1", "2"]
             plan = json.loads(sql(db, prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
             assert plan["Lakehouse Cut Projected Columns Applied"] == applied, plan
         assert any(path.endswith("rows.parquet") for _, path in calls)
         print("passed", pg_type, failure or applied, flush=True)
+
+
+def v3_conversion():
+    # The parent has no deletes. Projection can only skip a side column
+    # whose PostgreSQL conversion is total for the Iceberg type.
+    for pg, ice, value, failure in (
+        ("smallint", "int", 40000, ("22003", "40000", "smallint")),
+        ("varchar(4)", "string", "toolong", ("22001", "too long")),
+        ("text", "string", "a\x00b", ("22000", "interior NUL")),
+        ("integer", "int", 40000, None),
+    ):
+        with disposable() as (db, role), TemporaryDirectory() as tmp:
+            root = f"s3://warehouse/{db}"
+            route = f"/v1/enrolled/namespaces/{db}/tables/events"
+            objects, pointer, _, _ = guard.anchor_objects(Path(tmp), root, guard.V3_PARENT, side=(ice, value))
+            with guard.origins(objects, route, pointer) as (origin, _):
+                sql(db, "CREATE EXTENSION lakehouse")
+                binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
+                           "storage_root": root, "table_uuid": guard.V3_UUID}
+                reader.enroll_managed_reader(db, role, binding, "score bigint, side " + pg, 0, 0, guard.V3_PARENT)
+                for setting in ("off", "on"):
+                    prefix = (f"SET lakehouse.stats_source=recorded; SET lakehouse.rowgroup_pruning={setting}; "
+                              f"SET ROLE {role}; ")
+                    query = "SELECT score FROM managed"
+                    if failure:
+                        for statement in ("SELECT * FROM managed", query, query + " WHERE score > 0"):
+                            guard.refused(db, prefix + statement, *failure)
+                    else:
+                        assert sql(db, prefix + query + " ORDER BY score").splitlines() == ["10", "20", "20", "30"]
+                        if setting == "on":
+                            stmt = prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query
+                            plan = json.loads(sql(db, stmt))[0]["Plan"]
+                            assert plan["Lakehouse Cut Projected Columns Applied"] == 1, plan
+    print("passed v3 conversion checks and safe omission", flush=True)
 
 
 def cohort_smoke():
@@ -140,6 +332,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cohort", action="store_true", help="also run the psycopg2 cohort smoke test")
     args = parser.parse_args()
+    v3_conversion()
+    projection_only()
+    v2_coverage()
     domain("smallint", "int", pa.int32(), 40000, ("22003", "40000", "smallint"))
     domain("varchar(4)", "string", pa.string(), "toolong", ("22001", "too long"))
     domain("char(4)", "string", pa.string(), "toolong", ("22001", "too long"))

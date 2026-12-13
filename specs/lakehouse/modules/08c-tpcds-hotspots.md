@@ -284,7 +284,7 @@ scoped v3 profile. For example, the 23-column `store_sales` schema includes
 12 decimal fields and `date_dim` includes a date. Only `reason` has a
 compatible set of types across its full descriptor. The scoped v3 reader currently validates the
 complete user schema against its supported field types before opening the
-file. [Kernel schema admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)
+file. [Kernel schema admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-cut)
 
 The screen prioritized stable v2 footer validation and a repeated
 `store_sales` scan on the original pins. For the historical request top 20,
@@ -360,7 +360,7 @@ SF1 and SF10 Lakekeeper pins without rewriting the files. The managed
 arms save their output from the analyzed execution in a temporary heap
 table. The unwrapped original query on the PostgreSQL FDW provides the
 typed result reference. Both managed arms use the same `budgeted` read-window
-policy, one backend and a 900-second statement cap. [Admission contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut) · [Runtime fixture](../../../src/test/lakehouse/fixtures/ranked-managed-v2-projection.py)
+policy, one backend and a 900-second statement cap. [Admission contract](03-managed-visibility.md#column-projection-on-a-certified-cut) · [Runtime fixture](../../../src/test/lakehouse/fixtures/ranked-managed-v2-projection.py)
 
 The fixture checks that all six planned fact scans execute once and the new
 reader applies four of 23 columns on every scan. It reconciles signed storage
