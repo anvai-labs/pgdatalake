@@ -872,7 +872,9 @@ successful response counters.
 for one ordered serial positive control. The checker compares predeclared
 demand and retained intervals against observed serving tiers, the two
 server ledgers, the shipped SF10 result and a separate provider trace.
-Require full interval coverage for a hit. Keep per-open checks independent
+Compare actual open identities and offsets to the reference. Require
+stable per-object coverage, full interval coverage for a hit and totals
+within each ledger's numeric range. Keep per-open checks independent
 even on the same immutable object. Qualification still requires live
 demand, admission and provider capture. The synthetic mutations only test
 the checker. Ordinary statement-local evidence uses the original gate.

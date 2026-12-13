@@ -311,11 +311,14 @@ Use the [small synthetic example](test_pinned_receipt.py) in
    no extra overlap hits on newly fetched spans. Reject changed demand or
    coverage and rerun the control.
 3. Collect the observed open-by-open tier trace from the requester in
-   `sample.tiers`. Use exactly one of memory, disk or origin per span.
+   `sample.observed` with object, generation, length and actual ordered
+   spans for each open. Never substitute planned spans. Record a parallel
+   list of tier lists in `sample.tiers`. Use exactly one of memory, disk or origin per span.
    A disk promotion counts only as disk on that delivery. Record actual SQL
    hash, result bag digest and row count in `result`. Supply the eight
    server delivery deltas from `execution.delivery_v1` and the server's
-   range count and byte delta in `origin`. Isolate the server and require
+   range count and byte delta in `origin`. Each delivery field must fit
+   uint64 and each origin field must fit a nonnegative SQL bigint. Isolate the server and require
    zero handle hits and no unrelated ranges in this profile.
 4. Independently record all data range attempts in order at the provider.
    Correlate the zero-based open index without reordering attempts. Record

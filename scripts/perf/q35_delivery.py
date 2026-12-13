@@ -66,7 +66,7 @@ def verify(plan, sample, provider):
 def reconcile(plan, sample, provider):
     common = {"profile", "run", "owner", "configuration"}
     require(set(plan) == common | {"opens"})
-    require(set(sample) == common | {"result", "tiers", "origin", "delivery_v1"})
+    require(set(sample) == common | {"result", "tiers", "observed", "origin", "delivery_v1"})
     require(set(provider) == {"profile", "run", "attempts"})
     for record in (plan, sample, provider):
         require(record["profile"] == PROFILE and record["run"] == plan["run"])
@@ -76,17 +76,18 @@ def reconcile(plan, sample, provider):
     opens = plan["opens"]
     sources = sample["tiers"]
     require(isinstance(opens, list) and opens and isinstance(sources, list))
+    exact(sample["observed"], [{key: opened[key] for key in ("object", "generation", "length", "spans")}
+                               for opened in opens])
     delivery = dict.fromkeys(DELIVERY_KEYS, 0)
     attempts = []
     demand = 0
-    generations = {}
+    inventory = {}
     for i, (opened, tiers) in enumerate(zip(opens, sources, strict=True)):
         require(set(opened) == {"length", "object", "generation", "spans", "retained"})
         length = opened["length"]
         obj = opened["object"]
         identity = (opened["generation"], length)
         require(fingerprint(obj) and fingerprint(identity[0]) and integer(length) and length > 0)
-        require(generations.setdefault(obj, identity) == identity)
         spans, retained = opened["spans"], opened["retained"]
         require(isinstance(spans, list) and spans and isinstance(tiers, list))
         require(isinstance(retained, list))
@@ -94,6 +95,8 @@ def reconcile(plan, sample, provider):
         # caller cannot classify a partial overlap as a retained hit.
         extents = [interval(pair, length) for pair in retained]
         require(all(a[1] < b[0] for a, b in zip(extents, extents[1:])))
+        evidence = (identity, extents)
+        require(inventory.setdefault(obj, evidence) == evidence)
         if extents:
             attempts.append(expected_attempt(i, opened, 0, 1))
             delivery["validation_probes"] += 1
@@ -113,8 +116,10 @@ def reconcile(plan, sample, provider):
     served = delivery["memory_bytes"] + delivery["disk_bytes"]
     require(served > 0)
     exact(provider["attempts"], attempts)
+    require(all(count < 2**64 for count in delivery.values()))
     exact(sample["delivery_v1"], delivery)
     origin = dict(range_gets=len(attempts), range_bytes=sum(event["body_bytes"] for event in attempts))
+    require(all(integer(count) for count in origin.values()))
     exact(sample["origin"], origin)
     probes = delivery["validation_probes"]
     return dict(profile=PROFILE, opens=len(opens), probes=probes, misses=len(attempts)-probes,

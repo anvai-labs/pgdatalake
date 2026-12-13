@@ -899,6 +899,11 @@ class Q35DeliveryEvidence(unittest.TestCase):
                         status=206, start=start, size=size, total=32, body_bytes=size)
 
         self.provider = dict(profile=delivery.PROFILE, run="a"*64, attempts=[get(0, 0, 1), get(0, 16, 8), get(1, 0, 1)])
+        self.capture_demand()
+
+    def capture_demand(self):
+        self.sample["observed"] = [{key: deepcopy(opened[key]) for key in ("object", "generation", "length", "spans")}
+                                   for opened in self.plan["opens"]]
 
     def test_receipt_requires_the_frozen_plan_and_unambiguous_json(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -926,8 +931,42 @@ class Q35DeliveryEvidence(unittest.TestCase):
         self.assertEqual(result["demand_bytes"], 18)
         self.assertEqual(result["probes"], 2)
         # Reading a range strictly inside the retained block is valid.
-        self.plan["opens"][0]["retained"] = [[0, 2], [7, 6]]
+        for opened in self.plan["opens"]:
+            opened["retained"] = [[0, 2], [7, 6]]
         self.assertEqual(delivery.verify(self.plan, self.sample, self.provider), result)
+
+    def test_reject_a_second_open_dropping_the_same_objects_probe(self):
+        self.plan["opens"][1]["retained"] = []
+        self.sample["tiers"][1] = ["origin"]
+        self.provider["attempts"][2].update(start=8, size=5, body_bytes=5)
+        self.sample["delivery_v1"].update(validation_probes=1, validated_objects=1, memory_hits=0, memory_bytes=0)
+        self.sample["origin"].update(range_bytes=14)
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+    def test_reject_consistent_but_unrepresentable_counters(self):
+        maximum = 2**63 - 1
+        for opened in self.plan["opens"]:
+            opened.update(length=maximum, retained=[[0, 1]], spans=[[0, 1]])
+        for event in self.provider["attempts"]:
+            event.update(total=maximum)
+        self.plan["opens"][0]["spans"].append([1, maximum - 1])
+        self.provider["attempts"][1].update(start=1, size=maximum - 1, body_bytes=maximum - 1)
+        self.sample["delivery_v1"].update(disk_bytes=1, memory_bytes=1)
+        self.sample["origin"].update(range_bytes=maximum+1)
+        self.capture_demand()
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+        for opened in self.plan["opens"]:
+            opened.update(retained=[[0, maximum]], spans=[[0, maximum]]*2)
+        self.provider["attempts"].pop(1)
+        self.sample.update(tiers=[["memory", "memory"]]*2)
+        self.sample["delivery_v1"].update(memory_hits=4, memory_bytes=4*maximum, disk_hits=0, disk_bytes=0)
+        self.sample["origin"].update(range_gets=2, range_bytes=2)
+        self.capture_demand()
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
 
     def test_reject_wrong_profile_missing_probe_replacement_and_invented_delivery(self):
         for change in (
@@ -944,6 +983,8 @@ class Q35DeliveryEvidence(unittest.TestCase):
             lambda p, s, w: w["attempts"][1].update(body_bytes=7),
             lambda p, s, w: w["attempts"][2].update(handle=0),
             lambda p, s, w: w["attempts"][0].update(size=True),
+            lambda p, s, w: s["observed"][1].update(spans=[[9, 5]]),
+            lambda p, s, w: s["observed"][0].update(object="f"*64),
             lambda p, s, w: s["tiers"][0].append("memory"),
             lambda p, s, w: s["tiers"][0].__setitem__(1, "disk"),
             lambda p, s, w: s["delivery_v1"].update(memory_hits=2, memory_bytes=10),
