@@ -92,7 +92,10 @@ inherit, unless the entry has the v1 layout. Absence differs from zero.
 For existing entries check both the Avro header (v1 or missing) and
 the absence of a sequence column before accepting the v1 default.
 A present column with a null value is not an absent column. Reject a
-nonzero list sequence on a declared v1 manifest, including added entries. See
+nonzero list or data sequence on a declared v1 manifest, including added
+entries. In a v3 snapshot an unversioned v1 layout without a sequence
+column must also have a zero or absent list sequence. A redundant explicit
+zero on a declared v1 entry is harmless. See
 [Iceberg sequence number inheritance](https://iceberg.apache.org/spec/#sequence-number-inheritance).
 The Trino regression remaps the original v3 Avro schema including
 the referenced file, preserving the selection coordinates. The shared-file

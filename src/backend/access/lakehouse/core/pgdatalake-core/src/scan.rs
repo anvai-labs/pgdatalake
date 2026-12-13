@@ -3528,16 +3528,20 @@ mod tests {
     fn data_sequence_inheritance_respects_manifest_version() {
         use serde_json::json;
         // A null in a real sequence column is different from a v1 omission.
-        for (version, has_sequence, status, manifest_seq, expected) in [
-            (Some(1), false, 0, 0, Some(0)),
-            (None, false, 0, 0, Some(0)),
-            (Some(2), true, 0, 0, None),
-            (Some(3), true, 0, 0, None),
-            (None, true, 0, 0, None),
-            (Some(1), false, 1, 0, Some(0)),
-            (Some(2), true, 1, 0, Some(0)),
-            (Some(3), true, 1, 9, Some(9)),
-            (Some(1), false, 1, 9, None),
+        for (version, has_sequence, value, status, manifest_seq, expected) in [
+            (Some(1), false, None, 0, 0, Some(0)),
+            (None, false, None, 0, 0, Some(0)),
+            (Some(2), true, None, 0, 0, None),
+            (Some(3), true, None, 0, 0, None),
+            (None, true, None, 0, 0, None),
+            (Some(1), false, None, 1, 0, Some(0)),
+            (Some(2), true, None, 1, 0, Some(0)),
+            (Some(3), true, None, 1, 9, Some(9)),
+            (Some(1), false, None, 1, 9, None),
+            (Some(1), true, Some(0), 1, 0, Some(0)),
+            (Some(1), true, Some(1), 1, 0, None),
+            (Some(1), true, Some(1), 0, 0, None),
+            (None, false, None, 1, 9, None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = format!("file://{}", dir.path().display());
@@ -3574,7 +3578,12 @@ mod tests {
             entry.put("snapshot_id", Value::Long(42));
             entry.put("data_file", Value::Record(file));
             if has_sequence {
-                entry.put("sequence_number", Value::Union(0, Box::new(Value::Null)));
+                entry.put(
+                    "sequence_number",
+                    value.map_or(Value::Union(0, Box::new(Value::Null)), |n| {
+                        Value::Union(1, Box::new(Value::Long(n)))
+                    }),
+                );
             }
             let mut writer = Writer::new(&schema, Vec::new());
             if let Some(version) = version {
@@ -3590,7 +3599,7 @@ mod tests {
                 &std::fs::read(dir.path().join("mn-list.avro")).unwrap(),
             )
             .unwrap();
-            if status == 1 {
+            if status == 1 && value.is_none() {
                 // The manifest-list writer substitutes zero for None, so
                 // exercise a missing field at the Avro admission boundary.
                 list[0].sequence_number = None;

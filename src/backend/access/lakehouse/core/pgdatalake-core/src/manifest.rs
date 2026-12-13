@@ -383,13 +383,15 @@ fn parse_manifest_impl(
         AvroManifestVersion::V1 | AvroManifestVersion::Unspecified
     ) && matches!(reader.writer_schema(), AvroSchema::Record(top)
         if !top.fields.iter().any(|field| field.name == "sequence_number"));
+    let v3 = table_version == Some(FormatVersion::V3);
+    let inherited_v1 = version == AvroManifestVersion::V1 || (v3 && v1_layout);
     if let Some(ctx) = &context {
-        if version == AvroManifestVersion::V1 && ctx.list_entry.sequence_number.unwrap_or(0) != 0 {
+        if inherited_v1 && ctx.list_entry.sequence_number.unwrap_or(0) != 0 {
             let message = "nonzero sequence for v1 manifest".into();
             if ctx.replacement {
                 return Err(StorageError::Conflict(message));
             }
-            if table_version == Some(FormatVersion::V3) {
+            if v3 {
                 return Err(StorageError::Decode(message));
             }
         }
@@ -415,7 +417,6 @@ fn parse_manifest_impl(
             ));
         }
     }
-    let v3 = table_version == Some(FormatVersion::V3);
     // An inherited v1 manifest may carry partition IDs. Bind those just as
     // for newer writers. A bare physical name never proves the transform.
     let partition_fields = if let Some(ctx) = &context {
@@ -445,6 +446,13 @@ fn parse_manifest_impl(
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
         let entry = manifest_entry_from_value(&v, added_snapshot, partition_mapping)?;
+        // A redundant zero is harmless. A contradictory explicit sequence
+        // would make a v1 target appear newer than a live delete.
+        if v3 && inherited_v1 && entry.sequence_number.unwrap_or(0) != 0 {
+            return Err(StorageError::Decode(
+                "nonzero sequence for v1 manifest entry".into(),
+            ));
+        }
         if v3 && !v1_layout && entry.sequence_number.is_none() {
             match entry.status {
                 ManifestEntryStatus::Existing => {
