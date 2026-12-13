@@ -63,6 +63,18 @@ pub struct ScanPlan {
     /// Validate delete references against the whole v3 snapshot even when
     /// a predicate prunes some of its data tasks.
     scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
+    /// Ordinary and scoped v2 scans need only the metadata used to check
+    /// position rows. Never reintroduce a pruned file into the task list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pruned_position_targets: BTreeMap<String, PositionTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PositionTarget {
+    sequence_number: i64,
+    record_count: i64,
+    partition_spec_id: i32,
+    bound_partition: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -91,16 +103,21 @@ fn partition_tuple(file: &DataFile) -> Option<&serde_json::Value> {
 // Ordinary planning retains only comparable field-ID-bound values.
 // Opaque fields and historical name-only tuples provide no comparison.
 fn conflicting_partition(data: &ScanTask, delete: &ScanTask) -> bool {
-    fn members(task: &ScanTask) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        partition_tuple(&task.entry.data_file)?.as_object()
-    }
-    if data.partition_spec_id != delete.partition_spec_id {
+    partition_conflict(data.partition_spec_id, bound_partition(data), delete)
+}
+
+fn bound_partition(task: &ScanTask) -> Option<&serde_json::Value> {
+    partition_tuple(&task.entry.data_file).filter(|_| task.partition_bound)
+}
+
+fn partition_conflict(spec: i32, tuple: Option<&serde_json::Value>, delete: &ScanTask) -> bool {
+    if spec != delete.partition_spec_id {
         return true;
     }
-    if !data.partition_bound || !delete.partition_bound {
-        return false;
-    }
-    match (members(data), members(delete)) {
+    match (
+        tuple.and_then(|v| v.as_object()),
+        bound_partition(delete).and_then(|v| v.as_object()),
+    ) {
         (Some(a), Some(b)) => a
             .iter()
             .any(|(key, v)| b.get(key).is_some_and(|other| other != v)),
@@ -785,6 +802,7 @@ pub(crate) fn plan_observed(
                     relies_on_legacy_mask: false,
                     partition_specs: BTreeMap::new(),
                     scoped_v3_data: None,
+                    pruned_position_targets: BTreeMap::new(),
                 });
             }
         },
@@ -1220,6 +1238,18 @@ pub(crate) fn plan_snapshot(
         }
     }
 
+    let mut pruned_position_targets = BTreeMap::new();
+    if has_position_rows {
+        for task in pruned_targets {
+            let target = PositionTarget {
+                sequence_number: task.sequence_number,
+                record_count: task.entry.data_file.record_count,
+                partition_spec_id: task.partition_spec_id,
+                bound_partition: bound_partition(&task).cloned(),
+            };
+            pruned_position_targets.insert(task.entry.data_file.file_path, target);
+        }
+    }
     Ok(ScanPlan {
         table_uuid: md.table_uuid,
         schema_id: schema.map_or(md.current_schema_id, |schema| schema.schema_id),
@@ -1232,6 +1262,7 @@ pub(crate) fn plan_snapshot(
         files_before_pruning,
         files_after_pruning,
         scoped_v3_data,
+        pruned_position_targets,
         partition_specs,
         relies_on_legacy_mask,
     })
@@ -1295,6 +1326,19 @@ fn load_row_deletes_from_files(
         ..Default::default()
     };
     load_manifest_deletion_vectors(plan, &open, &mut loaded, skip_file_head)?;
+    // A skipped target has no loaded bitmap. Its validated live descriptor
+    // still supersedes inherited positions, even when we skip the blob.
+    let mut vector_sequences = BTreeMap::new();
+    if plan.scoped_v3_data.is_some() || !plan.pruned_position_targets.is_empty() {
+        for task in &plan.delete_tasks {
+            let file = &task.entry.data_file;
+            if file.file_format.eq_ignore_ascii_case("puffin") {
+                if let Some(path) = file.referenced_data_file.as_deref() {
+                    vector_sequences.insert(path, task.sequence_number);
+                }
+            }
+        }
+    }
     let mut position_targets = None;
     for t in &plan.delete_tasks {
         let file = &t.entry.data_file;
@@ -1364,14 +1408,29 @@ fn load_row_deletes_from_files(
                     {
                         continue;
                     }
-                    let rows = if let Some(data_files) = &plan.scoped_v3_data {
+                    let (rows, selected, sequence) = if let Some(data_files) = &plan.scoped_v3_data
+                    {
                         let Some(target) = data_files.get(&fp) else {
                             continue;
                         };
                         if t.sequence_number < target.sequence_number || !target.same_partition(t) {
                             continue;
                         }
-                        target.record_count
+                        (target.record_count, target.selected, target.sequence_number)
+                    } else if let Some(target) = plan.pruned_position_targets.get(&fp) {
+                        if t.sequence_number < target.sequence_number
+                            || partition_conflict(
+                                target.partition_spec_id,
+                                target.bound_partition.as_ref(),
+                                t,
+                            )
+                        {
+                            continue;
+                        }
+                        let rows = u64::try_from(target.record_count).map_err(|_| {
+                            StorageError::Decode("negative position delete target row count".into())
+                        })?;
+                        (rows, false, target.sequence_number)
                     } else {
                         let targets =
                             position_targets.get_or_insert_with(|| plan.selected_data_by_path());
@@ -1383,14 +1442,28 @@ fn load_row_deletes_from_files(
                         {
                             continue;
                         }
-                        u64::try_from(target.entry.data_file.record_count).map_err(|_| {
-                            StorageError::Decode("negative position delete target row count".into())
-                        })?
+                        let rows =
+                            u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+                                StorageError::Decode(
+                                    "negative position delete target row count".into(),
+                                )
+                            })?;
+                        (rows, true, target.sequence_number)
                     };
+                    if !selected
+                        && vector_sequences
+                            .get(fp.as_str())
+                            .is_some_and(|&v| v >= sequence)
+                    {
+                        continue;
+                    }
                     if pos >= rows {
                         return Err(StorageError::Decode(
                             "position delete exceeds the referenced data file row count".into(),
                         ));
+                    }
+                    if !selected {
+                        continue;
                     }
                     loaded
                         .positions_by_file
@@ -2184,6 +2257,7 @@ mod scoped_v3_delete_tests {
             relies_on_legacy_mask: false,
             partition_specs: BTreeMap::new(),
             scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
+            pruned_position_targets: BTreeMap::new(),
         }
     }
 
@@ -2369,6 +2443,68 @@ mod scoped_v3_delete_tests {
                 );
             }
         }
+
+        // A pruned, scoped v3 target has no data task or openable object.
+        // Bounds still apply, unless a live vector supersedes the positions.
+        let mut skipped = self::plan(plan.delete_tasks[0].clone());
+        skipped.delete_tasks[0].sequence_number = 3;
+        skipped
+            .scoped_v3_data
+            .as_mut()
+            .unwrap()
+            .get_mut(DATA)
+            .unwrap()
+            .record_count = 1;
+        let load = |p: &ScanPlan| {
+            load_row_deletes_from_files(
+                p,
+                &table,
+                Some(ScopedFieldMode::Stable),
+                |path| {
+                    assert!(path.ends_with("positions.parquet"));
+                    open_for(path, None)
+                },
+                false,
+            )
+        };
+        assert!(matches!(load(&skipped), Err(StorageError::Decode(msg))
+            if msg.contains("position delete exceeds")));
+        let mut live = vector();
+        live.sequence_number = 3;
+        skipped.delete_tasks.push(live);
+        let loaded = load(&skipped).unwrap();
+        assert!(loaded.positions_by_file.is_empty());
+        assert!(loaded.deletion_vectors.is_empty());
+        skipped.delete_tasks[1].sequence_number = 2;
+        assert!(matches!(load(&skipped), Err(StorageError::Decode(msg))
+            if msg.contains("position delete exceeds")));
+
+        // Ordinary and v2 plans carry compact metadata across the worker
+        // boundary. Check all three outcomes on the deserialized plan.
+        skipped.scoped_v3_data = None;
+        skipped.delete_tasks.pop();
+        skipped.pruned_position_targets.insert(
+            DATA.into(),
+            PositionTarget {
+                sequence_number: 3,
+                record_count: 1,
+                partition_spec_id: 1,
+                bound_partition: Some(serde_json::json!({"region":"west"})),
+            },
+        );
+        let mut worker: ScanPlan =
+            serde_json::from_slice(&serde_json::to_vec(&skipped).unwrap()).unwrap();
+        assert!(matches!(load(&worker), Err(StorageError::Decode(msg))
+            if msg.contains("position delete exceeds")));
+        worker.delete_tasks[0].partition_spec_id = 2;
+        assert!(load(&worker).unwrap().positions_by_file.is_empty());
+        worker.delete_tasks[0].partition_spec_id = 1;
+        worker
+            .pruned_position_targets
+            .get_mut(DATA)
+            .unwrap()
+            .record_count = 2;
+        assert!(load(&worker).unwrap().positions_by_file.is_empty());
     }
 
     #[test]

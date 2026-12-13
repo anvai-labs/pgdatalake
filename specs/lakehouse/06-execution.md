@@ -101,6 +101,10 @@ load at scan planning (eager; small relative to data) into
   declared target, the partition spec ID and matching partition values.
   Ignore a position row for a different partition or an older delete.
   A matching row outside the file's declared row count is an error.
+  Keep the pruned target's sequence, count and bound partition for this
+  check when position rows exist. Do not open the skipped data file or
+  retain its positions. An applicable live vector still supersedes inherited
+  positions for that target, even when the bitmap itself need not be read.
   Ordinary and scoped v2 reads compare the common values bound by field
   ID. A missing opaque value provides no evidence of a mismatch.
 - **Equality deletes** use strict data sequence inequality. The supported
