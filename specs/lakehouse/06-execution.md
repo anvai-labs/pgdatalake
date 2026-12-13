@@ -99,6 +99,10 @@ load at scan planning (eager; small relative to data) into
 - **Position deletes** use absolute row positions and an exact data URI.
   The data sequence must be at most the delete sequence. Check any
   declared target, the partition spec ID and matching partition values.
+  If the manifest declares a single target, every position row must name
+  it. Reject conflicting paths before file pruning, sequence checks or
+  vector supersession can discard a row. An omitted reference permits a
+  position-delete file with multiple data paths.
   Ignore a position row for a different partition or an older delete.
   A matching row outside the file's declared row count is an error.
   Keep the pruned target's sequence, count and bound partition for this

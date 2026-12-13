@@ -1448,8 +1448,12 @@ fn load_row_deletes_from_files(
                         .referenced_data_file
                         .as_ref()
                         .is_some_and(|path| *path != fp)
-                        || loaded.deletion_vectors.contains_key(&fp)
                     {
+                        return Err(StorageError::Decode(
+                            "position delete path differs from the declared data file".into(),
+                        ));
+                    }
+                    if loaded.deletion_vectors.contains_key(&fp) {
                         continue;
                     }
                     let (rows, selected, sequence) = if let Some(data_files) = &plan.scoped_v3_data
@@ -2512,6 +2516,29 @@ mod scoped_v3_delete_tests {
                         .contains(&1),
                     applies
                 );
+            }
+        }
+
+        // A single-file manifest declaration constrains every position
+        // in the file, including rows the current filter would prune.
+        for mode in [None, Some(ScopedFieldMode::Stable)] {
+            let mut single = plan.clone();
+            for declared in [DATA.to_owned(), format!("{ROOT}/data/wrong.parquet")] {
+                single.delete_tasks[0].entry.data_file.referenced_data_file =
+                    Some(declared.clone());
+                let result = load_row_deletes_from_files(
+                    &single,
+                    &table,
+                    mode,
+                    |p| open_for(p, None),
+                    false,
+                );
+                if declared == DATA {
+                    assert!(result.unwrap().positions_by_file.contains_key(DATA));
+                } else {
+                    assert!(matches!(result, Err(StorageError::Decode(msg))
+                        if msg.contains("position delete path differs")));
+                }
             }
         }
 
