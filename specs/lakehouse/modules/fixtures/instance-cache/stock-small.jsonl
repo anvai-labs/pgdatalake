@@ -1,0 +1,40 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.instance_cache", "on", null], ["lakehouse.instance_cache_disk", "4194304", "kB"], ["lakehouse.instance_cache_memory", "65536", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"step": "workers_fill", "ranges": 34, "probes": 0, "data_bytes": 2887776}
+{"step": "new_workers", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "second_connection", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "session_bypass", "ranges": 29, "probes": 0, "data_bytes": 2887776}
+{"step": "owner_survives_bypass", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "mapping_recreated", "ranges": 29, "probes": 0, "data_bytes": 2887776}
+{"step": "mapping_repeat", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"clients": 1, "shared": false, "repeat": 0, "ms": 157.69, "requests": 29, "data_bytes": 2887776}
+{"clients": 1, "shared": false, "repeat": 1, "ms": 136.93, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": false, "repeat": 2, "ms": 142.35, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": false, "repeat": 3, "ms": 138.0, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 0, "ms": 153.45, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 1, "ms": 144.31, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 2, "ms": 144.52, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 3, "ms": 144.87, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 0, "ms": 151.28, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 1, "ms": 143.15, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 2, "ms": 152.3, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": true, "repeat": 3, "ms": 148.28, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": false, "repeat": 0, "ms": 164.96, "requests": 29, "data_bytes": 2887776}
+{"clients": 1, "shared": false, "repeat": 1, "ms": 136.24, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": false, "repeat": 2, "ms": 141.95, "requests": 12, "data_bytes": 12}
+{"clients": 1, "shared": false, "repeat": 3, "ms": 142.61, "requests": 12, "data_bytes": 12}
+{"clients": 4, "shared": false, "repeat": 0, "ms": 174.46, "requests": 116, "data_bytes": 11551104}
+{"clients": 4, "shared": false, "repeat": 1, "ms": 144.5, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": false, "repeat": 2, "ms": 146.51, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": false, "repeat": 3, "ms": 148.33, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 0, "ms": 160.06, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 1, "ms": 165.06, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 2, "ms": 166.13, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 3, "ms": 157.6, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 0, "ms": 157.72, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 1, "ms": 161.21, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 2, "ms": 156.84, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": true, "repeat": 3, "ms": 152.72, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": false, "repeat": 0, "ms": 180.01, "requests": 116, "data_bytes": 11551104}
+{"clients": 4, "shared": false, "repeat": 1, "ms": 145.68, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": false, "repeat": 2, "ms": 165.7, "requests": 48, "data_bytes": 48}
+{"clients": 4, "shared": false, "repeat": 3, "ms": 146.17, "requests": 48, "data_bytes": 48}

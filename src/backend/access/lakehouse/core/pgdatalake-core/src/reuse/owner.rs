@@ -1,0 +1,95 @@
+//! Host-neutral ownership and policy. Neither a session nor a cache entry
+//! carries authority to serve bytes to the next open.
+use super::{cold, locked, Id, Index, Pool};
+use std::sync::Arc;
+
+/// One budget per host. Clone this handle into independent reader threads.
+/// The owner stores immutable bytes only, never credentials or access grants.
+#[derive(Clone)]
+pub struct ReaderCache {
+    pub(super) pool: Pool,
+}
+
+impl ReaderCache {
+    /// Byte ceilings. Disk storage is lazy and requires a supported volume.
+    #[must_use]
+    pub fn new(memory: u64, disk: u64) -> Self {
+        let index = Index {
+            capacity: memory,
+            ..Index::default()
+        };
+        cold(&index.disk).resize(disk);
+        Self {
+            pool: Arc::new(std::sync::Mutex::new(index)),
+        }
+    }
+
+    pub(super) fn from_pool(pool: &Pool) -> Self {
+        Self { pool: pool.clone() }
+    }
+
+    pub(super) fn candidate(&self, id: &Id) -> Option<(u64, Arc<str>)> {
+        let index = locked(&self.pool);
+        if let Some(file) = index.files.get(id) {
+            return Some((file.len, file.tag.clone()));
+        }
+        let disk = index.disk.clone();
+        drop(index);
+        let result = cold(&disk).candidate(id);
+        result
+    }
+
+    pub(super) fn lookup(
+        &self,
+        id: &Id,
+        len: u64,
+        tag: &str,
+        start: u64,
+        size: u64,
+    ) -> Option<Vec<u8>> {
+        if size == 0 || start.checked_add(size)? > len {
+            return None;
+        }
+        let mut index = locked(&self.pool);
+        if let Some(file) = index.files.get(id) {
+            if file.len != len || &*file.tag != tag {
+                return None;
+            }
+            if let Some(hit) = index.lookup(id, tag, start, size) {
+                return Some(hit);
+            }
+        }
+        let disk = index.disk.clone();
+        drop(index);
+        let data = {
+            let mut tier = cold(&disk);
+            let (length, identity) = tier.candidate(id)?;
+            if length != len || &*identity != tag {
+                return None;
+            }
+            tier.lookup(id, tag, start, size)?
+        };
+        // Release the disk lock before promotion. A partial or corrupt read
+        // never enters the resident tier. Existing cold coverage stays valid.
+        self.publish(*id, len, &Arc::from(tag), start, &data);
+        Some(data)
+    }
+
+    pub(super) fn publish(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
+        if data.is_empty()
+            || offset
+                .checked_add(data.len() as u64)
+                .is_none_or(|end| end > len)
+        {
+            return;
+        }
+        let (disk, retired) = {
+            let mut index = locked(&self.pool);
+            index.insert(id, len, tag, offset, data);
+            (index.disk.clone(), std::mem::take(&mut index.evicted))
+        };
+        for (key, file) in retired {
+            cold(&disk).spill(key, &file);
+        }
+    }
+}

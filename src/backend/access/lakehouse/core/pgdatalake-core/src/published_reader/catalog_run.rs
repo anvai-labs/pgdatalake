@@ -61,7 +61,11 @@ impl CatalogRunBinding<'_> {
                     crate::storage::BoundedReadErrors::Provider,
                 )
             },
-            Some(witness),
+            Some(super::run::CatalogReplay {
+                installation: self.installation,
+                witness,
+                rest: Some(self),
+            }),
         )
     }
 }

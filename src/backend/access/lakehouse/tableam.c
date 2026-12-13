@@ -437,6 +437,9 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
 		{
 			UserMapping *um = GetUserMapping(inventory ? GetUserId() : lakehouse_effective_role(relid), serverid);
 
+			opts->mapping_role = um->userid;
+			opts->mapping_server = um->serverid;
+			opts->mapping_oid = um->umid;
 			foreach(lc, um->options)
 			{
 				DefElem    *def = (DefElem *) lfirst(lc);
@@ -2918,10 +2921,12 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * worker cannot refuse this itself: it has no catalog or ledger access,
 	 * and the exported plan carries no marker.
 	 */
+	lakehouse_instance_attach(&scan->opts);
 	session = pg_datalake_scan_import_plan(plan_json,
 										   scan->opts.s3_access_key,
 										   scan->opts.s3_secret_key,
 										   errbuf, sizeof(errbuf));
+	lakehouse_instance_attach(NULL);
 	if (session == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_IO_ERROR),

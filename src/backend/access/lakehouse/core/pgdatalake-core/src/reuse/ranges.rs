@@ -1,4 +1,4 @@
-//! Automatic, backend-local Parquet range reuse (spec 21 §6.5).
+//! Automatic, host-owned Parquet range reuse (spec 21 §6.5).
 //! The pool owns immutable bytes. Only a live, admitted handle owns a pin.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -6,8 +6,19 @@ use std::sync::{Arc, Mutex};
 use super::{scope, store};
 use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
 
+#[path = "instance.rs"]
+pub(crate) mod instance;
 #[path = "spill.rs"]
 mod spill;
+pub(crate) use instance::{current_client, Client};
+pub(crate) fn instance_enabled() -> bool {
+    current_client().is_some_and(|c| c.available())
+}
+
+#[path = "owner.rs"]
+mod owner;
+pub use owner::ReaderCache;
+
 type Cold = Arc<Mutex<spill::Disk>>;
 
 fn cold(store: &Cold) -> std::sync::MutexGuard<'_, spill::Disk> {
@@ -166,15 +177,15 @@ impl Index {
         Some(data)
     }
 
-    fn insert(&mut self, lease: &Lease, tag: &Arc<str>, offset: u64, data: &[u8]) {
+    fn insert(&mut self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) {
         let cost = OVERHEAD + data.len() as u64;
         if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
             return;
         }
         let end = offset + data.len() as u64;
         let mut gaps = Vec::new();
-        if let Some(file) = self.files.get(&lease.id) {
-            if file.tag != *tag || file.len != lease.len {
+        if let Some(file) = self.files.get(&id) {
+            if file.tag != *tag || file.len != len {
                 return;
             }
             gaps = uncovered(&file.blocks, offset, end, |block| block.len());
@@ -186,25 +197,25 @@ impl Index {
         }
         // Reserving for gaps can evict their own file. In that case this
         // response is the only retained piece and needs its file charge.
-        if !self.files.contains_key(&lease.id) {
+        if !self.files.contains_key(&id) {
             self.trim(cost + OVERHEAD);
             gaps.clear();
             gaps.push(offset..end);
         }
         self.tick += 1;
-        let file = self.files.entry(lease.id).or_insert_with(|| {
+        let file = self.files.entry(id).or_insert_with(|| {
             self.used += OVERHEAD;
             File {
                 tag: tag.clone(),
-                len: lease.len,
+                len,
                 tick: self.tick,
                 cost: OVERHEAD,
                 blocks: BTreeMap::new(),
             }
         });
-        self.order.remove(&(file.tick, lease.id));
+        self.order.remove(&(file.tick, id));
         file.tick = self.tick;
-        self.order.insert((file.tick, lease.id));
+        self.order.insert((file.tick, id));
         for gap in gaps {
             // Both indices lie within the received slice.
             let from = usize::try_from(gap.start - offset).unwrap();
@@ -222,6 +233,7 @@ impl Index {
 pub(crate) struct Admissions(Mutex<BTreeMap<Id, Arc<Lease>>>);
 
 pub(crate) struct Lease {
+    instance: Option<Client>,
     pool: Pool,
     disk: Cold,
     id: Id,
@@ -239,14 +251,57 @@ pub(crate) fn bind(
     table: uuid::Uuid,
     snapshot: i64,
     schema: i64,
+    instance: Option<Client>,
 ) -> Result<(), StorageError> {
-    let pool = STORE.with(Clone::clone);
+    bind_in(
+        io,
+        s3,
+        key,
+        (table, snapshot, schema),
+        STORE.with(Clone::clone),
+        instance,
+        None,
+    )
+}
+
+/// Only after enrollment, root, caller grant and snapshot membership checks.
+pub(crate) fn bind_embedded(
+    io: &mut StorageIo,
+    s3: &S3Options,
+    key: &str,
+    identity: (uuid::Uuid, i64, i64),
+    cache: &ReaderCache,
+    domain: &Id,
+) -> Result<(), StorageError> {
+    bind_in(
+        io,
+        s3,
+        key,
+        identity,
+        cache.pool.clone(),
+        None,
+        Some(domain),
+    )
+}
+
+fn bind_in(
+    io: &mut StorageIo,
+    s3: &S3Options,
+    key: &str,
+    (table, snapshot, schema): (uuid::Uuid, i64, i64),
+    pool: Pool,
+    instance: Option<Client>,
+    domain: Option<&Id>,
+) -> Result<(), StorageError> {
     let eligible = {
         let index = locked(&pool);
         index.capacity > 0 && !index.disqualified
     };
-    let (Some(authority), Some(guard), Some(len)) =
-        (io.reuse_authority(), &io.scope_guard, io.declared_len())
+    let authority = match domain {
+        Some(_) => io.scoped_data_authority.as_ref(),
+        None => io.reuse_authority(),
+    };
+    let (Some(authority), Some(guard), Some(len)) = (authority, &io.scope_guard, io.declared_len())
     else {
         return Ok(());
     };
@@ -271,6 +326,12 @@ pub(crate) fn bind(
         return Ok(());
     }
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    if let Some(client) = &instance {
+        hash.update(&client.partition);
+    }
+    if let Some(scope) = domain {
+        hash.update(scope);
+    }
     hash.update(&scope::handle_key(&authority.bucket, s3));
     hash.update(table.as_bytes());
     hash.update(&snapshot.to_be_bytes());
@@ -287,9 +348,11 @@ pub(crate) fn bind(
         return Ok(());
     }
     let lease = admissions.entry(id).or_insert_with(|| {
+        let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
-            disk: locked(&pool).disk.clone(),
-            pool: pool.clone(),
+            instance,
+            disk,
+            pool,
             id,
             object,
             len,
@@ -398,11 +461,10 @@ impl Lease {
         let pin = self
             .pin
             .get_or_init(|| async {
-                let candidate = locked(&self.pool)
-                    .files
-                    .get(&self.id)
-                    .map(|f| (f.len, f.tag.clone()))
-                    .or_else(|| cold(&self.disk).candidate(&self.id));
+                let candidate = match &self.instance {
+                    Some(client) => client.candidate(self.id),
+                    None => ReaderCache::from_pool(&self.pool).candidate(&self.id),
+                };
                 if let Some((len, tag)) = candidate {
                     if len != self.len {
                         return Err(mismatch());
@@ -436,10 +498,12 @@ impl Lease {
             response
         } else {
             if crate::cache::enabled() {
-                let hit = locked(&self.pool).lookup(&self.id, pin, start, size);
-                if let Some(bytes) =
-                    hit.or_else(|| cold(&self.disk).lookup(&self.id, pin, start, size))
-                {
+                let hit = match &self.instance {
+                    Some(client) => client.lookup(self.id, self.len, pin, start, size),
+                    None => ReaderCache::from_pool(&self.pool)
+                        .lookup(&self.id, self.len, pin, start, size),
+                };
+                if let Some(bytes) = hit {
                     return Ok((
                         bytes,
                         ObjectMetadata {
@@ -456,13 +520,15 @@ impl Lease {
             response
         };
         if crate::cache::enabled() {
-            let retired = {
-                let mut index = locked(&self.pool);
-                index.insert(self, pin, start, &response.0);
-                std::mem::take(&mut index.evicted)
-            };
-            for (id, file) in retired {
-                cold(&self.disk).spill(id, &file);
+            match &self.instance {
+                Some(client) => client.publish(self.id, self.len, pin, start, &response.0),
+                None => ReaderCache::from_pool(&self.pool).publish(
+                    self.id,
+                    self.len,
+                    pin,
+                    start,
+                    &response.0,
+                ),
             }
         }
         Ok(response)

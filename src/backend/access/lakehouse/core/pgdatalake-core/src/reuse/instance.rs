@@ -1,0 +1,258 @@
+//! Local transport for a single PostgreSQL-owned cache. One bounded request
+//! per connection. The private socket name is supplied by the server only.
+use super::{Id, ReaderCache};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Client {
+    path: Arc<str>,
+    pub(super) partition: [u8; 16],
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Client>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_client() -> Option<Client> {
+    CURRENT.with_borrow(Clone::clone)
+}
+
+pub(crate) fn attach(path: Option<String>, ids: [u32; 4]) {
+    CURRENT.set(path.map(|path| Client {
+        path: path.into(),
+        partition: ids.map(u32::to_be_bytes).as_flattened().try_into().unwrap(),
+    }));
+}
+
+const MAX_BODY: u64 = 8 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Operation {
+    Candidate,
+    Lookup,
+    Publish,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Request {
+    op: Operation,
+    id: Id,
+    length: u64,
+    tag: String,
+    start: u64,
+    size: u64,
+}
+
+impl Client {
+    // An empty address means the host selected the server budget but no
+    // owner is available. Never multiply its limits by the session count.
+    pub(super) fn available(&self) -> bool {
+        !self.path.is_empty()
+    }
+
+    pub(super) fn candidate(&self, id: Id) -> Option<(u64, Arc<str>)> {
+        let result = self.exchange(
+            &Request {
+                op: Operation::Candidate,
+                id,
+                length: 0,
+                tag: String::new(),
+                start: 0,
+                size: 0,
+            },
+            &[],
+        )?;
+        let (len, tag) = result.split_at_checked(8)?;
+        let tag = std::str::from_utf8(tag).ok()?;
+        super::store::s3_validator(tag)
+            .then(|| (u64::from_be_bytes(len.try_into().unwrap()), Arc::from(tag)))
+    }
+
+    pub(super) fn lookup(
+        &self,
+        id: Id,
+        length: u64,
+        tag: &str,
+        start: u64,
+        size: u64,
+    ) -> Option<Vec<u8>> {
+        let bytes = self.exchange(
+            &Request {
+                op: Operation::Lookup,
+                id,
+                length,
+                tag: tag.to_owned(),
+                start,
+                size,
+            },
+            &[],
+        )?;
+        (bytes.len() as u64 == size).then_some(bytes)
+    }
+
+    pub(super) fn publish(&self, id: Id, length: u64, tag: &str, start: u64, data: &[u8]) {
+        let _ = self.exchange(
+            &Request {
+                op: Operation::Publish,
+                id,
+                length,
+                tag: tag.to_owned(),
+                start,
+                size: data.len() as u64,
+            },
+            data,
+        );
+    }
+
+    fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
+        if !self.available() || request.size > MAX_BODY {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            local::exchange(&self.path, request, body).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&self.path, body);
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod local {
+    use super::{Operation, ReaderCache, Request, MAX_BODY};
+    use std::cell::RefCell;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    const HEADER: usize = 512;
+    const TIMEOUT: Duration = Duration::from_millis(200);
+
+    fn configure(stream: &UnixStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))
+    }
+
+    pub(super) fn exchange(path: &str, request: &Request, body: &[u8]) -> io::Result<Vec<u8>> {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        // Never queue behind a full listen backlog in a query backend.
+        let fd = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )?;
+        net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+        let mut stream = UnixStream::from(fd);
+        stream.set_nonblocking(false)?;
+        configure(&stream)?;
+        let header = serde_json::to_vec(request)?;
+        if header.len() > HEADER {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        stream.write_all(&(header.len() as u16).to_be_bytes())?;
+        stream.write_all(&header)?;
+        stream.write_all(body)?;
+        let mut count = [0; 4];
+        stream.read_exact(&mut count)?;
+        let size = u32::from_be_bytes(count);
+        let limit = match request.op {
+            Operation::Candidate => 48,
+            Operation::Publish => 0,
+            Operation::Lookup => request.size,
+        };
+        if u64::from(size) > limit {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut result = vec![0; size as usize];
+        stream.read_exact(&mut result)?;
+        Ok(result)
+    }
+
+    fn serve(mut stream: UnixStream, cache: &ReaderCache) -> io::Result<()> {
+        configure(&stream)?;
+        let mut count = [0; 2];
+        stream.read_exact(&mut count)?;
+        let mut header = [0; HEADER];
+        let buffer = header
+            .get_mut(..usize::from(u16::from_be_bytes(count)))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        stream.read_exact(buffer)?;
+        let Request {
+            op,
+            id,
+            length,
+            tag,
+            start,
+            size,
+        } = serde_json::from_slice(buffer)?;
+        if !matches!(op, Operation::Candidate)
+            && (size == 0
+                || size > MAX_BODY
+                || start.checked_add(size).is_none_or(|end| end > length)
+                || !super::super::store::s3_validator(&tag))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let result = match op {
+            Operation::Candidate => cache
+                .candidate(&id)
+                .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
+            Operation::Lookup => cache.lookup(&id, length, &tag, start, size),
+            Operation::Publish => {
+                let mut bytes = vec![0; size as usize];
+                stream.read_exact(&mut bytes)?;
+                cache.publish(id, length, &tag.into(), start, &bytes);
+                None
+            }
+        }
+        .unwrap_or_default();
+        stream.write_all(&(result.len() as u32).to_be_bytes())?;
+        stream.write_all(&result)
+    }
+
+    thread_local! {
+        static SERVER: RefCell<Option<(UnixListener,ReaderCache)>> = const {RefCell::new(None)};
+    }
+
+    pub(crate) fn start(path: &str, memory: u64, disk: u64) -> io::Result<()> {
+        let listener = UnixListener::bind(path)?;
+        if let Err(error) = listener.set_nonblocking(true) {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        SERVER.set(Some((listener, ReaderCache::new(memory, disk))));
+        Ok(())
+    }
+
+    pub(crate) fn socket() -> i32 {
+        SERVER.with_borrow(|owner| {
+            owner
+                .as_ref()
+                .map_or(-1, |(listener, _)| listener.as_raw_fd())
+        })
+    }
+
+    pub(crate) fn tick() -> bool {
+        SERVER.with_borrow(|owner| {
+            let Some((listener, cache)) = owner else {
+                return false;
+            };
+            let Ok((stream, _)) = listener.accept() else {
+                return false;
+            };
+            // A disconnected or malformed peer discards just this request.
+            let _ = serve(stream, cache);
+            true
+        })
+    }
+
+    pub(crate) fn stop() {
+        SERVER.set(None);
+    }
+}

@@ -20,7 +20,7 @@ def exercise(ready, directory):
     from botocore.config import Config
     from botocore.exceptions import ClientError
     from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize
-    from pgdatalake_embedded import Enrollment, RecordedRun
+    from pgdatalake_embedded import Enrollment, ReaderCache, RecordedRun
     from pgdatalake_embedded.glue import GlueTable, scan_glue
 
     endpoint = ready["endpoint_url"]
@@ -72,11 +72,24 @@ def exercise(ready, directory):
     read(lambda: 1, batches.append)
     receipt = exact_score_receipt(run, batches)
 
+    options["reader_cache"] = ReaderCache(memory_bytes=1 << 20)
+    cold = []
+    read(lambda: 1, cold.append)
+    assert exact_score_receipt(run, cold) == receipt
     bulk = []
     scan_glue(host, run, **options, authorize=lambda: 1, on_batch=bulk.append,
               read_window_growth="bulk")
     assert exact_score_receipt(run, bulk) == receipt
-    cases = ["exact_rows"]
+    cases = ["exact_rows", "reopened_with_cache"]
+    revoked = []
+    try:
+        read(lambda: None if revoked else 1, revoked.append)
+    except PermissionError:
+        assert len(revoked) == 1
+        cases.append("revoked_after_first_batch")
+    else:
+        raise AssertionError("cache allowed delivery after revocation")
+
     def refused(label, expected, permit=lambda: 1):
         delivered = []
         try:
@@ -86,6 +99,19 @@ def exercise(ready, directory):
             cases.append(label)
         else:
             raise AssertionError(label)
+
+    # Change only the Parquet writer label. The same-length replacement
+    # remains readable without a pin but must fail a warm conditional GET.
+    first = "data/" + vector["data_files"][0]["id"]
+    original = (directory / first).read_bytes()
+    changed = original.replace(b"parquet-cpp-arrow", b"parquet-cpp-Arrow")
+    assert changed != original
+    s3.put_object(Bucket=BUCKET, Key="orders/" + first, Body=changed)
+    uncached = []
+    scan_glue(host, run, **dict(options, reader_cache=None), authorize=lambda: 1, on_batch=uncached.append)
+    assert exact_score_receipt(run, uncached) == receipt
+    refused("replaced_cached_object", RuntimeError)
+    s3.put_object(Bucket=BUCKET, Key="orders/" + first, Body=original)
 
     # Lose access while GetTable is in flight. The missing object makes any
     # attempted storage read observable via the provider's NotFound error.

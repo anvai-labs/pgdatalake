@@ -48,7 +48,8 @@ def check_capacity(cur, traffic, size):
 
 
 def check_validated(cur, traffic, size, files, denied):
-    """Reopen the same files under fresh statement handles, then revoke one."""
+    """Isolate the original private policy, including its per-session purge."""
+    cur.execute("SET lakehouse.instance_cache=off")
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache')), "
                 "pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')), "
@@ -142,7 +143,7 @@ def check_projection(cur, traffic, size, files, split_bucket):
             assert data and min(data) > 1
 
 
-def probe(db, directory, capacity, validated, split_bucket=False):
+def probe(db, directory, capacity, validated, split_bucket=False, control=None):
     files, rows = (16, 500_000) if capacity else (12, 40_000)
     size = files * rows
     location = f"s3://warehouse/{db}"
@@ -168,6 +169,7 @@ def probe(db, directory, capacity, validated, split_bucket=False):
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             CREATE FOREIGN TABLE events (score bigint, label text) SERVER catalog
                 OPTIONS (table '{db}.events');
+            SET lakehouse.instance_cache=off;
             ANALYZE events;
         """)
         cur.execute("SELECT lakehouse.version()")
@@ -177,6 +179,8 @@ def probe(db, directory, capacity, validated, split_bucket=False):
                     "ORDER BY name")
         print(json.dumps(dict(settings=cur.fetchall(), data_bytes=sum(
             len(body) for path, body in objects.items() if path.endswith('.parquet')))))
+        if control:
+            return control(cur, traffic, size, files, denied)
         if split_bucket:
             return check_projection(cur, traffic, size, files, split_bucket=True)
         if validated:

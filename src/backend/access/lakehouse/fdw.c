@@ -865,6 +865,9 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 	/* Core supplies the view owner where its privileges apply. */
 	um = GetUserMapping(OidIsValid(checkAsUser) ? checkAsUser : GetUserId(),
 						server->serverid);
+	opts->mapping_role = um->userid;
+	opts->mapping_server = um->serverid;
+	opts->mapping_oid = um->umid;
 	foreach(lc, um->options)
 	{
 		DefElem    *def = (DefElem *) lfirst(lc);
@@ -951,6 +954,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
 	errbuf[0] = '\0';
+	lakehouse_instance_attach(optional_estimate ? NULL : opts);
 	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,
 													   opts->warehouse,
 													   opts->token ? opts->token : "",
@@ -966,6 +970,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 													   &status,
 													   errbuf,
 													   sizeof(errbuf));
+	lakehouse_instance_attach(NULL);
 	if (session == NULL)
 	{
 		/* A cancelled read returned without a native handle to release. */

@@ -1,0 +1,6 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"session": "A", "ranges": 29, "probes": 0, "data_bytes": 2887776, "result": [480000, 115199760000, 3]}
+{"session": "A", "ranges": 12, "probes": 12, "data_bytes": 12, "result": [480000, 115199760000, 3]}
+{"session": "B", "ranges": 29, "probes": 0, "data_bytes": 2887776, "result": [480000, 115199760000, 3]}
+{"session": "B", "ranges": 12, "probes": 12, "data_bytes": 12, "result": [480000, 115199760000, 3]}
+{"session": "A", "ranges": 12, "probes": 12, "data_bytes": 12, "result": [480000, 115199760000, 3]}

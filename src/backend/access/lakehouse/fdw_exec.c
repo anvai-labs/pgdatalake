@@ -988,10 +988,12 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 		 * process supplies its own, resolved above from the checked role's
 		 * USER MAPPING exactly as the leader resolved its own.
 		 */
+		lakehouse_instance_attach(&state->opts);
 		session = pg_datalake_scan_import_plan(shared->plan,
 											   state->opts.s3_access_key,
 											   state->opts.s3_secret_key,
 											   errbuf, sizeof(errbuf));
+		lakehouse_instance_attach(NULL);
 
 		if (session == NULL)
 			ereport(ERROR,

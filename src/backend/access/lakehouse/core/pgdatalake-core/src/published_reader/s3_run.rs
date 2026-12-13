@@ -74,7 +74,11 @@ impl S3PublishedTable {
                     BoundedReadErrors::Provider,
                 )?)
             },
-            Some(witness),
+            Some(super::run::CatalogReplay {
+                installation: enrollment.installation,
+                witness,
+                rest: None,
+            }),
         )
     }
 }

@@ -447,7 +447,6 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
         let json = borrow_string(plan_json);
         let export: crate::read_binding::PlanExport =
             serde_json::from_str(&json).map_err(|e| format!("plan import: {e}"))?;
-        let mut read = PreparedReadPlan::from_export(export)?;
         let key = || -> Option<String> {
             let k = unsafe { borrow_string(s3_access_key) };
             (!k.is_empty()).then_some(k)
@@ -456,7 +455,7 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
             let k = unsafe { borrow_string(s3_secret_key) };
             (!k.is_empty()).then_some(k)
         };
-        read.set_s3_credentials(key(), secret());
+        let read = PreparedReadPlan::from_worker_export(export, key(), secret())?;
         Ok(ScanSession::from_read_plan(read))
     }));
     match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
@@ -3177,6 +3176,82 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_disk_cache_set_kb(kb: i32) {
     crate::reuse::ranges::set_disk_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+}
+
+/// Capture a host partition for one constructor. No grant is exported.
+///
+/// # Safety
+/// A non-null path must be a NUL-terminated string for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_attach(
+    path: *const c_char,
+    db: u32,
+    role: u32,
+    server: u32,
+    mapping: u32,
+) {
+    let name = (!path.is_null()).then(|| unsafe { borrow_string(path) });
+    crate::reuse::ranges::instance::attach(name, [db, role, server, mapping]);
+}
+
+/// Start the cache owner in a PostgreSQL background process.
+///
+/// # Safety
+/// The host supplies an unused socket name in a private server directory.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_instance_start(
+    path: *const c_char,
+    memory_kb: i32,
+    disk_kb: i32,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if path.is_null() || memory_kb <= 0 || disk_kb < 0 {
+            return false;
+        }
+        let name = unsafe { borrow_string(path) };
+        crate::reuse::ranges::instance::local::start(
+            &name,
+            memory_kb as u64 * 1024,
+            disk_kb as u64 * 1024,
+        )
+        .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, memory_kb, disk_kb);
+        false
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_socket() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        crate::reuse::ranges::instance::local::socket()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_tick() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::panic::catch_unwind(crate::reuse::ranges::instance::local::tick).unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_stop() {
+    #[cfg(target_os = "linux")]
+    crate::reuse::ranges::instance::local::stop();
 }
 
 /// PostgreSQL backend budget for validated Parquet ranges. Zero purges.

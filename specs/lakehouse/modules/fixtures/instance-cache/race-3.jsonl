@@ -1,0 +1,10 @@
+{"settings": [["lakehouse.cache_enabled", "on", null], ["lakehouse.cache_max_bytes", "262144", "kB"], ["lakehouse.cross_execution_cache", "65536", "kB"], ["lakehouse.disk_cache_max_bytes", "4194304", "kB"], ["lakehouse.instance_cache", "on", null], ["lakehouse.instance_cache_disk", "4194304", "kB"], ["lakehouse.instance_cache_memory", "65536", "kB"], ["lakehouse.reuse_max_bytes", "67108864", "B"], ["lakehouse.reuse_metadata", "auto", null], ["lakehouse.reuse_scope", "statement", null], ["lakehouse.skip_file_head", "on", null]], "data_bytes": 2887824}
+{"step": "cold_race", "clients": 4, "requests": 105, "data_bytes": 9368890}
+{"step": "workers_after_race", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "new_workers", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "second_connection", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "managed_from_fdw", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "session_bypass", "ranges": 29, "probes": 0, "data_bytes": 2887776}
+{"step": "owner_survives_bypass", "ranges": 12, "probes": 12, "data_bytes": 12}
+{"step": "mapping_recreated", "ranges": 29, "probes": 0, "data_bytes": 2887776}
+{"step": "mapping_repeat", "ranges": 12, "probes": 12, "data_bytes": 12}

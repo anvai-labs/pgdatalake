@@ -44,6 +44,7 @@ pub use crate::storage::{ReadCancellation, S3RequestMeter, S3RequestMetrics};
 pub struct PublishedTable {
     binding: ReadBinding,
     storage_endpoint: String,
+    catalog_identity: [u8; 32],
 }
 
 /// Enrollment supplied by the operator. The catalog and object endpoints are fixed together.
@@ -170,6 +171,7 @@ impl PublishedTable {
         Self {
             binding: self.binding.clone().with_request_meter(meter),
             storage_endpoint: self.storage_endpoint.clone(),
+            catalog_identity: self.catalog_identity,
         }
     }
 
@@ -180,6 +182,15 @@ impl PublishedTable {
         catalog_token: String,
     ) -> Result<Self, VisibleReadError> {
         let storage_endpoint = checked_endpoint(&config.storage_endpoint, true)?;
+        let mut identity = ring::digest::Context::new(&ring::digest::SHA256);
+        run::hash_fields(
+            &mut identity,
+            &[
+                &config.catalog_endpoint,
+                &config.catalog_prefix,
+                &catalog_token,
+            ],
+        );
         let binding = ReadBinding::new(
             &config.table_uuid,
             config.storage_root,
@@ -191,6 +202,7 @@ impl PublishedTable {
         Ok(Self {
             binding,
             storage_endpoint,
+            catalog_identity: identity.finish().as_ref().try_into().unwrap(),
         })
     }
 

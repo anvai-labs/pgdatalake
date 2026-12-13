@@ -274,8 +274,6 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
-static int	data_cache_kb = 64 * 1024;
-static int	disk_cache_kb = 4 * 1024 * 1024;
 static int	cache_max_kb = 256 * 1024;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = true;
@@ -290,18 +288,6 @@ bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
 static double lakehouse_plan_rows_scale = 1.0;
 static double lakehouse_plan_rows_max = 1e12;
-
-static void
-assign_disk_cache(int kb, void *extra)
-{
-	pg_datalake_core_disk_cache_set_kb(kb);
-}
-
-static void
-assign_data_cache(int kb, void *extra)
-{
-	pg_datalake_core_data_cache_set_kb(kb);
-}
 
 static void
 assign_cache_capacity(int kb, void *extra)
@@ -453,17 +439,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 1.0, 0.0001, 1e6,
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
-	DefineCustomIntVariable("lakehouse.cross_execution_cache",
-							"Per-backend memory for validated Parquet ranges (0 disables and purges).",
-							"Requires current body access and a verified S3 validator.",
-							&data_cache_kb, 64 * 1024, 0, 4 * 1024 * 1024,
-							PGC_SUSET, GUC_UNIT_KB,
-							NULL, assign_data_cache, NULL);
-	DefineCustomIntVariable("lakehouse.disk_cache_max_bytes",
-							"Maximum private Parquet spill per backend on Linux (0 disables).",
-							"Allocated only on eviction, subject to disk and inode headroom.",
-							&disk_cache_kb, 4 * 1024 * 1024, 0, 4 * 1024 * 1024,
-							PGC_SUSET, GUC_UNIT_KB, NULL, assign_disk_cache, NULL);
+	lakehouse_instance_cache_guc_init();
 	DefineCustomIntVariable("lakehouse.cache_max_bytes",
 							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
 							NULL,

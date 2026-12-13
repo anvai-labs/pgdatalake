@@ -29,6 +29,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, Server};
 
+mod embedded_cache;
 mod integer_filter;
 mod optional_bloom;
 mod partitioned_join;

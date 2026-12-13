@@ -90,8 +90,22 @@ impl CountBatchLease {
     }
 }
 
+/// Host-owned budget for validated data ranges across recorded S3 scans.
+#[pyclass(frozen)]
+struct ReaderCache(pgdatalake_core::ReaderCache);
+
+#[pymethods]
+impl ReaderCache {
+    #[new]
+    #[pyo3(signature = (memory_bytes, disk_bytes=0))]
+    fn new(memory_bytes: u64, disk_bytes: u64) -> Self {
+        Self(pgdatalake_core::ReaderCache::new(memory_bytes, disk_bytes))
+    }
+}
+
 #[pyclass(frozen)]
 struct Worker {
+    reader_cache: Option<pgdatalake_core::ReaderCache>,
     host: Host,
     request: RunRequest,
     record: RunRecord,
@@ -164,14 +178,17 @@ impl Worker {
 #[pymethods]
 impl Worker {
     #[new]
+    #[pyo3(signature = (config, request, record, authorize, on_batch, reader_cache=None))]
     fn new(
         config: &str,
         request: &[u8],
         record: &[u8],
         authorize: Py<PyAny>,
         on_batch: Py<PyAny>,
+        reader_cache: Option<&ReaderCache>,
     ) -> PyResult<Self> {
         Ok(Self {
+            reader_cache: reader_cache.map(|cache| cache.0.clone()),
             host: serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?,
             request: RunRequest::decode(request)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
@@ -222,6 +239,10 @@ impl Worker {
             let table = S3PublishedTable::new(self.host.published_root.clone(), endpoint, region)
                 .map_err(|e| scan_error(&e))?;
             let errors = RefCell::new(None);
+            let mut options = self.options();
+            if let Some(cache) = &self.reader_cache {
+                options = options.with_reader_cache(cache);
+            }
             let opened = table.open(
                 &self.host.enrollment(),
                 self.assignment(),
@@ -229,7 +250,7 @@ impl Worker {
                     access_key_id,
                     secret_access_key,
                 },
-                self.options(),
+                options,
                 || self.grant(&errors),
                 || {
                     Python::attach(|py| resolve.into_bound(py).call0()?.extract::<String>())
@@ -246,5 +267,6 @@ impl Worker {
 
 #[pymodule(name = "_native")]
 fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ReaderCache>()?;
     module.add_class::<Worker>()
 }

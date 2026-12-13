@@ -9,6 +9,11 @@
 
 ## Reader and planner performance
 
+2026-12-13 UTC · [Instance range owner](modules/21a-instance-ranges.md)
+on fork and stock PG19, plus explicit recorded-run handles. [Local receipts](modules/fixtures/instance-cache/README.md)
+cover new workers, sessions, FDW to managed reuse, mapping rotation,
+spill pressure and four-client cold contention. Live service timing remains open.
+
 2026-12-13 UTC · [Automatic reader policy](23-reader-reuse.md#automatic-policy-2026-12-13)
 supersedes the disabled trial. [Identical serial cache controls on fork and stock](modules/fixtures/automatic-reader-20261213.jsonl)
 and [parallel join control on both packages](modules/fixtures/automatic-joins-20261213.jsonl).
