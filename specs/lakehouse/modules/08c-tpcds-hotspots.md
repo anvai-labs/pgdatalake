@@ -559,3 +559,41 @@ and Reader continues to consume only authorized, completed bounds.
   Retain a file with unknown manifest bounds. Do not hardcode the observed
   cold range count into the contract. Range geometry can evolve independently
   of SQL semantics.
+
+### Rebaseline reports · 2026-12-13
+
+Select one width for the entire [report](../../../scripts/perf/tpcds_rebaseline_report.py)
+with `--duck-threads 4` or `--duck-threads 16`. Without a selection the
+report chooses the highest available width above one once. A missing arm
+stays absent. The one-thread comparison has its own eligibility check.
+
+* Retain all PG query ordinals and individual arm times. Recompute agreement
+  against the selected dynamic result. Require successful records, matching
+  counts and digests and no conflicting source hashes for timing ratios,
+  paired totals and ranked gaps. Zero-duration observations count toward
+  coverage and have no ratio. A new attempt replaces an earlier result.
+  Later request-only entries can supplement an existing record.
+* `duck_timed_pairs` counts completed timing pairs. `duck_matching_pairs`
+  counts the subset agreeing on results. Historical comparisons without
+  both SQL hashes are diagnostic only. `duck_sql_unverified` identifies
+  those ordinals and `duck_sql_conflicts` lists incompatible SQL among
+  timed pairs. Continue to check snapshot identity and SQL semantics
+  independently before release claims.
+* Execution requests and bytes are means per execution. Report leader and
+  instance separately. The server totals already include the leader and
+  can include unrelated traffic. Totals sum observed query means, including
+  failed attempts where measured. A missing measurement remains unknown.
+* For the [archived inputs](fixtures/sf10-gap/README.md#historical-inputs),
+  both widths give 99 timed and 68 matching pairs, with all 99 SQL
+  identities unverified. Matching geomeans are 1.970× at four threads and
+  2.777× at sixteen. The top three matching gaps at four threads are q15,
+  q99 and q22. q22 has 187 leader versus 672 instance requests.
+
+## Superseded
+
+2026-12-13 · The earlier report ranked every completed pair, counted
+multiple parallel scan loops as rescans and attributed equal plan shapes
+solely to planning time. The archived mismatches and PostgreSQL's combined
+participant loops make these inferences unsafe. Restrict the rescan label
+to explicitly non-parallel-aware foreign scans with multiple loops in this
+FDW. Record equal plan shape as an observation with timing cause unknown.

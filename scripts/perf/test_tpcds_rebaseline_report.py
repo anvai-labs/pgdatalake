@@ -24,13 +24,13 @@ def rec(status="ok", seconds=10.0, digest="d" * 64, requests=1000, loops=1, plan
         actual_rows=1000, shape="Gather\n   ->  Foreign Scan on events", catalog=None, executions=1):
     origin = dict(EMPTY, range_gets=requests, range_bytes=requests * 1000)
     return {"status": status, "samples": [{}] * executions if status == "ok" else [], "executions": executions,
-            "digest": digest if status == "ok" else None, "p50": seconds if status == "ok" else None,
+            "rows": 1, "digest": digest if status == "ok" else None, "p50": seconds if status == "ok" else None,
             "plan": {"origin": dict(EMPTY, whole_gets=3), "catalog": catalog or dict(NO_CATALOG, catalog_config_gets=1,
                                                                                     catalog_load_table_gets=1)},
             "plan_shape": shape, "execution": {"origin": origin},
             "analyze": {"planning_ms": 2.0, "foreign_scans": [
                 {"relation": "events", "plan_rows": plan_rows, "actual_rows": actual_rows,
-                 "actual_loops": loops}]}}
+                 "actual_loops": loops, "parallel_aware": False}]}}
 
 
 def write(directory, records):
@@ -52,6 +52,13 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(records[1]["dynamic"]["status"], "TIMEOUT: x")
         self.assertIsNone(records[1]["dynamic"].get("p50"))
         self.assertEqual(records[2]["duck16"]["requests"]["range_get"], 4)
+
+    def test_a_new_attempt_cannot_inherit_a_digest_or_timing(self):
+        with tempfile.TemporaryDirectory() as out:
+            path = write(out, {1: {"dynamic": rec()}}) / "queries.jsonl"
+            with path.open("a") as handle:
+                handle.write(json.dumps({"1": {"dynamic": {"status": "TIMEOUT"}}}) + "\n")
+            self.assertEqual(read_records(out)[1]["dynamic"], {"status": "TIMEOUT"})
 
     def test_expected_pass_keeps_diagnostic_lines_from_clobbering_a_pair_baseline(self):
         with tempfile.TemporaryDirectory() as out:
@@ -83,24 +90,36 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(labels[0][0], "rescan")
         self.assertIn("245 loops", labels[0][1])
 
+    def test_parallel_participants_are_not_proof_of_rescans(self):
+        r = rec(loops=4)
+        r["analyze"]["foreign_scans"][0]["parallel_aware"] = True
+        self.assertNotIn("rescan", dict(attribution(r, None)))
+        del r["analyze"]["foreign_scans"][0]["parallel_aware"]
+        self.assertNotIn("rescan", dict(attribution(r, None)))
+
     def test_an_estimate_far_from_the_actual_rows_names_the_relation(self):
         labels = attribution(rec(plan_rows=16, actual_rows=1668), None)
         self.assertIn(("estimate off", "events plan_rows=16 actual_rows=1668"), labels)
         self.assertNotIn("estimate off", [name for name, _ in attribution(rec(plan_rows=500, actual_rows=600), None)])
 
-    def test_many_requests_over_few_loops_is_fragmentation(self):
+    def test_many_requests_names_the_ledger_and_needs_observed_loops(self):
         labels = attribution(rec(requests=4186, loops=1), None)
-        self.assertIn(("many requests", "4186.0 per execution over 1 scan loops"), labels)
+        self.assertIn(("many requests", "4186.0 leader requests per execution over 1 scan loops"), labels)
         self.assertNotIn("many requests", [name for name, _ in attribution(rec(requests=100, loops=1), None)])
+        r = rec(requests=10)
+        r["execution"]["server_origin"] = dict(EMPTY, range_gets=4186)
+        self.assertIn("4186.0 server requests", dict(attribution(r, None))["many requests"])
+        del r["analyze"]
+        self.assertNotIn("many requests", dict(attribution(r, None)))
 
-    def test_identical_plan_shapes_on_both_sources_mean_plan_time_only(self):
+    def test_identical_shapes_do_not_prove_the_cause_of_a_delta(self):
         a, b = rec(seconds=5), rec(seconds=4)
-        self.assertIn(("plan time only", "identical plans"), attribution(a, b))
+        self.assertIn(("same plan shape", "timing cause unknown"), attribution(a, b))
         other = rec(seconds=4, shape="Hash Join\n   ->  Foreign Scan on events")
-        self.assertNotIn("plan time only", [name for name, _ in attribution(a, other)])
+        self.assertNotIn("same plan shape", [name for name, _ in attribution(a, other)])
 
     def test_the_duckdb_ratio_is_labelled_when_duckdb_finished(self):
-        labels = attribution(rec(seconds=50), None, {"status": "ok", "p50": 5})
+        labels = attribution(rec(seconds=50), None, rec(seconds=5))
         self.assertEqual(labels[-1], ("vs DuckDB", "10.0x"))
 
 
@@ -119,10 +138,10 @@ class ReportTests(unittest.TestCase):
         duck_q2_requests = summarize_requests(
             [{"method": "GET", "path": "/w/d.parquet", "range": "bytes=0-9", "bytes": 10}] * 500
         )
-        duck = {1: {"duck16": {"status": "ok", "p50": 1.0, "pg_digest_match": True,
+        duck = {1: {"duck16": {"status": "ok", "p50": 1.0, "pg_digest_match": True, "rows": 1, "digest": "a",
                                "requests": duck_q1_requests},
                      "duck1": {"status": "ok", "p50": 2.0}},
-                2: {"duck16": {"status": "ok", "p50": 20.0, "pg_digest_match": False,
+                2: {"duck16": {"status": "ok", "p50": 20.0, "pg_digest_match": False, "rows": 1, "digest": "z",
                                "requests": duck_q2_requests}}}
         diagnostic = {2: {"dynamic": rec(seconds=8, digest="b")}}
         rows = build_rows(pair, fresh, duck, diagnostic)
@@ -144,8 +163,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(summary["digest_mismatch"], [4])
         self.assertEqual(summary["pg_duck_digest_mismatch"], [2])
         self.assertEqual(summary["pg_duck_digest_compared"], 2)
-        self.assertAlmostEqual(summary["recorded_over_dynamic_geomean"], 2.0)   # ratios 4 (q1) and 1 (q4)
-        self.assertAlmostEqual(summary["dynamic_total_s_where_both"], 13.0)
+        self.assertAlmostEqual(summary["recorded_over_dynamic_geomean"], 4.0)   # q4 disagrees
+        self.assertAlmostEqual(summary["dynamic_total_s_where_both"], 10.0)
         self.assertEqual(summary["requests_dynamic_total"], 4000.0)   # the timed-out q3 made its requests too
         self.assertEqual(summary["duck_requests_total"], 533.0)
         self.assertEqual(duck_gets(summarize_requests([
@@ -153,14 +172,67 @@ class ReportTests(unittest.TestCase):
             {"method": "GET", "path": "/w?list-type=2", "range": None, "bytes": 10},
         ])), 2)
         self.assertIsNone(duck_gets(None))
-        self.assertEqual(summary["labels"]["vs DuckDB"], 2)
-        self.assertEqual(summary["top_gaps"][0][1], 2)          # 600 / 20 is the widest gap
+        self.assertEqual(summary["labels"]["vs DuckDB"], 1)
+        self.assertEqual(summary["top_gaps"], [[10.0, 1]])
         text = table(rows)
         self.assertEqual(text.count("\n"), 1 + len(rows))          # header, rule, one line per query
         # the plan's 2 catalog requests (configuration, load-table) and 3 object reads
         self.assertIn("| 1 | 10.00 | 40.00 | 4.00 | 2/3 | 2/3 | 1000.0 | 1000.0 |", text)
         self.assertIn("| 2 | 600.00 | TIMEOUT |", text)
-        self.assertIn("| 4 | 3.00 | 3.00 | 1.00 |", text)
+        self.assertIn("| 4 | 3.00 | 3.00 | — |", text)
+
+    def test_default_width_never_falls_back_and_unmeasured_totals_stay_unknown(self):
+        duck = {1: {"duck16": rec(seconds=5)}, 2: {"duck4": rec(seconds=1)}}
+        rows = build_rows({q: {"dynamic": rec()} for q in duck}, duck=duck)
+        self.assertEqual([row["duck"] for row in rows], [5, None])
+        self.assertEqual(summarize(rows)["duck_threads"], 16)
+        self.assertEqual(summarize(rows)["duck_matching_pairs"], 1)
+        self.assertIsNone(summarize(rows)["recorded_total_s_where_both"])
+
+    def test_measured_zero_is_a_completed_observation_but_has_no_ratio(self):
+        rows = build_rows({1: {"dynamic": rec(seconds=0.0), "recorded": rec()}},
+                          duck={1: {"duck4": rec(seconds=0.0)}})
+        out = summarize(rows)
+        self.assertEqual(out["neither"], [])
+        self.assertEqual(out["recorded_only"], [])
+        self.assertEqual(out["duck_timed_pairs"], 1)
+        self.assertEqual(out["duck_matching_pairs"], 1)
+        self.assertEqual(out["top_gaps"], [])
+        self.assertIsNone(out["dynamic_over_duck_geomean"])
+
+    def test_target_arm_is_fixed_and_must_match_current_dynamic_results(self):
+        pair = {q: {"dynamic": rec(seconds=12)} for q in range(1, 7)}
+        duck = {q: {"duck4": rec(seconds=3), "duck16": rec(seconds=1),
+                    "duck1": rec(seconds=6, digest="wrong")} for q in pair}
+        del duck[2]["duck4"]
+        duck[3]["duck4"].update(rows=2, pg_digest_match=True)
+        duck[4]["duck4"].update(digest="wrong", pg_digest_match=True)
+        duck[5]["duck4"].pop("rows")
+        duck[6]["duck4"]["sql_sha256"] = "different"
+        pair[6]["dynamic"]["sql_sha256"] = "source"
+        rows = build_rows(pair, duck=duck, duck_threads=4)
+        self.assertIsNone(rows[1]["duck"])
+        summary = summarize(rows)
+        self.assertEqual(summary["duck_timed_pairs"], 5)
+        self.assertEqual(summary["duck_matching_pairs"], 1)
+        self.assertEqual(summary["dynamic_over_duck_geomean"], 4.0)
+        self.assertIsNone(summary["dynamic_over_duck_one_thread_geomean"])
+        self.assertEqual(summary["top_gaps"], [[4.0, 1]])
+        self.assertEqual(summary["pg_duck_digest_mismatch"], [3, 4])
+        self.assertEqual(summary["duck_sql_conflicts"], [6])
+        self.assertEqual(summary["duck_sql_unverified"], [1, 3, 4, 5])
+        self.assertNotIn("vs DuckDB", rows[3]["attribution"])
+
+    def test_instance_and_leader_traffic_remain_separate_including_zero(self):
+        r = rec(requests=20, executions=2)
+        r["execution"]["server_origin"] = dict(EMPTY, range_gets=80, range_bytes=120)
+        rows = build_rows({1: {"dynamic": r}, 2: {"dynamic": rec(requests=0)}})
+        self.assertEqual(rows[0]["requests_dynamic"], 10)
+        self.assertEqual(rows[0]["server_requests_dynamic"], 40)
+        self.assertEqual(rows[0]["server_bytes_dynamic"], 60)
+        self.assertIsNone(rows[1]["server_requests_dynamic"])
+        self.assertEqual(rows[1]["requests_dynamic"], 0)
+        self.assertIsNone(summarize(rows)["duck_requests_total"])
 
     def test_an_empty_duckdb_thread_list_is_absent_not_an_error(self):
         rows = build_rows({1: {"dynamic": rec(), "recorded": rec()}}, None, {1: {}}, None)
