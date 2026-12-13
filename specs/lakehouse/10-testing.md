@@ -71,8 +71,10 @@ when necessary. The scheduled drift report never advances the baseline.
 - Sanitizer nightlies exist because the M3-R1 incident (silent tombstone
   corruption) was caught by live verification, not by tooling — the class of
   defect that must never rely on luck again.
-- The validity rule (RULES §1a): only `gh run list --workflow datalake-ci`
-  output counts as green; upstream "CI for PostgreSQL" runs are no-ops here.
+- Under RULES §1a, verify the PR run with `gh run list --workflow datalake-ci`
+  and confirm the separate `docs-sentinel` job named `sentinel` on the same
+  head with `gh pr checks --required`. Upstream "CI for PostgreSQL" runs
+  are no-ops here.
 
 ## 2. Conformance suite (the acceptance bar)
 
