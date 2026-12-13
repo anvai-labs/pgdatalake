@@ -752,9 +752,8 @@ mod v3_position_tests {
         prepared
     }
 
-    /// Module 06b: a dropped field is a column a file may lack in the
-    /// column map — NULL where a file lacks it, so that a delete keyed on it
-    /// matches nothing there — beside the snapshot's own columns.
+    /// A file missing a dropped field reads NULL for that component of
+    /// an equality delete. Only a NULL key matches that component.
     #[test]
     fn a_dropped_field_is_a_column_a_file_may_lack() {
         use crate::catalog::metadata::{Field, IcebergType, Schema};

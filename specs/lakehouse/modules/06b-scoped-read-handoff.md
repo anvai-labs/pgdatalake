@@ -57,7 +57,10 @@ its ID read NULL. A required or defaulted addition or a change in type or
 requiredness returns `0A000` before manifest access.
 
 A field absent from the selected schema stays outside the projection.
-After manifest planning, retain only dropped IDs referenced by equality
+After manifest planning, resolve every referenced equality ID against
+the selected schema or its applicable history. An unresolved ID returns
+`0A000` before the first data or delete payload read, even when an earlier
+delete has valid keys. Retain only dropped IDs referenced by equality
 deletes. For each such key, use the name from the highest-ID applicable
 schema as an internal label. Require a positive 32-bit ID, a stable type
 and requiredness across applicable schemas, and no initial default.
@@ -66,6 +69,11 @@ label shared with a selected field or another carried key. These checks
 return `0A000` before any data or delete file opens. The parallel plan
 includes the same private fields. A file lacking a key reads NULL for
 that component, which matches a NULL equality key ([spec 05 §4](../05-types.md)).
+
+File metrics and partition predicates use the selected schema. Scoped
+row-group pruning and row filtering use only projected columns. An
+independent predicate or join hint that names a private key supplies no
+evidence for skipping rows, including on a parallel worker.
 
 A missing current schema, duplicate schema IDs, or
 ambiguous logical field names or IDs return `08000`. The evolved profile uses

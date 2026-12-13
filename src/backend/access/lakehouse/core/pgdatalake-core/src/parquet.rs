@@ -1988,7 +1988,8 @@ fn rg_leaf_truth(
     names: &[&str],
 ) -> RgTruth {
     use parquet::file::statistics::Statistics;
-    let Some(idx) = names.iter().position(|n| *n == field) else {
+    // An empty name marks an unavailable field in the pruning map.
+    let Some(idx) = names.iter().position(|n| !n.is_empty() && *n == field) else {
         return RgTruth::Unknown;
     };
     if idx >= rg.columns().len() {
@@ -2742,12 +2743,16 @@ impl ParquetRows {
             .equality
             .iter()
             .flat_map(|eq| eq.columns.iter().map(String::as_str));
-        for name in projection.iter().copied().chain(eq_names) {
+        let mut projected_fields = 0;
+        for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
             match logical_field_index(name, &logical_names, parquet_schema, columns)? {
                 Some(index) => {
                     if !read_names.iter().any(|n| n == name) {
                         read_names.push(name.to_string());
                         read_field_indices.push(index);
+                        if ordinal < projection.len() {
+                            projected_fields += 1;
+                        }
                     }
                 }
                 None => {
@@ -2902,8 +2907,12 @@ impl ParquetRows {
             if flat {
                 let mut names = logical_names;
                 if binding.is_some() {
+                    // Missing and repeated projections add no physical
+                    // field. Everything beyond this prefix is read only
+                    // for equality deletes and cannot supply statistics.
+                    let projected = &read_field_indices[..projected_fields];
                     for (index, name) in names.iter_mut().enumerate() {
-                        if !read_field_indices.contains(&index) {
+                        if !projected.contains(&index) {
                             *name = "";
                         }
                     }
@@ -4688,7 +4697,7 @@ mod tests {
             "the rows whose dropped column equalled the key are deleted"
         );
         // the file written after the drop lacks the key: it reads NULL there,
-        // and the delete matches nothing
+        // and this non-NULL key matches nothing
         assert_eq!(
             survivors(
                 "after_drop.parquet",

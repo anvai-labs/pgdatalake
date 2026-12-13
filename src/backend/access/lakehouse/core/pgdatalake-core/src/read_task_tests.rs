@@ -199,7 +199,7 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
 /// its parent's snapshot was written under schema 1, whose files carry the
 /// column. `later.parquet` is written without the column, from before it
 /// existed, at the first sequence: the delete applies to it by sequence and
-/// matches nothing, its key reading NULL there.
+/// its non-NULL key does not match the missing value.
 fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
     let mut objects = fixture_objects(Some(7));
     let later = parquet(vec![
@@ -241,11 +241,12 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
             content_size_in_bytes: None,
         },
     };
-    let data_manifest = build_manifest_bytes_entries(&[
-        entry(FIRST, &objects[FIRST], DataContent::Data, 1, 3, None),
-        entry(LATER, &later, DataContent::Data, 1, 3, None),
-    ])
-    .unwrap();
+    let mut first = entry(FIRST, &objects[FIRST], DataContent::Data, 1, 3, None);
+    first.data_file.lower_bounds.insert(11, b"erase".to_vec());
+    first.data_file.upper_bounds.insert(11, b"keep".to_vec());
+    let data_manifest =
+        build_manifest_bytes_entries(&[first, entry(LATER, &later, DataContent::Data, 1, 3, None)])
+            .unwrap();
     let list = build_manifest_list_bytes(&[
         ManifestListEntry {
             manifest_path: format!("{ROOT}/data.avro"),
@@ -3208,8 +3209,8 @@ fn managed_cut_reads_its_manifests_through_the_scans_one_handle() {
 /// recorded the drop by setting the current schema back — so the dropped
 /// column's schema carries the HIGHER ID, and only the snapshot's lineage
 /// says its files carry the column. The read is admitted; the delete
-/// deletes by the column in the file that carries it and nothing in the
-/// file that lacks it, though by sequence it applies to both.
+/// applies by sequence to both files. Its non-NULL key matches only
+/// rows of the file that carries the field.
 #[test]
 fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
     let fixture = SignedFixture::new(dropped_key_objects(), ProviderResponse::Available);
@@ -3246,4 +3247,118 @@ fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
         1,
         "the delete file was read once"
     );
+}
+
+/// Historical fields can be read to evaluate deletes, but supply no
+/// evidence for independent predicates on the selected snapshot.
+#[test]
+fn dropped_key_predicates_keep_files_and_row_groups() {
+    let fixture = SignedFixture::new(dropped_key_objects(), ProviderResponse::Available);
+    let hidden = ScanPredicate::Eq {
+        field: "label".into(),
+        value: json!("zzz"),
+    };
+    let visible = ScanPredicate::Eq {
+        field: "score".into(),
+        value: json!(20),
+    };
+    let nested = ScanPredicate::And(vec![
+        visible,
+        ScanPredicate::PruningOnly(Box::new(hidden.clone())),
+    ]);
+    // Suppressed columns use an empty name internally. It must not
+    // become a way to match an unprojected field's statistics.
+    let unnamed = ScanPredicate::Eq {
+        field: String::new(),
+        value: json!(999),
+    };
+    for (base, join) in [
+        (Some(&unnamed), None),
+        (Some(&hidden), None),
+        (Some(&nested), None),
+        (None, Some(&nested)),
+    ] {
+        let read = fixture.plan(base).prepare().unwrap();
+        let tasks = &read.plan().tasks;
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].entry.data_file.upper_bounds[&11], b"keep");
+        let options = ReadTaskOptions {
+            join_predicate: join,
+            ..Default::default()
+        };
+        let mut rows = read.open_task(0, &["score"], options).unwrap();
+        assert_eq!(scores(&mut rows), [20, 20], "{base:?}, {join:?}");
+        let exported = serde_json::to_vec(&read.to_export()).unwrap();
+        let mut worker =
+            PreparedReadPlan::from_export(serde_json::from_slice(&exported).unwrap()).unwrap();
+        worker.set_s3_credentials(Some("test-key".into()), Some("test-secret".into()));
+        let mut worker_rows = worker.open_task(0, &["score"], options).unwrap();
+        assert_eq!(scores(&mut worker_rows), [20, 20]);
+    }
+}
+
+/// The higher schema ID alone cannot prove that a file in this pin
+/// carried the delete key if the parent that recorded it has expired.
+#[test]
+fn dropped_key_without_history_is_unsupported_before_delete_io() {
+    let mut objects = dropped_key_objects();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["snapshots"].as_array_mut().unwrap().remove(0);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    // Put a valid delete ahead of the unresolved ID. Loading delete
+    // payloads as each key resolves would already read this file.
+    let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
+    let mut first = entries[0].clone();
+    let data = parquet(vec![(
+        "score",
+        Some(7),
+        Arc::new(Int64Array::from(vec![20])),
+    )]);
+    first.data_file.equality_ids = Some(vec![7]);
+    first.data_file.file_path = format!("{ROOT}/score-delete.parquet");
+    first.data_file.file_size_in_bytes = data.len() as i64;
+    objects.insert("score-delete.parquet", data);
+    entries.insert(0, first);
+    let manifest = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[1].manifest_length = manifest.len() as i64;
+    list[1].added_files_count = Some(2);
+    list[1].added_rows_count = Some(2);
+    objects.insert("deletes.avro", manifest);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let result = ReadBinding::new(
+        UUID,
+        ROOT.into(),
+        "site".into(),
+        "us-east-1".into(),
+        &fixture.endpoint,
+        "fixture".into(),
+    )
+    .unwrap()
+    .scan(
+        &["ns"],
+        "events",
+        fixture.client(),
+        None,
+        Some(&SnapshotSelector::Id { value: PIN }),
+        None,
+    );
+    let err = result
+        .and_then(BoundSnapshotPlan::prepare)
+        .err()
+        .expect("unresolved dropped key admitted");
+    let requests = fixture.requests();
+    assert!(requests
+        .iter()
+        .any(|request| request.name == "deletes.avro"));
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.name.ends_with(".parquet")),
+        "a delete payload opened before key admission"
+    );
+    assert_eq!(err.0, PgDatalakeReadStatus::ReadUnsupported);
+    assert!(err.1.contains("11"), "{err:?}");
 }

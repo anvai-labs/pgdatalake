@@ -642,6 +642,14 @@ fn dropped_fields(
             }
         }
     }
+    // Resolve the entire delete inventory before the loader can open the
+    // first payload. A retained higher-ID schema outside this ancestry
+    // cannot establish the identity of a dropped key.
+    if let Some(id) = referenced.iter().find(|id| !keys.contains_key(id)) {
+        return Err(ReadError::unsupported(format!(
+            "equality_id {id} is absent from the pinned schema and applicable history"
+        )));
+    }
     for (id, field) in keys {
         if admitted
             .selected
