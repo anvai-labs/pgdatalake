@@ -356,6 +356,8 @@ pub(crate) enum Validation {
 pub struct StorageIo {
     /// Storage cache identity. Clones share an open handle's identity.
     pub(crate) scope_id: std::sync::Arc<str>,
+    /// Present for a remote handle: its last clone drops its cache entries.
+    pub(crate) scope_guard: Option<std::sync::Arc<crate::cache::ScopeGuard>>,
     store: std::sync::Arc<dyn ObjectStore>,
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
@@ -601,16 +603,26 @@ impl StorageIo {
             }
             _ => None,
         };
-        Ok(Self::from_store(store, &scope_id, authority))
+        // A remote handle's last clone drops the entries it filled under its
+        // scope (spec 15 §6.2); a local root's entries are shared and stay.
+        let scope_guard = match loc {
+            Location::Local { .. } => None,
+            _ => Some(std::sync::Arc::new(crate::cache::ScopeGuard::new(
+                scope_id.clone().into(),
+            ))),
+        };
+        Ok(Self::from_store(store, &scope_id, authority, scope_guard))
     }
 
     fn from_store(
         store: Box<dyn ObjectStore>,
         scope: &str,
         authority: Option<crate::reuse::store::Authority>,
+        scope_guard: Option<std::sync::Arc<crate::cache::ScopeGuard>>,
     ) -> Self {
         Self {
             scope_id: scope.into(),
+            scope_guard,
             store: std::sync::Arc::from(store),
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),
@@ -654,7 +666,18 @@ impl StorageIo {
     /// `scope`: for stores a test observes directly.
     #[cfg(test)]
     pub(crate) fn test_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
-        Self::from_store(store, scope, None)
+        Self::from_store(store, scope, None, None)
+    }
+
+    /// `test_handle` with what a remote handle carries: its last clone drops
+    /// the entries it filled under `scope`.
+    #[cfg(test)]
+    pub(crate) fn test_remote_handle(store: Box<dyn ObjectStore>, scope: &str) -> Self {
+        let mut handle = Self::test_handle(store, scope);
+        handle.scope_guard = Some(std::sync::Arc::new(crate::cache::ScopeGuard::new(
+            handle.scope_id.clone(),
+        )));
+        handle
     }
 
     /// Give a test handle the principal an unbound handle opened with
@@ -1190,6 +1213,7 @@ mod tests {
         let store = open_local_store(&root, true).expect("opted-in local store");
         let io = StorageIo {
             scope_id: std::sync::Arc::from("test-origin".to_string()),
+            scope_guard: None,
             store: store.into(),
             read_interrupt: None,
             group_read_policy: GroupReadPolicy::default(),

@@ -76,6 +76,9 @@ def main():
             assert b["fetched"] > a["fetched"], (a, b)
             assert c["fetched"] > b["fetched"], (b, c)
             assert c["misses"] > b["misses"], (b, c)
+            # Even the first scan must release every remote entry (spec 15 §6.2).
+            for after in (b, c):
+                assert (after["used"], after["entries"]) == (a["used"], a["entries"]), (a, after)
 
             counters = "SELECT hits, misses, fetched_bytes FROM lakehouse.cache_stats()"
             # COUNT uses a separate first-demand scan path. The GUC must

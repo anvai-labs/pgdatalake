@@ -15,7 +15,7 @@ The stock PG19 fixture exercises an owner-rights view and a security-invoker vie
 
 ## Remote byte-cache authorization
 
-Whole objects and ranges cached from a network store are reusable within one open storage handle, including its clones. A newly opened handle must fetch through the object store again, even when it uses the same credentials and object key. Cache keys contain a process-local handle identity and no raw credentials. This narrows reuse because bytes that remain immutable can still become inaccessible after a provider policy change. The bounded in-memory cache retains old entries until eviction. A fresh remote handle cannot reach those entries.
+Whole objects and ranges cached from a network store are reusable within one open storage handle, including its clones. A newly opened handle must fetch through the object store again, even when it uses the same credentials and object key. Cache keys contain a process-local handle identity and no raw credentials. This narrows reuse because bytes that remain immutable can still become inaccessible after a provider policy change. On last clone release each participating block cache evicts that remote handle's entries. A fresh handle cannot reach them. Local root entries retain their separate lifetime. [Cache ownership and counters](../15-staged-writes-and-caching.md#62-layer-1-immutable-bytes-block-cache-the-big-win-and-the-safe-one)
 
 The 2026-11-27 foundation audit restored handle scope in the shared storage layer. A loopback S3 provider test warms an object and a range, observes two hits from a clone, then returns HTTP 403 on both reads from a fresh handle using the same credentials. The test records four HTTP requests and seven fetched bytes. The bound server pilot below adds a SQL fixture that warms two roots in one backend and checks both a database-side refusal and a fresh storage authorization failure. [Cache provider test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs)
 
@@ -247,5 +247,11 @@ handshake or a latency saving. That needs a TLS endpoint and a client-side
 connection count and remains a provider receipt to take.
 
 ## Superseded
+
+- 2026-12-12. A closed remote handle previously left its entries in the
+  block cache until capacity eviction. A new handle cannot reuse that
+  identity, so those bytes displaced useful entries. Each participating
+  cache now releases the scope at the last clone's drop. Local root
+  entries keep their existing lifetime. See [spec 15 §6.2](../15-staged-writes-and-caching.md#62-layer-1-immutable-bytes-block-cache-the-big-win-and-the-safe-one).
 
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.

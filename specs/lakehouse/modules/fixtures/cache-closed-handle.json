@@ -1,0 +1,76 @@
+{
+  "record": "The cache-counters fixture's counters on two builds, the base without the closed-handle change and the branch with it (spec 15 section 6.2, Closed handles)",
+  "date_utc": "2026-12-13",
+  "protocol": {
+    "fixture": "src/test/lakehouse/fixtures/cache-counters-check.py: two identical statements in one backend of a scratch server, lakehouse.cache_stats() read before them, after the first and after the second; the fields are the function's hits, misses, fetched_bytes, used_bytes and entries",
+    "table": "the fixture writes a new two-thousand-row table for each run, so its bytes differ between runs while its miss counts do not",
+    "runs": "one run per build; the readings are the fixture's own statement_cache_receipts of that run, printed by a copy of the fixture that adds the print and changes nothing else. The branch's run is the fixture's assertion passing; the base's is its new assertion failing"
+  },
+  "evidence": {
+    "class": "Local runtime (RULES section 10): the fixture's own stack on the workstation; counters of one backend, not timings"
+  },
+  "builds": [
+    {
+      "role": "without the change",
+      "source_sha": "0ad62ece8f107dea25a1610ec667a40fe22aaa5d",
+      "package_sha256": "061fe128eabaf1e85c54d1fe05762a2d32e6145cb42241c97e3dedf2fd87fad9",
+      "extension_version": "1.43",
+      "buildtype": "release",
+      "fixture_assertion": "fails",
+      "readings": {
+        "before": {
+          "hits": 0,
+          "misses": 0,
+          "fetched_bytes": 0,
+          "used_bytes": 0,
+          "entries": 0
+        },
+        "after_first_statement": {
+          "hits": 0,
+          "misses": 7,
+          "fetched_bytes": 26707,
+          "used_bytes": 26707,
+          "entries": 7
+        },
+        "after_second_statement": {
+          "hits": 0,
+          "misses": 12,
+          "fetched_bytes": 41878,
+          "used_bytes": 41878,
+          "entries": 12
+        }
+      }
+    },
+    {
+      "role": "with the change",
+      "source_sha": "63d57aa95b81bc873e1110c92ca9359cc319e406",
+      "package_sha256": "12f6cb09a5d3f0f6c7df59417707cc85e508076ee402a9239deafb8f2e8dbe4a",
+      "extension_version": "1.43",
+      "buildtype": "debugoptimized",
+      "fixture_assertion": "passes",
+      "readings": {
+        "before": {
+          "hits": 0,
+          "misses": 0,
+          "fetched_bytes": 0,
+          "used_bytes": 0,
+          "entries": 0
+        },
+        "after_first_statement": {
+          "hits": 0,
+          "misses": 7,
+          "fetched_bytes": 26719,
+          "used_bytes": 0,
+          "entries": 0
+        },
+        "after_second_statement": {
+          "hits": 0,
+          "misses": 12,
+          "fetched_bytes": 41896,
+          "used_bytes": 0,
+          "entries": 0
+        }
+      }
+    }
+  ]
+}

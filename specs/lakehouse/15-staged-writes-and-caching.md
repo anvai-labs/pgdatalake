@@ -813,6 +813,31 @@ Measure live request counts, resident memory and exact result digests before
 enabling wider reuse. Treat cache files as table data and restrict their
 directory to the service identity.
 
+**Closed handles (2026-12-12).** A remote handle's entries are dropped when
+the last clone of the handle goes. Until then they stayed until capacity
+evicted them, although no later statement could read them: in the matrix
+record's baseline bound cells every statement at SF1 left 17.8 MB resident,
+none of it read again, and the resident set grew by that much with each of
+the cell's six attempts; at SF10 it stood just below the cap from the second
+statement on ([matrix record](modules/fixtures/q35-request-geometry-matrix.json),
+the baseline cells' `cache.used_bytes_after`). The hit, miss and fetched counters
+do not change when they are dropped: nothing is read. A local profile's
+entries, keyed by its configured root, are shared by every handle opened on
+it and stay. The cache-counters fixture checks that both statements return to the
+initial resident byte and entry counts. The [receipt](modules/fixtures/cache-closed-handle.json)
+compares a release baseline with a debugoptimized build of the change.
+It measures cache residency and counters only. The unit test records a
+miss, a hit and nonzero fetched bytes before removing the scope so a
+counter reset would fail the test.
+
+The same lifetime applies to independently constructed Rust block caches.
+A remote scope tracks only caches that accepted its entries, through weak
+references. Dropping a handle must neither create the global cache nor
+choose its capacity. A cache can disappear before the handle. A handle
+can outlive any number of transient caches without retaining their data.
+[Scoped cache tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs) ·
+[Initialization order](../../src/backend/access/lakehouse/core/pgdatalake-core/tests/cache_init.rs)
+
 ### 6.3 Layer 2: metadata cache
 
 Catalog metadata.json, manifest lists and manifests use the immutable
@@ -1086,6 +1111,11 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-12 (§6.2). Capacity eviction alone kept entries after a remote
+handle closed. A new handle must fetch under its own authority, so the old
+entries occupied space without serving another read. The last clone now
+releases those entries from each participating cache.
 
 The 2026-12-07 legacy publish protocol (§4.3.1, #150) supersedes two
 decisions in this document. §4.4's idempotency mechanism — a per-segment
