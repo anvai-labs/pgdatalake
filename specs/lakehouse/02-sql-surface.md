@@ -262,7 +262,10 @@ include actual rows, loops and planner estimates for serial joins and foreign
 scans. [Row and loop diagnostics](19-query-shape-taxonomy-and-cost-model.md#join-and-scan-row-estimate-diagnostics)
 A tenant Iceberg archive can persist the same typed features and a UTF-8
 JSON event. The server administrator can separately enable
-`lakehouse.join_key_pruning` on eligible published scans (default off).
+`lakehouse.join_key_pruning` (`PGC_SUSET`, default off) on eligible serial
+and parallel inner/semi hash joins over `int2`/`int4`/`int8`/`date` keys
+(scoped and unscoped published scans, up to eight AND-composed bounds per
+probe scan).
 `lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
 `join_path_setup_hook` to clear `PGS_NESTLOOP_PLAIN` on unmaterialized
 lakehouse inner inputs whenever `Hash Join` or `Materialize` is available, and

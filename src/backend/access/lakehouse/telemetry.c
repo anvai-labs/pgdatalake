@@ -552,7 +552,7 @@ count_foreign_scan_walker(PlanState *node, void *context)
 						if (!attr->attnotnull)
 							nullable++;
 					}
-					if (scan->probe_dependency)
+					if (scan->join_deps != NIL)
 						snprintf(bound, sizeof(bound),
 								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"empty_probe_retried\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
 								 scan->build_completed ? "true" : "false", scan->join_bound_active ? "true" : "false",

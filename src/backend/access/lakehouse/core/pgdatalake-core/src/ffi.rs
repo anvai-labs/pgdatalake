@@ -776,6 +776,79 @@ pub unsafe extern "C" fn pg_datalake_join_next_task_before(
     (start..end).find(|&i| s.join_keeps_task(i)).unwrap_or(end) as u64
 }
 
+/// Narrow this scan to the files and row groups whose `field` can equal a
+/// key of a completed join build (`lo <= field <= hi`), AND-composed with
+/// the ranges installed by earlier calls. When `is_date` is false, `field`
+/// must be an Iceberg `int` or `long`; when `is_date` is true, `field` must
+/// be an Iceberg `date` and `lo`/`hi` are Unix-epoch days fitting in `i32`.
+/// Only subsequent file opens see the range, as do
+/// `pg_datalake_join_next_task_before` and `pg_datalake_join_keeps_task`;
+/// `pg_datalake_join_clear` and `pg_datalake_scan_file_open_rewind` remove it.
+/// Returns false (leaving the session unchanged) when `field` does not match
+/// or `lo > hi`.
+///
+/// # Safety
+/// The session is exclusive and the name is a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_add_range(
+    session: *mut ScanSession,
+    field: *const c_char,
+    lo: i64,
+    hi: i64,
+    is_date: bool,
+) -> bool {
+    let Some(s) = (unsafe { session.as_mut() }) else {
+        return false;
+    };
+    let name = borrow_string(field);
+    match crate::scan::join_range_narrowed(
+        s.read.schema(),
+        s.join_hint.clone(),
+        &name,
+        lo,
+        hi,
+        is_date,
+    ) {
+        Some(hint) => {
+            s.join_hint = Some(hint);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove any runtime join ranges installed on `session` so subsequent opens
+/// and task checks read the full pinned inventory.
+///
+/// # Safety
+/// The session is exclusive or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_clear(session: *mut ScanSession) {
+    if let Some(s) = unsafe { session.as_mut() } {
+        s.join_hint = None;
+    }
+}
+
+/// Whether data task `index` can hold a row that matches under the installed
+/// join ranges: true when none is installed or the file's bounds intersect
+/// every range. A file the ranges exclude holds no match and is skipped whole.
+///
+/// # Safety
+/// The caller owns a live session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_keeps_task(
+    session: *const ScanSession,
+    index: u64,
+) -> bool {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return true;
+    };
+    match usize::try_from(index) {
+        Ok(i) if i < s.read.plan().tasks.len() => s.join_keeps_task(i),
+        _ => true,
+    }
+}
+
 /// Configure file-open concurrency for a serial tile cursor before its first pull.
 ///
 /// # Safety

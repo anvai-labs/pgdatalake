@@ -504,6 +504,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		return slot;
 	}
 
+	lakehouse_join_bound_pull(state);
 	state->probe_started = true;
 	tupdesc = node->ss.ss_currentRelation->rd_att;
 
@@ -517,14 +518,29 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 
 			if (state->shared != NULL)
 			{
-				/* parallel: atomically claim the next task (slice 17) */
-				uint64		claimed =
-					pg_atomic_fetch_add_u64(&state->shared->next_task,
-											1);
+				/*
+				 * parallel: atomically claim the next unpruned task (slice
+				 * 17)
+				 */
+				for (;;)
+				{
+					uint64		claimed =
+						pg_atomic_fetch_add_u64(&state->shared->next_task,
+												1);
 
-				if (claimed >= state->task_count)
-					return ExecClearTuple(slot);
-				state->current_task = claimed;
+					if (claimed >= state->task_count)
+						return ExecClearTuple(slot);
+					if (state->join_bound_active &&
+						!pg_datalake_join_keeps_task(state->session, claimed))
+					{
+						pg_atomic_fetch_add_u64(&state->shared->join_files_skipped,
+												1);
+						CHECK_FOR_INTERRUPTS();
+						continue;
+					}
+					state->current_task = claimed;
+					break;
+				}
 			}
 			else
 			{
@@ -553,6 +569,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 						state->empty_probe_retried = true;
 						state->preserve_first_slot = false;
 						state->join_bound_active = false;
+						state->join_retired = true;
 						pg_datalake_scan_file_open_rewind(state->session);
 						state->current_task = 0;
 						CHECK_FOR_INTERRUPTS();
@@ -712,7 +729,7 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 		ExplainPropertyUInteger("Iceberg rescan calls", NULL, state->rescan_calls, es);
 		ExplainPropertyUInteger("Iceberg row groups examined", NULL, state->groups_considered, es);
 		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
-		if (state->probe_dependency)
+		if (state->join_deps != NIL)
 		{
 			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);
 			ExplainPropertyBool("Iceberg completed join bound", state->join_bound_active, es);
@@ -923,6 +940,7 @@ lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
 		return;
 
 	state->shared = shared;
+	lakehouse_join_bound_dsm_init(state, shared);
 
 	if (state->plan_json != NULL)
 	{
@@ -951,6 +969,7 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 	if (state == NULL)
 		state = lakehouse_create_foreign_scan_state(node);
 	state->shared = shared;
+	lakehouse_join_bound_dsm_worker(state, shared);
 
 	/*
 	 * Import the leader's plan: zero catalog requests, the same task
@@ -1001,7 +1020,10 @@ lakehouse_ShutdownForeignScan(ForeignScanState *node)
 	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
 
 	if (state != NULL)
+	{
+		lakehouse_join_bound_dsm_shutdown(state);
 		state->shared = NULL;
+	}
 	lakehouse_origin_stats_flush();
 }
 
