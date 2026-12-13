@@ -94,3 +94,17 @@ objects. It checks install and upgrade, role changes on a prepared query,
 individual mappings, pin restrictions, bound UUID checks, exact threshold
 arithmetic, current and historical snapshots, and the observed request log.
 Its results establish local runtime behavior against a fixture.
+
+## Legacy heads and restored files · 2026-12-13
+
+For an unpinned table without snapshots, the legacy head value -1 has the
+same empty result as a missing current ID. Explicit pins still require a
+unique match. Never infer an empty table from an unresolved head with
+history.
+
+The unbound planner still honors historical cross-manifest tombstones.
+A later file sequence proves a re-add of the same path. Compare it with
+the greatest deleting manifest sequence independent of manifest order.
+An ADDED entry can inherit its file sequence from its manifest. A data
+sequence alone cannot establish a re-add. If order is unknown, retain the
+legacy exclusion. Bound inventory follows the union of live entries.

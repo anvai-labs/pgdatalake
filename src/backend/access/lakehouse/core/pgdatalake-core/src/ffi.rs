@@ -7893,17 +7893,20 @@ unsafe fn inventory_plan(
         let selector = (input.snapshot_id != 0).then_some(SnapshotSelector::Id {
             value: input.snapshot_id,
         });
-        if let Some(id) = selector
+        // A history with no resolved head cannot justify reporting zero
+        // physical files. An explicit pin is independent of the default.
+        let selected = selector
             .as_ref()
-            .map(|_| input.snapshot_id)
-            .or(md.current_snapshot_id)
-        {
-            if md.snapshots.iter().filter(|s| s.snapshot_id == id).count() != 1 {
-                return Err(ReadError(
-                    PgDatalakeReadStatus::ReadPinUnavailable,
-                    "inventory pin is absent or ambiguous".into(),
-                ));
-            }
+            .map_or_else(|| md.scan_head(), |_| Some(input.snapshot_id));
+        let valid = match selected {
+            Some(id) => id > 0 && md.snapshots.iter().filter(|s| s.snapshot_id == id).count() == 1,
+            None => md.snapshots.is_empty() && !md.refs.contains_key("main"),
+        };
+        if !valid {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadPinUnavailable,
+                "inventory pin is absent or ambiguous".into(),
+            ));
         }
         let plan = read.plan(selector.as_ref(), None)?;
         let root = crate::read_binding::ScopedReadRoot::parse_s3(

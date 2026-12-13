@@ -266,3 +266,14 @@ A successful rollback that removes all buffered or streamed rows releases
 the native writer. The next row resolves the surviving relation options.
 B16 checks an aborted codec and group-size change in both modes. Retain
 the session if a parent still owns rows or discard failed.
+
+### Savepoint ownership · 2026-12-13
+
+The subtransaction that first enrolls a relation owns its cached write
+entry. On abort discard entries created anywhere in that subtree, including
+released children. The next statement resolves the destination, mapping,
+descriptor, mode and policy together. Keep parent entries and apply normal
+row and file rollback to them. Managed staged and COW entries follow the
+same ownership rule. B16 changes the destination and writer options before
+an inner savepoint, releases the inner savepoint, then rolls back the outer
+one. Only the restored destination may receive a commit.

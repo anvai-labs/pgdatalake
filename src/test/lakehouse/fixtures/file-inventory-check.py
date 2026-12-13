@@ -25,18 +25,20 @@ def objects_for(root, version):
     schema = {"type": "struct", "schema-id": 0,
               "fields": [{"id": 1, "name": "id", "type": "long", "required": False}]}
     metadata = {"format-version": version, "table-uuid": UUID, "location": ROOT,
-                "schemas": [schema], "current-schema-id": 0, "last-sequence-number": 6,
+                "schemas": [schema], "current-schema-id": 0, "last-sequence-number": 8,
                 "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
                 "properties": {"write.target-file-size-bytes": str(TARGET),
                                "write.parquet.compression-codec": "gzip"},
                 "current-snapshot-id": 3, "snapshots": []}
     for pin, sizes in [(1, []), (2, [1]), (3, [QUARTER - 1, 2, QUARTER, HUGE, HUGE, 3]),
-                       (4, [1]), (5, [1]), (6, [1])]:
+                       (4, [1]), (5, [1]), (6, [1]), (7, [123]), (8, [123])]:
         manifests = []
         for content in ([0, 1] if pin in (3, 5, 6) else [0] if sizes else []):
             entries = []
             for i, size in enumerate([17] if content else sizes):
                 path = f"{ROOT}/data/{pin}-{content}-{i}.parquet"
+                if pin in (7, 8):
+                    path = f"{ROOT}/data/readded.parquet"
                 if pin == 4 or (pin == 5 and content):
                     path += "?signature=private"
                 entries.append({"status": 1, "snapshot_id": pin, "sequence_number": pin,
@@ -49,6 +51,9 @@ def objects_for(root, version):
             if deleted:
                 entries.append({**entries[0], "status": 2, "data_file": {
                     **entries[0]["data_file"], "file_path": f"{ROOT}/data/gone.parquet"}})
+            if pin == 7:
+                deleted = 1
+                entries[0].update(status=2, sequence_number=1, file_sequence_number=1)
             name = f"manifest-{pin}-{content}.avro"
             manifest_schema = MANIFEST_SCHEMA
             if pin == 6 and content:
@@ -69,6 +74,10 @@ def objects_for(root, version):
                               "added_rows_count": sum(e["data_file"]["record_count"]
                                                       for e in entries if e["status"] == 1),
                               "existing_rows_count": 0, "deleted_rows_count": deleted * 10})
+        if pin == 7:
+            removed = manifests[0]
+        if pin == 8:
+            manifests.append(removed)  # List order is independent of commit order.
         name = f"snap-{pin}.avro"
         write_avro(root / name, MANIFEST_LIST_SCHEMA, {"format-version": "2"}, manifests)
         metadata["snapshots"].append({"snapshot-id": pin, "sequence-number": pin,
@@ -79,6 +88,16 @@ def objects_for(root, version):
     objects["/v1/config"] = b'{"defaults": {}, "overrides": {}}'
     objects["/v1/namespaces/demo/tables/t"] = json.dumps({
         "metadata-location": f"{ROOT}/metadata.json", "metadata": metadata}).encode()
+    empty = dict(metadata, snapshots=[])
+    empty.update({"current-snapshot-id": -1, "last-sequence-number": 0})
+    objects["/v1/namespaces/demo/tables/empty"] = json.dumps({
+        "metadata-location": f"{ROOT}/empty.json", "metadata": empty}).encode()
+    objects["/warehouse/inventory/empty.json"] = json.dumps(empty).encode()
+    unresolved = dict(metadata)
+    del unresolved["current-snapshot-id"]
+    objects["/v1/namespaces/demo/tables/unresolved"] = json.dumps({
+        "metadata-location": f"{ROOT}/unresolved.json", "metadata": unresolved}).encode()
+    objects["/warehouse/inventory/unresolved.json"] = json.dumps(unresolved).encode()
     return objects
 
 
@@ -146,6 +165,19 @@ def check(url, requests):
     query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',99)", "22023")
     for pin in (4, 5, 6):
         query(owner + f"SELECT * FROM lakehouse.data_files('inv_fact',{pin})", "42501")
+    restored = f"8|{ROOT}/data/readded.parquet|10|123"
+    assert query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',8)") == restored
+    assert query(owner + "SELECT file_count FROM lakehouse.table_health('inv_fact',8)") == "1"
+    query("""CREATE FOREIGN TABLE inv_empty(id bigint) SERVER inv OPTIONS (table 'demo.empty');
+             ALTER FOREIGN TABLE inv_empty OWNER TO inv_owner;""")
+    assert query(owner + files.replace("inv_fact", "inv_empty")) == ""
+    assert query(owner + health.replace("inv_fact", "inv_empty")) == f"|{TARGET}|0|0|0|"
+    query(owner + "SELECT * FROM lakehouse.data_files('inv_empty',8)", "22023")
+    query("""CREATE FOREIGN TABLE inv_unknown(id bigint) SERVER inv OPTIONS (table 'demo.unresolved');
+             ALTER FOREIGN TABLE inv_unknown OWNER TO inv_owner;""")
+    for stmt in (files, health):
+        query(owner + stmt.replace("inv_fact", "inv_unknown"), "22023")
+    assert query(owner + "SELECT * FROM lakehouse.data_files('inv_unknown',8)") == restored
     query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD target_file_size '64MB');")
     assert query(owner + health).split("|")[1::3] == [str(2 * TARGET), "4"]
     query("ALTER FOREIGN TABLE inv_fact OPTIONS (ADD snapshot_id '2');")
@@ -166,6 +198,9 @@ def check(url, requests):
     """)
     assert query(owner + files.replace("inv_fact", "inv_pin")) == f"2|{ROOT}/data/2-0-0.parquet|10|1"
     query(owner + "SELECT * FROM lakehouse.data_files('inv_pin',3)", "22023")
+    query("ALTER FOREIGN TABLE inv_pin OPTIONS (SET snapshot_id '8')")
+    assert query(owner + files.replace("inv_fact", "inv_pin")) == restored
+    assert query(owner + "SELECT file_count FROM lakehouse.table_health('inv_pin')") == "1"
     query("ALTER FOREIGN TABLE inv_pin OPTIONS (SET snapshot_id '6')")
     for fn in ("data_files", "table_health"):
         query(owner + f"SELECT * FROM lakehouse.{fn}('inv_pin')", "42501")

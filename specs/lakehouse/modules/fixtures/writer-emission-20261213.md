@@ -148,3 +148,32 @@ v3 now check the reference before reader selection. The inventory
 fixture exercised both SQL functions with an exact binding. Each
 version issued 80 metadata requests on the fork and 69 on stock,
 with no data reads. These are fixture counts, not workload estimates.
+
+## Rolled-back destinations and restored paths · 2026-12-13 UTC
+
+Extending B16 to change the remote table and release a nested savepoint
+exposed a commit to the aborted destination even after the policy reset.
+After the entry ownership change, all four fork cases and both stock
+cases posted only to the restored destination. PyArrow verified the
+two surviving rows and one Zstd group.
+
+At pin 8, a manifest deleting a path at sequence 7 appeared after its
+newer addition in list order. The original unbound listing returned no
+rows. Both bindings now return the one 123-byte file and health reports
+one file. Empty unpinned metadata with head -1 used to raise 22023.
+The listing is now empty, health has a null snapshot and the explicit
+missing pin still raises 22023. For each of v2 and v3 the enlarged
+fixture issued 111 metadata requests on the fork and 100 on stock.
+The legacy later-deletion Rust control still passes.
+
+### Default head resolution · 2026-12-13 UTC
+
+The empty-table control originally missed a catalog response with eight
+snapshots and no current ID. An unpinned listing silently returned no
+files. With the inventory guard, both unpinned functions raise 22023
+and an explicit request for snapshot 8 returns its 123-byte file. This
+is a conservative inventory rule. The [Iceberg metadata specification](https://iceberg.apache.org/spec/#table-metadata-fields)
+makes the current ID optional. This module does not choose a branch or
+guess the latest snapshot by timestamp. The extended fork fixture passed
+with 123 metadata-only requests per format version.
+The corresponding stock runs passed with 112 requests per version.

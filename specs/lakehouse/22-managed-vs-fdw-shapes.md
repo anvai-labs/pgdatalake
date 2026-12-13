@@ -8,6 +8,67 @@ historical pins confer no maintenance privileges. Certified publication
 keeps its separate proof and file contract. See [08](08-maintenance.md).
 
 
+## Four write paths · 2026-12-13
+
+First choose who manages the table. For a writable foreign table, the two
+paths below are phases of one direct append. For a managed table, choose
+the commit contract with the table's `write_mode`.
+
+```text
+                          PostgreSQL INSERT / COPY
+                                       |
+                   +-------------------+------------------+
+                   |                                      |
+            Foreign table                           Managed table
+            writable 'true'                         USING lakehouse
+                   |                                      |
+             direct append                       +--------+--------+
+                   |                              |                 |
+      [1] buffer tuples in PG               [3] cow           [4] staged
+            |            |                  rows plus         collect rows
+            |    threshold crossed          changed rows           |
+            |            |                       |             PG COMMIT
+            |     [2] stream groups              |            WAL ledger
+            |       during INSERT                |                 |
+            |            |                       |           publisher later
+            +------+-----+                       |                 |
+                   |                             |                 |
+             PG PRE_COMMIT                 PG PRE_COMMIT           |
+             finish append                 append or replace       |
+                   |                             |                 |
+                   +-----------------------------+-----------------+
+                                                 |
+                                   commit new Iceberg snapshot
+                                                 |
+                                 visible to fresh catalog readers
+```
+
+An object upload alone makes no rows visible through Iceberg. The arrows
+show the successful append case for ordinary, unbound tables. Certified
+publication has its own proof contract. Each direct commit is per table.
+A later PostgreSQL failure cannot undo an accepted catalog commit.
+
+| Path | Where work waits | When to choose it |
+|---|---|---|
+| [1 Buffered FDW](modules/05b-fdw-direct-writes.md) | Tuples in backend memory until pre-commit or the switch to streaming | Small appends to an externally managed table |
+| [2 Streamed FDW](modules/05c-fdw-bounded-staging.md) | Active row group, private spool and possibly uploaded files with no snapshot reference | A large external COPY with limited memory for tuple staging |
+| 3 Managed copy-on-write | Local transaction rows and changed row positions. Inserts append. Updates and deletes replace affected source files, leaving unrelated files alone. | Managed data with supported row changes and synchronous catalog publication |
+| [4 Managed staged](15-staged-writes-and-caching.md) | Committed local segments until a worker or explicit publish combines them | Frequent small appends when local SQL needs the rows before other engines do |
+
+The FDW staging threshold defaults to 256 MiB per table and transaction.
+Zero starts streaming immediately. The threshold is separate from
+[05d's](modules/05d-parquet-emission.md) soft target for encoded file size.
+A savepoint can introduce a file boundary for streamed rows. A rollback
+can leave unreferenced objects, even though the aborted rows stay out of
+the snapshot. Parent work survives a child rollback.
+
+For example, start with a published base of 100 rows and append two.
+A new managed staged reader after local commit can see 100 + 2 while a
+new Iceberg reader still sees 100. After successful publication both see
+102. The ledger transition prevents double counting. A reader pinned to
+the original snapshot continues to see 100 throughout. For the three
+direct paths the catalog transition occurs during pre-commit.
+
 ## Purpose
 
 `pgdatalake` exposes two PostgreSQL SQL faces over one format-generic Rust/Iceberg core (`src/backend/access/lakehouse/core`):

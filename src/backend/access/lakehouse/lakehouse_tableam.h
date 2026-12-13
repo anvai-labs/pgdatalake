@@ -77,6 +77,7 @@ typedef struct LakehouseWriteEntry
 	 * code must not touch it.
 	 */
 	Oid			relid;
+	SubTransactionId created_subid; /* owns cached destination and layout */
 
 	/*
 	 * The relation's name as it was in the statement that created this entry,

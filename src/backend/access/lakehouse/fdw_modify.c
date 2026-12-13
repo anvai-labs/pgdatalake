@@ -117,6 +117,7 @@ lakehouse_stage_guc_init(void)
 typedef struct LakehouseFdwWriteEntry
 {
 	Oid			relid;
+	SubTransactionId created_subid; /* owns cached destination and layout */
 	MemoryContext mcxt;			/* under TopTransactionContext: outlives every
 								 * subtransaction of the transaction */
 	char	   *relname;		/* copied: the relation may be dropped before
@@ -428,6 +429,22 @@ lakehouse_fdw_write_subxact_callback(SubXactEvent event, SubTransactionId mySubi
 	{
 		int			w = 0;
 		int			i;
+
+		/*
+		 * The entire entry belongs to the aborted subtree. Its destination,
+		 * descriptor and options can all have been rolled back. Remove only
+		 * the current hash element, which hash_seq_search permits.
+		 */
+		if (entry->created_subid >= mySubid)
+		{
+			Oid			relid = entry->relid;
+
+			if (entry->ws != NULL)
+				pg_datalake_write_free(entry->ws);
+			MemoryContextDelete(entry->mcxt);
+			hash_search(fdw_write_entries, &relid, HASH_REMOVE, NULL);
+			continue;
+		}
 
 		if (entry->streamed)
 		{
@@ -802,6 +819,7 @@ lakehouse_fdw_write_entry(Relation rel, Oid checked_role)
 	if (found)
 		return entry;
 
+	entry->created_subid = GetCurrentSubTransactionId();
 	entry->mcxt = AllocSetContextCreate(TopTransactionContext,
 										"lakehouse FDW write",
 										(Size) ALLOCSET_DEFAULT_MINSIZE,

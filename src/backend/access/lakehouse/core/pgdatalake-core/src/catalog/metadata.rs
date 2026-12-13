@@ -408,6 +408,13 @@ impl TableMetadata {
         self.schemas.iter().find(|s| s.schema_id == id)
     }
 
+    /// Older writers can encode an empty head as -1. Do not hide a
+    /// missing head on a table that still has history, or change pin lookup.
+    pub(crate) fn scan_head(&self) -> Option<i64> {
+        self.current_snapshot_id
+            .filter(|&id| id != -1 || !self.snapshots.is_empty())
+    }
+
     /// The current snapshot, if the table has one (empty tables have none).
     #[must_use]
     pub fn current_snapshot(&self) -> Option<&Snapshot> {

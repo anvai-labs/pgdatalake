@@ -1893,6 +1893,7 @@ get_write_entry(Relation rel)
 		 * aliasing warning on the struct.
 		 */
 		entry->ws = NULL;
+		entry->created_subid = GetCurrentSubTransactionId();
 		entry->mcxt = AllocSetContextCreate(TopTransactionContext,
 											"lakehouse managed write",
 
@@ -6942,6 +6943,22 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 	{
 		int			w = 0;
 		int			i;
+
+		/*
+		 * The entire entry belongs to the aborted subtree. Its destination,
+		 * descriptor and options can all have been rolled back. Remove only
+		 * the current hash element, which hash_seq_search permits.
+		 */
+		if (entry->created_subid >= mySubid)
+		{
+			Oid			relid = entry->relid;
+
+			if (entry->ws != NULL)
+				pg_datalake_write_free(entry->ws);
+			MemoryContextDelete(entry->mcxt);
+			hash_search(write_entries, &relid, HASH_REMOVE, NULL);
+			continue;
+		}
 
 		/*
 		 * A TRUNCATE staged inside the aborted subtransaction is undone with

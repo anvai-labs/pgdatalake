@@ -665,7 +665,7 @@ pub(crate) fn plan_observed(
         Some(sel) => md.resolve_snapshot(sel).ok_or_else(|| {
             StorageError::NotFound(format!("time-travel selector {sel:?} matches no snapshot"))
         })?,
-        None => match md.current_snapshot_id {
+        None => match md.scan_head() {
             Some(id) => md.snapshot(id).ok_or_else(|| {
                 StorageError::NotFound(format!("snapshot {id} not in table metadata"))
             })?,
@@ -675,7 +675,7 @@ pub(crate) fn plan_observed(
                     table_uuid: md.table_uuid,
                     schema_id: md.current_schema_id,
                     default_spec_id: md.default_partition_spec_id.unwrap_or(0),
-                    snapshot_id: md.current_snapshot_id.unwrap_or_default(),
+                    snapshot_id: 0,
                     tasks: Vec::new(),
                     delete_tasks: Vec::new(),
                     total_rows: 0,
@@ -778,7 +778,10 @@ pub(crate) fn plan_snapshot(
     // The scoped Iceberg scan takes the union of live manifest entries.
     // Older Anvai overwrites read through the legacy path relied on a
     // separate tombstone manifest to mask files in a carried manifest.
-    let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashSet::new);
+    // Compare the deleting manifest's sequence with the *file* sequence,
+    // never the data sequence, which a replacement can inherit. Without
+    // ordering evidence keep the legacy exclusion for old COW snapshots.
+    let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashMap::new);
     let mut live = Vec::new();
     for mle in &list_entries {
         // 13-review #4: a manifest-list entry naming a partition spec the
@@ -806,7 +809,9 @@ pub(crate) fn plan_snapshot(
         for e in entries {
             if e.status == ManifestEntryStatus::Deleted {
                 if let Some(paths) = &mut legacy_tombstones {
-                    paths.insert(e.data_file.file_path.clone());
+                    let removed = mle.sequence_number.unwrap_or(i64::MAX);
+                    let last = paths.entry(e.data_file.file_path).or_insert(removed);
+                    *last = (*last).max(removed);
                 }
                 continue;
             }
@@ -818,11 +823,18 @@ pub(crate) fn plan_snapshot(
 
     // Pass 2 prunes and routes surviving live entries.
     for (mle, spec, can_prune_by_partition, e) in live {
-        if legacy_tombstones
+        if let Some(removed) = legacy_tombstones
             .as_ref()
-            .is_some_and(|paths| paths.contains(&e.data_file.file_path))
+            .and_then(|paths| paths.get(&e.data_file.file_path))
         {
-            continue;
+            let added = e.file_sequence_number.or_else(|| {
+                (e.status == ManifestEntryStatus::Added)
+                    .then_some(mle.sequence_number)
+                    .flatten()
+            });
+            if added.is_none_or(|seq| seq <= *removed) {
+                continue;
+            }
         }
         // A scoped v2 tuple can omit values that cannot drive pruning. The
         // manifest spec still determines if the file is partitioned.

@@ -1072,21 +1072,38 @@ def encoded_rows(c, stock):
     c.report(case="b15-latin1", sizes=sizes)
 
 
-def b16_policy_rollback(c):
-    # The first row opened the session using options that no longer exist.
-    for limit in (0, 262144):
+def b16_policy_rollback(c, stock):
+    # A released child belongs to the aborted subtree. Neither its destination
+    # nor its encoding policy may survive to the next INSERT.
+    cases = [("ev_b", 0), ("ev_b", 262144)]
+    if not stock:
+        for mode in ("cow", "staged"):
+            name = f"rollback_{mode}"
+            c.sql(f"CREATE TABLE {name}(score bigint,label text) USING lakehouse "
+                  f"WITH(write_mode='{mode}'); "
+                  f"SELECT lakehouse.attach_table('{name}', '{c.db}.eventsb', 'fdwcat')")
+            cases.append((name, 0))
+    for name, limit in cases:
         c.resets()
+        ddl = (f"""ALTER FOREIGN TABLE ev_b OPTIONS (SET "table" '{c.db}.events',
+                   ADD parquet_compression 'uncompressed', ADD parquet_row_group_rows '1')"""
+               if name == "ev_b" else
+               f"ALTER TABLE {name} SET (table='{c.db}.events', "
+               "parquet_compression=uncompressed, parquet_row_group_rows=1)")
         c.sql(f"SET lakehouse.direct_stage_max_size = {limit}; BEGIN; SAVEPOINT s; "
-              "ALTER FOREIGN TABLE ev_b OPTIONS (ADD parquet_compression 'uncompressed', "
-              "ADD parquet_row_group_rows '1'); INSERT INTO ev_b VALUES (15,'one'); "
-              "ROLLBACK TO s; RELEASE s; INSERT INTO ev_b VALUES (16,'two'),(17,'three'); "
-              "COMMIT; RESET lakehouse.direct_stage_max_size")
+              f"{ddl}; SAVEPOINT child; INSERT INTO {name} VALUES (15,'one'); "
+              f"RELEASE child; ROLLBACK TO s; RELEASE s; INSERT INTO {name} "
+              "VALUES (16,'two'),(17,'three'); COMMIT; RESET lakehouse.direct_stage_max_size")
+        if name == "rollback_staged":
+            assert c.sql(f"SELECT lakehouse.publish_staged('{name}')") == "1"
+        assert not c.snapshot_posts("events"), (name, limit, "aborted destination")
+        assert len(c.snapshot_posts("eventsb")) == 1, (name, limit)
         [(path, rows)] = data_files(c.origin, c.locations["eventsb"])
         assert rows == [(16, "two"), (17, "three")], rows
         footer = pq.read_metadata(io.BytesIO(c.origin["objects"][path]))
         actual = footer.num_row_groups, footer.row_group(0).column(0).compression
-        assert actual == (1, "ZSTD"), (limit, actual)
-    c.report(case="b16-policy-rollback")
+        assert actual == (1, "ZSTD"), (name, limit, actual)
+    c.report(case="b16-policy-rollback", paths=cases)
 
 
 def exercise(db, directory, stock, latin=False):
@@ -1169,7 +1186,7 @@ def exercise(db, directory, stock, latin=False):
         b11_switch_first_push(c)
         b12_parent_upload(c)
         b13_commit_cancellation(c, stock)
-        b16_policy_rollback(c)
+        b16_policy_rollback(c, stock)
     print("fdw-direct-write: all cases green", flush=True)
 
 
