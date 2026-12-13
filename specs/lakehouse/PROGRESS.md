@@ -164,6 +164,10 @@ and retention receipt. Fit the selector once the labeled sweep is complete.
 [Host gates](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) ·
 [Selector gates](19-query-shape-taxonomy-and-cost-model.md#4c-slice-interdependencies-binding-order)
 
+2026-12-13 UTC · [Q35 layout controls](modules/fixtures/q35-layout-controls-20261213.md)
+passed the local synthetic publication and offline checks. Two-host
+SF10 qualification remains open.
+
 ## Published reader and current dependency order
 
 The [source recovery release](retro/v0.1.0-reader.1.md) is tagged on `lakehouse-dev`

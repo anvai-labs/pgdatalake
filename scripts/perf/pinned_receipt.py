@@ -509,6 +509,16 @@ def collect_paired_samples(cur, query, expected, samples, warmup, record, pair):
     record["status"] = "PASS"
 
 
+def check_q35_pullup(root, mode):
+    subplans = [node for node in plan_nodes(root) if node.get("Parent Relationship") == "SubPlan"]
+    grouped = [node for node in plan_nodes(root, row_inputs_only=True) if node.get("Group Key")
+               and node.get("Partial Mode") != "Partial" and q35_inner_average(node)]
+    if mode == "on" and (len(grouped) != 1 or subplans):
+        raise ValueError("q35 pullup on: expected the grouped aggregate over both inputs without a SubPlan")
+    if mode == "off" and (grouped or len(subplans) != 1 or not q35_inner_average(subplans[0])):
+        raise ValueError("q35 pullup off: expected the correlated SubPlan over both inputs")
+
+
 class PullupPair(PairedSet):
     """The two q35 plans on `lakehouse.agg_pullup`: the correlated SubPlan
     with it off, the grouped aggregate over both inputs with it on."""
@@ -529,13 +539,7 @@ class PullupPair(PairedSet):
     def record_plan(self, cur, mode, arm, query, analyze=False):
         arm["analyzed_plan" if analyze else "plan"] = plan = explain_plan(cur, query, analyze)
         root = plan[0]["Plan"]
-        subplans = [node for node in plan_nodes(root) if node.get("Parent Relationship") == "SubPlan"]
-        grouped = [node for node in plan_nodes(root, row_inputs_only=True) if node.get("Group Key")
-                   and node.get("Partial Mode") != "Partial" and q35_inner_average(node)]
-        if mode == "on" and (len(grouped) != 1 or subplans):
-            raise ValueError("q35 pullup on: expected the grouped aggregate over both inputs without a SubPlan")
-        if mode == "off" and (grouped or len(subplans) != 1 or not q35_inner_average(subplans[0])):
-            raise ValueError("q35 pullup off: expected the correlated SubPlan over both inputs")
+        check_q35_pullup(root, mode)
 
     def begin(self, cur):
         super().begin(cur)
