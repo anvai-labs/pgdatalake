@@ -1,35 +1,8 @@
-# Lakehouse CI (specs/lakehouse/10-testing.md §1, CI-fast tier).
-# Runs on EVERY branch's pushes that touch lakehouse code (path-filtered, so
-# docs-only pushes skip) — feature branches get the real gate, not just
-# lakehouse-dev/main. Upstream CI (pg-ci.yml) is untouched; this workflow is
-# additive and is the ONLY validity signal for fork code (upstream's
-# "CI for PostgreSQL" no-op runs must never be cited as green).
-#
-# M0 gate (specs/lakehouse/12-roadmap.md): build with -Ddatalake=enabled,
-# upstream regress suite green, lakehouse regress green, cargo test green,
-# docker fixtures up.
-#
-# SMART PATH FILTERING (2026-11-21): a `changes` job classifies the diff and
-# gates the heavy jobs. The docs sentinel covers spec hygiene. Rust changes
-# also build the native binaries that link the Rust library. Workflow changes
-# exercise both code jobs and workflow_dispatch forces everything.
-
+# PR compatibility gate. Push smoke runs in docs-sentinel.yml.
+# Manual dispatch forces both suites. See specs/lakehouse/10-testing.md §1a.
 name: datalake-ci
 
 on:
-  push:
-    branches: ['**']
-    paths:
-      - 'src/backend/access/lakehouse/**'
-      - 'scripts/perf/**'
-      - 'src/test/lakehouse/**'
-      - 'src/test/regress/lakehouse/**'
-      - 'scripts/*shared_sources.py'
-      - 'meson.build'
-      - 'meson_options.txt'
-      - 'src/backend/access/meson.build'
-      - 'Makefile'
-      - '.github/workflows/datalake-ci.yml'
   pull_request:
     branches: [lakehouse-dev, main]
   workflow_dispatch:
@@ -53,6 +26,15 @@ jobs:
       workflow: ${{ steps.filter.outputs.workflow }}
     steps:
       - uses: actions/checkout@v4
+      - name: Exercise PostgreSQL sync history and check the baseline format
+        run: |
+          prove -v scripts/test_postgres_sync.sh
+          test "$(wc -c < .github/postgres-base)" -eq 41
+          grep -Ex '[0-9a-f]{40}' .github/postgres-base
+          if git ls-files -- '*.rej' | grep .; then
+            echo "Tracked patch rejects must be resolved before landing"
+            exit 1
+          fi
       - name: Check shared source list and guard regression cases
         run: |
           python3 scripts/check_shared_sources.py --check-list
@@ -79,6 +61,9 @@ jobs:
             # step (e.g. an invalid flag) fails its own PR, not the next one
             workflow:
               - '.github/workflows/datalake-ci.yml'
+              - '.github/workflows/postgres-drift.yml'
+              - '.github/postgres-base'
+              - 'scripts/*_postgres_sync.sh'
 
   rust-checks:
     needs: changes
