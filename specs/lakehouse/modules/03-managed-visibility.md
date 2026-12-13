@@ -1027,20 +1027,33 @@ field's presence and type using the stable binding rules. The same footer
 supplies the projected ranges. A missing or incompatible field raises
 the existing schema error even when the query omits that field. The check
 reuses the existing name lookup for legacy files without field IDs.
-For v2 the host also checks that each omitted attribute can represent the
-pinned value domain. The initial PostgreSQL types for omitted attributes
-are boolean, integer, bigint and numeric with matching decimal precision
-and scale.
+For v2 the host can omit boolean, integer, bigint, real, double precision
+and numeric with matching decimal precision and scale. The descriptor and
+footer checks establish the Iceberg type. The host keeps every other
+column in the physical read, even when the query does not mention it.
+This preserves conversion errors such as a smallint overflow, an interior
+NUL in a string, a length violation or an out-of-range date or timestamp.
+For example, a scan requesting only the key of a table with a key, a text
+label and a double retains the key and label and omits the double.
 
 The slot map places the values at their original PostgreSQL attribute
 positions and survives a rewind. Cuts with overlays, deletes or descriptors
 that disagree with the pin use the full-width read, as do v2 cuts with a
-name mapping or an omitted attribute outside the supported PostgreSQL types.
+name mapping or no attribute the host can safely omit.
 Whole-row and system-column references continue through the existing planner
 guards.
 
 EXPLAIN reports the candidate column count at planning. EXPLAIN ANALYZE
-reports the applied count after execution. Zero means no narrowing was
+reports the physical count after execution, including columns retained for
+conversion. This can exceed the candidate count. Zero means no narrowing was
 applied. Turning off row-group pruning after preparing a plan disables the
 predicate hint. Projection of an admitted cut can still be valid on its own.
 [Serving costs and scale qualification](08f-shadow-estimates.md#managed-cut-projection)
+[Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+
+## Superseded
+
+2026-12-12. Previously a single omitted attribute outside the supported
+v2 types forced a full read. Retaining that attribute in the slot map
+preserves its conversion errors while still allowing other fields to be
+omitted. The original v2 list excluded both floating-point types.

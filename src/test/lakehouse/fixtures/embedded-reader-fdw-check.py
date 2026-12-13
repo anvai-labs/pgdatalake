@@ -797,40 +797,69 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
 
 
 def check_v2_projection_host_domain():
-    db = "v2_domain_" + uuid.uuid4().hex[:12]
-    reader = db + "_reader"
-    table = f"iceberg.{db}.events"
-    with ExitStack() as stack:
-        sql("postgres", f"CREATE ROLE {reader}")
-        stack.callback(sql, "postgres", f"DROP ROLE {reader}")
-        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-        stack.callback(sql, "postgres", f"DROP DATABASE {db}")
-        scoped.trino(f"CREATE SCHEMA iceberg.{db}")
-        stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
-        scoped.trino(f"CREATE TABLE {table} (id bigint, qty integer) "
-                     "WITH (format='PARQUET', format_version=2)")
-        stack.callback(scoped.trino, f"DROP TABLE {table}")
-        scoped.trino(f"INSERT INTO {table} VALUES (1,40000)")
-        prefix, _, enrollment = scoped.catalog_identity(db)
-        md = enrollment["metadata"]
-        assert md["format-version"] == 2
-        port, _ = stack.enter_context(import_module("fdw-count-check").observe_object_store())
-        binding = {
-            "catalog_endpoint": os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/"),
-            "catalog_prefix": prefix,
-            "object_endpoint": f"http://127.0.0.1:{port}",
-            "storage_root": md["location"],
-            "table_uuid": md["table-uuid"],
-        }
-        sql(db, "CREATE EXTENSION lakehouse")
-        enroll_managed_reader(db, reader, binding, "id bigint, qty smallint",
-                              md["current-schema-id"], md["default-spec-id"], md["current-snapshot-id"])
-        role = f"SET lakehouse.rowgroup_pruning=on; SET ROLE {reader}; "
-        query = "SELECT id FROM managed WHERE id > 0"
-        plan = json.loads(sql(db, role + "EXPLAIN (COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
-        assert plan["Lakehouse Cut Projection Candidate Columns"] == 1, plan
-        refused = import_module("managed-v3-delete-guard").refused
-        refused(db, role + query, "22003", "40000", "smallint")
+    """An omitted v2 column narrows only when its PostgreSQL type is exact."""
+    refused = import_module("managed-v3-delete-guard").refused
+    cases = (
+        ("id bigint, qty integer", "id bigint, qty smallint", "(1,40000)",
+         "SELECT id FROM managed WHERE id > 0", ("22003", "40000", "smallint"), None),
+        ("id bigint, label varchar", "id bigint, label varchar(4)", "(1,'toolong')",
+         "SELECT id FROM managed WHERE id > 0", ("22001", "too long", "character varying"), None),
+        ("id bigint, note varchar, d date, f double",
+         "id bigint, note text, d date, f double precision",
+         "(1,'a',DATE '2020-01-02',0.5),(2,NULL,NULL,NULL)",
+         "SELECT id FROM managed WHERE id > 0 ORDER BY id", None, ["1", "2"]),
+    )
+    for source, managed, rows, query, failure, expected in cases:
+        db = "v2_domain_" + uuid.uuid4().hex[:12]
+        reader = db + "_reader"
+        table = f"iceberg.{db}.events"
+        with ExitStack() as stack:
+            sql("postgres", f"CREATE ROLE {reader}")
+            stack.callback(sql, "postgres", f"DROP ROLE {reader}")
+            sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+            stack.callback(sql, "postgres", f"DROP DATABASE {db}")
+            scoped.trino(f"CREATE SCHEMA iceberg.{db}")
+            stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
+            scoped.trino(f"CREATE TABLE {table} ({source}) "
+                         "WITH (format='PARQUET', format_version=2)")
+            stack.callback(scoped.trino, f"DROP TABLE {table}")
+            scoped.trino(f"INSERT INTO {table} VALUES {rows}")
+            prefix, _, enrollment = scoped.catalog_identity(db)
+            md = enrollment["metadata"]
+            assert md["format-version"] == 2
+            port, _ = stack.enter_context(import_module("fdw-count-check").observe_object_store())
+            binding = {
+                "catalog_endpoint": os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/"),
+                "catalog_prefix": prefix,
+                "object_endpoint": f"http://127.0.0.1:{port}",
+                "storage_root": md["location"],
+                "table_uuid": md["table-uuid"],
+            }
+            sql(db, "CREATE EXTENSION lakehouse")
+            enroll_managed_reader(db, reader, binding, managed,
+                                  md["current-schema-id"], md["default-spec-id"], md["current-snapshot-id"])
+            role = f"SET lakehouse.rowgroup_pruning=on; SET ROLE {reader}; "
+            if failure:
+                # A full-width read converts the omitted value and fails as before.
+                plan = json.loads(sql(db, role + "EXPLAIN (COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
+                assert plan["Lakehouse Cut Projection Candidate Columns"] == 1, plan
+                refused(db, role + query, *failure)
+            else:
+                explained = json.loads(sql(db, role + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
+                scans = []
+
+                def collect(node):
+                    if "Lakehouse Cut Projection Candidate Columns" in node:
+                        scans.append(node)
+                    for child in node.get("Plans", []):
+                        collect(child)
+
+                collect(explained)
+                (scan,) = scans
+                # Convert text and date even though SQL requests only id.
+                assert scan["Lakehouse Cut Projection Candidate Columns"] == 1, scan
+                assert scan["Lakehouse Cut Projected Columns Applied"] == 3, scan
+                assert sql(db, role + query).splitlines() == expected
 
 
 def check_partition_evolution(rust_reader, managed_anchor=False):
