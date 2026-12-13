@@ -391,6 +391,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{"on", PG_DATALAKE_WINDOW_ON, false},
 		{"auto", PG_DATALAKE_WINDOW_AUTO, false},
 		{"budgeted", PG_DATALAKE_WINDOW_BUDGETED, false},
+		{"bulk", PG_DATALAKE_WINDOW_BULK, false},
 		{"0", PG_DATALAKE_WINDOW_OFF, true},
 		{"of", PG_DATALAKE_WINDOW_OFF, true},
 		{"f", PG_DATALAKE_WINDOW_OFF, true},
@@ -509,7 +510,7 @@ lakehouse_fdw_plan_guc_init(void)
 	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
 	lakehouse_file_open_guc_init();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
-							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",
+							 "Choose bounded Parquet read windows. Bulk favors full scans and can read ahead on the first file.",
 							 NULL,
 							 &lakehouse_read_window_growth,
 							 PG_DATALAKE_WINDOW_BUDGETED,

@@ -21,9 +21,69 @@ The signed runs give independent checks on the policy's mechanism and results.
 - The signed six-field aggregate reduced range GETs from 1,267 to 279 on SF1 and 12,530 to 2,555 on SF10. Within each scale the two completed arms had identical typed digests and examined the same row groups. Each scale's `LIMIT 1` pair also matched on requests and bytes. [Signed first-pull and full-drain pairs](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json)
 - SF10 q7 completed under budgeted with native parity. SF10 q28 matched native on a separate budgeted retry after the first attempt returned `08000` before any object request. Both extended AUTO runs reached the 240-second cap. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 
+## Explicit bulk consumption (2026-12-13)
+
+A task queue describes available files. An atomic claim can give a participant
+one file, many files or none. A cursor, LIMIT, join or cancellation can stop
+before the second batch even with thousands of tasks. A worker starts a fresh
+scan session on import. It has no evidence that a sibling reached visible EOF.
+Keep the existing participant policy and first-pull guarantee for budgeted
+and auto. A host expecting to consume the full input can choose `bulk` per
+attempt. Choosing it accepts possible overread on early exit. It has no effect
+on the run identity, grant, projection, snapshot, predicate or result.
+
+```text
+PG session / worker         Rust visible stream        recorded run (local, S3)
+         |                          |                            |
+         +--------------------------+----------------------------+
+                         interruptible task open
+                                   |
+                     Parquet window policy per file
+                    /              |                \
+       validated footer      projected chunks       existing 4 MiB budget
+                    \              |                /
+                     handle-local signed range reads
+```
+
+* Use the budgeted slot calculation, including hidden leaves. Bulk permits a
+  suffix on the first declared file under the same 128 KiB minimum and 16 KiB
+  tail cap. Direct and queued opens use one decision. The tail can include
+  extra bytes and precedes knowledge of the row groups. Validate object length
+  and fetch only missing metadata. Unknown lengths retain the HEAD path.
+* Admit immediate data filling and touching runs on the first bulk file only
+  under the existing single-group, unfiltered or pruning-only, delete-free
+  rules. Preserve the page-index, geometry, coalescing switch and total
+  retention checks. Otherwise follow budgeted demand. The existing explicit
+  on mode has narrow windows and no first-file touching run. Bulk also covers
+  5–64 projected leaves. Wider or ambiguous projections retain the decoder
+  fallback. Cap applies per file, independently of concurrency.
+* Embedded streams with a growth policy carry visible completion between
+  files like the PostgreSQL cursor. Only a nonempty delivered batch followed
+  by EOF qualifies. Opening, empty output, early close, cancellation and
+  rewind cannot manufacture it. A prepared footer can retain the policy at
+  preparation. Never pass a completion flag, handle or cached bytes via DSM.
+* PostgreSQL uses `SET LOCAL lakehouse.read_window_growth = bulk` (ABI 4).
+  Rust uses `ReadWindowGrowth::Bulk` on a visible request or recorded-run
+  options. Python local and Glue callbacks can set `read_window_growth="bulk"`. Embedded
+  defaults remain off. A host with unknown demand should keep its default.
+  Grant checks, cancellation, file queue width and per-handle eviction remain
+  independent. A non-interruptible open cannot enable speculative reads.
+
+### Operation accounting
+
+Separate planning from execution and count the server origin once. The leader
+and beyond-backend counters are components. Manifest lists are named objects
+read with GET. The reader follows snapshot references and does no bucket walk.
+Catalog LIST is a REST operation. Missing S3 LIST instrumentation cannot prove a
+zero. HEAD suppression already uses the declared length and checks the range
+response (spec 23 §5), including the Puffin trailer. Keep explicit stat checks
+for unknown lengths and rewrite validation. Avoid generalizing statement and
+pin scoped metadata reuse to other grants. Unchanged whole GET counts leave
+metadata deduplication a separate experiment.
+
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers may override their request default of `Off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, `budgeted` and `bulk`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers may override their request default of `Off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count

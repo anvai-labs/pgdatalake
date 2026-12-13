@@ -1,0 +1,108 @@
+"""Measure parallel reader demand with a disposable fork and loopback origins."""
+from collections import Counter
+from contextlib import closing
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import psycopg2
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src/test/lakehouse/fixtures'))
+fixture = import_module("fdw-parallel-check")
+
+
+def probe(db, directory):
+    files, rows = 12, 40000
+    size = files * rows
+    location = f"s3://warehouse/{db}"
+    fixture.analyze.materialize(directory, location, uuid4(), files=files, rows_per_file=rows)
+    objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+    route = f"/v1/enrolled/namespaces/{db}/tables/events"
+    config = "/v1/config?warehouse=smoke"
+    objects[config] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
+    objects[route] = json.dumps({"metadata-location": f"{location}/metadata.json",
+                                 "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
+    traffic = []
+    with (fixture.revocable_origins(objects, traffic=traffic) as (endpoint, calls, _),
+          closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur):
+        conn.autocommit = True
+        fixture.sql(db, f"""
+            CREATE EXTENSION lakehouse;
+            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE events (score bigint, label text) SERVER catalog
+                OPTIONS (table '{db}.events');
+            ANALYZE events;
+        """)
+        cur.execute("SELECT lakehouse.version()")
+        cur.execute("SET lakehouse.stats_source = recorded")
+        cur.execute("SELECT name, setting, unit FROM pg_settings WHERE name LIKE 'lakehouse.%' "
+                    "AND (name LIKE '%cache%' OR name LIKE '%reuse%' OR name LIKE '%skip_file_head') "
+                    "ORDER BY name")
+        print(json.dumps(dict(settings=cur.fetchall(), data_bytes=sum(
+            len(body) for path, body in objects.items() if path.endswith('.parquet')))))
+        cur.execute("SET lakehouse.scan_parallelism = 4")
+        cur.execute("SET parallel_setup_cost = 0")
+        cur.execute("SET parallel_tuple_cost = 0")
+        cur.execute("SET min_parallel_table_scan_size = 0")
+        for mode in ("budgeted", "on", "bulk"):
+            cur.execute("SET lakehouse.read_window_growth = %s", (mode,))
+            for workers in (0, 2, 3):
+                cur.execute("SET max_parallel_workers_per_gather = %s", (workers,))
+                for attempt in (1, 2):
+                    traffic.clear()
+                    calls.clear()
+                    cur.execute("SELECT * FROM lakehouse.cache_stats()")
+                    before = cur.fetchone()
+                    cur.execute("""
+                        EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF)
+                        CREATE TEMP TABLE answer AS
+                            SELECT count(*) AS n, sum(score), count(DISTINCT label) AS groups_seen FROM events
+                    """)
+                    plan = "\n".join(row[0] for row in cur.fetchall())
+                    launches = re.findall(r"Workers Launched: (\d+)", plan)
+                    assert launches == ([str(workers)] if workers else []), plan
+                    cur.execute("SELECT * FROM answer")
+                    result = tuple(map(int, cur.fetchone()))
+                    assert result == (size, size * (size - 1) // 2, 3), result
+                    cur.execute("DROP TABLE answer")
+                    cur.execute("SELECT * FROM lakehouse.cache_stats()")
+                    after = cur.fetchone()
+                    # Every HTTP call has a successful response on a known path.
+                    assert len(traffic) == len(calls)
+                    assert all(method == "GET" and path in objects for method, path in calls)
+                    ranged = [(path, n) for path, part, n in traffic if part]
+                    per_file = Counter(Counter(path for path, _ in ranged).values())
+                    assert sum(per_file.values()) == files
+                    whole = [path for path, part, _ in traffic if not part and path.startswith("/warehouse/")]
+                    catalog = [path for path, _, _ in traffic if path.startswith("/v1/")]
+                    assert Counter(catalog) == Counter([config, route])
+                    assert sorted(Path(x).name for x in whole) == ["data.avro", "metadata.json", "snap.avro"]
+                    if mode == "bulk":
+                        assert per_file == {2: files}, per_file
+                    print(json.dumps(dict(mode=mode, workers=workers, attempt=attempt,
+                                          ranges=len(ranged), range_bytes=sum(n for _, n in ranged),
+                                          files_by_gets=per_file, whole=len(whole), catalog=len(catalog),
+                                          head=0, listing=0, result=result,
+                                          leader_hits=after[0]-before[0], leader_misses=after[1]-before[1],
+                                          leader_used=after[3], leader_entries=after[4])), flush=True)
+
+
+if __name__ == "__main__":
+    if not __debug__ or not os.environ.get("PGHOST", "").startswith("/"):
+        raise SystemExit("Use assertions and a disposable PostgreSQL fork on a local socket.")
+    name = "bulk_" + uuid4().hex
+    subprocess.run(["createdb", name], check=True)
+    try:
+        with TemporaryDirectory() as tmp:
+            probe(name, Path(tmp))
+    finally:
+        subprocess.run(["dropdb", name], check=True)

@@ -38,16 +38,19 @@ class GlueTable:
 
 
 def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, region, access_key_id,
-              secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024):
+              secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
+               read_window_growth="off"):
     """Resolve the table once under the current grant and stream its recorded pin.
 
     The host supplies a Glue client, scoped static S3 credentials and the approved
     storage route. The native reader checks the metadata pointer and all objects.
+    Use read_window_growth="bulk" only when you expect to consume the full input.
     """
     if table.client.meta.region_name != region:
         raise ValueError("Glue client region differs from the enrolled MVP region")
     if not access_key_id or not secret_access_key:
         raise ValueError("explicit S3 credentials are required")
-    worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes)
+    worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
+                     read_window_growth)
     worker.scan_s3(storage_endpoint, region, access_key_id, secret_access_key,
                    lambda: table.metadata_uri(published_root))

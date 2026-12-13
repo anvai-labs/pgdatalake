@@ -66,12 +66,17 @@ impl WindowBudget {
         match (mode, leaves) {
             (ReadWindowGrowth::Off, _) | (_, 0) => None,
             (_, 1..=PARQUET_WINDOW_SLOTS) => Some(Self::ORDINARY),
-            (ReadWindowGrowth::Budgeted, ..=PARQUET_WIDE_WINDOW_SLOTS) => Some(Self {
-                slots: leaves,
-                bytes_per_slot: PARQUET_WINDOW_CAP / 2,
-                fill_on_continued_miss: false,
-            }),
-            (ReadWindowGrowth::Budgeted, ..=PARQUET_MAX_BUDGETED_SLOTS) => {
+            (ReadWindowGrowth::Budgeted | ReadWindowGrowth::Bulk, ..=PARQUET_WIDE_WINDOW_SLOTS) => {
+                Some(Self {
+                    slots: leaves,
+                    bytes_per_slot: PARQUET_WINDOW_CAP / 2,
+                    fill_on_continued_miss: false,
+                })
+            }
+            (
+                ReadWindowGrowth::Budgeted | ReadWindowGrowth::Bulk,
+                ..=PARQUET_MAX_BUDGETED_SLOTS,
+            ) => {
                 let raw = PARQUET_TOTAL_WINDOW_BUDGET / leaves as u64;
                 let bytes_per_slot = (raw / PARQUET_READ_AHEAD) * PARQUET_READ_AHEAD;
                 Some(Self {
@@ -86,7 +91,8 @@ impl WindowBudget {
 }
 
 /// Controls growth of bounded Parquet read windows for a projected file scan.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReadWindowGrowth {
     #[default]
     Off,
@@ -95,6 +101,26 @@ pub enum ReadWindowGrowth {
     Auto,
     /// Like Auto, splitting the retained window budget for wider projections.
     Budgeted,
+    /// Expect full consumption. Allow a bounded suffix and eligible single-group
+    /// windows on file one, even if the consumer subsequently stops early.
+    Bulk,
+}
+
+impl ReadWindowGrowth {
+    /// Footer IO precedes knowledge of the row groups. Both queued and
+    /// synchronous opens must make the same choice for a given task.
+    pub(crate) fn prefetch_footer(self, continued: bool) -> bool {
+        self == Self::Bulk || (continued && self != Self::Off)
+    }
+
+    fn promote_at_open(self, continued: bool, eligible: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => true,
+            Self::Auto | Self::Budgeted => continued,
+            Self::Bulk => continued || eligible,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -145,6 +171,7 @@ struct ReadAhead {
     chunk_groups: OnceLock<Vec<usize>>,
     touching_pairs: OnceLock<Vec<TouchingPair>>,
     footer_start: OnceLock<u64>,
+    footer_prefix: Mutex<Option<ReadWindow>>,
     growth: OnceLock<WindowBudget>,
     prefetch_allowed: OnceLock<bool>,
     windows: Mutex<ReadWindows>,
@@ -155,7 +182,27 @@ struct ReadAhead {
 
 struct TouchingPair {
     range: Range<u64>,
-    bytes: Mutex<Option<Box<[u8]>>>,
+    /// Always a suffix of the validated run. Either empty, the part
+    /// received with this open's footer, or the complete run.
+    bytes: Mutex<Box<[u8]>>,
+}
+
+impl TouchingPair {
+    fn missing(&self) -> Option<Range<u64>> {
+        let end = self.range.end - self.bytes.lock().unwrap().len() as u64;
+        (end > self.range.start).then_some(self.range.start..end)
+    }
+
+    fn complete(&self, mut prefix: Vec<u8>) {
+        let mut suffix = self.bytes.lock().unwrap();
+        let length = (self.range.end - self.range.start) as usize;
+        if suffix.len() != length {
+            // The range collector already validated the exact prefix length.
+            prefix.extend_from_slice(&suffix);
+            debug_assert_eq!(prefix.len(), length);
+            *suffix = prefix.into_boxed_slice();
+        }
+    }
 }
 
 fn touching_pairs(
@@ -199,7 +246,7 @@ fn touching_pairs(
             unpaired -= count;
             runs.push(TouchingPair {
                 range,
-                bytes: Mutex::new(None),
+                bytes: Mutex::default(),
             });
             i += count;
         } else {
@@ -412,6 +459,18 @@ impl RangedReader {
             key: key.to_owned(),
             len,
             ahead: Arc::default(),
+        }
+    }
+
+    fn observe_declared_footer(&self, footer: &crate::read_parallel::ParquetFooter) {
+        self.observe_footer(footer.file_len, &footer.bytes);
+        if self.io.read_coalescing && !footer.prefix.is_empty() {
+            if let Some(&end) = self.ahead.footer_start.get() {
+                *self.ahead.footer_prefix.lock().unwrap() = Some(ReadWindow {
+                    start: end - footer.prefix.len() as u64,
+                    bytes: footer.prefix.clone(),
+                });
+            }
         }
     }
 
@@ -1024,52 +1083,36 @@ impl RangedReader {
                 .map(Bytes::from)
                 .map(Some);
         }
-        {
-            let retained = pair.bytes.lock().unwrap();
-            if let Some(bytes) = retained.as_ref() {
-                let start = (demand.start - pair.range.start) as usize;
-                let end = (demand.end - pair.range.start) as usize;
-                return Ok(Some(Bytes::copy_from_slice(&bytes[start..end])));
+        if let Some(missing) = pair.missing() {
+            let concurrency = self
+                .io
+                .range_prefetch_concurrency
+                .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
+            if concurrency == 1 {
+                pair.complete(self.fetch(missing, ParquetRangePath::Coalesced)?);
+            } else {
+                let mut targets = vec![pair];
+                let mut ranges = vec![missing];
+                for (i, candidate) in pairs.iter().enumerate() {
+                    if targets.len() >= concurrency {
+                        break;
+                    }
+                    if i != index {
+                        if let Some(range) = candidate.missing() {
+                            targets.push(candidate);
+                            ranges.push(range);
+                        }
+                    }
+                }
+                let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Coalesced)?;
+                for (target, data) in targets.into_iter().zip(fetched) {
+                    target.complete(data);
+                }
             }
         }
-        let concurrency = self
-            .io
-            .range_prefetch_concurrency
-            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
-        if concurrency > 1 {
-            let mut to_fetch = vec![index];
-            for (i, candidate) in pairs.iter().enumerate() {
-                if to_fetch.len() >= concurrency {
-                    break;
-                }
-                if i != index && candidate.bytes.lock().unwrap().is_none() {
-                    to_fetch.push(i);
-                }
-            }
-            let ranges: Vec<Range<u64>> =
-                to_fetch.iter().map(|&i| pairs[i].range.clone()).collect();
-            let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Coalesced)?;
-            for (i, data) in to_fetch.into_iter().zip(fetched) {
-                let mut retained = pairs[i].bytes.lock().unwrap();
-                if retained.is_none() {
-                    *retained = Some(data.into_boxed_slice());
-                }
-            }
-        } else {
-            let mut retained = pair.bytes.lock().unwrap();
-            if retained.is_none() {
-                // The response collector may reserve spare Vec capacity. Retain
-                // only the byte length charged to this file's window budget.
-                *retained = Some(
-                    self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?
-                        .into_boxed_slice(),
-                );
-            }
-        }
-        let retained = pair.bytes.lock().unwrap();
+        let bytes = pair.bytes.lock().unwrap();
         let start = (demand.start - pair.range.start) as usize;
         let end = (demand.end - pair.range.start) as usize;
-        let bytes = retained.as_ref().unwrap();
         // A retained decoder page must not keep both compressed chunks alive.
         Ok(Some(Bytes::copy_from_slice(&bytes[start..end])))
     }
@@ -2649,7 +2692,7 @@ impl ParquetRows {
             slot,
         } = footer;
         let ranged = RangedReader::new(&io, crate::cache::global(), &key, footer.file_len);
-        ranged.observe_footer(footer.file_len, &footer.bytes);
+        ranged.observe_declared_footer(&footer);
         let metadata = Self::parse_footer(&footer, binding)?;
         // The slot guards the retained footer bytes: released once parsed.
         drop(footer);
@@ -2753,7 +2796,7 @@ impl ParquetRows {
                 Some(file_len),
                 None,
                 FooterFetch::Cached(cache),
-                io.continued_file && io.read_window_growth != ReadWindowGrowth::Off,
+                io.read_window_growth.prefetch_footer(io.continued_file),
             ))?
             .ok_or_else(|| {
                 StorageError::Decode(format!(
@@ -2761,7 +2804,7 @@ impl ParquetRows {
                 ))
             })?;
         let ranged = RangedReader::new(io, cache, key, footer.file_len);
-        ranged.observe_footer(footer.file_len, &footer.bytes);
+        ranged.observe_declared_footer(&footer);
         let metadata = Self::parse_footer(&footer, binding)?;
         Self::open_with_metadata(
             ranged, metadata, projection, deletes, predicate, binding, columns,
@@ -2896,11 +2939,16 @@ impl ParquetRows {
                 budget
             })
         };
-        // Charge the full retained pair to the existing file budget.
-        // A later demanded file has no consumed prefixes to fetch again.
-        if io.continued_file
+        let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
+        let promote_at_open = io
+            .read_window_growth
+            .promote_at_open(io.continued_file, eligible);
+        // The first bulk file, like a later file, has no consumed prefixes.
+        // Charge each touching run against the existing window budget.
+        let prefix = ranged.ahead.footer_prefix.lock().unwrap().take();
+        if (io.continued_file || io.read_window_growth == ReadWindowGrowth::Bulk)
             && io.read_coalescing
-            && budget.is_some_and(|budget| budget.fill_on_continued_miss)
+            && eligible
             && builder.metadata().page_index().is_none()
             && builder
                 .metadata()
@@ -2912,10 +2960,16 @@ impl ParquetRows {
             if let (Some(&footer), Some(ordinary)) =
                 (ranged.ahead.footer_start.get(), budget.as_mut())
             {
-                let _ = ranged
-                    .ahead
-                    .touching_pairs
-                    .set(touching_pairs(&chunks, footer, ordinary));
+                let mut runs = touching_pairs(&chunks, footer, ordinary);
+                if let Some(prefix) = prefix {
+                    for run in &mut runs {
+                        if let Some((_, bytes)) = prefix.intersection(run.range.clone()) {
+                            // Copy only the charged suffix, never pin the rest of the tail.
+                            *run.bytes.get_mut().unwrap() = Box::from(bytes.as_ref());
+                        }
+                    }
+                }
+                let _ = ranged.ahead.touching_pairs.set(runs);
             }
         }
         let budget = budget.filter(|ordinary| ordinary.slots != 0);
@@ -2931,12 +2985,6 @@ impl ParquetRows {
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
         let _ = ranged.ahead.chunk_groups.set(chunk_groups);
         let _ = ranged.ahead.projected_chunks.set(chunks);
-        let promote_at_open = io.read_window_growth == ReadWindowGrowth::On
-            || (io.continued_file
-                && matches!(
-                    io.read_window_growth,
-                    ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
-                ));
         if let Some(budget) = budget.filter(|_| promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
@@ -3074,13 +3122,8 @@ impl ParquetRows {
                         .transpose()
                 }))
             };
-            let deferred_budget = budget.filter(|_| {
-                !promote_at_open
-                    && matches!(
-                        io.read_window_growth,
-                        ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
-                    )
-            });
+            // Off has no budget. Every non-promoted budget waits for demand.
+            let deferred_budget = budget.filter(|_| !promote_at_open);
             let mut auto = if deferred_budget.is_some() {
                 AutoWindowGrowth::AwaitFirstBatch
             } else {
@@ -9444,7 +9487,7 @@ mod pos_delete_applicability_tests {
             .touching_pairs
             .set(vec![TouchingPair {
                 range: range.clone(),
-                bytes: Mutex::new(None),
+                bytes: Mutex::default(),
             }])
             .is_ok());
         reader
@@ -9454,8 +9497,7 @@ mod pos_delete_applicability_tests {
             .bytes
             .lock()
             .unwrap();
-        let retained: &Option<Box<[u8]>> = &retained;
-        assert_eq!(retained.as_deref().unwrap().len(), pairs[0].len());
+        assert_eq!(retained.len(), pairs[0].len());
     }
 
     #[test]
@@ -10256,15 +10298,7 @@ mod pos_delete_applicability_tests {
         );
     }
 
-    /// Gap 2a (q3 shape): narrow (1..=4 column) single-RG projections preserve
-    /// exact file-1 Batch-0 LIMIT-1 wire parity under `Budgeted`, then promote
-    /// at open on continued files (`io.continued_file = true`) with
-    /// `fill_on_continued_miss` so each projected column chunk lands in 1 GET
-    /// (<= 3 data GETs for 3 non-adjacent columns, vs ~18-20 before), including
-    /// when a `PruningOnly` join predicate is present.
-    #[test]
-    fn continued_narrow_scan_promotes_at_open_and_preserves_first_file_limit_one() {
-        use crate::scan::ScanPredicate;
+    fn narrow_scan_data() -> Vec<u8> {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
@@ -10293,7 +10327,109 @@ mod pos_delete_applicability_tests {
             .build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
-        let data = writer.into_inner().unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    // Fixed assignment simulates independent scan sessions. Only the first
+    // file per participant lacks EOF evidence. No shared cache or scheduler.
+    #[test]
+    fn bulk_first_file_cost_is_independent_of_participant_count() {
+        let bulk: ReadWindowGrowth = serde_json::from_str(r#""bulk""#).unwrap();
+        let data = narrow_scan_data();
+        let len = data.len() as u64;
+        let fixture = RangeFixture::new(data);
+        fixture
+            .deny_next_head
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let scan = |mode, participants, projection: &[&str], stop| {
+            let start = fixture.ranges().len();
+            for file in 0..12 {
+                let mut io = fixture
+                    .io
+                    .clone()
+                    .with_declared_len(len)
+                    .with_read_window_growth(mode);
+                io.continued_file = file >= participants;
+                io.read_coalescing = true;
+                let mut rows = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    projection,
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let mut count = 0;
+                while let Some(view) = rows.next_batch().unwrap() {
+                    for &idx in &view.live_idx {
+                        for (name, col) in projection.iter().zip(&view.cols) {
+                            let base = match *name {
+                                "c0" => 0,
+                                "gap0" => 100_000,
+                                "c1" => 200_000,
+                                "gap1" => 300_000,
+                                "c2" => 400_000,
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(col.i64s[idx as usize], base + count);
+                        }
+                        count += 1;
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                if stop {
+                    assert_eq!(count, 1024);
+                    break;
+                }
+                assert_eq!(count, 16_384);
+            }
+            let ranges = fixture.ranges();
+            let traffic = (
+                ranges.len() - start,
+                ranges[start..].iter().map(Range::len).sum::<usize>(),
+            );
+            eprintln!(
+                "{mode:?} participants={participants} leaves={} stop={stop} {traffic:?}",
+                projection.len()
+            );
+            traffic
+        };
+        let sparse = ["c0", "c1", "c2"];
+        let wide = ["c0", "gap0", "c1", "gap1", "c2"];
+        let ordinary = ReadWindowGrowth::Budgeted;
+        assert_eq!(
+            scan(ordinary, 4, &sparse, true),
+            scan(ReadWindowGrowth::Off, 4, &sparse, true)
+        );
+        assert!(scan(bulk, 4, &sparse, true).1 > scan(ordinary, 4, &sparse, true).1);
+        for (projection, per_file) in [(&sparse[..], 4), (&wide[..], 2)] {
+            let three = scan(ordinary, 3, projection, false);
+            let four = scan(ordinary, 4, projection, false);
+            assert!(four.0 > three.0);
+            let eager = scan(bulk, 3, projection, false);
+            assert_eq!(eager, scan(bulk, 4, projection, false));
+            assert_eq!(eager.0, 12 * per_file);
+            assert!(eager.0 < three.0);
+            assert!(eager.1 <= four.1 + 4 * 16 * 1024);
+        }
+    }
+
+    /// Gap 2a (q3 shape): narrow (1..=4 column) single-RG projections preserve
+    /// exact file-1 Batch-0 LIMIT-1 wire parity under `Budgeted`, then promote
+    /// at open on continued files (`io.continued_file = true`) with
+    /// `fill_on_continued_miss` so each projected column chunk lands in 1 GET
+    /// (<= 3 data GETs for 3 non-adjacent columns, vs ~18-20 before), including
+    /// when a `PruningOnly` join predicate is present.
+    #[test]
+    fn continued_narrow_scan_promotes_at_open_and_preserves_first_file_limit_one() {
+        use crate::scan::ScanPredicate;
+        let rows_n = 16_384;
+        let data = narrow_scan_data();
         let file_len = data.len() as u64;
         assert!(file_len >= crate::read_parallel::FOOTER_PREFETCH_MIN_FILE_LEN);
 
@@ -10455,6 +10591,11 @@ mod pos_delete_applicability_tests {
             }
             total += view.live_idx.len();
         }
+        let ranges = fixture.ranges();
+        assert!(
+            ranges[1].end <= ranges[0].start,
+            "touching run re-read footer bytes: {ranges:?}"
+        );
         assert_eq!(total, rows_n);
         assert_eq!(
             fixture.ranges().len(),

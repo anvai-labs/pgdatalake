@@ -146,6 +146,8 @@ impl Drop for FooterSlot {
 #[derive(Clone)]
 pub(crate) struct ParquetFooter {
     pub(crate) file_len: u64,
+    /// Data immediately before metadata, only when the suffix already covered it.
+    pub(crate) prefix: Bytes,
     pub(crate) bytes: Bytes,
 }
 
@@ -325,7 +327,7 @@ async fn load_footer(
         io.declared_len(),
         Some(MAX_FOOTER_BYTES as u64),
         FooterFetch::Direct,
-        io.continued_file && io.read_window_growth != crate::parquet::ReadWindowGrowth::Off,
+        io.read_window_growth.prefetch_footer(io.continued_file),
     )
     .await?;
     Ok(footer.map(|footer| PreparedFooter {
@@ -434,9 +436,11 @@ pub(crate) async fn read_footer(
     let footer_total = metadata_len + FOOTER_SIZE;
     if footer_total <= tail.len() {
         let start = tail.len() - footer_total;
+        let mut bytes = Bytes::from(tail.into_boxed_slice());
         return Ok(Some(ParquetFooter {
             file_len,
-            bytes: Bytes::copy_from_slice(&tail[start..]),
+            prefix: bytes.split_to(start),
+            bytes,
         }));
     }
     let missing_len = tail_offset - footer_offset;
@@ -447,6 +451,7 @@ pub(crate) async fn read_footer(
     footer.extend_from_slice(&tail);
     Ok(Some(ParquetFooter {
         file_len,
+        prefix: Bytes::new(),
         bytes: Bytes::from(footer),
     }))
 }

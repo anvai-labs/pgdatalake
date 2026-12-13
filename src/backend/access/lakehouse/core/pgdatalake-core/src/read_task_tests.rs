@@ -755,6 +755,106 @@ fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> Visible
     tile.open(token).unwrap()
 }
 
+/// The first file has an equality delete. Only surviving output followed by
+/// EOF can authorize a suffix on the second file under the default PG policy.
+#[test]
+fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
+    let _turn = wave_test_turn();
+    let _forced = crate::read_parallel::test_skip_file_head(true);
+    for (mode, empty_first, suffix) in [
+        (ReadWindowGrowth::Budgeted, false, true),
+        (ReadWindowGrowth::Budgeted, true, false),
+        (ReadWindowGrowth::Bulk, true, true),
+        (ReadWindowGrowth::Off, false, false),
+    ] {
+        let mut objects = lookahead_objects();
+        let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+        if empty_first {
+            objects.insert(
+                FIRST,
+                parquet(vec![
+                    (
+                        "old_label",
+                        Some(11),
+                        Arc::new(StringArray::from(vec!["erase"; 3])),
+                    ),
+                    (
+                        "old_score",
+                        Some(7),
+                        Arc::new(Int64Array::from(vec![1, 2, 3])),
+                    ),
+                    (
+                        "old_prefix",
+                        Some(17),
+                        Arc::new(Int64Array::from(vec![1, 2, 3])),
+                    ),
+                ]),
+            );
+            entries[0].data_file.file_size_in_bytes = objects[FIRST].len() as i64;
+        }
+        // Unprojected payload makes the second file eligible for a suffix.
+        let later = parquet(vec![
+            ("score", Some(7), Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            (
+                "label",
+                Some(11),
+                Arc::new(StringArray::from(vec![
+                    "x".repeat(160 * 1024),
+                    "y".into(),
+                    "z".into(),
+                ])),
+            ),
+            (
+                "prefix",
+                Some(17),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ),
+        ]);
+        let len = later.len();
+        entries[1].data_file.file_size_in_bytes = len as i64;
+        objects.insert(LATER, later);
+        let bytes = build_manifest_bytes_entries(&entries).unwrap();
+        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+        list[0].manifest_length = bytes.len() as i64;
+        objects.insert("data.avro", bytes);
+        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let mut request = VisibleScanRequest::new(PIN, &[7], 1, BYTE_BUDGET);
+        request.read_window_growth = mode;
+        let plan = fixture
+            .published_table()
+            .prepare(&["ns"], "events", fixture_credentials(), request)
+            .unwrap()
+            .with_file_open_concurrency(3);
+        let mut stream = plan
+            .tiles(ReadTileLimits::default())
+            .next()
+            .unwrap()
+            .open(ReadCancellation::default())
+            .unwrap();
+        if !empty_first {
+            assert_eq!(
+                stream
+                    .next_batch()
+                    .unwrap()
+                    .unwrap()
+                    .record_batch()
+                    .num_rows(),
+                2
+            );
+            assert!(fixture.requests().iter().all(|r| r.name != LATER));
+        }
+        let batch = stream.next_batch().unwrap().unwrap();
+        assert_eq!(long_column(batch.record_batch(), 0).values(), &[1, 2, 3]);
+        let width = if suffix { 16 * 1024 } else { 8 };
+        assert_eq!(
+            object_requests(&fixture, 0, LATER)[0].range,
+            Some((len - width, len - 1)),
+            "{mode:?}, empty={empty_first}"
+        );
+    }
+}
+
 /// One file-open wave over the lookahead fixture. Each file ahead is read
 /// with its two footer ranges and, unless the manifest's length is trusted
 /// (spec 23 §5), one HEAD before them. The rows are the same either way.

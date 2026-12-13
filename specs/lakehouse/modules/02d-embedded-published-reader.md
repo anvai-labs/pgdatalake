@@ -255,7 +255,7 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   error ends the stream, drops the active reader and prepared plan, and all
   later pulls repeat the error without I/O. Previously delivered output keeps
   its owner. Clean EOF is sticky. To retry, establish a new authorized open.
-  The embedded request defaults to `Off`. A host can also select `Auto`, `On` or `Budgeted`. Owned-output storage accounting is independent of
+  The embedded request defaults to `Off`. A host can also select `Auto`, `On`, `Budgeted` or [`Bulk` for full scans](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13). Recorded runs accept the same policy through `RunReadOptions::with_read_window_growth`. Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
 
 The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy

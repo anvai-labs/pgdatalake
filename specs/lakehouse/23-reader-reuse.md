@@ -1064,6 +1064,18 @@ The core tests pin two properties.
   the older neighbor still hits. A copied result outlives the entry and
   is outside the cache's resident payload counter.
 
+### Which cache is warm? (2026-12-13)
+
+The [same-session probe](modules/fixtures/parallel-window-20261213.md) separates
+object-server warmth, a statement's live handle and a second execution.
+The fork defaults to a 256 MiB per-backend block cache, statement scope and
+manifest-length opens. Workers import a plan and open their own handles.
+A provider page-cache hit still incurs an HTTP request. The optional
+64 MiB metadata validator is off by default and cannot serve Parquet data.
+See [spec 21 §6.5](21-cache-performance-plan.md#65-proposed-reuse-of-parquet-data-ranges)
+for the independent validation gate. The planned cache directory in spec
+15 P2 has no runtime setting in this release.
+
 ### Design constraints for a future file tier
 
 These are proposed qualification criteria. They change no current setting.

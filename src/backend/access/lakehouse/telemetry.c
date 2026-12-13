@@ -579,6 +579,7 @@ count_foreign_scan_walker(PlanState *node, void *context)
 									 queue.lookahead_started, queue.lookahead_reused, queue.lookahead_deferred,
 									 queue.lookahead_discarded, queue.lookahead_buffered,
 									 fixed, variable, nullable,
+									 scan->window_mode == PG_DATALAKE_WINDOW_BULK ? "bulk" :
 									 scan->window_mode == PG_DATALAKE_WINDOW_BUDGETED ? "budgeted" :
 									 scan->window_mode == PG_DATALAKE_WINDOW_AUTO ? "auto" :
 									 scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",

@@ -51,7 +51,7 @@ SERIAL = "SET max_parallel_workers_per_gather = 0; "
 
 
 @contextmanager
-def revocable_origins(objects):
+def revocable_origins(objects, *, traffic=None):
     """Fake catalog + object store whose paths can be dynamically denied (403)
     to exercise #100 per-handle authorization under parallel fan-out."""
     calls = []
@@ -84,6 +84,8 @@ def revocable_origins(objects):
                 data = data[start:end]
             else:
                 self.send_response(200)
+            if traffic is not None:
+                traffic.append((self.path, bool(byte_range), len(data)))
             self.send_header("ETag", '"fixture"')
             self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
             self.send_header("Content-Length", str(len(data)))
