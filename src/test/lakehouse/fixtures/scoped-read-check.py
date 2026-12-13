@@ -370,7 +370,9 @@ def exercise(db, parent, child, prefix, route, enrolled):
             joined = sql(db, "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id")
             # ids 10, 20, 20 and 30: 1 + 2 x 2 + 1 equal pairs, 10 + 4 x 20 + 30
             assert joined == "120", joined
-            join_catalog, join_parquet = len(catalog_requests), parquet(object_requests)
+            assert catalog_requests == [("GET", route)] * 2, catalog_requests
+            assert object_requests.count(("GET", metadata_path)) == 2, object_requests
+            join_parquet = parquet(object_requests)
             catalog_requests.clear()
             object_requests.clear()
             single = sql(db, "SELECT sum(id) FROM parent_rows")
@@ -378,11 +380,11 @@ def exercise(db, parent, child, prefix, route, enrolled):
             single_parquet = parquet(object_requests)
             catalog_requests.clear()
             object_requests.clear()
-            sql(db, "SET lakehouse.reuse_scope = off; "
-                    "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id; "
-                    "RESET lakehouse.reuse_scope")
+            off = sql(db, "SET lakehouse.reuse_scope = off; "
+                      "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id; "
+                      "RESET lakehouse.reuse_scope")
+            assert off == joined, off
             off_parquet = parquet(object_requests)
-            assert join_catalog == 2, join_catalog
             assert single_parquet and join_parquet == single_parquet, (join_parquet, single_parquet)
             assert off_parquet == sorted(single_parquet * 2), (off_parquet, single_parquet)
             print(f"two bound scans of one table: {len(join_parquet)} data requests in one "

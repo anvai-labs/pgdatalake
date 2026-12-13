@@ -215,13 +215,8 @@ impl ScopedReadRoot {
         }
     }
 
-    /// The scan's one handle for `uri` (spec 23 §4; module 06b). A scan that
-    /// shares opens it once and reads every object through a clone. Inside a
-    /// statement that shares, a second bound scan of the same table at the
-    /// same snapshot, root and credentials takes a clone of the first one's
-    /// handle, so the provider is asked about each object once per statement
-    /// per pinned table (2026-12-12). A root that reports its requests to a
-    /// meter keeps a handle of its own, so its counts stay its own.
+    /// A statement may reuse a bound handle after the root check. Metered
+    /// roots retain independent request accounting (spec 23 §4, module 06b).
     pub(crate) fn scan_handle(
         &self,
         uri: &str,
@@ -238,10 +233,12 @@ impl ScopedReadRoot {
         let ReadBackend::S3 { bucket, .. } = &self.backend else {
             return open();
         };
-        crate::reuse::scope::bound_handle(
+        self.check_object(uri)?;
+        crate::reuse::scope::statement_handle(
             crate::reuse::scope::bound_handle_key(table_uuid, snapshot_id, &self.uri, bucket, s3),
             open,
-        )
+        )?
+        .map_or_else(open, Ok)
     }
 
     /// One handle for reading the objects under this root (spec 23 §4): a
@@ -885,7 +882,7 @@ impl BoundReadObservation {
         // The scan takes the setting here, when it is prepared, never when a
         // file opens: its files open later, outside any executor statement
         // for a published reader. Under the statement scope (spec 23 §4) the
-        // scan opens one handle for its first object and reads every other
+        // scan acquires one handle for its first object and reads every other
         // object through a clone of it. The observation that admitted it
         // read the metadata through a handle of its own and is not part of it.
         let authority = if matches!(self.root.backend, ReadBackend::S3 { .. })
@@ -2085,7 +2082,18 @@ mod tests {
             one.scope_id,
             "the statement's handle for the table at the snapshot"
         );
+        assert!(matches!(
+            root.scan_handle("s3://warehouse/ns/other/metadata/list.avro", table, 7, &s3),
+            Err(StorageError::ReadDenied(_))
+        ));
         assert_eq!(crate::storage::test_remote_opens() - before, 1);
+        assert_ne!(
+            root.scan_handle(&list, uuid::Uuid::nil(), 7, &s3)
+                .unwrap()
+                .scope_id,
+            one.scope_id,
+            "another table"
+        );
         assert_ne!(
             scan_handle(&root, 8, &s3).scope_id,
             one.scope_id,

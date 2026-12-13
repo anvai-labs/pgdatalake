@@ -125,23 +125,9 @@ impl TableObservation {
 /// A digest of the parts that must agree before two scans may share. The
 /// parts can hold secrets; only the digest is kept.
 pub(crate) fn fingerprint(parts: &[&str]) -> [u8; 32] {
-    fingerprint_with(parts, &[])
-}
-
-/// `fingerprint`, followed by digests. A digest byte becomes one character
-/// one past its value, so no digest can hold the separator.
-fn fingerprint_with(parts: &[&str], digests: &[&[u8]]) -> [u8; 32] {
     let mut material = String::new();
     for part in parts {
         material.push_str(part);
-        material.push('\0');
-    }
-    for digest in digests {
-        material.extend(
-            digest
-                .iter()
-                .map(|byte| char::from_u32(u32::from(*byte) + 1).unwrap_or('\u{1}')),
-        );
         material.push('\0');
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, material.as_bytes());
@@ -344,19 +330,30 @@ pub(crate) fn remember_observation(key: [u8; 32], observation: Arc<TableObservat
 /// What a statement's storage handle is keyed by: the bucket and the whole
 /// connection identity, credentials included (as a digest).
 pub(crate) fn handle_key(bucket: &str, s3: &S3Options) -> [u8; 32] {
-    fingerprint(&[
-        bucket,
-        s3.endpoint.as_deref().unwrap_or(""),
-        s3.region.as_deref().unwrap_or(""),
-        s3.access_key_id.as_deref().unwrap_or(""),
-        s3.secret_access_key.as_deref().unwrap_or(""),
-        if s3.path_style { "path" } else { "virtual" },
-    ])
+    use ring::digest::{Context, SHA256};
+    let mut hash = Context::new(&SHA256);
+    hash.update(b"connection");
+    for field in [
+        Some(bucket),
+        s3.endpoint.as_deref(),
+        s3.region.as_deref(),
+        s3.access_key_id.as_deref(),
+        s3.secret_access_key.as_deref(),
+    ] {
+        hash.update(&[u8::from(field.is_some())]);
+        if let Some(value) = field {
+            hash.update(&value.len().to_be_bytes());
+            hash.update(value.as_bytes());
+        }
+    }
+    hash.update(&[u8::from(s3.path_style)]);
+    let mut key = [0; 32];
+    key.copy_from_slice(hash.finish().as_ref());
+    key
 }
 
-/// What must agree before two bound scans of one statement may share a
-/// storage handle: the table, the exact snapshot, the approved root and the
-/// whole connection identity, credentials included (as a digest).
+/// Fixed-width fields precede the final variable-length root. A bound
+/// handle never shares the ordinary bucket handle's identity.
 pub(crate) fn bound_handle_key(
     table_uuid: Uuid,
     snapshot_id: i64,
@@ -364,45 +361,38 @@ pub(crate) fn bound_handle_key(
     bucket: &str,
     s3: &S3Options,
 ) -> [u8; 32] {
-    let connection = handle_key(bucket, s3);
-    fingerprint_with(
-        &[
-            "bound",
-            &table_uuid.to_string(),
-            &snapshot_id.to_string(),
-            root,
-        ],
-        &[&connection],
-    )
+    use ring::digest::{Context, SHA256};
+    let mut hash = Context::new(&SHA256);
+    hash.update(b"bound");
+    hash.update(&handle_key(bucket, s3));
+    hash.update(table_uuid.as_bytes());
+    hash.update(&snapshot_id.to_be_bytes());
+    hash.update(root.as_bytes());
+    let mut key = [0; 32];
+    key.copy_from_slice(hash.finish().as_ref());
+    key
 }
 
-/// A bound scan's one handle (spec 23 section 4; module 06b). Inside a
-/// statement that shares, the first bound scan of a pinned table opens the
-/// statement's handle for it and every later bound scan of the same table,
-/// snapshot, root and credentials reads through a clone of it; anything else
-/// opens a handle of its own, as before.
-pub(crate) fn bound_handle(
+/// Both authority paths use the same admission and capacity rules.
+/// Return None outside a sharing statement so each caller keeps its
+/// own fallback. Release the scope borrow before opening a client.
+pub(crate) fn statement_handle(
     key: [u8; 32],
     open: impl FnOnce() -> Result<StorageIo, StorageError>,
-) -> Result<StorageIo, StorageError> {
-    let mut known = None;
-    if with_scope(|scope| {
-        known = scope.handles.get(&key).cloned();
-    })
-    .is_none()
-    {
-        return open();
-    }
+) -> Result<Option<StorageIo>, StorageError> {
+    let Some((id, known)) = with_scope(|scope| (scope.id, scope.handles.get(&key).cloned())) else {
+        return Ok(None);
+    };
     if let Some(handle) = known {
-        return Ok(handle);
+        return Ok(Some(handle));
     }
     let opened = open()?;
     with_scope(|scope| {
-        if scope.handles.len() < CAPACITY {
+        if scope.id == id && scope.handles.len() < CAPACITY {
             scope.handles.insert(key, opened.clone());
         }
     });
-    Ok(opened)
+    Ok(Some(opened))
 }
 
 /// A handle for reading `uri` under `s3`, and the authority later objects of
@@ -421,30 +411,11 @@ pub(crate) fn storage_handle(
     let Location::S3 { bucket, key } = parse_location(uri)? else {
         return own(uri, s3);
     };
-    let handle_key = handle_key(&bucket, s3);
-    let mut known = None;
-    if with_scope(|scope| {
-        known = scope.handles.get(&handle_key).cloned();
-    })
-    .is_none()
-    {
+    let Some(handle) = statement_handle(handle_key(&bucket, s3), || {
+        open_for(uri, Some(s3)).map(|(io, _)| io)
+    })?
+    else {
         return own(uri, s3);
-    }
-    let Some(handle) = known else {
-        let opened = open_for(uri, Some(s3))?.0;
-        with_scope(|scope| {
-            if scope.handles.len() < CAPACITY {
-                scope.handles.insert(handle_key, opened.clone());
-            }
-        });
-        return Ok((
-            opened.clone(),
-            key,
-            ReadAuthority::Shared {
-                handle: opened,
-                bucket,
-            },
-        ));
     };
     Ok((
         handle.clone(),

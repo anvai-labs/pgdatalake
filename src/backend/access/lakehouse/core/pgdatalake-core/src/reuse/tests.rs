@@ -407,6 +407,58 @@ fn the_handle_key_changes_with_every_part_of_the_connection() {
     }
 }
 
+#[test]
+fn handle_identity_preserves_optional_fields_and_component_boundaries() {
+    let key = |region: Option<&str>, access: &str| {
+        scope::handle_key(
+            "bucket",
+            &S3Options {
+                region: region.map(str::to_owned),
+                access_key_id: Some(access.to_owned()),
+                ..S3Options::default()
+            },
+        )
+    };
+    assert_ne!(key(None, "access"), key(Some(""), "access"));
+    assert_ne!(key(Some("a\0b"), "c"), key(Some("a"), "b\0c"));
+}
+
+#[test]
+fn statement_handle_keeps_hits_and_declines_new_keys_at_capacity() {
+    use std::cell::Cell;
+
+    let options = S3Options {
+        endpoint: Some("http://127.0.0.1:9".into()),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("test".into()),
+        secret_access_key: Some("test".into()),
+        path_style: true,
+    };
+    let (sample, _) = crate::scan::open_for("s3://bucket/file", Some(&options)).unwrap();
+    let opens = Cell::new(0);
+    let acquire = |index: i64| {
+        let key =
+            scope::bound_handle_key(uuid::Uuid::nil(), index, "s3://bucket", "bucket", &options);
+        scope::statement_handle(key, || {
+            opens.set(opens.get() + 1);
+            Ok(sample.clone())
+        })
+        .unwrap()
+    };
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    for i in 1..=256 {
+        assert!(acquire(i).is_some());
+    }
+    assert_eq!(opens.get(), 256);
+    assert!(acquire(257).is_some());
+    assert!(acquire(257).is_some());
+    assert!(acquire(1).is_some());
+    assert_eq!(opens.get(), 258);
+    scope::leave(1);
+    assert!(acquire(1).is_none());
+}
+
 /// A scan under other storage keys reads through a handle of its own: the
 /// provider decides for those keys, not for the first scan's.
 #[test]

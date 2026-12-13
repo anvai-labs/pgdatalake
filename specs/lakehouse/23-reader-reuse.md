@@ -221,12 +221,8 @@ explicitly: per-open, the statement's handle, or a bound scan's own handle.
 With the setting on, objects in the statement's bucket are read through
 clones of that handle; anything else opens as before. The length probe (HEAD)
 is sent on every file open unless the manifest-length open is on too (§5).
-Bound and scoped reads share per scan:
-under the setting a bound scan opens one handle when it is prepared, and
-every object it opens from the manifest list on is read through a clone of
-it, each open keeping its own token and root-scoping check, while the
-metadata observation that admits the scan keeps a handle of its own
-([06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)).
+A bound scan keeps its own metadata admission. Its plan carries one
+handle from the manifest list onwards when sharing is enabled.
 The scan takes the setting when it is prepared from the statement running
 now (R2), or, with no statement running, as the setting is then: a scan
 prepared between a cursor's fetches shares within itself only and takes
@@ -234,14 +230,17 @@ nothing from the cursor. The managed cut's authorization flow is not
 touched. A parallel worker is a process of its own with scopes of its own;
 nothing crosses from the leader.
 
-**Bound scans of one pinned table (2026-12-12).** The paragraph above gave
-a bound scan one handle of its own. Inside a statement that shares, that
-handle is now the statement's for the table, exact snapshot, root and
-credentials: the first bound scan opens it and a later bound scan of the
-same pinned table reads through a clone. So a statement reads each object
-once on the bound path too, where it read a bound table once per scan
-([06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)).
-[Receipt](modules/fixtures/bound-statement-handle.json).
+**Bound scans of one pinned table (2026-12-12).** Two admitted S3 scans
+in the same running statement may clone one handle for the same table UUID,
+snapshot ID, approved root and connection. The connection digest includes
+the bucket, endpoint, region, access key, secret and addressing style. The
+encoding records presence and byte lengths so empty fields and field
+boundaries are unambiguous. Bound and ordinary handles occupy separate key
+domains in the same 256-entry statement map. A full map still serves hits.
+An additional key gets a private handle. Metered roots always use a private
+handle. The check on the manifest list URI precedes even a hit.
+[Module 06b](modules/06b-scoped-read-handoff.md#one-handle-per-scoped-scan-under-the-statement-scope-2026-12-05)
+defines the per-open checks and the limits on request savings.
 
 **What changes for rows.** Inside a statement every scan of a table now
 observes one snapshot. Before, a commit by another engine between two scans

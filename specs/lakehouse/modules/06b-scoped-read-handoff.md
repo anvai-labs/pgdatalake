@@ -185,17 +185,19 @@ returns an error without entering the SDK's file stream loop.
 
 The statement scope of [spec 23](../23-reader-reuse.md) §4 now reaches
 bound and scoped reads. Under `lakehouse.reuse_scope = statement` a bound
-scan opens one storage handle when it is prepared, and every object it opens
+scan acquires one storage handle when it is prepared, and every object it opens
 from the manifest list on (manifest list, manifests, delete files, deletion
 vectors and data files) is read through a clone of that handle: one
-object-store client and one `scope_id` per scan. With the setting off nothing
+object-store client and one `scope_id` for those opens. With the setting off nothing
 changes: every object opens a handle of its own, as before. There is no new
 GUC.
 
 The observation that admits the scan is not part of the scan. It still loads
 the catalog pointer and reads the metadata object through a handle of its
 own. A scan of N data files with M manifests and D delete files therefore
-opens 2 + M + D + N handles with the setting off and 2 with it on.
+opens 2 + M + D + N handles with the setting off. With it on the first scan
+opens two handles and a scan reusing the data handle opens just the metadata
+handle.
 
 The scan takes the setting when it is prepared, never when a file opens. Its
 files open later, and a published reader opens them outside any executor
@@ -226,40 +228,26 @@ What stays per open, whichever handle serves it:
 The handle carries the root's request meter, so the meter still sees every
 request.
 
-**R1 holds.** A key or range not yet read through the handle is a cache miss
-and reaches the provider. Two bound scans never share a handle, a scan and a
-sibling root never share one, and inside one scan every object is read for
-the first time through the handle, so the provider is asked about every
-object as before. The only requests one handle can remove are re-reads of an
-object the same scan already read, which is what the block cache does within
-any handle.
+**Statement reuse for bound scans (2026-12-12).** The first admitted
+S3 scan obtains the data handle. A later scan in the running statement can
+clone it only for the same UUID, exact snapshot, approved root and complete
+connection identity ([spec 23 §4](../23-reader-reuse.md)). The manifest list
+must pass the root check even on a hit. Metered scans remain private so that
+their request attribution is unchanged. At the statement capacity a new
+identity gets its own handle. Later statements start fresh (R2).
 
-What this saves is one storage client construction per file per scan, and on
-a real endpoint the handshake each new client costs (with
-`lakehouse.transport_pool = on` the pool already shares clients, and only the
-construction is saved). On a single pass over the files the request counts do
-not change, and neither do rows.
+A previously unseen range still goes to the provider (R1). Reuse can save
+client construction and repeated reads of resident ranges. Eviction, an
+uncached read, a length probe or a different range can still cause another
+request. The scoped-read fixture compares one scan with a self-join under
+both settings.
 
-**Amended 2026-12-12: two bound scans of one pinned table share the
-statement's handle.** "Two bound scans never share a handle" above held until
-this date. Inside a statement that shares, a bound scan's handle is now the
-statement's for its table, exact snapshot, approved root and credentials: the
-first such scan opens it, and a later bound scan of the same pinned table
-reads through a clone of it. A statement that scans a bound table twice, as
-the default `agg_pullup` plan of the shipped q35 does (`catalog_sales` and
-`date_dim` each twice), asks the provider about every object once per
-statement per pinned table, where it asked twice. Each scan still makes its
-own admission and reads the metadata object through a handle of its own; the
-per-open checks stay per open; the handle goes with the statement (R2). A
-scan of another snapshot, under other credentials or on another root opens a
-handle of its own, and so does a root that reports its requests to a meter,
-so its counts stay its own. With the setting off nothing changes. R1's
-letter is kept: a key or range not yet read in the handle's context is still
-a miss that reaches the provider. The Rust tests count the remote opens of
-two scans in one statement against two statements; the scoped-read fixture
-holds a self-join's data requests to one scan's and, with the setting off,
-to two.
-[Receipt](fixtures/bound-statement-handle.json).
+The [historical q35 receipt](fixtures/bound-statement-handle.json) compares
+builds `37d80308cc0` and `301b6b1a2af`. With SF10 and X0 the bound plan
+scanned catalog_sales and date_dim twice each. Its logical range requests
+fell from 496 to 253 on both the LAN and dataserver3. Metadata still had a
+separate admission per scan. These counts describe those builds and cache
+conditions. They are neither a wire trace nor a guarantee for every plan.
 
 A file the same scan reads again, after a rescan or a rewind, with file opens
 one at a time, is served from the block cache, as from any handle that read
