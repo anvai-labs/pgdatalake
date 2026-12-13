@@ -524,3 +524,38 @@ PostgreSQL before spending a shared CPU budget on Rust threads.
   `work_mem` under a fixed host budget with a semantics-preserving plan
   alternative. Include simultaneous sessions and abort cleanup. A synthetic
   spill control alone cannot justify a server-wide default change.
+
+### Sweep evidence contract · 2026-12-13
+
+For P0–P2 use the [local controls and rerun instructions](fixtures/sf10-gap/diagnostics.md).
+The runner owns attribution. PostgreSQL continues to choose legal plans
+and Reader continues to consume only authorized, completed bounds.
+
+* The [PG sweep](../../../scripts/perf/tpcds_sweep.py) and
+  [DuckDB sweep](../../../scripts/perf/duckdb_tpcds.py) read each selected
+  source once per invocation. `sql_sha256` identifies the UTF-8 statement
+  after trimming surrounding whitespace and trailing semicolons. Preserve
+  this source identity in CSV. DuckDB additionally records
+  `executed_sql_sha256` in the query record after translation. Leave q37
+  and q77 unchanged by default and supply the integer division control
+  separately. The counted pass uses the same source and translation rules.
+* Refuse conflicting SQL hashes or duplicate successful PG references.
+  Legacy digests without a source hash remain usable for historical
+  diagnostics and are listed in `pg_sql_unverified` in the DuckDB receipt.
+  A digest match alone does not qualify them. For a mismatch, replay
+  original SQL on PG and translated SQL on DuckDB. Only report normalized
+  example rows when both engines reproduce their measured digests.
+  Normalized examples may hide type differences. Retain typed digests.
+* `--capture-plan` on PG pair and diagnostic passes adds VERBOSE and
+  SETTINGS to the existing separate ANALYZE with BUFFERS, saving the full
+  JSON array in `analyze.document` on success. Keep the output private.
+  Plans may contain SQL literals, object paths and settings. The default
+  keeps only the summary. Never charge this instrumentation to the timed
+  ledger. Missing plans and analysis errors prove neither zero launches
+  nor zero loops. Use `Workers Launched` at each Gather independently.
+  A sum across the tree cannot establish simultaneous CPU use.
+* The [pruning and cache smoke](../../../scripts/perf/pruning_cache_probe.py)
+  checks results, file coverage, worker launches and range validation.
+  Retain a file with unknown manifest bounds. Do not hardcode the observed
+  cold range count into the contract. Range geometry can evolve independently
+  of SQL semantics.

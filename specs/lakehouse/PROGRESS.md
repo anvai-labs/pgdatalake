@@ -2,6 +2,11 @@
 
 ## SF10 performance qualification
 
+2026-12-13 UTC · [Sweep diagnostics and local controls](modules/fixtures/sf10-gap/diagnostics.md)
+cover original versus translated query identity, opt-in instrumented plans,
+and a parallel FDW pruning and cache matrix. q15 repeated an aggregate on
+a local heap fixture. q82 did not. The pinned SF10 rerun remains open.
+
 2026-12-13 UTC · [Comparison audit and local PG19 controls](modules/fixtures/sf10-gap/README.md)
 reproduce 99 timed pairs, 68 with equal counts and digests. The
 [release sequence](modules/08c-tpcds-hotspots.md#sf10-release-sequence)

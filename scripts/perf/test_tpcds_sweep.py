@@ -1,3 +1,4 @@
+import hashlib
 import types
 import unittest
 from unittest import mock
@@ -348,6 +349,40 @@ def _opts(**overrides):
 
 
 class MeasureAndPairTests(unittest.TestCase):
+    def test_both_runners_freeze_the_selected_source_before_the_first_arm(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tpcds_sweep import query_texts
+        with TemporaryDirectory() as directory:
+            for q in (1, 2, 3):
+                (Path(directory) / f"query{q}.sql").write_text(f"SELECT {q};\n")
+            selected = query_texts(directory, only={1, 3}, skip={3})
+            (Path(directory) / "query1.sql").write_text("SELECT 2;")
+            self.assertEqual(selected, {1: "SELECT 1"})
+
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_capture_preserves_full_separate_analysis_without_another_execution(self):
+        for capture in (False, True):
+            arm = _FakeArm("recorded", "recorded")
+            with mock.patch.object(arm, "execute", wraps=arm.execute) as execute:
+                rec = measure(arm, "SELECT 1", _opts(samples_max=1, capture_plan=capture))
+            statements = [c.args[0] for c in execute.call_args_list if c.args[0].startswith("EXPLAIN (ANALYZE")]
+            self.assertEqual(len(statements), 1)
+            self.assertEqual(arm.query_executions, 1)
+            self.assertEqual(rec["executions"], 1)
+            self.assertEqual("VERBOSE" in statements[0], capture)
+            self.assertEqual("SETTINGS" in statements[0], capture)
+            self.assertEqual("document" in rec["analyze"], capture)
+            if capture:
+                self.assertEqual(rec["analyze"]["document"], arm.fetchone()[0])
+            self.assertEqual(rec["sql_sha256"], hashlib.sha256(b"SELECT 1").hexdigest())
+
+    def test_pair_csv_uses_measured_sql_even_if_source_changes(self):
+        rec = {"status": "TIMEOUT", "samples": [], "sql_sha256": "original"}
+        row = sweep_rows("tiny", 1, "changed", "dynamic", rec)
+        self.assertEqual(row["sql_sha256"], "original")
+
     @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
     def test_measure_resets_before_explain_so_prior_requests_do_not_pollute_plan(self):
         arm = _FakeArm("recorded", "recorded")

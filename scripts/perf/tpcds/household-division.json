@@ -1,0 +1,4 @@
+{
+  "37": [["(household_demographics\\.hd_dep_count\\s*)/(?!/)(?=\\s*household_demographics\\.hd_vehicle_count\\b)", "\\1//"]],
+  "77": [["(household_demographics\\.hd_dep_count\\s*)/(?!/)(?=\\s*household_demographics\\.hd_vehicle_count\\b)", "\\1//"]]
+}

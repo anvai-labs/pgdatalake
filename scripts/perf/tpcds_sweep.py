@@ -23,12 +23,12 @@ records:
 - ``execution``: the per-backend origin ledger (all seven columns), the
   instance-wide delta (Gather workers included) and what the instance saw
   beyond this backend, beside the workers planned; the catalog requests of
-  execution, separately from planning. Totals cover every execution since the
+  the submitted SQL, including its own planning. Totals cover every execution since the
   reset (samples, warm-ups, a failed attempt); ``executions`` counts them, and
   the CSV reports per-execution means.
 
 The two arms of a pair run interleaved, query by query, alternating which arm
-goes first, so neither inherits the other's warm caches.
+goes first. Both may reuse instance ranges. Isolate owners for cold controls.
 
 Beside the pair (``--pass pair``): ``--pass plan`` explains each query in a
 fresh backend and in a warm one (cold and warm planning); ``--pass list``
@@ -71,6 +71,8 @@ SETTINGS_SQL = ("SELECT name, setting, source FROM pg_settings WHERE name = ANY(
 # Settings that change timings or plans; recorded once per arm.
 SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
+            "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
+            "lakehouse.instance_cache", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
             "lakehouse.reuse_scope", "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables")
@@ -298,7 +300,8 @@ def measure(arm, sql, opts, samples_for=None):
     """One query in one arm. ``samples_for`` carries the pair's sampling
     decision from the arm that went first and finished, so both arms get the
     same count; an arm that went second after a failed first decides alone."""
-    rec = {"status": "ok", "samples": [], "digest": None, "workers": [], "warmups": 0}
+    rec = {"status": "ok", "samples": [], "digest": None, "workers": [], "warmups": 0,
+           "sql_sha256": hashlib.sha256(sql.encode()).hexdigest()}
     arm.timeout(opts.retry_cap)
     arm.reset()
     try:
@@ -381,8 +384,13 @@ def measure(arm, sql, opts, samples_for=None):
     # ---- one ANALYZE for planning time, execution time and the scans' loops
     arm.timeout(opts.retry_cap)
     try:
-        arm.cur.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql)
-        rec["analyze"] = analyze_facts(explain_document(arm.cur.fetchone()[0]))
+        capture = getattr(opts, "capture_plan", False)
+        detail = "VERBOSE, SETTINGS, " if capture else ""
+        arm.cur.execute(f"EXPLAIN (ANALYZE, BUFFERS, {detail}FORMAT JSON) " + sql)
+        document = explain_document(arm.cur.fetchone()[0])
+        rec["analyze"] = analyze_facts(document)
+        if capture:
+            rec["analyze"]["document"] = document
     except Exception as e:    # noqa: BLE001
         rec["analyze"] = {"error": str(e)[:150]}
     rec["request_usd"] = {
@@ -417,17 +425,21 @@ def explain_plan_arm(arm, sql, retry_cap):
         return {"status": f"EXPLAIN_FAIL: {str(e)[:150]}", "error": str(e)[:150]}
 
 
-def plan_only(dsn, query_dir, args, records):
+def query_texts(directory, only=None, skip=()):
+    """Freeze each selected statement once for all engines, arms and ledgers."""
+    return {number: path.read_text().strip().rstrip(";")
+            for number, path in query_files(directory)
+            if (not only or number in only) and number not in skip}
+
+
+def plan_only(dsn, queries, args, records):
     """Cold planning (a fresh backend per query) against warm planning (one
     backend): what a plan costs in each usage pattern. Returns invalid count."""
     warm = Arm("warm|" + (args.arms[0].split("|", 1)[1] if "|" in args.arms[0] else ""))
     warm.open(dsn)
     invalid = 0
     try:
-        for number, path in query_files(query_dir):
-            if args.only and number not in args.only:
-                continue
-            sql = path.read_text().strip().rstrip(";")
+        for number, sql in queries.items():
             entry = {"pass": "plan"}
             for label, arm in (("cold", Arm("cold|" + (args.arms[0].split("|", 1)[1] if "|" in args.arms[0] else ""))), ("warm", warm)):
                 if label == "cold":
@@ -446,17 +458,14 @@ def plan_only(dsn, query_dir, args, records):
     return invalid
 
 
-def list_pass(arms, dsn, query_dir, args, records):
+def list_pass(arms, dsn, queries, args, records):
     """One execution per query with telemetry attempts on, and the LIST
     attempts of its reader event. "unknown" for a query that did not finish."""
     for arm in arms:
         arm.open(dsn)
         arm.cur.execute("SET lakehouse.telemetry_storage_attempts = on")
     try:
-        for number, path in query_files(query_dir):
-            if args.only and number not in args.only:
-                continue
-            sql = path.read_text().strip().rstrip(";")
+        for number, sql in queries.items():
             for arm in arms:
                 arm.timeout(args.retry_cap)
                 arm.cur.execute("SELECT coalesce(max(captured_at), 'epoch'::timestamptz) "
@@ -523,7 +532,7 @@ def sweep_rows(cohort, number, sql, arm, rec):
         cohort=cohort, q=number, arm=arm, status=rec["status"],
         samples=len(rec["samples"]), digest=rec.get("digest"),
         workers_planned=" ".join(map(str, rec.get("workers", []))),
-        sql_sha256=hashlib.sha256(sql.encode()).hexdigest(),
+        sql_sha256=rec.get("sql_sha256") or hashlib.sha256(sql.encode()).hexdigest(),
         reason=rec["status"] if not ok else "",
         seconds=rec.get("p50"),
         requests=per_execution(gets(origin), executions) if origin else None,
@@ -620,6 +629,9 @@ def main():
     parser.add_argument("--arm", action="append", required=True, dest="arms",
                         help="NAME|source=dynamic|setting=value ... ; one or two arms")
     parser.add_argument("--pass", dest="pass_kind", choices=("pair", "plan", "list", "diagnostic"), default="pair")
+    parser.add_argument("--capture-plan", action="store_true",
+                        help="retain full ANALYZE plans for successful pair/diagnostic runs "
+                             "(private output, may contain SQL literals and settings)")
     parser.add_argument("--samples-max", type=int, default=3)
     parser.add_argument("--adaptive-under", type=float, default=120.0)
     parser.add_argument("--cap", type=int, default=300)
@@ -635,6 +647,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= len(args.arms) <= 2:
         parser.error("one or two --arm")
+    if args.capture_plan and args.pass_kind not in ("pair", "diagnostic"):
+        parser.error("--capture-plan requires a pair or diagnostic pass")
     if args.pass_kind == "diagnostic":
         args.arms = [spec + "|enable_nestloop=off" for spec in args.arms]
     args.out.mkdir(parents=True, exist_ok=True)
@@ -647,23 +661,20 @@ def main():
             print(f"RIG_LOCK_HELD {args.lock_file}: another driver is using the rig", flush=True)
             return 3
 
-    query_dir = Path(args.query_dir)
     arms = [Arm(spec) for spec in args.arms]
     records, mismatches, invalid, driver_errors = {}, [], 0, 0
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
+        queries = query_texts(args.query_dir, args.only, args.skip)
         if args.pass_kind == "plan":
-            invalid = plan_only(args.dsn, query_dir, args, records)
+            invalid = plan_only(args.dsn, queries, args, records)
         elif args.pass_kind == "list":
-            list_pass(arms, args.dsn, query_dir, args, records)
+            list_pass(arms, args.dsn, queries, args, records)
         else:
             for arm in arms:
                 arm.open(args.dsn)
-            selected = [(number, path.read_text().strip().rstrip(";"))
-                        for number, path in query_files(query_dir)
-                        if number not in args.skip and (not args.only or number in args.only)]
             mismatches, invalid, driver_errors = run_pair_pass(
-                arms, selected, args, records, out=args.out, dsn=args.dsn)
+                arms, queries.items(), args, records, out=args.out, dsn=args.dsn)
     finally:
         for arm in arms:
             arm.close()
@@ -676,7 +687,7 @@ def main():
         for label, rec in entry.items():
             if not isinstance(rec, dict):
                 continue            # the pair's own notes ("first", "pair") are strings
-            sql = (query_dir / f"query{number}.sql").read_text().strip().rstrip(";")
+            sql = queries[number]
             if "samples" in rec:
                 rows.append(sweep_rows(args.cohort, number, sql, label, rec))
             elif "list" in rec:
