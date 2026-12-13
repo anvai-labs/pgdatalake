@@ -416,7 +416,9 @@ matched workload, cost and concurrency gates -> 21a thread experiment
    and q77 (different cardinalities), then the 29 equal-count differences,
    DuckDB q42/q43/q69 instability and PG dynamic q82 timeout. Check native
    PG typed results, ties, ordering, NULLs, decimals, float semantics and
-   division before comparing. Require consistency across samples. Keep
+   division before comparing. For q37 and q77 add the [integer division
+   control](fixtures/sf10-gap/README.md#integer-division-control) alongside
+   the original DuckDB SQL. Require consistency across samples. Keep
    q9 and q94 as potential regressions to investigate and q3 as a matched
    control (2.383 s PG vs 1.931 s DuckDB-4 in this run).
 2. Rebaseline the integration candidate with the original SQL and aligned

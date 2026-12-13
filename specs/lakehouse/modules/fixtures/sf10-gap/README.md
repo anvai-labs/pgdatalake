@@ -1,6 +1,6 @@
 # SF10 comparison audit · 2026-12-13 UTC
 
-This is a projection of an existing development run plus three separate
+This is a projection of an existing development run plus separate
 local controls. No SF10 query was rerun. These numbers select experiments.
 They do not qualify a deployment, a scheduling model or a speedup.
 
@@ -81,6 +81,34 @@ Overlapping nodes, imbalance and rescans make this approximate. Co-occurrence
 does not prove an eligible join. For q22 the timed `execution.server_origin`
 reports 12 whole and 660 range GETs (67,811 and 451,705,219 bytes). The
 leader's corresponding counts are 12 and 175. Never add the two ledgers.
+
+## Integer division control
+
+The [schema](../../../../../scripts/perf/tpcds/ddl.sql) uses bigint for
+`hd_dep_count` and integer for `hd_vehicle_count`. The archived PG filters
+have a bigint quotient and the duck4 records show no rewrites for
+[q37](../../../../../scripts/perf/tpcds/queries99/query37.sql) or
+[q77](../../../../../scripts/perf/tpcds/queries99/query77.sql).
+Test the original SQL once in disposable PostgreSQL 19.0 and once in
+single-threaded in-memory DuckDB 1.4.4. In an additional DuckDB arm change
+only the division between these columns to `//`. Keep the original arm.
+
+Use one customer, store and date (keys 1, Williamson County, year 2000,
+day of month 1). Give all households buying potential `1001-5000`.
+Use household keys 1 through 4 with typed (dependents, vehicles) pairs
+`(3,2)`, `(4,2)`, `(3,0)`, `(NULL,1)` respectively. Give each household a
+single ticket numbered by its key joined to those same three dimensions.
+Insert 15 sales per ticket for q37 and one per ticket for q77.
+
+| Query | PG tickets | DuckDB original tickets | DuckDB integer division tickets |
+|---|---|---|---|
+| q37, threshold > 1.2 | 2 | 1, 2 | 2 |
+| q77, threshold > 1 | 2 | 1, 2 | 2 |
+
+Ticket lists ignore order. In both cases the original DuckDB expression
+admits 3/2 and PG truncates it to 1. The adjusted result rows matched PG.
+This isolates a semantic difference on a synthetic input. Rerun both arms
+at the SF10 pin before attributing any of the historical row differences.
 
 ## Local runtime controls
 
