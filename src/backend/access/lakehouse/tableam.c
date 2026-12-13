@@ -2350,31 +2350,39 @@ static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
 static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
 /*
- * An omitted v2 attribute must represent its pinned Iceberg value domain.
- * For example, an Iceberg int can fit in int4 while overflowing int2.
- * Precise numeric types are matched to their decimal descriptor in the core.
+ * An omitted attribute is never converted. Keep every v2 attribute whose
+ * conversion can reject an Iceberg value (even unbounded text rejects NUL,
+ * and dates and timestamps have narrower ranges). The descriptor check
+ * fixes integer and float widths and decimal precision and scale. Retain
+ * the full read if no column can be omitted.
  */
 static bool
-lakehouse_v2_can_omit_attrs(TupleDesc tupdesc, const Bitmapset *projection)
+lakehouse_v2_prepare_projection(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
+	bool		narrow = false;
+
 	for (int i = 0; i < tupdesc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
-		if (attr->attisdropped || bms_is_member(i + 1, projection))
+		if (attr->attisdropped || bms_is_member(i + 1, scan->projection_bms))
 			continue;
 		switch (attr->atttypid)
 		{
 			case BOOLOID:
 			case INT4OID:
 			case INT8OID:
+			case FLOAT4OID:
+			case FLOAT8OID:
 			case NUMERICOID:
+				narrow = true;
 				break;
 			default:
-				return false;
+				scan->projection_bms = bms_add_member(scan->projection_bms, i + 1);
+				break;
 		}
 	}
-	return true;
+	return narrow;
 }
 
 static void
@@ -4866,7 +4874,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	{
 		/* Overlay rows still require the complete slot map. */
 		if (n_overlay != 0 || scan->v3_has_tombstone ||
-			(!v3_anchor && !lakehouse_v2_can_omit_attrs(tupdesc, scan->projection_bms)) ||
+			(!v3_anchor && !lakehouse_v2_prepare_projection(scan, tupdesc)) ||
 			!pg_datalake_managed_read_enable_projection(scan->session, schema_json))
 		{
 			bms_free(scan->projection_bms);

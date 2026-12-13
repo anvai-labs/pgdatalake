@@ -155,7 +155,6 @@ BIG_FILES, BIG_ROWS_PER_FILE = 4, 250000	# 1M rows = 10,000 pages > the 1000-blo
 
 
 def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS_PER_FILE):
-    schema = {"type": "struct", "schema-id": 0, "fields": FIELDS}
     arrow_schema = parquet_schema(FIELDS)
     paths = []
     for n in range(files):
@@ -165,6 +164,13 @@ def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS
         pq.write_table(pa.Table.from_arrays([scores, labels], schema=arrow_schema), path,
                        store_schema=False)
         paths.append(path)
+    write_snapshot(directory, location, table_uuid, FIELDS, paths, rows_per_file)
+
+
+def write_snapshot(directory, location, table_uuid, fields, paths, rows_per_file):
+    """Write v2 metadata for equal-size files produced by the caller."""
+    files = len(paths)
+    schema = {"type": "struct", "schema-id": 0, "fields": fields}
     # One manifest listing all files keeps the manifest-list simple.
     manifest = directory / "data.avro"
     write_avro(manifest, MANIFEST_SCHEMA, {
@@ -190,7 +196,7 @@ def materialize(directory, location, table_uuid, files=FILES, rows_per_file=ROWS
     }, [entry])
     (directory / "metadata.json").write_text(json.dumps({
         "format-version": 2, "table-uuid": str(table_uuid), "location": location,
-        "last-sequence-number": 1, "last-updated-ms": 1, "last-column-id": 2,
+        "last-sequence-number": 1, "last-updated-ms": 1, "last-column-id": max(f["id"] for f in fields),
         "schemas": [schema], "current-schema-id": 0,
         "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
         "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],

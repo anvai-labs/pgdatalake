@@ -292,6 +292,32 @@ the screen found zero fact candidates. Keep join pruning and repeated-scan
 costing on that track. Estimate a workload saving after qualifying the
 affected scan and measuring its share of statement cost. [Join tile gates](08e-iceberg-join-tiles.md#implementation-and-promotion-order)
 
+### Comparing the screened v2 queries
+
+The [cohort fixture](../../../src/test/lakehouse/fixtures/ranked-managed-cohort.py)
+takes the screened SQL hashes, table UUIDs and pins at one scale. It creates
+foreign tables for every source and enrolls managed cuts for the relations
+with candidates. Run it against two isolated fork clusters with distinct
+module hashes. The strict and refined arms use the same mixed layout.
+The all-foreign check runs on the refined build. A changed subplan list
+between layouts excludes the query from timing comparisons.
+
+Each arm runs the original SELECT once for typed rows and once under
+EXPLAIN ANALYZE for plan observations. This accepts duplicate output labels.
+Keep the two request traces separate. Compare a SHA-256 digest of type
+OIDs and sorted rows, including duplicates. Check the managed plan shapes
+against each other. The `qualified` flag requires three matching results
+and an executed candidate for each screened relation on both managed builds.
+A timeout, error, divergent managed plan or absent reference leaves the
+query unqualified. Record the failing phase and SQLSTATE and keep going
+with the next query. If EXPLAIN ANALYZE fails, the completed SELECT keeps
+its timing, typed result digest, coverage and object trace. Preserve
+mismatched digests from all arms and record `results_agree: false`.
+A missing SELECT result leaves agreement unknown. SQL hashes, module
+identity, pinned inputs and telemetry reconciliation remain mandatory
+and a failed check aborts the run. A successful smoke run alone
+establishes no scale improvement.
+
 ### Original q9 on a certified managed dimension
 
 We ran the original q9 SQL with the same pinned v2 `store_sales` foreign
