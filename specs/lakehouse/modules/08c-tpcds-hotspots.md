@@ -309,8 +309,14 @@ OIDs and sorted rows, including duplicates. Check the managed plan shapes
 against each other. The `qualified` flag requires three matching results
 and an executed candidate for each screened relation on both managed builds.
 A timeout, error, divergent managed plan or absent reference leaves the
-query unqualified. A successful smoke run alone establishes no scale
-improvement.
+query unqualified. Record the failing phase and SQLSTATE and keep going
+with the next query. If EXPLAIN ANALYZE fails, the completed SELECT keeps
+its timing, typed result digest, coverage and object trace. Preserve
+mismatched digests from all arms and record `results_agree: false`.
+A missing SELECT result leaves agreement unknown. SQL hashes, module
+identity, pinned inputs and telemetry reconciliation remain mandatory
+and a failed check aborts the run. A successful smoke run alone
+establishes no scale improvement.
 
 ### Original q9 on a certified managed dimension
 

@@ -106,6 +106,35 @@ def cohort_smoke():
                 assert result["scans"][0]["applied"] == 2, result
             print("passed", arm, "repeated labels", flush=True)
 
+        # Reuse this disposable database for both managed observations. The
+        # query itself can distinguish the FDW layout by its search path.
+        def compare(statement):
+            pgport = int(os.environ["PGPORT"])
+            return cohort.compare_query(db, role, statement, ["events"], pgport, pgport, requests, roots)
+
+        failed, plans = compare("SELECT 1/0 FROM events WHERE id > 0")
+        assert not failed["qualified"] and failed["results_agree"] is None and not plans
+        assert all(a["phase"] == "planning" and a["sqlstate"] == "22012"
+                   for a in failed["arms"].values()), failed
+        mismatch, plans = compare("SELECT current_setting('search_path'), id FROM events WHERE id > 0")
+        assert not mismatch["qualified"] and mismatch["results_agree"] is False
+        assert len({a["result_sha256"] for a in mismatch["arms"].values()}) == 2 and len(plans) == 3
+
+        # Only the instrumented execution sleeps. Keep the successful
+        # SELECT and the separate timeout instead of dropping either one.
+        delayed = ("SELECT id, CASE WHEN current_query() LIKE 'EXPLAIN (ANALYZE%' "
+                   "THEN pg_sleep(10) END FROM events WHERE id > 0")
+        with patch.object(cohort, "CAP_SECONDS", 2):
+            rows, types, result, plan = cohort.run_arm(db, role, "managed", delayed, requests, roots)
+        assert plan is None and result["status"] == "timeout" and result["phase"] == "explain_analyze", result
+        assert result["sqlstate"] == "57014" and result["rows"] == len(rows) == 3
+        assert result["result_sha256"] == cohort.ranked.scale_hash([types, cohort.canonical(rows)])
+        assert result["statement"]["gets"] and result["tables"]["events"]["request_sha256"]
+        assert result["elapsed_ms"] >= 0 and result["coverage"]["managed_relations"] == 1
+        successful, plans = compare(query)
+        assert successful["qualified"] and successful["results_agree"] and len(plans) == 3
+        print("passed planning error, different results, EXPLAIN ANALYZE timeout and recovery", flush=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -107,7 +107,17 @@ def measured(cur, role, requests, roots, before):
     return io, event
 
 
-def execute(db, role, arm, statement, requests, roots):
+def failure(exc, phase, requests):
+    return {
+        "status": "timeout" if isinstance(exc, errors.QueryCanceled) else "error",
+        "phase": phase,
+        "sqlstate": exc.pgcode,
+        "message": (exc.diag.message_primary or str(exc))[:200],
+        "observed_requests": len(requests),
+    }
+
+
+def run_arm(db, role, arm, statement, requests, roots):
     """Measure the original SELECT and its EXPLAIN ANALYZE independently."""
     explained = "EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON, TIMING OFF) "
     with closing(connect(dbname=db)) as conn, conn.cursor() as cur:
@@ -122,31 +132,42 @@ def execute(db, role, arm, statement, requests, roots):
         requests.clear()
         started = time.perf_counter()
         # A CTAS wrapper rejects duplicate labels and can change the plan.
-        cur.execute(statement)
-        rows = cur.fetchall()
+        try:
+            cur.execute(statement)
+            rows = cur.fetchall()
+        except Psycopg2Error as exc:
+            return None, None, failure(exc, "select", requests), None
         elapsed_ms = round((time.perf_counter() - started) * 1000)
         types = [column.type_code for column in cur.description]
         io, event = measured(cur, role, requests, roots, before)
-        cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
-        requests.clear()
-        cur.execute(explained + statement)
-        (plan,) = cur.fetchone()[0]
-        second, _ = measured(cur, role, requests, roots, before + 1)
-        return rows, types, {
-            "status": "ok",
+        result = {
+            "select_status": "ok",
             "result_sha256": ranked.scale_hash([types, canonical(rows)]),
             "rows": len(rows),
             "type_oids": types,
             "elapsed_ms": elapsed_ms,
-            "executor_ms": plan["Execution Time"],
             "statement": io["statement"],
             "tables": {name: {"all": table["all"], "request_sha256": table["request_sha256"]}
                        for name, table in io["tables"].items()},
             "coverage": event["coverage"],
+        }
+        requests.clear()
+        try:
+            cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            cur.execute(explained + statement)
+            (plan,) = cur.fetchone()[0]
+        except Psycopg2Error as exc:
+            result.update(failure(exc, "explain_analyze", requests))
+            return rows, types, result, None
+        second, _ = measured(cur, role, requests, roots, before + 1)
+        result.update({
+            "status": "ok",
+            "executor_ms": plan["Execution Time"],
             "scans": scan_summary(plan),
             "plan_sha256": ranked.scale_hash(plan),
             "plan_run": second["statement"],
-        }, plan
+        })
+        return rows, types, result, plan
 
 
 def plan_shape(db, role, statement, layout):
@@ -170,15 +191,49 @@ def plan_shape(db, role, statement, layout):
     }
 
 
-def run_arm(db, role, arm, statement, requests, roots):
-    try:
-        return execute(db, role, arm, statement, requests, roots)
-    except errors.QueryCanceled:
-        return None, None, {"status": "timeout", "observed_requests": len(requests)}, None
-    except Psycopg2Error as exc:
-        return None, None, {"status": "error", "sqlstate": exc.pgcode,
-                            "message": (exc.diag.message_primary or str(exc))[:200],
-                            "observed_requests": len(requests)}, None
+def compare_query(db, role, statement, relations, strict_port, refined_port, requests, roots):
+    """Keep each arm's evidence even when the comparison cannot qualify."""
+    targets = {"strict": (strict_port, "managed"), "refined": (refined_port, "managed"),
+               "fdw": (refined_port, "fdw")}
+    parity, arms, plans = {}, {}, {}
+    for build, (port, layout_name) in targets.items():
+        requests.clear()
+        with ranked.latency.at_port(port):
+            try:
+                parity[build] = plan_shape(db, role, statement, layout_name)
+            except Psycopg2Error as exc:
+                arms[build] = failure(exc, "planning", requests)
+
+    if arms:
+        for build in targets:
+            arms.setdefault(build, {"status": "skipped", "phase": "planning"})
+    elif (parity["fdw"]["subplans"] != parity["refined"]["subplans"]
+          or parity["strict"] != parity["refined"]):
+        arms = {build: {"status": "plan_diverged"} for build in targets}
+    else:
+        for build, (port, layout_name) in targets.items():
+            with ranked.latency.at_port(port):
+                _, _, arms[build], plan = run_arm(db, role, layout_name, statement, requests, roots)
+            if plan is not None:
+                plans[build] = plan
+
+    # An analyzed plan can time out even when every SELECT finished.
+    digests = [a["result_sha256"] for a in arms.values() if "result_sha256" in a]
+    agree = len(set(digests)) == 1 if len(digests) == len(targets) else None
+    qualified = False
+    if agree and len(plans) == len(targets):
+        shapes = [ranked.latency.plan_shape(plans[build]["Plan"]) for build in BUILDS]
+        candidates = [{s["relation"] for s in arms[build]["scans"]
+                       if s["kind"] == "managed" and s["candidate"] and s["loops"]} for build in BUILDS]
+        qualified = shapes[0] == shapes[1] and candidates[0] == candidates[1] == set(relations)
+    return {
+        "qualified": qualified,
+        "rows": arms["fdw"]["rows"] if agree else None,
+        "type_oids": arms["fdw"]["type_oids"] if agree else None,
+        "results_agree": agree,
+        "plan_parity": parity,
+        "arms": arms,
+    }, plans
 
 
 def canonical(rows):
@@ -193,7 +248,7 @@ def selected(screen):
                             if scan["candidate_columns"] is not None})
         if relations:
             chosen[int(q)] = relations
-    # Cheap statements first, so a broken rig fails before the long fact scans.
+    # Historical latency rank starts at the slowest completion. Run unranked queries last.
     return dict(sorted(chosen.items(), key=lambda item: (
         screen["queries"][str(item[0])].get("seconds_rank") or 10_000, item[0])))
 
@@ -226,7 +281,6 @@ def qualify(args):
         statement = source.strip().rstrip(";")
         db = f"coh_{q}_{uuid4().hex[:10]}"
         role = db + "_r"
-        arms = {}
         with scale.fdw.observe_object_store(tcp_nodelay=True) as (port, requests):
             storage = f"http://127.0.0.1:{port}"
             inputs = (namespace, facts, relations, storage, catalog)
@@ -237,43 +291,19 @@ def qualify(args):
                     if build in servers:
                         assert servers[build] == identity
                     servers[build] = identity
-                parity = {name: plan_shape(db, role, statement, name) for name in ("fdw", "managed")}
-                with ranked.latency.at_port(args.strict_port):
-                    parity["strict"] = plan_shape(db, role, statement, "managed")
-                if (parity["fdw"]["subplans"] != parity["managed"]["subplans"]
-                        or parity["strict"] != parity["managed"]):
-                    arms = {build: {"status": "plan_diverged"} for build in BUILDS + ("fdw",)}
-                else:
-                    for build in BUILDS + ("fdw",):
-                        arm = "fdw" if build == "fdw" else "managed"
-                        with ranked.latency.at_port(args.strict_port if build == "strict" else refined_port):
-                            _, _, arms[build], plan = run_arm(db, role, arm, statement, requests, roots)
-                        if plan is not None:
-                            plans[f"{q}.{build}"] = plan
-        complete = [arm for arm in arms.values() if arm["status"] == "ok"]
-        agree = None
-        if len(complete) == 3:
-            agree = len({arm["result_sha256"] for arm in complete}) == 1
-            assert agree, (q, "typed results differ between layouts")
-        qualified = False
-        if agree:
-            shapes = [ranked.latency.plan_shape(plans[f"{q}.{build}"]["Plan"]) for build in BUILDS]
-            candidates = [{s["relation"] for s in arms[build]["scans"]
-                           if s["kind"] == "managed" and s["candidate"] and s["loops"]} for build in BUILDS]
-            qualified = shapes[0] == shapes[1] and candidates[0] == candidates[1] == set(relations)
+                comparison, observed = compare_query(db, role, statement, relations, args.strict_port,
+                                                     refined_port, requests, roots)
+        plans.update({f"{q}.{build}": plan for build, plan in observed.items()})
         results[q] = {
-            "qualified": qualified,
+            **comparison,
             "sql_sha256": entry["sql_sha256"],
             "relations": relations,
             "historical_ranks": {key: entry.get(key) for key in
                                  ("seconds_rank", "requests_rank", "object_bytes_rank")},
-            "rows": complete[0]["rows"] if agree else None,
-            "type_oids": complete[0]["type_oids"] if agree else None,
-            "results_agree": agree,
-            "plan_parity": parity,
-            "arms": arms,
         }
-        print(json.dumps({"query": q, **{build: arms[build]["status"] for build in arms}}), flush=True)
+        print(json.dumps({"query": q, "qualified": comparison["qualified"],
+                          "results_agree": comparison["results_agree"],
+                          **{build: arm["status"] for build, arm in comparison["arms"].items()}}), flush=True)
     return {
         "scale": args.scale,
         "cohort": "ds3-auto",
