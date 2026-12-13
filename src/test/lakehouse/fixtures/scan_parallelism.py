@@ -1,0 +1,77 @@
+"""Check the participant budget against actual parallel-capable scan plans."""
+import os
+import re
+
+from publication_fixture import sql_recorded as sql
+
+
+def check_budget(db, scan, serial):
+    """Return the worker count available to the full launch fixture."""
+    calibrated = os.environ.get("LAKEHOUSE_TEST_VCPUS")
+    cpus = int(calibrated) if calibrated else None
+    assert cpus is None or cpus >= 1
+    opts = ("SET parallel_setup_cost=0; SET parallel_tuple_cost=0; "
+            "SET min_parallel_table_scan_size=0; SET min_parallel_index_scan_size=0; ")
+
+    def workers(settings, analyze=False, query=scan):
+        args = "ANALYZE, TIMING OFF, SUMMARY OFF, " if analyze else ""
+        plan = sql(db, opts + settings + f"EXPLAIN ({args}COSTS OFF) " + query)
+        planned = re.search(r"Workers Planned: (\d+)", plan)
+        if analyze and planned:
+            launched = re.search(r"Workers Launched: (\d+)", plan)
+            assert launched and 0 <= int(launched[1]) <= int(planned[1]), plan
+            if calibrated and cpus <= 8:
+                assert launched[1] == planned[1], plan
+        return int(planned[1]) if planned else 0
+
+    serial_mode = "SET lakehouse.scan_parallelism=1; "
+    auto = "SET lakehouse.scan_parallelism=0; "
+    union = "SELECT sum(score) FROM (SELECT score FROM events UNION ALL SELECT score FROM events) x"
+    assert workers("SET lakehouse.scan_parallelism=2; ", True, union) <= 1
+    assert workers(serial_mode) == 0
+    assert workers("SET max_parallel_workers_per_gather=2; " + serial_mode) == 0
+    assert workers("SET max_parallel_workers_per_gather=0; " + auto) == 0
+    assert workers(auto + "SET max_parallel_workers_per_gather=1; ") <= 1
+    assert sql(db, opts + serial_mode + scan) == serial
+    # Lowering the execution budget must not overwrite a shared cached plan.
+    explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE probe; "
+    reuse = sql(db, opts + "SET plan_cache_mode=force_generic_plan; PREPARE probe AS " + scan +
+                "; EXECUTE probe; " + explain + "SELECT 'lower'; " + serial_mode + explain +
+                "SELECT 'restore'; RESET lakehouse.scan_parallelism; " + explain + "EXECUTE probe;")
+    assert reuse.startswith(serial + "\n") and reuse.endswith("\n" + serial), reuse
+    before, limited, after = re.split(r"\n(?:lower|restore)\n", reuse)
+    assert not re.search(r"Workers Launched: [1-9]", limited), limited
+    planned = re.findall(r"Workers Planned: (\d+)", before)
+    assert planned == re.findall(r"Workers Planned: (\d+)", after), reuse
+    if calibrated and 3 <= cpus <= 8:
+        assert planned == [str(min(3, cpus - 2))], reuse
+        for execution in (before, after):
+            assert re.findall(r"Workers Launched: (\d+)", execution) == planned, execution
+    # In a fresh isolated instance pinned to a known CPU set we can also
+    # assert exact launches. CI containers have variable quotas and GUCs.
+    if calibrated:
+        assert workers("SET max_parallel_workers_per_gather=4; ") == max(0, min(4, cpus - 1) - 1)
+        assert workers("SET max_parallel_workers_per_gather=2; ") == max(0, min(3, cpus - 1) - 1)
+        for setting, requested in (("", 4), (auto, cpus), ("SET lakehouse.scan_parallelism=2; ", 2)):
+            expected = max(0, min(requested, cpus - 1) - 1)
+            actual = workers(setting, analyze=True)
+            assert actual <= expected, (cpus, setting, actual, expected)
+            if cpus <= 8:
+                assert actual == expected, (cpus, setting, actual, expected)
+            assert sql(db, opts + setting + scan) == serial
+            print(f"vCPUs={cpus} participants setting={setting or 'default'} workers={actual}", flush=True)
+
+    # The client may have a different affinity or cgroup from the server.
+    # Probe the eligible server plan with the same explicit cap as the
+    # four-worker case. Calibrated runs additionally check the CPU formula.
+    capacity = workers(auto + "SET max_parallel_workers_per_gather=4; ")
+    assert 0 <= capacity <= 4
+    if calibrated:
+        assert capacity == max(0, min(4, cpus - 2))
+    if capacity < 2:
+        assert workers("", True) <= capacity
+        assert sql(db, opts + scan) == serial
+        print(f"Scan budget passed. Multi-worker checks require two workers, server planned {capacity}.",
+              flush=True)
+        return 0
+    return capacity

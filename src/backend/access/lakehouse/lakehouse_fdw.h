@@ -146,6 +146,10 @@ extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
 extern void lakehouse_join_guard_init(void);
 
 extern bool lakehouse_trivial_count_shape(Query *parse);
+#ifndef LAKEHOUSE_STOCK_FDW
+extern bool lakehouse_is_managed_scan(PlanState *node);
+#endif
+extern int	lakehouse_scan_worker_limit(void);
 extern double lakehouse_parallel_divisor(Path *path);
 
 /* file_inventory.c */

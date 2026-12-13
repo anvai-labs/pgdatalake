@@ -40,6 +40,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/guc.h"
+#include "utils/guc_tables.h"
 #include "utils/memutils.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/cost.h"
@@ -275,6 +276,7 @@ static bool lakehouse_skip_file_head = true;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_OFF;
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = false;
+static int	scan_parallelism = 4;
 int			lakehouse_range_prefetch_concurrency = 4;
 int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
 bool		lakehouse_read_profile_enabled = false;
@@ -445,6 +447,11 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_USERSET, 0,
 							 NULL, assign_parallel_small_ranges, NULL);
+	DefineCustomIntVariable("lakehouse.scan_parallelism",
+							"Maximum lakehouse scan participants including the leader.",
+							"Reserve one available CPU. Zero uses all remaining CPUs, one selects serial scans.",
+							&scan_parallelism, 4, 0, 1025,
+							PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.range_prefetch_concurrency",
 							"Maximum concurrent bounded Parquet range-window requests per open file after continuation.",
 							NULL,
@@ -716,6 +723,34 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 }
 
 /*
+ * Compute the limit once per partial scan candidate. A PostgreSQL setting
+ * supplied by an operator keeps its worker-count semantics, even when
+ * explicitly set to the built-in default. Never modify the core GUC.
+ */
+int
+lakehouse_scan_worker_limit(void)
+{
+	bool		explicit_pg;
+	int			participants;
+	int			workers;
+
+	if (max_parallel_workers_per_gather == 0 || scan_parallelism == 1)
+		return 0;
+
+	explicit_pg = find_option("max_parallel_workers_per_gather", false, false, ERROR)->source != PGC_S_DEFAULT;
+
+	/* Reserve one CPU for the OS and one participant for the leader. */
+	participants = pg_datalake_available_parallelism() - 1;
+	participants = Max(1, participants);
+	if (scan_parallelism > 0)
+		participants = Min(participants, scan_parallelism);
+	workers = Min(participants - 1, max_parallel_workers);
+	if (explicit_pg)
+		workers = Min(workers, max_parallel_workers_per_gather);
+	return workers;
+}
+
+/*
  * The number of processes a partial path's work is spread over.  Mirrors
  * core's get_parallel_divisor (costsize.c), which is not exported: the
  * leader's share shrinks as workers are added.  Shared with managed_scan.c.
@@ -796,13 +831,14 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 		return;
 
 	{
+		int			worker_limit = lakehouse_scan_worker_limit();
 		int			parallel_workers;
 		bool		small_partial = false;
 
 		parallel_workers = compute_parallel_worker(baserel, baserel->pages, -1,
-												   max_parallel_workers_per_gather);
+												   worker_limit);
 		if (parallel_workers == 0 &&
-			max_parallel_workers_per_gather > 0 &&
+			worker_limit > 0 &&
 			baserel->rel_parallel_workers != 0)
 		{
 			/*

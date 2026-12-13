@@ -81,6 +81,20 @@ pub unsafe extern "C" fn pg_datalake_shadow_full_pass(input: *const c_char) -> F
     .unwrap_or_default()
 }
 
+/// Available logical CPUs for this process at planning time. The platform
+/// estimate accounts for affinity and supported CPU quotas. A failed probe
+/// permits only the caller, without launching any additional workers.
+#[no_mangle]
+pub extern "C" fn pg_datalake_available_parallelism() -> i32 {
+    std::panic::catch_unwind(|| {
+        std::thread::available_parallelism()
+            .ok()
+            .and_then(|cpus| i32::try_from(cpus.get()).ok())
+            .unwrap_or(1)
+    })
+    .unwrap_or(1)
+}
+
 /// Static, NUL-terminated version string of the core, in the form
 /// `pgdatalake-core <major>.<minor>.<patch> (<milestone>)`.
 ///

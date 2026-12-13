@@ -319,13 +319,14 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	if (parallel_ok)
 	{
+		int			worker_limit = lakehouse_scan_worker_limit();
 		int			parallel_workers =
 			compute_parallel_worker(rel, rel->pages, -1,
-									max_parallel_workers_per_gather);
+									worker_limit);
 		bool		small_partial = false;
 
 		if (parallel_workers == 0 &&
-			max_parallel_workers_per_gather > 0 &&
+			worker_limit > 0 &&
 			rel->rel_parallel_workers != 0)
 		{
 			/*
@@ -792,6 +793,13 @@ lakehouse_managed_shutdown(CustomScanState *node)
 	lakehouse_origin_stats_flush();
 }
 
+bool
+lakehouse_is_managed_scan(PlanState *node)
+{
+	return IsA(node, CustomScanState) &&
+		((CustomScanState *) node)->methods == &lakehouse_managed_exec_methods;
+}
+
 /*
  * ExecutorRun hook (spec 22 follow-up Slice 2): does this statement hold a
  * managed scan that must not run inside a parallel section?
@@ -827,7 +835,7 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 	{
 		CustomScanState *css = (CustomScanState *) node;
 
-		if (css->methods == &lakehouse_managed_exec_methods)
+		if (lakehouse_is_managed_scan(node))
 		{
 			if (!css->ss.ps.plan->parallel_aware)
 				return true;

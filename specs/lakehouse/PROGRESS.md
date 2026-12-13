@@ -8,6 +8,8 @@
 
 ## Reader and planner performance
 
+2026-12-13 UTC · [Lakehouse scan budget](06-execution.md#lakehouse-scan-budget--2026-12-13) and [worker launch matrix](modules/fixtures/scan-parallelism-20261213.md) on the fork and stock extension.
+
 The dynamic planner statistics provider landed (module 06d). Under
 `lakehouse.stats_source = dynamic` a lakehouse foreign table's statistics
 are read from the snapshot's manifest metrics while planning and fall back

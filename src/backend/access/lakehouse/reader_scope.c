@@ -41,9 +41,10 @@
 
 #include "access/xact.h"
 #include "executor/executor.h"
+#include "nodes/nodeFuncs.h"
 #include "utils/guc.h"
 
-#include "lakehouse.h"
+#include "lakehouse_fdw.h"
 
 typedef struct ReaderScope
 {
@@ -192,6 +193,57 @@ reader_scope_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		leave_scope(tracked_scopes[n_tracked_scopes - 1].id);
 }
 
+/*
+ * Parallel Append or a join may raise the degree after our partial path
+ * was costed. Only narrow the nearest enclosing Gather of our own parallel
+ * scans. Copy its fixed header into the query context so neither a cached
+ * plan nor an unrelated Gather changes. Core launches workers at first
+ * demand and already supports fewer workers than the planned capacity.
+ */
+static bool
+limit_scan_gather(PlanState *node, void *context)
+{
+	PlanState  *parent = context;
+	bool		ours = false;
+
+	if (IsA(node, GatherState) || IsA(node, GatherMergeState))
+		parent = node;
+	else if (parent && node->plan->parallel_aware)
+	{
+		if (IsA(node, ForeignScanState))
+		{
+			ForeignScanState *fs = (ForeignScanState *) node;
+
+			ours = fs->fdwroutine && fs->fdwroutine->IterateForeignScan == lakehouse_IterateForeignScan;
+		}
+#ifndef LAKEHOUSE_STOCK_FDW
+		else
+			ours = lakehouse_is_managed_scan(node);
+#endif
+	}
+	if (ours)
+	{
+		bool		merge = IsA(parent, GatherMergeState);
+		int			workers = merge ? ((GatherMerge *) parent->plan)->num_workers :
+			((Gather *) parent->plan)->num_workers;
+		int			limit = lakehouse_scan_worker_limit();
+
+		if (workers > limit)
+		{
+			Size		size = merge ? sizeof(GatherMerge) : sizeof(Gather);
+			Plan	   *local = MemoryContextAlloc(parent->state->es_query_cxt, size);
+
+			memcpy(local, parent->plan, size);
+			if (merge)
+				((GatherMerge *) local)->num_workers = limit;
+			else
+				((Gather *) local)->num_workers = limit;
+			parent->plan = local;
+		}
+	}
+	return planstate_tree_walker(node, limit_scan_gather, parent);
+}
+
 static void
 reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 {
@@ -215,6 +267,8 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 			prev_scope_start_hook(queryDesc, eflags);
 		else
 			standard_ExecutorStart(queryDesc, eflags);
+		if (queryDesc->plannedstmt->parallelModeNeeded && queryDesc->planstate)
+			limit_scan_gather(queryDesc->planstate, NULL);
 	}
 	PG_CATCH();
 	{
