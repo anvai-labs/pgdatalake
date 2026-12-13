@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## Anvai Lake I/O distribution
+
+2026-12-13 UTC · [Reader Conformance Kit v1](modules/reader-conformance.md)
+packages shared reader checks independently of the combined Rust workspace
+and the PostgreSQL 19 FDW source. [Local source and stock receipts](modules/fixtures/reader-conformance/README.md)
+cover detached packaging and explicit-root integration.
+
 ## Writer and maintenance
 
 | Date UTC | Scope | Evidence |

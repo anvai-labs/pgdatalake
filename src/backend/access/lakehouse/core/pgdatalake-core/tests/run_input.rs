@@ -2,12 +2,9 @@ use pgdatalake_core::catalog::run_input::{RunInputError, RunRecord, RunRequest, 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-const REQUEST: &str =
-    include_str!("../../../../../../../specs/lakehouse/modules/fixtures/run-request-v1.json");
-const RECORD: &str =
-    include_str!("../../../../../../../specs/lakehouse/modules/fixtures/run-input-v1.json");
-const CASES: &str =
-    include_str!("../../../../../../../specs/lakehouse/modules/fixtures/run-wire-cases-v1.json");
+const REQUEST: &str = include_str!("fixtures/run-request-v1.json");
+const RECORD: &str = include_str!("fixtures/run-input-v1.json");
+const CASES: &str = include_str!("fixtures/run-wire-cases-v1.json");
 
 #[test]
 fn both_languages_replay_the_same_wire_inputs() {

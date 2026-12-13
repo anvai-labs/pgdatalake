@@ -26,6 +26,7 @@ on:
       - 'src/test/lakehouse/**'
       - 'src/test/regress/lakehouse/**'
       - 'scripts/*shared_sources.py'
+      - 'scripts/*reader_conformance.py'
       - 'meson.build'
       - 'meson_options.txt'
       - 'src/backend/access/meson.build'
@@ -72,6 +73,7 @@ jobs:
             # paths-filter's default "some" treats a negation as an OR branch.
             native:
               - 'scripts/*shared_sources.py'
+              - 'scripts/*reader_conformance.py'
               - 'src/**'
               - 'meson.build'
               - 'meson_options.txt'
@@ -106,6 +108,10 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          tool="$GITHUB_WORKSPACE/scripts/reader_conformance.py"
+          pin=$(python3 "$tool" build "$RUNNER_TEMP/candidate")
+          python3 "$tool" unpack "$RUNNER_TEMP/candidate" workspace "$RUNNER_TEMP/io" --sha256 "$pin"
+          cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
           cargo test --locked --workspace --release
 
       - name: Install cargo-audit
@@ -404,8 +410,13 @@ jobs:
             make -s -j4
             make -s install
           )
-          make -j4 -C src/backend/access/lakehouse/stock PG_CONFIG="$prefix/bin/pg_config" CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
-          make -C src/backend/access/lakehouse/stock PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
+          tool=scripts/reader_conformance.py
+          pin=$(python3 "$tool" build "$RUNNER_TEMP/candidate")
+          python3 "$tool" unpack "$RUNNER_TEMP/candidate" stock "$RUNNER_TEMP/source" --sha256 "$pin"
+          python3 "$tool" unpack "$RUNNER_TEMP/candidate" reader "$RUNNER_TEMP/kit" --sha256 "$pin"
+          stock="$RUNNER_TEMP/source/src/backend/access/lakehouse/stock"
+          make -j4 -C "$stock" PG_CONFIG="$prefix/bin/pg_config" CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
+          make -C "$stock" PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
 
       - name: Embedded reader wheel, AWS Emulator and Airflow single-user PostgreSQL
         run: |
@@ -416,12 +427,12 @@ jobs:
           export CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
           (cd src/backend/access/lakehouse/core && maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels")
           python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
-          python src/test/lakehouse/fixtures/embedded-package-check.py
+          python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-package-check.py"
           pkg=aws-emulator_1.0.580-1_amd64.deb
           curl -fsSL --retry 2 "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/$pkg" -o "$RUNNER_TEMP/$pkg"
           (cd "$RUNNER_TEMP" && echo "2c9d084856f689cf69bfcbee0972c6927da24da91a1a4fe9a8312e0e9c4daa97  $pkg" | sha256sum -c -)
           dpkg-deb -x "$RUNNER_TEMP/$pkg" "$RUNNER_TEMP/aws-emulator"
-          python src/test/lakehouse/fixtures/glue-emulator-read-check.py "$RUNNER_TEMP/aws-emulator/opt/aws-emulator/bin/aws-emulator"
+          python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py" "$RUNNER_TEMP/aws-emulator/opt/aws-emulator/bin/aws-emulator"
           export PG_BINDIR="$RUNNER_TEMP/stock-pg19/bin"
           make -s -C build/stock-pg19-src/contrib/file_fdw install
           python src/test/lakehouse/examples/airflow/run_demo.py --lakekeeper
@@ -434,11 +445,11 @@ jobs:
           initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
           pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses=''" -w start
           trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
-          python3 src/test/lakehouse/fixtures/embedded-reader-physical-check.py
+          python3 "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py"
           python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$RUNNER_TEMP/stock-pg19/bin" \
             --module "$(pg_config --pkglibdir)/anvai_lake_fdw.so" --server-limit 2
           examples="$PWD/build/src/backend/access/lakehouse/rust-target/release/examples"
-          python3 src/test/lakehouse/fixtures/local-run-arrow-check.py "$examples/liblocal_run_arrow_fixture.so"
+          python3 "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/local-run-arrow-check.py" "$examples/liblocal_run_arrow_fixture.so"
           python3 src/test/lakehouse/fixtures/catalog-run-replay-check.py "$examples/catalog_run_fixture"
           python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino \
             --rust-reader "$examples/published_reader_fixture" --dv-writer "$examples/managed_deletion_vector_fixture"

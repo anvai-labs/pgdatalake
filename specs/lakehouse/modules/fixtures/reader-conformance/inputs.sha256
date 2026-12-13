@@ -1,0 +1,6 @@
+54ec382d28819a23434f6ba3ce918a36985844e64836263a106eb1ecfd8bafda  src/backend/access/lakehouse/core/Cargo.lock
+afd8a95db72a56224b1d15be0a85722ee44f4d1a3fa0483747743eb78c81e478  specs/lakehouse/modules/fixtures/run-request-v1.json
+eee95eeef69d1fb61f91dfd3fe7ff5e422858126efaa61d5c1ec60101369ddcf  specs/lakehouse/modules/fixtures/run-input-v1.json
+151757f12c2396ea7d7ceef5847e7ad943e6ab706670f1964aac0452e71a519e  specs/lakehouse/modules/fixtures/run-wire-cases-v1.json
+6e922603bdfd9f3a759daab3d0fd4d89d2895734c9da763004dcefbd02b15fac  specs/lakehouse/modules/fixtures/embedded-reader-v1.json
+50fad9ea758e37906d25b67abad20ca09afa4337c1f19de05f31dba961dc33c4  src/test/lakehouse/fixtures/embedded_reader_fixture.py

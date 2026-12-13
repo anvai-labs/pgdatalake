@@ -1,5 +1,10 @@
 # 05d · Parquet file emission
 
+**Boundary · 2026-12-13.** This emission contract is the starting point
+for the proposed [Anvai Lake I/O Writer](06a-release-contract.md). Keep
+one implementation across host write paths. The Reader kit cannot qualify
+file emission, mutation, commit or repair.
+
 2026-12-13 UTC · Delivery contract for 05b, 05c, 07, 08, 15 and 22.
 Qualification belongs to the receipts in PROGRESS. Unqualified limits below
 are design choices. This contract adds no new write authority.

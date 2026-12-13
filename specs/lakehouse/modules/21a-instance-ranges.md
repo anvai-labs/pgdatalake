@@ -2,6 +2,11 @@
 
 ## Decision and evidence
 
+The [Anvai Lake I/O package boundary](06a-release-contract.md) keeps
+cache policy under Reader. Artifact compatibility never implies byte sharing
+between hosts. Do not use the private PostgreSQL socket or credential-derived
+IDs as a public protocol.
+
 [21 §6.5](../21-cache-performance-plan.md) introduced validated range reuse.
 [23 §automatic policy](../23-reader-reuse.md#automatic-policy-2026-12-13)
 limited it to one backend. A second session with identical mapping and

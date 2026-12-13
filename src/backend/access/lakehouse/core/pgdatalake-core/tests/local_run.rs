@@ -12,14 +12,8 @@ use pgdatalake_core::{
 
 #[test]
 fn local_directory_acquisition_follows_assignment_and_grant() {
-    let request = RunRequest::decode(include_bytes!(
-        "../../../../../../../specs/lakehouse/modules/fixtures/run-request-v1.json"
-    ))
-    .unwrap();
-    let record = RunRecord::decode(include_bytes!(
-        "../../../../../../../specs/lakehouse/modules/fixtures/run-input-v1.json"
-    ))
-    .unwrap();
+    let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
+    let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
     let input = &record.inputs()["orders"];
     let Some(MetadataIdentity::Sha256(hash)) = &input.metadata_identity else {
         panic!("expected a static assignment");
