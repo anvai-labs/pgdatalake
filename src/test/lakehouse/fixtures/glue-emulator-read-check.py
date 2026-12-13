@@ -1,5 +1,4 @@
 """Read the shared Iceberg v2 fixture using native Glue and S3 on AWS Emulator."""
-from collections import Counter
 import configparser
 from hashlib import sha256
 import json
@@ -20,7 +19,7 @@ def exercise(ready, directory):
     import boto3
     from botocore.config import Config
     from botocore.exceptions import ClientError
-    from embedded_reader_fixture import VECTOR_PATH, materialize
+    from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt, materialize
     from pgdatalake_embedded import Enrollment, RecordedRun
     from pgdatalake_embedded.glue import GlueTable, scan_glue
 
@@ -71,9 +70,7 @@ def exercise(ready, directory):
 
     batches = []
     read(lambda: 1, batches.append)
-    rows = [value for batch in batches for value in batch.column(0).to_pylist()]
-    assert Counter(rows) == Counter([10, 12, 20, 20, 30, None]), rows
-    assert all(batch.schema.field(0).metadata[b"PARQUET:field_id"] == b"7" for batch in batches)
+    receipt = exact_score_receipt(run, batches)
 
     cases = ["exact_rows"]
     def refused(label, expected, permit=lambda: 1):
@@ -115,8 +112,7 @@ def exercise(ready, directory):
         cases.append("absent_table")
     else:
         raise AssertionError("missing Glue table visible")
-    print(json.dumps({"profile": host.profile, "account": account, "region": REGION, "cases": cases,
-                      "snapshot": pin["snapshot_id"], "field_ids": [7], "rows": rows}))
+    print(json.dumps({**receipt, "account": account, "region": REGION, "cases": cases}))
 
 
 def main(binary):

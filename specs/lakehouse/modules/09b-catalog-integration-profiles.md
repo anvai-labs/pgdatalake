@@ -46,6 +46,12 @@ A discovery receipt covers only the observed definitions. An exact-read receipt 
 
 ## Executed MVP examples
 
+Both installed-wheel checks emit JSON containing the table UUID, schema ID,
+snapshot, field IDs, Arrow type and nullability, row values and refusal
+cases. The metadata identity is the SHA-256 of the stored metadata bytes
+for local reads and of the selected manifest list for Glue/S3. Every
+delivered batch must carry exactly one nullable int64 field with ID 7.
+
 The installed Python wheel on Linux returned Iceberg field 7 as nullable int64 at snapshot `9007199254740993` after the fixture publisher exited. AWS Emulator 1.0.580 served signed Glue GetTable and S3 reads for that pin in us-west-2 using its generated credentials and TLS CA. Both paths returned the six-row bag with a null and duplicated 20. The Glue smoke also exercised an ordinary external table, a foreign pointer, a missing Glue record, and grant revocation both before GetTable and after GetTable returned its pointer. [Reproduction](../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md)
 
 Apache Airflow OSS 3.1.8 ran the DAG on stock PostgreSQL 19.0 and the managed 20devel build. It ran a Python task, a single-user PostgreSQL task through file_fdw and a third single-user PostgreSQL task through the project's lakehouse_fdw against Lakekeeper and SeaweedFS. Each returned the same logical pin and row digest. A revoked local grant failed the offline SQL query. The offline and catalog copies have independent storage enrollment. This example qualifies local task execution and SQL row parity. [DAG, setup and boundaries](../../../src/test/lakehouse/examples/airflow/README.md)

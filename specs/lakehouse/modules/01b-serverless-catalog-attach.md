@@ -2,7 +2,16 @@
 
 **Proposed read-only profile.** A job with an approved exact metadata file and snapshot can open an Iceberg table in process. Put the table metadata, manifests, delete files and data on an existing filesystem or object store. Use a publisher's versioned index for shared release names. For a request for the source's current head or its live policy, consult the enrolled authority. An existing provider catalog can serve this path. The [workload experiments](01c-embedded-workload-experiments.md) give the selection rules, counterexamples and release gates.
 
-The public Rust reader has two entry points. `CatalogRunBinding` reopens a recorded pin through the enrolled REST and S3 endpoints. On Linux, `LocalRunBinding` reopens a recorded static pin through a directory supplied by the host. Both use the same visible-row planner and grant checks. The Linux Python wheel now exercises static directory and native Glue/S3 catalog assignments. Static S3, Azure and GCS require their own qualification gates. [Local run binding](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/local_run.rs) · [Catalog replay](01d-run-input-foundation.md#direct-catalog-replay-on-the-reference-installation)
+The public Rust reader supports three replay routes. Each uses the same
+visible-row planner and grant checks.
+
+- `CatalogRunBinding::open` reopens a recorded pin through enrolled REST and S3 endpoints.
+- On Linux, `LocalRunBinding::open` reopens a recorded static pin through a host-supplied directory handle. A path-based host such as the Python wheel uses `LocalRunBinding::open_with_table` to check the assignment, enrolled digest and current direct grant before opening the directory. It rechecks the grant before reading metadata. A denied or stale grant must fail even when the directory is missing. An authorized open preserves the filesystem error.
+- [`S3PublishedTable::open`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/s3_run.rs) asks the host’s native catalog resolver for the metadata URI after checking the assignment and grant. Recheck the grant before storage access. The enrolled S3 endpoint, region and root govern the read. The manifest-list digest identifies the recorded pin.
+
+The Linux Python wheel exercises static directory and native Glue/S3
+catalog assignments. Static S3, Azure and GCS require their own
+qualification gates. [Local run binding](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/local_run.rs) · [Catalog replay](01d-run-input-foundation.md#direct-catalog-replay-on-the-reference-installation)
 
 ## Choose by the state the caller needs
 

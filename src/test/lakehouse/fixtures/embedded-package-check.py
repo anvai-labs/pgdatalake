@@ -1,5 +1,5 @@
 """Exercise the installed Linux reader through its public Python API."""
-from collections import Counter
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from embedded_reader_fixture import VECTOR_PATH
+from embedded_reader_fixture import VECTOR_PATH, exact_score_receipt
 
 
 def read(root, published_root, pointer):
@@ -21,15 +21,43 @@ def read(root, published_root, pointer):
                             snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"], field_ids=[7],
                             witness_kind="sha256", witness=digest)
     batches = []
-    def scan(permit, receive, *, assignment=run, **limits):
-        scan_local(enrollment, assignment, directory=root, published_root=published_root,
+    def scan(permit, receive, *, assignment=run, directory=root, **limits):
+        scan_local(enrollment, assignment, directory=directory, published_root=published_root,
                    metadata_uri=f"{published_root}/metadata/{pointer.name}", metadata_sha256=digest,
                    authorize=permit, on_batch=receive, **limits)
 
+    # A missing directory distinguishes an authorized filesystem open
+    # from a refusal made before the host acquired a directory handle.
+    cases = []
+    for label, assignment, generation, expected, calls in (
+        ("unassigned_alias", replace(run, alias="other"), 7, ValueError, 0),
+        ("grant_denied_before_directory", run, None, PermissionError, 1),
+        ("stale_generation", run, 8, ValueError, 1),
+        ("authorized_missing_directory", run, 7, FileNotFoundError, 1),
+    ):
+        checked = []
+        def grant():
+            checked.append(generation)
+            return generation
+        try:
+            scan(grant, batches.append, assignment=assignment, directory=root / "missing")
+        except expected:
+            assert len(checked) == calls and not batches, (label, checked, batches)
+            cases.append(label)
+        else:
+            raise AssertionError(label)
+
     scan(lambda: 7, batches.append)
-    values = [v for batch in batches for v in batch.column(0).to_pylist()]
-    assert Counter(values) == Counter([10, 12, 20, 20, 30, None]), values
-    assert all(b.schema.field(0).metadata[b"PARQUET:field_id"] == b"7" for b in batches)
+    receipt = exact_score_receipt(run, batches)
+    cases.append("exact_rows")
+    revoked = []
+    try:
+        scan(lambda: None if revoked else 7, revoked.append)
+    except PermissionError:
+        assert len(revoked) == 1
+        cases.append("revoked_after_first_batch")
+    else:
+        raise AssertionError("revoked grant allowed another batch")
     count_only = RecordedRun.exact(enrollment, run_id=run.run_id, alias=run.alias, source="static_metadata",
                                    snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"], field_ids=[],
                                    witness_kind="sha256", witness=digest)
@@ -59,10 +87,12 @@ def read(root, published_root, pointer):
         assert "generation" in str(error)
     else:
         raise AssertionError("boolean accepted as a grant")
-    print("installed local reader verified rows, field ID, retained budget and callback errors")
+    print(json.dumps({**receipt, "cases": cases}))
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("this smoke requires Python assertions")
     if sys.argv[1:2] == ["read"]:
         read(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
     else:

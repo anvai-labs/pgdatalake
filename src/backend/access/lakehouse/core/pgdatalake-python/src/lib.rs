@@ -1,5 +1,6 @@
 //! Python host for the public published-run reader.
 #![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
 
 use std::{cell::RefCell, fs::File, path::PathBuf};
 
@@ -185,17 +186,22 @@ impl Worker {
         metadata_sha256: &str,
     ) -> PyResult<()> {
         py.detach(|| {
-            let table =
-                LocalPublishedTable::new(File::open(directory)?, self.host.published_root.clone())
-                    .map_err(|e| scan_error(&e))?;
-            let binding = LocalRunBinding {
-                table: &table,
-                enrollment: self.host.enrollment(),
+            let errors = RefCell::new(None);
+            let opened = LocalRunBinding::open_with_table(
+                &self.host.enrollment(),
+                self.assignment(),
                 metadata_uri,
                 metadata_sha256,
-            };
-            let errors = RefCell::new(None);
-            let opened = binding.open(self.assignment(), self.limits(), |_| self.grant(&errors));
+                self.limits(),
+                || self.grant(&errors),
+                || {
+                    let directory = File::open(directory).map_err(|error| {
+                        errors.replace(Some(error.into()));
+                        VisibleReadError::Unavailable("host directory open failed".into())
+                    })?;
+                    LocalPublishedTable::new(directory, self.host.published_root.clone())
+                },
+            );
             self.deliver(opened, &errors)
         })
     }
