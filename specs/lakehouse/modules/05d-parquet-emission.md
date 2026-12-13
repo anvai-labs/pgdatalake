@@ -138,6 +138,23 @@ path there. This avoids comparing encoded bytes under the wrong ordering
 and re-encoding an untouched value on UPDATE. Build JSON separators from
 the visible column sequence, even after the first physical column drops.
 
+### Matched Q35 layout controls · 2026-12-13
+
+Use the [two-host qualification procedure](../../../scripts/perf/q35_layouts.md)
+for a file-count comparison. Materialize the pinned SF10 source once,
+then feed the same ordinal ranges to each width. Within a width hold
+the codec, values, row groups, reader settings and bound dimensions
+fixed. Change the publication boundary only. Compare the original
+three-column projection and all 34 columns separately. Preserve each
+attempt's counters and verify digests, including a separate all-column
+check. Report timing as provisional unless host conditions are known.
+
+Require a complete emission log and both host receipts for a cross-host
+comparison. The offline comparison rejects mismatched settings, package
+source commit, file fingerprints, row groups, pins or incomplete samples.
+This control does not attribute the reader's remaining requests to file
+count, isolate CPU costs or determine a production size default.
+
 ## Manifest replacement and repeated COW · 2026-12-13
 
 Follow the [Iceberg manifest rules](https://iceberg.apache.org/spec/#manifest-schema).
