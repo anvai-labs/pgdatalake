@@ -193,6 +193,18 @@ class ArmSpecTests(unittest.TestCase):
 
 
 class SweepRowTests(unittest.TestCase):
+    def test_unavailable_delivery_is_never_a_zero_hit_measurement(self):
+        arm = Arm("test")
+        arm.cur = mock.Mock()
+        arm.has_delivery = False
+        self.assertIsNone(arm.delivery())
+        arm.cur.execute.assert_not_called()
+        arm.has_delivery = True
+        for value in (None, "null", "[]", '{"version":true}', '{"version":1.0}', '{"version":2}'):
+            with self.subTest(value=value):
+                arm.cur.fetchone.return_value = (value,)
+                self.assertIsNone(arm.delivery())
+
     def test_delivery_uses_server_totals_and_never_bills_cache_hits(self):
         from tpcds_sweep import delivery_delta
         start = dict(handle_hits=1, handle_bytes=40, memory_hits=2, memory_bytes=100,

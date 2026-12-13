@@ -279,8 +279,11 @@ class Arm:
         if not self.has_delivery:
             return None
         self.cur.execute("SELECT lakehouse.cache_delivery_stats(true)::text")
-        data = json.loads(self.cur.fetchone()[0])
-        return data if data.get("version") == 1 else None
+        raw = self.cur.fetchone()[0]
+        data = json.loads(raw) if raw is not None else None
+        if not isinstance(data, dict) or type(data.get("version")) is not int:
+            return None
+        return data if data["version"] == 1 else None
 
     def reset(self):
         self.cur.execute("SELECT lakehouse.origin_stats_reset()")

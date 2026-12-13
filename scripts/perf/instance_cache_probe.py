@@ -216,22 +216,30 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
     # no single isolated reference transfer.
     cold_bytes = {}
 
-    def record(step, warm, parallel, delta):
+    def record(step, warm, parallel, delta, server=None):
         data = [(path,n) for path, part, n in traffic if part and path.endswith(".parquet")]
         probes = sum(n == 1 for _, n in data)
         total = sum(n for _, n in data)
         print(json.dumps(dict(step=step, ranges=len(data), probes=probes, data_bytes=total, delivery=delta)), flush=True)
         assert len(set(p for p, _ in data)) == files
-        if warm and "--pressure-no-disk" in sys.argv:
-            assert total > files
-        elif warm:
-            assert len(data) == probes == total == files
+        served = delta["memory_bytes"] + delta["disk_bytes"]
+        # Even a cold scan can serve overlapping requests from earlier
+        # reads in that same scan. Count logical delivery on both sides.
+        demand = total - probes + served + delta["handle_bytes"]
+        assert delta["validation_probes"] == delta["validated_objects"] == probes, (step, delta)
+        if server is not None:
+            assert (server["range_gets"], server["range_bytes"]) == (len(data), total), server
+        if warm:
+            if "--pressure-no-disk" in sys.argv:
+                assert total > files and delta["disk_bytes"] == 0
+            else:
+                assert len(data) == probes == total == files and served > 0
             if parallel in cold_bytes:
-                assert delta["memory_bytes"] + delta["disk_bytes"] == cold_bytes[parallel], (step, delta)
+                assert demand == cold_bytes[parallel], (step, delta, total)
         else:
             assert probes == 0 and total > files
-            cold_bytes[parallel] = total
-        return data[0][0]
+            cold_bytes[parallel] = demand
+        return data[0][0], delta
 
     def run(cursor, step, table="events", warm=True, parallel=False):
         before = delivery(cursor, True)
@@ -249,9 +257,6 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             cursor.execute("DROP TABLE answer")
         after = delivery(cursor, True)
         delta = {k: after[k] - before[k] for k in after if k != "version"}
-        if "--pressure-no-disk" not in sys.argv:
-            assert delta["validation_probes"] == delta["validated_objects"] == (files if warm else 0), (step, delta)
-            assert (delta["memory_bytes"] + delta["disk_bytes"] > 0) == warm, (step, delta)
         return record(step, warm, parallel, delta)
 
     if "--no-owner" in sys.argv:
@@ -276,9 +281,9 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             list(group.map(fill,range(4)))
         data=[n for p,part,n in traffic if part and p.endswith(".parquet")]
         print(json.dumps(dict(step="cold_race", clients=4, requests=len(data),data_bytes=sum(data))))
-        path = run(cur, "workers_after_race", parallel=True)
+        path, _ = run(cur, "workers_after_race", parallel=True)
     else:
-        path = run(cur, "workers_fill", warm=False, parallel=True)
+        path, _ = run(cur, "workers_fill", warm=False, parallel=True)
     run(cur, "new_workers", parallel=True)
     with closing(psycopg2.connect(dbname=db)) as other:
         other.autocommit = True
@@ -286,11 +291,11 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
             configure(second, True)
             if "--managed" in sys.argv:
                 second.execute("SELECT lakehouse.request_stats_reset()")
-            run(second, "second_connection")
+            _, serial = run(second, "second_connection")
             if "--managed" in sys.argv:
                 second.execute("SELECT lakehouse.request_stats()->'delivery_v1'")
                 stats = second.fetchone()[0]
-                assert stats["memory_bytes"] + stats["disk_bytes"] > 0 and stats["validated_objects"] == files
+                assert stats == dict(serial, version=1), (stats, serial)
                 before_reset = delivery(second, False)
                 second.execute("SELECT lakehouse.request_stats_reset()")
                 second.execute("SELECT lakehouse.request_stats()->'delivery_v1'")
@@ -303,12 +308,11 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
                 try:
                     arm.open(f"dbname={db}")
                     arm.reset()
+                    traffic.clear()
                     arm.cur.execute(QUERY + "events")
                     assert tuple(map(int, arm.cur.fetchone())) == expected
                     _, server, _, delta = arm.ledgers()
-                    assert delta["validated_objects"] == files, delta
-                    assert server["range_gets"] == server["range_bytes"] == files, server
-                    assert delta["memory_bytes"] + delta["disk_bytes"] > 0
+                    record("sweep", True, False, delta, server)
                 finally:
                     arm.close()
             denied.add(path)

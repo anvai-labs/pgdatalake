@@ -2,7 +2,7 @@
   "evidence": "Local PostgreSQL runtime and loopback Iceberg fixture",
   "base": "62c792efc29",
   "fixture": "scripts/perf/instance_cache_probe.py",
-  "fixture_sha256": "cdd352fd0a5e72e5601b3107cd3f7090c85bb759609f271f4310b3105e38be58",
+  "fixture_sha256": "09a4eaffc7b99d09550d33295350792b6eb604a6e51410f33716aab94e931456",
   "runs": [
     {
       "package": "fork 1.46",
@@ -71,6 +71,22 @@
             "memory_bytes": 2887776,
             "validated_objects": 12,
             "validation_probes": 12
+          }
+        },
+        {
+          "step": "sweep",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "handle_hits": 0,
+            "handle_bytes": 0,
+            "memory_hits": 29,
+            "memory_bytes": 2887776,
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "validation_probes": 12,
+            "validated_objects": 12
           }
         },
         {
@@ -254,6 +270,180 @@
             "memory_bytes": 2887776,
             "validated_objects": 12,
             "validation_probes": 12
+          }
+        }
+      ]
+    },
+    {
+      "package": "fork 1.46",
+      "artifact_sha256": "81aa298a48739900719b0d89cb08ac8c0e737a4528c33d1fd5eda64c3ae10f67",
+      "command": "python3 scripts/perf/instance_cache_probe.py --managed --large",
+      "startup": {},
+      "events": [
+        {
+          "step": "workers_fill",
+          "ranges": 74,
+          "probes": 0,
+          "data_bytes": 36715914,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 14,
+            "handle_bytes": 0,
+            "memory_bytes": 840,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "new_workers",
+          "ranges": 16,
+          "probes": 16,
+          "data_bytes": 16,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 88,
+            "handle_bytes": 0,
+            "memory_bytes": 36716754,
+            "validated_objects": 16,
+            "validation_probes": 16
+          }
+        },
+        {
+          "step": "sweep",
+          "ranges": 16,
+          "probes": 16,
+          "data_bytes": 16,
+          "delivery": {
+            "handle_hits": 0,
+            "handle_bytes": 0,
+            "memory_hits": 84,
+            "memory_bytes": 36732814,
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "validation_probes": 16,
+            "validated_objects": 16
+          }
+        }
+      ]
+    },
+    {
+      "package": "fork 1.46",
+      "artifact_sha256": "81aa298a48739900719b0d89cb08ac8c0e737a4528c33d1fd5eda64c3ae10f67",
+      "command": "python3 scripts/perf/instance_cache_probe.py --managed --pressure-no-disk",
+      "startup": {
+        "lakehouse.instance_cache_memory": "512kB",
+        "lakehouse.instance_cache_disk": "0"
+      },
+      "events": [
+        {
+          "step": "workers_fill",
+          "ranges": 34,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "new_workers",
+          "ranges": 34,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "sweep",
+          "ranges": 29,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "handle_hits": 0,
+            "handle_bytes": 0,
+            "memory_hits": 0,
+            "memory_bytes": 0,
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "validation_probes": 0,
+            "validated_objects": 0
+          }
+        }
+      ]
+    },
+    {
+      "package": "fork 1.46",
+      "artifact_sha256": "81aa298a48739900719b0d89cb08ac8c0e737a4528c33d1fd5eda64c3ae10f67",
+      "command": "python3 scripts/perf/instance_cache_probe.py --managed",
+      "startup": {
+        "lakehouse.instance_cache_memory": "512kB",
+        "lakehouse.instance_cache_disk": "12MB"
+      },
+      "events": [
+        {
+          "step": "workers_fill",
+          "ranges": 34,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "new_workers",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 34,
+            "disk_bytes": 2887776,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "sweep",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "handle_hits": 0,
+            "handle_bytes": 0,
+            "memory_hits": 0,
+            "memory_bytes": 0,
+            "disk_hits": 29,
+            "disk_bytes": 2887776,
+            "validation_probes": 12,
+            "validated_objects": 12
           }
         }
       ]

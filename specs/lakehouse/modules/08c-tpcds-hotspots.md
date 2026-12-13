@@ -642,7 +642,14 @@ are execution means including warm-ups and failed attempts in that window.
 from completed server origin operations, including validation. The existing
 `request_usd`, `requests` and `object_bytes` stay backend-only. Neither
 estimate is a bill. Missing, inaccessible or incompatible delivery data
-leaves the new delivery columns empty.
+leaves the new delivery columns empty. Require integer version 1.
+
+The [loopback controls](fixtures/cache-delivery-v1.json) isolate Parquet
+ranges with one-byte validations and no other one-byte reads. Reconcile
+demand as transferred range bytes less those probes plus all three local
+tiers. A cold scan can reuse an earlier extent during the same scan. A
+repeat under pressure can fetch some or all payload again. Compare equal
+projection and parallel settings, and keep the provider trace independent.
 
 **Writer controls.** Manual and background publication must agree for the
 same durable policy. A session SET alone is a negative control there.
