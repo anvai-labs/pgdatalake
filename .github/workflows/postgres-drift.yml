@@ -1,0 +1,24 @@
+name: postgres-drift
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Compare both fork branches with the same PostgreSQL tip
+        run: |
+          git fetch --no-tags --depth=1 origin refs/heads/lakehouse-dev:refs/remotes/origin/lakehouse-dev
+          git fetch --no-tags --depth=512 https://github.com/postgres/postgres.git refs/heads/master:refs/remotes/upstream/master
+          scripts/check_postgres_sync.sh upstream/master origin/main origin/lakehouse-dev
