@@ -75,4 +75,4 @@ before enabling the rewrite. Grouping can change floating-point addition
 order and a default CTE can skip unrequested years. Use exact decimal
 inputs for reproducible totals and `AS MATERIALIZED` to retain an explicit
 evaluation fence. The [stock fixture](../../../../test/lakehouse/fixtures/stock-pivot-check.py)
-checks the shipped q4 and q11 SQL against DuckDB on a disposable database.
+checks the shipped q4, q11 and query78 SQL against DuckDB on a disposable database.

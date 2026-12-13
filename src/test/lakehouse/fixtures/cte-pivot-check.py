@@ -749,6 +749,25 @@ def main():
         assert "cte-pivot: folded 2 references into 2 keys" in q74_err, q74_err
         assert q74_on.strip() == q74_off.strip() == "1|10|200", (q74_on, q74_off)
 
+        # Preserve the integer membership proof boundary before constant folding.
+        for expr, eligible in (("2001+1", True), ("2002+cust-cust", False),
+                               ("4004/2", False), ("NULL", False)):
+            case = fixed_max.replace("2001, 2002", "2001, " + expr)
+            normal, _ = psql_both(name, "SET lakehouse.cte_pivot = off; " + case)
+            folded, debug = psql_both(name, "SET client_min_messages = debug1; "
+                                      "SET lakehouse.cte_pivot = on; " + case)
+            assert ("cte-pivot: folded" in debug) == eligible, (expr, debug)
+            assert folded == normal, (expr, folded, normal)
+
+        overflow = fixed_max.replace("2001, 2002", "2001, 2147483647+1")
+        for fold in ("off", "on"):
+            stmt = f"SET client_min_messages=debug1; SET lakehouse.cte_pivot={fold}; " + overflow
+            result = subprocess.run(PSQL + ["-v", "VERBOSITY=verbose", "-d", name],
+                                    input=stmt, capture_output=True, text=True, timeout=35)
+            assert result.returncode and "ERROR:  22003:" in result.stderr, result
+            assert "cte-pivot: folded" not in result.stderr, result.stderr
+
+
         # ---- Round-1 review hardening pins: every adversarial shape must
         # match gate=off bit-for-bit with zero crashes or planner errors.
         sql(name, """

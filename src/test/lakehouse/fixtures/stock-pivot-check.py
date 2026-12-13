@@ -18,7 +18,8 @@ parity = import_module("cte-pivot-parity")
 pivot = import_module("cte-pivot-check")
 origins = import_module("managed-v3-delete-guard").origins
 TABLES = ("customer", "date_dim", "store_sales", "catalog_sales", "web_sales")
-TYPES = {"INTEGER": "int", "BIGINT": "long", "DOUBLE": "double", "VARCHAR": "string"}
+TYPES = {"INTEGER": "int", "BIGINT": "long", "DOUBLE": "double", "VARCHAR": "string",
+         "DECIMAL(7,2)": "decimal(7, 2)"}
 LOAD = "\\pset null '<NULL>'\nLOAD 'anvai_lake_fdw'; SET lakehouse.stats_source = recorded; "
 
 
@@ -127,7 +128,7 @@ def exercise(db, oracle, root):
             CREATE FOREIGN TABLE unrelated.date_child () INHERITS (public.inherited_date)
                 SERVER other OPTIONS (table '{db}.date_dim', snapshot_id '501');
         """)
-        for n, copies in [(4, 64), (11, 16)]:
+        for n, copies in [(4, 64), (11, 16), (78, 16)]:
             query = (parity.QUERIES / f"query{n}.sql").read_text()
             rows = oracle.execute(query).fetchall()
             assert sum(row[0] == "shared" for row in rows) == copies

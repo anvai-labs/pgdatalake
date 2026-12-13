@@ -1,4 +1,4 @@
-"""Check the shipped TPC-DS q4 and q11 SQL on one portable adversarial dataset.
+"""Check the shipped TPC-DS q4, q11 and q78 SQL on one portable adversarial dataset.
 
 The unchanged PostgreSQL plan and DuckDB independently determine the answer.
 Use exact small integers represented as doubles and binary-exact ratios. This
@@ -48,7 +48,8 @@ def fixture(seed):
                 {prefix}_ext_list_price double precision,
                 {prefix}_ext_wholesale_cost double precision,
                 {prefix}_ext_discount_amt double precision,
-                {prefix}_ext_sales_price double precision);
+                {prefix}_ext_sales_price double precision,
+                {prefix}_net_paid numeric(7,2));
         """)
         rows = []
         for key in range(1, 29):
@@ -64,9 +65,12 @@ def fixture(seed):
                     amount = "NULL"           # present group with NULL measure
                 if key == 5 and date == 2:
                     amount = 0                # guarded zero denominator
+                # The fixed-scale MAX query compares 1999 and 2000. Make
+                # web sales grow faster than store sales for the shared key.
+                paid = 2 * amount if prefix == "ws" and date == 3 else amount
                 # Duplicate facts and one hot key exercise repeated contributions.
                 for _ in range(64 if key == 6 else 2):
-                    rows.append(f"({key},{date},{amount},0,0,0)")
+                    rows.append(f"({key},{date},{amount},0,0,0,{paid})")
         rng.shuffle(rows)
         ddl.append(f"INSERT INTO {table} VALUES " + ",".join(rows) + ";")
     return "\n".join(ddl)
@@ -102,12 +106,12 @@ def check(seed):
             # participate in the join. The original has no such pair.
             sparse = """
                 INSERT INTO customer VALUES (29,'missing','f29','last','Y','CA',NULL,'m29');
-                INSERT INTO store_sales VALUES (29,1,1,0,0,0);
-                INSERT INTO web_sales VALUES (29,1,1e-100,0,0,0),(29,2,1e308,0,0,0);
+                INSERT INTO store_sales VALUES (29,1,1,0,0,0,NULL);
+                INSERT INTO web_sales VALUES (29,1,1e-100,0,0,0,NULL),(29,2,1e308,0,0,0,NULL);
             """
             oracle.execute(sparse)
             sql(db, sparse)
-            for n, copies in [(4, 64), (11, 16)]:
+            for n, copies in [(4, 64), (11, 16), (78, 16)]:
                 query = (QUERIES / f"query{n}.sql").read_text()
                 rows = oracle.execute(query).fetchall()
                 expected = ["|".join("<NULL>" if x is None else x for x in row) for row in rows]
