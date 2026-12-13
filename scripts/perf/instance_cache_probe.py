@@ -26,6 +26,58 @@ def configure(cur, shared):
         cur.execute("SET lakehouse.instance_cache=off")
 
 
+def one_file(directory, location, table_id, files, rows_per_file):
+    """One claimed file must retain its generation as the cursor advances."""
+    origin = fixture.fixture.analyze
+    rows = files * rows_per_file
+    path = directory / "f0.parquet"
+    data = origin.pa.Table.from_arrays(
+        [origin.pa.array(range(rows), type=origin.pa.int64()), origin.pa.array(["g0"]*rows)],
+        schema=origin.parquet_schema(origin.FIELDS))
+    origin.pq.write_table(data, path, row_group_size=rows_per_file, store_schema=False)
+    origin.write_snapshot(directory, location, table_id, origin.FIELDS, [path], rows)
+
+
+def cursor_control(cur, traffic, size, files, denied):
+    configure(cur, True)
+
+    def reads():
+        return [n for p, part, n in traffic if part and p.endswith(".parquet")]
+
+    def drain(setting):
+        cur.execute("BEGIN; DECLARE stream CURSOR FOR SELECT * FROM events")
+        cur.execute("FETCH 1 FROM stream")
+        assert cur.fetchone() == (0, "g0")
+        traffic.clear()
+        cur.execute("SET LOCAL lakehouse." + setting)
+        cur.execute("MOVE ALL FROM stream")
+        assert cur.rowcount == size - 1
+        after = reads()
+        cur.execute("ROLLBACK")
+        assert after and min(after) > 1, (setting, after)
+        print(json.dumps(dict(cursor_bypass=setting, data_bytes=sum(after))))
+
+    def scan():
+        traffic.clear()
+        cur.execute(QUERY + "events")
+        assert tuple(map(int, cur.fetchone())) == (size, size*(size-1)//2, 1)
+        return reads()
+
+    if "--no-owner" in sys.argv:
+        cur.execute("BEGIN; SET LOCAL lakehouse.cross_execution_cache=0; "
+                    "DECLARE c CURSOR FOR SELECT * FROM events; "
+                    "RESET lakehouse.cross_execution_cache; MOVE ALL FROM c; ROLLBACK")
+        cur.execute("SET lakehouse.instance_cache=off")
+        assert min(scan()) > 1
+        return
+    drain("cross_execution_cache=0")
+    assert sum(scan()) > 1, "a disabled cursor published new data"
+    assert scan() == [1]
+    for setting in ("cross_execution_cache=0", "instance_cache=off", "disk_cache_max_bytes=0"):
+        drain(setting)
+        assert scan() == [1], "session bypass purged owner data"
+
+
 def control(cur, traffic, size, files, denied):
     db = cur.connection.info.dbname
     expected = (size, size * (size-1) // 2, 3)
@@ -158,6 +210,9 @@ if __name__ == "__main__":
     subprocess.run(["createdb",name],check=True)
     try:
         with TemporaryDirectory() as tmp:
-            fixture.probe(name,Path(tmp),"--large" in sys.argv,False,control=control)
+            if "--cursor" in sys.argv:
+                fixture.probe(name,Path(tmp),False,False,control=cursor_control,materialize=one_file)
+            else:
+                fixture.probe(name,Path(tmp),"--large" in sys.argv,False,control=control)
     finally:
         subprocess.run(["dropdb",name],check=True)

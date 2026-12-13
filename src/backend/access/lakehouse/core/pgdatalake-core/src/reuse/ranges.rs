@@ -132,6 +132,7 @@ fn uncovered<T>(
 struct Index {
     disk: Cold,
     evicted: Vec<(Id, File)>,
+    pending_spill: u64,
     capacity: u64,
     disqualified: bool,
     order: BTreeSet<(u64, Id)>,
@@ -202,6 +203,11 @@ impl Index {
             gaps.clear();
             gaps.push(offset..end);
         }
+        // Release retired payload before allocating a replacement. The owner
+        // will retry against the remaining coverage after the spill.
+        if !self.evicted.is_empty() {
+            return;
+        }
         self.tick += 1;
         let file = self.files.entry(id).or_insert_with(|| {
             self.used += OVERHEAD;
@@ -233,6 +239,7 @@ impl Index {
 pub(crate) struct Admissions(Mutex<BTreeMap<Id, Arc<Lease>>>);
 
 pub(crate) struct Lease {
+    private_backend: bool,
     instance: Option<Client>,
     pool: Pool,
     disk: Cold,
@@ -350,6 +357,7 @@ fn bind_in(
     let lease = admissions.entry(id).or_insert_with(|| {
         let disk = locked(&pool).disk.clone();
         Arc::new(Lease {
+            private_backend: domain.is_none() && instance.is_none(),
             instance,
             disk,
             pool,
@@ -416,6 +424,14 @@ impl Lease {
         result
     }
 
+    fn may_reuse(&self) -> bool {
+        if !crate::cache::enabled() {
+            return false;
+        }
+        let index = locked(&self.pool);
+        index.capacity > 0 && !index.disqualified
+    }
+
     pub(crate) async fn read(
         &self,
         io: &StorageIo,
@@ -432,9 +448,11 @@ impl Lease {
                 let mut index = locked(&self.pool);
                 index.discard(&self.id);
                 cold(&self.disk).forget(&self.id);
-                // The transport cannot distinguish malformed answers from other
-                // HTTP failures. Stop admitting new files until an explicit reset.
-                if matches!(error, StorageError::Http(_)) {
+                // Only a backend-private pool has the legacy administrator reset.
+                // A recorded run quarantines this object, leaving independent
+                // files and enrollments usable. An owner never takes a purge
+                // instruction from a failed client.
+                if self.private_backend && matches!(error, StorageError::Http(_)) {
                     index.disqualified = true;
                     cold(&self.disk).clear();
                     index.files.clear();
@@ -462,6 +480,7 @@ impl Lease {
             .pin
             .get_or_init(|| async {
                 let candidate = match &self.instance {
+                    _ if !self.may_reuse() => None,
                     Some(client) => client.candidate(self.id),
                     None => ReaderCache::from_pool(&self.pool).candidate(&self.id),
                 };
@@ -497,7 +516,7 @@ impl Lease {
         let response = if let Some(response) = first {
             response
         } else {
-            if crate::cache::enabled() {
+            if self.may_reuse() {
                 let hit = match &self.instance {
                     Some(client) => client.lookup(self.id, self.len, pin, start, size),
                     None => ReaderCache::from_pool(&self.pool)
@@ -519,7 +538,7 @@ impl Lease {
             }
             response
         };
-        if crate::cache::enabled() {
+        if self.may_reuse() {
             match &self.instance {
                 Some(client) => client.publish(self.id, self.len, pin, start, &response.0),
                 None => ReaderCache::from_pool(&self.pool).publish(

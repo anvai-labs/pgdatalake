@@ -353,3 +353,52 @@ fn rotation_discards_old_extents_and_respects_both_ceilings() {
     }
     assert!(cache.candidate(&[2; 32]).is_none());
 }
+
+#[test]
+fn pending_spill_stays_charged_and_concurrent_admissions_decline() {
+    let budget = 4096;
+    let cache = ReaderCache::new(budget, 16384);
+    let tag = Arc::<str>::from("stable");
+    cache.publish([0; 32], 2048, &tag, 0, &[0; 2048]);
+    let disk = locked(&cache.pool).disk.clone();
+    let stopped = cold(&disk);
+    let publisher = cache.clone();
+    let first_tag = tag.clone();
+    let writer =
+        std::thread::spawn(move || publisher.publish([1; 32], 2048, &first_tag, 0, &[1; 2048]));
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while locked(&cache.pool).pending_spill == 0 {
+        assert!(std::time::Instant::now() < limit);
+        std::thread::yield_now();
+    }
+    let (done, completed) = std::sync::mpsc::channel();
+    let mut racers = Vec::new();
+    for id in 2..=16 {
+        let cache = cache.clone();
+        let tag = tag.clone();
+        let done = done.clone();
+        racers.push(std::thread::spawn(move || {
+            cache.publish([id; 32], 2048, &tag, 0, &[id; 2048]);
+            let _ = done.send(());
+        }));
+    }
+    drop(done);
+    let all_declined = (0..racers.len()).all(|_| {
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok()
+    });
+    let charges = {
+        let index = locked(&cache.pool);
+        (index.pending_spill, index.used)
+    };
+    drop(stopped);
+    for racer in racers {
+        racer.join().unwrap();
+    }
+    assert!(all_declined);
+    assert_eq!(charges, (budget, 0));
+    writer.join().unwrap();
+    assert_eq!(locked(&cache.pool).pending_spill, 0);
+    assert_eq!(cache.lookup(&[1; 32], 2048, &tag, 0, 1).unwrap(), vec![1]);
+}

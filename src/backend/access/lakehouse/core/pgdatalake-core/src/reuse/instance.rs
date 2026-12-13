@@ -11,7 +11,12 @@ pub(crate) struct Client {
 }
 
 thread_local! {
+    static PERMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static CURRENT: RefCell<Option<Client>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn permit(enabled: bool) {
+    PERMITTED.set(enabled);
 }
 
 pub(crate) fn current_client() -> Option<Client> {
@@ -106,7 +111,7 @@ impl Client {
     }
 
     fn exchange(&self, request: &Request, body: &[u8]) -> Option<Vec<u8>> {
-        if !self.available() || request.size > MAX_BODY {
+        if !self.available() || !PERMITTED.get() || request.size > MAX_BODY {
             return None;
         }
         #[cfg(target_os = "linux")]

@@ -143,11 +143,12 @@ def check_projection(cur, traffic, size, files, split_bucket):
             assert data and min(data) > 1
 
 
-def probe(db, directory, capacity, validated, split_bucket=False, control=None):
+def probe(db, directory, capacity, validated, split_bucket=False, control=None, materialize=None):
     files, rows = (16, 500_000) if capacity else (12, 40_000)
     size = files * rows
     location = f"s3://warehouse/{db}"
-    fixture.analyze.materialize(directory, location, uuid4(), files=files, rows_per_file=rows)
+    build = materialize or fixture.analyze.materialize
+    build(directory, location, uuid4(), files=files, rows_per_file=rows)
     objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
     route = f"/v1/enrolled/namespaces/{db}/tables/events"
     config = "/v1/config?warehouse=smoke"

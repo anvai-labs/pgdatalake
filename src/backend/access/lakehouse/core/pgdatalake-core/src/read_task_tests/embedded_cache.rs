@@ -161,6 +161,14 @@ fn embedded_cache_rechecks_each_recorded_open_and_reuses_only_data() {
             assert!(other.unwrap()[0].if_match.is_none());
         }
     }
+    // One transport failure cannot disable other files or other opens on a
+    // long-lived host. The affected file must be reloaded and may recover.
+    origin.script(FIRST_PATH, Answer::Status(400));
+    assert!(scan(false, 1, Some(&cache)).is_err());
+    let retry = scan(false, 1, Some(&cache)).unwrap();
+    assert!(retry[0].if_match.is_none());
+    assert_eq!(retry.iter().filter(|r| r.path.ends_with(LATER)).count(), 1);
+    assert_eq!(scan(false, 1, Some(&cache)).unwrap().len(), 2);
     origin.script(FIRST_PATH, Answer::Status(403));
     assert!(scan(false, 1, Some(&cache)).is_err());
     assert_eq!(origin.since(0).last().unwrap().status, 403);

@@ -142,3 +142,20 @@ and pins. Require timeout and abandonment behavior. Do not coalesce
 authorization decisions. Before replacing the socket data path with
 shared read-only extents, measure owner CPU, queue delay and copy bytes
 under increasing concurrency on the target deployment.
+
+### Paused scans and concurrent spill
+
+Recheck session permission at each candidate, hit and publish. Opting out
+after a cursor's first batch bypasses the instance for remaining reads,
+including physically separate row groups in that file. Preserve If-Match
+on misses. A cursor admitted without an available owner must not switch
+to private retention after RESET. A later scan may obtain a fresh client.
+With manifest length trust disabled, avoid launching an idle owner.
+
+Charge retired resident bytes until disk IO releases them. Never allocate
+the replacement while the victim is in flight. Concurrent fills that find
+a pending spill deliver their verified data and decline admission. Hit
+checks continue to use the ordinary index. An embedded HTTP failure
+discards the affected identity. Independent files remain reusable.
+A fresh open can repopulate the failed file. Keep the legacy whole-pool
+quarantine for the explicitly private PostgreSQL policy.

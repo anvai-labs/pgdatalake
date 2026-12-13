@@ -3178,6 +3178,12 @@ pub extern "C" fn pg_datalake_core_disk_cache_set_kb(kb: i32) {
     crate::reuse::ranges::set_disk_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
 }
 
+/// Update the live policy of the backend that owns the active cursors.
+#[no_mangle]
+pub extern "C" fn pg_datalake_instance_permit(enabled: bool) {
+    crate::reuse::ranges::instance::permit(enabled);
+}
+
 /// Capture a host partition for one constructor. No grant is exported.
 ///
 /// # Safety

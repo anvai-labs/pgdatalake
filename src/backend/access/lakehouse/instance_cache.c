@@ -40,16 +40,28 @@ static int	instance_disk_kb = DEFAULT_DISK_KB;
 static int	data_cache_kb = DEFAULT_MEMORY_KB;
 static int	disk_cache_kb = DEFAULT_DISK_KB;
 
+/*
+ * A paused scan keeps its grant and generation pin, but must observe a
+ * changed retention policy on every subsequent candidate, hit and fill.
+ */
+static void
+assign_instance_cache(bool enabled, void *extra)
+{
+	pg_datalake_instance_permit(enabled && disk_cache_kb > 0 && data_cache_kb > 0);
+}
+
 static void
 assign_disk_cache(int kb, void *extra)
 {
 	pg_datalake_core_disk_cache_set_kb(kb);
+	pg_datalake_instance_permit(instance_cache && kb > 0 && data_cache_kb > 0);
 }
 
 static void
 assign_data_cache(int kb, void *extra)
 {
 	pg_datalake_core_data_cache_set_kb(kb);
+	pg_datalake_instance_permit(instance_cache && kb > 0 && disk_cache_kb > 0);
 }
 
 void
@@ -61,7 +73,7 @@ lakehouse_instance_cache_guc_init(void)
 	DefineCustomBoolVariable("lakehouse.instance_cache",
 							 "Share validated Parquet ranges across this PostgreSQL instance on Linux.",
 							 "Turn off to use the private cache in each backend.",
-							 &instance_cache, true, PGC_SUSET, 0, NULL, NULL, NULL);
+							 &instance_cache, true, PGC_SUSET, 0, NULL, assign_instance_cache, NULL);
 	DefineCustomIntVariable("lakehouse.instance_cache_memory",
 							"Memory budget for the instance's Parquet range cache.",
 							"Preload the module and restart PostgreSQL to configure this limit.",
@@ -304,9 +316,7 @@ lakehouse_instance_attach(const LakehouseOptions *opts)
 #ifdef __linux__
 	char		path[CACHE_PATH_SIZE];
 
-	if (opts && instance_cache &&
-		lakehouse_reuse_scope == PG_DATALAKE_REUSE_SCOPE_STATEMENT &&
-		data_cache_kb > 0 && disk_cache_kb > 0 && lakehouse_cache_enabled &&
+	if (opts && instance_cache && disk_cache_kb > 0 &&
 		IsUnderPostmaster && (AmRegularBackendProcess() || IsParallelWorker()) &&
 		!lakehouse_OptionsBindOrigin(opts) &&
 		OidIsValid(opts->mapping_oid) &&
@@ -319,7 +329,9 @@ lakehouse_instance_attach(const LakehouseOptions *opts)
 		 * cache per backend when the server is out of slots. A NULL path
 		 * selects the explicit legacy policy instead.
 		 */
-		if (instance_memory_kb == 0 || !cache_address(path))
+		if (!lakehouse_cache_enabled || !lakehouse_skip_file_head ||
+			lakehouse_reuse_scope != PG_DATALAKE_REUSE_SCOPE_STATEMENT ||
+			data_cache_kb == 0 || instance_memory_kb == 0 || !cache_address(path))
 			path[0] = '\0';
 		pg_datalake_instance_attach(path, MyDatabaseId, opts->mapping_role,
 									opts->mapping_server, opts->mapping_oid);

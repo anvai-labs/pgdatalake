@@ -229,6 +229,7 @@ extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions
 
 /* fdw_plan.c */
 extern bool lakehouse_cache_enabled;
+extern bool lakehouse_skip_file_head;
 extern bool lakehouse_join_key_pruning;
 extern bool lakehouse_read_coalescing;
 extern int	lakehouse_read_window_growth;

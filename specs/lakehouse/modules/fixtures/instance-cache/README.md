@@ -75,3 +75,21 @@ grant and enrollment checks across repeats. The Python package and
 [Glue emulator](../../../../../src/test/lakehouse/fixtures/glue-emulator-read-check.py)
 exercise an explicit host-owned handle, grant refusal and object replacement.
 The Linux local-directory path remains covered by the package smoke test.
+
+### Review controls
+
+Run the same command with --cursor for a single file with twelve groups.
+The initial implementation transferred zero provider bytes after switching
+off reuse in a warm cursor. After the fix, each of cross_execution_cache=0,
+instance_cache=off and disk_cache_max_bytes=0 transferred 2,643,702 further
+data bytes in the fork. The next normal scan remained warm. With zero
+instance memory, --cursor --no-owner verifies that RESET during the
+cursor cannot silently warm a private cache.
+
+A held disk lock originally let sixteen publisher threads accumulate an
+evicted payload each. pending_spill_stays_charged_and_concurrent_admissions_decline
+holds the tier while one 4 KiB victim is retired and checks that the other
+fifteen fills finish without admission. The embedded test injects HTTP
+400 into the first object. Before the fix three ranges reached the second
+object on retry. It now needs one validation probe and the first file
+can recover without replacing the cache handle.

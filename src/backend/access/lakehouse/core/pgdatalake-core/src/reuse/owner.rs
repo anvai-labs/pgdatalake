@@ -83,13 +83,26 @@ impl ReaderCache {
         {
             return;
         }
-        let (disk, retired) = {
-            let mut index = locked(&self.pool);
+        let mut index = locked(&self.pool);
+        // A slow disk must not leave a retired cache per publisher. Misses
+        // racing the spill may still return their authorized provider data.
+        if index.pending_spill != 0 {
+            return;
+        }
+        loop {
             index.insert(id, len, tag, offset, data);
-            (index.disk.clone(), std::mem::take(&mut index.evicted))
-        };
-        for (key, file) in retired {
-            cold(&disk).spill(key, &file);
+            if index.evicted.is_empty() {
+                return;
+            }
+            let disk = index.disk.clone();
+            let retired = std::mem::take(&mut index.evicted);
+            index.pending_spill = retired.iter().map(|(_, file)| file.cost).sum();
+            drop(index);
+            for (key, file) in retired {
+                cold(&disk).spill(key, &file);
+            }
+            index = locked(&self.pool);
+            index.pending_spill = 0;
         }
     }
 }
