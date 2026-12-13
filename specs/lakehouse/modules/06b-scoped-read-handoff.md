@@ -134,6 +134,33 @@ The provider model starts with direct access to the fixture grant and a cold cat
 
 S2 unblocks a live pinned-reader admission test. Managed publication, writer failover and COUNT optimization can proceed on their own contracts. Passing the v1 model gives no permission to expose a route or advertise a latency target.
 
+## Proposed scoped instance admission · 2026-12-13
+
+[Spec 23 §6](../23-reader-reuse.md#scoped-range-admission) defines the
+only proposed exception to fetching every new scoped range. Resolve
+mapping, grant, table, snapshot and roots for each scan. Validate each
+retained object separately before any bytes are served. Keep the active
+handle private to its statement. Use a single demanded data object
+with an observable, nonempty result. Fill the owner, close the statement
+and prove an instance hit with the same binding in a second statement.
+Record the provider request and a positive served-byte delta. Exercise
+three independent failures from a confirmed warm state.
+
+* Deny only the signed one-byte validation of that data object. Leave
+  the mapping, host grant, metadata, manifests and deletes authorized.
+  Require the recorder to see the expected object, range, condition and
+  403. Fail the SQL statement without serving payload, publishing a fill
+  or retrying as a different authority. A metadata denial cannot pass.
+* Revoke the adapter grant separately. Require refusal before a data
+  lookup, provider data request or result delivery.
+* Replace the data with different bytes of the same length under the
+  same key. Check refusal on the warm validation and, with independently
+  trusted generation evidence, after owner eviction. Require a changed
+  generation to fail even if the new bytes decode to identical rows.
+
+Repeat across hot and disk hits. A provider-only probe cannot certify
+SQL admission.
+
 ## Conditional ranges for a future cache
 
 The scoped FDW pilot resolves storage credentials from the effective
@@ -284,6 +311,11 @@ handshake or a latency saving. That needs a TLS endpoint and a client-side
 connection count and remains a provider receipt to take.
 
 ## Superseded
+
+2026-12-13 · R1 previously required a provider fetch for every range
+unseen by the scoped handle. The proposed instance policy replaces that
+fetch only for covered bytes after independent validation. Keep the old
+rule until qualification and for all ineligible reads.
 
 - 2026-12-12. A closed remote handle previously left its entries in the
   block cache until capacity eviction. A new handle cannot reuse that

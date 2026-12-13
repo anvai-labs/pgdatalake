@@ -601,3 +601,49 @@ solely to planning time. The archived mismatches and PostgreSQL's combined
 participant loops make these inferences unsafe. Restrict the rescan label
 to explicitly non-parallel-aware foreign scans with multiple loops in this
 FDW. Record equal plan shape as an observation with timing cause unknown.
+
+## Scoped reuse and layout experiments · 2026-12-13
+
+Keep P0 as the common gate. These work items cross the Reader, SQL and
+measurement boundaries. Land each independently. The order below is a
+dependency order. A running sweep does not block offline design or replay.
+
+| Item | Next experiment | Evidence needed to advance |
+|---|---|---|
+| W1 design | [Scoped instance admission](../23-reader-reuse.md#scoped-range-admission) and its denial cases | Confirm the provider can attest the required generation and object-wide grant. Keep the current path for every other profile. |
+| W5 accounting | Count served bytes by source and validation requests before optimizing W1 | Compare signed provider traffic with backend and whole-instance deltas in serial and parallel runs. Then test W1 cold and warm on the same pinned q35 objects. |
+| W2 writer | Test [05d precedence](05d-parquet-emission.md#policy) with conflicting session, table and remote settings | Compare the closed file vector for the same ordered input and boundaries across staged manual and worker publish, managed COW and both direct FDW paths. Verify rows, footer and spool high-water usage. |
+| W3 scheduling | Compare serial and parallel plans for identical files, recording actual launches, pruned groups, rows decoded, validation waits and CPU | Split row groups only if measured idle participants account for the gap. Preserve absolute positions, delete semantics and a single CPU budget under [21a](21a-instance-ranges.md). |
+| W4 layout | Repeat narrow catalog_sales, wide store_sales and inventory at one, three, eight and 55 files. Separate file-count, row-group and codec changes. | Match order, projection, encoding and snapshots where possible. Record warm and cold distributions, transfer cost, write cost and peak memory. Keep defaults pending a reproducible tradeoff. |
+| W6 query work | Re-rank complete, result-matched pairs on the current build. Include q15, q82, q42, q43, q99 and q23 and coordinate with P2. | Report failures separately. Capture plans and origin bytes before and after each isolated change, then confirm promising single samples with five repeats. Publish evidence or a reason for deferral for each of the top five. |
+
+**Accounting contract.** The current sweep records the leader and server
+separately. A server delta includes the leader and concurrent traffic.
+Never add the two or assign another session's activity to a query. Use an
+isolated run or query attribution. Keep billed provider attempts separate
+from completed requests and logical demand. Preserve validation traffic,
+including one-byte reads, in origin cost. A local hit incurs no provider
+charge. Attribute delivered payload once to the serving tier. Promotion
+and prefetch are physical work and do not count as a second delivery.
+Use a versioned SQL surface alongside the existing composite types and
+expose the breakdown in request JSON and the sweep CSV. Distinguish
+`origin_bytes`, `cache_served_bytes`, hit counts by tier and configured
+cache condition. Record unknown coverage as unavailable. A warm label
+alone proves neither a hit nor the absence of origin traffic.
+
+**Writer controls.** Manual and background publication must agree for the
+same durable policy. A session SET alone is a negative control there.
+Use the table option for a staged target and the explicit repair target
+for [binpack](08-pinned-binpack.md). Verify candidate selection before
+expecting a rewrite. A single oversize file needs a separate split policy.
+Do not require an exact file count for arbitrary data at a soft byte target.
+Test exact counts on aligned fixtures, and also record encoded group sizes,
+compression, tail size and any hard ownership boundaries.
+
+**Comparison controls.** A layout study using recorded statistics and
+serial execution cannot establish a cause involving worker allocation.
+Measure how much of each scan remains after file and row-group pruning.
+Repeat with an identical key order and a pruning-off control. Run an
+instance-only cache contrast alongside the all-tiers-disabled control.
+Exclude cold-versus-warm differences from code speedup claims. Record the
+tested revision from the running binary and the client harness separately.
