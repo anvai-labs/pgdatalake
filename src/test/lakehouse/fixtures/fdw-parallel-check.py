@@ -43,7 +43,7 @@ PARALLEL = ("SET max_parallel_workers_per_gather = 2; "
             "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
             "SET min_parallel_table_scan_size = 0; "
             "SET min_parallel_index_scan_size = 0; ")
-PARALLEL4 = ("SET max_parallel_workers_per_gather = 4; "
+PARALLEL4 = ("SET max_parallel_workers_per_gather = 4; SET lakehouse.scan_parallelism = 5; "
              "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
              "SET min_parallel_table_scan_size = 0; "
              "SET min_parallel_index_scan_size = 0; ")
@@ -164,6 +164,17 @@ def exercise(db, directory):
                 OPTIONS (table '{db}.events');
             ANALYZE events;
         """)
+        # Serial reference.
+        serial = sql(db, "SET max_parallel_workers_per_gather = 0; "
+                         "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
+        n_serial_gets = len(calls)
+
+        scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
+        from scan_parallelism import check_budget
+        expected_workers = check_budget(db, scan, serial)
+        if not expected_workers:
+            return
+
         # The default source (module 06d) sizes a table ANALYZE never touched
         # from its metadata: the plan has a Gather, and planning cost two
         # catalog requests — the configuration and the load-table — and no scan.
@@ -182,12 +193,6 @@ def exercise(db, directory):
             "planning's catalog requests under the default source", calls[n_before:])
         sql(db, "DROP FOREIGN TABLE events_raw")
 
-        # Serial reference.
-        serial = sql(db, "SET max_parallel_workers_per_gather = 0; "
-                         "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
-        n_serial_gets = len(calls)
-
-        scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
         plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + scan)
         assert "Gather" in plan and "Foreign Scan on events" in plan, plan
         assert "Workers Launched" not in plan  # plain EXPLAIN; ANALYZE below proves launch
@@ -492,13 +497,11 @@ def exercise(db, directory):
              "refetch per stored object", walked)
         assert sql(db, PARALLEL + validate + skip_head) == serial
 
-        # S0-1: compute_parallel_worker scaling — 4 allowed workers on the
-        # 6-file (240k-row / 2400-page) table must plan and launch 4 workers
-        # rather than capping at a hardcoded 2.
+        # S0-1: request up to four workers and a leader.
         plan4 = sql(db, PARALLEL4 + "EXPLAIN (COSTS OFF) " + scan)
-        assert "Workers Planned: 4" in plan4, plan4
+        assert f"Workers Planned: {expected_workers}" in plan4, plan4
         analyze4 = sql(db, PARALLEL4 + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
-        assert "Workers Launched: 4" in analyze4, analyze4
+        assert f"Workers Launched: {expected_workers}" in analyze4, analyze4
         assert sql(db, PARALLEL4 + scan) == serial
 
         # S0-2: DSM worker-true server_origin_stats() on the fork (stock
@@ -514,7 +517,7 @@ def exercise(db, directory):
             n0 = len(calls)
             analyzed_dsm = sql(db, PARALLEL4 + "SET parallel_leader_participation = off; "
                                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
-            assert "Workers Launched: 4" in analyzed_dsm, analyzed_dsm
+            assert f"Workers Launched: {expected_workers}" in analyzed_dsm, analyzed_dsm
             wire = calls[n0:]
             wire_parquet_gets = sum(1 for (m, p) in wire if m == "GET" and p.endswith(".parquet"))
             wire_meta_gets = sum(1 for (m, p) in wire if m == "GET" and p in metadata)

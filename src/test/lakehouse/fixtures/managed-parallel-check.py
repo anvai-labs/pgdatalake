@@ -202,6 +202,10 @@ def exercise(db, directory):
         serial_pushed = sql(db, SERIAL + PUSHED)
         assert serial_pushed.split("|")[0] == str(per_label), serial_pushed
 
+        from scan_parallelism import check_budget
+        if not check_budget(db, SCAN, serial):
+            return
+
         # 1. Parallel plan, workers launched, exact result, one catalog load.
         plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + SCAN)
         assert "Gather" in plan and "LakehouseManagedScan" in plan, plan

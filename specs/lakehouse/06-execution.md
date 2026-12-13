@@ -271,7 +271,7 @@ worker never loads a foreign table on its own: one snapshot per foreign scan
 per statement. To keep small dimension tables (below
 `min_parallel_table_scan_size`) from starving `Parallel Hash Join` on larger
 fact scans, both the FDW and managed `CustomScan` still offer a 1-worker
-`parallel_aware` partial path when `max_parallel_workers_per_gather > 0` and
+`parallel_aware` partial path when the effective scan worker limit is positive and
 `rel_parallel_workers != 0`, dividing `rows` by `lakehouse_parallel_divisor`
 for exact hash-table sizing while keeping `total_cost` undivided so standalone
 scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
@@ -284,6 +284,43 @@ cut), runs without parallelism for that execution; inside a parallel-aware
 parent the leader is merely one participant, so no "workers idle, leader
 serial" fallback exists. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
+
+### Lakehouse scan budget · 2026-12-13
+
+For FDW and managed partial scan paths, count the leader in
+`lakehouse.scan_parallelism`. The session setting defaults to 4.
+Reserve one available logical CPU for the OS, retain at least one
+participant for the query and ask PostgreSQL for the remaining workers.
+Use 0 to remove the four-participant ceiling and 1 to select serial
+execution. Positive values set a total participant ceiling.
+
+| Available vCPUs | 1 | 2 | 3 | 4 | 5 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Default workers beyond leader | 0 | 0 | 1 | 2 | 3 | 3 |
+| Automatic workers beyond leader | 0 | 0 | 1 | 2 | 3 | 6 |
+
+Use the backend's available parallelism estimate at planning time.
+A failed estimate admits only the leader. This is a planning budget,
+not CPU isolation. Count the leader even when it only gathers tuples.
+PostgreSQL can plan fewer workers for small relations, and pool pressure
+can reduce launches. Record both EXPLAIN counts. Replan after a change
+in CPU allocation or settings. Prepared plans retain their earlier shape.
+
+Apply explicit PostgreSQL `max_parallel_workers_per_gather` settings
+as additional ceilings in worker units, even when explicitly set to two.
+PostgreSQL zero always disables parallel plans. Only the built-in default
+of two is superseded for lakehouse paths. The single-worker small
+dimension exception above requires a positive effective worker budget.
+Keep the planner cost model, shared task ownership, serial safety gates
+and per-backend I/O limits. Other PostgreSQL relations and embedded readers
+retain their own planning policies.
+
+Parallel Append or a join may raise the degree above a scan's estimate.
+Recheck the nearest Gather or Gather Merge containing a parallel lakehouse
+scan at executor startup. Narrow the execution-local node only, including
+when a prepared plan is reused with a lower budget. Never raise a cached
+degree or modify a cached plan. The limit applies per Gather, with no
+global CPU reservation across concurrent statements.
 
 - Skew handling: repartition pass re-enqueues tasks when a worker finishes 80% of
   its claimed set (v2).
@@ -310,6 +347,14 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
 
 ## Superseded
+
+On 2026-12-13 the lakehouse participant budget superseded direct use
+of PostgreSQL's built-in per-Gather default. The old small-dimension
+gate allowed a `parallel_aware` partial path when
+`max_parallel_workers_per_gather > 0` and `rel_parallel_workers != 0`.
+That first check alone ignored the leader and the CPU allocation. The
+new gate uses the effective worker budget while preserving explicit
+PostgreSQL ceilings and the relation opt-out.
 
 On 2026-12-04, the admitted reader operations replaced the original v1
 pushdown table. The old table listed temporal and floating literals as
