@@ -41,19 +41,35 @@ manifest access. A single-schema observation accepts a snapshot that omits `sche
 and allows the legacy Parquet name lookup for fully untagged files. With schema
 history, the snapshot must identify a known schema. The planner admits
 top-level rename and reorder, since the manifest can contain files written
-under different schemas. It also admits a field an EARLIER schema lacks when
-the snapshot's schema has it optional and without an initial default, and no
-retained schema carries a default for it (spec 05 §4, 2026-12-11): the files written before it read NULL for it, and only
-those — the admission names the IDs a file may lack, and any other missing
-expected ID stays the file-open refusal it was. A field only a LATER schema
-has was added after that snapshot and does not concern it. In every case two
-schemas must agree on the ID, requiredness and supported type of each field
-they share, and a snapshot whose schema dropped a field is refused: files
-written before the drop still carry it, and a delete keyed on it could not be
-resolved. Failure to prove compatibility returns `0A000` before manifest
-access. A missing current schema, duplicate schema IDs, or
+under different schemas.
+
+For schema evolution, consider every lower-ID schema and every schema
+recorded by a retained ancestor of the requested pin. A catalog may reuse
+an earlier ID when a drop restores a previous schema. A higher-ID schema
+outside this ancestry supplies no evidence of a missing column. Stop at
+an expired parent. Reject duplicate snapshot IDs or a parent cycle in the
+evolved profile with `08000` before manifest access.
+
+Each field of the selected schema must keep its type and requiredness
+wherever it occurs. An earlier schema may lack a field if that field is
+optional and has no initial default in any retained schema. Files missing
+its ID read NULL. A required or defaulted addition or a change in type or
+requiredness returns `0A000` before manifest access.
+
+A field absent from the selected schema stays outside the projection.
+After manifest planning, retain only dropped IDs referenced by equality
+deletes. For each such key, use the name from the highest-ID applicable
+schema as an internal label. Require a positive 32-bit ID, a stable type
+and requiredness across applicable schemas, and no initial default.
+Supported types are boolean, int, long and string. Refuse an ambiguous
+label shared with a selected field or another carried key. These checks
+return `0A000` before any data or delete file opens. The parallel plan
+includes the same private fields. A file lacking a key reads NULL for
+that component, which matches a NULL equality key ([spec 05 §4](../05-types.md)).
+
+A missing current schema, duplicate schema IDs, or
 ambiguous logical field names or IDs return `08000`. The evolved profile uses
-the selected schema for projection, pruning and delete keys and requires
+the selected schema for projection and pruning and requires
 physical IDs and exact types in Parquet for every field it has, save the
 ones the admission named as possibly absent. A data file open failure returns
 `58030`. Managed cuts require a single schema and explicit matching IDs for
@@ -72,9 +88,13 @@ The same fixture remaps each role in turn to the other root’s valid S3 key. Ea
 The schema fixture requires `08000` and one metadata GET for a duplicate pin.
 It requires `0A000` and one metadata GET when a pin omits its
 schema ID, identifies an unknown schema, or observes an added field with a
-default, a dropped field or a type promotion. It also compares real Trino
-rows before and after a rename and append. The newer snapshot contains both
-old and new Parquet spellings and retains the earlier position delete.
+default or a type promotion. The fixture reads a drop and reuse of the
+same name under a new ID, with one metadata GET per case. It compares
+rows and counts with Trino across rename, append, drop and name reuse.
+A separate fixture writes an equality delete on field 3 in schema 1,
+then restores schema 0. Both snapshots reference the same files. Trino’s
+parent result supplies the expected child rows. PostgreSQL must apply
+the delete on both pins and refuse projection of field 3 at the child.
 
 The catalog recorder tests the mapped token and allowed route and uses live Lakekeeper responses. The fixture exercises provider prefix policy, SQL mapping rotation and revocation in a disposable, self-hosted profile. Service-issued grant generations and authenticated Lakekeeper, hosted login and cloud IAM qualification remain release gates. [Scoped read fixture](../../../src/test/lakehouse/fixtures/scoped-read-check.py)
 
@@ -253,5 +273,9 @@ connection count and remains a provider receipt to take.
   identity, so those bytes displaced useful entries. Each participating
   cache now releases the scope at the last clone's drop. Local root
   entries keep their existing lifetime. See [spec 15 §6.2](../15-staged-writes-and-caching.md#62-layer-1-immutable-bytes-block-cache-the-big-win-and-the-safe-one).
+- 2026-12-12. Bound reads formerly rejected a dropped field before reading
+  manifests because the selected schema could no longer resolve an equality
+  key. Looking up manifest keys in historical schemas allows these reads
+  while keeping dropped fields outside the selected schema.
 
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.

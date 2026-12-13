@@ -164,11 +164,20 @@ one added optional column made every pinned read of the table fail. Now a
 field an EARLIER schema lacks — one the snapshot's schema added — is
 admitted when it is optional and without an initial default in every
 retained schema, and a file written before it reads NULL for it there as
-well; a field only a LATER
-schema has was added after that snapshot and does not concern it. A
-snapshot whose schema dropped a field (a delete keyed on it could not be
-resolved), and a field whose type or requiredness differs between two
-schemas, are still refused before any file opens (module 06b).
+well. A later addition does not affect an earlier snapshot.
+
+**Dropped and restored columns (2026-12-12).** A catalog can reuse an older
+schema ID after a drop. Bound reads consider both lower-ID schemas and
+schemas recorded by the pin’s retained ancestors. An optional column
+restored after a gap follows the same missing-value rule as an addition.
+
+The pinned schema alone determines which columns a reader may project.
+The plan retains a dropped field only for an equality delete keyed on its
+ID, including when the dropped field was required. Where the field is
+absent its value is NULL. A NULL equality key matches that component and
+a non-NULL key does not. Sequence and partition rules still apply.
+[Module 06b](modules/06b-scoped-read-handoff.md) specifies the type,
+default and name checks for these internal keys.
 
 **Materializing initial defaults (2026-12-11).** The unscoped path reads a
 column the table's schema added with an `initial-default` as that default,
@@ -215,8 +224,17 @@ unscoped foreign table reads Trino's rows and counts; the column is then
 dropped and added again under a new ID, over a file that spells the dropped
 column, and predicates on it return Trino's rows); on the bound path
 `bound_reads_admit_a_table_that_added_optional_fields`,
+`the_schemas_in_play_are_the_ones_the_lineage_records`,
+`bound_reads_admit_a_table_that_dropped_a_field`,
+`a_scoped_read_resolves_a_delete_key_on_a_dropped_field`,
+`a_dropped_field_is_a_column_a_file_may_lack`,
+`a_scope_carries_the_dropped_fields_through_an_export`,
+`a_bound_read_deletes_by_a_column_the_pinned_schema_dropped`,
 `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
-the scoped-read fixture's `historical-schema-add-column` case in
+the scoped-read fixture's `dropped-key-schema`,
+`dropped-name-reused-schema`, `historical-schema-drop-column`,
+`historical-schema-drop-name-reused` and `dropped-delete-key` cases and its
+`historical-schema-add-column` case in
 [`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py).
 
 ## 5. Defaults, nullability, constraints

@@ -192,6 +192,120 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
     ])
 }
 
+/// The fixture with the column its equality delete is keyed on dropped:
+/// `label` (ID 11) was added in schema 1 and dropped again, and the catalog
+/// recorded the drop by setting the current schema back to schema 0 — so the
+/// pinned snapshot, written under schema 0, carries the LOWER schema ID while
+/// its parent's snapshot was written under schema 1, whose files carry the
+/// column. `later.parquet` is written without the column, from before it
+/// existed, at the first sequence: the delete applies to it by sequence and
+/// matches nothing, its key reading NULL there.
+fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(Some(7));
+    let later = parquet(vec![
+        (
+            "score",
+            Some(7),
+            Arc::new(Int64Array::from(vec![Some(99), Some(20), None])),
+        ),
+        (
+            "prefix",
+            Some(17),
+            Arc::new(Int64Array::from(vec![20, 21, 22])),
+        ),
+    ]);
+    let entry = |file, bytes: &[u8], content, sequence, rows, equality_ids| ManifestEntry {
+        status: ManifestEntryStatus::Added,
+        snapshot_id: PIN,
+        sequence_number: Some(sequence),
+        file_sequence_number: Some(sequence),
+        data_file: DataFile {
+            content,
+            file_path: format!("{ROOT}/{file}"),
+            file_format: "PARQUET".into(),
+            partition: None,
+            record_count: rows,
+            file_size_in_bytes: bytes.len() as i64,
+            column_sizes: BTreeMap::new(),
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+            nan_value_counts: BTreeMap::new(),
+            lower_bounds: BTreeMap::new(),
+            upper_bounds: BTreeMap::new(),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids,
+            sort_order_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    };
+    let data_manifest = build_manifest_bytes_entries(&[
+        entry(FIRST, &objects[FIRST], DataContent::Data, 1, 3, None),
+        entry(LATER, &later, DataContent::Data, 1, 3, None),
+    ])
+    .unwrap();
+    let list = build_manifest_list_bytes(&[
+        ManifestListEntry {
+            manifest_path: format!("{ROOT}/data.avro"),
+            manifest_length: data_manifest.len() as i64,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: PIN,
+            added_files_count: Some(2),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(6),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(2),
+            min_sequence_number: Some(1),
+        },
+        ManifestListEntry {
+            manifest_path: format!("{ROOT}/deletes.avro"),
+            manifest_length: objects["deletes.avro"].len() as i64,
+            partition_spec_id: 0,
+            content: Some(1),
+            added_snapshot_id: PIN,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(1),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(2),
+            min_sequence_number: Some(2),
+        },
+    ])
+    .unwrap();
+    objects.insert(LATER, later);
+    objects.insert("data.avro", data_manifest);
+    objects.insert("list.avro", list);
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["schemas"] = json!([
+        {"type": "struct", "schema-id": 0, "fields": [
+            {"id": 7, "name": "score", "type": "long", "required": false},
+            {"id": 17, "name": "prefix", "type": "long", "required": false}
+        ]},
+        {"type": "struct", "schema-id": 1, "fields": [
+            {"id": 7, "name": "score", "type": "long", "required": false},
+            {"id": 11, "name": "label", "type": "string", "required": false},
+            {"id": 17, "name": "prefix", "type": "long", "required": false}
+        ]}
+    ]);
+    metadata["current-schema-id"] = json!(0);
+    metadata["snapshots"] = json!([
+        {"snapshot-id": PIN - 1, "schema-id": 1, "timestamp-ms": 1,
+         "manifest-list": format!("{ROOT}/list.avro")},
+        {"snapshot-id": PIN, "parent-snapshot-id": PIN - 1, "schema-id": 0, "timestamp-ms": 2,
+         "manifest-list": format!("{ROOT}/list.avro")}
+    ]);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    objects
+}
+
 fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static str, Vec<u8>> {
     use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
     use arrow::array::Decimal128Array;
@@ -3086,4 +3200,50 @@ fn managed_cut_reads_its_manifests_through_the_scans_one_handle() {
     );
     assert_eq!(on.1, off.1);
     assert_eq!((on.2, off.2), (1, 1));
+}
+
+/// Module 06b, end to end through the admission, the catalog fetch, the
+/// manifest, the delete file and the reader: the pinned snapshot's schema
+/// dropped the column its equality delete is keyed on, and the catalog
+/// recorded the drop by setting the current schema back — so the dropped
+/// column's schema carries the HIGHER ID, and only the snapshot's lineage
+/// says its files carry the column. The read is admitted; the delete
+/// deletes by the column in the file that carries it and nothing in the
+/// file that lacks it, though by sequence it applies to both.
+#[test]
+fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
+    let fixture = SignedFixture::new(dropped_key_objects(), ProviderResponse::Available);
+    let read = fixture.plan(None).prepare().unwrap();
+    assert_eq!(read.plan().tasks.len(), 2);
+    for (task, expected) in [
+        (0, vec![CellValue::Int64(20), CellValue::Int64(20)]),
+        (
+            1,
+            vec![CellValue::Int64(99), CellValue::Int64(20), CellValue::Null],
+        ),
+    ] {
+        let mut rows = read
+            .open_task(task, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        let mut values = Vec::new();
+        while rows.next().unwrap() {
+            values.push(rows.value(0));
+        }
+        assert_eq!(values, expected, "task {task}");
+    }
+    assert!(
+        read.open_task(0, &["label"], ReadTaskOptions::default())
+            .is_err(),
+        "an internal delete key must never be projected"
+    );
+    drop(read);
+    assert_eq!(
+        fixture
+            .requests()
+            .iter()
+            .filter(|request| request.name == DELETE)
+            .count(),
+        1,
+        "the delete file was read once"
+    );
 }

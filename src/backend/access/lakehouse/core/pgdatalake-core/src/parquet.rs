@@ -2164,13 +2164,10 @@ impl Absence {
     }
 }
 
-/// The field IDs an evolved table added after some of its retained schemas:
-/// a file written under one of those lacks the field, and its rows read
-/// NULL for it ([`logical_parquet_names`]).
+/// IDs that may read NULL in an evolved file, including dropped delete keys.
 pub(crate) type AbsentFields = BTreeSet<i64>;
 
-/// No expected ID may be missing: the binding of every read whose table did
-/// not evolve by adding fields.
+/// No expected ID may be missing in this binding.
 pub(crate) static NO_ABSENT_FIELDS: AbsentFields = BTreeSet::new();
 
 #[derive(Clone, Copy)]
@@ -4569,6 +4566,175 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// Module 06b, a scoped read of a table that dropped a column (spec 05
+    /// §4). The plan carries the dropped field in the expected set and among
+    /// the IDs a file may lack: an equality delete keyed on it resolves, by
+    /// ID, in files that carry it and reads NULL where it is missing.
+    /// Without it in the expected
+    /// set the delete's key cannot be resolved at all.
+    #[test]
+    fn a_scoped_read_resolves_a_delete_key_on_a_dropped_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = |name: &str, ty: DataType, id: i64| {
+            Field::new(name, ty, true).with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                id.to_string(),
+            )]))
+        };
+        let write = |key: &str, with_grade: bool| {
+            let mut fields = vec![
+                field("id", DataType::Int64, 1),
+                field("val", DataType::Utf8, 2),
+            ];
+            let mut columns: Vec<Arc<dyn arrow::array::Array>> = vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            ];
+            if with_grade {
+                fields.push(field("grade", DataType::Int64, 3));
+                columns.push(Arc::new(Int64Array::from(vec![9, 7, 9])));
+            }
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let file = std::fs::File::create(dir.path().join(key)).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+        write("before_drop.parquet", true);
+        write("after_drop.parquet", false);
+        let io = evolution_io(dir.path());
+        let with_dropped: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+            ("grade".to_owned(), (3, IcebergType::Long)),
+        ]);
+        let snapshot_only: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+        ]);
+        let dropped_absent = BTreeSet::from([3]);
+        let nothing_absent = BTreeSet::new();
+        let columns: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "grade".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Null(DataType::Int64)),
+                },
+            ),
+        ]);
+        let survivors = |key: &str,
+                         value: CellValue,
+                         fields: &IcebergFields,
+                         absent: &BTreeSet<i64>,
+                         columns: Option<&BTreeMap<String, SchemaColumn>>| {
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["grade".into()],
+                values: vec![value],
+                sequence_number: 0,
+            });
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                key,
+                &["id", "val"],
+                deletes,
+                None,
+                Some(ScopedFields {
+                    fields,
+                    mode: ScopedFieldMode::Evolved,
+                    absent,
+                }),
+                columns,
+            )?;
+            let mut seen = Vec::new();
+            while rows.next().unwrap() {
+                let CellValue::Int64(id) = rows.value(0) else {
+                    panic!("id");
+                };
+                seen.push(id);
+            }
+            Ok::<_, StorageError>(seen)
+        };
+
+        // the file written before the drop carries the key: the delete applies
+        assert_eq!(
+            survivors(
+                "before_drop.parquet",
+                CellValue::Int64(9),
+                &with_dropped,
+                &dropped_absent,
+                Some(&columns)
+            )
+            .unwrap(),
+            vec![2],
+            "the rows whose dropped column equalled the key are deleted"
+        );
+        // the file written after the drop lacks the key: it reads NULL there,
+        // and the delete matches nothing
+        assert_eq!(
+            survivors(
+                "after_drop.parquet",
+                CellValue::Int64(9),
+                &with_dropped,
+                &dropped_absent,
+                Some(&columns)
+            )
+            .unwrap(),
+            vec![1, 2, 3],
+        );
+        // An applicable NULL equality key matches every missing value.
+        assert_eq!(
+            survivors(
+                "after_drop.parquet",
+                CellValue::Null,
+                &with_dropped,
+                &dropped_absent,
+                Some(&columns)
+            )
+            .unwrap(),
+            Vec::<i64>::new()
+        );
+        // without the dropped field in the expected set — the plan before
+        // this slice — the key resolves nowhere
+        let snapshot_columns: BTreeMap<String, SchemaColumn> = columns
+            .iter()
+            .filter(|(name, _)| name.as_str() != "grade")
+            .map(|(name, column)| (name.clone(), column.clone()))
+            .collect();
+        for key in ["before_drop.parquet", "after_drop.parquet"] {
+            let error = survivors(
+                key,
+                CellValue::Int64(9),
+                &snapshot_only,
+                &nothing_absent,
+                Some(&snapshot_columns),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("column \"grade\" not in parquet schema"),
+                "{key}: {error}"
+            );
+        }
     }
 
     /// Module 06b, a scoped read of a table that evolved by adding fields.
