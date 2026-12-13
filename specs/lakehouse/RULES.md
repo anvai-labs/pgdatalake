@@ -4,19 +4,17 @@ Binding rules for all work in this repository.
 
 ## 1. Git layout
 
-- `main` = fork base branch: `upstream/master` plus the `specs/` documentation
-  commits. Nothing but spec/doc updates and upstream sync merges is ever
-  committed directly to `main` — all feature and build work happens on
-  `lakehouse-dev` or below. Sync: `git fetch upstream && git merge upstream/master`
-  (a merge commit is expected and fine; upstream never touches `specs/`, so
-  conflicts are rare).
+- `main` holds the released fork, its specs and PostgreSQL syncs.
+  Changes arrive by milestone promotion, documentation PR or sync PR
+  (including the sync checks themselves). Keep feature work on branches
+  off `lakehouse-dev`.
   *(Superseded 2026-11-19: originally `main` was to be an exact ff-only mirror
   of `upstream/master`, but the fork was created with a default `master` branch
   that already carried the specs commits. Renamed `master` → `main` instead of
   maintaining a separate mirror branch; HANDOFF.md delegated this decision.)*
 - `origin` = `anvai-labs/pgdatalake` (public open-core repository). `upstream` = `postgres/postgres`.
-- `lakehouse-dev` = integration branch (our commits only, always based on latest
-  `main`).
+- `lakehouse-dev` = integration branch. Carry each upstream sync from
+  `main` into it before starting the next milestone.
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
   (e.g. `feature/m1-rest-catalog`). Rebase onto `lakehouse-dev` before merge;
   land it through a pull request, squash-merged (§1a).
@@ -31,13 +29,16 @@ Binding rules for all work in this repository.
 *(Born from an incident: work on feature branch `cf5631-port` was pushed for
 days while only upstream's no-op CI ran, because `datalake-ci` triggered on
 `lakehouse-dev`/`main` only — and edits were nearly cross-pasted between
-branches. The graph below is now binding.)*
+branches. The graph below shows content flow.
+Each landing uses a squash PR.)*
 
 ```mermaid
 gitGraph
-    commit id: "upstream/master"
-    branch main
-    commit id: "fork base + specs/"
+    commit id: "fork point"
+    branch upstream/master
+    commit id: "PostgreSQL changes"
+    checkout main
+    commit id: "released fork"
     branch lakehouse-dev
     commit id: "integration"
     branch feature/x order: 2
@@ -46,47 +47,68 @@ gitGraph
     checkout lakehouse-dev
     merge feature/x tag: "pull request, squash, datalake-ci GREEN"
     checkout main
-    merge lakehouse-dev tag: "milestone boundary"
-    checkout main
-    merge upstream/master tag: "weekly sync"
+    merge lakehouse-dev tag: "milestone PR"
+    merge upstream/master tag: "weekly sync PR"
+    checkout lakehouse-dev
+    merge main tag: "integration PR"
 ```
 
 | Rule | Statement |
 |---|---|
 | B1 | `upstream/master` merges ONLY into `main`. Never into feature branches. |
-| B2 | `main` merges into `lakehouse-dev` at milestone boundaries (and for urgent upstream fixes). |
+| B2 | `main` merges into `lakehouse-dev` after each upstream sync and at milestone boundaries. |
 | B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
 | B4 | A feature branch lives until its slice lands in `lakehouse-dev`, then it is deleted. Long-lived parallel work streams are forbidden — they are how the CI gap (below) and merge rot happen. |
 | B5 | Promotion = merge, never rebase, across branch tiers. Rebase is only for a feature branch onto `lakehouse-dev` before ITS OWN merge. |
-| B6 | Upstream sync (`git fetch upstream && git merge upstream/master` into `main`) is blocked while `datalake-ci` is red on `lakehouse-dev`. |
+| B6 | Before landing an upstream sync on `main`, verify the latest integrated PR on `lakehouse-dev` passed `datalake-ci` and its post-merge contract smoke passed. Resolve outstanding failures first. |
 
-**GitHub enforcement (2026-11-21; state re-read on 2026-12-06):** branch
-protection is set via the API on `lakehouse-dev` and `main`: direct pushes
-are REJECTED (the setting does not bind the repository admin; this rule
-does) and all landings go through PRs. The **squash merge** is the
-only one allowed (`allow_merge_commit: false`,
-`allow_rebase_merge: false`; the rebase merge was allowed when this was
-first written). 0 required approvals (single-dev repo — the PR is the audit
-trail and the CI trigger, not a review gate); force pushes and deletions
-denied; `lakehouse-dev` requires a linear history. Required status checks
-are enforced: `build-and-test` and `sentinel` on `lakehouse-dev`,
-`sentinel` on `main`. A docs-only PR skips the build by the path filter,
-and the docs sentinel (doc 10 §1a) is its required check.
+**GitHub enforcement (2026-12-13).** Both protected branches require PRs.
+Admins follow this project rule even though GitHub allows them to bypass
+it. No force pushes or deletions. Keep squash-only
+merges and linear history on `lakehouse-dev`. A target-branch rule cannot
+reserve merge commits for sync sources alone. The independent review in
+§5 applies even with zero required GitHub approvals.
 
-**CI validity rule (closes the incident):** the ONLY signal that counts is the
-`datalake-ci` workflow, verified as
-`gh run list --workflow datalake-ci`. Upstream's `CI for PostgreSQL` runs are
-no-ops on this fork (6–19 s "success" jobs) and must NEVER be cited as green.
-`datalake-ci` now triggers on **every branch** (path-filtered), so a feature
-branch push is itself gated before it can merge (B3/B5).
+**CI validity.** First run `export GH_REPO=anvai-labs/pgdatalake` in
+the verification shell so all `gh` commands here target the fork. Require `sentinel` and all three `datalake-ci` jobs on
+the current PR head for both branches (doc 10 §1a). Verify the PR run,
+including the actual build for syncs, with `gh run list --workflow datalake-ci`. Upstream's
+`CI for PostgreSQL` and push smoke tests cannot certify the integration.
 
 ## 2. Upstream sync cadence
 
-- Sync `main` from `upstream/master` **at least weekly** and before starting any
-  milestone. Rebase `lakehouse-dev` onto it; resolve conflicts immediately — they
-  only grow.
-- When a conflict touches an allowlist file (§3), fix it in the *allowlist patch
-  commit* (via `git rebase`), not as a new compensating commit.
+The full SHA in [postgres-base](../../.github/postgres-base) records the
+last PostgreSQL master revision incorporated into **this branch**. Git
+ancestry alone misses squash imports. The initial baseline comes from
+#286 and #287 (`5338f870722f5d65934c5a57643f1d64bef82854`).
+
+1. Check drift daily on the default branch. Fetch both fork tips and
+   `upstream/master` and run `scripts/check_postgres_sync.sh upstream/master
+   origin/main origin/lakehouse-dev` locally to reproduce. Review overlapping
+   paths even when the textual merge is clean. Resolve a missing, invalid or
+   unreachable pin before importing anything. The daily check fetches
+   512 upstream commits. If the pin falls outside that window, run with
+   full history locally before advancing it.
+2. Sync at least weekly, before each milestone and promptly for critical
+   fixes. Branch `sync/postgres-<sha>` from current `origin/main`. Freeze the
+   upstream tip. Compute the candidate with Git 2.40+ using
+   `git merge-tree --write-tree --merge-base=<old-pin> HEAD <new-pin>`.
+   On success restore that tree into the clean sync branch, record the full
+   new pin and inspect the diff against both parents. On conflict reconcile
+   only the new upstream range against the fork, document each resolution,
+   check §3 and add regression coverage for local adaptations. Never apply
+   the whole historical diff from the graph merge base.
+3. Land through a PR into `main`. Record both pins, the tested tree,
+   compatibility checks and any catalog-version implications. The companion
+   PR from `lakehouse-dev` uses the same explicit-base calculation with
+   the parent of the landed sync as base and the landed sync as input.
+   A draft may test the projected tree in parallel. After the main squash,
+   verify the actual parent, landed tree, pin and conflict resolutions
+   against that projection before marking the companion ready.
+   Complete this pair before another sync or promotion. Rebase open feature
+   branches onto updated `lakehouse-dev`, never rewrite published tiers.
+4. On failure stop promotion. If a landed sync must be undone, revert the
+   change and its pin together through a tested PR on each affected branch.
 
 ## 3. Core-allowlist (files outside the iceberg feature dirs)
 
@@ -319,3 +341,13 @@ separately.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
   [Core release receipts](modules/08a-core-release-gates.md)
+
+## Superseded
+
+2026-12-13 · §§1–2 previously described `main` as upstream plus specs,
+prescribed `git merge upstream/master`, then rebasing `lakehouse-dev` and
+editing the original allowlist commit. Milestone promotions now put code
+on main. Squash imports lose parent links and rewriting a published tier
+conflicts with B5. Keep that history intact and reconcile on sync PRs.
+The former every-branch heavy push gate duplicated PR work against a
+different base. PR checks now test the combined tree.

@@ -8,7 +8,7 @@ The [core release gates](modules/08a-core-release-gates.md) define the current m
 
 | Tier | Stores | Catalogs | Runs where |
 |---|---|---|---|
-| **CI-fast** (every commit, < 20 min) | SeaweedFS S3 (docker; see Superseded note below), file:// | REST (in-process Lakekeeper container), Hadoop on local FS | GitHub Actions |
+| **CI-fast** (affected PRs, target < 20 min) | SeaweedFS S3 (docker; see Superseded note below), file:// | REST (in-process Lakekeeper container), Hadoop on local FS | GitHub Actions |
 | **CI-matrix** (nightly) | SeaweedFS S3 + Azurite + fake-gcs-server | REST × profiles (generic, Nessie REST, Polaris-style auth mock), Glue (emulated via moto), Hadoop | GitHub Actions nightly |
 | **CI-cloud** (weekly / pre-release) | real S3, ADLS Gen2, GCS | real Glue, real Nessie, Polaris sandbox, S3 Tables | org cloud account, secrets via OIDC federation |
 
@@ -29,40 +29,26 @@ fixture* swapped. Revisit if Iceberg workloads hit SeaweedFS-specific gaps
 
 The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.py -v` on pushes and PRs, including specification-only changes. It checks the internal consistency of the versioned examples. Provider, SQL and live-catalog tests exercise their implementation at the corresponding milestone.
 
-**Pipeline map** (what runs, where, on what trigger):
+**Pipeline map (2026-12-13)**
 
-```mermaid
-flowchart LR
-    push[push / PR any branch] --> filt{path filter:
-lakehouse code?}
-    filt -- no --> skip[skip - docs-only]
-    filt -- yes --> fast[CI-fast
-jobs run in parallel]
-    fast --> q[quality: fmt + clippy -D warnings
-+ cargo test]
-    fast --> b[build -Ddatalake=enabled
-+ ninja]
-    fast --> up[upstream regress suite
-100% green]
-    fast --> lh[lakehouse regress suite
-+ conformance fixtures]
-    q & b & up & lh --> gate{branch?}
-    gate -- feature branch --> ready[mergeable into lakehouse-dev
-RULES 1a B3/B5]
-    gate -- lakehouse-dev --> integ[integration gate:
-branch protection requires green]
-    nightly[nightly schedule] --> mx[CI-matrix:
-Azurite + fake-gcs + auth profiles]
-    weekly[weekly / pre-release] --> cl[CI-cloud:
-real S3 / ADLS / GCS via OIDC]
+```text
+push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
+PR to either tier   -> sentinel + changes -> affected Rust and native jobs
+manual datalake-ci  -> both jobs
+daily on main       -> read-only PostgreSQL drift and conflict report
 ```
 
-**Gate tiers** (what blocks what):
+A PR that changes the PostgreSQL baseline or CI policy runs both jobs,
+even for an upstream change outside src/. Require the classifier, Rust,
+build and sentinel checks on both tiers. Skipping an unaffected job is
+expected. A failed classifier blocks the PR. On a new base rerun the
+PR checks. Use manual dispatch for the full suite before opening a PR
+when necessary. The scheduled drift report never advances the baseline.
 
 | Tier | Trigger | Contents | Blocking? |
 |---|---|---|---|
-| **quality** | every push (any branch, path-filtered) | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` | **yes** — a style/lint red blocks merge before any build minute is spent |
-| **CI-fast** | every push (any branch, path-filtered) | build + upstream regress + lakehouse regress | **yes** |
+| **quality** | Rust, sync and workflow PRs | fmt, clippy, tests and audit | yes |
+| **CI-fast** | native, Rust, sync and workflow PRs | build, upstream regress and lakehouse regress | yes |
 | **CI-matrix** | nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
 | **CI-cloud** | weekly + pre-release | real cloud stores (§1) | yes for releases |
 | **coverage** | nightly on `lakehouse-dev` | Rust `llvm-cov` on pgdatalake-core, C `gcov` on lakehouse dirs, scoped to the lakehouse suites | **no** — trend artifact, threshold alarms only (see below) |
@@ -70,12 +56,9 @@ real S3 / ADLS / GCS via OIDC]
 
 **Design rules** (why it looks like this):
 
-- Fail fast and cheap first: the quality job runs in parallel but before the
-  docker fixtures come up; a fmt/lint failure costs seconds, not a 10-minute
-  build.
-- Path filtering keeps docs-only pushes at zero build cost, but NEVER gate
-  feature-branch CI on branch name — every branch that can merge is a branch
-  that must be tested (RULES §1a).
+- Run quality and native tests in parallel after classification. Push
+  smoke also exercises the final squash commit. Keep required PR checks
+  on every PR into either protected branch, regardless of source name.
 - Upstream's regress suite stays in CI-fast: a fork that breaks upstream
   behavior fails even when lakehouse tests pass (RULES §9).
 - Coverage: scoped to lakehouse code only (fork delta — upstream code coverage
@@ -88,8 +71,16 @@ real S3 / ADLS / GCS via OIDC]
 - Sanitizer nightlies exist because the M3-R1 incident (silent tombstone
   corruption) was caught by live verification, not by tooling — the class of
   defect that must never rely on luck again.
-- The validity rule (RULES §1a): only `gh run list --workflow datalake-ci`
-  output counts as green; upstream "CI for PostgreSQL" runs are no-ops here.
+- Under RULES §1a, select the fork explicitly. With both remotes present,
+  the CLI can select upstream PostgreSQL. From the checked-out PR branch,
+  check the PR run and the separate required `sentinel` on the same head.
+  Upstream "CI for PostgreSQL" runs are no-ops here.
+
+  ```sh
+  export GH_REPO=anvai-labs/pgdatalake
+  gh run list --workflow datalake-ci --event pull_request --commit "$(git rev-parse HEAD)"
+  gh pr checks --required
+  ```
 
 ## 2. Conformance suite (the acceptance bar)
 
@@ -346,3 +337,10 @@ Re-visit triggers: a scaled write benchmark (M4 perf gate) showing
 staging >5% of pipeline, or the columnar-batch staging refactor
 (natural home for a typed binary row format if one lands). The bench
 stays `#[ignore]`d for explicit re-runs.
+
+## Superseded
+
+2026-12-13 · §1a formerly required heavy path-filtered jobs on every
+branch push as well as PRs. A feature push could compare against main
+and rebuild unrelated changes from lakehouse-dev. Classify the PR once
+against its target and retain contract smoke on pushes.
