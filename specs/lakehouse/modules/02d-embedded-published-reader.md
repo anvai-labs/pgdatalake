@@ -427,16 +427,61 @@ eligible date equality. Prove each edge against its own filtered build.
 Sharing a physical table or an Iceberg pin alone cannot justify applying
 one alias's bound to the other. [q35 SQL](../../../scripts/perf/tpcds/queries99/query35.sql)
 
-**PostgreSQL handoff.** The extension proves SQL eligibility and costs the
-whole plan, including joins and aggregates. An opt-in executor path must
-expose the build producer and delay probe task planning until the build
-finishes. Today a base FDW scan opens its session and obtains its task count
-in `BeginForeignScan`. Attaching a filter at first tuple delivery would miss
-file pruning. Use an extension-owned plan alternative that exposes a build
-child and gates the dependent scan. A base FDW callback alone cannot observe
-completion of an arbitrary PostgreSQL hash build. Qualify this dependency
-on the fork and stock FDW. Keep the ordinary path available when the executor
-cannot supply it.
+**Partitioned build handoff.** For one authorized edge and execution,
+`PublishedTable::prepare_partitioned_integer_join` consumes a trusted host's
+`PartitionedIntegerBuild`. The host fixes the probe field ID and the nonzero
+partition count before delivery. It routes only batches for this edge, grant,
+pin pair and parameter binding. Each dense zero-based partition emits zero
+or more signed 64-bit Arrow batches, then one successful completion, including
+for an empty partition. Different partitions can interleave and finish in
+any order. The host must propagate producer errors and join the producers
+before ending the stream. A closed channel alone cannot certify success.
+
+```text
+authorized build partitions       one invocation             pinned probe
+  2   batch(2)  done  ---+
+  0   empty     done  ---+--> Rust range + completion set
+  1   batch(44) done  ---+          |
+                            all done + clean EOF
+                                    +--> existing field-ID and delete checks
+                                                |
+                                    ordinary host equality join
+```
+
+The reader checks the entire stream, including errors after the last
+completion. An unknown partition, repeated completion, batch after completion
+or missing completion invalidates the attempt. Failure or cancellation yields
+no probe plan. Retry with a new invocation and fresh authority. A host that
+cannot certify a complete build uses ordinary `prepare` before starting the
+optimization. A valid empty or all-NULL build keeps full coverage. The old
+`prepare_integer_join` remains the trusted single-producer adapter, with its
+existing successful iterator EOF contract.
+
+The reader keeps a single combined range and one completion flag per
+partition (at most 65,535 flags). It retains no previous Arrow batch. Hosts
+budget their own producer queues, handle cancellation while blocked and
+fence stale deliveries.
+Partition numbers identify slots within this call only. They confer no
+authority and cannot distinguish attempts. This in-process contract defines
+no network messages or PostgreSQL shared memory layout.
+[Kernel gates](02c-parquet-range-delivery.md#implementation-gates-in-dependency-order) ·
+[Signed Parquet tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/partitioned_join.rs)
+
+**PostgreSQL handoff.** The serial executor observer described above may
+receive a bound after the first file opens. An extension-owned plan that
+promises build-before-probe must expose the build child and delay probe task
+selection until the build succeeds. A base scan callback cannot establish
+that dependency alone. PostgreSQL proves legality and costs the whole plan.
+A future parallel adapter must prove a direct inner edge with the same key, execution and authorized
+bindings at every participant. Before any shared exclusion, establish a
+single outcome for all participants. Disagreement retains ordinary coverage
+for everyone. Propagate demanded failures. Keep existing sibling, first-slot,
+qual and rescan safeguards. A delayed producer, a leader outside the build
+and changing parameters need separate fork and stock tests with observed
+worker participation. Keep parallel pruning disabled pending that evidence.
+[SQL control](../02-sql-surface.md#reader-execution-telemetry) ·
+[Planning](08e-iceberg-join-tiles.md#host-and-kernel-contract)
+
 PostgreSQL owns DDL, privileges, row security, MVCC, admin limits, slots,
 residuals and EXPLAIN. For a managed probe, pass only the certified published
 base to the kernel and run the exact join over base plus visible overlay.

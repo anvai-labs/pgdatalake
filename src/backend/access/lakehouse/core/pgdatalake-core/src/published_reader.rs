@@ -4,6 +4,8 @@
 //! 23 §4). Hosts supply their transport fields and evaluate residual predicates.
 
 pub mod catalog_run;
+mod join_build;
+pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
 #[cfg(target_os = "linux")]
 pub mod local_run;
 pub mod run;
@@ -258,6 +260,38 @@ impl PublishedTable {
         probe_field_id: i64,
         build: impl IntoIterator<Item = Result<Int64Array, VisibleReadError>>,
     ) -> Result<PublishedReadPlan, VisibleReadError> {
+        // Adapt a trusted single producer lazily, after probe admission.
+        let events = std::iter::once(build)
+            .flatten()
+            .map(|batch| batch.map(|keys| IntegerBuildEvent::Batch { partition: 0, keys }))
+            .chain(std::iter::once(Ok(IntegerBuildEvent::Complete(0))));
+        self.prepare_partitioned_integer_join(
+            namespace,
+            table,
+            credentials,
+            request,
+            PartitionedIntegerBuild {
+                probe_field_id,
+                partitions: std::num::NonZeroU16::MIN,
+                events,
+            },
+        )
+    }
+
+    /// Prepare one pinned probe using a complete set of authorized partitions.
+    /// Only a successful end of the entire event stream can admit a bound.
+    /// The host still evaluates the exact join and owns the producer queues.
+    pub fn prepare_partitioned_integer_join(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        request: VisibleScanRequest<'_>,
+        build: PartitionedIntegerBuild<
+            impl IntoIterator<Item = Result<IntegerBuildEvent, VisibleReadError>>,
+        >,
+    ) -> Result<PublishedReadPlan, VisibleReadError> {
+        let probe_field_id = build.probe_field_id;
         require_blocking_thread()?;
         if !request.field_ids.contains(&probe_field_id) {
             return Err(VisibleReadError::Unsupported(
@@ -273,13 +307,7 @@ impl PublishedTable {
         }
         let observed = self.observe(namespace, table, credentials, &token)?;
         let plan = observed.plan_for_host(request.snapshot_id, &token)?;
-        let mut domain = IntegerBuildRange::default();
-        for batch in build {
-            token.check()?;
-            for key in batch?.iter().flatten() {
-                domain.include(key);
-            }
-        }
+        let domain = build.reduce(&token)?;
         token.check()?;
         plan.prepare_visible(
             request.field_ids,
