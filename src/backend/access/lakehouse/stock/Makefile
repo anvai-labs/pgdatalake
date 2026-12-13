@@ -36,7 +36,7 @@ lakehouse--1.2-fdw--1.3-fdw.sql: $(lake_dir)/lakehouse--1.44--1.45.sql
 	cp $< $@
 
 vpath %.c $(lake_dir)
-$(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h q4_pivot.h)
+$(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h cte_pivot.h)
 $(shlib): $(archive)
 $(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src -name '*.rs') \
     $(lake_dir)/core/pgdatalake-core/Cargo.toml $(lake_dir)/core/Cargo.toml \

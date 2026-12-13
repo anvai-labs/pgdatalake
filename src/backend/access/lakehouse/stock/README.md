@@ -43,13 +43,13 @@ The additive v1 smoke check `view_mapping_roles` exercises both view modes and d
 
 ## Opt-in CTE pivot
 
-Stock PG19 leaves `lakehouse.q4_pivot` off by default. To try the shared
+Stock PG19 leaves `lakehouse.cte_pivot` off by default. To try the shared
 rewrite on eligible grouped CTE self-joins, load the module in the backend
 **before planning**. An administrator can use a session preload or run
 
 ```sql
 LOAD 'anvai_lake_fdw';
-SET lakehouse.q4_pivot = on;
+SET lakehouse.cte_pivot = on;
 ```
 
 The first statement that causes PostgreSQL to load the FDW can already be

@@ -10,7 +10,7 @@ file_inventory.c
 rewrite_data_files.c
 fdw_analyze.c
 agg_pullup.c
-q4_pivot.c
+cte_pivot.c
 planner_rewrites.c
 count_exists.c
 reader_quals.c

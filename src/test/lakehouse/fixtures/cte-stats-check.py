@@ -121,7 +121,7 @@ def main():
             # selfuncs.c:6099 punts on flattened UNION ALL (rte->inh = true)
             # and falls back to DEFAULT_NUM_DISTINCT = 200, exploding a 6-way
             # self-join over 5,000 customers to > 1e10 estimated rows even
-            # after q4_pivot folds discriminator quals.  Tier 1 reads base
+            # after cte_pivot folds discriminator quals.  Tier 1 reads base
             # pg_statistic stadistinct (5,000) past rte->inh.
             sql(name, """
                 CREATE TABLE cust_t1 AS
@@ -184,7 +184,7 @@ def main():
             """
             t1_plans = {}
             for pivot_mode in ("on", "off"):
-                extra = f"SET lakehouse.q4_pivot = {pivot_mode}; "
+                extra = f"SET lakehouse.cte_pivot = {pivot_mode}; "
                 p_off = explain(name, q4_t1, "off", extra)
                 p_on = explain(name, q4_t1, "on", extra)
                 if pivot_mode == "on":
@@ -255,7 +255,7 @@ def main():
                          .replace("sales_w_t1", "sales_fresh")
             t2_plans = {}
             for pivot_mode in ("on", "off"):
-                extra = f"SET lakehouse.stats_source = dynamic; SET lakehouse.q4_pivot = {pivot_mode}; "
+                extra = f"SET lakehouse.stats_source = dynamic; SET lakehouse.cte_pivot = {pivot_mode}; "
                 p_off = explain(name, q4_t2, "off", extra)
                 p_on = explain(name, q4_t2, "on", extra)
                 if pivot_mode == "on":
@@ -330,7 +330,7 @@ def main():
                 stack.extend(n.get("Plans", []))
             assert len(after_err_rows) == 2 and all(r >= 25 for r in after_err_rows), after_err_rows
 
-            print(json.dumps({"case": "q4-cte-stats", "hook_on": on, "hook_off": off,
+            print(json.dumps({"case": "cte-stats", "hook_on": on, "hook_off": off,
                               "result": int(res), "tier1_analyzed": t1_plans,
                               "tier2_fresh_fdw": t2_plans,
                               "low_card_rows": low_card_on["root_rows"],

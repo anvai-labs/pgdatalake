@@ -14,8 +14,8 @@ import duckdb
 from embedded_reader_fixture import materialize
 from publication_fixture import sql
 
-parity = import_module("q4-pivot-parity")
-pivot = import_module("q4-pivot-check")
+parity = import_module("cte-pivot-parity")
+pivot = import_module("cte-pivot-check")
 origins = import_module("managed-v3-delete-guard").origins
 TABLES = ("customer", "date_dim", "store_sales", "catalog_sales", "web_sales")
 TYPES = {"INTEGER": "int", "BIGINT": "long", "DOUBLE": "double", "VARCHAR": "string"}
@@ -59,10 +59,10 @@ def iceberg(db, oracle, root):
 def check_plan(db, query, schema, setting, folded):
     setup = LOAD + f"SET search_path = {schema}; SET client_min_messages = debug1; "
     if setting:
-        setup += f"SET lakehouse.q4_pivot = {setting}; "
+        setup += f"SET lakehouse.cte_pivot = {setting}; "
     plan, trace = pivot.psql_both(db, setup + "EXPLAIN (COSTS OFF, VERBOSE) " + query)
     assert ("Foreign Scan" in plan) == (schema != "public"), plan
-    assert ("q4-pivot: folded" in trace) == folded, (schema, setting, trace)
+    assert ("cte-pivot: folded" in trace) == folded, (schema, setting, trace)
     assert ("any_value(" in plan) == folded, plan
     assert ("FILTER (WHERE" in plan) == folded, plan
     return plan
@@ -77,7 +77,7 @@ def check_handler_metadata(db, query):
         plans = sql(db, LOAD + f"""
             BEGIN;
             SET LOCAL search_path = remote;
-            SET LOCAL lakehouse.q4_pivot = on;
+            SET LOCAL lakehouse.cte_pivot = on;
             SET LOCAL plan_cache_mode = force_generic_plan;
             PREPARE tagged AS {query.rstrip().rstrip(";")};
             EXPLAIN (COSTS OFF, VERBOSE) EXECUTE tagged;
@@ -152,7 +152,7 @@ def exercise(db, oracle, root):
             check_plan(db, fenced, "remote", "on", False)
             controls.append((fenced, "on"))
             for statement, setting in controls:
-                actual = sql(db, LOAD + f"SET search_path = remote; SET lakehouse.q4_pivot = {setting}; "
+                actual = sql(db, LOAD + f"SET search_path = remote; SET lakehouse.cte_pivot = {setting}; "
                              + statement)
                 assert actual.splitlines() == expected, (n, setting, actual, expected)
             print(f"stock q{n} rows={len(rows)} shared={copies} duckdb={duckdb.__version__} "
@@ -167,7 +167,7 @@ def exercise(db, oracle, root):
                 """, LOAD + "SET search_path = remote; ")
                 print("generic plan merged across role/grant changes = yes/no/yes/no")
                 check_handler_metadata(db, query)
-        assert sql(db, LOAD + "SHOW lakehouse.q4_pivot") == "off"
+        assert sql(db, LOAD + "SHOW lakehouse.cte_pivot") == "off"
         paths = {path for method, path in calls if method == "GET"}
         for table in TABLES:
             assert f"/warehouse/{db}/{table}/data/part.parquet" in paths, paths

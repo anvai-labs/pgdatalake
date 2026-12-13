@@ -12,7 +12,7 @@ The [stock smoke](../../../src/test/lakehouse/fixtures/stock-fdw-check.py) uses 
 
 The optional [grouped CTE pivot](../19-query-shape-taxonomy-and-cost-model.md#5-remedy-registry-l1)
 uses the shared PostgreSQL planner implementation. Stock PG19 requires
-`lakehouse.q4_pivot=on` and a loaded FDW library before planning. The CTE
+`lakehouse.cte_pivot=on` and a loaded FDW library before planning. The CTE
 must directly reference a foreign table served by the extension's handler.
 The stock adapter declines CTEs that also name a different foreign handler
 or scan parents that could expand into partitions or inheritance children.
@@ -34,3 +34,12 @@ position deletes. The existing SQL installation and upgrade graph apply.
 - Build the FDW using stub native providers with the shared input/result contract. Verify lifecycle, cancellation and mapping authorization. Then link the real reader and run the same SQL assertions.
 - Install on stock PostgreSQL and on the fork. Test build/install with feature on and off where applicable, fresh extension install, upgrade from the supported version, and logical schema restore. Verify which native features are available in each distribution.
 - Use a Spark-written fixture and compare with an independent reader. Record time to first correct query, required privileges, and roundtrips. Check prepared plans, role changes, invoker/definer views, and deletes with an unchanged manifest row count.
+
+## Renamed settings
+
+Settings renamed cleanly (no deprecated alias; extension SQL version unchanged):
+
+| Previous name | Current name | Extension version |
+|---|---|---|
+| `lakehouse.q4_pivot` | `lakehouse.cte_pivot` | `1.43` |
+

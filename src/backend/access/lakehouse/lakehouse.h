@@ -72,7 +72,7 @@ extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char
 #endif
 
 extern void lakehouse_fdw_plan_guc_init(void);
-extern void lakehouse_q4_pivot_guc_init(void);
+extern void lakehouse_cte_pivot_guc_init(void);
 extern void lakehouse_analyze_guc_init(void);
 
 /*

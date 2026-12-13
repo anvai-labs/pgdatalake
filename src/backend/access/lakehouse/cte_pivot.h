@@ -1,6 +1,6 @@
 /* Grouped CTE pivot shared by the PostgreSQL planner adapters. */
-#ifndef LAKEHOUSE_Q4_PIVOT_H
-#define LAKEHOUSE_Q4_PIVOT_H
+#ifndef LAKEHOUSE_CTE_PIVOT_H
+#define LAKEHOUSE_CTE_PIVOT_H
 
 #include "nodes/parsenodes.h"
 
@@ -12,7 +12,7 @@
  */
 typedef bool (*LakehousePivotScope) (List *leaves);
 
-extern bool lakehouse_q4_pivot_apply(Query *parse, LakehousePivotScope in_scope,
-									 bool *checked_any_value);
+extern bool lakehouse_cte_pivot_apply(Query *parse, LakehousePivotScope in_scope,
+									  bool *checked_any_value);
 
 #endif

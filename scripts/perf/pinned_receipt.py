@@ -46,7 +46,7 @@ Q35_SETTINGS = ["lakehouse.cache_enabled", "lakehouse.cache_max_bytes",
                 "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale",
                 "lakehouse.plan_rows_max", "lakehouse.rowgroup_pruning",
                 "lakehouse.read_profile", "lakehouse.telemetry",
-                "lakehouse.cte_stats_hook", "lakehouse.q4_pivot",
+                "lakehouse.cte_stats_hook", "lakehouse.cte_pivot",
                 "from_collapse_limit", "join_collapse_limit", "plan_cache_mode",
                 "hash_mem_multiplier", "effective_cache_size", "quote_all_identifiers"]
 # The reuse pair (spec 23 §9): the two settings the defaults changed, set

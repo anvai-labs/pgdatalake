@@ -364,9 +364,9 @@ jobs:
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm default
           # a table of 56 small files, scanned once and twice: both settings off against the defaults (spec 23 §9)
           python3 src/test/lakehouse/fixtures/reader-reuse-many-files.py
-          python3 src/test/lakehouse/fixtures/q4-cte-stats-check.py
-          python3 src/test/lakehouse/fixtures/q4-pivot-check.py
-          python3 src/test/lakehouse/fixtures/q4-pivot-parity.py
+          python3 src/test/lakehouse/fixtures/cte-stats-check.py
+          python3 src/test/lakehouse/fixtures/cte-pivot-check.py
+          python3 src/test/lakehouse/fixtures/cte-pivot-parity.py
           python3 src/test/lakehouse/fixtures/telemetry-stats-check.py
           python3 src/test/lakehouse/fixtures/scan-stats-check.py
           python3 src/test/lakehouse/fixtures/publication-ledger-load-check.py
