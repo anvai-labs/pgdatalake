@@ -1190,33 +1190,14 @@ fn load_row_deletes_from_files(
     use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
 
     let _profile = crate::read_profile::Timer::new(|p| &mut p.delete_plan_ns);
-    let mut loaded = LoadedDeletes::default();
-    if let Some(data_files) = &plan.scoped_v3_data {
-        loaded.scoped_v3 = true;
-        load_scoped_deletion_vectors(plan, data_files, &open, &mut loaded, skip_file_head)?;
-    }
+    let mut loaded = LoadedDeletes {
+        scoped_v3: plan.scoped_v3_data.is_some(),
+        ..Default::default()
+    };
+    load_manifest_deletion_vectors(plan, &open, &mut loaded, skip_file_head)?;
     for t in &plan.delete_tasks {
         let file = &t.entry.data_file;
-        let puffin = file.file_format.eq_ignore_ascii_case("puffin");
-        if puffin && plan.scoped_v3_data.is_some() {
-            continue;
-        }
-        // v3 deletion vectors: a PUFFIN-format delete file carries DV
-        // blobs, each naming its referenced data file via a blob property;
-        // positions apply unconditionally (i64::MAX sentinel sequence).
-        // Application itself rides the position-delete machinery.
-        if puffin {
-            let (io, key) = open(&file.file_path)?;
-            let bytes = crate::cache::cached_get_bytes(&io, &key)?;
-            for dv in crate::puffin::decode_dv_container(&bytes)? {
-                loaded
-                    .positions_by_file
-                    .entry(dv.referenced_data_file)
-                    .or_default()
-                    .entry(i64::MAX)
-                    .or_default()
-                    .extend(dv.positions.iter());
-            }
+        if file.file_format.eq_ignore_ascii_case("puffin") {
             continue;
         }
 
@@ -1390,46 +1371,133 @@ fn load_row_deletes_from_files(
     Ok(loaded)
 }
 
-fn load_scoped_deletion_vectors(
+// A snapshot selects blobs, not containers. A live sibling can share an
+// object with an obsolete vector for another file or even the same file.
+fn load_manifest_deletion_vectors(
     plan: &ScanPlan,
-    data_files: &BTreeMap<String, ScopedDataFile>,
     open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
     loaded: &mut crate::parquet::LoadedDeletes,
     skip_file_head: bool,
 ) -> Result<(), StorageError> {
     let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let mut legacy = BTreeSet::new();
+    let mut sizes = BTreeMap::new();
+    let mut referenced = BTreeSet::new();
+    // Ordinary plans retain only selected data tasks. Build this index lazily
+    // so scans without Puffin descriptors pay no per-data-file allocation.
+    let mut ordinary = None;
     for task in &plan.delete_tasks {
         let file = &task.entry.data_file;
         if !file.file_format.eq_ignore_ascii_case("puffin") {
             continue;
         }
+        // The historical local writer reported the whole object length
+        // and zero rows instead of a target and byte range.
+        if plan.scoped_v3_data.is_none()
+            && file.content == DataContent::PositionDeletes
+            && file.referenced_data_file.is_none()
+            && file.content_offset.is_none()
+            && (file.content_size_in_bytes.is_none()
+                || (file.record_count == 0
+                    && file.content_size_in_bytes == Some(file.file_size_in_bytes)))
+        {
+            if !legacy.insert(file.file_path.as_str()) {
+                return Err(StorageError::Decode(
+                    "ambiguous legacy Puffin entries".into(),
+                ));
+            }
+            continue;
+        }
         let descriptor = DeletionVectorDescriptor::read(file)?;
-        let target = data_files.get(descriptor.target).ok_or_else(|| {
-            StorageError::Decode("live deletion vector references no live data file".into())
-        })?;
-        if target.selected && task.sequence_number >= target.sequence_number {
+        if file.content != DataContent::PositionDeletes || !referenced.insert(descriptor.target) {
+            return Err(StorageError::Decode(
+                "invalid or duplicate live deletion vector".into(),
+            ));
+        }
+        if sizes
+            .insert(file.file_path.as_str(), descriptor.file_size)
+            .is_some_and(|size| size != descriptor.file_size)
+        {
+            return Err(StorageError::Decode(
+                "manifest entries disagree on Puffin file size".into(),
+            ));
+        }
+        let (sequence, rows) = if let Some(data_files) = &plan.scoped_v3_data {
+            let target = data_files.get(descriptor.target).ok_or_else(|| {
+                StorageError::Decode("live deletion vector references no live data file".into())
+            })?;
+            if !target.selected {
+                continue;
+            }
+            (target.sequence_number, target.record_count)
+        } else {
+            let selected = ordinary.get_or_insert_with(|| {
+                plan.tasks
+                    .iter()
+                    .map(|t| (t.entry.data_file.file_path.as_str(), t))
+                    .collect::<BTreeMap<_, _>>()
+            });
+            let Some(target) = selected.get(descriptor.target) else {
+                continue;
+            };
+            let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+                StorageError::Decode("negative deletion vector target row count".into())
+            })?;
+            (target.sequence_number, rows)
+        };
+        if task.sequence_number >= sequence {
             containers.entry(&file.file_path).or_default().push((
                 descriptor,
-                target,
+                rows,
                 task.sequence_number,
             ));
         }
+    }
+    // Historical local fixtures predate range descriptors. Only an
+    // unambiguous, descriptor-free single-vector container can use this path.
+    for path in legacy {
+        if sizes.contains_key(path) {
+            return Err(StorageError::Decode(
+                "mixed legacy and selected Puffin entries".into(),
+            ));
+        }
+        let (io, key) = open(path)?;
+        let bytes = crate::cache::cached_get_bytes(&io, &key)?;
+        let vectors = crate::puffin::decode_dv_container(&bytes)?;
+        let [dv] = vectors.as_slice() else {
+            return Err(StorageError::Decode(
+                "ambiguous legacy Puffin container".into(),
+            ));
+        };
+        if referenced.contains(dv.referenced_data_file.as_str())
+            || loaded
+                .positions_by_file
+                .contains_key(&dv.referenced_data_file)
+        {
+            return Err(StorageError::Decode(
+                "duplicate legacy deletion vector".into(),
+            ));
+        }
+        loaded
+            .positions_by_file
+            .entry(dv.referenced_data_file.clone())
+            .or_default()
+            .entry(i64::MAX)
+            .or_default()
+            .extend(dv.positions.iter());
     }
     for (path, entries) in containers {
         let (io, key) = open(path)?;
         let reader =
             crate::puffin::PuffinDvReader::open(io, key, entries[0].0.file_size, skip_file_head)?;
-        for (descriptor, target, sequence_number) in entries {
+        for (descriptor, rows, sequence_number) in entries {
             let positions = reader.read_dv(
                 descriptor.target,
                 descriptor.offset,
                 descriptor.length,
                 descriptor.cardinality,
             )?;
-            if positions
-                .max()
-                .is_some_and(|last| last >= target.record_count)
-            {
+            if positions.max().is_some_and(|last| last >= rows) {
                 return Err(StorageError::Decode(
                     "deletion vector position exceeds the referenced data file row count".into(),
                 ));
@@ -2049,9 +2117,8 @@ mod scoped_v3_delete_tests {
     fn stale_vector_never_opens_its_container() {
         let plan = plan(vector());
         let mut loaded = crate::parquet::LoadedDeletes::default();
-        load_scoped_deletion_vectors(
+        load_manifest_deletion_vectors(
             &plan,
-            plan.scoped_v3_data.as_ref().unwrap(),
             |_| panic!("stale deletion vector opened"),
             &mut loaded,
             false,
@@ -2065,15 +2132,143 @@ mod scoped_v3_delete_tests {
         let mut plan = plan(vector());
         plan.delete_tasks[0].sequence_number = 3;
         let mut loaded = crate::parquet::LoadedDeletes::default();
-        load_scoped_deletion_vectors(
+        load_manifest_deletion_vectors(
             &plan,
-            plan.scoped_v3_data.as_ref().unwrap(),
             |_| panic!("Puffin opened for a pruned data file"),
             &mut loaded,
             false,
         )
         .unwrap();
         assert!(loaded.deletion_vectors.is_empty());
+    }
+
+    #[test]
+    fn ordinary_shared_puffin_applies_only_the_manifest_range() {
+        use crate::puffin::encode_deletion_vector;
+        let other = format!("{ROOT}/data/other.parquet");
+        // Both blobs are decodable. Only the second is live in this snapshot.
+        let mut bytes = b"PFA1".to_vec();
+        let mut blobs = Vec::new();
+        let mut task = vector();
+        for (path, pos) in [(other.as_str(), 0_u64), (DATA, 1)] {
+            let dv = encode_deletion_vector(path, 4, &[pos].into_iter().collect()).unwrap();
+            let start = dv.content_offset as usize;
+            let length = dv.content_size_in_bytes as usize;
+            let offset = bytes.len();
+            blobs.push(serde_json::json!({
+                "type":"deletion-vector-v1", "offset":offset, "length":length,
+                "properties":{"referenced-data-file":path,"cardinality":"1"}
+            }));
+            bytes.extend_from_slice(&dv.bytes[start..start + length]);
+            task.entry.data_file.content_offset = Some(offset as i64);
+            task.entry.data_file.content_size_in_bytes = Some(length as i64);
+        }
+        let footer = serde_json::to_vec(&serde_json::json!({"blobs":blobs})).unwrap();
+        bytes.extend_from_slice(b"PFA1");
+        bytes.extend_from_slice(&footer);
+        bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(b"PFA1");
+        task.entry.data_file.file_size_in_bytes = bytes.len() as i64;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shared.puffin"), bytes).unwrap();
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::open(
+            &Location::Local {
+                root: dir.path().to_str().unwrap().into(),
+            },
+            None,
+        )
+        .unwrap();
+        let schema = Schema {
+            struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+            schema_id: 0,
+            identifier_field_ids: vec![],
+            fields: vec![],
+        };
+        let mut plan = plan(task);
+        plan.scoped_v3_data = None;
+        for path in [DATA, other.as_str()] {
+            let mut data = vector();
+            data.sequence_number = 1;
+            let file = &mut data.entry.data_file;
+            file.content = DataContent::Data;
+            file.file_path = path.into();
+            file.file_format = "PARQUET".into();
+            file.record_count = 4;
+            file.content_offset = None;
+            file.content_size_in_bytes = None;
+            file.referenced_data_file = None;
+            plan.tasks.push(data);
+        }
+        let read = |p: &ScanPlan| {
+            load_row_deletes_from_files(
+                p,
+                &schema,
+                None,
+                |_| Ok((io.clone(), "shared.puffin".into())),
+                false,
+            )
+        };
+        let loaded = read(&plan).unwrap();
+        assert!(!loaded.positions_by_file.contains_key(&other));
+        assert!(!loaded.deletion_vectors.contains_key(&other));
+        assert_eq!(
+            loaded.deletion_vectors[DATA].1.iter().collect::<Vec<_>>(),
+            [1]
+        );
+        let mut shared = plan.clone();
+        let mut sibling = shared.delete_tasks[0].clone();
+        let file = &mut sibling.entry.data_file;
+        file.referenced_data_file = Some(other.clone());
+        file.content_size_in_bytes = Some(file.content_offset.unwrap() - 4);
+        file.content_offset = Some(4);
+        shared.delete_tasks.push(sibling);
+        let openings = std::cell::Cell::new(0);
+        let both = load_row_deletes_from_files(
+            &shared,
+            &schema,
+            None,
+            |_| {
+                openings.set(openings.get() + 1);
+                Ok((io.clone(), "shared.puffin".into()))
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(openings.get(), 1);
+        assert_eq!(both.deletion_vectors.len(), 2);
+        assert!(both.deletion_vectors[&other].1.contains(0));
+        let mut legacy = plan.clone();
+        let file = &mut legacy.delete_tasks[0].entry.data_file;
+        file.content_size_in_bytes = None;
+        file.content_offset = None;
+        file.referenced_data_file = None;
+        assert!(read(&legacy).is_err());
+        legacy.delete_tasks.push(plan.delete_tasks[0].clone());
+        assert!(read(&legacy).is_err());
+        let mut partial = plan.clone();
+        partial.delete_tasks[0].entry.data_file.content_offset = None;
+        assert!(read(&partial).is_err());
+        let mut mismatch = plan.clone();
+        mismatch.delete_tasks[0]
+            .entry
+            .data_file
+            .referenced_data_file = Some(other.clone());
+        assert!(read(&mismatch).is_err());
+        let mut duplicate = plan.clone();
+        duplicate.delete_tasks.push(plan.delete_tasks[0].clone());
+        assert!(read(&duplicate).is_err());
+        plan.tasks.remove(0);
+        let empty = load_row_deletes_from_files(
+            &plan,
+            &schema,
+            None,
+            |_| panic!("pruned vector opened"),
+            false,
+        )
+        .unwrap();
+        assert!(empty.deletion_vectors.is_empty());
     }
 
     #[test]
@@ -2142,9 +2337,8 @@ mod scoped_v3_delete_tests {
         .unwrap();
         let opened = std::cell::Cell::new(0);
         let mut loaded = crate::parquet::LoadedDeletes::default();
-        load_scoped_deletion_vectors(
+        load_manifest_deletion_vectors(
             &plan,
-            plan.scoped_v3_data.as_ref().unwrap(),
             |path| {
                 opened.set(opened.get() + 1);
                 Ok((io.clone(), path.rsplit('/').next().unwrap().into()))
@@ -4695,15 +4889,33 @@ mod dv_trino_fixture_tests {
             "99eca9d5-4a25-4d10-8805-7d4a1f7aae3c-m0.avro",
             "c8f3429c-a643-49d5-bb73-b60412927f83-m0.avro",
         ] {
-            let entries = crate::manifest::parse_manifest(
-                &std::fs::read(src.join("metadata").join(f)).unwrap(),
-            )
-            .unwrap();
-            let mut remapped = entries.clone();
-            for e in &mut remapped {
-                e.data_file.file_path = e.data_file.file_path.replace(s3_prefix, local_prefix);
+            // Preserve the original v3 writer schema. The ordinary v2
+            // manifest writer would erase the selected blob and its target.
+            use apache_avro::{types::Value, Reader, Writer};
+            fn remap_paths(value: &mut Value, from: &str, to: &str) {
+                match value {
+                    Value::Record(fields) => {
+                        for (_, field) in fields {
+                            remap_paths(field, from, to);
+                        }
+                    }
+                    Value::Union(_, v) => remap_paths(v, from, to),
+                    Value::String(text) if text.starts_with(from) => {
+                        *text = text.replacen(from, to, 1);
+                    }
+                    _ => {}
+                }
             }
-            let bytes = crate::snapshot_write::build_manifest_bytes_entries(&remapped).unwrap();
+            let input = std::fs::read(src.join("metadata").join(f)).unwrap();
+            let reader = Reader::new(input.as_slice()).unwrap();
+            let schema = reader.writer_schema().clone();
+            let mut writer = Writer::new(&schema, Vec::new());
+            for row in reader {
+                let mut row = row.unwrap();
+                remap_paths(&mut row, s3_prefix, local_prefix);
+                writer.append(row).unwrap();
+            }
+            let bytes = writer.into_inner().unwrap();
             std::fs::write(dst.join("metadata").join(f), bytes).unwrap();
         }
 
@@ -4763,10 +4975,11 @@ mod dv_trino_fixture_tests {
             .for_task(&data_path, plan.tasks[0].sequence_number, false)
             .expect("for_task");
         assert_eq!(
-            row_deletes.positions,
+            deletes.deletion_vectors[&data_path]
+                .1
+                .iter()
+                .collect::<Vec<_>>(),
             [2u64, 4u64]
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
         );
 
         let (io, key) = open_for(&data_path, None).expect("open data");

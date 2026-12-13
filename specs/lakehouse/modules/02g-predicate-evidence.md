@@ -32,6 +32,27 @@ flowchart TD
   Decode -- grant loss or storage failure --> Stop
 ```
 
+### Apply only the live deletion vector
+
+An ordinary FDW or embedded scan and a scoped read share one loader for
+manifest-selected Puffin vectors. Keep delete descriptors through file
+pruning. Resolve a live descriptor by target file, sequence, exact byte
+offset, length and cardinality. Open each needed container once. Validate
+the referenced blob, container length and maximum deleted position against
+the selected data file. Ignore unreferenced siblings, even when an older
+blob names another selected file. A pruned or newer target needs no blob
+read. Scoped admission still checks the complete snapshot inventory.
+Ordinary scans cannot infer scoped eligibility from the presence of a DV.
+
+Partial selectors, conflicting lengths, duplicate targets and ambiguous
+legacy containers fail the scan. The historical ordinary fixture has no
+target or offset and uses the entire object size with a zero record count.
+Only ordinary descriptor-free, single-vector objects can use the older
+decoder. The Trino regression remaps the original v3 Avro schema including
+the referenced file, preserving the selection coordinates. The shared-file
+fixture must retain both occurrences of score 10 for equality and membership
+with pruning enabled and disabled.
+
 ## Responsibilities and data structures
 
 | Boundary | Representation and cost | Responsibility |
