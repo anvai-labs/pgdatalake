@@ -180,6 +180,7 @@ if __name__ == "__main__":
     db = "stock_pivot_" + uuid4().hex[:12]
     sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
     try:
+        pivot.check_registered_setting(db, stock=True)
         with TemporaryDirectory() as directory, duckdb.connect(":memory:") as oracle:
             exercise(db, oracle, Path(directory))
     finally:

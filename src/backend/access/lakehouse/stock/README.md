@@ -52,6 +52,10 @@ LOAD 'anvai_lake_fdw';
 SET lakehouse.cte_pivot = on;
 ```
 
+When upgrading from `lakehouse.q4_pivot`, update session defaults and
+[verify the registered name in pg_settings](../../../../../specs/lakehouse/modules/06-sql-and-packaging.md#renamed-settings).
+Stock PostgreSQL can accept and display the old name as an inert placeholder.
+
 The first statement that causes PostgreSQL to load the FDW can already be
 in planning. A custom setting alone cannot install the hook. Check
 `EXPLAIN (VERBOSE, COSTS OFF)` for filtered aggregates and, when the

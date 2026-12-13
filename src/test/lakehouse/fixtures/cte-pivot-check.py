@@ -406,6 +406,21 @@ def check_prepared_permissions(db, query, expected, grants, setup=""):
     assert ["(merged)" in line for line in folds] == [True, False, True, False], folds
 
 
+def check_registered_setting(db, *, stock):
+    # SHOW can read an inert custom placeholder. Inspect the registered GUC.
+    legacy = "SET lakehouse.q4_pivot = on;"
+    if stock:
+        setup = "LOAD 'anvai_lake_fdw'; " + legacy
+    else:
+        sql(db, "SET lakehouse.q4_pivot = off;", error="42602")
+        setup = ""
+    actual = sql(db, setup + """
+        SELECT name, setting FROM pg_settings
+        WHERE name IN ('lakehouse.q4_pivot', 'lakehouse.cte_pivot');
+    """)
+    assert actual == ("lakehouse.cte_pivot|off" if stock else "lakehouse.cte_pivot|on"), actual
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the CTE-pivot fixture requires Python assertions")
@@ -413,6 +428,7 @@ def main():
     sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                     f"ENCODING 'UTF8' LOCALE 'C'")
     try:
+        check_registered_setting(name, stock=False)
         sql(name, SETUP)
 
         # gate OFF: the ordinary plan is the oracle

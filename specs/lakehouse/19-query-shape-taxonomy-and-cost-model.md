@@ -539,7 +539,7 @@ covers NULL amounts, missing groups and unsupported correlation.
 The q4 CTE statistics smoke records CTE row estimates and observed join
 nodes from JSON EXPLAIN with the hook enabled and disabled. It checks the
 exact result in both modes. Join selection remains cost-based at this
-fixture size. [Fixture](../../src/test/lakehouse/fixtures/q4-cte-stats-check.py)
+fixture size. [Fixture](../../src/test/lakehouse/fixtures/cte-stats-check.py)
 
 ## 6. The cost-model ladder
 
@@ -862,7 +862,7 @@ relsize slice grounds the cost model in Iceberg metadata:
     column is a recorded CTE self-join key, synthesizes
     `cte_tuples / nbranches`, capped by `max_base_tuples` whenever any branch
     resolves a base relation (`max_base_tuples > 0`). Non-join columns decline
-    Tier 2. Pinned in `q4-cte-stats-check.py`.
+    Tier 2. Pinned in `cte-stats-check.py`.
 
 Canonical data law (2026-11-26): ONE Iceberg dataset copy lives in the
 dataserver3 Garage bucket `warehouse`; compute servers target it over the
