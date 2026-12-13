@@ -145,6 +145,29 @@ static const CustomExecMethods lakehouse_managed_exec_methods = {
 	.ShutdownCustomScan = lakehouse_managed_shutdown,
 };
 
+/* Keep generic and correlated filters on their existing paths. */
+static bool
+projection_has_parameter(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Param) || IsA(node, SubPlan))
+		return true;
+	return expression_tree_walker(node, projection_has_parameter, context);
+}
+
+static bool
+projection_has_parameterized_filter(RelOptInfo *rel)
+{
+	/* Include pseudoconstants, which become one-time filters above the scan. */
+	foreach_node(RestrictInfo, rinfo, rel->baserestrictinfo)
+	{
+		if (projection_has_parameter((Node *) rinfo->clause, NULL))
+			return true;
+	}
+	return false;
+}
+
 static void
 lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 								   RelOptInfo *rel,
@@ -277,8 +300,17 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, bound ? rti : 0);
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
-	/* Qualify narrowing on the existing filtered cut path first. */
-	if (bound && (pred_json == NULL || list_length(projection_attrs) >= n_visible))
+
+	/*
+	 * A single-relation SELECT can project a certified cut without a pruning
+	 * hint. Keep its residual quals and let the executor check the
+	 * descriptor, overlay and tombstones again on each execution.
+	 */
+	if (bound && (list_length(projection_attrs) >= n_visible ||
+				  (pred_json == NULL &&
+				   (list_length(root->parse->rtable) != 1 ||
+					root->parse->hasSubLinks ||
+					projection_has_parameterized_filter(rel)))))
 	{
 		list_free(projection_attrs);
 		projection_attrs = NIL;

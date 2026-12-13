@@ -306,10 +306,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                       "origin_writes": 0, "dropped_with_pending_tombstone": True}))
 
 
-def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
-    location = f"s3://warehouse/{db}"
-    route = f"/v1/enrolled/namespaces/{db}/tables/events"
-    materialize_v3(directory, location)
+def anchor_objects(directory, location, anchor, *, side=None):
+    materialize_v3(directory, location, side=side)
     metadata = json.loads((directory / "metadata/v3.metadata.json").read_bytes())
     child_metadata = json.dumps(metadata).encode()
     parent, = (s for s in metadata["snapshots"] if s["snapshot-id"] == V3_PARENT)
@@ -321,10 +319,19 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
     })
     pointer = f"{location}/metadata/anchor.metadata.json"
     path = "/" + pointer.removeprefix("s3://")
-    objects = {f"/warehouse/{db}/{f.relative_to(directory).as_posix()}": f.read_bytes()
+    prefix = "/" + location.removeprefix("s3://")
+    objects = {f"{prefix}/{f.relative_to(directory).as_posix()}": f.read_bytes()
                for f in directory.rglob("*") if f.is_file()}
     parent_metadata = json.dumps(metadata).encode()
     objects[path] = parent_metadata if anchor == V3_PARENT else child_metadata
+    return objects, pointer, parent_metadata, child_metadata
+
+
+def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
+    location = f"s3://warehouse/{db}"
+    route = f"/v1/enrolled/namespaces/{db}/tables/events"
+    objects, pointer, parent_metadata, child_metadata = anchor_objects(directory, location, anchor)
+    path = "/" + pointer.removeprefix("s3://")
     binding = uuid4()
 
     with origins(objects, route, pointer) as (endpoint, calls):

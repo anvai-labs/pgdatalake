@@ -344,7 +344,7 @@ One execution per cell qualifies the wire geometry. Latency distributions
 and workload-wide savings require separate runs. Supply
 `--require-projection-parity` to the preceding fixture command to require
 physical projection agreement as well as forecast accuracy.
-[SF1 serving receipt](fixtures/managed-cut-projection-sf1.json) · [SF10 serving receipt](fixtures/managed-cut-projection-sf10.json) · [Admission and fallback rules](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)
+[SF1 serving receipt](fixtures/managed-cut-projection-sf1.json) · [SF10 serving receipt](fixtures/managed-cut-projection-sf10.json) · [Admission and fallback rules](03-managed-visibility.md#column-projection-on-a-certified-cut)
 
 ## Paired managed projection latency
 
