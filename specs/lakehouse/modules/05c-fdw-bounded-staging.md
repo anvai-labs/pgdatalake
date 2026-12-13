@@ -62,11 +62,16 @@ names.
   transaction. Because released savepoints make the staged id sequence
   non-monotonic (top level 1, a savepoint 2, released, top level 1 again),
   the flush-at-id-change rule fragments at the switch itself: the rows
-  staged before it become one file per id run, in the snapshot's file set.
+  staged before it keep separate owner runs. Each nonempty run can
+  produce several files.
 
-Ordinary transactions — the threshold is a quarter of a gigabyte — never
-leave the staged mode, so F2's contract and its one file per snapshot stay
-byte for byte.
+**2026-12-13 amendment.** The staging threshold governs tuple memory.
+[05d](05d-parquet-emission.md) controls physical file boundaries on
+both paths. F2 and B6 fit in one file because those particular inputs
+stay below the encoded rollover and column-chunk limits. For example,
+with two columns and one row per group, 16,385 rows need two files
+even when their bytes fit well below the target. The 32,768-chunk cap
+closes the first file after 16,384 groups.
 
 ### 3.2 The writer never mixes subtransactions in a file
 
@@ -142,7 +147,7 @@ and §7. External tables have no read-your-writes, streamed or not.
 | B4 | a released savepoint | `SAVEPOINT a; COPY; RELEASE a; SAVEPOINT b; COPY; ROLLBACK TO b` keeps a's rows and drops b's; a rollback to a savepoint taken before a drops a's rows too |
 | B5 | every streamed row rolled back | the pending count is zero: no snapshot, no commit request |
 | B6 | below the threshold | today's F2 byte for byte — one file across a savepoint boundary — and the staged path was taken |
-| B7 | the per-subtransaction file | in streamed mode, with each run below the file target, the committed snapshot's data-file count equals the number of subtransaction runs that staged surviving rows |
+| B7 | Owner boundaries | With each surviving run inside both the encoded target and the column-chunk cap, this fixture yields one file per run. Larger runs may produce multiple files. |
 | B8 | mutation checks | Removing discard or per-id cuts breaks B3–B5. Tagging finalized rows breaks B6. Restoring JSON sizing breaks B9. |
 | B9 | identical encoded rollover | 100000 compressible one-kilobyte rows at 32 MiB produce one file of identical length on both sides of the admission switch. |
 
@@ -205,6 +210,19 @@ names the GUC.
    the first time by the switch an inner statement triggers).
 
 ## Superseded
+
+### 2026-12-13 · File-count assumptions
+
+The former wording omitted independent rollover and column-chunk cuts.
+The historical continuation of §3.1 and B7 read as follows.
+
+  staged before it become one file per id run, in the snapshot's file set.
+
+Ordinary transactions — the threshold is a quarter of a gigabyte — never
+leave the staged mode, so F2's contract and its one file per snapshot stay
+byte for byte.
+
+| B7 | the per-subtransaction file | in streamed mode, with each run below the file target, the committed snapshot's data-file count equals the number of subtransaction runs that staged surviving rows |
 
 **2026-12-13.** JSON length diverges from physical bytes with dictionaries and compression.
 

@@ -108,3 +108,13 @@ the greatest deleting manifest sequence independent of manifest order.
 An ADDED entry can inherit its file sequence from its manifest. A data
 sequence alone cannot establish a re-add. If order is unknown, retain the
 legacy exclusion. Bound inventory follows the union of live entries.
+
+### Historical file ordinals · 2026-12-13
+
+Older ADDED entries could carry the file index instead of the commit
+sequence. Use the containing manifest sequence for an addition. For an
+EXISTING entry, a file sequence later than its own manifest is invalid
+as evidence of restoration. An unbound scan records when it needs the
+legacy mask. Reject overwrites that depend on the mask, since removing a
+tombstone from one manifest could revive rows from another. A historical
+source stays readable. Inventory never repairs the source implicitly.

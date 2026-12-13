@@ -1072,6 +1072,23 @@ def encoded_rows(c, stock):
     c.report(case="b15-latin1", sizes=sizes)
 
 
+def cow_repeat(c):
+    # Force two files in one manifest. Removing the last live file from
+    # that manifest must not bring the previously removed one back.
+    c.sql("CREATE TABLE cow_repeat(score bigint,label text) USING lakehouse "
+          "WITH(write_mode=cow,target_file_size='32MB',parquet_compression=uncompressed,"
+          "parquet_row_group_rows=1); "
+          f"SELECT lakehouse.attach_table('cow_repeat','{c.db}.cow_repeat','fdwcat')")
+    c.sql("INSERT INTO cow_repeat SELECT i, repeat(i::text,17*1024*1024) "
+          "FROM generate_series(1,3) i")
+    assert c.sql("SELECT count(*) FROM lakehouse.data_files('cow_repeat')") == "2"
+    for key, expected in [(1, "{2,3}"), (3, "{2}")]:
+        c.sql(f"DELETE FROM cow_repeat WHERE score={key}")
+        actual = c.sql("SELECT array_agg(score ORDER BY score) FROM cow_repeat")
+        assert actual == expected, (key, actual)
+    c.report(case="cow-two-deletes")
+
+
 def b16_policy_rollback(c, stock):
     # A released child belongs to the aborted subtree. Neither its destination
     # nor its encoding policy may survive to the next INSERT.
@@ -1107,7 +1124,7 @@ def b16_policy_rollback(c, stock):
 
 
 def exercise(db, directory, stock, latin=False):
-    ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
+    ns_uuid = {"cow_repeat": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4()}
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
@@ -1116,7 +1133,7 @@ def exercise(db, directory, stock, latin=False):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
+        rows = {"cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
                 "events_wide": 0}[name]
         if rows:
             materialize(d, locations[name], uid, 1, rows)
@@ -1187,6 +1204,8 @@ def exercise(db, directory, stock, latin=False):
         b12_parent_upload(c)
         b13_commit_cancellation(c, stock)
         b16_policy_rollback(c, stock)
+        if not stock:
+            cow_repeat(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 

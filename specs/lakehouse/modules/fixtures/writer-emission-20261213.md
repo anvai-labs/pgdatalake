@@ -177,3 +177,20 @@ makes the current ID optional. This module does not choose a branch or
 guess the latest snapshot by timestamp. The extended fork fixture passed
 with 123 metadata-only requests per format version.
 The corresponding stock runs passed with 112 requests per version.
+
+### Two COW deletes after rollover · 2026-12-13 UTC
+
+The fork fixture writes three 17 MiB strings without compression at a
+32 MiB target and one row per group. Two files share a manifest. Deleting
+key 1 and then key 3 in separate transactions previously returned keys
+1, 2, 2. It now returns 2 alone after returning 2, 3 at the first step.
+A second fixture at pin 7 used the old file ordinal 9 inside a sequence-1
+manifest. Before the guard it defeated a sequence-7 deletion. Pin 7 now
+shows no files and pin 8 shows the legitimate re-add. The extended fork
+inventory fixture issued 129 metadata requests for each version.
+
+The Avro unit tests rejected new file sequence 0 at snapshot sequence 5,
+a legacy list inheritance fallback of 77 instead of 11, and the second
+rewrite's spurious live entry. All three controls now pass. The 529
+workspace tests passed with one manual ignore. The fork version and
+inventory regressions and local direct-write suite passed on this change.

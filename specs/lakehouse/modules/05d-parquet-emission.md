@@ -137,3 +137,17 @@ and ANALYZE. Keep text predicates local and bypass the raw UTF-8 text slot
 path there. This avoids comparing encoded bytes under the wrong ordering
 and re-encoding an untouched value on UPDATE. Build JSON separators from
 the visible column sequence, even after the first physical column drops.
+
+## Manifest replacement and repeated COW · 2026-12-13
+
+Follow the [Iceberg manifest rules](https://iceberg.apache.org/spec/#manifest-schema).
+Stamp newly added files with the snapshot sequence. Resolve inherited
+snapshot IDs from the containing list, and materialize inherited file
+and data sequences before changing an ADDED entry to EXISTING or DELETED.
+Untouched manifests retain their identity. In a touched manifest, drop
+historical deletions and record the new snapshot ID for each newly removed
+file. Count deleted rows per manifest and rewritten manifests per snapshot.
+The legacy mask guard in [08](08-file-inventory.md) runs before replacement.
+Two deletes against different files of one original manifest must leave
+only the surviving rows, including rows already carried by the first
+overwrite. Never edit the old snapshot in place.

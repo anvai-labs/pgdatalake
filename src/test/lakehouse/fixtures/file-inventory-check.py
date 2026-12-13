@@ -76,6 +76,17 @@ def objects_for(root, version):
                               "existing_rows_count": 0, "deleted_rows_count": deleted * 10})
         if pin == 7:
             removed = manifests[0]
+            # Older writers used a file ordinal. Its value can exceed
+            # even the sequence of the later removal.
+            old = dict(entries[0], status=1, snapshot_id=1, file_sequence_number=9)
+            write_avro(root / "old.avro", MANIFEST_SCHEMA,
+                       {"format-version": "2", "schema": json.dumps(schema),
+                        "partition-spec": "[]", "partition-spec-id": "0", "content": "data"}, [old])
+            manifests.append(dict(removed, manifest_path=f"{ROOT}/old.avro",
+                                  manifest_length=(root / "old.avro").stat().st_size,
+                                  sequence_number=1, min_sequence_number=1, added_snapshot_id=1,
+                                  added_files_count=1, deleted_files_count=0,
+                                  added_rows_count=10, deleted_rows_count=0))
         if pin == 8:
             manifests.append(removed)  # List order is independent of commit order.
         name = f"snap-{pin}.avro"
@@ -165,6 +176,7 @@ def check(url, requests):
     query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',99)", "22023")
     for pin in (4, 5, 6):
         query(owner + f"SELECT * FROM lakehouse.data_files('inv_fact',{pin})", "42501")
+    assert query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',7)") == ""
     restored = f"8|{ROOT}/data/readded.parquet|10|123"
     assert query(owner + "SELECT * FROM lakehouse.data_files('inv_fact',8)") == restored
     assert query(owner + "SELECT file_count FROM lakehouse.table_health('inv_fact',8)") == "1"

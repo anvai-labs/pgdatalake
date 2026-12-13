@@ -603,6 +603,11 @@ impl CatalogClient {
                             .map_err(|e| {
                                 RestError::Http(e.to_string())
                             })?;
+                        if plan.relies_on_legacy_mask {
+                            return Err(RestError::Conflict(
+                                "copy-on-write cannot replace a legacy cross-manifest deletion".into()
+                            ));
+                        }
                         if !plan.delete_tasks.is_empty() {
                             return Err(RestError::Conflict(
                                 "copy-on-write snapshot contains Iceberg deletes".into()

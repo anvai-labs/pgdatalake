@@ -51,6 +51,9 @@ pub struct ScanPlan {
     pub files_before_pruning: usize,
     /// Non-deleted entries surviving pruning.
     pub files_after_pruning: usize,
+    /// Legacy masks are needed only by the fresh, local write plan.
+    #[serde(skip)]
+    pub(crate) relies_on_legacy_mask: bool,
     /// Validate delete references against the whole v3 snapshot even when
     /// a predicate prunes some of its data tasks.
     scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
@@ -682,6 +685,7 @@ pub(crate) fn plan_observed(
                     data_files: 0,
                     files_before_pruning: 0,
                     files_after_pruning: 0,
+                    relies_on_legacy_mask: false,
                     scoped_v3_data: None,
                 });
             }
@@ -821,18 +825,23 @@ pub(crate) fn plan_snapshot(
         }
     }
 
+    let mut relies_on_legacy_mask = false;
     // Pass 2 prunes and routes surviving live entries.
     for (mle, spec, can_prune_by_partition, e) in live {
         if let Some(removed) = legacy_tombstones
             .as_ref()
             .and_then(|paths| paths.get(&e.data_file.file_path))
         {
-            let added = e.file_sequence_number.or_else(|| {
-                (e.status == ManifestEntryStatus::Added)
-                    .then_some(mle.sequence_number)
-                    .flatten()
-            });
+            // Some historical ADDED entries used an ordinal as the
+            // file sequence. A file cannot postdate its own manifest.
+            let added = match e.status {
+                ManifestEntryStatus::Added => mle.sequence_number,
+                _ => e
+                    .file_sequence_number
+                    .filter(|&n| mle.sequence_number.is_some_and(|m| n <= m)),
+            };
             if added.is_none_or(|seq| seq <= *removed) {
+                relies_on_legacy_mask = true;
                 continue;
             }
         }
@@ -950,6 +959,7 @@ pub(crate) fn plan_snapshot(
         files_before_pruning,
         files_after_pruning,
         scoped_v3_data,
+        relies_on_legacy_mask,
     })
 }
 
@@ -1706,6 +1716,7 @@ mod scoped_v3_delete_tests {
             data_files: 0,
             files_before_pruning: 2,
             files_after_pruning: 1,
+            relies_on_legacy_mask: false,
             scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
         }
     }
@@ -2538,6 +2549,7 @@ mod tests {
             0,
             "the only file was deleted in a later manifest"
         );
+        assert!(plan.relies_on_legacy_mask);
         assert_eq!(plan.total_rows, 0);
         assert_eq!(plan.data_files, 0);
     }
