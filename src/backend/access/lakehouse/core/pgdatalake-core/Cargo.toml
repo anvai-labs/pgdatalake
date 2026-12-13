@@ -1,5 +1,7 @@
 [package]
 name = "pgdatalake-core"
+description = "Rust core for pgdatalake table scans, Parquet writes and PostgreSQL integration"
+repository = "https://github.com/anvai-labs/pgdatalake"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -103,6 +103,11 @@ The repositories have separate origins. The public core workspace declares the P
 
 Keep host glue thin and independently packaged. The generic binding can be developed against the public API by a downstream host team. Propose shipping a reusable Python binding from the public workspace when qualified. Product-specific Python jobs and the ProximaDB engine adapter stay with their host. Start in the existing crate. Extract/publish a standalone crate after two hosts pass the portable oracle, per 02d. A provider addition should change its adapter, profile and tests. It should require no provider switch in `fdw.c`, a Python iterator, a ProximaDB planner or a Parquet decoder. [Embedded host gates](02d-embedded-published-reader.md#work-packages-and-integration-order)
 
+**2026-12-13.** Use the [Reader Conformance Kit](reader-conformance.md)
+as the explicit source for host fixtures. A candidate workspace ZIP tests
+distribution without moving repository ownership. Catalog discovery,
+authorization and retained-pin replay still need separate evidence.
+
 ## Dependency and delivery order
 
 ```text

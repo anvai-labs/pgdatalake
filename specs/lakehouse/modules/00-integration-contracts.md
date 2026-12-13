@@ -1,5 +1,10 @@
 # Shared module contracts
 
+**Package names · 2026-12-13.** [Anvai Lake I/O](06a-release-contract.md#anvai-lake-io-distribution-boundary)
+names the proposed portable project. A consumer declares Reader or Writer
+operations independently. A source pin identifies code. Only a matching
+host, operation and profile receipt can establish support.
+
 The proposed [run-input foundation](01d-run-input-foundation.md) carries these identities across restartable published reads. A normal statement can hold the same decision locally. Modules 01/02 retain live handles and the host owns its run lifetime.
 
 The proposed discovery result carries the source's observed schema and locator. A host separately supplies an enrolled binding and a current grant for the published pin or protected output. [Catalog interface and source precedence](01a-catalog-contract.md) · [Decision vectors](fixtures/catalog-contract-v1.json)

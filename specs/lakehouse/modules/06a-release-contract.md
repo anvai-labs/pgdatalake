@@ -20,3 +20,56 @@ Proposed mandatory manifest fields are `contract_major/minor`, core commit SHA, 
 The producer publishes a candidate artifact by digest and a provenance attestation. A consumer verifies the expected repository/workflow, digest, schema range and capabilities, runs the same fixture bundle, and records its own config/infra revision and receipt. Pin the digest through canary, rollout and rollback. Never select a mutable branch/tag at service startup. For an incompatible change publish a new contract major with fixtures and an explicit migration or refusal. For additive changes introduce optional fields with defined defaults; old readers ignore unknown optional fields and reject unknown **required** semantics. A deployment may support two versions during transition only if both pass a matrix test. [Artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
 
 **Independent red test** Try the stock package on clean released PG with only read capabilities, and a consumer requesting `managed_append`. Expect stock SQL install and published reads to pass and that capability negotiation to fail before startup. Substitute a wrong digest, architecture, PG major or unknown required contract version; emit no traffic or catalog mutation. A consumer can keep serving its previous compatible digest while capability negotiation fails. Test install N, N→N+1 upgrade, logical dump/restore and a mixed-version refusal. Binary rollback after a ledger upgrade is permitted only if the old build can read every live attempt and receipt. Otherwise quiesce, roll forward or restore/reconcile under fencing. Preserve unresolved attempts and payloads across upgrades. Include actual stock and fork receipts before labelling either deliverable supported.
+
+## Anvai Lake I/O distribution boundary
+
+2026-12-13
+
+**Anvai Lake I/O** is the proposed public project for portable table and file
+I/O. Reserve `anvai-lake-io` as a working repository name, subject to naming
+and license clearance. Reader and Writer are independent capability families.
+The first distribution exercise qualifies Reader inputs only. Preserve the
+existing Rust crate, Python imports, SQL versions and adapter pins. The current
+Rust workspace already includes a reader, Parquet emission, mutations, C ABI
+and managed state. Its inclusion in a stock source package conveys no new
+capability.
+
+    Host admission, SQL, scheduling, visibility, recovery and commit policy
+         | approved read                        | approved write
+         v                                      v
+    Reader                                 Writer (future portable surface)
+    scan, tiles, predicate evidence,       batches, encoding, file statistics,
+    deletes, validated range cache         output sizing and file receipts
+         |                                      |
+         +------ shared types, format rules, storage interfaces ------+
+
+Keep PostgreSQL FFI, TableAM, FDW, WAL, transaction and ledger decisions in
+pgdatalake. A host owns exact residuals and lifetime budgets. The range cache
+remains optional under Reader. Preserve the private PG owner and separate
+embedded authority domains in 21a and 23. A future node service needs its own
+authenticated contract and measurements. Catalog adapters resolve evidence.
+They cannot grant cache hits. Writer admission, file production, append,
+conditional catalog commit and recovery each need independent gates under 05b,
+05d and 07. Never infer any of them from a successful scan.
+
+### M1 source candidate
+
+Package the **Anvai Lake I/O Reader Conformance Kit**, the combined
+**Anvai Lake I/O workspace source** and **pgdatalake
+PostgreSQL 19 FDW source** separately from one Git commit. Keep the existing
+spec vectors as the oracle. The three crate-local run vectors are byte-exact
+distribution copies. Reject drift during packaging. Preserve the internal
+fixture layout for existing explicit-root consumers. Consumers pin an
+independently obtained SHA-256 of the candidate manifest, verify the selected
+archive before extraction into a new directory, and run the relevant checks
+there. [Candidate commands](reader-conformance.md) describe the v1 entry points.
+Unknown manifest versions require a new consumer. This unsigned source receipt
+is an input to the release manifest above. It cannot authorize deployment.
+
+Require one reader source identity and one fixture digest across independent
+host builds. Record each binary digest, lock, build flags, ABI, platform and
+observed capabilities separately. Retain existing downstream core and image
+locks and add nested I/O provenance. Keep private deployment acceptance outside
+public CI. Require two public hosts on the complete physical oracle in 02d
+before proposing standalone extraction. Do not move an execution package
+under 01k. Require separate Writer receipts before exposing a portable writer.

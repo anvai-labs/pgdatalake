@@ -1,5 +1,9 @@
 # Catalog sources and adapter qualification
 
+**Qualification · 2026-12-13.** Record the [kit digest](reader-conformance.md)
+per host, provider version, auth route, storage API and operation. An emulator
+or stub result stays scoped to that cell. No cache service is required.
+
 **Research for the proposed read profiles, 2026-12-10.** A provider publishing an Iceberg REST endpoint gives us a protocol to test. The release unit is smaller than a vendor name. It identifies the catalog service and version, region, table class, representation, access mode, storage API, reader build and operation. The [catalog contract](01a-catalog-contract.md) defines how an adapter reports a table and opens a scan. Existing local results, including xCatalog, are recorded in [module 09](09-cloud-profiles.md#fdw-and-managed-cut-compatibility). The receipts below identify executed cells. Unexecuted operations stay open.
 
 ## Protocol and table authorities

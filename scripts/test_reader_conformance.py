@@ -1,0 +1,93 @@
+"""Distribution tests for the Anvai Lake I/O Reader Conformance Kit."""
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+import reader_conformance as kit
+
+
+class Distribution(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.output = self.root / "candidate"
+        with patch.dict(os.environ, TZ="UTC"):
+            self.pin = kit.build(self.output)
+        self.manifest = self.output / "manifest.json"
+        self.dest = self.root / "consumer"
+
+    def test_repeatable_and_independently_extractable(self):
+        with patch.dict(os.environ, TZ="Asia/Kolkata", GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0="core.autocrlf", GIT_CONFIG_VALUE_0="true"):
+            self.assertEqual(self.pin, kit.build(self.root / "second"))
+        self.assertEqual(self.pin, hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        (self.output / kit.ARCHIVES["stock"]).unlink()
+        kit.unpack(self.output, self.pin, "reader", self.dest)
+        self.assertTrue((self.dest / kit.FIXTURES / "embedded_reader_fixture.py").is_file())
+        self.assertFalse((self.dest / kit.LAKE).exists())
+        with self.assertRaises(FileExistsError):
+            kit.unpack(self.output, self.pin, "reader", self.dest)
+
+    def test_reject_changed_or_missing_inputs_before_extraction(self):
+        path = self.output / kit.ARCHIVES["reader"]
+        path.write_bytes(path.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            kit.unpack(self.output, self.pin, "reader", self.dest)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            kit.unpack(self.output, self.pin, "reader", self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_reject_unpinned_and_unsupported_manifest(self):
+        manifest = json.loads(self.manifest.read_bytes())
+        manifest["version"] = 2
+        data = json.dumps(manifest).encode()
+        self.manifest.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            kit.unpack(self.output, self.pin, "reader", self.dest)
+        with self.assertRaisesRegex(ValueError, "version"):
+            kit.unpack(self.output, hashlib.sha256(data).hexdigest(), "reader", self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_workspace_is_usable_without_the_postgres_extension(self):
+        (self.output / kit.ARCHIVES["stock"]).unlink()
+        kit.unpack(self.output, self.pin, "workspace", self.dest)
+        lake = self.dest / kit.LAKE
+        for path in ("Cargo.toml", "Cargo.lock", "pgdatalake-core/src/lib.rs",
+                     "pgdatalake-python/pyproject.toml"):
+            self.assertTrue((lake / "core" / path).is_file(), path)
+        self.assertFalse((lake / "stock").exists())
+        self.assertFalse((lake / "tableam.c").exists())
+
+    def test_missing_input_cannot_create_an_incomplete_candidate(self):
+        with patch.dict(kit.INPUTS, reader=(*kit.INPUTS["reader"], "absent.py")):
+            with self.assertRaisesRegex(ValueError, "absent.py"):
+                kit.build(self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_reject_crate_vector_drift(self):
+        with ZipFile(self.output / kit.ARCHIVES["reader"]) as reader:
+            with self.assertRaisesRegex(ValueError, "run-request-v1.json"):
+                kit.check_vectors(reader, Mock(read=Mock(return_value=b"changed fixture")))
+
+    def test_stock_contains_checker_and_exact_wire_examples(self):
+        kit.unpack(self.output, self.pin, "stock", self.dest)
+        self.assertTrue((self.dest / "scripts/check_shared_sources.py").is_file())
+        for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json"):
+            copy = self.dest / kit.LAKE / "core/pgdatalake-core/tests/fixtures" / name
+            source = subprocess.check_output(
+                ["git", "show", f"HEAD:specs/lakehouse/modules/fixtures/{name}"], cwd=kit.ROOT
+            )
+            self.assertEqual(copy.read_bytes(), source)
+
+
+if __name__ == "__main__":
+    unittest.main()

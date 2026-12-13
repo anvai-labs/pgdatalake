@@ -1,0 +1,12 @@
+............
+----------------------------------------------------------------------
+Ran 12 tests in 0.513s
+
+OK
+renamed-projection-and-deletes: 6 rows
+residual-after-deletes: 4 rows
+residual-on-unprojected-field: 5 rows
+zero-column-count-after-deletes: 6 rows
+same-file-two-groups: 2 physical row groups
+stale-position-delete: rejected sibling table URI
+21 local attachment cases passed. Exact rows [10, 12, 20, 20, 30, None], field ID 7.
