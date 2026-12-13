@@ -466,7 +466,9 @@ exercise both independent and dependent inputs.
 The [current SQL contract](../02-sql-surface.md#5-gucs) already enables
 [completed build bounds](../../../src/backend/access/lakehouse/join_bound.c)
 for eligible serial and parallel inner/semi hash joins including int4.
-Start with q22 and q40 inventory, then q44, q21 and q61 after result checks.
+Start with q22 and q40 inventory plus q16 and q17 catalog_sales. Use
+the [partial traffic ledger](fixtures/sf10-gap/diagnostics.md#completed-timing-passes-and-interrupted-proxy-pass--2026-12-13)
+to choose controls. Then test q44, q21 and q61 after result checks.
 The historical 334.4 s estimate includes every fact scan in a query
 listing date_dim. Some may have no applicable predicate.
 
@@ -524,3 +526,78 @@ PostgreSQL before spending a shared CPU budget on Rust threads.
   `work_mem` under a fixed host budget with a semantics-preserving plan
   alternative. Include simultaneous sessions and abort cleanup. A synthetic
   spill control alone cannot justify a server-wide default change.
+
+### Sweep evidence contract · 2026-12-13
+
+For P0–P2 use the [local controls and rerun instructions](fixtures/sf10-gap/diagnostics.md).
+The runner owns attribution. PostgreSQL continues to choose legal plans
+and Reader continues to consume only authorized, completed bounds.
+
+* The [PG sweep](../../../scripts/perf/tpcds_sweep.py) and
+  [DuckDB sweep](../../../scripts/perf/duckdb_tpcds.py) read each selected
+  source once per invocation. `sql_sha256` identifies the UTF-8 statement
+  after trimming surrounding whitespace and trailing semicolons. Preserve
+  this source identity in CSV. DuckDB additionally records
+  `executed_sql_sha256` in the query record after translation. Leave q37
+  and q77 unchanged by default and supply the integer division control
+  separately. The counted pass uses the same source and translation rules.
+* Refuse conflicting SQL hashes or duplicate successful PG references.
+  Legacy digests without a source hash remain usable for historical
+  diagnostics and are listed in `pg_sql_unverified` in the DuckDB receipt.
+  A digest match alone does not qualify them. For a mismatch, replay
+  original SQL on PG and translated SQL on DuckDB. Only report normalized
+  example rows when both engines reproduce their measured digests.
+  Normalized examples may hide type differences. Retain typed digests.
+* `--capture-plan` on PG pair and diagnostic passes adds VERBOSE and
+  SETTINGS to the existing separate ANALYZE with BUFFERS, saving the full
+  JSON array in `analyze.document` on success. Keep the output private.
+  Plans may contain SQL literals, object paths and settings. The default
+  keeps only the summary. Never charge this instrumentation to the timed
+  ledger. Missing plans and analysis errors prove neither zero launches
+  nor zero loops. Use `Workers Launched` at each Gather independently.
+  A sum across the tree cannot establish simultaneous CPU use.
+* The [pruning and cache smoke](../../../scripts/perf/pruning_cache_probe.py)
+  checks results, file coverage, worker launches and range validation.
+  Retain a file with unknown manifest bounds. Do not hardcode the observed
+  cold range count into the contract. Range geometry can evolve independently
+  of SQL semantics.
+
+### Rebaseline reports · 2026-12-13
+
+Select one width for the entire [report](../../../scripts/perf/tpcds_rebaseline_report.py)
+with `--duck-threads 4` or `--duck-threads 16`. Without a selection the
+report chooses the highest available width above one once. A missing arm
+stays absent. The one-thread comparison has its own eligibility check.
+
+* Retain all PG query ordinals and individual arm times. Recompute agreement
+  against the selected dynamic result. Require successful records, matching
+  counts and digests and no conflicting source hashes for timing ratios,
+  paired totals and ranked gaps. Zero-duration observations count toward
+  coverage and have no ratio. A new attempt replaces an earlier result.
+  Later request-only entries can supplement an existing record.
+* `duck_timed_pairs` counts completed timing pairs. `duck_matching_pairs`
+  counts the subset agreeing on results. Historical comparisons without
+  both SQL hashes are diagnostic only. `duck_sql_unverified` identifies
+  those ordinals and `duck_sql_conflicts` lists incompatible SQL among
+  timed pairs. The recorded PG and single-thread DuckDB comparisons have
+  independent lists under the `recorded_` and `duck_one_thread_` prefixes.
+  Continue to check snapshot identity and SQL semantics
+  independently before release claims.
+* Execution requests and bytes are means per execution. Report leader and
+  instance separately. The server totals already include the leader and
+  can include unrelated traffic. Totals sum observed query means, including
+  failed attempts where measured. A missing measurement remains unknown.
+* For the [archived inputs](fixtures/sf10-gap/README.md#historical-inputs),
+  both widths give 99 timed and 68 matching pairs, with all 99 SQL
+  identities unverified. Matching geomeans are 1.970× at four threads and
+  2.777× at sixteen. The top three matching gaps at four threads are q15,
+  q99 and q22. q22 has 187 leader versus 672 instance requests.
+
+## Superseded
+
+2026-12-13 · The earlier report ranked every completed pair, counted
+multiple parallel scan loops as rescans and attributed equal plan shapes
+solely to planning time. The archived mismatches and PostgreSQL's combined
+participant loops make these inferences unsafe. Restrict the rescan label
+to explicitly non-parallel-aware foreign scans with multiple loops in this
+FDW. Record equal plan shape as an observation with timing cause unknown.

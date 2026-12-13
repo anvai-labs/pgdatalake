@@ -1,6 +1,11 @@
 import datetime
 import decimal
+import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 from duckdb_tpcds import (
     MISMATCH_ROWS,
@@ -8,7 +13,10 @@ from duckdb_tpcds import (
     classify,
     differing_rows,
     digest_verdict,
+    keep_mismatch,
     normalize,
+    pg_reference,
+    query_record,
     rewrite,
     rows_digest,
     summarize_requests,
@@ -50,6 +58,62 @@ class RewriteTests(unittest.TestCase):
                 self.assertRegex(sql, pattern, f"q{number}: {pattern}")
                 self.assertEqual(rewrite(number, sql)[0],
                                  re.sub(pattern, replacement, sql, flags=re.I))
+
+
+class QualificationTests(unittest.TestCase):
+    def test_household_control_changes_only_the_duckdb_division(self):
+        root = Path(__file__).parent / "tpcds"
+        rules = {int(k): v for k, v in json.loads((root / "household-division.json").read_text()).items()}
+        self.assertEqual(set(rules), {37, 77})
+        for q in rules:
+            source = (root / "queries99" / f"query{q}.sql").read_text()
+            self.assertEqual(rewrite(q, source), (source, []))
+            sql, applied = rewrite(q, source, rules)
+            self.assertEqual([a["count"] for a in applied], [1])
+            self.assertEqual(sql.replace("//", "/"), source)
+            self.assertIn("hd_dep_count//", sql)
+
+    def test_source_and_execution_hashes_identify_distinct_sql(self):
+        sql = "select inv_after / inv_before"
+        actual, rec = query_record(22, sql, 4, {})
+        self.assertEqual(actual, "select inv_after // inv_before")
+        self.assertEqual(rec["sql_sha256"], hashlib.sha256(sql.encode()).hexdigest())
+        self.assertEqual(rec["executed_sql_sha256"], hashlib.sha256(actual.encode()).hexdigest())
+
+    def test_pg_reference_rejects_sql_drift_and_marks_legacy_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queries.jsonl"
+            def write(**fields):
+                path.write_text(json.dumps({"37": {"dynamic": {"digest": "abc", **fields}}}))
+            write()
+            self.assertEqual(pg_reference(path, "dynamic", {37: "SELECT 1"}), ({37: "abc"}, [37]))
+            write(status="RESULT_MISMATCH")
+            self.assertEqual(pg_reference(path, "dynamic", {37: "SELECT 1"}), ({}, []))
+            write(sql_sha256=hashlib.sha256(b"SELECT 1").hexdigest())
+            self.assertEqual(pg_reference(path, "dynamic", {37: "SELECT 1"}), ({37: "abc"}, []))
+            with self.assertRaisesRegex(ValueError, "q37"):
+                pg_reference(path, "dynamic", {37: "SELECT 2"})
+            path.write_text(path.read_text() + "\n" + path.read_text())
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                pg_reference(path, "dynamic", {37: "SELECT 1"})
+
+    def test_mismatch_replay_uses_each_engines_own_sql_and_checks_reproduction(self):
+        pg, duck = mock.Mock(), mock.Mock()
+        cursor = pg.cursor.return_value
+        cursor.fetchall.return_value = [(1,)]
+        duck.execute.return_value.fetchall.return_value = [(2,)]
+        digests = [rows_digest([(x,)])[1] for x in (1, 2)]
+        result = keep_mismatch(pg, duck, "select 3/2", "select 3//2", *digests)
+        cursor.execute.assert_called_once_with("select 3/2")
+        duck.execute.assert_called_once_with("select 3//2")
+        self.assertEqual((result["pg_rows"], result["duck_rows"]), ([[1]], [[2]]))
+        for left, right in ((3, 2), (1, 3)):
+            cursor.fetchall.return_value = [(left,)]
+            duck.execute.return_value.fetchall.return_value = [(right,)]
+            stale = keep_mismatch(pg, duck, "select 3/2", "select 3//2", *digests)
+            self.assertIn("error", stale)
+            self.assertNotIn("pg_rows", stale)
+            self.assertNotIn("duck_rows", stale)
 
 
 class RequestTests(unittest.TestCase):
