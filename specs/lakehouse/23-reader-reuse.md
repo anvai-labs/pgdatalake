@@ -867,6 +867,16 @@ Reject a missing probe, a fabricated hit, a double-counted promotion or
 a receipt from the wrong profile. Keep denial attempts separate from
 successful response counters.
 
+**Offline range reconciliation · 2026-12-13.** W5 defines the
+[validated warm profile](../../scripts/perf/q35_layouts.md#reconcile-one-validated-warm-sample-offline)
+for one ordered serial positive control. The checker compares predeclared
+demand and retained intervals against observed serving tiers, the two
+server ledgers, the shipped SF10 result and a separate provider trace.
+Require full interval coverage for a hit. Keep per-open checks independent
+even on the same immutable object. Qualification still requires live
+demand, admission and provider capture. The synthetic mutations only test
+the checker. Ordinary statement-local evidence uses the original gate.
+
 At the same pinned q35 layout, compare a cold owner, a prewarmed owner and
 reuse disabled. Freeze the build, catalog, effective settings, statistics,
 worker count and SQL. Require equal result bags, recorded provider checks,
