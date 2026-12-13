@@ -44,8 +44,11 @@ the leader and requires at least six CPUs for all four to launch.
 Both complete fixture entry points ran with affinities of 1, 2, 3, 4,
 8 and 16 CPUs. On 1–3 CPUs the budget and result checks ran first, then
 the fixtures skipped cases requiring two launched workers. At 16 CPUs
-both faces launched 3 workers by default, 8 in automatic mode under the
-PostgreSQL worker pool limit, and 1 with a setting of 2. A CPU budget
+both faces planned and launched 3 workers by default and 1 with a
+setting of 2. Automatic mode planned 8 and launched 7. The default
+cluster had eight worker slots and an active logical replication launcher.
+The earlier fixture printed only the planned count. The corrected
+fixture reports both EXPLAIN fields independently. A CPU budget
 is a ceiling. Launches can fall short when other queries need workers.
 
 The client and database can run under different CPU limits. With the

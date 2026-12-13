@@ -348,6 +348,14 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 
 ## Superseded
 
+On 2026-12-13 the lakehouse participant budget superseded direct use
+of PostgreSQL's built-in per-Gather default. The old small-dimension
+gate allowed a `parallel_aware` partial path when
+`max_parallel_workers_per_gather > 0` and `rel_parallel_workers != 0`.
+That first check alone ignored the leader and the CPU allocation. The
+new gate uses the effective worker budget while preserving explicit
+PostgreSQL ceilings and the relation opt-out.
+
 On 2026-12-04, the admitted reader operations replaced the original v1
 pushdown table. The old table listed temporal and floating literals as
 eligible and included generic null-count filters, metadata aggregates,

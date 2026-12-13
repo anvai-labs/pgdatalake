@@ -17,12 +17,19 @@ def check_budget(db, scan, serial):
         args = "ANALYZE, TIMING OFF, SUMMARY OFF, " if analyze else ""
         plan = sql(db, opts + settings + f"EXPLAIN ({args}COSTS OFF) " + query)
         planned = re.search(r"Workers Planned: (\d+)", plan)
+        planned_count = int(planned[1]) if planned else 0
+        launched_count = 0
         if analyze and planned:
             launched = re.search(r"Workers Launched: (\d+)", plan)
-            assert launched and 0 <= int(launched[1]) <= int(planned[1]), plan
+            assert launched, plan
+            launched_count = int(launched[1])
+            assert 0 <= launched_count <= planned_count, plan
             if calibrated and cpus <= 8:
-                assert launched[1] == planned[1], plan
-        return int(planned[1]) if planned else 0
+                assert launched_count == planned_count, plan
+        if analyze and calibrated and query == scan:
+            print(f"vCPUs={cpus} setting={settings or 'default'} "
+                  f"planned={planned_count} launched={launched_count}", flush=True)
+        return planned_count
 
     serial_mode = "SET lakehouse.scan_parallelism=1; "
     auto = "SET lakehouse.scan_parallelism=0; "
@@ -54,12 +61,11 @@ def check_budget(db, scan, serial):
         assert workers("SET max_parallel_workers_per_gather=2; ") == max(0, min(3, cpus - 1) - 1)
         for setting, requested in (("", 4), (auto, cpus), ("SET lakehouse.scan_parallelism=2; ", 2)):
             expected = max(0, min(requested, cpus - 1) - 1)
-            actual = workers(setting, analyze=True)
-            assert actual <= expected, (cpus, setting, actual, expected)
+            planned_count = workers(setting, analyze=True)
+            assert planned_count <= expected, (cpus, setting, planned_count, expected)
             if cpus <= 8:
-                assert actual == expected, (cpus, setting, actual, expected)
+                assert planned_count == expected, (cpus, setting, planned_count, expected)
             assert sql(db, opts + setting + scan) == serial
-            print(f"vCPUs={cpus} participants setting={setting or 'default'} workers={actual}", flush=True)
 
     # The client may have a different affinity or cgroup from the server.
     # Probe the eligible server plan with the same explicit cap as the
