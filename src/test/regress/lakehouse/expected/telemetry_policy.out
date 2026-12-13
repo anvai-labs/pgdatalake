@@ -31,9 +31,9 @@ SHOW lakehouse.telemetry;
  on
 (1 row)
 
-SHOW lakehouse.telemetry_retention;
- lakehouse.telemetry_retention 
--------------------------------
+SHOW lakehouse.telemetry_max_rows;
+ lakehouse.telemetry_max_rows 
+------------------------------
  100000
 (1 row)
 

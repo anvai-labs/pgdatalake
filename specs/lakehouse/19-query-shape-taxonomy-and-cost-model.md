@@ -214,12 +214,11 @@ observations for PostgreSQL and embedded consumers.
 
 ### 4a-gate. Telemetry policy layers and the pre-existing-wheels rule (2026-11-27)
 
-**Gate layers** — `lakehouse.telemetry` (and `_retention`) are PGC_SUSET:
-the fleet policy lives in postgresql.conf / ALTER SYSTEM (server level);
-admins scope it per database or per role with
-`ALTER DATABASE ... SET lakehouse.telemetry = off` /
-`ALTER ROLE ... SET ...` (opt-in per role); superusers may also flip it
-per session. Ordinary users cannot change it — telemetry policy is an
+**Gate layers** — Both `lakehouse.telemetry` and
+`lakehouse.telemetry_max_rows` are `PGC_SUSET`. Administrators can set
+fleet defaults in `postgresql.conf` or with `ALTER SYSTEM`, scope policy
+using `ALTER DATABASE` or `ALTER ROLE`, and override it per session.
+Ordinary users cannot change it by default. Telemetry policy is an
 admin decision, and the internal tables are REVOKE ALL FROM PUBLIC with
 owner-context inserts regardless (nothing user-visible changes). The
 consent-gated operator share (§4a) stays the only cross-account path.
@@ -246,8 +245,15 @@ hot-path shared-memory aggregation (vs today's commit-time flush into
 INTERNAL tables + Iceberg archive), implement them as a custom pgstat
 kind there rather than a new bespoke collector.
 
-New GUC-gated capture — `lakehouse.telemetry` (bool, default on) gates capture;
-`lakehouse.telemetry_retention` bounds the heap table:
+**2026-12-13 amendment.** `lakehouse.telemetry` defaults on and controls
+capture. The former description of a bounded heap overstated what the
+per-backend counter enforces. `lakehouse.telemetry_max_rows` sets a pruning
+target of 100,000 rows by default. Zero disables automatic pruning. When
+one backend reaches the target in its own flush counter, it tries to keep
+the newest target number of visible records, ordered by `captured_at`.
+Rows can exceed the target between passes. Short-lived sessions can each
+exit below the trigger and grow the table indefinitely. Set a separate
+storage policy when a hard limit is required.
 
 - **Fingerprint**: `shape_hash` = a canonical walk of the parse tree emitting
   node-class tags only (sublink type, join kind, aggregate oid, operator oids —
@@ -288,8 +294,8 @@ Telemetry persists in **extension-internal, tenant-owned** tables — same postu
 - **Latest records stay in heap**: `lakehouse.query_stats` is an internal
   TABLE (not a view — RULES §4 reserves `pg_lakehouse` for views; the
   capture-side naming is extension-internal), fields captured_at, dbid,
-  userid, queryid, rows, total_ms, foreign_scans, retention-bounded by
-  `lakehouse.telemetry_retention` (default 100k rows). Capture runs as the
+  userid, queryid, rows, total_ms, foreign_scans. The periodic pruning
+  policy above applies. Capture runs as the
   table owner (RI-trigger user-context switch) so unprivileged invokers are
   captured without grants. The v1 reader event stores bounded per-scan detail. Additional proposed child streams land with the physical collector
   (§4c item 3): `lakehouse.query_stats_scans` (one row per foreign scan,

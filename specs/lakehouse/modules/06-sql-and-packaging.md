@@ -67,3 +67,28 @@ Even a successful `SHOW` of that placeholder does not enable the rewrite.
 The fork defaults to on. Reserving the prefix at load warns and removes
 legacy placeholders, so an old opt-out can silently lose effect if the
 warning is missed. A later `SET` of the old name fails with SQLSTATE 42602.
+
+### 2026-12-13 · Fork administrator settings (pgdatalake #310)
+
+The loaded fork binary determines these names. The extension SQL version
+does not change and neither setting has an alias.
+
+| Previous name | Current name | Default |
+|---|---|---|
+| `lakehouse.telemetry_retention` | `lakehouse.telemetry_max_rows` | 100000 rows per pruning target |
+| `lakehouse.experimental_v3_delete` | `lakehouse.managed_v3_tombstone` | off |
+
+Before cutover record the previous configuration, including ALTER SYSTEM,
+database, role and role-in-database defaults. Drain sessions and reset the
+old names while the old binary is loaded. Update configuration and startup
+scripts, deploy the new binary and restart any server that preloads it.
+Restore the intended administrator settings under their new names and
+original scopes. Reconnect and check `name`, `setting` and `source` in
+`pg_settings` after the module loads, before restoring traffic. Stale
+defaults can persist in configuration or catalogs while the backend warns,
+discards their values and uses defaults. Post-load attempts to set the old
+names fail. Both settings still require administrator privileges by default.
+
+The telemetry target controls periodic cleanup, with possible overshoot
+across transactions and sessions. See [spec 19](../19-query-shape-taxonomy-and-cost-model.md).
+The tombstone switch retains its [limited scope](../18-anvai-lake-dml.md).

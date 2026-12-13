@@ -5,9 +5,9 @@
  * flushed per transaction into lakehouse.query_stats — an
  * EXTENSION-INTERNAL table (REVOKE ALL FROM PUBLIC; inserts run as the
  * table owner via the RI-trigger user-context switch, so capture works
- * for every invoker without granting anything to anyone). Retention is
- * bounded by lakehouse.telemetry_retention (0 disables pruning, i.e.
- * unbounded retention).
+ * for every invoker without granting anything to anyone). Each backend
+ * triggers periodic pruning at lakehouse.telemetry_max_rows (0 disables
+ * pruning). Concurrent or short-lived backends can exceed the target.
  *
  * The admin-only exports (flush_query_stats,
  * share_query_stats_with_operator, grant/revoke_operator_telemetry)
@@ -62,10 +62,10 @@
 #include "portability/instr_time.h"
 
 extern bool lakehouse_telemetry_enabled;
-extern int	lakehouse_telemetry_retention;
+extern int	lakehouse_telemetry_max_rows;
 
 bool		lakehouse_telemetry_enabled = true;
-int			lakehouse_telemetry_retention = 100000;
+int			lakehouse_telemetry_max_rows = 100000;
 static bool lakehouse_telemetry_plan_rows = false;
 static bool lakehouse_telemetry_storage_attempts = false;
 
@@ -92,9 +92,8 @@ static bool in_telemetry_flush = false;
 #define TELEMETRY_BUFFER_MAX 1000
 
 /*
- * rows inserted since the last retention prune: prune only when the
- * table can plausibly exceed the cap (a top-N sort on every commit is
- * not acceptable on the commit path)
+ * This backend's inserts since its last prune. Avoid a top-N sort on
+ * every commit. The counter does not track table cardinality.
  */
 static int64 inserts_since_prune = 0;
 
@@ -1009,12 +1008,11 @@ telemetry_flush(void)
 		inserts_since_prune += list_length(telemetry_buffer);
 
 		/*
-		 * bounded retention: prune only when the table can plausibly exceed
-		 * the cap (a top-N sort on every commit is not acceptable on the
-		 * commit path); retention = 0 disables pruning entirely (unbounded)
+		 * Prune periodically against the visible rows. A zero target disables
+		 * automatic pruning.
 		 */
-		if (lakehouse_telemetry_retention > 0 &&
-			inserts_since_prune >= lakehouse_telemetry_retention)
+		if (lakehouse_telemetry_max_rows > 0 &&
+			inserts_since_prune >= lakehouse_telemetry_max_rows)
 		{
 			char		prune[512];
 
@@ -1022,7 +1020,7 @@ telemetry_flush(void)
 					 "DELETE FROM lakehouse.query_stats WHERE ctid IN "
 					 "(SELECT ctid FROM lakehouse.query_stats "
 					 "ORDER BY captured_at DESC OFFSET %d)",
-					 lakehouse_telemetry_retention);
+					 lakehouse_telemetry_max_rows);
 			if (SPI_execute(prune, false, 0) != SPI_OK_DELETE)
 				elog(ERROR, "telemetry flush: prune failed");
 			inserts_since_prune = 0;
@@ -1114,10 +1112,10 @@ lakehouse_telemetry_guc_init(void)
 							 "Include scoped S3 HTTP attempts in lakehouse query telemetry.",
 							 NULL, &lakehouse_telemetry_storage_attempts, false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
-	DefineCustomIntVariable("lakehouse.telemetry_retention",
-							"Rows retained in the lakehouse.query_stats internal table (0 disables pruning).",
-							NULL,
-							&lakehouse_telemetry_retention,
+	DefineCustomIntVariable("lakehouse.telemetry_max_rows",
+							"Row target for periodic pruning of lakehouse.query_stats (0 disables pruning).",
+							"Each backend counts its own inserts. The table can exceed the target.",
+							&lakehouse_telemetry_max_rows,
 							100000, 0, INT_MAX,
 							PGC_SUSET, 0, NULL, NULL, NULL);
 }

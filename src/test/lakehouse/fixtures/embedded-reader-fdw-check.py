@@ -759,7 +759,7 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
     check_cut_pruning(db, role, statements[1], requests, pin)
 
     sql(db, f"GRANT DELETE ON managed TO {reader}")
-    refused(db, "SET lakehouse.experimental_v3_delete=on; " + role + "DELETE FROM managed WHERE id=3",
+    refused(db, "SET lakehouse.managed_v3_tombstone=on; " + role + "DELETE FROM managed WHERE id=3",
             "0A000", "unpartitioned")
     assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "0"
 

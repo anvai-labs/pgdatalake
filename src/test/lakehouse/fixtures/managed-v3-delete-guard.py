@@ -101,7 +101,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     # The setting exists whatever the extension's SQL version; the ledger it
     # writes does not before 1.34.  That refusal names the version, not the
     # anchor, and leaves the table as it was.
-    message = refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}",
+    message = refused(db, f"SET lakehouse.managed_v3_tombstone = on; SET ROLE {reader}; {delete}",
                       "0A000", "1.34")
     assert "no triggers" not in message, message
     assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(base)
@@ -116,8 +116,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     """) == "heap\nheap"
     with login(db, "postgres") as writer, login(db, "postgres") as old, \
             login(db, "postgres") as stale:
-        writer("SET lakehouse.experimental_v3_delete = on")
-        old("SET lakehouse.experimental_v3_delete = on")
+        writer("SET lakehouse.managed_v3_tombstone = on")
+        old("SET lakehouse.managed_v3_tombstone = on")
         writer(f"SET ROLE {reader}")
         old(f"SET ROLE {reader}")
         # The old-row-version gate stays closed for any trigger on the table,
@@ -127,7 +127,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                 " AS $$ BEGIN RETURN NULL; END $$;"
                 " CREATE TRIGGER v3_guard_after AFTER INSERT ON managed FOR EACH ROW"
                 " EXECUTE FUNCTION v3_guard_noop()")
-        refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
+        refused(db, f"SET lakehouse.managed_v3_tombstone = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
         sql(db, "DROP TRIGGER v3_guard_after ON managed; DROP FUNCTION v3_guard_noop()")
         assert writer(row_query) == base
         old("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -167,7 +167,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         # ends: other writers and ANALYZE wait on it, a reader does not and
         # sees the bag before the delete.
         with login(db, "postgres") as competitor, login(db, "postgres") as analyzer:
-            competitor("SET lakehouse.experimental_v3_delete = on")
+            competitor("SET lakehouse.managed_v3_tombstone = on")
             competitor(f"SET ROLE {reader}")
             competitor("SET lock_timeout = '250ms'")
             competitor(delete, "55P03")
@@ -238,7 +238,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                        check=True, timeout=45, capture_output=True)
         assert ledger() == expected
         assert sql(db, "SELECT pg_current_wal_lsn() >= '" + horizon + "'::pg_lsn") == "t"
-    assert sql(db, "SHOW lakehouse.experimental_v3_delete") == "off"
+    assert sql(db, "SHOW lakehouse.managed_v3_tombstone") == "off"
     assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
     assert sql(db, "SELECT score FROM published ORDER BY score") == "\n".join(base)
     assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
