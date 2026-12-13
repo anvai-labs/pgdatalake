@@ -990,6 +990,7 @@ pub(crate) fn plan_snapshot(
     let mut ordinary_targets = BTreeSet::new();
     let mut pruned_targets = Vec::new();
     let mut needs_legacy_inventory = false;
+    let mut has_position_rows = false;
     // A COW tombstone identifies a data file by path. Delete entries may
     // share a path, even when one Puffin blob is removed and another lives.
     let is_data = |file: &DataFile| {
@@ -1048,6 +1049,9 @@ pub(crate) fn plan_snapshot(
                     needs_legacy_inventory = true;
                 }
             }
+            has_position_rows |= !scoped_v3
+                && e.data_file.content == DataContent::PositionDeletes
+                && !e.data_file.file_format.eq_ignore_ascii_case("puffin");
             live.push((mle, spec, can_prune_by_partition, e));
         }
     }
@@ -1096,17 +1100,10 @@ pub(crate) fn plan_snapshot(
                     pred,
                 )
             });
-        let mut sequence_number = e.sequence_number.or(mle.sequence_number).unwrap_or(0);
-        if let Some(data_files) = &mut scoped_v3_data {
-            let file = &e.data_file;
-            if file.key_metadata.is_some() {
-                return Err(StorageError::Decode(
-                    "scoped v3 does not support encrypted files".into(),
-                ));
-            }
+        let sequence_number = if md.format_version == FormatVersion::V3 {
             // Inherited v1 data has sequence zero. A rewritten existing v2/v3
             // file carries its own sequence even when the manifest is newer.
-            sequence_number = match (e.sequence_number, e.status, mle.sequence_number) {
+            match (e.sequence_number, e.status, mle.sequence_number) {
                 (Some(sequence), _, _) | (None, ManifestEntryStatus::Added, Some(sequence))
                     if sequence >= 0 =>
                 {
@@ -1118,7 +1115,17 @@ pub(crate) fn plan_snapshot(
                         "missing or invalid file data sequence number".into(),
                     ))
                 }
-            };
+            }
+        } else {
+            e.sequence_number.or(mle.sequence_number).unwrap_or(0)
+        };
+        if let Some(data_files) = &mut scoped_v3_data {
+            let file = &e.data_file;
+            if file.key_metadata.is_some() {
+                return Err(StorageError::Decode(
+                    "scoped v3 does not support encrypted files".into(),
+                ));
+            }
             let partition = partition_tuple(file);
             if !is_delete {
                 if file.content_offset.is_some()
@@ -1154,7 +1161,7 @@ pub(crate) fn plan_snapshot(
             partition_bound: can_prune_by_partition,
         };
         if !selected {
-            if ordinary_targets.contains(&task.entry.data_file.file_path) {
+            if has_position_rows || ordinary_targets.contains(&task.entry.data_file.file_path) {
                 pruned_targets.push(task);
             }
             continue;
@@ -1170,12 +1177,16 @@ pub(crate) fn plan_snapshot(
         tasks.push(task);
     }
 
-    if !ordinary_targets.is_empty() {
+    if needs_legacy_inventory || has_position_rows || !ordinary_targets.is_empty() {
         // This index exists only during planning. Never open pruned files.
         let mut targets = BTreeMap::new();
         for data in tasks.iter().chain(&pruned_targets) {
             let path = data.entry.data_file.file_path.as_str();
-            if ordinary_targets.contains(path) && targets.insert(path, data).is_some() {
+            // The blob is the first place a historical target is named.
+            // No live path can safely overwrite an earlier candidate.
+            if (needs_legacy_inventory || has_position_rows || ordinary_targets.contains(path))
+                && targets.insert(path, data).is_some()
+            {
                 return Err(StorageError::Decode(
                     "duplicate live deletion vector target".into(),
                 ));
@@ -1503,6 +1514,11 @@ fn load_manifest_deletion_vectors(
                     .then_some((target.sequence_number, target.record_count)));
             }
             let selected = ordinary.get_or_insert_with(|| plan.selected_data_by_path());
+            if selected.len() != plan.tasks.len() {
+                return Err(StorageError::Decode(
+                    "duplicate live deletion vector target".into(),
+                ));
+            }
             let Some(target) = selected.get(path) else {
                 return Ok(None);
             };
@@ -1584,7 +1600,7 @@ fn load_manifest_deletion_vectors(
             ));
         }
         let vectors = crate::puffin::decode_dv_container(&bytes)?;
-        let [dv] = vectors.as_slice() else {
+        let Ok([dv]) = <[_; 1]>::try_from(vectors) else {
             return Err(StorageError::Decode(
                 "ambiguous legacy Puffin container".into(),
             ));
@@ -1614,13 +1630,12 @@ fn load_manifest_deletion_vectors(
                 "deletion vector position exceeds the referenced data file row count".into(),
             ));
         }
-        loaded
-            .positions_by_file
-            .entry(dv.referenced_data_file.clone())
-            .or_default()
-            .entry(delete_sequence)
-            .or_default()
-            .extend(dv.positions.iter());
+        // The inherited position rows are already represented by the DV.
+        // Preserve the bitmap for the Parquet footer row-count check.
+        loaded.deletion_vectors.insert(
+            dv.referenced_data_file,
+            (delete_sequence, std::sync::Arc::new(dv.positions)),
+        );
     }
     for (path, entries) in containers {
         let (io, key) = open(path)?;
@@ -3230,6 +3245,7 @@ mod tests {
         let schema = AvroSchema::parse_str(
             r#"{"type":"record","name":"entry","fields":[
                 {"name":"status","type":"int"},{"name":"snapshot_id","type":"long"},
+                {"name":"sequence_number","type":"long"},
                 {"name":"data_file","type":{"type":"record","name":"file","fields":[
                     {"name":"content","type":"int"},{"name":"file_path","type":"string"},
                     {"name":"file_format","type":"string"},{"name":"record_count","type":"long"},
@@ -3245,6 +3261,7 @@ mod tests {
             let mut entry = Record::new(&schema).unwrap();
             entry.put("status", Value::Int(status));
             entry.put("snapshot_id", Value::Long(42));
+            entry.put("sequence_number", Value::Long(34));
             entry.put(
                 "data_file",
                 Value::Record(vec![
@@ -5086,17 +5103,26 @@ mod dv_fixture_tests {
         assert_eq!(plan.delete_tasks.len(), 1, "one DV (puffin) delete file");
 
         let schema = md.current_schema().expect("current schema");
-        let deletes = load_row_deletes(&plan, None, schema).expect("load deletes (DV decode)");
+        let mut deletes = load_row_deletes(&plan, None, schema).expect("load deletes (DV decode)");
         let data_path = plan.tasks[0].entry.data_file.file_path.clone();
+        // The live DV supersedes inherited positional rows, including row 0.
+        deletes
+            .positions_by_file
+            .entry(data_path.clone())
+            .or_default()
+            .entry(plan.tasks[0].sequence_number)
+            .or_default()
+            .insert(0);
         let row_deletes = deletes
             .for_task(&data_path, plan.tasks[0].sequence_number, false)
             .expect("for_task");
+        assert!(row_deletes.positions.is_empty());
         assert_eq!(
-            row_deletes.positions,
-            [2u64, 4u64]
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-            "DV positions 2,4 apply to the data file"
+            deletes.deletion_vectors[&data_path]
+                .1
+                .iter()
+                .collect::<Vec<_>>(),
+            [2, 4]
         );
 
         let (io, key) = open_for(&data_path, None).expect("open data file");
@@ -5116,6 +5142,42 @@ mod dv_fixture_tests {
             vec![1, 2, 4, 6],
             "positions 2,4 deleted => ids 3,5 gone"
         );
+        // A single descriptor-free delete must not resolve two live
+        // data entries by whichever copy occurs last in a manifest.
+        let mut repeated = md.clone();
+        let snapshot = repeated.snapshots.last_mut().unwrap();
+        let mut list =
+            crate::manifest::parse_manifest_list(&std::fs::read(&snapshot.manifest_list).unwrap())
+                .unwrap();
+        let data = list.iter_mut().find(|m| m.content == Some(0)).unwrap();
+        let exact = plan.tasks[0].entry.clone();
+        let manifest =
+            crate::snapshot_write::build_manifest_bytes_entries(&[exact.clone(), exact]).unwrap();
+        data.manifest_path = dir
+            .join("metadata/duplicate-live.avro")
+            .display()
+            .to_string();
+        data.manifest_length = manifest.len() as i64;
+        data.added_files_count = Some(2);
+        data.added_rows_count = Some(12);
+        std::fs::write(&data.manifest_path, manifest).unwrap();
+        snapshot.manifest_list = dir
+            .join("metadata/duplicate-list.avro")
+            .display()
+            .to_string();
+        std::fs::write(
+            &snapshot.manifest_list,
+            crate::snapshot_write::build_manifest_list_bytes(&list).unwrap(),
+        )
+        .unwrap();
+        let impossible = ScanPredicate::Gt {
+            field: "id".into(),
+            value: serde_json::json!(100),
+        };
+        assert!(matches!(
+            plan_scan(&repeated, None, None, Some(&impossible)),
+            Err(StorageError::Decode(message)) if message == "duplicate live deletion vector target"
+        ));
         let mut older = plan.clone();
         let mut missing = plan.clone();
         missing.tasks.clear();
@@ -5123,6 +5185,19 @@ mod dv_fixture_tests {
             load_row_deletes(&missing, None, schema),
             Err(StorageError::Decode(_))
         ));
+        for reverse in [true, false] {
+            let mut ambiguous = plan.clone();
+            let mut other = ambiguous.tasks[0].clone();
+            other.sequence_number += 1;
+            ambiguous.tasks.push(other);
+            if reverse {
+                ambiguous.tasks.reverse();
+            }
+            assert!(matches!(
+                load_row_deletes(&ambiguous, None, schema),
+                Err(StorageError::Decode(_))
+            ));
+        }
         // Two stale blobs for one live target are ambiguous even though
         // neither delete would be applied to the newer file.
         let mut duplicate = plan.clone();
@@ -5176,17 +5251,13 @@ mod dv_fixture_tests {
         older.delete_tasks[0].sequence_number = 0;
         assert!(load_row_deletes(&older, None, schema)
             .unwrap()
-            .positions_by_file
+            .deletion_vectors
             .is_empty());
         older.delete_tasks[0].sequence_number = 1;
         older.delete_tasks[0].entry.data_file.content = DataContent::Data;
         let live = load_row_deletes(&older, None, schema).unwrap();
-        assert_eq!(live.positions_by_file[&data_path][&1].len(), 2);
-        assert!(live
-            .for_task(&data_path, 2, false)
-            .unwrap()
-            .positions
-            .is_empty());
+        assert_eq!(live.deletion_vectors[&data_path].0, 1);
+        assert_eq!(live.deletion_vectors[&data_path].1.len(), 2);
         older.tasks[0].entry.data_file.record_count = 4;
         assert!(matches!(
             load_row_deletes(&older, None, schema),

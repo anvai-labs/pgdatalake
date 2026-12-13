@@ -62,7 +62,9 @@ Treat zero as the historical unknown count. Without a declared range,
 any nonzero count must equal the decoded bitmap cardinality. Reject
 negative counts and mismatches before pruning or checking sequence age.
 The target comes from the blob. Retain the full data inventory during
-ordinary file planning if a live vector has no manifest target. The file
+ordinary file planning if a live vector has no manifest target. Require
+each live data path to occur exactly once in that inventory before opening
+the blob, even when duplicate entries agree on sequence and counts. The file
 predicate cannot hide missing or duplicate targets. Later group pruning
 and the host residual still apply. Validate the exact payload length,
 magic, checksum and portable bitmap structure before using any positions.
@@ -71,6 +73,13 @@ also include the magic in the checksum and require a footer cardinality.
 Register each target before checking sequence age. Skip a newer target,
 check positions against the applicable file's row count and retain the
 actual delete sequence for the task-level recheck.
+Keep both frame variants as bitmaps through Parquet open. An applicable
+bitmap supersedes inherited position rows and must also fit the physical
+footer row count. When a Parquet position file can name any live data
+file, check path uniqueness across selected and pruned data before
+applying its rows. Both v3 readers require nonnegative data sequences.
+An added entry may inherit from its manifest. An existing v2/v3 entry
+must carry its own sequence. Inherited v1 data uses sequence zero.
 The Trino regression remaps the original v3 Avro schema including
 the referenced file, preserving the selection coordinates. The shared-file
 fixture must retain both occurrences of score 10 for equality and membership
