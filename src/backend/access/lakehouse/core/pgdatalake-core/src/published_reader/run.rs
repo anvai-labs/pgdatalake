@@ -21,6 +21,31 @@ pub struct RunReadLimits {
     pub cancellation: ReadCancellation,
 }
 
+/// Per-attempt scan options. Coverage is independent of the immutable
+/// assignment and never replaces the host's exact predicate.
+pub struct RunReadOptions {
+    limits: RunReadLimits,
+    hints: Vec<super::IntegerPredicate>,
+}
+
+impl RunReadLimits {
+    /// Narrow coverage by the host's necessary integer conjuncts. The full
+    /// predicate must be applied even when no usable statistics are present.
+    #[must_use]
+    pub fn with_integer_pruning(self, hints: Vec<super::IntegerPredicate>) -> RunReadOptions {
+        RunReadOptions {
+            limits: self,
+            hints,
+        }
+    }
+}
+
+impl From<RunReadLimits> for RunReadOptions {
+    fn from(limits: RunReadLimits) -> Self {
+        limits.with_integer_pruning(Vec::new())
+    }
+}
+
 /// Current access at the enrolled identity and route for the effective caller.
 /// A governed grant requires a separate provider plan.
 pub enum RunAccess {
@@ -69,7 +94,7 @@ impl<'a> RecordedRun<'a> {
 
 pub(super) fn open_recorded<'a>(
     input: &RunInput,
-    limits: RunReadLimits,
+    options: RunReadOptions,
     generation: i64,
     mut authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
     observe: impl FnOnce(
@@ -78,6 +103,7 @@ pub(super) fn open_recorded<'a>(
     ) -> Result<BoundReadObservation, VisibleReadError>,
     list_digest: Option<&str>,
 ) -> Result<RunStream<'a>, VisibleReadError> {
+    let RunReadOptions { limits, hints } = options;
     let ("main", SnapshotPin::Id(pin), Some(schema_id)) =
         (input.reference.as_str(), input.snapshot_id, input.schema_id)
     else {
@@ -122,7 +148,7 @@ pub(super) fn open_recorded<'a>(
             limits.max_retained_bytes,
             &io_token,
             ReadWindowGrowth::Off,
-            None,
+            Some(super::pruning::Coverage::Filter(&hints)),
         )?
         .open_all(io_token)?;
     check()?;

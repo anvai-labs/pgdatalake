@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::predicate_from_json;
 
 const BASE: i64 = i64::MAX;
 const HEAD: i64 = 9_007_199_254_740_993;

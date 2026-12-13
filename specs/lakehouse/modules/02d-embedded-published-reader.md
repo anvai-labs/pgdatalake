@@ -708,3 +708,65 @@ parity after a later rename remains open for that profile.
 A handoff names the slice, base commit, owner, changed interface, failing observation,
 green test/fixture and outstanding gate. Reviewers can replay the synthetic vector
 without provider credentials. Replaying it in a model alone cannot qualify a host.
+
+## Integer comparison pruning for published scans
+
+A trusted host may pass a conjunction of necessary integer comparisons into
+one authorized, pinned scan. For example, a native plan over store_sales
+can supply the Iceberg field ID for ss_quantity, the strict greater-than
+operator and the literal 90. The exact predicate stays in the host plan.
+The reader can return nonmatching rows from a surviving group. A successful
+empty result is possible only after the usual binding and grant checks.
+
+1. Recover the enrolled assignment, immutable metadata identity, schema,
+   storage authority and live direct grant. Check the transport projection.
+   Load delete membership for the complete admitted snapshot. Never use a
+   hint to skip a grant check or make an unadmitted snapshot readable.
+2. Resolve each ID against the selected schema and transport fields. Admit
+   only signed Iceberg int and long columns and in-range integer constants.
+   Supported comparisons are equality and the four ordered comparisons.
+   Unknown IDs, missing transport fields, ambiguous names, mismatched types
+   or an empty conjunction leave the original scan intact. Never extract a
+   disjunct, volatile expression, cast or nullable comparison under NOT.
+3. Narrow only the data-file inventory using conservative Iceberg bounds.
+   Preserve task order, delete identity and sequence. Then issue tiles. At
+   file open, reuse the existing field-ID mapping and Parquet row-group
+   bounds. Retain files and groups when the available evidence cannot prove
+   exclusion. Keep filtering separate from cache admission and credentials.
+4. Apply deletes and preserve field metadata and retention budgets. Evaluate
+   the original expression in the host. Never retry a failed authorization
+   by dispatching to another reader. Hits and hints grant no visibility.
+
+The PostgreSQL FDW already sends scan predicates to the common bounds
+evaluator. Managed scans bind strict integer hints from PostgreSQL against
+the enrolled schema and retain SQL quals over the visible cut, including
+staged rows. The published and recorded Rust routes accept field IDs.
+All use the same pruning-only predicate for coverage where the host owns
+the exact recheck. A managed cut must stay with its PostgreSQL snapshot.
+
+Compare identical pins, projections and host residuals with hints off and on.
+Require equal ordered surviving values with deletes, renamed fields, broad
+predicates, absent metrics and an empty match. Count distinct data objects,
+physical group coverage, range GETs and response bytes separately. A
+clustered positive control must skip actual data. A broad control may save
+nothing. A synthetic layout alone cannot qualify latency on other tables.
+
+### Coverage and host controls
+
+Use `cargo test --locked -p pgdatalake-core --lib -- integer_filter recorded_filter --nocapture`
+in `src/backend/access/lakehouse/core`. The signed fixture includes a renamed
+field, an equality delete and a group containing 20, 21 and 22. For values
+above 20, the host must discard 20. In the two-file fixture the unfiltered
+reader made seven data requests. Parquet group pruning alone reduced that
+to five. With file bounds the first file stayed unopened and three requests
+remained. These are fixture counts. The regression asserts coverage and
+results so independent improvements to range coalescing remain possible.
+
+PostgreSQL retains its own eligibility gates. In particular, a certified
+v3 identity partition cut can narrow coverage. The unpartitioned v3 cut
+needs the full original task inventory to resolve a local tombstone. V2
+also has an overlay contract. Keep both on their current path until a
+separate proof can preserve locator validation through pruning. Test a
+published delete vector, a local tombstone and a missing or ambiguous
+target before expanding eligibility. See the
+[managed cut controls](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10).

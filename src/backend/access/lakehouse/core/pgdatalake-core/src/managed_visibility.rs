@@ -6,7 +6,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, TableMetadata};
-use crate::scan::{predicate_from_json, ScanPredicate};
+use crate::scan::ScanPredicate;
 
 mod ancestry;
 pub(crate) mod pending;
@@ -71,31 +71,29 @@ impl ManagedV3PartitionLayout {
 pub(crate) fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
     let json: serde_json::Value = serde_json::from_str(hint).ok()?;
     let clauses = json.get("and")?.as_array()?;
-    if clauses.is_empty() {
+    if clauses.is_empty() || clauses.len() > 64 {
         return None;
     }
-    let fields: BTreeMap<_, _> = schema
-        .fields
-        .iter()
-        .map(|f| (f.name.as_str(), &f.r#type))
-        .collect();
+    let fields: BTreeMap<_, _> = schema.fields.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut predicates = Vec::with_capacity(clauses.len());
     for clause in clauses {
         let field = fields.get(clause.get("field")?.as_str()?)?;
         if clause.get("and").is_some()
             || clause.get("value")?.as_i64().is_none()
             || !matches!(
-                (clause.get("type")?.as_str()?, field),
+                (clause.get("type")?.as_str()?, &field.r#type),
                 ("int", IcebergType::Int) | ("long", IcebergType::Long)
             )
         {
             return None;
         }
-        predicates.push(predicate_from_json(clause).ok()?);
+        predicates.push(crate::published_reader::IntegerPredicate {
+            field_id: field.id,
+            comparison: serde_json::from_value(clause.get("op")?.clone()).ok()?,
+            value: clause.get("value")?.as_i64()?,
+        });
     }
-    Some(ScanPredicate::PruningOnly(Box::new(ScanPredicate::And(
-        predicates,
-    ))))
+    crate::published_reader::pruning::bind(schema, &predicates)
 }
 
 /// The enrolled remote ref and local capture lineage. A lineage spans

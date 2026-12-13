@@ -29,6 +29,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, Server};
 
+mod integer_filter;
 mod partitioned_join;
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
