@@ -15,11 +15,14 @@
 
 #include "lakehouse_fdw.h"
 #include "cte_pivot.h"
+#include "cte_pred_pushdown.h"
 
 #ifdef LAKEHOUSE_STOCK_FDW
 static bool lakehouse_cte_pivot_enabled = false;
+static bool lakehouse_cte_pred_pushdown_enabled = false;
 #else
 static bool lakehouse_cte_pivot_enabled = true;
+static bool lakehouse_cte_pred_pushdown_enabled = true;
 #endif
 
 void
@@ -30,6 +33,13 @@ lakehouse_cte_pivot_guc_init(void)
 							 NULL,
 							 &lakehouse_cte_pivot_enabled,
 							 lakehouse_cte_pivot_enabled,
+							 PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.cte_predicate_pushdown",
+							 "Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 19 §5).",
+							 NULL,
+							 &lakehouse_cte_pred_pushdown_enabled,
+							 lakehouse_cte_pred_pushdown_enabled,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 }
@@ -80,6 +90,49 @@ stock_pivot_scope(List *leaves)
 	return found;
 }
 
+static bool
+stock_query_has_lakehouse_fdw(Query *q, Oid extid, int depth, bool *found)
+{
+	ListCell   *item;
+
+	if (q == NULL || depth > 16)
+		return false;
+	foreach(item, q->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, item);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+		{
+			if (!stock_query_has_lakehouse_fdw(rte->subquery, extid, depth + 1,
+											   found))
+				return false;
+			continue;
+		}
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
+						 has_subclass(rte->relid)))
+			return false;
+		if (rte->relkind != RELKIND_FOREIGN_TABLE)
+			continue;
+		if (!lakehouse_is_fdw_relation(rte->relid, extid))
+			return false;
+		*found = true;
+	}
+	return true;
+}
+
+static bool
+stock_pred_pushdown_scope(Query *cte_query)
+{
+	Oid			extid = get_extension_oid("lakehouse", true);
+	bool		found = false;
+
+	if (!OidIsValid(extid))
+		return false;
+	return stock_query_has_lakehouse_fdw(cte_query, extid, 0, &found) && found;
+}
+
 static planner_hook_type previous_planner_hook;
 
 static PlannedStmt *
@@ -110,8 +163,10 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
 {
 #ifdef LAKEHOUSE_STOCK_FDW
 	LakehousePivotScope in_scope = stock_pivot_scope;
+	LakehouseCtePredScope pred_scope = stock_pred_pushdown_scope;
 #else
 	LakehousePivotScope in_scope = NULL;
+	LakehouseCtePredScope pred_scope = NULL;
 #endif
 	bool		checked_any_value = false;
 	PlannedStmt *result;
@@ -119,6 +174,10 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
 	if (lakehouse_cte_pivot_enabled &&
 		lakehouse_cte_pivot_apply(parse, in_scope, &checked_any_value))
 		elog(DEBUG1, "lakehouse count_exec: cte-pivot fold applied");
+
+	if (lakehouse_cte_pred_pushdown_enabled &&
+		lakehouse_cte_pred_pushdown_apply(parse, pred_scope))
+		elog(DEBUG1, "lakehouse count_exec: cte-pred-pushdown applied");
 
 	if (!previous)
 		previous = standard_planner;

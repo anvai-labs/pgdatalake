@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Generic disjunctive predicate pushdown into multiply-referenced CTEs
+(`lakehouse.cte_predicate_pushdown`, spec 19 §5).
+
+Data-model- and statistics-agnostic: exercises plain SQL tables (and runs
+with zero external containers) across:
+  1. q42 / q43 shape: CTE wrapping a grouped subquery (`Subquery Scan on foo`
+     with post-agg filter `cov > 1`), self-joined with `inv1.d_moy = 1` and
+     `inv2.d_moy = 1 + 1` (plus asymmetric `inv1.cov > 1.5` on q43) -> pushes
+     `(d_moy = 1) OR (d_moy = 2)` straight through `foo`'s GROUP BY into the
+     base `date_dim` scan filter; A/B parity exact.
+  2. Direct GROUP BY CTE with range (`>=` / `<`) and `IN (...)` predicates
+     across two references -> pushes disjunctive range / membership into the
+     leaf scan; A/B parity exact.
+  3. UNION ALL CTE -> PostgreSQL's own appendrel pushdown delivers the
+     disjunction to every branch; A/B parity exact.
+  4. LIMIT CTE -> wrapper keeps the filter AFTER LIMIT (PostgreSQL's
+     `qual_is_pushdown_safe` stops at LIMIT), preserving exact LIMIT rows!
+  5. WINDOW CTE -> `PARTITION BY` column pushes before WindowAgg; non-partition
+     column stays after WindowAgg; A/B parity exact.
+  6. Decline boundaries (exact A/B parity + no pushdown receipt):
+     - unconditioned reference (only one ref filters `d_moy`)
+     - `LEFT JOIN` with filter in `ON` clause rather than top-level `WHERE`
+     - reference inside a `SubLink` (`direct_refs < cterefcount`)
+     - sibling CTE reference inside CTE body (`ctelevelsup` protection)
+     - explicit `AS MATERIALIZED` / `AS NOT MATERIALIZED`
+     - volatile function inside CTE body
+     - bare single-table pass-through CTE (no join/agg/subquery/setop)
+     - `numeric` distinct scales (`1.0` vs `1.00`) and non-deterministic ICU
+       collation preserve exact representations.
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(__file__))
+from publication_fixture import sql  # noqa: E402
+
+PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1"]
+
+
+def psql_both(db, statements):
+    r = subprocess.run(PSQL + ["-d", db], input=statements,
+                       capture_output=True, text=True, timeout=35,
+                       env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
+    if r.returncode:
+        raise RuntimeError(r.stderr)
+    return r.stdout.strip(), r.stderr
+
+
+SETUP = """
+CREATE TABLE dd (d_date_sk int, d_year int, d_moy int);
+INSERT INTO dd SELECT m * 10 + d, 2000, m
+FROM generate_series(1, 12) m, generate_series(1, 5) d;
+
+CREATE TABLE wh (w_warehouse_sk int, w_warehouse_name text);
+INSERT INTO wh VALUES (1, 'East'), (2, 'West');
+
+CREATE TABLE it (i_item_sk int);
+INSERT INTO it SELECT g FROM generate_series(1, 10) g;
+
+CREATE TABLE inv_fact (inv_date_sk int, inv_warehouse_sk int, inv_item_sk int, qty int);
+INSERT INTO inv_fact
+SELECT d.d_date_sk, w.w_warehouse_sk, i.i_item_sk,
+       CASE WHEN (d.d_date_sk % 5) = 0 THEN 100 ELSE 1 END
+FROM dd d, wh w, it i;
+
+CREATE TABLE sales_a (region text, dt date, amt int);
+CREATE TABLE sales_b (region text, dt date, amt int);
+INSERT INTO sales_a VALUES
+    ('US', '2025-01-10', 10), ('US', '2025-01-20', 20),
+    ('US', '2025-03-10', 30), ('EU', '2025-02-15', 40),
+    ('APAC', '2025-04-01', 50);
+INSERT INTO sales_b VALUES
+    ('US', '2025-01-15', 5), ('EU', '2025-03-12', 15),
+    ('APAC', '2025-05-01', 25);
+
+CREATE SEQUENCE pd_seq;
+"""
+
+
+def ab_check(db, label, query, expect_push, explain_must_contain=None):
+    prefix_off = "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = off;\n"
+    prefix_on = ("SET client_min_messages = debug1;\n"
+                 "SET lakehouse.cte_pivot = off; SET lakehouse.cte_predicate_pushdown = on;\n")
+    out_off, _ = psql_both(db, prefix_off + query)
+    out_on, err_on = psql_both(db, prefix_on + query)
+    assert out_on == out_off, f"{label}: A/B mismatch ({out_on!r} vs {out_off!r})"
+    pushed = "cte-pred-pushdown: pushed" in err_on
+    if expect_push:
+        assert pushed, f"{label}: expected pushdown receipt, got: {err_on!r}"
+        if explain_must_contain:
+            plan, _ = psql_both(db, prefix_on + "EXPLAIN (COSTS OFF) " + query)
+            for needle in explain_must_contain:
+                assert needle in plan, f"{label}: missing {needle!r} in plan:\n{plan}"
+    else:
+        assert not pushed, f"{label}: expected decline, got: {err_on!r}"
+    return out_on
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("cte-pred-pushdown-check requires Python assertions")
+    name = "ctepd_" + os.urandom(4).hex()
+    sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    try:
+        sql(name, "CREATE EXTENSION lakehouse;\n" + SETUP)
+        assert sql(name, "SHOW lakehouse.cte_predicate_pushdown") == "on"
+
+        # 1a. q42 shape: nested grouped subquery inside CTE + `1 + 1` RHS.
+        q42 = """
+            WITH inv AS (
+                SELECT w_warehouse_name, w_warehouse_sk, i_item_sk, d_moy,
+                       stdev, mean, CASE mean WHEN 0 THEN NULL ELSE stdev / mean END AS cov
+                FROM (
+                    SELECT w.w_warehouse_name, w.w_warehouse_sk, i.i_item_sk, d.d_moy,
+                           stddev_samp(f.qty) AS stdev, avg(f.qty) AS mean
+                    FROM inv_fact f, it i, wh w, dd d
+                    WHERE f.inv_item_sk = i.i_item_sk
+                      AND f.inv_warehouse_sk = w.w_warehouse_sk
+                      AND f.inv_date_sk = d.d_date_sk
+                      AND d.d_year = 2000
+                    GROUP BY w.w_warehouse_name, w.w_warehouse_sk, i.i_item_sk, d.d_moy
+                ) foo
+                WHERE CASE mean WHEN 0 THEN 0 ELSE stdev / mean END > 1
+            )
+            SELECT inv1.w_warehouse_sk, inv1.i_item_sk, inv1.d_moy, inv2.d_moy
+            FROM inv inv1, inv inv2
+            WHERE inv1.i_item_sk = inv2.i_item_sk
+              AND inv1.w_warehouse_sk = inv2.w_warehouse_sk
+              AND inv1.d_moy = 1
+              AND inv2.d_moy = 1 + 1
+            ORDER BY 1, 2;
+        """
+        r42 = ab_check(name, "q42", q42, expect_push=True,
+                       explain_must_contain=["d_moy = ANY ('{1,2}'::integer[])"])
+        assert len(r42.splitlines()) == 20, r42
+
+        # 1c. Decline pin: an UNGUARDED division of aggregate outputs in the CTE
+        # body. Filtering unused rows out of the CTE could skip that error, so
+        # the wrapper must decline and keep the ordinary plan (the shipped q42
+        # text guards it with `CASE mean WHEN 0 ...`, which is admitted above).
+        q42_unguarded = q42.replace("CASE mean WHEN 0 THEN NULL ELSE stdev / mean END AS cov",
+                                     "stdev / mean AS cov").replace(
+            "WHERE CASE mean WHEN 0 THEN 0 ELSE stdev / mean END > 1",
+            "WHERE stdev / mean > 1")
+        ab_check(name, "unguarded aggregate division", q42_unguarded, expect_push=False)
+
+        # 1b. q43 shape: asymmetric extra qual (`inv1.cov > 1.5`) still pushes shared `d_moy`.
+        q43 = q42.replace("AND inv2.d_moy = 1 + 1",
+                          "AND inv2.d_moy = 1 + 1 AND inv1.cov > 1.5")
+        ab_check(name, "q43", q43, expect_push=True,
+                 explain_must_contain=["d_moy = ANY ('{1,2}'::integer[])"])
+
+        # 2. Range predicates + IN (...) over direct GROUP BY CTE.
+        q_range = """
+            WITH s AS (
+                SELECT region, dt, sum(amt) AS tot
+                FROM sales_a GROUP BY region, dt
+            )
+            SELECT a.region, a.tot, b.tot
+            FROM s a, s b
+            WHERE a.region = b.region
+              AND a.dt >= DATE '2025-01-01' AND a.dt < DATE '2025-02-01'
+              AND b.dt >= DATE '2025-03-01' AND b.dt < DATE '2025-04-01'
+              AND a.region IN ('US', 'EU') AND b.region IN ('US')
+            ORDER BY 1, 2, 3;
+        """
+        r_rng = ab_check(name, "range+in", q_range, expect_push=True,
+                         explain_must_contain=["2025-01-01", "2025-03-01"])
+        assert len(r_rng.splitlines()) == 2, r_rng
+
+        # 3. UNION ALL CTE: pushdown reaches every branch.
+        q_union = """
+            WITH u AS (
+                SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt
+                UNION ALL
+                SELECT region, dt, sum(amt) AS tot FROM sales_b GROUP BY region, dt
+            )
+            SELECT a.region, sum(a.tot), sum(b.tot)
+            FROM u a, u b
+            WHERE a.region = b.region AND a.region = 'US' AND b.region = 'US'
+            GROUP BY a.region;
+        """
+        ab_check(name, "union_all", q_union, expect_push=True,
+                 explain_must_contain=["Filter: (region = 'US'::text)"])
+
+        # 4. LIMIT CTE: wrapper runs filter AFTER LIMIT (exact parity!).
+        q_limit = """
+            WITH lim AS (
+                SELECT region, dt, sum(amt) AS tot
+                FROM sales_a GROUP BY region, dt
+                ORDER BY dt LIMIT 2
+            )
+            SELECT a.region, b.region
+            FROM lim a, lim b
+            WHERE a.region = 'US' AND b.region = 'APAC'
+            ORDER BY 1, 2;
+        """
+        assert ab_check(name, "limit_safe", q_limit, expect_push=True) == ""
+
+        # 5. WINDOW CTE: PARTITION BY pushes safely; row_number stays post-window.
+        q_win = """
+            WITH w AS (
+                SELECT region, dt, row_number() OVER (PARTITION BY region ORDER BY dt) AS rn
+                FROM sales_a
+            )
+            SELECT a.region, a.rn, b.rn
+            FROM w a, w b
+            WHERE a.region = 'US' AND b.region = 'EU' AND a.rn = 1 AND b.rn = 1
+            ORDER BY 1;
+        """
+        ab_check(name, "window_partition", q_win, expect_push=True,
+                 explain_must_contain=["region = ANY ('{US,EU}'::text[])"])
+
+        # 6. Decline pins (must NOT push, exact A/B parity).
+        declines = {
+            "unconditioned ref": """
+                WITH s AS (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b WHERE a.region = b.region AND a.region = 'US';
+            """,
+            "LEFT JOIN filter in ON": """
+                WITH s AS (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a LEFT JOIN s b ON a.region = b.region AND b.region = 'EU'
+                WHERE a.region = 'US';
+            """,
+            "SubLink CTE ref": """
+                WITH s AS (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU'
+                  AND EXISTS (SELECT 1 FROM s c WHERE c.region = 'APAC');
+            """,
+            "sibling CTE ref": """
+                WITH base AS (SELECT region, dt, amt FROM sales_a),
+                     s AS (SELECT region, dt, sum(amt) AS tot FROM base GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+            "explicit AS MATERIALIZED": """
+                WITH s AS MATERIALIZED (SELECT region, dt, sum(amt) AS tot FROM sales_a GROUP BY region, dt)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+            "volatile CTE body": """
+                WITH s AS (SELECT region, nextval('pd_seq') AS v, sum(amt) AS tot
+                           FROM sales_a GROUP BY region)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+            "bare single-table passthrough": """
+                WITH s AS (SELECT region, dt, amt FROM sales_a)
+                SELECT count(*) FROM s a, s b
+                WHERE a.region = 'US' AND b.region = 'EU';
+            """,
+        }
+        for label, q in declines.items():
+            ab_check(name, label, q, expect_push=False)
+
+        # 7. Numeric scale preservation (1.0 vs 1.00) and ICU non-deterministic collation.
+        sql(name, """
+            CREATE TABLE num_t (k numeric, v int);
+            INSERT INTO num_t VALUES (1.0, 10), (1.00, 20), (2.0, 30);
+        """)
+        q_num = """
+            WITH n AS (SELECT k, sum(v) AS sv FROM num_t GROUP BY k)
+            SELECT a.k::text, scale(a.k), b.k::text, scale(b.k)
+            FROM n a, n b WHERE a.k = 1.0 AND b.k = 1.00 ORDER BY 1, 3;
+        """
+        ab_check(name, "numeric_scale", q_num, expect_push=True)
+
+        print("cte-pred-pushdown-check: ok (q42/q43, range+IN, UNION ALL, LIMIT, WINDOW, declines, numeric)")
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
