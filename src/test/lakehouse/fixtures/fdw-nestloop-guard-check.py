@@ -57,6 +57,28 @@ def node_loops(plan, node_type, relation=None):
             and (relation is None or n.get("Relation Name") == relation)]
 
 
+def unmaterialized_scan(node, relation):
+    """Does this subtree scan `relation` outside a Materialize?"""
+    if node["Node Type"] == "Materialize":
+        return False
+    if node["Node Type"] == "Foreign Scan" and node.get("Relation Name") == relation:
+        return True
+    return any(unmaterialized_scan(child, relation) for child in node.get("Plans", ()))
+
+
+def nested_loops_rescanning(plan, relation):
+    """Nested loop nodes whose inner side rescans `relation` unprotected."""
+    found = []
+    for node in plan_nodes(plan):
+        plans = node.get("Plans", ())
+        if node["Node Type"].startswith("Nested Loop") and len(plans) == 2 \
+                and unmaterialized_scan(plans[1], relation):
+            found.append(node["Node Type"])
+    for child in plan.get("Plans", ()):
+        found.extend(nested_loops_rescanning(child, relation))
+    return found
+
+
 def exercise(db, directory):
     location = f"s3://warehouse/{db}"
     # 500-row (> 100 threshold) remote Iceberg dimension table.
@@ -531,6 +553,100 @@ def exercise(db, directory):
             assert plans["on"] == plans["off"], ("the guard must leave this plan unchanged", label, plans["off"], plans["on"])
         assert "Nested Loop" in sql(db, serial + "SET lakehouse.nestloop_guard = on; EXPLAIN (COSTS OFF) " + bare_scan)
 
+        # 4o. A volatile clause of a join INSIDE the inner tree: it belongs to
+        #     neither relation's own restrictions nor the outer join's clauses.
+        #     The guard must read it from the members' join clauses and decline.
+        vol_nested = """
+            SELECT count(*), count(d.score), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1 <= 5 OFFSET 0) o
+            LEFT JOIN (
+              (SELECT score FROM dim GROUP BY score OFFSET 0) d
+              JOIN (VALUES (1),(2),(3),(4),(5)) v(k)
+                ON v.k=d.score AND nextval('nlg_guard_seq') < d.score+v.k+5
+            ) ON o.dim_sk=d.score;
+        """
+        fixed_order = no_merge + "SET join_collapse_limit = 1; "
+        outs, plans = {}, {}
+        for mode in ("off", "on"):
+            pre = serial + fixed_order + "SET lakehouse.nestloop_guard = %s; " % mode
+            outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                             + vol_nested + "SELECT last_value FROM nlg_guard_seq;")
+            plans[mode] = sql(db, pre + "EXPLAIN (COSTS OFF) " + vol_nested)
+        assert outs["off"] == "5|2|3\n25", outs["off"]
+        assert outs["on"] == outs["off"], ("a volatile clause of a nested join must keep its evaluation count", outs)
+        # The guard declines the join above it: the plan stays the one without it.
+        assert plans["on"] == plans["off"], ("the guard must decline the join above a volatile nested join",
+                                              plans["off"], plans["on"])
+
+        # 4p. Forced GEQO plans many join alternatives in contexts that die
+        #     with each trial.  Joinrels are not cached (their addresses are
+        #     reused across trials), so the guard must keep protecting the
+        #     remote dimension regardless of seed or relation set.
+        geqo_q = """
+            SELECT count(*)
+            FROM dim d
+            JOIN fact_a a ON d.score=a.dim_sk
+            JOIN fact_b b ON b.k1=a.k1
+            JOIN fact_b c ON c.k1=a.k1
+            JOIN fact_b e ON e.k1=a.k1
+            JOIN (VALUES (1),(2),(3)) v1(k) ON v1.k=a.k1
+            JOIN (VALUES (1),(2),(3)) v2(k) ON v2.k=a.k1;
+        """
+        geqo_off = sql(db, serial + "SET lakehouse.nestloop_guard = off; " + geqo_q)
+        for seed in ("0.25", "0.5", "0.75"):
+            pre = serial + ("SET geqo = on; SET geqo_threshold = 2; "
+                            "SET geqo_effort = 5; SET join_collapse_limit = 8; "
+                            "SET geqo_seed = %s; " % seed)
+            got = sql(db, pre + "SET lakehouse.nestloop_guard = on; " + geqo_q)
+            assert got == geqo_off, ("GEQO plan result must not depend on the guard", seed, got, geqo_off)
+            plan = json.loads(sql(db, pre + "SET lakehouse.nestloop_guard = on; "
+                                    + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) " + geqo_q))[0]["Plan"]
+            assert nested_loops_rescanning(plan, "dim") == [], (
+                "under GEQO the guard must still protect the remote dimension", seed, plan)
+
+        # 4q. Non-volatile outer join inside the inner tree: its joinrel carries
+        #     an outer_join_rels bit with no simple_rel_array entry.  Skipping
+        #     outer_join_rels keeps the guard active instead of failing closed.
+        oj_nested = """
+            SELECT count(*), sum(d.score)
+            FROM (SELECT fa.dim_sk FROM fact_a fa JOIN fact_b fb USING(k1,k2,k3)
+                  WHERE fa.k1 <= 15 OFFSET 0) o
+            LEFT JOIN (
+              dim d LEFT JOIN (VALUES (1),(2),(3)) v(k) ON v.k = d.score
+            ) ON o.dim_sk = d.score;
+        """
+        off, on = ab_plan(oj_nested, fixed_order)
+        assert min(node_loops(off, "Foreign Scan", "dim")) == 15, (
+            "guard off rescans the outer-join inner tree", off)
+        assert node_loops(on, "Foreign Scan", "dim") == [1], (
+            "outer-join inner tree must still be protected by the guard", on)
+        assert sql(db, serial + fixed_order + "SET lakehouse.nestloop_guard = on; " + oj_nested) == \
+            sql(db, serial + fixed_order + "SET lakehouse.nestloop_guard = off; " + oj_nested)
+
+        # 4r. A volatile RTE_VALUES / RTE_FUNCTION on the inner side of a join
+        #     with a lakehouse outer above Rule 2's threshold must keep its
+        #     evaluation count.
+        vol_vals = """
+            SELECT count(*), count(v.k)
+            FROM (SELECT fa.dim_sk FROM fact_a fa
+                  JOIN fact_b fb USING (k1,k2,k3)
+                  JOIN dim x ON fa.dim_sk=x.score
+                  WHERE fa.k1<=5 OFFSET 0) o
+            LEFT JOIN (VALUES (nextval('nlg_guard_seq')), (nextval('nlg_guard_seq'))) v(k)
+              ON o.dim_sk = v.k;
+        """
+        outs, plans = {}, {}
+        for mode in ("off", "on"):
+            pre = serial + no_merge + "SET lakehouse.nestloop_guard = %s; " % mode
+            outs[mode] = sql(db, pre + "ALTER SEQUENCE nlg_guard_seq RESTART WITH 1; "
+                             + vol_vals + "SELECT last_value FROM nlg_guard_seq;")
+            plans[mode] = sql(db, pre + "EXPLAIN (COSTS OFF) " + vol_vals)
+        assert int(outs["off"].splitlines()[-1]) == 10, outs["off"]
+        assert outs["on"] == outs["off"], ("volatile RTE_VALUES inner must keep its evaluation count", outs)
+        assert "Nested Loop Left Join" in plans["on"], (
+            "volatile RTE_VALUES inner must keep the outer Nested Loop", plans["on"])
+
         # 5. Fork managed table face + no-extension DB hook safety.
         managed_checked = False
         if not stock:
@@ -559,7 +675,7 @@ def exercise(db, directory):
                 assert sql(noext, "SELECT count(*) FROM h1 JOIN h2 ON h1.g = h2.g") == "200"
 
                 # A join of many local grouped subqueries must not walk
-                # #expressions at all: no lakehouse input, so no volatility
+                # expressions at all: no lakehouse input, so no volatility
                 # scan is needed.  The guard reports each scan at DEBUG2.
                 sql(noext, "CREATE TABLE local_h AS SELECT g AS id, g AS v "
                            "FROM generate_series(1, 1000) g; ANALYZE local_h;")

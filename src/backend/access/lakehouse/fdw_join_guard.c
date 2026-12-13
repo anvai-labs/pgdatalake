@@ -21,23 +21,31 @@
  * Using core's join_path_setup_hook (PG19+, zero core-allowlist edits, shared
  * by fork and stock PG19):
  *
- * 1. A structural pass finds lakehouse relations (FDW and fork managed AM) in
- *	  both inputs: bare, behind RTE_SUBQUERY subroots, and behind flattened
- *	  append parents.  A UNION ALL parent pulled up by pull_up_simple_union_all
- *	  keeps rtekind RTE_SUBQUERY but has no subroot; its members are reached
- *	  through the current root's append child links.  RTE_CTE scans are not
- *	  expanded: CteScan already materializes its output.
- * 2. Only when a lakehouse input exists does the guard walk expressions: the
- *	  inner side's subqueries, append members and restrictions retained by the
- *	  parent planner, and the join clauses.  A volatile function in any of them
- *	  declines the guard, because a rescan changes how often it runs.  Each
- *	  relation's summary is computed once per planner invocation.
- * 3. Rule 2: on hashable equijoins where either side's estimated rows, or the
+ * 1. One summary per base relation of a planner root, indexed by its range
+ *	  table position and computed once per planner invocation: whether it
+ *	  holds a lakehouse relation (FDW or fork managed AM) behind itself, an
+ *	  RTE_SUBQUERY subroot or a flattened append parent, whether expressions
+ *	  must be checked for volatility, and the largest lakehouse row estimate
+ *	  behind a subquery or append member.  A UNION ALL parent pulled up by
+ *	  pull_up_simple_union_all keeps rtekind RTE_SUBQUERY but has no subroot;
+ *	  its members are reached through the current root's append child links.
+ *	  RTE_CTE scans are not expanded: CteScan already materializes its output.
+ *	  Base relations live as long as their root, so their summaries can be
+ *	  kept; join relations do not (GEQO frees and reallocates them between
+ *	  trials), so theirs are derived from the current members on every call.
+ * 2. A root without a lakehouse relation is decided once, and its joins
+ *	  cost nothing further.
+ * 3. Past that, expressions are walked only for the inner side: its
+ *	  subqueries, append members, the restrictions and join clauses retained
+ *	  by the parent planner at or below it, and the join clauses.  A volatile
+ *	  function in any of them declines the guard, because a rescan changes how
+ *	  often it runs.
+ * 4. Rule 2: on hashable equijoins where either side's estimated rows, or the
  *	  largest lakehouse row estimate behind a subquery or append member on
  *	  either side, exceeds 100, clear PGS_NESTLOOP_ANY on both orientations,
  *	  unless the inner is a non-lakehouse relation with a parameterized index
  *	  path driven by the outer side.
- * 4. Rule 1: clear PGS_NESTLOOP_PLAIN when the inner holds an unmaterialized
+ * 5. Rule 1: clear PGS_NESTLOOP_PLAIN when the inner holds an unmaterialized
  *	  lakehouse scan or subquery and Hash Join or Materialize is legal and
  *	  enabled.
  *
@@ -84,7 +92,7 @@ path_param_by_rel(Path *path, RelOptInfo *rel)
 }
 
 /* ----------------------------------------------------------------
- * Volatility of a subquery planned in the parent context
+ * Volatility of expressions planned in the parent context
  * ----------------------------------------------------------------
  */
 typedef struct SubplanVolCtx
@@ -143,6 +151,8 @@ subroot_has_volatile(PlannerInfo *subroot, int depth)
 		contain_volatile_functions((Node *) subroot->parse))
 		return true;
 
+	if (subroot->glob == NULL || subroot->glob->subroots == NIL)
+		return false;			/* no SubPlan exists in this statement */
 	ctx.glob = subroot->glob;
 	ctx.depth = depth;
 	if (subroot->parse != NULL &&
@@ -157,36 +167,44 @@ subroot_has_volatile(PlannerInfo *subroot, int depth)
 }
 
 /*
- * Do these RestrictInfos hold a volatile function, directly or inside a
- * referenced SubPlan?  expression_tree_walker has no RestrictInfo case, so
- * each clause is unwrapped first.
+ * Does one clause hold a volatile function, directly or inside a referenced
+ * SubPlan?  expression_tree_walker has no RestrictInfo case, so the clause
+ * is unwrapped first.
  */
 static bool
-guard_clauses_volatile(PlannerInfo *root, List *clauses)
+guard_clause_volatile(PlannerInfo *root, Node *clause)
 {
 	SubplanVolCtx ctx;
-	ListCell   *lc;
 
-	if (clauses == NIL)
+	if (clause == NULL)
+		return false;
+	if (IsA(clause, RestrictInfo))
+		clause = (Node *) ((RestrictInfo *) clause)->clause;
+	if (contain_volatile_functions(clause))
+		return true;
+	/* Only a query with SubPlans can hide volatility inside one. */
+	if (root->glob == NULL || root->glob->subroots == NIL)
 		return false;
 	ctx.glob = root->glob;
 	ctx.depth = 0;
+	return subplan_volatile_walker(clause, &ctx);
+}
+
+static bool
+guard_clauses_volatile(PlannerInfo *root, List *clauses)
+{
+	ListCell   *lc;
+
 	foreach(lc, clauses)
 	{
-		Node	   *clause = (Node *) lfirst(lc);
-
-		if (IsA(clause, RestrictInfo))
-			clause = (Node *) ((RestrictInfo *) clause)->clause;
-		if (contain_volatile_functions(clause))
-			return true;
-		if (subplan_volatile_walker(clause, &ctx))
+		if (guard_clause_volatile(root, (Node *) lfirst(lc)))
 			return true;
 	}
 	return false;
 }
 
 /* ----------------------------------------------------------------
- * Per-relation summary, computed once per planner invocation
+ * Base relation summaries: one per planner root and range table position
  * ----------------------------------------------------------------
  */
 typedef enum
@@ -199,28 +217,44 @@ typedef enum
 typedef struct GuardRelSummary
 {
 	RelOptInfo *rel;
-	PlannerInfo *root;
+	Index		relid;
 	bool		lh;				/* holds a lakehouse relation */
 	bool		bare_lh;		/* is a lakehouse relation itself */
 	bool		walk;			/* has expressions to check for volatility */
 	bool		truncated;		/* the depth cap was reached below it */
 	GuardVolState vol;
+	GuardVolState joininfo_vol; /* any clause in rel->joininfo is volatile */
 	double		inner_lh_rows;	/* largest lakehouse row estimate behind a
 								 * subquery or append member */
 } GuardRelSummary;
 
+typedef struct GuardRootCache
+{
+	PlannerInfo *root;
+	GuardRelSummary **base;		/* by range table position, NULL until
+								 * computed */
+	bool		any_lh_valid;
+	bool		any_lh;			/* some base relation holds a lakehouse one */
+	GuardVolState phv_vol;		/* any PlaceHolderVar in root is volatile */
+	struct GuardRootCache *next;
+} GuardRootCache;
+
 /*
  * The summaries live in the planner's memory context and die with it: the
- * reset callback clears the list head, so no entry can outlive its relation.
+ * reset callback clears the list head, so nothing here can outlive the
+ * planner invocation it describes.
  */
 static MemoryContext guard_cache_cxt = NULL;
-static List *guard_cache = NIL;
+static GuardRootCache *guard_roots = NULL;
 
 static void
 guard_cache_reset_cb(void *arg)
 {
-	guard_cache = NIL;
-	guard_cache_cxt = NULL;
+	if (guard_cache_cxt == (MemoryContext) arg)
+	{
+		guard_roots = NULL;
+		guard_cache_cxt = NULL;
+	}
 }
 
 static void
@@ -230,13 +264,37 @@ guard_cache_attach(MemoryContext planner_cxt)
 
 	if (guard_cache_cxt == planner_cxt)
 		return;
-	guard_cache = NIL;
+	guard_roots = NULL;
 	cb = (MemoryContextCallback *) MemoryContextAlloc(planner_cxt,
 													  sizeof(MemoryContextCallback));
 	cb->func = guard_cache_reset_cb;
-	cb->arg = NULL;
+	cb->arg = (void *) planner_cxt;
 	MemoryContextRegisterResetCallback(planner_cxt, cb);
 	guard_cache_cxt = planner_cxt;
+}
+
+static GuardRootCache *
+guard_root(PlannerInfo *root)
+{
+	GuardRootCache *rc;
+	MemoryContext oldcxt;
+
+	for (rc = guard_roots; rc != NULL; rc = rc->next)
+	{
+		if (rc->root == root)
+			return rc;
+	}
+
+	oldcxt = MemoryContextSwitchTo(root->planner_cxt);
+	rc = (GuardRootCache *) palloc0(sizeof(GuardRootCache));
+	rc->root = root;
+	if (root->simple_rel_array != NULL && root->simple_rel_array_size > 1)
+		rc->base = (GuardRelSummary **)
+			palloc0(sizeof(GuardRelSummary *) * root->simple_rel_array_size);
+	rc->next = guard_roots;
+	guard_roots = rc;
+	MemoryContextSwitchTo(oldcxt);
+	return rc;
 }
 
 static bool
@@ -258,11 +316,11 @@ rel_is_lakehouse(RelOptInfo *rel, RangeTblEntry *rte)
 }
 
 static RangeTblEntry *
-guard_rte(PlannerInfo *root, RelOptInfo *rel)
+guard_rte(PlannerInfo *root, Index relid)
 {
-	if (rel->relid > 0 && rel->relid < root->simple_rel_array_size &&
+	if (relid > 0 && relid < root->simple_rel_array_size &&
 		root->simple_rte_array != NULL)
-		return root->simple_rte_array[rel->relid];
+		return root->simple_rte_array[relid];
 	return NULL;
 }
 
@@ -276,23 +334,24 @@ static List *
 guard_append_children(PlannerInfo *root, Index parent_relid)
 {
 	List	   *children = NIL;
+	ListCell   *lc;
 
 	if (root->simple_rel_array == NULL)
 		return NIL;
 	if (root->append_rel_array != NULL)
 	{
-		for (int i = 1; i < root->simple_rel_array_size; i++)
+		Index		i;
+
+		for (i = 1; i < root->simple_rel_array_size; i++)
 		{
 			AppendRelInfo *appinfo = root->append_rel_array[i];
 
 			if (appinfo != NULL && appinfo->parent_relid == parent_relid)
-				children = lappend(children, root->simple_rel_array[i]);
+				children = lappend_int(children, i);
 		}
 	}
 	else
 	{
-		ListCell   *lc;
-
 		foreach(lc, root->append_rel_list)
 		{
 			AppendRelInfo *appinfo = (AppendRelInfo *) lfirst(lc);
@@ -300,15 +359,13 @@ guard_append_children(PlannerInfo *root, Index parent_relid)
 			if (appinfo->parent_relid == parent_relid &&
 				appinfo->child_relid > 0 &&
 				appinfo->child_relid < root->simple_rel_array_size)
-				children = lappend(children,
-								   root->simple_rel_array[appinfo->child_relid]);
+				children = lappend_int(children, appinfo->child_relid);
 		}
 	}
 	return children;
 }
 
-static GuardRelSummary *guard_summary(PlannerInfo *root, RelOptInfo *rel,
-									  int depth);
+static GuardRelSummary *guard_base(PlannerInfo *root, Index relid, int depth);
 
 /*
  * Fold a child summary into its parent's.  `behind_subquery` says the child
@@ -339,62 +396,89 @@ guard_merge(GuardRelSummary *s, GuardRelSummary *c, bool behind_subquery)
 static void
 guard_merge_subroot(PlannerInfo *subroot, int depth, GuardRelSummary *s)
 {
+	Index		i;
+
 	if (subroot == NULL || subroot->simple_rel_array == NULL)
 		return;
-	for (int i = 1; i < subroot->simple_rel_array_size; i++)
-	{
-		RelOptInfo *crel = subroot->simple_rel_array[i];
-
-		if (crel != NULL)
-			guard_merge(s, guard_summary(subroot, crel, depth + 1), true);
-	}
+	for (i = 1; i < subroot->simple_rel_array_size; i++)
+		guard_merge(s, guard_base(subroot, i, depth + 1), true);
 }
 
+/*
+ * The summary of the base (or append or subquery member) relation at
+ * `relid` of `root`: structural only, computed once, structural descent
+ * into subroots and append members included.
+ */
 static GuardRelSummary *
-guard_summary(PlannerInfo *root, RelOptInfo *rel, int depth)
+guard_base(PlannerInfo *root, Index relid, int depth)
 {
+	GuardRootCache *rc = guard_root(root);
+	RelOptInfo *rel;
 	GuardRelSummary *s;
 	MemoryContext oldcxt;
+	RangeTblEntry *rte;
 	ListCell   *lc;
 
+	if (rc->base == NULL || relid <= 0 || relid >= root->simple_rel_array_size ||
+		root->simple_rel_array == NULL)
+		return NULL;
+	rel = root->simple_rel_array[relid];
 	if (rel == NULL)
 		return NULL;
-	foreach(lc, guard_cache)
-	{
-		s = (GuardRelSummary *) lfirst(lc);
-		if (s->rel == rel && s->root == root)
-			return s;
-	}
 
-	oldcxt = MemoryContextSwitchTo(root->planner_cxt);
-	s = (GuardRelSummary *) palloc0(sizeof(GuardRelSummary));
-	s->rel = rel;
-	s->root = root;
-	guard_cache = lappend(guard_cache, s);
-	MemoryContextSwitchTo(oldcxt);
-
+	s = rc->base[relid];
 	if (depth > LAKEHOUSE_GUARD_MAX_DEPTH)
 	{
+		if (s == NULL)
+		{
+			if (rel->reloptkind != RELOPT_BASEREL &&
+				rel->reloptkind != RELOPT_OTHER_MEMBER_REL)
+				return NULL;
+			oldcxt = MemoryContextSwitchTo(root->planner_cxt);
+			s = (GuardRelSummary *) palloc0(sizeof(GuardRelSummary));
+			MemoryContextSwitchTo(oldcxt);
+			s->rel = rel;
+			s->relid = relid;
+			rc->base[relid] = s;
+		}
+		/* Sticky: once the depth cap is reached, decline fail-safe. */
 		s->truncated = true;
 		return s;
 	}
 
-	if (rel->reloptkind == RELOPT_BASEREL ||
-		rel->reloptkind == RELOPT_OTHER_MEMBER_REL)
+	if (s == NULL)
 	{
-		RangeTblEntry *rte = guard_rte(root, rel);
+		if (rel->reloptkind != RELOPT_BASEREL &&
+			rel->reloptkind != RELOPT_OTHER_MEMBER_REL)
+			return NULL;		/* a dead relation: nothing to summarize */
+
+		oldcxt = MemoryContextSwitchTo(root->planner_cxt);
+		s = (GuardRelSummary *) palloc0(sizeof(GuardRelSummary));
+		MemoryContextSwitchTo(oldcxt);
+		s->rel = rel;
+		s->relid = relid;
+		rc->base[relid] = s;	/* published before any recursion */
+
+		rte = guard_rte(root, relid);
 
 		if (rel_is_lakehouse(rel, rte))
 			s->lh = s->bare_lh = true;
-		if (rel->baserestrictinfo != NIL)
-			s->walk = true;		/* restrictions retained by this level */
+		if (rel->baserestrictinfo != NIL ||
+			rel->reloptkind == RELOPT_OTHER_MEMBER_REL ||
+			root->placeholder_list != NIL)
+			s->walk = true;		/* restrictions or translated target exprs */
+		if (rte != NULL &&
+			(rte->rtekind == RTE_FUNCTION ||
+			 rte->rtekind == RTE_VALUES ||
+			 rte->rtekind == RTE_TABLEFUNC))
+			s->walk = true;
 		if (rte != NULL && rte->inh)
 		{
-			List	   *children = guard_append_children(root, rel->relid);
+			List	   *children = guard_append_children(root, relid);
 
 			foreach(lc, children)
-				guard_merge(s, guard_summary(root, lfirst_node(RelOptInfo, lc),
-											 depth + 1), false);
+				guard_merge(s, guard_base(root, lfirst_int(lc),
+										  depth + 1), false);
 			list_free(children);
 		}
 		if (rte != NULL && rte->rtekind == RTE_SUBQUERY && rel->subroot != NULL)
@@ -402,92 +486,264 @@ guard_summary(PlannerInfo *root, RelOptInfo *rel, int depth)
 			s->walk = true;
 			guard_merge_subroot(rel->subroot, depth, s);
 		}
-		return s;
-	}
-
-	if (rel->reloptkind == RELOPT_JOINREL ||
-		rel->reloptkind == RELOPT_OTHER_JOINREL)
-	{
-		int			relid = -1;
-
-		if (root->simple_rel_array == NULL)
-			return s;
-		while ((relid = bms_next_member(rel->relids, relid)) >= 0)
-		{
-			if (relid > 0 && relid < root->simple_rel_array_size)
-				guard_merge(s, guard_summary(root,
-											 root->simple_rel_array[relid],
-											 depth + 1), false);
-		}
-		return s;
 	}
 
 	return s;
 }
 
-/*
- * Does a rescan of `rel` change how often a volatile function runs?  True
- * when its own restrictions, its subqueries, its append members or anything
- * below them hold one.  The outer side is scanned once under every join
- * strategy, so only the inner side and the join clauses are checked.
- */
+/* Does any base relation of this root hold a lakehouse relation?  Decided once. */
 static bool
-guard_volatile(PlannerInfo *root, RelOptInfo *rel, GuardRelSummary *s)
+guard_root_has_lakehouse(PlannerInfo *root)
 {
+	GuardRootCache *rc = guard_root(root);
+	Index		i;
+
+	if (!rc->any_lh_valid)
+	{
+		for (i = 1; i < root->simple_rel_array_size; i++)
+		{
+			GuardRelSummary *s = guard_base(root, i, 0);
+
+			if (s != NULL && s->lh)
+				rc->any_lh = true;
+		}
+		rc->any_lh_valid = true;
+	}
+	return rc->any_lh;
+}
+
+/*
+ * A volatile function evaluated anywhere at or below a rescan changes how
+ * often it runs.  For a base relation: its own restrictions, its subqueries
+ * and its append members.  For a join relation: its members, plus every
+ * clause the members carry whose relations all lie inside the join, which
+ * the planner evaluates at that join or at one below it.
+ */
+static bool guard_rel_volatile(PlannerInfo *root, RelOptInfo *rel);
+
+static bool
+guard_base_volatile(PlannerInfo *root, Index relid, int depth)
+{
+	GuardRootCache *rc = guard_root(root);
+	RelOptInfo *rel;
+	GuardRelSummary *s;
+	RangeTblEntry *rte;
 	ListCell   *lc;
 	bool		found = false;
 
-	if (s == NULL || s->truncated)
-		return true;			/* fail-safe: decline when uncertain */
+	if (depth > LAKEHOUSE_GUARD_MAX_DEPTH)
+		return true;
+	s = guard_base(root, relid, 0);
+	if (s == NULL)
+		return true;			/* nothing known: decline */
+	if (s->truncated)
+		return true;
 	if (s->vol != GUARD_VOL_UNKNOWN)
 		return s->vol == GUARD_VOL_VOLATILE;
 
 	elog(DEBUG2, "lakehouse nestloop_guard: volatility scan of relation %u",
-		 rel->relid);
+		 relid);
+
+	rel = s->rel;
+	rte = guard_rte(root, relid);
+	if (guard_clauses_volatile(root, rel->baserestrictinfo))
+		found = true;
+	if (!found && rel->reltarget != NULL &&
+		guard_clauses_volatile(root, rel->reltarget->exprs))
+		found = true;
+	if (!found && rte != NULL)
+	{
+		if (rte->rtekind == RTE_FUNCTION)
+			found = guard_clause_volatile(root, (Node *) rte->functions);
+		else if (rte->rtekind == RTE_VALUES)
+			found = guard_clause_volatile(root, (Node *) rte->values_lists);
+		else if (rte->rtekind == RTE_TABLEFUNC)
+			found = guard_clause_volatile(root, (Node *) rte->tablefunc);
+	}
+	if (!found && rte != NULL && rte->inh)
+	{
+		List	   *children = guard_append_children(root, relid);
+
+		foreach(lc, children)
+		{
+			if (guard_base_volatile(root, lfirst_int(lc), depth + 1))
+				found = true;
+		}
+		list_free(children);
+	}
+	if (!found && rte != NULL && rte->rtekind == RTE_SUBQUERY &&
+		rel->subroot != NULL)
+		found = subroot_has_volatile(rel->subroot, 0);
+
+	if (rc->base[relid] == s)
+		s->vol = found ? GUARD_VOL_VOLATILE : GUARD_VOL_CLEAN;
+	return found;
+}
+
+/*
+ * Does `relid` participate in any volatile join clause in `root`?  Base
+ * relation `joininfo` lists are fixed before join planning starts, so caching
+ * this flag per base relation avoids re-scanning clean joininfo lists on
+ * every DP or GEQO join pair.
+ */
+static bool
+guard_base_has_volatile_joininfo(PlannerInfo *root, Index relid)
+{
+	GuardRelSummary *s = guard_base(root, relid, 0);
+
+	if (s == NULL)
+		return true;
+	if (s->joininfo_vol == GUARD_VOL_UNKNOWN)
+		s->joininfo_vol = guard_clauses_volatile(root, s->rel->joininfo)
+			? GUARD_VOL_VOLATILE : GUARD_VOL_CLEAN;
+	return s->joininfo_vol == GUARD_VOL_VOLATILE;
+}
+
+static bool
+guard_root_has_volatile_phv(PlannerInfo *root)
+{
+	GuardRootCache *rc = guard_root(root);
+
+	if (rc->phv_vol == GUARD_VOL_UNKNOWN)
+	{
+		ListCell   *lc;
+		bool		found = false;
+
+		foreach(lc, root->placeholder_list)
+		{
+			PlaceHolderInfo *phinfo = lfirst_node(PlaceHolderInfo, lc);
+
+			if (guard_clause_volatile(root, (Node *) phinfo->ph_var->phexpr))
+			{
+				found = true;
+				break;
+			}
+		}
+		rc->phv_vol = found ? GUARD_VOL_VOLATILE : GUARD_VOL_CLEAN;
+	}
+	return rc->phv_vol == GUARD_VOL_VOLATILE;
+}
+
+static bool
+guard_rel_volatile(PlannerInfo *root, RelOptInfo *rel)
+{
+	int			relid;
 
 	if (rel->reloptkind == RELOPT_BASEREL ||
 		rel->reloptkind == RELOPT_OTHER_MEMBER_REL)
 	{
-		RangeTblEntry *rte = guard_rte(root, rel);
-
-		if (guard_clauses_volatile(root, rel->baserestrictinfo))
-			found = true;
-		if (!found && rte != NULL && rte->inh)
-		{
-			List	   *children = guard_append_children(root, rel->relid);
-
-			foreach(lc, children)
-			{
-				RelOptInfo *child = lfirst_node(RelOptInfo, lc);
-
-				if (guard_volatile(root, child, guard_summary(root, child, 0)))
-					found = true;
-			}
-			list_free(children);
-		}
-		if (!found && rte != NULL && rte->rtekind == RTE_SUBQUERY &&
-			rel->subroot != NULL)
-			found = subroot_has_volatile(rel->subroot, 0);
+		if (rel->relid <= 0)
+			return true;
+		return guard_base_volatile(root, rel->relid, 0);
 	}
-	else if (rel->reloptkind == RELOPT_JOINREL ||
-			 rel->reloptkind == RELOPT_OTHER_JOINREL)
+	if (rel->reloptkind != RELOPT_JOINREL &&
+		rel->reloptkind != RELOPT_OTHER_JOINREL)
+		return true;
+
+	if (guard_root_has_volatile_phv(root) &&
+		rel->reltarget != NULL &&
+		guard_clauses_volatile(root, rel->reltarget->exprs))
+		return true;
+
+	relid = -1;
+	while ((relid = bms_next_member(rel->relids, relid)) >= 0)
+	{
+		RelOptInfo *member;
+		ListCell   *lc;
+
+		if (bms_is_member(relid, root->outer_join_rels))
+			continue;
+		if (guard_base_volatile(root, relid, 0))
+			return true;
+		if (!guard_base_has_volatile_joininfo(root, relid))
+			continue;
+		if (root->simple_rel_array == NULL || relid <= 0 ||
+			relid >= root->simple_rel_array_size)
+			continue;
+		member = root->simple_rel_array[relid];
+		if (member == NULL)
+			continue;
+		foreach(lc, member->joininfo)
+		{
+			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+			if (bms_is_subset(rinfo->required_relids, rel->relids) &&
+				guard_clause_volatile(root, (Node *) rinfo))
+				return true;
+		}
+	}
+	return false;
+}
+
+/* What the two rules need to know about one side of a join. */
+typedef struct GuardJoinView
+{
+	bool		lh;				/* holds a lakehouse relation */
+	bool		walk;			/* has expressions to check for volatility */
+	bool		truncated;		/* the depth cap was reached below it */
+	bool		known;			/* every relation behind it could be read */
+	double		inner_lh_rows;	/* largest lakehouse row estimate behind a
+								 * subquery or append member */
+} GuardJoinView;
+
+/*
+ * A base relation shows its summary.  A join relation is read from its
+ * members on every call: join relations are not kept, because GEQO frees
+ * and reallocates them between trials while the summary would outlive them.
+ */
+static void
+guard_view(PlannerInfo *root, RelOptInfo *rel, GuardJoinView *v)
+{
+	MemSet(v, 0, sizeof(GuardJoinView));
+	v->known = true;
+
+	if (rel->reloptkind == RELOPT_BASEREL ||
+		rel->reloptkind == RELOPT_OTHER_MEMBER_REL)
+	{
+		GuardRelSummary *s = guard_base(root, rel->relid, 0);
+
+		if (s == NULL)
+		{
+			v->known = false;
+			return;
+		}
+		v->lh = s->lh;
+		v->walk = s->walk;
+		v->truncated = s->truncated;
+		v->inner_lh_rows = s->inner_lh_rows;
+		return;
+	}
+	if (rel->reloptkind != RELOPT_JOINREL &&
+		rel->reloptkind != RELOPT_OTHER_JOINREL)
+	{
+		v->known = false;
+		return;
+	}
+
 	{
 		int			relid = -1;
 
-		while (!found && (relid = bms_next_member(rel->relids, relid)) >= 0)
+		v->walk = true;			/* clauses at or below it are checked on
+								 * demand */
+		while ((relid = bms_next_member(rel->relids, relid)) >= 0)
 		{
-			if (relid > 0 && relid < root->simple_rel_array_size &&
-				root->simple_rel_array != NULL &&
-				root->simple_rel_array[relid] != NULL)
-				found = guard_volatile(root, root->simple_rel_array[relid],
-									   guard_summary(root,
-													 root->simple_rel_array[relid],
-													 0));
+			GuardRelSummary *s;
+
+			if (bms_is_member(relid, root->outer_join_rels))
+				continue;
+			s = guard_base(root, relid, 0);
+			if (s == NULL)
+			{
+				v->known = false;
+				continue;
+			}
+			v->lh |= s->lh;
+			v->walk |= s->walk;
+			v->truncated |= s->truncated;
+			if (s->inner_lh_rows > v->inner_lh_rows)
+				v->inner_lh_rows = s->inner_lh_rows;
 		}
 	}
-
-	s->vol = found ? GUARD_VOL_VOLATILE : GUARD_VOL_CLEAN;
-	return found;
 }
 
 /*
@@ -553,10 +809,9 @@ lakehouse_join_path_setup(PlannerInfo *root,
 						  JoinType jointype,
 						  JoinPathExtraData *extra)
 {
-	GuardRelSummary *inner_s;
-	GuardRelSummary *outer_s;
+	GuardJoinView inner_v;
+	GuardJoinView outer_v;
 	JoinType	eff_jointype;
-	bool		inner_lh;
 	bool		can_hash;
 	bool		can_materialize;
 
@@ -575,17 +830,19 @@ lakehouse_join_path_setup(PlannerInfo *root,
 	guard_cache_attach(root->planner_cxt);
 
 	/*
-	 * The structural pass reads relations only.  A join without a lakehouse
-	 * input stops here, so a database without lakehouse tables pays for no
-	 * expression walk; the same holds for lakehouse joins among local inputs.
+	 * Relations only, and once per root: a join with no lakehouse relation on
+	 * either side costs one lookup here and no expression walk.
 	 */
-	inner_s = guard_summary(root, innerrel, 0);
-	outer_s = guard_summary(root, outerrel, 0);
-	if (inner_s == NULL || outer_s == NULL)
+	if (!guard_root_has_lakehouse(root))
 		return;
-	if (!inner_s->lh && !outer_s->lh)
+
+	guard_view(root, innerrel, &inner_v);
+	guard_view(root, outerrel, &outer_v);
+	if (!inner_v.known || !outer_v.known)
 		return;
-	if (inner_s->truncated || outer_s->truncated)
+	if (!inner_v.lh && !outer_v.lh)
+		return;
+	if (inner_v.truncated || outer_v.truncated)
 		return;					/* fail-safe: decline when uncertain */
 
 	/* Never block LATERAL or parameterized-only inner/outer inputs. */
@@ -599,13 +856,11 @@ lakehouse_join_path_setup(PlannerInfo *root,
 		path_param_by_rel(outerrel->cheapest_total_path, innerrel))
 		return;
 
-	inner_lh = inner_s->lh;
-
 	/*
 	 * A rescan changes how often the inner's own volatile functions and the
 	 * join clauses run: decline while any is volatile.
 	 */
-	if (inner_s->walk && guard_volatile(root, innerrel, inner_s))
+	if (inner_v.walk && guard_rel_volatile(root, innerrel))
 		return;
 	if (guard_clauses_volatile(root, extra->restrictlist))
 		return;
@@ -615,7 +870,7 @@ lakehouse_join_path_setup(PlannerInfo *root,
 	 * (e.g. 1-row lakehouse scalar aggregate joined to a large local table
 	 * with a B-tree index on the join key).
 	 */
-	if (!inner_lh && inner_has_outer_param_path(innerrel, outerrel))
+	if (!inner_v.lh && inner_has_outer_param_path(innerrel, outerrel))
 		return;
 
 	eff_jointype = (jointype == JOIN_UNIQUE_OUTER ||
@@ -639,8 +894,8 @@ lakehouse_join_path_setup(PlannerInfo *root,
 	if (can_hash &&
 		(innerrel->rows > LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS ||
 		 outerrel->rows > LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS ||
-		 inner_s->inner_lh_rows > LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS ||
-		 outer_s->inner_lh_rows > LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS))
+		 inner_v.inner_lh_rows > LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS ||
+		 outer_v.inner_lh_rows > LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS))
 	{
 		extra->pgs_mask &= ~PGS_NESTLOOP_ANY;
 		return;
@@ -651,7 +906,7 @@ lakehouse_join_path_setup(PlannerInfo *root,
 	 * scan, subquery or flattened append parent) per outer row when
 	 * Materialize or Hash Join is available.
 	 */
-	if (inner_lh &&
+	if (inner_v.lh &&
 		!ExecMaterializesOutput(innerrel->cheapest_total_path->pathtype) &&
 		(can_hash || can_materialize))
 		extra->pgs_mask &= ~PGS_NESTLOOP_PLAIN;

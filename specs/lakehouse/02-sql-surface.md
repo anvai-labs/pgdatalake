@@ -289,21 +289,25 @@ probe scan).
 `join_path_setup_hook` to inspect bare lakehouse scans, `RTE_SUBQUERY`
 subroots, and flattened `UNION ALL` append parents (their members are reached
 through the current root's append child links; `RTE_CTE` is left to
-`cte_stats_hook` since `CteScan` already materializes). Expressions are
-walked only once a lakehouse input is in the join: a volatile function in the
-inner side's subqueries, append members or retained restrictions, or in the
-join clauses, declines the guard; each relation's summary is computed once per
-planner invocation, so a join without a lakehouse input pays for no walk.
-Parameterized index lookups on non-lakehouse inner tables are preserved. It
-clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner inputs whenever
-`Hash Join` or `Materialize` is available, and clears `PGS_NESTLOOP_ANY` on
-both orientations of hashable equijoins involving a lakehouse relation when
-`Hash Join` is available and either side has estimated `rows > 100`, or a
-lakehouse relation behind a subquery or append member on either side has more
-than 100 rows (a bare input keeps the threshold on its estimated rows). This
-prevents remote Parquet rescan storms, repeated inner `GroupAggregate` loops
-(the `q15`/`q82`/`q68` shapes), and quadratic `Materialize` loops when
-correlated multi-key joins underestimate one side.
+`cte_stats_hook` since `CteScan` already materializes). Base-relation
+summaries are indexed directly by range table position once per planner root
+(and a root without a lakehouse relation returns immediately), while
+transient join-relation views are derived from their current members on each
+call so GEQO trials never see stale joinrel state. Expressions are walked
+only once a lakehouse input is in the join: a volatile function in the inner
+side's subqueries, append members, values/function RTEs, retained
+restrictions, internal join clauses, or the join's own clauses declines the
+guard. Parameterized index lookups on non-lakehouse inner tables are
+preserved. It clears `PGS_NESTLOOP_PLAIN` on unmaterialized lakehouse inner
+inputs whenever `Hash Join` or `Materialize` is available, and clears
+`PGS_NESTLOOP_ANY` on both orientations of hashable equijoins involving a
+lakehouse relation when `Hash Join` is available and either side has
+estimated `rows > 100`, or a lakehouse relation behind a subquery or append
+member on either side has more than 100 rows (a bare input keeps the
+threshold on its estimated rows). This prevents remote Parquet rescan storms,
+repeated inner `GroupAggregate` loops (the `q15`/`q82`/`q68` shapes), and
+quadratic `Materialize` loops when correlated multi-key joins underestimate
+one side.
 [Field definitions, units, scope and archive requirements](19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 ## 5. GUCs
