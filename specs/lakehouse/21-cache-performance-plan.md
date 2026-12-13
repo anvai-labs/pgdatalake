@@ -1096,7 +1096,7 @@ sequenceDiagram
     participant IDX as byte-identity index
     participant OS as storage handle B
     participant P as provider (S3/Garage)
-    Note over PG: query arrives; warm ranges exist in the index
+    Note over PG: query arrives with warm ranges in the index
     PG->>IDX: lookup (authority, bucket, key, isolation domain)
     IDX-->>PG: candidate (etag, length, cached ranges)
     PG->>OS: bind execution permission (role+grant, UUID, snapshot, plan)
