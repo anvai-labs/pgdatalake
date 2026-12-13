@@ -131,11 +131,16 @@ def query(sql, error=None, db=DATABASE):
 def check(url, requests):
     default = query("SELECT default_version FROM pg_available_extensions WHERE name='lakehouse'")
     fork = not default.endswith("-fdw")
-    prior, version = ("1.43", "1.45") if fork else ("1.1-fdw", "1.3-fdw")
+    prior, version = ("1.43", "1.46") if fork else ("1.1-fdw", "1.4-fdw")
     assert query("CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension "
                  "WHERE extname='lakehouse'") == version
     query(f"DROP EXTENSION lakehouse; CREATE EXTENSION lakehouse VERSION '{prior}'; "
           "ALTER EXTENSION lakehouse UPDATE;")
+    assert query("SELECT lakehouse.cache_delivery_stats(false)->>'version'") == "1"
+    if fork:
+        assert query("SELECT lakehouse.request_stats()->'delivery_v1'->>'version'") == "1"
+        query("SELECT lakehouse.request_stats_reset()")
+        assert query("SELECT lakehouse.request_stats()->'delivery_v1'->>'memory_hits'") == "0"
     query(f"""
         CREATE ROLE inv_owner;
         CREATE ROLE inv_reader;
@@ -152,6 +157,7 @@ def check(url, requests):
     files = "SELECT * FROM lakehouse.data_files('inv_fact') ORDER BY file_path"
     health = "SELECT * FROM lakehouse.table_health('inv_fact')"
     owner = "SET ROLE inv_owner; "
+    query(owner + "SELECT lakehouse.cache_delivery_stats(true)", "42501")
     for stmt in [files, health]:
         query(owner + stmt, "42501")
     query("GRANT EXECUTE ON FUNCTION lakehouse.table_health(regclass,bigint), "

@@ -253,8 +253,15 @@ impl BlockCache {
             entry.tick = tick;
             entry.bytes.clone()
         });
-        if hit.is_some() {
+        if let Some(bytes) = &hit {
             inner.hits += 1;
+            if key.range.is_some() {
+                drop(inner);
+                crate::storage::delivery_record(|d| {
+                    d.handle_hits += 1;
+                    d.handle_bytes += bytes.len() as u64;
+                });
+            }
         } else {
             inner.misses += 1;
         }

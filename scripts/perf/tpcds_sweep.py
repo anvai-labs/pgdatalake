@@ -80,6 +80,8 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
 TARIFF = S3Tariff(get_head_usd_per_1000=0.0004, list_usd_per_1000=0.005)
 TIMEOUT_SQLSTATE = "57014"       # canceling statement due to statement timeout
 FOREIGN_SCAN = re.compile(r"Foreign Scan on ([A-Za-z_][\w$]*)")
+DELIVERY_KEYS = ("handle_hits", "handle_bytes", "memory_hits", "memory_bytes",
+                 "disk_hits", "disk_bytes", "validation_probes", "validated_objects")
 CSV_COLUMNS = ("cohort", "q", "arm", "status", "seconds", "requests", "object_bytes",
                "head", "whole_get", "range_get", "stream_gets", "whole_bytes",
                "range_bytes", "stream_bytes", "rows", "digest", "samples",
@@ -87,10 +89,23 @@ CSV_COLUMNS = ("cohort", "q", "arm", "status", "seconds", "requests", "object_by
                "exec_catalog_config_gets", "exec_catalog_load_table_gets",
                "plan_catalog_config_gets", "plan_catalog_load_table_gets",
                "plan_object_gets", "list_gets",
-               "planning_ms", "execution_ms", "request_usd", "sql_sha256", "reason")
+               "planning_ms", "execution_ms", "request_usd", "sql_sha256", "reason",
+               "cache_condition", "origin_bytes", "server_requests", "server_request_usd",
+               "cache_served_bytes", *DELIVERY_KEYS)
 
 
 # ---------------------------------------------------------------- pure helpers
+
+def delivery_delta(before, after):
+    """Older servers and interrupted/reset measurement intervals have no coverage."""
+    for sample in (before, after):
+        if not isinstance(sample, dict) or any(type(sample.get(k)) is not int or sample[k] < 0
+                                               for k in DELIVERY_KEYS):
+            return None
+    if any(after[k] < before[k] for k in DELIVERY_KEYS):
+        return None
+    return {k: after[k] - before[k] for k in DELIVERY_KEYS}
+
 
 def request_cost_usd(origin, list_attempts=0, catalog=None):
     """The request cost of one ledger: GET and HEAD attempts at the tariff's
@@ -236,6 +251,9 @@ class Arm:
         self.settings = {name: [setting, source] for name, setting, source in self.cur.fetchall()}
         self.cur.execute("SELECT pg_backend_pid()")
         self.pid = self.cur.fetchone()[0]
+        self.cur.execute("SELECT has_function_privilege("
+                         "to_regprocedure('lakehouse.cache_delivery_stats(boolean)'), 'EXECUTE')")
+        self.has_delivery = self.cur.fetchone()[0]
 
     def close(self):
         if self.conn is not None:
@@ -257,13 +275,22 @@ class Arm:
         self.cur.execute(REQUEST_SQL)
         return json.loads(self.cur.fetchone()[0])
 
+    def delivery(self):
+        if not self.has_delivery:
+            return None
+        self.cur.execute("SELECT lakehouse.cache_delivery_stats(true)::text")
+        data = json.loads(self.cur.fetchone()[0])
+        return data if data.get("version") == 1 else None
+
     def reset(self):
         self.cur.execute("SELECT lakehouse.origin_stats_reset()")
         self.cur.execute("SELECT lakehouse.server_origin_stats_reset()")
         self.cur.execute("SELECT lakehouse.request_stats_reset()")
+        self.delivery_start = self.delivery()
 
     def ledgers(self):
-        return self.origin(), self.server_origin(), self.catalog()
+        return (self.origin(), self.server_origin(), self.catalog(),
+                delivery_delta(self.delivery_start, self.delivery()))
 
     def loadavg(self):
         with open("/proc/loadavg") as handle:
@@ -302,6 +329,7 @@ def measure(arm, sql, opts, samples_for=None):
     same count; an arm that went second after a failed first decides alone."""
     rec = {"status": "ok", "samples": [], "digest": None, "workers": [], "warmups": 0,
            "sql_sha256": hashlib.sha256(sql.encode()).hexdigest()}
+    rec["cache_condition"] = getattr(opts, "cache_condition", "uncontrolled")
     arm.timeout(opts.retry_cap)
     arm.reset()
     try:
@@ -310,8 +338,8 @@ def measure(arm, sql, opts, samples_for=None):
     except Exception as e:      # noqa: BLE001
         rec["status"] = f"EXPLAIN_FAIL: {str(e)[:150]}"
         return rec
-    o1, s1, c1 = arm.ledgers()
-    rec["plan"] = {"origin": o1, "server_origin": s1, "catalog": c1}
+    o1, s1, c1, d1 = arm.ledgers()
+    rec["plan"] = {"origin": o1, "server_origin": s1, "catalog": c1, "delivery_v1": d1}
     rec["plan_text"] = plan
     rec["plan_shape"] = plan_shape(plan)
     rec["relations"] = foreign_scan_relations(plan)
@@ -365,8 +393,8 @@ def measure(arm, sql, opts, samples_for=None):
     # the timed samples, the warm-ups, and any failed attempt.
     rec["executions"] = attempts
     time.sleep(0.25)       # a late worker flushes its origin delta at scan end
-    o2, s2, c2 = arm.ledgers()
-    rec["execution"] = {"origin": o2, "server_origin": s2, "catalog": c2,
+    o2, s2, c2, d2 = arm.ledgers()
+    rec["execution"] = {"origin": o2, "server_origin": s2, "catalog": c2, "delivery_v1": d2,
                         "beyond_backend": sub(s2, o2, ORIGIN_KEYS)}
     rec["loadavg"] = arm.loadavg()
     if rec["status"] != "ok":
@@ -409,7 +437,7 @@ def explain_plan_arm(arm, sql, retry_cap):
     try:
         arm.cur.execute("EXPLAIN (COSTS ON, SETTINGS ON) " + sql)
         plan = [line for (line,) in arm.cur.fetchall()]
-        origin, server, catalog = arm.ledgers()
+        origin, server, catalog, delivery = arm.ledgers()
         defect = arm_defect(arm.source, catalog, foreign_scan_relations(plan))
         source = None
         if arm.source is not None:
@@ -419,7 +447,7 @@ def explain_plan_arm(arm, sql, retry_cap):
                 defect = f"session is on {source}, not {arm.source}"
         return {"status": "ok" if not defect else f"ARM_INVALID: {defect}",
                 "source": source, "origin": origin, "catalog": catalog,
-                "server_origin": server, "request_usd": request_cost_usd(origin),
+                "server_origin": server, "delivery_v1": delivery, "request_usd": request_cost_usd(origin),
                 "arm_defect": defect}
     except Exception as e:    # noqa: BLE001
         return {"status": f"EXPLAIN_FAIL: {str(e)[:150]}", "error": str(e)[:150]}
@@ -524,6 +552,9 @@ def sweep_rows(cohort, number, sql, arm, rec):
     execution = rec.get("execution", {})
     origin = execution.get("origin", {})
     plan_origin = plan.get("origin", {})
+    server = execution.get("server_origin")
+    plan_server = plan.get("server_origin")
+    delivery = execution.get("delivery_v1")
     analyze = rec.get("analyze", {})
     request_usd = rec.get("request_usd", {})
     executions = rec.get("executions", 1)
@@ -535,6 +566,16 @@ def sweep_rows(cohort, number, sql, arm, rec):
         sql_sha256=rec.get("sql_sha256") or hashlib.sha256(sql.encode()).hexdigest(),
         reason=rec["status"] if not ok else "",
         seconds=rec.get("p50"),
+        cache_condition=rec.get("cache_condition"),
+        server_requests=per_execution(gets(server), executions) if server else None,
+        origin_bytes=(per_execution(sum(server[k] for k in ("whole_bytes", "range_bytes", "stream_bytes")),
+                                    executions) if server else None),
+        server_request_usd=(round(request_cost_usd(plan_server) + request_cost_usd(server) / executions, 9)
+                            if plan_server and server else None),
+        cache_served_bytes=(per_execution(sum(delivery[k] for k in ("handle_bytes", "memory_bytes",
+                                                                    "disk_bytes")), executions)
+                            if delivery else None),
+        **{k: each(delivery, k) for k in DELIVERY_KEYS},
         requests=per_execution(gets(origin), executions) if origin else None,
         object_bytes=(per_execution(origin.get("whole_bytes", 0) + origin.get("range_bytes", 0)
                                     + origin.get("stream_bytes", 0), executions) if origin else None),
@@ -640,6 +681,8 @@ def main():
     parser.add_argument("--skip", type=lambda s: {int(x) for x in s.split(",") if x}, default=set())
     parser.add_argument("--source-sha", default="")
     parser.add_argument("--package-sha256", default="")
+    parser.add_argument("--cache-condition", choices=("cold", "warm", "disabled", "uncontrolled"),
+                        default="uncontrolled", help="Declared preparation, independent of observed hits")
     parser.add_argument("--configuration", default="")
     parser.add_argument("--profile-id", default="")
     parser.add_argument("--lock-file", default="/home/vsingh/lh-rig/.rig.lock",

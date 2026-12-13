@@ -193,6 +193,32 @@ class ArmSpecTests(unittest.TestCase):
 
 
 class SweepRowTests(unittest.TestCase):
+    def test_delivery_uses_server_totals_and_never_bills_cache_hits(self):
+        from tpcds_sweep import delivery_delta
+        start = dict(handle_hits=1, handle_bytes=40, memory_hits=2, memory_bytes=100,
+                     disk_hits=1, disk_bytes=80, validation_probes=1, validated_objects=1)
+        end = dict(start, memory_hits=6, memory_bytes=180, disk_hits=3, disk_bytes=120,
+                   validation_probes=3, validated_objects=3)
+        origin = dict(EMPTY, range_gets=2, range_bytes=2)
+        execution = {"origin": dict(EMPTY), "server_origin": origin,
+                     "delivery_v1": delivery_delta(start, end)}
+        rec = {"status": "ok", "samples": [], "executions": 2, "execution": execution,
+               "cache_condition": "warm", "plan": {"server_origin": dict(EMPTY)}}
+        row = sweep_rows("tiny", 1, "select 1", "a", rec)
+        self.assertEqual(row["cache_condition"], "warm")
+        self.assertEqual(row["cache_served_bytes"], 60)
+        self.assertEqual(row["origin_bytes"], 1)
+        self.assertEqual(row["memory_hits"], 2)
+        self.assertEqual(row["disk_hits"], 1)
+        self.assertEqual(row["validation_probes"], 1)
+        self.assertAlmostEqual(row["server_request_usd"], 0.0000004, places=10)
+        self.assertEqual(row["requests"], 0)
+        self.assertIsNone(delivery_delta(end, start))
+        self.assertIsNone(delivery_delta(None, end))
+        self.assertIsNone(delivery_delta({}, {}))
+        del execution["delivery_v1"]
+        self.assertIsNone(sweep_rows("tiny", 1, "select 1", "a", rec)["cache_served_bytes"])
+
     def test_request_columns_are_per_execution_means_and_the_plan_is_its_own(self):
         execution = dict(EMPTY, head_gets=0, whole_gets=30, range_gets=9000, range_bytes=900_000_000,
                          whole_bytes=30_000)
@@ -305,7 +331,7 @@ class _FakeArm:
         self._catalog = {k: 0 for k in CATALOG_KEYS}
 
     def ledgers(self):
-        return dict(self._origin), dict(self._origin), dict(self._catalog)
+        return dict(self._origin), dict(self._origin), dict(self._catalog), None
 
     def loadavg(self):
         return "0.10"

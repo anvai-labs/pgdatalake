@@ -33,6 +33,7 @@ typedef struct ServerOriginStats
 	slock_t		mutex;
 	PgDatalakeOriginStats total;
 	PgDatalakeOriginStats reset_at;
+	DeliveryCounters delivery;
 } ServerOriginStats;
 
 int			lakehouse_file_open_concurrency = 1;
@@ -40,6 +41,7 @@ int			lakehouse_file_open_server_limit = DEFAULT_SERVER_FILE_OPENS;
 static FileOpenAdmission *admission;
 static ServerOriginStats *server_origin;
 static PgDatalakeOriginStats flushed_origin;
+static DeliveryCounters flushed_delivery;
 static uint32 wait_event;
 
 /* A backend enters admission only around one synchronous open at a time. */
@@ -114,6 +116,7 @@ init_server_origin(void *ptr, void *arg)
 	SpinLockInit(&s->mutex);
 	memset(&s->total, 0, sizeof(s->total));
 	memset(&s->reset_at, 0, sizeof(s->reset_at));
+	memset(&s->delivery, 0, sizeof(s->delivery));
 }
 
 static void
@@ -130,7 +133,7 @@ attach_server_origin(void)
 
 	if (server_origin || shmem_exit_inprogress || proc_exit_inprogress)
 		return;
-	s = GetNamedDSMSegment("lakehouse origin stats v1", sizeof(*s),
+	s = GetNamedDSMSegment("lakehouse origin stats v2", sizeof(*s),
 						   init_server_origin, &found, NULL);
 	before_shmem_exit(server_origin_exit, (Datum) 0);
 	server_origin = s;
@@ -158,6 +161,7 @@ void
 lakehouse_origin_stats_flush(void)
 {
 	PgDatalakeOriginStats now;
+	DeliveryCounters delivery;
 	uint64		d_head;
 	uint64		d_whole;
 	uint64		d_whole_bytes;
@@ -170,6 +174,7 @@ lakehouse_origin_stats_flush(void)
 		return;
 
 	pg_datalake_core_origin_lifetime(&now);
+	pg_datalake_core_delivery_lifetime(&delivery);
 	d_head = now.head_gets - flushed_origin.head_gets;
 	d_whole = now.whole_gets - flushed_origin.whole_gets;
 	d_whole_bytes = now.whole_bytes - flushed_origin.whole_bytes;
@@ -178,7 +183,8 @@ lakehouse_origin_stats_flush(void)
 	d_stream = now.stream_gets - flushed_origin.stream_gets;
 	d_stream_bytes = now.stream_bytes - flushed_origin.stream_bytes;
 	if ((d_head | d_whole | d_whole_bytes | d_range | d_range_bytes |
-		 d_stream | d_stream_bytes) == 0)
+		 d_stream | d_stream_bytes) == 0 &&
+		memcmp(&delivery, &flushed_delivery, sizeof(delivery)) == 0)
 		return;
 
 	SpinLockAcquire(&server_origin->mutex);
@@ -189,8 +195,24 @@ lakehouse_origin_stats_flush(void)
 	server_origin->total.range_bytes += d_range_bytes;
 	server_origin->total.stream_gets += d_stream;
 	server_origin->total.stream_bytes += d_stream_bytes;
+#define ADD_DELIVERY(field) server_origin->delivery.field += delivery.field - flushed_delivery.field;
+	LAKEHOUSE_DELIVERY_FIELDS(ADD_DELIVERY);
+#undef ADD_DELIVERY
+	flushed_delivery = delivery;
 	SpinLockRelease(&server_origin->mutex);
 	flushed_origin = now;
+}
+
+/* Monotonic since DSM initialization. Diagnostic resets do not lose worker deltas. */
+void
+lakehouse_server_delivery_snapshot(DeliveryCounters *out)
+{
+	attach_server_origin();
+	lakehouse_origin_stats_flush();
+	Assert(server_origin != NULL);
+	SpinLockAcquire(&server_origin->mutex);
+	*out = server_origin->delivery;
+	SpinLockRelease(&server_origin->mutex);
 }
 
 void

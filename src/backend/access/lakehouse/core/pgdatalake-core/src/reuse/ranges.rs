@@ -19,6 +19,12 @@ pub(crate) fn instance_enabled() -> bool {
 mod owner;
 pub use owner::ReaderCache;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Memory,
+    Disk,
+}
+
 type Cold = Arc<Mutex<spill::Disk>>;
 
 fn cold(store: &Cold) -> std::sync::MutexGuard<'_, spill::Disk> {
@@ -441,6 +447,7 @@ impl Lease {
         tag: Arc<str>,
     ) -> Result<Arc<str>, StorageError> {
         store::record(store::Event::Probe);
+        crate::storage::delivery_record(|d| d.validation_probes += 1);
         let result = io
             .fetch_range(key, 0, 1, Some(&tag))
             .await
@@ -451,7 +458,10 @@ impl Lease {
                 Ok(tag)
             });
         match &result {
-            Ok(_) => store::record(store::Event::Reuse),
+            Ok(_) => {
+                crate::storage::delivery_record(|d| d.validated_objects += 1);
+                store::record(store::Event::Reuse);
+            }
             Err(StorageError::ReadDenied(_)) => store::record(store::Event::Denial),
             Err(StorageError::ReadInterrupted) => (),
             Err(_) => store::record(store::Event::Discard),
@@ -557,9 +567,19 @@ impl Lease {
                 let hit = match &self.instance {
                     Some(client) => client.lookup(self.id, self.len, pin, start, size),
                     None => ReaderCache::from_pool(&self.pool)
-                        .lookup(&self.id, self.len, pin, start, size),
+                        .lookup_tier(&self.id, self.len, pin, start, size),
                 };
-                if let Some(bytes) = hit {
+                if let Some((tier, bytes)) = hit {
+                    crate::storage::delivery_record(|d| match tier {
+                        Tier::Memory => {
+                            d.memory_hits += 1;
+                            d.memory_bytes += bytes.len() as u64;
+                        }
+                        Tier::Disk => {
+                            d.disk_hits += 1;
+                            d.disk_bytes += bytes.len() as u64;
+                        }
+                    });
                     return Ok((
                         bytes,
                         ObjectMetadata {

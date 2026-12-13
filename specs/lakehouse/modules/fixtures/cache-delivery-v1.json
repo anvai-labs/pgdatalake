@@ -1,0 +1,262 @@
+{
+  "evidence": "Local PostgreSQL runtime and loopback Iceberg fixture",
+  "base": "62c792efc29",
+  "fixture": "scripts/perf/instance_cache_probe.py",
+  "fixture_sha256": "cdd352fd0a5e72e5601b3107cd3f7090c85bb759609f271f4310b3105e38be58",
+  "runs": [
+    {
+      "package": "fork 1.46",
+      "artifact_sha256": "81aa298a48739900719b0d89cb08ac8c0e737a4528c33d1fd5eda64c3ae10f67",
+      "command": "python3 scripts/perf/instance_cache_probe.py --managed",
+      "events": [
+        {
+          "step": "workers_fill",
+          "ranges": 34,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "new_workers",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 34,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "second_connection",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 29,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "managed_from_fdw",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 29,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "session_bypass",
+          "ranges": 29,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "owner_survives_bypass",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 34,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "mapping_recreated",
+          "ranges": 29,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "mapping_repeat",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 29,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        }
+      ]
+    },
+    {
+      "package": "stock 1.4-fdw",
+      "artifact_sha256": "d69d6ca3aae73a226197a82e60c64ec6fe64badffe8a0bdc09c056d889f798c3",
+      "command": "python3 scripts/perf/instance_cache_probe.py",
+      "events": [
+        {
+          "step": "workers_fill",
+          "ranges": 34,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "new_workers",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 34,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "second_connection",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 29,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "session_bypass",
+          "ranges": 29,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "owner_survives_bypass",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 34,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        },
+        {
+          "step": "mapping_recreated",
+          "ranges": 29,
+          "probes": 0,
+          "data_bytes": 2887776,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 0,
+            "handle_bytes": 0,
+            "memory_bytes": 0,
+            "validated_objects": 0,
+            "validation_probes": 0
+          }
+        },
+        {
+          "step": "mapping_repeat",
+          "ranges": 12,
+          "probes": 12,
+          "data_bytes": 12,
+          "delivery": {
+            "disk_hits": 0,
+            "disk_bytes": 0,
+            "handle_hits": 0,
+            "memory_hits": 29,
+            "handle_bytes": 0,
+            "memory_bytes": 2887776,
+            "validated_objects": 12,
+            "validation_probes": 12
+          }
+        }
+      ]
+    }
+  ]
+}

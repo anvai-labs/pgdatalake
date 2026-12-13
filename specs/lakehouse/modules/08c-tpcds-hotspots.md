@@ -631,6 +631,19 @@ expose the breakdown in request JSON and the sweep CSV. Distinguish
 cache condition. Record unknown coverage as unavailable. A warm label
 alone proves neither a hit nor the absence of origin traffic.
 
+**Sweep accounting (2026-12-13).** In pair runs, pass `--cache-condition`
+to label the declared preparation (cold, warm, disabled or the default
+uncontrolled). Use separate runs if the arms need different labels.
+`delivery_v1` in each plan and execution records server deltas.
+The CSV's `origin_bytes`, `server_requests`, `cache_served_bytes` and
+[delivery fields](../02-sql-surface.md#parquet-range-delivery-2026-12-13)
+are execution means including warm-ups and failed attempts in that window.
+`server_request_usd` estimates the separate EXPLAIN plus mean execution
+from completed server origin operations, including validation. The existing
+`request_usd`, `requests` and `object_bytes` stay backend-only. Neither
+estimate is a bill. Missing, inaccessible or incompatible delivery data
+leaves the new delivery columns empty.
+
 **Writer controls.** Manual and background publication must agree for the
 same durable policy. A session SET alone is a negative control there.
 Use the table option for a staged target and the explicit repair target

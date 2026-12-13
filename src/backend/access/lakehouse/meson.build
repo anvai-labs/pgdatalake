@@ -117,7 +117,8 @@ install_data(
    'lakehouse--1.38--1.39.sql', 'lakehouse--1.39--1.40.sql',
    'lakehouse--1.40--1.41.sql', 'lakehouse--1.41--1.42.sql',
    'lakehouse--1.42--1.43.sql', 'lakehouse--1.43--1.44.sql',
-   'lakehouse--1.44--1.45.sql'],
+   'lakehouse--1.44--1.45.sql',
+   'lakehouse--1.45--1.46.sql'],
   install_dir: dir_data_extension,
 )
 
