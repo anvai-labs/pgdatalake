@@ -76,7 +76,7 @@ def postgres(db, query, fold, hashagg):
     stmt = f"""
         SET client_min_messages=debug1;
         SET enable_hashagg={hashagg};
-        SET lakehouse.q4_pivot={fold};
+        SET lakehouse.cte_pivot={fold};
         {query}
     """
     result = subprocess.run(PSQL + ["-P", "null=<NULL>", "-d", db], input=stmt,
@@ -84,7 +84,7 @@ def postgres(db, query, fold, hashagg):
                             env=dict(os.environ, PGCONNECT_TIMEOUT="5"))
     if result.returncode:
         raise RuntimeError(result.stderr)
-    assert ("q4-pivot: folded" in result.stderr) == (fold == "on"), result.stderr
+    assert ("cte-pivot: folded" in result.stderr) == (fold == "on"), result.stderr
     if fold == "on":
         assert "(merged)" in result.stderr, result.stderr
     return result.stdout.splitlines()

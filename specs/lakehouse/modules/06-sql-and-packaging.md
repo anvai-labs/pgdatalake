@@ -12,7 +12,7 @@ The [stock smoke](../../../src/test/lakehouse/fixtures/stock-fdw-check.py) uses 
 
 The optional [grouped CTE pivot](../19-query-shape-taxonomy-and-cost-model.md#5-remedy-registry-l1)
 uses the shared PostgreSQL planner implementation. Stock PG19 requires
-`lakehouse.q4_pivot=on` and a loaded FDW library before planning. The CTE
+`lakehouse.cte_pivot=on` and a loaded FDW library before planning. The CTE
 must directly reference a foreign table served by the extension's handler.
 The stock adapter declines CTEs that also name a different foreign handler
 or scan parents that could expand into partitions or inheritance children.
@@ -34,3 +34,36 @@ position deletes. The existing SQL installation and upgrade graph apply.
 - Build the FDW using stub native providers with the shared input/result contract. Verify lifecycle, cancellation and mapping authorization. Then link the real reader and run the same SQL assertions.
 - Install on stock PostgreSQL and on the fork. Test build/install with feature on and off where applicable, fresh extension install, upgrade from the supported version, and logical schema restore. Verify which native features are available in each distribution.
 - Use a Spark-written fixture and compare with an independent reader. Record time to first correct query, required privileges, and roundtrips. Check prepared plans, role changes, invoker/definer views, and deletes with an unchanged manifest row count.
+
+## Renamed settings
+
+### 2026-12-13 · Grouped CTE pivot (pgdatalake #309)
+
+The binary containing #309 registers `lakehouse.cte_pivot`. It replaces
+`lakehouse.q4_pivot` without an alias. The extension SQL version is unchanged
+and cannot identify which spelling a backend understands.
+
+1. Record the existing values and their sources, including database,
+   role and role-in-database defaults. Stage updated server configuration,
+   session startup commands and benchmark profiles for the cutover.
+2. Drain traffic. Reset persisted old-name defaults with the old library
+   still loaded. The old fork rejects attempts to set the new name.
+3. Deploy the new binary and staged configuration. Restart PostgreSQL if
+   `shared_preload_libraries` loads the module. Reconnecting alone still
+   uses the old code in that case. Otherwise recycle the affected sessions.
+4. In a backend with the new library loaded, reapply the recorded defaults
+   using the new name at the original scopes. On stock PostgreSQL, explicitly
+   `LOAD 'anvai_lake_fdw'` where needed. Reconnect as each affected role
+   and verify the registered setting after loading, before restoring traffic.
+
+```sql
+SELECT name, setting, source FROM pg_settings
+WHERE name IN ('lakehouse.cte_pivot', 'lakehouse.q4_pivot');
+```
+
+Expect exactly one row for the new name with the intended value. Stock
+PG19 defaults to off and can accept the old name as an inert placeholder.
+Even a successful `SHOW` of that placeholder does not enable the rewrite.
+The fork defaults to on. Reserving the prefix at load warns and removes
+legacy placeholders, so an old opt-out can silently lose effect if the
+warning is missed. A later `SET` of the old name fails with SQLSTATE 42602.

@@ -7201,8 +7201,8 @@ _PG_init(void)
 	/* spec 19 §6.5 (family C/E): CTE-output statistics hook */
 	lakehouse_cte_stats_hook_init();
 
-	/* spec 19 §5 entry 3: q4-pivot gate */
-	lakehouse_q4_pivot_guc_init();
+	/* spec 19 §5 entry 3: cte-pivot gate */
+	lakehouse_cte_pivot_guc_init();
 
 	/* spec 19 §6.5 (B6): guard against unmaterialized remote NestLoop inner */
 	lakehouse_join_guard_init();

@@ -1,4 +1,4 @@
-"""q4-pivot fold: multiply-referenced UNION-ALL grouped CTE (spec 19 §5
+"""CTE-pivot fold: multiply-referenced UNION-ALL grouped CTE (spec 19 §5
 entry 3).
 
 The fold rewrites each reference's discriminator quals into FILTERed
@@ -6,7 +6,7 @@ aggregate clones over the coarsened GROUP BY, so the references must
 return exactly the rows the un-rewritten self-join returns — including
 empty-subset handling: a group with no rows in a reference's year yields
 a NULL clone, which only survives equivalence because every redirected
-column is consumed by a strict comparison. Gate A/B: lakehouse.q4_pivot
+column is consumed by a strict comparison. Gate A/B: lakehouse.cte_pivot
 off vs on, plus a DEBUG1 receipt assert so a silent decline cannot pass
 the fixture (the B1/verification lesson).
 
@@ -334,7 +334,7 @@ def check_grouping_boundaries(db):
             return psql_both(db, f"""
                 SET client_min_messages=debug1;
                 SET TIME ZONE 'America/Chicago';
-                SET lakehouse.q4_pivot={mode};
+                SET lakehouse.cte_pivot={mode};
                 ALTER SEQUENCE pivot_ctr RESTART WITH 1;
                 {query}
                 SELECT last_value,is_called FROM pivot_ctr;
@@ -347,11 +347,11 @@ def check_grouping_boundaries(db):
             continue
         reasons = {"custom sort comparator": "custom ORDER BY operator",
                    "redirected sort": "ORDER BY over redirected aggregate"}
-        if label in reasons and "q4-pivot: declined: " + reasons[label] not in trace:
+        if label in reasons and "cte-pivot: declined: " + reasons[label] not in trace:
             failures.append((label, "missing decline reason"))
         if sorted(expected.splitlines()) != sorted(actual.splitlines()):
             failures.append((label, expected, actual))
-        if ("q4-pivot: folded" in trace) != (label == "unused sum overflow"):
+        if ("cte-pivot: folded" in trace) != (label == "unused sum overflow"):
             failures.append((label, "unexpected fold decision"))
     assert not failures, failures
 
@@ -362,7 +362,7 @@ def check_grouping_boundaries(db):
     for mode in ("off", "on"):
         for materialization in ("MATERIALIZED", ""):
             stmt = fenced.replace("MATERIALIZED", materialization)
-            sql(db, f"SET lakehouse.q4_pivot={mode}; " + stmt, error="22012")
+            sql(db, f"SET lakehouse.cte_pivot={mode}; " + stmt, error="22012")
 
     # The default CTE permits pruning an unused year. An explicit
     # materialization fence must still evaluate its overflowing SUM.
@@ -370,9 +370,9 @@ def check_grouping_boundaries(db):
     ordinary = single("pivot_large")
     pinned = ordinary.replace("t AS (", "t AS MATERIALIZED (")
     for mode in ("off", "on"):
-        sql(db, f"SET lakehouse.q4_pivot={mode}; " + pinned, error="22003")
-    sql(db, "SET lakehouse.q4_pivot=off; " + ordinary, error="22003")
-    assert sql(db, "SET lakehouse.q4_pivot=on; " + ordinary) == "1|1|1e+308|1e+308"
+        sql(db, f"SET lakehouse.cte_pivot={mode}; " + pinned, error="22003")
+    sql(db, "SET lakehouse.cte_pivot=off; " + ordinary, error="22003")
+    assert sql(db, "SET lakehouse.cte_pivot=on; " + ordinary) == "1|1|1e+308|1e+308"
 
 
 def check_prepared_permissions(db, query, expected, grants, setup=""):
@@ -385,7 +385,7 @@ def check_prepared_permissions(db, query, expected, grants, setup=""):
         {grants.format(role=role)}
         REVOKE EXECUTE ON FUNCTION pg_catalog.any_value(anyelement) FROM PUBLIC;
         SET LOCAL client_min_messages = debug1;
-        SET LOCAL lakehouse.q4_pivot = on;
+        SET LOCAL lakehouse.cte_pivot = on;
         SET LOCAL plan_cache_mode = force_generic_plan;
         PREPARE tagged AS {query.rstrip().rstrip(";")};
         EXECUTE tagged;
@@ -402,31 +402,47 @@ def check_prepared_permissions(db, query, expected, grants, setup=""):
         ROLLBACK;
     """)
     assert grant_rows.strip().splitlines() == expected * 4, grant_rows
-    folds = [line for line in grant_trace.splitlines() if "q4-pivot: folded" in line]
+    folds = [line for line in grant_trace.splitlines() if "cte-pivot: folded" in line]
     assert ["(merged)" in line for line in folds] == [True, False, True, False], folds
+
+
+def check_registered_setting(db, *, stock):
+    # SHOW can read an inert custom placeholder. Inspect the registered GUC.
+    legacy = "SET lakehouse.q4_pivot = on;"
+    if stock:
+        setup = "LOAD 'anvai_lake_fdw'; " + legacy
+    else:
+        sql(db, "SET lakehouse.q4_pivot = off;", error="42602")
+        setup = ""
+    actual = sql(db, setup + """
+        SELECT name, setting FROM pg_settings
+        WHERE name IN ('lakehouse.q4_pivot', 'lakehouse.cte_pivot');
+    """)
+    assert actual == ("lakehouse.cte_pivot|off" if stock else "lakehouse.cte_pivot|on"), actual
 
 
 def main():
     if not __debug__:
-        raise RuntimeError("the q4-pivot fixture requires Python assertions")
-    name = "q4pivot_" + os.urandom(4).hex()
+        raise RuntimeError("the CTE-pivot fixture requires Python assertions")
+    name = "ctepivot_" + os.urandom(4).hex()
     sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                     f"ENCODING 'UTF8' LOCALE 'C'")
     try:
+        check_registered_setting(name, stock=False)
         sql(name, SETUP)
 
         # gate OFF: the ordinary plan is the oracle
         out_off, err_off = psql_both(
-            name, "SET lakehouse.q4_pivot = off;\n" + QUERY)
+            name, "SET lakehouse.cte_pivot = off;\n" + QUERY)
         assert out_off.strip() == ORACLE, f"oracle mismatch: {out_off!r}"
-        assert "q4-pivot: folded" not in err_off, err_off
+        assert "cte-pivot: folded" not in err_off, err_off
 
         # gate ON: fold must engage and results must be identical
         out_on, err_on = psql_both(
             name, "SET client_min_messages = debug1;\n"
-                  "SET lakehouse.q4_pivot = on;\n" + QUERY)
+                  "SET lakehouse.cte_pivot = on;\n" + QUERY)
         assert out_on.strip() == ORACLE, f"folded result mismatch: {out_on!r}"
-        assert "q4-pivot: folded 2 references into 2 keys" in err_on, err_on
+        assert "cte-pivot: folded 2 references into 2 keys" in err_on, err_on
 
         check_prepared_permissions(name, QUERY, [ORACLE], "GRANT SELECT ON sales_a, sales_b TO {role};")
 
@@ -458,10 +474,10 @@ def main():
         for label, q in declines.items():
             out, err = psql_both(
                 name, "SET client_min_messages = debug1;\n"
-                      "SET lakehouse.q4_pivot = on;\n" + q)
-            assert "q4-pivot: folded" not in err, f"{label}: fold must decline"
+                      "SET lakehouse.cte_pivot = on;\n" + q)
+            assert "cte-pivot: folded" not in err, f"{label}: fold must decline"
             out_off2, _ = psql_both(
-                name, "SET lakehouse.q4_pivot = off;\n" + q)
+                name, "SET lakehouse.cte_pivot = off;\n" + q)
             assert out.strip() == out_off2.strip(), \
                 f"{label}: decline path changed results ({out!r} vs {out_off2!r})"
 
@@ -486,13 +502,13 @@ def main():
               AND t1.ytotal > 0 AND t2.ytotal > 0
             ORDER BY t1.cust;
         """
-        out_offm, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + mixed)
+        out_offm, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + mixed)
         out_onm, err_onm = psql_both(
             name, "SET client_min_messages = debug1;\n"
-                  "SET lakehouse.q4_pivot = on;\n" + mixed)
+                  "SET lakehouse.cte_pivot = on;\n" + mixed)
         assert out_onm.strip() == "1|10|200", f"mixed-type fold wrong: {out_onm!r}"
         assert out_onm.strip() == out_offm.strip(), "mixed-type A/B mismatch"
-        assert "q4-pivot: folded 2 references into 2 keys" in err_onm, err_onm
+        assert "cte-pivot: folded 2 references into 2 keys" in err_onm, err_onm
 
         # ---- review round-8 regressions: each must either decline
         # pre-mutation (gate on == gate off) or fold without changing rows
@@ -559,9 +575,9 @@ def main():
         }.items():
             out_on2, err_on2 = psql_both(
                 name, "SET client_min_messages = debug1;\n"
-                      "SET lakehouse.q4_pivot = on;\n" + q)
+                      "SET lakehouse.cte_pivot = on;\n" + q)
             out_off2, _ = psql_both(
-                name, "SET lakehouse.q4_pivot = off;\n" + q)
+                name, "SET lakehouse.cte_pivot = off;\n" + q)
             assert out_on2.strip() == out_off2.strip(), \
                 f"{label}: gate A/B mismatch ({out_on2!r} vs {out_off2!r})"
             # either declined pre-mutation, or (if folded) results held —
@@ -588,12 +604,12 @@ def main():
                        ELSE NULL END > 0
             ORDER BY t1.cust;
         """
-        out_off3, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n"
+        out_off3, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n"
                                      + case_only)
         out_on3, err_on3 = psql_both(
             name, "SET client_min_messages = debug1;\n"
-                  "SET lakehouse.q4_pivot = on;\n" + case_only)
-        assert "q4-pivot: folded 2 references into 2 keys" in err_on3, \
+                  "SET lakehouse.cte_pivot = on;\n" + case_only)
+        assert "cte-pivot: folded 2 references into 2 keys" in err_on3, \
             f"CASE-only shape must fold: {err_on3!r}"
         assert out_on3.strip() == "1|10|200", f"CASE-only fold wrong: {out_on3!r}"
         assert out_on3.strip() == out_off3.strip(), "CASE-only A/B mismatch"
@@ -602,7 +618,7 @@ def main():
         # any_value() and push live non-constant discriminator disjunctions into
         # every leaf scan (the outer self-join stays intact).
         assert "(merged)" in err_on3, f"expected (merged) receipt: {err_on3!r}"
-        plan_merged = sql(name, "SET lakehouse.q4_pivot = on; EXPLAIN (COSTS OFF, VERBOSE) " + case_only)
+        plan_merged = sql(name, "SET lakehouse.cte_pivot = on; EXPLAIN (COSTS OFF, VERBOSE) " + case_only)
         assert "any_value(" in plan_merged, (
             "expected B5-A1 any_value() branch merge in plan", plan_merged)
         assert "Filter: (sales_a.yr = 2001)" in plan_merged or "Filter: (yr = 2001)" in plan_merged, (
@@ -614,8 +630,8 @@ def main():
         # outer self-join `=` rejects NULLs).
         sql(name, "INSERT INTO sales_a VALUES (NULL, 2001, 50); "
                   "INSERT INTO sales_b VALUES (NULL, 2002, 500);")
-        out_null_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + case_only)
-        out_null_on, _ = psql_both(name, "SET lakehouse.q4_pivot = on;\n" + case_only)
+        out_null_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + case_only)
+        out_null_on, _ = psql_both(name, "SET lakehouse.cte_pivot = on;\n" + case_only)
         assert out_null_on.strip() == out_null_off.strip() == "1|10|200", (out_null_on, out_null_off)
         sql(name, "DELETE FROM sales_a WHERE cust IS NULL; DELETE FROM sales_b WHERE cust IS NULL;")
 
@@ -631,10 +647,10 @@ def main():
               AND t1.yr = 2001 AND t2.yr = 2002 AND t1.cnt >= 0 AND t2.cnt >= 0
             ORDER BY t1.cust;
         """
-        c_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + count_col_q)
+        c_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + count_col_q)
         c_on, c_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                      "SET lakehouse.q4_pivot = on;\n" + count_col_q)
-        assert "q4-pivot: folded" not in c_err, f"COUNT(col) must decline: {c_err!r}"
+                                      "SET lakehouse.cte_pivot = on;\n" + count_col_q)
+        assert "cte-pivot: folded" not in c_err, f"COUNT(col) must decline: {c_err!r}"
         assert c_on.strip() == c_off.strip(), (c_on, c_off)
 
         # Soundness fix 2: CASE ... ELSE 0.0 WITHOUT top-level strict guard on
@@ -651,10 +667,10 @@ def main():
               AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE 0.0 END >= 0
             ORDER BY t1.cust;
         """
-        b_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + bad_else0)
+        b_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + bad_else0)
         b_on, b_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                      "SET lakehouse.q4_pivot = on;\n" + bad_else0)
-        assert "q4-pivot: folded" not in b_err, f"unguarded ELSE 0.0 must decline: {b_err!r}"
+                                      "SET lakehouse.cte_pivot = on;\n" + bad_else0)
+        assert "cte-pivot: folded" not in b_err, f"unguarded ELSE 0.0 must decline: {b_err!r}"
         assert b_on.strip() == b_off.strip(), (b_on, b_off)
 
         q11_else0 = """
@@ -669,10 +685,10 @@ def main():
               AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE 0.0 END > 0
             ORDER BY t1.cust;
         """
-        g_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q11_else0)
+        g_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + q11_else0)
         g_on, g_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                      "SET lakehouse.q4_pivot = on;\n" + q11_else0)
-        assert "q4-pivot: folded 2 references into 2 keys" in g_err, f"guarded q11 ELSE 0.0 must fold: {g_err!r}"
+                                      "SET lakehouse.cte_pivot = on;\n" + q11_else0)
+        assert "cte-pivot: folded 2 references into 2 keys" in g_err, f"guarded q11 ELSE 0.0 must fold: {g_err!r}"
         assert g_on.strip() == g_off.strip() == "1", (g_on, g_off)
 
         # J subset G duplicate-customer_id preservation: two distinct (cid, cname)
@@ -696,9 +712,9 @@ def main():
               AND t1.ytotal > 0 AND t2.ytotal > 0
             ORDER BY t1.cid, t1.cname, t2.cname;
         """
-        d_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + dup_q)
+        d_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + dup_q)
         d_on, d_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                      "SET lakehouse.q4_pivot = on;\n" + dup_q)
+                                      "SET lakehouse.cte_pivot = on;\n" + dup_q)
         assert "(merged)" in d_err, f"J subset G must merge branches cleanly: {d_err!r}"
         assert d_on.strip() == d_off.strip(), (d_on, d_off)
         assert "C1|Alice|Bob|10|200" in d_on, d_on
@@ -716,21 +732,21 @@ def main():
               AND CASE WHEN t1.ytotal > 0 THEN t2.ytotal / t1.ytotal ELSE NULL END > 0
             ORDER BY t1.cust;
         """
-        q74_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q74)
+        q74_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + q74)
         q74_on, q74_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                          "SET lakehouse.q4_pivot = on;\n" + q74)
+                                          "SET lakehouse.cte_pivot = on;\n" + q74)
         # Float extrema can distinguish signed zero on a tie. Preserve
         # ordinary evaluation and also exercise a fixed-scale positive case.
-        assert "q4-pivot: folded" not in q74_err, q74_err
+        assert "cte-pivot: folded" not in q74_err, q74_err
         assert q74_on.strip() == q74_off.strip() == "1|10|200", (q74_on, q74_off)
         for src in ("sales_a", "sales_b"):
             sql(name, f"CREATE TABLE fixed_{src} AS "
                       f"SELECT cust, yr, amt::numeric(12,0) AS amt FROM {src}")
         fixed_max = q74.replace("FROM sales_", "FROM fixed_sales_")
-        q74_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off; " + fixed_max)
+        q74_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off; " + fixed_max)
         q74_on, q74_err = psql_both(name, "SET client_min_messages = debug1; "
-                                          "SET lakehouse.q4_pivot = on; " + fixed_max)
-        assert "q4-pivot: folded 2 references into 2 keys" in q74_err, q74_err
+                                          "SET lakehouse.cte_pivot = on; " + fixed_max)
+        assert "cte-pivot: folded 2 references into 2 keys" in q74_err, q74_err
         assert q74_on.strip() == q74_off.strip() == "1|10|200", (q74_on, q74_off)
 
         # ---- Round-1 review hardening pins: every adversarial shape must
@@ -800,10 +816,10 @@ def main():
               AND t1.a1 > 0 AND t2.a1 > 0
             ORDER BY t1.cust;
         """
-        m_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + multi_q)
+        m_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + multi_q)
         m_on, m_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                      "SET lakehouse.q4_pivot = on;\n" + multi_q)
-        assert "q4-pivot: folded 2 references into 2 keys" in m_err, m_err
+                                      "SET lakehouse.cte_pivot = on;\n" + multi_q)
+        assert "cte-pivot: folded 2 references into 2 keys" in m_err, m_err
         assert m_on.strip() == m_off.strip() == "1|10||100|\n2|20|5|200|50", (m_on, m_off)
 
         # Must-decline adversarial shapes (exact A/B parity + no fold)
@@ -1014,14 +1030,14 @@ def main():
             """,
         }
         for label, q in must_decline.items():
-            o_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q)
+            o_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + q)
             o_on, o_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                          "SET lakehouse.q4_pivot = on;\n" + q)
-            assert "q4-pivot: folded" not in o_err, f"{label}: must decline ({o_err!r})"
+                                          "SET lakehouse.cte_pivot = on;\n" + q)
+            assert "cte-pivot: folded" not in o_err, f"{label}: must decline ({o_err!r})"
             assert o_on.strip() == o_off.strip(), f"{label}: A/B mismatch ({o_on!r} vs {o_off!r})"
 
         # Right-nested UNION ALL tree `A UNION ALL (B UNION ALL C)`:
-        # q4_collect_setops_walker must extend BOTH sides without short-circuiting.
+        # cte_pivot_collect_setops_walker must extend BOTH sides without short-circuiting.
         right_union_q = """
             WITH yt AS (
                 SELECT cust, yr, sum(amt) ytotal, 'a'::text st FROM sales_a GROUP BY cust, yr
@@ -1037,10 +1053,10 @@ def main():
               AND t1.ytotal > 0 AND t2.ytotal > 0 AND t3.ytotal > 0
             ORDER BY t1.cust;
         """
-        ru_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + right_union_q)
+        ru_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + right_union_q)
         ru_on, ru_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                        "SET lakehouse.q4_pivot = on;\n" + right_union_q)
-        assert "q4-pivot: folded 3 references into 3 keys" in ru_err and "(merged)" in ru_err, ru_err
+                                        "SET lakehouse.cte_pivot = on;\n" + right_union_q)
+        assert "cte-pivot: folded 3 references into 3 keys" in ru_err and "(merged)" in ru_err, ru_err
         assert ru_on.strip() == ru_off.strip() == "1|10|200|200", (ru_on, ru_off)
 
         # Non-mergeable group-key types (equal values with distinct observable
@@ -1099,9 +1115,9 @@ def main():
             """,
         }
         for label, q in no_merge_cases.items():
-            o_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + q)
+            o_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + q)
             o_on, o_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                          "SET lakehouse.q4_pivot = on;\n" + q)
+                                          "SET lakehouse.cte_pivot = on;\n" + q)
             assert "(merged)" not in o_err, f"{label}: must NOT merge ({o_err!r})"
             assert o_on.strip() == o_off.strip(), f"{label}: A/B mismatch ({o_on!r} vs {o_off!r})"
 
@@ -1125,14 +1141,14 @@ def main():
                 WHERE t1.cust = t2.cust AND t1.st = 'a' AND t2.st = 'b'
                   AND t1.yr = 2001 AND t2.yr = 2002 AND t1.ytotal > 0 AND t2.ytotal > 0;
             """
-            i_off, _ = psql_both(name, "SET lakehouse.q4_pivot = off;\n" + icu_q)
+            i_off, _ = psql_both(name, "SET lakehouse.cte_pivot = off;\n" + icu_q)
             i_on, i_err = psql_both(name, "SET client_min_messages = debug1;\n"
-                                          "SET lakehouse.q4_pivot = on;\n" + icu_q)
+                                          "SET lakehouse.cte_pivot = on;\n" + icu_q)
             assert "(merged)" not in i_err, f"ICU non-deterministic collation must NOT merge: {i_err!r}"
             assert i_on.strip() == i_off.strip() == "alice|ALICE|10|200", (i_on, i_off)
 
         check_grouping_boundaries(name)
-        print("q4-pivot-check: ok (oracle A/B equal, fold engaged, declines preserved, "
+        print("cte-pivot-check: ok (oracle A/B equal, fold engaged, declines preserved, "
               "mixed types, r8 regressions, CASE-only, B5-A1/C + soundness + hardening)")
     finally:
         sql("postgres", f"DROP DATABASE {name}")

@@ -14,22 +14,22 @@
 #include "utils/syscache.h"
 
 #include "lakehouse_fdw.h"
-#include "q4_pivot.h"
+#include "cte_pivot.h"
 
 #ifdef LAKEHOUSE_STOCK_FDW
-static bool lakehouse_q4_pivot_enabled = false;
+static bool lakehouse_cte_pivot_enabled = false;
 #else
-static bool lakehouse_q4_pivot_enabled = true;
+static bool lakehouse_cte_pivot_enabled = true;
 #endif
 
 void
-lakehouse_q4_pivot_guc_init(void)
+lakehouse_cte_pivot_guc_init(void)
 {
-	DefineCustomBoolVariable("lakehouse.q4_pivot",
+	DefineCustomBoolVariable("lakehouse.cte_pivot",
 							 "Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3).",
 							 NULL,
-							 &lakehouse_q4_pivot_enabled,
-							 lakehouse_q4_pivot_enabled,
+							 &lakehouse_cte_pivot_enabled,
+							 lakehouse_cte_pivot_enabled,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 }
@@ -116,9 +116,9 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *parse,
 	bool		checked_any_value = false;
 	PlannedStmt *result;
 
-	if (lakehouse_q4_pivot_enabled &&
-		lakehouse_q4_pivot_apply(parse, in_scope, &checked_any_value))
-		elog(DEBUG1, "lakehouse count_exec: q4-pivot fold applied");
+	if (lakehouse_cte_pivot_enabled &&
+		lakehouse_cte_pivot_apply(parse, in_scope, &checked_any_value))
+		elog(DEBUG1, "lakehouse count_exec: cte-pivot fold applied");
 
 	if (!previous)
 		previous = standard_planner;
