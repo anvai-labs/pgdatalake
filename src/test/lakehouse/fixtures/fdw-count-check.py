@@ -978,7 +978,7 @@ def main():
         sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'" if fork else "CREATE EXTENSION lakehouse")
         check_window_growth_setting(db)
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
-        assert extension_version == ("1.6" if fork else "1.1-fdw")
+        assert extension_version == ("1.6" if fork else "1.2-fdw")
         if not fork:
             assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
             assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"

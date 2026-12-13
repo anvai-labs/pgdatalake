@@ -1,7 +1,7 @@
 /*
  * publisher.c — the lakehouse publisher background worker (P4c, spec 15
- * §4): coalesces unpublished delta segments into ONE append snapshot per
- * relation, plus the SQL entry points (start_publisher, publish_staged).
+ * §4): coalesces unpublished legacy segments within each marked snapshot,
+ * plus the SQL entry points (start_publisher, publish_staged).
  * Rides the write-state machinery exported from tableam.c via
  * lakehouse_tableam.h.
  */
@@ -608,22 +608,70 @@ refuse_certified_target(Relation rel)
 					 " or copy them to a table of their own.")));
 }
 
+/*
+ * Fetch a single locked member at a time. Rust consumes its array one
+ * row at a time, carrying the unfinished file across member boundaries.
+ */
 static void
-publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
+emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
+			 int64 *ids, int count)
 {
-	Relation	rel;
-	LakehouseWriteEntry *entry = NULL;
-	LakehouseWriteEntry *volatile entry_v = NULL;
+	char	   *sql = psprintf("SELECT seg_id, payload FROM"
+							   " lakehouse.lakehouse_delta_segments"
+							   " WHERE relid = %u AND NOT published"
+							   " AND seg_id = ANY(ARRAY[%s]) ORDER BY seg_id",
+							   (unsigned) relid, chunk);
+	Portal		cursor = SPI_cursor_open_with_args(NULL, sql, 0, NULL, NULL, NULL,
+												   true, 0);
+	char		errbuf[1024];
+
+	for (int i = 0; i < count; i++)
+	{
+		bool		isnull;
+		Datum		id;
+		Datum		raw;
+		bytea	   *payload;
+
+		CHECK_FOR_INTERRUPTS();
+		SPI_cursor_fetch(cursor, true, 1);
+		if (SPI_processed != 1)
+			elog(ERROR, "lakehouse: publisher lost a locked segment");
+		id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+		if (isnull || DatumGetInt64(id) != ids[i])
+			elog(ERROR, "lakehouse: publisher member changed");
+		raw = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
+		if (isnull)
+			elog(ERROR, "lakehouse: publisher segment has no payload");
+		payload = DatumGetByteaPP(raw);
+		if (!pg_datalake_publish_segment_bytes(entry->ws,
+											   (const uint8 *) VARDATA_ANY(payload),
+											   VARSIZE_ANY_EXHDR(payload), errbuf, sizeof(errbuf)))
+		{
+			CHECK_FOR_INTERRUPTS();
+			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+							errmsg("lakehouse: publisher emission failed for segment %lld: %s",
+								   (long long) ids[i], errbuf)));
+		}
+		if ((Pointer) payload != DatumGetPointer(raw))
+			pfree(payload);
+		SPI_freetuptable(SPI_tuptable);
+	}
+	SPI_cursor_close(cursor);
+	pfree(sql);
+}
+
+static void
+publish_locked(Relation rel, LakehouseWriteEntry *entry, int *published_count_out, int64 *snapshot_id_out)
+{
+	Oid			relid = RelationGetRelid(rel);
 	int			published_count = 0;
 	int64		snapshot_id = 0;
 	int			restarts = 0;
+	bool		configured = false;
 	int			ret;
 	MemoryContext cb_ctx = CurrentMemoryContext;
 	char		errbuf[1024];
 
-	rel = table_open(relid, AccessShareLock);
-	entry = get_write_entry(rel);
-	entry_v = entry;
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
 	{
@@ -687,7 +735,7 @@ restart:
 																   &isnull));
 			}
 			if (entry->ws == NULL)
-				open_write_session(entry, RelationGetDescr(rel));
+				open_publish_session(entry, RelationGetDescr(rel));
 
 			/*
 			 * spec 15 §4.3.2 (#201): a table a certified transport writes to
@@ -857,21 +905,17 @@ restart:
 				goto done;
 			}
 
-			/*
-			 * ---- rules 2-4: emit the remainder in marked batches ----
-			 */
+			if (!configured)
+			{
+				lakehouse_configure_writer(entry, true);
+				configured = true;
+			}
 
 			/*
 			 * ---- rules 2-4: emit the remainder in marked batches ----
 			 *
-			 * The marker is armed per batch and dropped after its verify. An
-			 * error raised while it is armed must drop it too: a publish
-			 * caught in a subtransaction keeps the write session alive, and
-			 * the transaction's own COW commit would then run under a marker
-			 * naming segments that were never emitted; the next publish would
-			 * reconcile them as published and lose their rows.
+			 * The caller frees the entire private emission session on error.
 			 */
-			PG_TRY();
 			{
 				for (int start = 0; start < n_remaining; start += LAKEHOUSE_PUBLISH_BATCH_MAX)
 				{
@@ -934,45 +978,7 @@ restart:
 						pfree(digest);
 					}
 
-					/*
-					 * Emission core (Rust): the batch's payload rows ->
-					 * writer -> flush. COALESCED emission: every segment's
-					 * rows go into ONE accumulator (rollover bounds file
-					 * sizes), ONE commit. The payloads are re-fetched by id
-					 * because SPI_tuptable has been reused since the
-					 * selection; under our locks the set is exact.
-					 */
-					ret = SPI_execute(psprintf("SELECT seg_id, payload FROM"
-											   " lakehouse.lakehouse_delta_segments"
-											   " WHERE relid = %u AND NOT published"
-											   " AND seg_id = ANY(ARRAY[%s]) ORDER BY seg_id",
-											   (unsigned) relid, chunk),
-									  true, 0);
-					if (ret != SPI_OK_SELECT || SPI_processed != n_chunk)
-						ereport(ERROR,
-								(errcode(ERRCODE_IO_ERROR),
-								 errmsg("lakehouse: publisher batch of %d segments"
-										" read back %d rows", n_chunk,
-										ret == SPI_OK_SELECT ? (int) SPI_processed : -1)));
-					for (int i = 0; i < n_chunk; i++)
-					{
-						bool		isnull;
-						Datum		payload = SPI_getbinval(SPI_tuptable->vals[i],
-															SPI_tuptable->tupdesc, 2,
-															&isnull);
-						char	   *payload_c;
-
-						if (isnull)
-							continue;
-						payload_c = TextDatumGetCString(payload);
-						if (!pg_datalake_publish_segment(entry->ws, payload_c,
-														 errbuf, sizeof(errbuf)))
-							ereport(ERROR,
-									(errcode(ERRCODE_DATA_EXCEPTION),
-									 errmsg("lakehouse: publisher emission failed for"
-											" segment %lld: %s",
-											(long long) chunk_ids[i], errbuf)));
-					}
+					emit_members(entry, relid, chunk, chunk_ids, n_chunk);
 
 					{
 						char	   *loc;
@@ -988,6 +994,8 @@ restart:
 							PgDatalakeCommitFailure failure =
 								pg_datalake_write_last_commit_failure(entry->ws);
 
+							if (failure == PgDatalakeCommitFailure_Flush)
+								CHECK_FOR_INTERRUPTS();
 							if (failure == PgDatalakeCommitFailure_Overlap)
 							{
 								/*
@@ -1073,12 +1081,6 @@ restart:
 					}
 				}
 			}
-			PG_CATCH();
-			{
-				pg_datalake_write_clear_marker(entry_v->ws);
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
 			if (do_restart)
 				goto restart;
 
@@ -1093,11 +1095,36 @@ restart:
 done:
 	PopActiveSnapshot();
 	SPI_finish();
-	table_close(rel, AccessShareLock);
 	MemoryContextSwitchTo(cb_ctx);
 
 	*published_count_out = published_count;
 	*snapshot_id_out = snapshot_id;
+}
+
+/*
+ * An outer COW transaction may survive a caught publish failure. Borrow
+ * the checked identity, never its write session or provisional data files.
+ */
+static void
+publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
+{
+	Relation	rel = table_open(relid, AccessShareLock);
+	LakehouseWriteEntry *entry = palloc(sizeof(*entry));
+
+	*entry = *get_write_entry(rel);
+	entry->ws = NULL;
+	PG_TRY();
+	{
+		publish_locked(rel, entry, published_count_out, snapshot_id_out);
+	}
+	PG_FINALLY();
+	{
+		if (entry->ws != NULL)
+			pg_datalake_write_free(entry->ws);
+		pfree(entry);
+	}
+	PG_END_TRY();
+	table_close(rel, AccessShareLock);
 }
 
 PG_FUNCTION_INFO_V1(pg_lakehouse_publish_staged);

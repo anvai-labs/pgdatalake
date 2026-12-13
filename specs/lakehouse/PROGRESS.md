@@ -1,5 +1,11 @@
 # Lakehouse progress and release gates
 
+## Writer and maintenance
+
+| Date UTC | Scope | Evidence |
+|---|---|---|
+| 2026-12-13 | [05d](modules/05d-parquet-emission.md) shared emission, marker isolation and [owner inventory](modules/08-file-inventory.md) on fork 1.44 and stock 1.2-fdw | [Local qualification](modules/fixtures/writer-emission-20261213.md). Repair and destructive retention actions remain separate milestones. |
+
 ## Reader and planner performance
 
 The dynamic planner statistics provider landed (module 06d). Under

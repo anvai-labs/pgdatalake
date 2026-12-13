@@ -37,7 +37,12 @@ impl ManifestReadProfile {
             list_entry,
             partition_spec,
         });
-        let (entries, bound_by_id) = parse_manifest_impl(bytes, Some(self.table_version), scope)?;
+        let (entries, bound_by_id) = parse_manifest_impl(
+            bytes,
+            Some(self.table_version),
+            scope,
+            Some(list_entry.added_snapshot_id),
+        )?;
         // Legacy scans consume partition names directly.
         Ok((entries, !self.scoped || bound_by_id))
     }

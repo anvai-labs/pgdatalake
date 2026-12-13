@@ -129,6 +129,9 @@ def write_origin(objects, tables, hooks):
                 base, _, ext = st["pointer"].rpartition(".")
                 st["pointer"] = f"{base}-v{st['generation']}.{ext}"
                 objects["/" + st["pointer"].split("://", 1)[1]] = st["metadata"]
+            if cancel := hooks.pop("cancel_after_post", None):
+                cancel()
+                return self.reply(504, b"")
             if name in hooks.get("drop_reply", ()):
                 return self.reply(504, b"")
             self.reply(200, json.dumps({
@@ -140,6 +143,15 @@ def write_origin(objects, tables, hooks):
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length else b""
             if self.command == "PUT":
+                if self.path.endswith(".parquet") and hooks.pop("stall_data_once", False):
+                    if cancel := hooks.pop("cancel_in_put", None):
+                        cancel()
+                    time.sleep(2)
+                    return
+                if self.path.endswith(".parquet") and hooks.get("fail_prefix") and self.path.startswith(hooks["fail_prefix"]):
+                    return self.reply(500, b"")
+                if self.path.endswith(".parquet") and hooks.pop("fail_data_once", False):
+                    return self.reply(500, b"")
                 objects[self.path] = body
                 puts.append((self.path, len(body)))
                 return self.reply(200, b"")
@@ -297,6 +309,104 @@ class Case:
         print(json.dumps(kv), flush=True)
 
 
+def b12_parent_upload(c):
+    """A child may trigger the first PUT for a still-live parent."""
+    c.resets()
+    before = committed_rows(c.db, "ev_b")
+    c.origin["hooks"]["fail_data_once"] = True
+    expect_error(c.db, r"""
+        SET lakehouse.direct_stage_max_size = 0;
+        BEGIN;
+        INSERT INTO ev_b VALUES (111, 'outer');
+        SAVEPOINT s;
+        \set ON_ERROR_STOP off
+        INSERT INTO ev_b VALUES (222, 'child');
+        \set ON_ERROR_STOP on
+        ROLLBACK TO s;
+        COMMIT;
+    """, "08000", "earlier file flush failed")
+    assert "fail_data_once" not in c.origin["hooks"]
+    assert not c.snapshot_posts("eventsb")
+    assert committed_rows(c.db, "ev_b") == before
+    c.origin["hooks"]["stall_data_once"] = True
+    expect_error(c.db, """
+        SET lakehouse.direct_stage_max_size = 0;
+        BEGIN;
+        INSERT INTO ev_b VALUES (111, 'outer');
+        SAVEPOINT s;
+        SET statement_timeout = '500ms';
+        INSERT INTO ev_b VALUES (222, 'child');
+    """, "57014", "statement timeout")
+    assert "stall_data_once" not in c.origin["hooks"]
+    assert not c.snapshot_posts("eventsb")
+    c.report(case="b12-parent-upload-refused-and-interruptible")
+
+
+def b13_commit_cancellation(c, stock):
+    """Only a pre-catalog cancellation proves that nothing committed."""
+    hooks = c.origin["hooks"]
+    app = "cancel_" + c.db
+
+    def cancel():
+        assert c.sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                     f"WHERE datname = current_database() AND application_name = '{app}'") == "t"
+
+    prefix = f"SET application_name = '{app}'; "
+    if not stock:
+        for mode in ("cow", "staged"):
+            c.sql(f"CREATE TABLE cancel_{mode}(score bigint, label text) USING lakehouse "
+                  f"WITH(write_mode='{mode}'); SELECT lakehouse.attach_table("
+                  f"'cancel_{mode}', '{c.db}.eventsb', 'fdwcat')")
+        c.resets()
+        hooks.update(stall_data_once=True, cancel_in_put=cancel)
+        expect_error(c.db, prefix + "BEGIN; INSERT INTO cancel_cow VALUES (110, 'cow'); COMMIT",
+                     "57014", "canceling statement")
+        assert not c.snapshot_posts("eventsb")
+
+    for name in (["ev_b"] if stock else ["ev_b", "cancel_cow", "cancel_staged"]):
+        c.resets()
+        command = f"INSERT INTO {name} VALUES (113, '{name}')"
+        if name == "cancel_staged":
+            c.sql(command)
+            command = "SELECT lakehouse.publish_staged('cancel_staged')"
+        hooks["cancel_after_post"] = cancel
+        expect_error(c.db, prefix + command, "40003")
+        assert len(c.snapshot_posts("eventsb")) == 1
+        assert f"113:{name}" in committed_rows(c.db, "ev_b")
+    c.report(case="b13-cancel-preserves-unknown")
+    if not stock:
+        # Replay the lost staged reply. Open sees the original object.
+        # A later lookup sees two definitions of the same carrier.
+        state = c.origin["state"]["eventsb"]
+        original = state["metadata"]
+        md = json.loads(original)
+        md["snapshots"].insert(0, dict(md["snapshots"][0],
+                                      **{"snapshot-id": md["current-snapshot-id"]}))
+        pending = ("SELECT count(*) FROM lakehouse.lakehouse_delta_segments "
+                   "WHERE relid='cancel_staged'::regclass AND NOT published")
+        assert c.sql(pending) == "1"
+        c.resets()
+        c.sql(f"CREATE TABLE adopt_staged(score bigint, label text) USING lakehouse "
+              f"WITH(write_mode='staged'); SELECT lakehouse.attach_table("
+              f"'adopt_staged', '{c.db}.eventsb', 'fdwcat')")
+        state["metadata"] = json.dumps(md).encode()
+        expect_error(c.db, "SELECT lakehouse.adopt_base('adopt_staged')", "08000", "duplicate snapshot ID")
+        expect_error(c.db, command, "58030", "duplicate snapshot ID")
+        state["metadata"] = json.dumps(dict(json.loads(original), **{"table-uuid": str(uuid4())})).encode()
+        expect_error(c.db, command, "58030", "table identity changed")
+        assert c.sql(pending) == "1"
+        state["metadata"] = original
+        assert c.sql(command) == "1" and c.sql(pending) == "0"
+        assert c.sql("SELECT count(*) FROM cancel_staged WHERE label='cancel_staged'") == "1"
+        assert not c.origin["puts"] and not c.origin["posts"]
+        c.report(case="staged-recovery-ambiguous-carrier")
+        # TRUNCATE defers until PRE_COMMIT, when the relation can be gone.
+        assert int(c.sql("SELECT count(*) FROM ev_b")) > 0
+        c.sql("BEGIN; TRUNCATE cancel_cow; DROP TABLE cancel_cow; COMMIT")
+        assert c.sql("SELECT count(*) FROM ev_b") == "0"
+        c.report(case="b14-deferred-truncate-drop")
+
+
 def f1_f2(c):
     """F1 commit, F2 rollback and savepoint rollback."""
     base = committed_rows(c.db, "ev")
@@ -377,12 +487,7 @@ def f3_batch(c):
 
 
 def f3_rollover(c, stock):
-    """F3 the file-size boundary.  The writer estimates a fresh session's
-    buffered bytes as 64 per row until its first file teaches it the real
-    average, so the rollover is crossed with lakehouse.target_file_size at its
-    minimum (32 MB) and more than 32 MB / 64 = 524288 rows: one snapshot, two
-    files.  The stock package has no such GUC (128 MB default) and needs
-    2097152 rows for the same crossing: there one file is asserted."""
+    """F3: narrow output fits one 32 MiB file beyond the obsolete 64-byte guess."""
     before = int(c.sql("SELECT count(*) FROM ev"))
     c.resets()
     n = 530000 if not stock else 2500
@@ -394,7 +499,7 @@ def f3_rollover(c, stock):
         got = sql(c.db, f"SET lakehouse.target_file_size = 32768; "
                         f"COPY ev FROM STDIN;\n{lines}\\.\n"
                         f"RESET lakehouse.target_file_size; SELECT count(*) FROM ev")
-        want = 2
+        want = 1
     assert got == str(before + n), got
     posts = c.snapshot_posts("events")
     assert len(posts) == 1, posts
@@ -670,6 +775,18 @@ def f10_two_tables(c):
             current_snapshot(c.origin, "eventsb")) == before
     c.origin["hooks"]["fail_status"] = {}
     c.sql("DROP FOREIGN TABLE " + ", ".join(x for pr in pairs for x in pr))
+    # Rollover may fail during the buffered push, before the second
+    # table reaches its catalog commit. The first commit is still durable.
+    c.resets()
+    c.sql("ALTER FOREIGN TABLE ev_b OPTIONS (ADD parquet_row_group_rows '1', "
+          "ADD parquet_compression 'uncompressed')")
+    c.origin["hooks"]["fail_prefix"] = "/" + c.locations["eventsb"].split("://", 1)[1] + "/"
+    expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (104, 'first'); "
+                 "INSERT INTO ev_b SELECT i, 'second' FROM generate_series(1,16384) i; COMMIT",
+                 "22000", "could not stage row", "foreign table(s) ev were already committed")
+    del c.origin["hooks"]["fail_prefix"]
+    assert len(c.snapshot_posts("events")) == 1 and not c.snapshot_posts("eventsb")
+    c.sql("ALTER FOREIGN TABLE ev_b OPTIONS (DROP parquet_row_group_rows, DROP parquet_compression)")
     c.report(case="f10-second-table-fails", committed="ev", ordered_pairs=len(pairs))
 
 
@@ -819,31 +936,29 @@ def b_cases(c, stock):
     assert sql(c.db, "SELECT count(*) FROM ev WHERE score BETWEEN 960000 AND 989999") == "30000"
     c.report(case="b7-file-per-subtransaction-run", files=3)
 
-    # B9: streamed mode rolls by MEASURED bytes — one-kilobyte rows against
-    # the 32 MB target make files of at most 32768 rows (about four), where
-    # the plain push's estimate (64 bytes a row) would make one file. The
-    # stock package has no lakehouse.target_file_size GUC.
-    if not stock:
+    # B9: the same highly compressible input crosses the old JSON bound
+    # three times but fits one physical file in either admission mode.
+    n9 = 100000
+    pad = "k" * 1000
+    lines = "".join(f"{1000000 + g}\tb9-{g}-{pad}\n" for g in range(n9))
+    lengths = []
+    for limit in (0, 262144):
         c.resets()
-        n9 = 100000
-        pad = "k" * 1000
-        row_len = [len(f'[1000000,"b9-{g}-{pad}"]') for g in (0, n9 - 1)]
-        assert 1000 < min(row_len) and max(row_len) < 1100, row_len
-        lines = "".join(f"{1000000 + g}\tb9-{g}-{pad}\n" for g in range(n9))
-        sql(c.db, "SET lakehouse.direct_stage_max_size = 0; SET lakehouse.target_file_size = 32768; "
+        sql(c.db, f"SET lakehouse.direct_stage_max_size = {limit}; SET lakehouse.target_file_size = 32768; "
                   f"BEGIN; COPY ev FROM STDIN;\n{lines}\\.\nCOMMIT; "
                   "RESET lakehouse.target_file_size; RESET lakehouse.direct_stage_max_size")
         posts = c.snapshot_posts("events")
         assert len(posts) == 1, len(posts)
         snap = next(u["snapshot"] for u in posts[0]["updates"] if u["action"] == "add-snapshot")
         files = data_files(c.origin, location)
-        sizes = [len(f) for _, f in files]
-        assert int(snap["summary"]["added-data-files"]) == len(files) == 4, (snap["summary"], sizes)
-        # a file's JSON bytes stay within the target: rows x the SHORTEST row
-        # length is a lower bound on its JSON bytes
-        assert max(sizes) * min(row_len) <= 32768 * 1024, (max(sizes), row_len)
-        assert sum(sizes) == n9, sizes
-        c.report(case="b9-measured-rollover", files=len(files), rows_per_file=sizes)
+        assert int(snap["summary"]["added-data-files"]) == len(files) == 1, snap["summary"]
+        path, records = files[0]
+        assert len(records) == n9
+        size = next(size for key, size in c.origin["puts"] if key == path)
+        assert 0 < size < 32 * 1024 * 1024, size
+        lengths.append(size)
+    assert lengths[0] == lengths[1], lengths
+    c.report(case="b9-output-rollover", files=1, bytes=lengths)
 
 
 def b10_switch_failure(c):
@@ -949,9 +1064,214 @@ def b11_switch_first_push(c):
     c.report(case="b11-switch-first-push-refusal")
 
 
-def exercise(db, directory, stock):
-    ns_uuid = {"events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
+def encoded_rows(c, stock):
+    """UTF8 bytes determine admission and output even on a LATIN1 server."""
+    paths = ["ev_b"]
+    if not stock:
+        for mode in ("staged", "cow"):
+            c.sql(f"CREATE TABLE enc_{mode}(obsolete text, score bigint, label text) USING lakehouse "
+                  f"WITH(write_mode='{mode}'); ALTER TABLE enc_{mode} DROP COLUMN obsolete; "
+                  f"SELECT lakehouse.attach_table('enc_{mode}', '{c.db}.eventsb', 'fdwcat')")
+            paths.append("enc_" + mode)
+        expect_error(c.db, "INSERT INTO enc_staged VALUES (111,repeat(chr(233),67108864))",
+                     "54000", "writer admission limit")
+    sizes = []
+    for key, name in enumerate(paths, 111):
+        c.resets()
+        c.sql(f"INSERT INTO {name} VALUES ({key},chr(233))")
+        assert c.sql(f"SELECT count(*) FROM {name} WHERE score={key} "
+                     "AND label=chr(233) AND length(label)=1") == "1", name
+        if name == "ev_b":
+            # This empty table started with Iceberg's legacy -1 sentinel.
+            [request] = c.snapshot_posts("eventsb")
+            [ref] = [r for r in request["requirements"] if r["type"] == "assert-ref-snapshot-id"]
+            assert ref["ref"] == "main" and ref["snapshot-id"] is None, ref
+            [snap] = [u["snapshot"] for u in request["updates"] if u["action"] == "add-snapshot"]
+            assert snap.get("parent-snapshot-id") is None, snap
+        if name == "enc_staged":
+            assert c.sql("SELECT lakehouse.publish_staged('enc_staged')") == "1"
+        [(path, rows)] = data_files(c.origin, c.locations["eventsb"])
+        assert rows == [(key, "é")], rows
+        sizes.append(len(c.origin["objects"][path]))
+    assert len(set(sizes)) == 1, sizes
+    if not stock:
+        c.resets()
+        c.sql("UPDATE enc_cow SET score=114 WHERE score=113")
+        assert c.sql("SELECT count(*) FROM enc_cow WHERE label=chr(233)") == "3"
+        assert c.sql("SELECT count(*) FROM ev_b WHERE label=chr(233)") == "3"
+        files = data_files(c.origin, c.locations["eventsb"])
+        assert [row for _, rows in files for row in rows] == [(114, "é")], files
+    c.report(case="b15-latin1", sizes=sizes)
+
+
+def float_roundtrip(c):
+    """The session display precision cannot change heap bits on either side of publish."""
+    import struct
+
+    c.sql(f"""CREATE TABLE floats(score bigint, f float8, r float4) USING lakehouse
+             WITH(write_mode='staged');
+             SELECT lakehouse.attach_table('floats', '{c.db}.float_bits', 'fdwcat');
+             CREATE TABLE oracle(score bigint, f float8, r float4);
+             INSERT INTO oracle SELECT g, sin(g::float8), sin(g::float8)::float4
+             FROM generate_series(1,1000) g;
+             INSERT INTO oracle VALUES (1001,'1.7976931348623157e308','3.4028235e38'),
+                (1002,'-0','-0'),(1003,'5e-324','1e-45');
+             SET extra_float_digits=0;
+             INSERT INTO floats SELECT * FROM oracle;""")
+    bits = "SELECT score,encode(float8send(f),'hex'),encode(float4send(r),'hex') FROM {} ORDER BY score"
+    expected = c.sql(bits.format("oracle"))
+    assert c.sql(bits.format("floats")) == expected
+    assert c.sql("SELECT lakehouse.publish_staged('floats')") == "1"
+    assert c.sql(bits.format("floats")) == expected
+    [path] = referenced_data_files(c.origin, "float_bits")
+    rows = pq.read_table(io.BytesIO(c.origin["objects"][path])).to_pylist()
+    actual = [f"{row['score']}|{struct.pack('>d', row['f']).hex()}|{struct.pack('>f', row['r']).hex()}"
+              for row in sorted(rows, key=lambda r: r["score"])]
+    assert actual == expected.splitlines()
+    c.report(case="float-bits", rows=len(actual))
+
+
+def nonfinite_staged(c):
+    # A local commit must never persist a token that cannot be published.
+    c.resets()
+    for typ, vals in (("numeric(8,2)", ["NaN"]), ("float4", ["Infinity", "-Infinity"]),
+                      ("float8", ["Infinity", "-Infinity"])):
+        name = "nf_" + typ.split("(")[0]
+        c.sql(f"CREATE TABLE {name}(score bigint, f {typ}) USING lakehouse "
+              f"WITH(write_mode='staged'); SELECT lakehouse.attach_table("
+              f"'{name}', '{c.db}.events_nan', 'fdwcat')")
+        for value in vals:
+            expect_error(c.db, f"INSERT INTO {name} VALUES (1,'{value}')", "0A000", "finite")
+        assert c.sql("SELECT count(*) FROM lakehouse.lakehouse_delta_segments "
+                     f"WHERE relid='{name}'::regclass") == "0"
+    assert not c.origin["puts"] and not c.origin["posts"]
+    c.report(case="staged-nonfinite")
+
+
+def ambiguous_write_head(c):
+    # A last-wins history and a first-match lookup disagree on this input.
+    state = c.origin["state"]["events"]
+    md = json.loads(state["metadata"])
+    md["snapshots"].append(dict(md["snapshots"][0], **{"manifest-list": "unused.avro"}))
+    state["metadata"] = json.dumps(md).encode()
+    c.origin["objects"]["/" + state["pointer"].split("://", 1)[1]] = state["metadata"]
+    c.resets()
+    expect_error(c.db, "INSERT INTO ev VALUES (1, 'ambiguous')", "08000")
+    assert not c.origin["puts"] and not c.origin["posts"]
+    c.report(case="ambiguous-write-head")
+
+
+def cow_restored_sibling(c):
+    # Model an old writer whose manifest stored file ordinals. The first
+    # entry restores a previously deleted path, the second is its sibling.
+    from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro
+
+    c.sql("CREATE TABLE restored(score bigint,label text) USING lakehouse WITH(write_mode=cow); "
+          f"SELECT lakehouse.attach_table('restored','{c.db}.restored','fdwcat'); "
+          "CREATE FOREIGN TABLE restored_append(score bigint,label text) SERVER fdwcat "
+          f"OPTIONS (table '{c.db}.restored', writable 'true')")
+    c.sql("INSERT INTO restored VALUES (1,'a')")
+    c.sql("DELETE FROM restored WHERE score=1")
+    c.sql("SET lakehouse.direct_stage_max_size=0; BEGIN; "
+          "INSERT INTO restored_append VALUES (1,'a'); SAVEPOINT b; "
+          "INSERT INTO restored_append VALUES (2,'b'); RELEASE b; COMMIT")
+
+    def key(uri):
+        return "/" + uri.split("://", 1)[1]
+
+    objects = c.origin["objects"]
+    listing = json.loads(c.origin["state"]["restored"]["metadata"])["snapshots"][-1]["manifest-list"]
+    manifests = avro_records(objects[key(listing)])
+    removed, added = manifests
+    [old] = avro_records(objects[key(removed["manifest_path"])])
+    entries = avro_records(objects[key(added["manifest_path"])])
+    entries[0]["data_file"]["file_path"] = old["data_file"]["file_path"]
+    for ordinal, entry in enumerate(entries):
+        entry["file_sequence_number"] = ordinal
+        entry["data_file"] = {field: entry["data_file"][field] for field in
+                              ("content", "file_path", "file_format", "partition",
+                               "record_count", "file_size_in_bytes", "equality_ids")}
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "restored.avro"
+        write_avro(path, MANIFEST_SCHEMA, {"format-version": "2"}, entries)
+        objects[key(added["manifest_path"])] = path.read_bytes()
+        added["manifest_length"] = path.stat().st_size
+        for manifest in manifests:
+            manifest.pop("partitions", None)
+            manifest.pop("key_metadata", None)
+        path = Path(tmp) / "list.avro"
+        write_avro(path, MANIFEST_LIST_SCHEMA, {"format-version": "2"}, manifests)
+        objects[key(listing)] = path.read_bytes()
+    scan = "SELECT array_agg(score ORDER BY score) FROM restored"
+    count = "SELECT count(*) FROM lakehouse.data_files('restored')"
+    assert c.sql(scan) == "{1,2}" and c.sql(count) == "2"
+    c.sql("DELETE FROM restored WHERE score=2")
+    assert c.sql(scan) == "{1}" and c.sql(count) == "1"
+    c.report(case="cow-restored-sibling")
+
+
+def cow_repeat(c):
+    # Force two files in one manifest. Removing the last live file from
+    # that manifest must not bring the previously removed one back.
+    c.sql("CREATE TABLE cow_repeat(score bigint,label text) USING lakehouse "
+          "WITH(write_mode=cow,target_file_size='32MB',parquet_compression=uncompressed,"
+          "parquet_row_group_rows=1); "
+          f"SELECT lakehouse.attach_table('cow_repeat','{c.db}.cow_repeat','fdwcat')")
+    c.sql("INSERT INTO cow_repeat SELECT i, repeat(i::text,17*1024*1024) "
+          "FROM generate_series(1,3) i")
+    assert c.sql("SELECT count(*) FROM lakehouse.data_files('cow_repeat')") == "2"
+    for key, expected in [(1, "{2,3}"), (3, "{2}")]:
+        c.sql(f"DELETE FROM cow_repeat WHERE score={key}")
+        actual = c.sql("SELECT array_agg(score ORDER BY score) FROM cow_repeat")
+        assert actual == expected, (key, actual)
+    c.report(case="cow-two-deletes")
+
+
+def b16_policy_rollback(c, stock):
+    # A released child belongs to the aborted subtree. Neither its destination
+    # nor its encoding policy may survive to the next INSERT.
+    cases = [("ev_b", 0), ("ev_b", 262144)]
+    if not stock:
+        for mode in ("cow", "staged"):
+            name = f"rollback_{mode}"
+            c.sql(f"CREATE TABLE {name}(score bigint,label text) USING lakehouse "
+                  f"WITH(write_mode='{mode}')")
+            cases.append((name, 0))
+    for name, limit in cases:
+        c.resets()
+        if name == "ev_b":
+            ddl = f"""ALTER FOREIGN TABLE ev_b OPTIONS (SET "table" '{c.db}.events',
+                      ADD parquet_compression 'uncompressed', ADD parquet_row_group_rows '1')"""
+            attach = ""
+        else:
+            # A preloaded DDL guard forbids changing a fixed identity.
+            # Roll back the first attachment along with its policy, then
+            # attach the previously unattached relation to the real target.
+            ddl = (f"ALTER TABLE {name} SET (parquet_compression=uncompressed, "
+                   f"parquet_row_group_rows=1); SELECT lakehouse.attach_table("
+                   f"'{name}', '{c.db}.events', 'fdwcat')")
+            attach = f"SELECT lakehouse.attach_table('{name}', '{c.db}.eventsb', 'fdwcat'); "
+        c.sql(f"SET lakehouse.direct_stage_max_size = {limit}; BEGIN; SAVEPOINT s; "
+              f"{ddl}; SAVEPOINT child; INSERT INTO {name} VALUES (15,'one'); "
+              f"RELEASE child; ROLLBACK TO s; RELEASE s; {attach}INSERT INTO {name} "
+              "VALUES (16,'two'),(17,'three'); COMMIT; RESET lakehouse.direct_stage_max_size")
+        if name == "rollback_staged":
+            assert c.sql(f"SELECT lakehouse.publish_staged('{name}')") == "1"
+        assert not c.snapshot_posts("events"), (name, limit, "aborted destination")
+        assert len(c.snapshot_posts("eventsb")) == 1, (name, limit)
+        [(path, rows)] = data_files(c.origin, c.locations["eventsb"])
+        assert rows == [(16, "two"), (17, "three")], rows
+        footer = pq.read_metadata(io.BytesIO(c.origin["objects"][path]))
+        actual = footer.num_row_groups, footer.row_group(0).column(0).compression
+        assert actual == (1, "ZSTD"), (name, limit, actual)
+    c.report(case="b16-policy-rollback", paths=cases)
+
+
+def exercise(db, directory, stock, latin=False):
+    ns_uuid = {"cow_repeat": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4()}
+    ns_uuid["restored"] = uuid4()
+    ns_uuid["float_bits"] = uuid4()
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
     objects = {"/v1/config?warehouse=smoke":
                b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
@@ -959,7 +1279,7 @@ def exercise(db, directory, stock):
     for name, uid in ns_uuid.items():
         d = directory / name
         d.mkdir()
-        rows = {"events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
+        rows = {"float_bits": 0, "restored": 0, "cow_repeat": 0, "events": BASE_ROWS, "eventsb": 0, "events_dates": 0, "events_nan": 0,
                 "events_wide": 0}[name]
         if rows:
             materialize(d, locations[name], uid, 1, rows)
@@ -967,7 +1287,11 @@ def exercise(db, directory, stock):
                 objects[f"/{locations[name].split('://', 1)[1]}/{path.name}"] = path.read_bytes()
         else:
             # an empty table: metadata with no snapshot, created by the fixture
-            fields = {"events_dates": [
+            fields = {"float_bits": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "f", "type": "double", "required": False},
+                        {"id": 3, "name": "r", "type": "float", "required": False}],
+                      "events_dates": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "d", "type": "date", "required": False}],
                      "events_nan": [
@@ -985,7 +1309,8 @@ def exercise(db, directory, stock):
                 "current-schema-id": 0,
                 "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
                 "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
-                "default-sort-order-id": 0, "current-snapshot-id": None, "refs": {},
+                "default-sort-order-id": 0, "current-snapshot-id": -1 if latin and name == "eventsb" else None,
+                "refs": {},
                 "snapshots": [], "snapshot-log": []}))
         pointer = f"{locations[name]}/metadata.json"
         objects["/" + pointer.split("://", 1)[1]] = (d / "metadata.json").read_bytes()
@@ -1010,6 +1335,8 @@ def exercise(db, directory, stock):
         """)
         assert c.sql("SELECT count(*) FROM ev_old") == str(BASE_ROWS)
         assert c.sql("SELECT count(*) FROM ev_b") == "0"
+        if latin:
+            return encoded_rows(c, stock)
         c.b_head = None
         f1_f2(c)
         f3_batch(c)
@@ -1025,6 +1352,15 @@ def exercise(db, directory, stock):
         b_cases(c, stock)
         b10_switch_failure(c)
         b11_switch_first_push(c)
+        b12_parent_upload(c)
+        b13_commit_cancellation(c, stock)
+        b16_policy_rollback(c, stock)
+        if not stock:
+            cow_repeat(c)
+            cow_restored_sibling(c)
+            nonfinite_staged(c)
+            float_roundtrip(c)
+        ambiguous_write_head(c)
     print("fdw-direct-write: all cases green", flush=True)
 
 
@@ -1032,12 +1368,17 @@ def main():
     if not __debug__:
         raise RuntimeError("the fixture requires Python assertions")
     stock = "--stock" in sys.argv[1:]
+    for encoding in ("UTF8", "LATIN1"):
+        run_database(stock, encoding)
+
+
+def run_database(stock, encoding):
     db = "fdww_" + uuid4().hex[:10]
-    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING '{encoding}' LOCALE 'C'")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
         with TemporaryDirectory() as directory:
-            exercise(db, Path(directory), stock)
+            exercise(db, Path(directory), stock, encoding == "LATIN1")
     finally:
         sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
 

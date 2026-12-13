@@ -14,6 +14,27 @@ capabilities require the tests in doc 18.
 
 ## Superseded
 
+**2026-12-13.** The earlier §2 wording confused the adding snapshot
+with the deleting snapshot and implied mutation of a manifest. The
+replacement must record the new deletion while preserving prior pins.
+
+3. **Interop: deletions carry via MANIFEST REWRITE** — carried manifests
+   touching a deleted path are re-serialized in place with the entry flipped
+   to DELETED (original snapshot_id/sequence/metrics preserved) and
+   survivors to EXISTING. pyiceberg ≤0.12 plans with discard_deleted
+   semantics and does NOT apply cross-manifest deletions, so a DELETED
+   entry emitted in the new snapshot's manifest resurrects the file for
+   independent readers (caught live in the slice-28 acceptance). The
+   Java/Trino rewrite convention is the portable one.
+
+**2026-12-13.** File cuts must preserve subtransaction rollback even with rollover.
+
+     *(amended 2026-12-10: a direct append stages at most
+     `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
+     the rest into the writer, one file per subtransaction run, discarding by
+     subtransaction id on abort — module 05c)*
+
+
 2026-11-21. The original COW replan in sections 2 and 4 could resurrect a row when a new delete file left the data path intact. For the first write profile a source snapshot with Iceberg delete work raises `0A000`. A moved source or rejected overwrite precondition raises `40001`. An ambiguous remote commit raises `40003` and requires reconciliation. The legacy staged worker still needs durable send intent and restart lookup before it can safely recover from that outcome. [Mutation guard](modules/05-iceberg-mutations.md) · [Staged recovery](modules/04a-publisher-recovery.md)
 
 ## 1. Visibility model
@@ -37,10 +58,9 @@ default 64MB, in `pg_tmp`), deleted at commit/abort.
 ```
 PRE-COMMIT (at CommitTransaction):
   1. flush staged batches → Parquet data files / DV blobs in <location>/data
-     *(amended 2026-12-10: a direct append stages at most
-     `lakehouse.direct_stage_max_size` (256 MB) in the transaction and streams
-     the rest into the writer, one file per subtransaction run, discarding by
-     subtransaction id on abort — module 05c)*
+     *(amended 2026-12-13: direct append may switch from buffered staging
+     to streaming per relation. Each streamed file has exactly one owner,
+     and an owner may span many files. See modules 05c and 05d.)*
   2. build Iceberg commit: AppendFiles / OverwriteFiles / (Eq)DeleteFiles
      + requirements [AssertRefSnapshotId(main, base_snapshot)]
   3. commitTable via catalog, retry ≤ lakehouse.commit_retries w/ backoff
@@ -77,14 +97,13 @@ DELETE never rewrites a file). At PRE-COMMIT, before the staged-row push:
 2. **One overwrite snapshot** — rewritten files + staged rows are ADDED;
    every touched original becomes a DELETED entry; summary says
    `operation=overwrite` with deleted-data-files/deleted-records.
-3. **Interop: deletions carry via MANIFEST REWRITE** — carried manifests
-   touching a deleted path are re-serialized in place with the entry flipped
-   to DELETED (original snapshot_id/sequence/metrics preserved) and
-   survivors to EXISTING. pyiceberg ≤0.12 plans with discard_deleted
-   semantics and does NOT apply cross-manifest deletions, so a DELETED
-   entry emitted in the new snapshot's manifest resurrects the file for
-   independent readers (caught live in the slice-28 acceptance). The
-   Java/Trino rewrite convention is the portable one.
+3. **Manifest replacement · amended 2026-12-13.** Write a new manifest
+   for each touched input. Drop prior deletions. Mark each newly removed
+   file DELETED with the deleting snapshot ID, preserving the file's data
+   and file sequences, row count and metrics. Resolve inheritance before
+   marking surviving entries EXISTING. Keep old manifests intact for
+   pinned readers. Separate deletion-only manifests can resurrect files
+   in readers that skip deleted entries. See [05d](modules/05d-parquet-emission.md#manifest-replacement-and-repeated-cow--2026-12-13).
 4. **Lost-update protection** — every retry attempt re-verifies each deleted
    path is still live in the fresh base (via plan_scan's DELETED
    exclusion); a concurrent writer that removed or rewrote the file aborts

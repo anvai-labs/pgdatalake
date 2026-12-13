@@ -4,7 +4,7 @@ Iceberg tables accumulate files and snapshots; without maintenance they degrade.
 Postgres already has the right shape for this: autovacuum. We reuse its
 infrastructure rather than inventing a scheduler.
 
-## 1. Autovacuum integration
+## 1. Autovacuum integration (future)
 
 `pg_lakehouse_table` rows carry `last_maintenance_*` timestamps; the AM participates
 in autovacuum's table selection:
@@ -21,7 +21,159 @@ Per-table overrides via reloptions: `lakehouse.compact_min_files`,
 `lakehouse.compact_target_size`, `autovacuum_enabled = false` honored (maintenance
 off for that table).
 
-## 2. SQL-callable actions (also what autovacuum runs internally)
+## 2. Explicit actions · 2026-12-13
+
+The first repair target is explicit binpack on eligible unpartitioned,
+delete-free v2 tables. This section describes the delivery contract.
+Automatic scheduling, sort, zorder, partition changes, delete application
+and the optimize orchestrator remain proposals. Use the [05d encoder](modules/05d-parquet-emission.md)
+for both fresh and replacement files. Inventory counts live data files,
+using a strict quarter-target threshold. Above 30% is advisory, above 50%
+is a future scheduling signal, and an empty table has no ratio.
+
+### 2.1 Pinned replacement
+
+```sql
+SELECT * FROM lakehouse.rewrite_data_files(
+    'public.sessions', snapshot_id => 123456789, strategy => 'binpack',
+    target_size => '128MB', min_input_files => 3, min_input_bytes => 0,
+    dry_run => true, exact => false);
+```
+
+Require owner, user mapping and full-schema read and write authority.
+Refuse bound and time-travel targets, certified history, unsupported types,
+incomplete field mapping, pending local writes, tombstones, unpublished
+segments or a divergent managed base. Require an explicit pin equal to
+current main for execution. A metadata dry run labels output estimates.
+Exact dry run encodes into a counting sink and makes no remote mutation.
+Report selected input and output file counts, bytes and snapshot IDs.
+
+Preserve manifest order. Read authorized pinned files and produce immutable
+files, retaining unaffected entries once. Commit one Iceberg replace with
+table UUID, main ref, schema and partition spec requirements. A change at
+the final fence raises 40001. Never retry a stale replacement automatically.
+Reconcile ambiguous outcomes by operation ID and exact ancestry before
+retry. Advance the staged base only from the verified parent. Never flip
+segments or synthesize ledger rows for maintenance. A reader's existing
+pin must survive replacement.
+
+Expiry and orphan deletion require the protections in §3 including holds
+for staged and FDW readers. Both actions default to dry run. Enable neither
+as part of rewrite.
+
+### 2.2 Research grounding & cross-engine lessons
+
+*(Added 2026-11-19; the design above validated against the literature and
+against sibling-engine practice.)*
+
+**Cost-model-driven compaction policy.** The LSM compaction literature
+(Dostoevsky, SIGMOD 2017; Spooky, VLDB 2022; Sarkar's compaction-design
+work) establishes that compaction scheduling must come from an explicit
+cost model trading write amplification against read cost, not fixed
+thresholds. Applied here: the `plan` mode's tier choice (minor vs major)
+is derived from a measured amplification model — bytes to rewrite vs
+expected read-pruning gain under the observed predicate mix — rather than
+magic ratios; the `optimize_auto_min_gain` ratio is the first
+approximation and the model refines it.
+
+**Hilbert vs Z-order.** Faloutsos & Jagadish (analysis of the Hilbert
+space-filling curve) and later analytical comparisons prove Hilbert
+preserves multi-dimensional locality better than Z-order bit
+interleaving — a 2D range query touches one Hilbert cluster but two
+Z-order clusters, and the gap widens with dimensionality (Hudi/Delta
+practitioner results agree). Design consequence: `sort_by` accepts both
+`zorder(cols)` (cheap) and `hilbert(cols)` (better locality); the
+planner prefers `hilbert` when the workload's predicate dimensionality
+is ≥ 3, `zorder` below that or when CPU is the binding constraint.
+
+**Reclustering decoupled from transactions, policy decoupled from key
+selection.** Snowflake (SIGMOD 2016) runs reclustering as a background
+service separated from DML — validating our maintenance-worker design —
+and recent work on workload-aware incremental reclustering argues for
+separating the clustering-key SELECTION from the reclustering POLICY.
+That is exactly the `analyze_layout` / `plan` split: key selection is a
+statistics problem, scheduling is a policy problem with its own GUCs.
+
+**Encoding selection is per-column-chunk, and layout choice is a cost
+model.** The empirical columnar-format evaluation (Zeng et al.,
+VLDB 2024) and the BtrBlocks line show greedy per-chunk encoding
+selection beats fixed encodings; Durner et al. (VLDB 2023) give an
+object-store cost model where optimal file size and parallelism derive
+from GET costs and I/O patterns. Design consequence: `optimize`'s
+target-file-size suggestion comes from a GET-cost model (fixture- and
+cloud-profile aware), not a constant; per-column-chunk parquet encoding
+selection is a flagged M5 extension on the writer, not part of optimize.
+
+**Cross-engine lessons adopted from a sibling columnar engine
+(proximaDB)** — validated against its `UnifiedColumnarCompaction` /
+`write_fence` / sidecar machinery:
+- *Post-rewrite continuity assertion*: after any optimize rewrite,
+  assert manifest sequence-number continuity and snapshot-graph
+  integrity (analog of VersionContinuityMode Strict) — part of the exec
+  mode's post-commit validation, matching the doc 10 §4 PyIceberg audit.
+- *Sidecars migrate and validate atomically with their data files*
+  (codebook-sidecar pattern): our DVs (puffin blobs referenced from
+  manifests) and any bloom sidecars must be rewritten/validated in the
+  same commit as the files they annotate; optimize must never leave a
+  sidecar pointing at a rewritten-away file.
+- *Ship-dark gating*: auto mode ships OFF and is byte-identical when
+  off (write-fence discipline); enabling it changes scheduling, never
+  semantics.
+- *Deterministic rewritten-file naming*: data files produced by
+  optimize encode table-UUID + origin so orphan GC can classify
+  residue without catalog access.
+- *Layering*: optimize is a thin orchestrator over `rewrite_data_files`
+  (the one compaction core), exactly as engine wrappers delegate to the
+  unified columnar compactor.
+
+## 3. Safety rules
+
+These are prerequisites. The [retention status](modules/retention.md) records which holds remain unimplemented.
+
+- Orphan removal refuses files newer than `orphan_grace_period` (default 3d,
+  minimum enforced 1h). Require the [publication fence](modules/retention.md#publication-and-orphan-removal)
+  and defer on any active upload or unresolved publication regardless of age. **This is the one operation that can destroy data if wrong**; dry-run
+  report lists paths + last-modified + estimated recoverability.
+- Snapshot expiry never expires the current ref snapshot, tagged snapshots
+  (unless explicitly named and atomically removed with `force`), the enrollment anchor or a certified-chain pin, or a
+  snapshot whose `(table_uuid, pin)` retention key it
+  cannot take exclusively; a reading cut in the same database holds that key
+  shared from acquisition to the end of its transaction
+  ([retention](modules/retention.md)). Only a dedicated maintenance backend can delete.
+  A durable reservation protects writers separately from the reader lock. The protection is cut-only — the staged
+  managed read, the plain managed base read and every FDW read hold no key
+  and remain unprotected until their slices land.
+- Compaction follows §2.1 and 07. A failed fence requires a new plan.
+- Maintenance bgworkers are cancellable, capped at
+  `lakehouse.maintenance_queue_concurrency` concurrent tables per server, and never
+  run on a standby.
+
+## 4. Statistics (ANALYZE)
+
+2026-12-13 · FDW sampling uses stratified positions within the configured
+budget. Above it the sampler selects whole files by systematic byte
+positions and samples their surviving rows through EOF. One large file
+can exceed the budget. Managed sampling uses synthetic blocks. Verify
+coverage and cost after changing layout. Each surviving file is also one
+parallel scan task. Smaller groups can change pruning without increasing
+the number of tasks. See [22](22-managed-vs-fdw-shapes.md).
+
+## 5. Table health surface
+
+See [owner inventory](modules/08-file-inventory.md) for the grants, caller
+mapping and snapshot rules. Count physical files independently of overlays.
+
+```sql
+SELECT * FROM lakehouse.data_files('public.sessions');
+SELECT target_bytes, file_count, small_files, small_file_ratio
+  FROM lakehouse.table_health('public.sessions');
+```
+
+## Superseded
+
+2026-12-13 · The prior broad scope and automatic retry would invalidate an explicit pin. Different encoders cannot promise byte-identical cross-engine output. Preserve row multiplicities, snapshot lineage and delete semantics.
+
+### Prior §2. SQL-callable actions (also what autovacuum runs internally)
 
 ```sql
 -- Compaction: bin-pack data files in partitions; apply DVs/eq-deletes in place
@@ -47,7 +199,7 @@ All three are the same Iceberg Actions semantics as Spark's
 `rewriteDataFiles` / `expireSnapshots` / `removeOrphanFiles` — the acceptance test
 is byte-identical outcomes when run against the same table state.
 
-### 2.1 Layout optimization: automatic partition discovery + clustered writes
+### Prior §2.1 Layout optimization: automatic partition discovery + clustered writes
 
 *(Added 2026-11-19, motivated by the M1 gate: an unpartitioned dsdgen
 `store_sales` could not bounds-prune at all — every file spanned the whole
@@ -138,95 +290,15 @@ Design rules:
   `lakehouse.optimize_auto_min_gain` (default 10× files examined →
   tasks), during low-traffic windows only.
 
-### 2.2 Research grounding & cross-engine lessons
-
-*(Added 2026-11-19; the design above validated against the literature and
-against sibling-engine practice.)*
-
-**Cost-model-driven compaction policy.** The LSM compaction literature
-(Dostoevsky, SIGMOD 2017; Spooky, VLDB 2022; Sarkar's compaction-design
-work) establishes that compaction scheduling must come from an explicit
-cost model trading write amplification against read cost, not fixed
-thresholds. Applied here: the `plan` mode's tier choice (minor vs major)
-is derived from a measured amplification model — bytes to rewrite vs
-expected read-pruning gain under the observed predicate mix — rather than
-magic ratios; the `optimize_auto_min_gain` ratio is the first
-approximation and the model refines it.
-
-**Hilbert vs Z-order.** Faloutsos & Jagadish (analysis of the Hilbert
-space-filling curve) and later analytical comparisons prove Hilbert
-preserves multi-dimensional locality better than Z-order bit
-interleaving — a 2D range query touches one Hilbert cluster but two
-Z-order clusters, and the gap widens with dimensionality (Hudi/Delta
-practitioner results agree). Design consequence: `sort_by` accepts both
-`zorder(cols)` (cheap) and `hilbert(cols)` (better locality); the
-planner prefers `hilbert` when the workload's predicate dimensionality
-is ≥ 3, `zorder` below that or when CPU is the binding constraint.
-
-**Reclustering decoupled from transactions, policy decoupled from key
-selection.** Snowflake (SIGMOD 2016) runs reclustering as a background
-service separated from DML — validating our maintenance-worker design —
-and recent work on workload-aware incremental reclustering argues for
-separating the clustering-key SELECTION from the reclustering POLICY.
-That is exactly the `analyze_layout` / `plan` split: key selection is a
-statistics problem, scheduling is a policy problem with its own GUCs.
-
-**Encoding selection is per-column-chunk, and layout choice is a cost
-model.** The empirical columnar-format evaluation (Zeng et al.,
-VLDB 2024) and the BtrBlocks line show greedy per-chunk encoding
-selection beats fixed encodings; Durner et al. (VLDB 2023) give an
-object-store cost model where optimal file size and parallelism derive
-from GET costs and I/O patterns. Design consequence: `optimize`'s
-target-file-size suggestion comes from a GET-cost model (fixture- and
-cloud-profile aware), not a constant; per-column-chunk parquet encoding
-selection is a flagged M5 extension on the writer, not part of optimize.
-
-**Cross-engine lessons adopted from a sibling columnar engine
-(proximaDB)** — validated against its `UnifiedColumnarCompaction` /
-`write_fence` / sidecar machinery:
-- *Post-rewrite continuity assertion*: after any optimize rewrite,
-  assert manifest sequence-number continuity and snapshot-graph
-  integrity (analog of VersionContinuityMode Strict) — part of the exec
-  mode's post-commit validation, matching the doc 10 §4 PyIceberg audit.
-- *Sidecars migrate and validate atomically with their data files*
-  (codebook-sidecar pattern): our DVs (puffin blobs referenced from
-  manifests) and any bloom sidecars must be rewritten/validated in the
-  same commit as the files they annotate; optimize must never leave a
-  sidecar pointing at a rewritten-away file.
-- *Ship-dark gating*: auto mode ships OFF and is byte-identical when
-  off (write-fence discipline); enabling it changes scheduling, never
-  semantics.
-- *Deterministic rewritten-file naming*: data files produced by
-  optimize encode table-UUID + origin so orphan GC can classify
-  residue without catalog access.
-- *Layering*: optimize is a thin orchestrator over `rewrite_data_files`
-  (the one compaction core), exactly as engine wrappers delegate to the
-  unified columnar compactor.
-
-## 3. Safety rules
-
-- Orphan removal refuses files newer than `orphan_grace_period` (default 3d,
-  minimum enforced 1h). Require the [publication fence](modules/retention.md#publication-and-orphan-removal)
-  and defer on any active upload or unresolved publication regardless of age. **This is the one operation that can destroy data if wrong**; dry-run
-  report lists paths + last-modified + estimated recoverability.
-- Snapshot expiry never expires the current ref snapshot, tagged snapshots
-  (unless explicitly named and atomically removed with `force`), the enrollment anchor or a certified-chain pin, or a
-  snapshot whose `(table_uuid, pin)` retention key it
-  cannot take exclusively; a reading cut in the same database holds that key
-  shared from acquisition to the end of its transaction
-  ([retention](modules/retention.md)). Only a dedicated maintenance backend can delete.
-  A durable reservation protects writers separately from the reader lock. The protection is cut-only — the staged
-  managed read, the plain managed base read and every FDW read hold no key
-  and remain unprotected until their slices land.
 - Compaction reads at the current snapshot, writes new files, commits
   atomically — the same optimistic protocol as DML (doc 07). A compaction that
   loses the commit race retries (up to 3) then reports; it never blocks user
   DML longer than that.
-- Maintenance bgworkers are cancellable, capped at
-  `lakehouse.maintenance_queue_concurrency` concurrent tables per server, and never
-  run on a standby.
 
-## 4. Statistics (ANALYZE)
+2026-12-13 · Earlier statistics and health plans assumed metadata-only
+statistics were sufficient and proposed fields missing from the inventory.
+
+### Prior §4. Statistics (ANALYZE)
 
 Two-phase, cheap first:
 1. **Metadata phase** (always, no data read): from Parquet footers + manifest
@@ -238,7 +310,7 @@ Two-phase, cheap first:
 `autovacuum_analyze_scale_factor` applies as usual. Because Parquet stats are
 always present, `ANALYZE` on Iceberg tables is nearly free vs heap.
 
-## 5. Table health surface
+### Prior §5. Table health surface
 
 ```sql
 SELECT * FROM lakehouse.table_health('public.sessions');

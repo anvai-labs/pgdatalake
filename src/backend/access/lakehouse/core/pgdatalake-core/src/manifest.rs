@@ -314,7 +314,7 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 /// unknown extra fields are ignored. Legacy callers without a manifest list
 /// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
-    parse_manifest_impl(bytes, None, None).map(|(entries, _)| entries)
+    parse_manifest_impl(bytes, None, None, None).map(|(entries, _)| entries)
 }
 
 struct ManifestScope<'a> {
@@ -326,6 +326,7 @@ fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
     scope: Option<ManifestScope<'_>>,
+    list_snapshot: Option<i64>,
 ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -348,6 +349,7 @@ fn parse_manifest_impl(
         // V1 manifests require explicit snapshot IDs.
         Some(_) if version == AvroManifestVersion::V1 => None,
         Some(scope) => Some(scope.list_entry.added_snapshot_id),
+        None if list_snapshot.is_some() && version != AvroManifestVersion::V1 => list_snapshot,
         None => metadata
             .get("added-snapshot-id")
             .and_then(|b| container_meta_i64(b)),
@@ -1199,6 +1201,15 @@ mod tests {
         };
         assert_eq!(
             ManifestReadProfile::new(FormatVersion::V3, true)
+                .entries(&avro_bytes, &list_entry, &partition_spec)
+                .unwrap()
+                .0[0]
+                .snapshot_id,
+            11
+        );
+
+        assert_eq!(
+            ManifestReadProfile::new(FormatVersion::V2, false)
                 .entries(&avro_bytes, &list_entry, &partition_spec)
                 .unwrap()
                 .0[0]

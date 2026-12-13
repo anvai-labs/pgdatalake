@@ -14,8 +14,10 @@ name = "pgdatalake_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The staged row codec must round-trip every finite float bit pattern.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
@@ -28,7 +30,7 @@ parquet = { version = "60", default-features = false, features = ["arrow", "snap
 arrow = { version = "60", default-features = false }
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-reqwest-s3 = { package = "reqwest", version = "0.13", default-features = false }
+reqwest-s3 = { package = "reqwest", version = "0.13", default-features = false, features = ["stream"] }
 ring = "0.17"
 roaring = { version = "0.12.0", features = ["serde"] }
 
@@ -37,7 +39,6 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tiny_http = "0.12"
-tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 arrow = { version = "60", default-features = false, features = ["ffi"] }

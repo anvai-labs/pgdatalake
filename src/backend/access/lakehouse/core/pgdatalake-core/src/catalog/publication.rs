@@ -468,7 +468,7 @@ pub fn main_head(md: &crate::catalog::metadata::TableMetadata) -> i64 {
         .get("main")
         .filter(|r| r.kind == "branch")
         .map(|r| r.snapshot_id)
-        .or(md.current_snapshot_id)
+        .or_else(|| md.scan_head())
         .unwrap_or(0)
 }
 

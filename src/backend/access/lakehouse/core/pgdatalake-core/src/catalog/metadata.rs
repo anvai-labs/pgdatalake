@@ -408,6 +408,33 @@ impl TableMetadata {
         self.schemas.iter().find(|s| s.schema_id == id)
     }
 
+    /// Older writers can encode an empty head as -1. Do not hide a
+    /// missing head on a table that still has history, or change pin lookup.
+    pub(crate) fn scan_head(&self) -> Option<i64> {
+        self.current_snapshot_id
+            .filter(|&id| id != -1 || !self.snapshots.is_empty())
+    }
+
+    /// Writers and ancestry lookups must agree on the identity of every
+    /// snapshot, including a prior source during lost-reply recovery.
+    pub(crate) fn write_head(&self) -> Result<Option<i64>, &'static str> {
+        let mut seen = std::collections::HashSet::with_capacity(self.snapshots.len());
+        if self.snapshots.iter().any(|s| !seen.insert(s.snapshot_id)) {
+            return Err("duplicate snapshot ID in write history");
+        }
+        let head = self.scan_head();
+        if head.map_or(!self.snapshots.is_empty(), |id| {
+            id <= 0 || !seen.contains(&id)
+        }) || self
+            .refs
+            .get("main")
+            .is_some_and(|r| r.kind != "branch" || Some(r.snapshot_id) != head)
+        {
+            return Err("unresolved Iceberg write head");
+        }
+        Ok(head)
+    }
+
     /// The current snapshot, if the table has one (empty tables have none).
     #[must_use]
     pub fn current_snapshot(&self) -> Option<&Snapshot> {

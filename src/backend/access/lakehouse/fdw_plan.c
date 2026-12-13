@@ -1102,6 +1102,9 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 					bool		coll_ok;
 					StringInfoData buf;
 
+					/* Remote comparisons use UTF-8 bytes and ordering. */
+					if (GetDatabaseEncoding() != PG_UTF8)
+						return NULL;
 					ordering = strcmp(json_op, "eq") != 0;
 					if (ordering)
 						coll_ok = collation_is_byte_ordered(var->varcollid);

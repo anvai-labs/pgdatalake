@@ -198,7 +198,7 @@ pub fn build_manifest_bytes(
         .ok_or_else(|| StorageError::Config("manifest write schema: no lower_bounds".into()))?;
 
     let mut writer = Writer::new(&schema, Vec::new());
-    for (i, f) in files.iter().enumerate() {
+    for f in files {
         let data_file = V::Record(vec![
             ("content".into(), V::Int(DataContent::Data as i32)),
             ("file_path".into(), V::String(f.file_path.clone())),
@@ -249,7 +249,7 @@ pub fn build_manifest_bytes(
             ),
             (
                 "file_sequence_number".into(),
-                V::Union(1, Box::new(V::Long(i as i64))),
+                V::Union(1, Box::new(V::Long(sequence))),
             ),
             ("data_file".into(), data_file),
         ]);
@@ -437,25 +437,54 @@ pub fn rewrite_manifest_with_deletes(
     bytes: &[u8],
     deleted_paths: &[String],
 ) -> Result<(Vec<u8>, usize, usize), StorageError> {
-    let entries = crate::manifest::parse_manifest(bytes)?;
-    let mut live = 0usize;
-    let mut deleted = 0usize;
-    let mut out = entries;
-    for e in &mut out {
-        if e.data_file.content != crate::manifest::DataContent::Data {
-            live += 1;
+    let mut entries = crate::manifest::parse_manifest(bytes)?;
+    let deleted = mark_manifest_deletions(&mut entries, deleted_paths, None);
+    let bytes = build_manifest_bytes_entries(&entries)?;
+    Ok((bytes, entries.len() - deleted, deleted))
+}
+
+/// Resolve inheritance before changing status and manifest sequence.
+/// V1 lists omit the sequence. V1 manifests in a V2 list use zero.
+/// Both carry zero for missing data and file sequences, even on EXISTING.
+fn materialize_sequences(e: &mut crate::manifest::ManifestEntry, sequence: Option<i64>) {
+    let sequence = sequence.unwrap_or(0);
+    if e.status == crate::manifest::ManifestEntryStatus::Added {
+        e.sequence_number.get_or_insert(sequence);
+        // The adding manifest establishes file order. A legacy file
+        // ordinal could otherwise hide a restored sibling on the next scan.
+        e.file_sequence_number = Some(sequence);
+    } else if sequence == 0 {
+        e.sequence_number.get_or_insert(0);
+        e.file_sequence_number.get_or_insert(0);
+    }
+}
+
+/// Old tombstones belong to their original snapshot. Only live entries can
+/// become EXISTING or be newly deleted. The standalone transformer lacks
+/// commit context, so only the snapshot writer stamps the deletion ID.
+fn mark_manifest_deletions(
+    entries: &mut Vec<crate::manifest::ManifestEntry>,
+    deleted_paths: &[String],
+    deletion_snapshot: Option<i64>,
+) -> usize {
+    use crate::manifest::{DataContent, ManifestEntryStatus as Status};
+    entries.retain(|e| e.status != Status::Deleted);
+    let mut deleted = 0;
+    for e in entries {
+        if e.data_file.content != DataContent::Data {
             continue;
         }
         if deleted_paths.contains(&e.data_file.file_path) {
-            e.status = crate::manifest::ManifestEntryStatus::Deleted;
+            e.status = Status::Deleted;
+            if let Some(id) = deletion_snapshot {
+                e.snapshot_id = id;
+            }
             deleted += 1;
         } else {
-            e.status = crate::manifest::ManifestEntryStatus::Existing;
-            live += 1;
+            e.status = Status::Existing;
         }
     }
-    let bytes = build_manifest_bytes_entries(&out)?;
-    Ok((bytes, live, deleted))
+    deleted
 }
 
 /// Serialize a manifest-list (v2 shape). Content/count fields take the
@@ -590,6 +619,9 @@ fn write_snapshot_impl(
     params: SnapshotParams,
     manifest_list_max_bytes: Option<u64>,
 ) -> Result<WrittenSnapshot, StorageError> {
+    use crate::catalog::metadata::{FormatVersion, PartitionSpec};
+    use crate::manifest::{ManifestEntryStatus as Status, ManifestReadProfile};
+
     let SnapshotParams {
         snapshot_id,
         timestamp_ms,
@@ -636,7 +668,7 @@ fn write_snapshot_impl(
     // NEW manifest would resurrect the overwritten file for independent
     // readers (caught live in the slice-28 acceptance run).
     let mut carried = carried_manifests;
-    let mut deleted_entries_total = 0usize;
+    let mut rewritten_manifests = 0usize;
     if !deleted_files.is_empty() {
         let loc_prefix = format!("{loc}/");
         let del_paths: Vec<String> = deleted_files.iter().map(|d| d.file_path.clone()).collect();
@@ -649,23 +681,37 @@ fn write_snapshot_impl(
                 ))
             })?;
             let bytes = io.get_bytes(&keyed(rel.to_string()))?;
-            let entries = crate::manifest::parse_manifest(&bytes)?;
-            let touched = entries.iter().any(|e| {
-                e.data_file.content == crate::manifest::DataContent::Data
-                    && del_paths.contains(&e.data_file.file_path)
-            });
-            if !touched {
+            let (mut entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
+                &bytes,
+                &mle,
+                &PartitionSpec {
+                    spec_id: mle.partition_spec_id,
+                    fields: Vec::new(),
+                },
+            )?;
+            for e in &mut entries {
+                materialize_sequences(e, mle.sequence_number);
+            }
+            let deleted_count =
+                mark_manifest_deletions(&mut entries, &del_paths, Some(snapshot_id));
+            if deleted_count == 0 {
                 rewritten.push(mle);
                 continue;
             }
-            let (new_bytes, live_count, deleted_count) =
-                rewrite_manifest_with_deletes(&bytes, &del_paths)?;
-            deleted_entries_total += deleted_count;
-            let live_rows: i64 = crate::manifest::parse_manifest(&new_bytes)?
-                .iter()
-                .filter(|e| e.status != crate::manifest::ManifestEntryStatus::Deleted)
-                .map(|e| e.data_file.record_count)
-                .sum();
+            let new_bytes = build_manifest_bytes_entries(&entries)?;
+            rewritten_manifests += 1;
+            let live_count = entries.len() - deleted_count;
+            let mut live_rows = 0;
+            let mut deleted_rows = 0;
+            let mut min_sequence = sequence;
+            for e in &entries {
+                if e.status == Status::Deleted {
+                    deleted_rows += e.data_file.record_count;
+                } else {
+                    live_rows += e.data_file.record_count;
+                    min_sequence = min_sequence.min(e.sequence_number.unwrap_or(0));
+                }
+            }
             let new_rel = format!("metadata/{}-rn0.avro", Uuid::new_v4());
             io.put_bytes_new(&keyed(new_rel.clone()), new_bytes.clone())?;
             rewritten.push(crate::manifest::ManifestListEntry {
@@ -673,15 +719,15 @@ fn write_snapshot_impl(
                 manifest_length: new_bytes.len() as i64,
                 partition_spec_id: mle.partition_spec_id,
                 content: Some(0),
-                added_snapshot_id: mle.added_snapshot_id,
+                added_snapshot_id: snapshot_id,
                 added_files_count: Some(0),
                 existing_files_count: Some(live_count as i64),
                 deleted_files_count: Some(deleted_count as i64),
                 added_rows_count: Some(0),
                 existing_rows_count: Some(live_rows),
-                deleted_rows_count: Some(deleted_files.iter().map(|f| f.record_count).sum()),
-                sequence_number: mle.sequence_number,
-                min_sequence_number: mle.min_sequence_number,
+                deleted_rows_count: Some(deleted_rows),
+                sequence_number: Some(sequence),
+                min_sequence_number: Some(min_sequence),
             });
         }
         carried = rewritten;
@@ -772,7 +818,7 @@ fn write_snapshot_impl(
         summary.insert("deleted-records".to_string(), deleted_rows.to_string());
         summary.insert(
             "rewritten-manifests".to_string(),
-            deleted_entries_total.to_string(),
+            rewritten_manifests.to_string(),
         );
     }
     let snapshot = Snapshot {
@@ -964,7 +1010,7 @@ mod tests {
         assert_eq!(e.status, crate::manifest::ManifestEntryStatus::Added);
         assert_eq!(e.snapshot_id, 42);
         assert_eq!(e.sequence_number, Some(5));
-        assert_eq!(e.file_sequence_number, Some(0));
+        assert_eq!(e.file_sequence_number, Some(5));
         assert_eq!(e.data_file.content, DataContent::Data);
         assert_eq!(e.data_file.file_path, files[0].file_path);
         assert_eq!(e.data_file.record_count, 7);
@@ -1275,6 +1321,42 @@ mod carry_tests {
             crate::manifest::ManifestEntryStatus::Existing,
             "survivor flips to EXISTING"
         );
+        // A second rewrite must never promote the first deletion to a live file.
+        let (second, live, deleted) =
+            rewrite_manifest_with_deletes(&rewritten, &["file://w/t/data/y.parquet".into()])
+                .unwrap();
+        assert_eq!((live, deleted), (0, 1));
+        let entries = crate::manifest::parse_manifest(&second).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data_file.file_path, "file://w/t/data/y.parquet");
+        assert_eq!(
+            entries[0].status,
+            crate::manifest::ManifestEntryStatus::Deleted
+        );
+    }
+
+    #[test]
+    fn upgraded_v1_entries_keep_zero_when_rewritten_into_v2() {
+        use crate::manifest::ManifestEntryStatus::{Added, Existing};
+        let file = NewDataFile {
+            file_path: "file://w/t/data/v1.parquet".into(),
+            record_count: 1,
+            file_size_in_bytes: 1024,
+            ..Default::default()
+        };
+        let bytes = build_manifest_bytes(&[file], &[], 42, 1).unwrap();
+        let mut entries = crate::manifest::parse_manifest(&bytes).unwrap();
+        let entry = &mut entries[0];
+        for seq in [None, Some(0)] {
+            for status in [Added, Existing] {
+                entry.status = status;
+                entry.sequence_number = None;
+                entry.file_sequence_number = None;
+                materialize_sequences(entry, seq);
+                assert_eq!(entry.sequence_number, Some(0));
+                assert_eq!(entry.file_sequence_number, Some(0));
+            }
+        }
     }
 
     /// COW overwrite (M2 slice 28): snapshot B DELETES A's data file and

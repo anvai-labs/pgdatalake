@@ -32,10 +32,8 @@ transaction. A ten-million-row `COPY` of ten-column rows at a hundred bytes
 each holds about two gigabytes until `COMMIT`. The managed cow path has
 the same shape, for the same reason and with the same cost.
 
-The writer could bound it. Its buffer rolls files at
-`lakehouse.target_file_size` — in streamed mode by measured bytes (§3.2) —
-and uploaded files are orphans until the commit references them (05b §2).
-What the writer cannot do today is take a row back.
+After the admission switch, size files by encoded output ([05d](05d-parquet-emission.md)).
+Discard a failed owner's provisional descriptors before building the commit.
 
 ## 2. Why "push eagerly" is not enough
 
@@ -64,11 +62,16 @@ names.
   transaction. Because released savepoints make the staged id sequence
   non-monotonic (top level 1, a savepoint 2, released, top level 1 again),
   the flush-at-id-change rule fragments at the switch itself: the rows
-  staged before it become one file per id run, in the snapshot's file set.
+  staged before it keep separate owner runs. Each nonempty run can
+  produce several files.
 
-Ordinary transactions — the threshold is a quarter of a gigabyte — never
-leave the staged mode, so F2's contract and its one file per snapshot stay
-byte for byte.
+**2026-12-13 amendment.** The staging threshold governs tuple memory.
+[05d](05d-parquet-emission.md) controls physical file boundaries on
+both paths. F2 and B6 fit in one file because those particular inputs
+stay below the encoded rollover and column-chunk limits. For example,
+with two columns and one row per group, 16,385 rows need two files
+even when their bytes fit well below the target. The 32,768-chunk cap
+closes the first file after 16,384 groups.
 
 ### 3.2 The writer never mixes subtransactions in a file
 
@@ -76,24 +79,11 @@ byte for byte.
 the subtransaction id that staged it. The session records the id of the
 rows in its buffer; when a row's id differs, the buffer is flushed first (a
 file tagged with the buffer's id) and the buffer continues under the new
-id. In streamed mode the rollover is by MEASURED bytes, not the estimate
-the plain push uses: the session sums the buffered rows' JSON lengths and,
-before accepting a row that would carry the sum past
-`lakehouse.target_file_size`, flushes the buffer first (an empty buffer
-always takes the row). The estimate
-(`num_rows * last_avg_row_bytes`, seeded at 64 bytes per row and corrected
-only after the first flush — 05b §7 item 10) would let a fresh streamed
-session buffer `target / 64` rows whatever their width: two million 1 KB
-rows, two gigabytes, in the first file. The staged mode keeps the plain
-push and its estimate, so F3's rollover pin is unchanged. A streamed
-file's JSON bytes are therefore at most the target, except for a single row
-larger than the target, which has a file of its own. Its Parquet encoding
-is of the same order, not smaller: the writer does not compress by default,
-and a long incompressible text cell costs a four-byte length prefix in
-Parquet against three bytes of JSON punctuation, so a file of such cells
-exceeds the target by a few bytes per cell — the bound holds to within a
-small constant. Every flushed entry carries its subtransaction id beside
-its path.
+id. **2026-12-13.** [05d](05d-parquet-emission.md) governs file cuts on both
+paths. An owner can have several files. B9 checks equal geometry on identical
+rows through both paths with no intervening savepoint. The staging threshold
+only controls admission. This supersedes the old B9 sizing assertions and
+stock exception in §§3.6, 4 and 7.
 
 ### 3.3 Discard on subtransaction abort
 
@@ -143,17 +133,9 @@ and §7. External tables have no read-your-writes, streamed or not.
   threshold produces many, possibly tiny, files — the fragmentation caveat
   of [spec 18 §3b](../18-anvai-lake-dml.md#3b-operations-fragmentation-and-maintenance-explicit-caveat),
   scoped to transactions that large. The threshold keeps every smaller
-  transaction on the one-file path.
-- Memory in streamed mode is bounded by `lakehouse.target_file_size`
-  (128 MB by default), as a worst-case multiple rather than exactly: the
-  buffer holds rows whose JSON bytes sum to the target, the Arrow builders
-  those rows are decoded into are of the same order, and a flush encodes
-  the whole file into memory before the upload, so the peak at a flush is
-  about two to three times the target — independent of the row count,
-  which is the property the band lacks today. The entry's context holds
-  bookkeeping only.
-- A discard orphans the uploaded objects; the orphan rule of spec 07 §2
-  collects them.
+  transaction on the buffered path.
+- Measure staged rows, encoder and upload separately. A discard leaves
+  uploaded objects unreferenced. Cleanup requires the [retention](retention.md) gate.
 
 ## 4. Qualification tests (all required before this lands)
 
@@ -165,9 +147,9 @@ and §7. External tables have no read-your-writes, streamed or not.
 | B4 | a released savepoint | `SAVEPOINT a; COPY; RELEASE a; SAVEPOINT b; COPY; ROLLBACK TO b` keeps a's rows and drops b's; a rollback to a savepoint taken before a drops a's rows too |
 | B5 | every streamed row rolled back | the pending count is zero: no snapshot, no commit request |
 | B6 | below the threshold | today's F2 byte for byte — one file across a savepoint boundary — and the staged path was taken |
-| B7 | the per-subtransaction file | in streamed mode, with each run below the file target, the committed snapshot's data-file count equals the number of subtransaction runs that staged surviving rows |
-| B8 | mutation checks | discard disabled → B3, B4, B5 fail; the per-id flush disabled → B3 fails (surviving rows lost with the buffer, or doomed rows committed); the staged-mode `PRE_COMMIT` push switched to the id-carrying push → B6 fails (two files); the measured rollover replaced by the estimate → B9 fails |
-| B9 | streamed rollover is by measured bytes | 300000 one-kilobyte rows with `lakehouse.target_file_size = 32768` and the staging threshold at its minimum → every committed file's JSON bytes are at most the target (about ten files), not one file of `target / 64` rows — the estimate's lag (05b §7 item 10) does not govern streamed mode |
+| B7 | Owner boundaries | With each surviving run inside both the encoded target and the column-chunk cap, this fixture yields one file per run. Larger runs may produce multiple files. |
+| B8 | mutation checks | Removing discard or per-id cuts breaks B3–B5. Tagging finalized rows breaks B6. Restoring JSON sizing breaks B9. |
+| B9 | identical encoded rollover | 100000 compressible one-kilobyte rows at 32 MiB produce one file of identical length on both sides of the admission switch. |
 
 The fixture is [fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)'s
 commit-capturing origin with pyarrow as the independent row oracle; B3 and
@@ -198,10 +180,8 @@ names the GUC.
    identity and the bookkeeping — B1 observes 512 kB of it after a
    200000-row `COPY` (the row strings rendered at the switch are palloc'd
    there and freed; an allocset keeps its blocks).
-2. **The GUC is `lakehouse.direct_stage_max_size`, 0 to 1 GB in kB.** It is
-   registered with the band's other shared settings, so the stock package
-   has it; the stock package has no `lakehouse.target_file_size`, so B9's
-   case is skipped there.
+2. The admission limit ranges from 0 to 1 GiB. Both packages also
+   register file, group and codec settings. Run B9 on both.
 3. **A discard failure is reported, not raised.** The subtransaction-abort
    callback may not raise an ERROR; the only failure the discard knows (a
    buffer that cannot be re-created) is logged as a WARNING and left to
@@ -228,3 +208,90 @@ names the GUC.
    outer rows a first-push failure left unpushed. B10 pins the first
    failure's two shapes, B11 the second's (an outer NaN row rendered for
    the first time by the switch an inner statement triggers).
+
+## Superseded
+
+### 2026-12-13 · File-count assumptions
+
+The former wording omitted independent rollover and column-chunk cuts.
+The historical continuation of §3.1 and B7 read as follows.
+
+  staged before it become one file per id run, in the snapshot's file set.
+
+Ordinary transactions — the threshold is a quarter of a gigabyte — never
+leave the staged mode, so F2's contract and its one file per snapshot stay
+byte for byte.
+
+| B7 | the per-subtransaction file | in streamed mode, with each run below the file target, the committed snapshot's data-file count equals the number of subtransaction runs that staged surviving rows |
+
+**2026-12-13.** JSON length diverges from physical bytes with dictionaries and compression.
+
+id. In streamed mode the rollover is by MEASURED bytes, not the estimate
+the plain push uses: the session sums the buffered rows' JSON lengths and,
+before accepting a row that would carry the sum past
+`lakehouse.target_file_size`, flushes the buffer first (an empty buffer
+always takes the row). The estimate
+(`num_rows * last_avg_row_bytes`, seeded at 64 bytes per row and corrected
+only after the first flush — 05b §7 item 10) would let a fresh streamed
+session buffer `target / 64` rows whatever their width: two million 1 KB
+rows, two gigabytes, in the first file. The staged mode keeps the plain
+push and its estimate, so F3's rollover pin is unchanged. A streamed
+file's JSON bytes are therefore at most the target, except for a single row
+larger than the target, which has a file of its own. Its Parquet encoding
+is of the same order, not smaller: the writer does not compress by default,
+and a long incompressible text cell costs a four-byte length prefix in
+Parquet against three bytes of JSON punctuation, so a file of such cells
+exceeds the target by a few bytes per cell — the bound holds to within a
+small constant. Every flushed entry carries its subtransaction id beside
+its path.
+
+**2026-12-13.** The original cost and acceptance assumptions below
+used a file target as a memory budget. Group and upload limits now
+control the writer independently on both packages.
+
+The writer could bound it. Its buffer rolls files at
+`lakehouse.target_file_size` — in streamed mode by measured bytes (§3.2) —
+and uploaded files are orphans until the commit references them (05b §2).
+What the writer cannot do today is take a row back.
+
+  transaction on the one-file path.
+- Memory in streamed mode is bounded by `lakehouse.target_file_size`
+  (128 MB by default), as a worst-case multiple rather than exactly: the
+  buffer holds rows whose JSON bytes sum to the target, the Arrow builders
+  those rows are decoded into are of the same order, and a flush encodes
+  the whole file into memory before the upload, so the peak at a flush is
+  about two to three times the target — independent of the row count,
+  which is the property the band lacks today. The entry's context holds
+  bookkeeping only.
+- A discard orphans the uploaded objects; the orphan rule of spec 07 §2
+  collects them.
+
+| B8 | mutation checks | discard disabled → B3, B4, B5 fail; the per-id flush disabled → B3 fails (surviving rows lost with the buffer, or doomed rows committed); the staged-mode `PRE_COMMIT` push switched to the id-carrying push → B6 fails (two files); the measured rollover replaced by the estimate → B9 fails |
+| B9 | streamed rollover is by measured bytes | 300000 one-kilobyte rows with `lakehouse.target_file_size = 32768` and the staging threshold at its minimum → every committed file's JSON bytes are at most the target (about ten files), not one file of `target / 64` rows — the estimate's lag (05b §7 item 10) does not govern streamed mode |
+
+2. **The GUC is `lakehouse.direct_stage_max_size`, 0 to 1 GB in kB.** It is
+   registered with the band's other shared settings, so the stock package
+   has it; the stock package has no `lakehouse.target_file_size`, so B9's
+   case is skipped there.
+
+## 2026-12-13 · Failure across a savepoint
+
+[05d failure boundaries](05d-parquet-emission.md#failure-boundaries--2026-12-13)
+govern owner changes during streaming. A failed parent flush remains
+pending through child rollback. See B12 in the direct-write fixture.
+
+A successful rollback that removes all buffered or streamed rows releases
+the native writer. The next row resolves the surviving relation options.
+B16 checks an aborted codec and group-size change in both modes. Retain
+the session if a parent still owns rows or discard failed.
+
+### Savepoint ownership · 2026-12-13
+
+The subtransaction that first enrolls a relation owns its cached write
+entry. On abort discard entries created anywhere in that subtree, including
+released children. The next statement resolves the destination, mapping,
+descriptor, mode and policy together. Keep parent entries and apply normal
+row and file rollback to them. Managed staged and COW entries follow the
+same ownership rule. B16 changes the destination and writer options before
+an inner savepoint, releases the inner savepoint, then rolls back the outer
+one. Only the restored destination may receive a commit.

@@ -8,6 +8,8 @@
 //! forms (dates, times, decimals, uuids) are the same ones the reader
 //! produces — round-trip stability by construction.
 
+pub(crate) mod emission;
+
 use crate::catalog::metadata::IcebergType;
 use crate::parquet::CellValue;
 use crate::storage::{StorageError, StorageIo};
@@ -89,10 +91,10 @@ fn column_bounds(
                         hi = Some(v);
                     }
                     Some(l) => {
-                        if v < l {
+                        if v.total_cmp(&l).is_lt() {
                             lo = Some(v);
                         }
-                        if v > hi.unwrap() {
+                        if v.total_cmp(&hi.unwrap()).is_gt() {
                             hi = Some(v);
                         }
                     }
@@ -595,12 +597,9 @@ impl BatchWriter {
         Ok(())
     }
 
-    /// Drain accumulated rows into one parquet byte buffer.
-    /// `flush_bytes` + per-column manifest stats (M3-R2): value/null
-    /// counts and spec-serialized bounds from the finished arrays;
-    /// `column_sizes` from the parquet footer (compressed bytes per
-    /// column chunk, summed over row groups).
-    pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
+    fn take_batch(
+        &mut self,
+    ) -> Result<(arrow::record_batch::RecordBatch, ColumnStats), StorageError> {
         let mut fields = Vec::with_capacity(self.columns.len());
         for c in &self.columns {
             let mut f = Field::new(&c.name, arrow_type(&c.ty)?, true);
@@ -648,6 +647,17 @@ impl BatchWriter {
             }
         }
 
+        Ok((batch, stats))
+    }
+
+    /// Drain accumulated rows into one parquet byte buffer.
+    /// `flush_bytes` + per-column manifest stats (M3-R2): value/null
+    /// counts and spec-serialized bounds from the finished arrays;
+    /// `column_sizes` from the parquet footer (compressed bytes per
+    /// column chunk, summed over row groups).
+    pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
+        let (batch, mut stats) = self.take_batch()?;
+        let schema = batch.schema();
         let mut out = Vec::with_capacity(64 * 1024);
         {
             use parquet::arrow::ArrowWriter;
@@ -855,6 +865,32 @@ pub fn parse_row_json(
 mod tests {
     use super::*;
     use crate::storage::parse_location;
+
+    #[test]
+    fn float_bounds_order_signed_zero_inside_one_group() {
+        use arrow::array::{ArrayRef, Float32Array, Float64Array};
+        for pair in [[0.0_f32, -0.0], [-0.0, 0.0]] {
+            let f: ArrayRef = Arc::new(Float32Array::from(vec![pair[0], f32::NAN, pair[1]]));
+            let d: ArrayRef = Arc::new(Float64Array::from(vec![
+                f64::from(pair[0]),
+                f64::from(pair[1]),
+            ]));
+            assert_eq!(
+                column_bounds(&IcebergType::Float, &f),
+                Some((
+                    (-0.0_f32).to_le_bytes().to_vec(),
+                    0.0_f32.to_le_bytes().to_vec()
+                ))
+            );
+            assert_eq!(
+                column_bounds(&IcebergType::Double, &d),
+                Some((
+                    (-0.0_f64).to_le_bytes().to_vec(),
+                    0.0_f64.to_le_bytes().to_vec()
+                ))
+            );
+        }
+    }
 
     fn cols() -> Vec<WriteColumn> {
         vec![

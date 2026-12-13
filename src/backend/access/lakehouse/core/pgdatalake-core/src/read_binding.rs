@@ -352,6 +352,11 @@ pub(crate) struct BoundSnapshotPlan {
 }
 
 impl BoundSnapshotPlan {
+    /// The authorized metadata only. Keep the scoped read handle private.
+    pub(crate) fn into_inventory(self) -> ScanPlan {
+        self.plan
+    }
+
     /// The caller obtains this inventory only through scoped exact-pin planning.
     pub(crate) fn prepare_file_deletion(
         &self,

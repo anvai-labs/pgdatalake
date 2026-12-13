@@ -51,6 +51,9 @@ pub struct ScanPlan {
     pub files_before_pruning: usize,
     /// Non-deleted entries surviving pruning.
     pub files_after_pruning: usize,
+    /// Legacy masks are needed only by the fresh, local write plan.
+    #[serde(skip)]
+    pub(crate) relies_on_legacy_mask: bool,
     /// Validate delete references against the whole v3 snapshot even when
     /// a predicate prunes some of its data tasks.
     scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
@@ -149,6 +152,12 @@ impl ScanPlan {
         format: FormatVersion,
         root: &ScopedReadRoot,
     ) -> Result<(), ReadError> {
+        // Readers can expose the optional reference even on a v2 manifest.
+        for task in &self.delete_tasks {
+            if let Some(target) = task.entry.data_file.referenced_data_file.as_deref() {
+                root.check_object(target)?;
+            }
+        }
         let Some(data_files) = &self.scoped_v3_data else {
             return self.validate_task_readers(true);
         };
@@ -161,9 +170,6 @@ impl ScanPlan {
         let mut container_sizes = BTreeMap::new();
         for task in &self.delete_tasks {
             let file = &task.entry.data_file;
-            if let Some(target) = file.referenced_data_file.as_deref() {
-                root.check_object(target)?;
-            }
             if !file.file_format.eq_ignore_ascii_case("puffin") {
                 RowFileReader::resolve(&file.file_format, file.content)
                     .map_err(ReadError::unsupported)?;
@@ -662,7 +668,7 @@ pub(crate) fn plan_observed(
         Some(sel) => md.resolve_snapshot(sel).ok_or_else(|| {
             StorageError::NotFound(format!("time-travel selector {sel:?} matches no snapshot"))
         })?,
-        None => match md.current_snapshot_id {
+        None => match md.scan_head() {
             Some(id) => md.snapshot(id).ok_or_else(|| {
                 StorageError::NotFound(format!("snapshot {id} not in table metadata"))
             })?,
@@ -672,13 +678,14 @@ pub(crate) fn plan_observed(
                     table_uuid: md.table_uuid,
                     schema_id: md.current_schema_id,
                     default_spec_id: md.default_partition_spec_id.unwrap_or(0),
-                    snapshot_id: md.current_snapshot_id.unwrap_or_default(),
+                    snapshot_id: 0,
                     tasks: Vec::new(),
                     delete_tasks: Vec::new(),
                     total_rows: 0,
                     data_files: 0,
                     files_before_pruning: 0,
                     files_after_pruning: 0,
+                    relies_on_legacy_mask: false,
                     scoped_v3_data: None,
                 });
             }
@@ -775,7 +782,10 @@ pub(crate) fn plan_snapshot(
     // The scoped Iceberg scan takes the union of live manifest entries.
     // Older Anvai overwrites read through the legacy path relied on a
     // separate tombstone manifest to mask files in a carried manifest.
-    let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashSet::new);
+    // Compare the deleting manifest's sequence with the *file* sequence,
+    // never the data sequence, which a replacement can inherit. Without
+    // ordering evidence keep the legacy exclusion for old COW snapshots.
+    let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashMap::new);
     let mut live = Vec::new();
     for mle in &list_entries {
         // 13-review #4: a manifest-list entry naming a partition spec the
@@ -803,7 +813,9 @@ pub(crate) fn plan_snapshot(
         for e in entries {
             if e.status == ManifestEntryStatus::Deleted {
                 if let Some(paths) = &mut legacy_tombstones {
-                    paths.insert(e.data_file.file_path.clone());
+                    let removed = mle.sequence_number.unwrap_or(i64::MAX);
+                    let last = paths.entry(e.data_file.file_path).or_insert(removed);
+                    *last = (*last).max(removed);
                 }
                 continue;
             }
@@ -813,13 +825,25 @@ pub(crate) fn plan_snapshot(
         }
     }
 
+    let mut relies_on_legacy_mask = false;
     // Pass 2 prunes and routes surviving live entries.
     for (mle, spec, can_prune_by_partition, e) in live {
-        if legacy_tombstones
+        if let Some(removed) = legacy_tombstones
             .as_ref()
-            .is_some_and(|paths| paths.contains(&e.data_file.file_path))
+            .and_then(|paths| paths.get(&e.data_file.file_path))
         {
-            continue;
+            // Some historical ADDED entries used an ordinal as the
+            // file sequence. A file cannot postdate its own manifest.
+            let added = match e.status {
+                ManifestEntryStatus::Added => mle.sequence_number,
+                _ => e
+                    .file_sequence_number
+                    .filter(|&n| mle.sequence_number.is_some_and(|m| n <= m)),
+            };
+            if added.is_none_or(|seq| seq <= *removed) {
+                relies_on_legacy_mask = true;
+                continue;
+            }
         }
         // A scoped v2 tuple can omit values that cannot drive pruning. The
         // manifest spec still determines if the file is partitioned.
@@ -935,6 +959,7 @@ pub(crate) fn plan_snapshot(
         files_before_pruning,
         files_after_pruning,
         scoped_v3_data,
+        relies_on_legacy_mask,
     })
 }
 
@@ -1691,6 +1716,7 @@ mod scoped_v3_delete_tests {
             data_files: 0,
             files_before_pruning: 2,
             files_after_pruning: 1,
+            relies_on_legacy_mask: false,
             scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
         }
     }
@@ -2523,6 +2549,7 @@ mod tests {
             0,
             "the only file was deleted in a later manifest"
         );
+        assert!(plan.relies_on_legacy_mask);
         assert_eq!(plan.total_rows, 0);
         assert_eq!(plan.data_files, 0);
     }

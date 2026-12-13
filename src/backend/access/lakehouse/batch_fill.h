@@ -22,6 +22,8 @@
 
 #include "pg_datalake_core.h"
 
+extern Datum lakehouse_input_utf8(FmgrInfo *flinfo, const char *text, Oid typioparam, int32 typmod);
+
 /* Backend-local time spent filling successful scan slots, flushed at scan end. */
 extern bool lakehouse_read_profile_enabled;
 

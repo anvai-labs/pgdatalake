@@ -77,6 +77,7 @@ typedef struct LakehouseWriteEntry
 	 * code must not touch it.
 	 */
 	Oid			relid;
+	SubTransactionId created_subid; /* owns cached destination and layout */
 
 	/*
 	 * The relation's name as it was in the statement that created this entry,
@@ -189,6 +190,8 @@ extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
 extern LakehouseWriteEntry *get_write_entry(Relation rel);
 
 extern Oid	get_managed_tables_relid(void);
+extern void lakehouse_inventory_managed_options(Relation rel, LakehouseOptions *opts);
+extern int64 lakehouse_inventory_staged_base(Relation rel);
 
 /*
  * The relation's published-base pointer (managed_tables.base_snapshot_id,
@@ -206,6 +209,8 @@ extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
 extern int	lakehouse_internal_exec(const char *table, const char *sql,
 									bool read_only);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
+extern void lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing);
+extern void open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name, bool missing_ok);
 extern void install_lakehouse_managed_scan(void);

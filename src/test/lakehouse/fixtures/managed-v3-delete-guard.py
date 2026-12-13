@@ -476,7 +476,7 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
                 COMMIT;
             """)
             mark = len(calls)
-            for statement in (row_query, count_query):
+            for statement in (row_query, count_query, "INSERT INTO managed VALUES (96)"):
                 run(statement, "55000")
                 run("ROLLBACK TO rebind")
             assert calls[mark:] == []

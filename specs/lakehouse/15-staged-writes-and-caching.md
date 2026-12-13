@@ -345,15 +345,12 @@ wedges the loop" invariant.
 
 ### 4.2 Emission (small-file prevention, G3)
 
-The publisher coalesces across segments into file emissions bounded by
-`lakehouse.target_file_size` (doc 08's bin-pack target — SAME knob,
-prevention and repair share policy). It writes N coalesced parquet
-files, builds ONE manifest + list, and commits ONE snapshot per cycle
-(appends during staged mode; DV delete-files in the V3 phase). PUT
-volume per DML drops from O(transactions) to O(publish cycles); the
-SeaweedFS/S3 intermittently-flaky PUT behavior (observed since M2)
-is absorbed by bounded retry inside the publisher, off the transaction
-path.
+**2026-12-13.** At 688c9447a09 the legacy publisher grouped commits but
+flushed each nonempty segment. Plain push guessed 64 bytes per row at open,
+streamed push counted JSON and both buffered complete uncompressed files.
+[05d](modules/05d-parquet-emission.md) defines one output-byte policy and
+ownership boundaries. A marker owns a set of files. A cycle can publish
+several markers. No new retry or durability guarantee follows from packing.
 
 ### 4.3 The published-snapshot ledger (in-row: `published`, `published_snapshot_id`)
 
@@ -719,9 +716,8 @@ snapshot summary with the segment ids it carries
 (`pgdatalake.segment-ids`) under a content-derived operation id; before
 emitting, the publisher checks the snapshot summaries reachable from
 `main` for the selected segment ids. Found: flip the ledger row to that
-snapshot, emit nothing. Not found: emit. The emission coalesces many
-segments into size-bounded files, so the marker lives on the snapshot,
-not on one manifest entry per segment. Concurrent-publisher protection:
+snapshot, emit nothing. Not found: emit. The marker belongs to the
+snapshot independently of how segments map to files. Concurrent-publisher protection:
 the per-table advisory lock, then §4.3.1's rule 3 — the second committer
 checks its own freshly loaded base before proposing and usually finds the
 winner's marker or segment ids there without a 409; should the winner land
@@ -996,7 +992,7 @@ does not fire for AM scans):
 | user-mapping credential path (publisher needs it too) | ✅ slice 26 (`attach_table`, postgres_fdw model) | B |
 | typed row staging (BatchWriter row-JSON push) | ✅ slices 24/26 (`writer.rs`) | A, B |
 | **ranged/partial object reads** | ❌ `storage.rs get_bytes` fetches whole objects only | D (block cache), 13-review #2 |
-| **size-bounded writer rollover** (`target_file_size`, row-group, compression knobs) | ❌ writer emits one file-set per session, no rollover | G3 coalescing |
+| **File emission** | Two sizing heuristics and a segment-end flush at the review baseline. See [05d](modules/05d-parquet-emission.md) for convergence. | G3 |
 | **`lakehouse.*` GUC surface** (write_mode, publish_max_lag, cache dir/size) | ❌ zero lakehouse GUCs exist | everything configurable |
 | **DV write mode** (doc 14 V3: Puffin emission, DV manifest entries, `format_version` at create_remote) | ❌ read-only DV support (V1/V2) | staged DML (D2's second phase) |
 | **background worker infra** (publisher/compaction worker class, work queue) | ❌ none (doc 08 M4 unstarted) | B, C |
@@ -1036,7 +1032,7 @@ only if measured]
 | Slice | Deliverable | Acceptance (test-first) | Unblocks |
 |---|---|---|---|
 | **P0** | `storage.rs get_range(path, offset, len)` + footer-driven reads (parquet metadata tail, then column chunks); block cache layer behind StorageIo keyed `(warehouse, path, range)`, LRU, 0700 dir | byte-identity vs `get_bytes` on the S3/local fixtures; range-count assertions on a fixture table (EXPLAIN/LIMIT GET counts — 13-review perf #1 metrics); cache eviction under size cap; NO invalidation path (immutable-path law, §6.2) | R1, P5 |
-| **P1** | `BatchWriter` rolls files at `target_file_size` (GUC-backed), row-group size + compression codec knobs | writer test: N-row push > threshold produces ceil-sized file SET with exact row split; pyiceberg reads the set | R2 |
+| **P1** | Shared output-byte policy, codecs and group limits ([05d](modules/05d-parquet-emission.md)) | Compare file vectors at equivalent ownership cuts and independently read rows and footer metrics | R2 |
 | **P2** | GUC family `lakehouse.*` registered via **`DefineCustom*Variable` in `_PG_init`** (the extension seam — NO core edit; supersedes the earlier `guc_tables.c` allowlist route, RULES §3 note): `write_mode`, `target_file_size`, `publish_max_lag`, `delta_dir`, `cache_dir`, `cache_max_bytes` | negative tests (invalid enum rejected), postmaster-restart persistence, `SHOW`/`ALTER SYSTEM` round-trip | R2 |
 | **P3** | delta store as a POSTGRES TABLE (`lakehouse_delta_segments`: relid, payload bytea (typed batch), staged_at, published bool, published_snapshot_id) — durability by ordinary INSERT inside the committing txn (D1-rev, §2a); no rmgr, no segment files, no ledger file | **crash tests**: kill-9 after COMMIT-ack → the delta row IS restored by PG recovery → read-your-writes identical post-restart; publisher UPDATE visibility tests; autovacuum on the delta table does not touch unpublished rows (fillfactor + prune tests) | R2 |
 | **P4** | publisher bgworker (dynamic worker, per-table advisory lease), emission via P1, idempotent publish — ledger state lives IN the delta row (`published`, `published_snapshot_id`, §2a) | the §4.3 crash-window table AS tests (kill at each boundary); duplicate-publish no-op test; 409 retry re-plan test; lag enforcement (publish_max_lag) | R2 |
@@ -1111,6 +1107,22 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+**2026-12-13.** Original §4.2 and P1 inventory superseded because commit batching did not implement file coalescing and the two direct paths sized different representations.
+
+The publisher coalesces across segments into file emissions bounded by
+`lakehouse.target_file_size` (doc 08's bin-pack target — SAME knob,
+prevention and repair share policy). It writes N coalesced parquet
+files, builds ONE manifest + list, and commits ONE snapshot per cycle
+(appends during staged mode; DV delete-files in the V3 phase). PUT
+volume per DML drops from O(transactions) to O(publish cycles); the
+SeaweedFS/S3 intermittently-flaky PUT behavior (observed since M2)
+is absorbed by bounded retry inside the publisher, off the transaction
+path.
+
+| **size-bounded writer rollover** (`target_file_size`, row-group, compression knobs) | ❌ writer emits one file-set per session, no rollover | G3 coalescing |
+| **P1** | `BatchWriter` rolls files at `target_file_size` (GUC-backed), row-group size + compression codec knobs | writer test: N-row push > threshold produces ceil-sized file SET with exact row split; pyiceberg reads the set | R2 |
+
 
 2026-12-12 (§6.2). Capacity eviction alone kept entries after a remote
 handle closed. A new handle must fetch under its own authority, so the old
